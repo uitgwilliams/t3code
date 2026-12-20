@@ -5,9 +5,16 @@ import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ThreadId,
+  type ServerProvider,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -18,6 +25,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
@@ -50,7 +58,11 @@ import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProviderCredentialStore from "../ProviderCredentialStore.ts";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { makePendingCodexProvider } from "../CodexProvider.ts";
-import { writeProviderStatusCache } from "../providerStatusCache.ts";
+import { readProviderStatusCache, writeProviderStatusCache } from "../providerStatusCache.ts";
+import * as ProviderRegistry from "../ProviderRegistry.ts";
+import * as ProviderInstanceRegistry from "../ProviderInstanceRegistry.ts";
+import * as ProviderInstanceRegistryMutator from "../ProviderInstanceRegistryMutator.ts";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
 
 const layerDeps = ServerConfig.layerTest(process.cwd(), {
@@ -934,6 +946,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
     "headless usage refresh",
     "headless usage recovery",
     "cached missing window",
+    "account changed while stopped",
+    "account changes",
   ] as const)("warm app-server helper: %s", (mode) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -952,7 +966,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
         secondary: { usedPercent: 50, windowDurationMins: 10080 },
       };
       let rateLimits: unknown = mode === "headless usage recovery" ? {} : exhausted;
-      const instanceId = ProviderInstanceId.make("codex-helper-update");
+      const instanceId = ProviderInstanceId.make("codex");
       const cacheDir = yield* fs.makeTempDirectoryScoped();
       const config = { ...CodexDriver.defaultConfig(), homePath: codexHome };
       const previousUsage = {
@@ -962,7 +976,10 @@ it.layer(layerTest)("CodexDriver", (it) => {
           { id: "individual", kind: "monthly", label: "Monthly credit limit", usedPercent: 50 },
         ],
       } as const;
-      if (mode === "cached missing window") {
+      const cachedBoot =
+        mode === "cached missing window" || mode === "account changed while stopped";
+      let account: string | null = "fixture@example.test";
+      if (cachedBoot) {
         const pending = yield* makePendingCodexProvider(config);
         yield* writeProviderStatusCache({
           filePath: path.join(cacheDir, `${instanceId}.json`),
@@ -970,7 +987,10 @@ it.layer(layerTest)("CodexDriver", (it) => {
             ...pending,
             instanceId,
             driver: CodexDriver.driverKind,
-            auth: { status: "authenticated", email: "fixture@example.test" },
+            auth: {
+              status: "authenticated",
+              email: mode === "cached missing window" ? account : "previous@example.test",
+            },
             usageLimits: previousUsage,
           },
         });
@@ -1041,7 +1061,10 @@ it.layer(layerTest)("CodexDriver", (it) => {
                   }
                   if (frame.method === "account/read") {
                     return respond(frame.id, {
-                      account: { type: "chatgpt", email: "fixture@example.test", planType: "pro" },
+                      account:
+                        account === null
+                          ? null
+                          : { type: "chatgpt", email: account, planType: "pro" },
                       requiresOpenaiAuth: true,
                     });
                   }
@@ -1099,7 +1122,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           Effect.provideService(ProviderHost.ProviderHost, {
             ...host,
             paths: { ...host.paths, providerStatusCacheDir: cacheDir },
-            ...(mode === "cached missing window" ? { awaitServerReady: Effect.never } : {}),
+            ...(mode !== "invalidateCaches" ? { awaitServerReady: Effect.never } : {}),
             shouldRunBackgroundWork: () => Effect.succeed(false),
           }),
           Effect.provideService(FileSystem.FileSystem, {
@@ -1108,25 +1131,140 @@ it.layer(layerTest)("CodexDriver", (it) => {
           }),
         );
 
-        if (mode === "cached missing window") {
-          expect((yield* instance.snapshot.refresh).usageLimits).toEqual(previousUsage);
-          const update = yield* instance.snapshot.streamChanges.pipe(
-            Stream.filter((snapshot) => snapshot.usageLimits?.windows.length === 1),
-            Stream.runHead,
+        const serverConfig = yield* ServerConfig.ServerConfig;
+        const changes = yield* PubSub.unbounded<void>();
+        const registryLayer = ProviderRegistry.layer.pipe(
+          Layer.provide(
+            Layer.succeed(ServerConfig.ServerConfig, {
+              ...serverConfig,
+              providerStatusCacheDir: cacheDir,
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+              getInstance: (id) => Effect.succeed(id === instanceId ? instance : undefined),
+              listInstances: Effect.succeed([instance]),
+              listUnavailable: Effect.succeed([]),
+              streamChanges: Stream.empty,
+              subscribeChanges: PubSub.subscribe(changes),
+            }),
+          ),
+          Layer.provide(
+            Layer.effect(
+              ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+              ProviderInstanceRegistry.makeProviderInstanceRegistry<never>({
+                drivers: [],
+                configMap: {},
+              }).pipe(Effect.map(({ mutator }) => mutator)),
+            ).pipe(
+              Layer.provide(
+                SecretResolver.layer({ drivers: [], secretProviders: Effect.succeed({}) }),
+              ),
+            ),
+          ),
+        );
+        const registry = (yield* Layer.build(registryLayer)).pipe(
+          Context.get(ProviderRegistry.ProviderRegistry),
+        );
+        const filePath = path.join(cacheDir, "codex.json");
+        const persisted = (matches: (provider: ServerProvider) => boolean) =>
+          registry.streamChanges.pipe(
+            Stream.filter((providers) => providers.some(matches)),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.andThen(readProviderStatusCache(filePath)),
             Effect.forkChild({ startImmediately: true }),
           );
+
+        if (cachedBoot) {
+          const first = yield* persisted((provider) => provider.auth.email === account);
+          yield* instance.snapshot.refresh;
+          const bootReading = yield* Fiber.join(first);
+          if (mode === "account changed while stopped") {
+            expect(bootReading).toMatchObject({
+              auth: { status: "authenticated", email: account },
+              usageLimits: { windows: [{ id: "primary", usedPercent: 10 }] },
+            });
+            expect(bootReading?.usageLimits?.windows).toHaveLength(1);
+            return;
+          }
+          expect(bootReading?.usageLimits).toEqual(previousUsage);
+          const update = yield* persisted((provider) => provider.usageLimits?.windows.length === 1);
           yield* TestClock.adjust("10 minutes");
-          const usage = Option.getOrThrow(yield* Fiber.join(update)).usageLimits;
+          const usage = (yield* Fiber.join(update))?.usageLimits;
           expect(usage?.windows).toMatchObject([{ id: "primary", usedPercent: 10 }]);
           expect(usage?.checkedAt).not.toBe(previousUsage.checkedAt);
+          return;
+        }
+
+        if (mode === "account changes") {
+          const initial = yield* persisted((provider) => provider.auth.email === account);
+          yield* instance.snapshot.refresh;
+          expect((yield* Fiber.join(initial))?.usageLimits?.windows).toHaveLength(2);
+          for (const next of [
+            {
+              email: "full-switch@example.test",
+              rates: { ...exhausted, primary: { usedPercent: 35 } },
+              windows: [35, 50],
+              full: true,
+            },
+            {
+              email: "partial-full-switch@example.test",
+              rates: { primary: { usedPercent: 29 } },
+              windows: [29],
+              full: true,
+            },
+            { email: "failed-full-switch@example.test", rates: null, windows: [], full: true },
+            {
+              email: "usage-first-switch@example.test",
+              rates: { ...exhausted, primary: { usedPercent: 70 } },
+              windows: [70, 50],
+            },
+            {
+              email: "partial-switch@example.test",
+              rates: { primary: { usedPercent: 10 } },
+              windows: [10],
+            },
+            { email: "failed-switch@example.test", rates: null, windows: [] },
+          ]) {
+            account = next.email;
+            rateLimits = next.rates;
+            const switched = yield* persisted((provider) => provider.auth.email === next.email);
+            yield* next.full ? instance.snapshot.refresh : instance.snapshot.refreshUsage!();
+            const switchedCache = yield* Fiber.join(switched);
+            expect(switchedCache?.auth).toMatchObject({
+              status: "authenticated",
+              email: next.email,
+            });
+            expect(
+              switchedCache?.usageLimits?.windows.map(({ usedPercent }) => usedPercent),
+            ).toEqual(next.windows);
+          }
+
+          rateLimits = exhausted;
+          yield* instance.snapshot.refreshUsage!();
+          account = null;
+          const signedOut = yield* persisted(
+            (provider) => provider.auth.status === "unauthenticated",
+          );
+          yield* instance.snapshot.refresh;
+          const signedOutCache = yield* Fiber.join(signedOut);
+          expect(signedOutCache?.auth).toEqual({ status: "unauthenticated" });
+          expect(signedOutCache?.usageLimits?.windows).toEqual([]);
           return;
         }
 
         if (mode !== "invalidateCaches") {
           const startedAt = yield* DateTime.now;
           const firstTickAt = DateTime.formatIso(DateTime.add(startedAt, { minutes: 10 }));
-          const thirdTickAt = DateTime.formatIso(DateTime.add(startedAt, { minutes: 30 }));
+          const secondTickAt = DateTime.formatIso(DateTime.add(startedAt, { minutes: 20 }));
+          const recoveryTickAt = DateTime.formatIso(DateTime.add(startedAt, { minutes: 40 }));
+          const initialObserved = yield* persisted(
+            (provider) => provider.auth.status === "authenticated",
+          );
           const first = yield* instance.snapshot.refresh;
+          const initialCache = yield* Fiber.join(initialObserved);
+          expect(initialCache?.usageLimits).toEqual(first.usageLimits);
           expect(first).toMatchObject({
             status: "ready",
             auth: { status: "authenticated" },
@@ -1136,26 +1274,33 @@ it.layer(layerTest)("CodexDriver", (it) => {
                 : { windows: [{ usedPercent: 100 }, { usedPercent: 50 }] },
           });
           rateLimits = exhausted;
-          const report = yield* instance.snapshot.streamChanges.pipe(
-            Stream.filter((snapshot) => snapshot.usageLimits?.checkedAt === firstTickAt),
-            Stream.runHead,
-            Effect.forkChild({ startImmediately: true }),
+          const report = yield* persisted(
+            (provider) => provider.usageLimits?.checkedAt === firstTickAt,
           );
           const startupProcesses = requests.length;
           yield* TestClock.adjust("599 seconds");
           expect(requests).toHaveLength(startupProcesses);
           yield* TestClock.adjust("1 second");
           expect(requests).toHaveLength(startupProcesses + 1);
-          const published = Option.getOrThrow(yield* Fiber.join(report));
+          const firstWritten = (yield* Fiber.join(report))!;
           expect(requests.slice(startupProcesses).map((methods) => methods.toSorted())).toEqual([
             ["account/rateLimits/read", "account/read", "config/read", "initialize", "initialized"],
           ]);
-          expect(published.usageLimits).toMatchObject({
+          expect(firstWritten.usageLimits).toMatchObject({
             checkedAt: firstTickAt,
             windows: [{ usedPercent: 100 }, { usedPercent: 50 }],
           });
           if (mode === "headless usage recovery") return;
-          expect(published.usageLimits?.windows).toEqual(first.usageLimits?.windows);
+          expect(firstWritten.usageLimits?.windows).toEqual(first.usageLimits?.windows);
+          const repeated = yield* persisted(
+            (provider) => provider.usageLimits?.checkedAt === secondTickAt,
+          );
+          yield* TestClock.adjust("10 minutes");
+          const published = (yield* Fiber.join(repeated))!;
+          expect(published.usageLimits).toEqual({
+            ...firstWritten.usageLimits,
+            checkedAt: secondTickAt,
+          });
 
           yield* TestClock.adjust("1 second");
           for (const incomplete of [{}, { primary: { usedPercent: 10 } }]) {
@@ -1174,17 +1319,15 @@ it.layer(layerTest)("CodexDriver", (it) => {
             primary: { usedPercent: 20, windowDurationMins: 300 },
             secondary: { usedPercent: 50, windowDurationMins: 10080 },
           };
-          const recovered = yield* instance.snapshot.streamChanges.pipe(
-            Stream.filter((snapshot) => snapshot.usageLimits?.windows[0]?.usedPercent === 20),
-            Stream.runHead,
-            Effect.forkChild({ startImmediately: true }),
+          const recovered = yield* persisted(
+            (provider) => provider.usageLimits?.windows[0]?.usedPercent === 20,
           );
           const beforeRecovery = requests.length;
           yield* TestClock.adjust("10 minutes");
           expect(requests).toHaveLength(beforeRecovery + 1);
-          const recoveredUsage = Option.getOrThrow(yield* Fiber.join(recovered)).usageLimits;
+          const recoveredUsage = (yield* Fiber.join(recovered))?.usageLimits;
           expect(recoveredUsage).toMatchObject({
-            checkedAt: thirdTickAt,
+            checkedAt: recoveryTickAt,
             windows: [{ usedPercent: 20 }, { usedPercent: 50 }],
           });
           yield* TestClock.adjust("1 second");
@@ -1195,6 +1338,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           const confirmedUsage = (yield* instance.snapshot.getSnapshot).usageLimits;
           expect(confirmedUsage?.windows).toMatchObject([{ id: "primary", usedPercent: 25 }]);
           expect(confirmedUsage?.checkedAt).not.toBe(recoveredUsage?.checkedAt);
+
           return;
         }
 
