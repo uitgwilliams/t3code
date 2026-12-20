@@ -82,6 +82,7 @@ type UsageLimitsProbeResult =
   | {
       readonly usageLimits: ServerProvider["usageLimits"];
       readonly auth?: {
+        readonly status?: "unauthenticated";
         readonly email?: string | undefined;
         readonly workspaceId?: string | undefined;
         readonly label?: string | undefined;
@@ -366,7 +367,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           const differs = (a: string | undefined, b: string | undefined) =>
             a !== undefined && b !== undefined && a !== b;
           const switchedAccount =
-            probedSnapshot.auth.status === "unauthenticated" ||
+            (probedSnapshot.driver === "codex" &&
+              probedSnapshot.auth.status === "unauthenticated") ||
             differs(probedSnapshot.auth.email?.toLowerCase(), previous.email?.toLowerCase()) ||
             differs(probedSnapshot.auth.workspaceId, previous.workspaceId);
           const usageLimits =
@@ -447,6 +449,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
   const applyUsageLimits: ManagedServerProvider["applyUsageLimits"] = Effect.fnUntraced(
     function* (update) {
       const snapshotToPublish = yield* Ref.modify(snapshotStateRef, (state) => {
+        if (state.snapshot.driver === "codex" && state.snapshot.auth.status === "unauthenticated")
+          return [null, state] as const;
         const complete = update.complete && update.windows.length > 0;
         const previous = state.snapshot.usageLimits;
         const usageLimits = update.needsUsageAccess
@@ -545,10 +549,12 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
         differs(state.snapshot.auth.email?.toLowerCase(), before.auth.email?.toLowerCase()) ||
         differs(state.snapshot.auth.workspaceId, before.auth.workspaceId);
       if (concurrentSwitch) return [null, state] as const;
+      const signedOut = probedAuth?.status === "unauthenticated";
       const probedSwitched =
-        probedAuth !== undefined &&
-        (differs(probedAuth.email?.toLowerCase(), state.snapshot.auth.email?.toLowerCase()) ||
-          differs(probedAuth.workspaceId, state.snapshot.auth.workspaceId));
+        signedOut ||
+        (probedAuth !== undefined &&
+          (differs(probedAuth.email?.toLowerCase(), state.snapshot.auth.email?.toLowerCase()) ||
+            differs(probedAuth.workspaceId, state.snapshot.auth.workspaceId)));
       const usageLimits = probedSwitched
         ? probed
         : resolveUsageLimitsAfterProbe({
@@ -559,7 +565,9 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           });
       const baseAuth = state.snapshot.auth;
       let nextAuth = baseAuth;
-      if (probedSwitched && probedAuth) {
+      if (signedOut) {
+        nextAuth = { status: "unauthenticated" };
+      } else if (probedSwitched && probedAuth) {
         const { email: _e, workspaceId: _w, label: _l, ...restAuth } = baseAuth;
         nextAuth = {
           ...restAuth,

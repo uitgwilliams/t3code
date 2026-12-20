@@ -242,6 +242,11 @@ export const CodexDriver: ProviderDriver<
         : config;
     const homeLayout = yield* resolveCodexHomeLayout(homeConfig);
     let login = { changed: Deferred.makeUnsafe<void>(), account: "" };
+    const invalidateLogin = Effect.sync(() => {
+      const previous = login.changed;
+      login = { changed: Deferred.makeUnsafe<void>(), account: "" };
+      Deferred.doneUnsafe(previous, Exit.void);
+    });
     const continuationIdentity = codexContinuationIdentity(homeLayout);
     const stampInstance = withInstanceIdentity({
       instanceId,
@@ -345,11 +350,17 @@ export const CodexDriver: ProviderDriver<
     const codexHelper = yield* makeCodexAppServerHelper().pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
-    const checkUsageLimits = probeCodexUsageLimits({
+    const probeUsageLimits = probeCodexUsageLimits({
       helper: codexHelper,
       codexSettings: effectiveConfig,
       environment: processEnv,
     }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+    const checkUsageLimits = Effect.suspend(() => {
+      const checked = login;
+      return probeUsageLimits.pipe(
+        Effect.map((result) => (checked === login ? result : undefined)),
+      );
+    });
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     let restoreUsage = true;
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CodexSettings>>({
@@ -428,7 +439,8 @@ export const CodexDriver: ProviderDriver<
         launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
         environment: processEnv,
       },
-      onChanged: codexHelper.invalidateAll.pipe(
+      onChanged: invalidateLogin.pipe(
+        Effect.andThen(codexHelper.invalidateAll),
         Effect.andThen(snapshot.refresh),
         Effect.ignoreCause({ log: true }),
       ),
@@ -555,13 +567,7 @@ export const CodexDriver: ProviderDriver<
     if (effectiveConfig.enabled) {
       yield* homeChanges.pipe(
         // A running app-server can keep using the previous login after auth.json changes.
-        Stream.tap(() =>
-          Effect.sync(() => {
-            const previous = login.changed;
-            login = { changed: Deferred.makeUnsafe<void>(), account: "" };
-            Deferred.doneUnsafe(previous, Exit.void);
-          }),
-        ),
+        Stream.tap(() => invalidateLogin),
         Stream.debounce(Duration.millis(250)),
         Stream.runForEach(() =>
           codexHelper.invalidateAll.pipe(

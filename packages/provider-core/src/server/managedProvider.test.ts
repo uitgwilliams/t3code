@@ -642,17 +642,20 @@ describe("makeManagedServerProvider", () => {
     ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
 
-  it.effect("applies runtime usage updates onto the published snapshot", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const provider = yield* makeManagedServerProvider<TestSettings>({
-          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
-          getSettings: Effect.succeed({ enabled: true }),
-          streamSettings: Stream.empty,
-          haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
-          initialSnapshot: () => Effect.succeed(initialSnapshot),
-          checkProvider: Effect.succeed({
+  it.effect.each(["codex", "cursor"] as const)(
+    "applies runtime usage updates and handles a signed-out status (%s)",
+    (driverKind) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const driver = ProviderDriverKind.make(driverKind);
+          const signOutLimits = {
+            checkedAt: "2026-04-10T00:07:00.000Z",
+            windows: [],
+            unavailable: { reason: "probeFailed" as const },
+          };
+          const probes = yield* Ref.make<ServerProvider>({
             ...refreshedSnapshot,
+            driver,
             usageLimits: {
               checkedAt: "2026-04-10T00:00:01.000Z",
               windows: [
@@ -666,46 +669,65 @@ describe("makeManagedServerProvider", () => {
                 },
               ],
             },
-          } satisfies ServerProvider),
-          refreshInterval: "1 hour",
-        });
-        yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+          });
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed({ ...initialSnapshot, driver }),
+            checkProvider: Ref.get(probes),
+            refreshInterval: "1 hour",
+          });
+          yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
 
-        const updatesFiber = yield* Stream.take(provider.streamChanges, 1).pipe(
-          Stream.runCollect,
-          Effect.forkChild,
-        );
-        yield* Effect.yieldNow;
+          const updatesFiber = yield* Stream.take(provider.streamChanges, 1).pipe(
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
 
-        yield* provider.applyUsageLimits({
-          checkedAt: "2026-04-10T00:05:00.000Z",
-          windows: [{ id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 25 }],
-          authLabel: "tier-1",
-        });
-        yield* provider.applyUsageLimits({
-          checkedAt: "2026-04-10T00:06:00.000Z",
-          windows: [],
-          authLabel: "tier-2",
-        });
+          yield* provider.applyUsageLimits({
+            checkedAt: "2026-04-10T00:05:00.000Z",
+            windows: [{ id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 25 }],
+            authLabel: "tier-1",
+          });
+          yield* provider.applyUsageLimits({
+            checkedAt: "2026-04-10T00:06:00.000Z",
+            windows: [],
+            authLabel: "tier-2",
+          });
 
-        const [update] = Array.from(yield* Fiber.join(updatesFiber));
-        assert.strictEqual(update?.auth.label, "tier-1");
-        assert.deepStrictEqual(update?.usageLimits, {
-          checkedAt: "2026-04-10T00:05:00.000Z",
-          windows: [
-            { id: "five_hour", kind: "session", label: "Session", usedPercent: 10 },
-            {
-              id: "seven_day",
-              kind: "weekly",
-              label: "Weekly",
-              usedPercent: 25,
-              resetsAt: "2026-04-17T00:00:00.000Z",
-            },
-          ],
-        });
-        assert.deepStrictEqual(yield* provider.getSnapshot, update);
-      }),
-    ).pipe(Effect.provide(layerAlwaysRunTest)),
+          const [update] = Array.from(yield* Fiber.join(updatesFiber));
+          assert.strictEqual(update?.auth.label, "tier-1");
+          assert.deepStrictEqual(update?.usageLimits, {
+            checkedAt: "2026-04-10T00:05:00.000Z",
+            windows: [
+              { id: "five_hour", kind: "session", label: "Session", usedPercent: 10 },
+              {
+                id: "seven_day",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 25,
+                resetsAt: "2026-04-17T00:00:00.000Z",
+              },
+            ],
+          });
+          assert.deepStrictEqual(yield* provider.getSnapshot, update);
+
+          yield* Ref.set(probes, {
+            ...refreshedSnapshot,
+            driver,
+            auth: { status: "unauthenticated" },
+            usageLimits: signOutLimits,
+          });
+          const signedOut = yield* provider.refresh;
+          assert.deepStrictEqual(
+            signedOut.usageLimits,
+            driverKind === "codex" ? signOutLimits : update?.usageLimits,
+          );
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
 
   it.effect(

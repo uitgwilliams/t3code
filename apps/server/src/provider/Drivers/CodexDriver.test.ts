@@ -948,6 +948,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
     "cached missing window",
     "account changed while stopped",
     "account changes",
+    "switch during manual usage",
+    "switch during timer usage",
   ] as const)("warm app-server helper: %s", (mode) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -979,6 +981,11 @@ it.layer(layerTest)("CodexDriver", (it) => {
       const cachedBoot =
         mode === "cached missing window" || mode === "account changed while stopped";
       let account: string | null = "fixture@example.test";
+      let unreadableAccount = false;
+      const homeEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+      const usageRequested = yield* Deferred.make<void>();
+      const releaseUsage = yield* Deferred.make<void>();
+      let holdUsage = false;
       if (cachedBoot) {
         const pending = yield* makePendingCodexProvider(config);
         yield* writeProviderStatusCache({
@@ -1028,6 +1035,13 @@ it.layer(layerTest)("CodexDriver", (it) => {
           yield* Effect.addFinalizer(() => close);
           const respond = (id: unknown, result: unknown) =>
             Queue.offer(output, new TextEncoder().encode(`${JSON.stringify({ id, result })}\n`));
+          const replyError = (id: number) =>
+            Queue.offer(
+              output,
+              new TextEncoder().encode(
+                `${JSON.stringify({ id, error: { code: -32603, message: "fixture read failed" } })}\n`,
+              ),
+            );
           return ChildProcessSpawner.makeHandle({
             pid: ChildProcessSpawner.ProcessId(900_000 + skillHelpers.length + 1),
             exitCode: Deferred.await(exited),
@@ -1060,6 +1074,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
                     });
                   }
                   if (frame.method === "account/read") {
+                    if (unreadableAccount) return replyError(frame.id);
                     return respond(frame.id, {
                       account:
                         account === null
@@ -1075,13 +1090,15 @@ it.layer(layerTest)("CodexDriver", (it) => {
                     return respond(frame.id, { config: {}, origins: {} });
                   }
                   if (frame.method === "account/rateLimits/read") {
+                    if (holdUsage) {
+                      holdUsage = false;
+                      return Deferred.succeed(usageRequested, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseUsage)),
+                        Effect.andThen(Effect.suspend(() => respond(frame.id, { rateLimits }))),
+                      );
+                    }
                     return rateLimits === null
-                      ? Queue.offer(
-                          output,
-                          new TextEncoder().encode(
-                            `${JSON.stringify({ id: frame.id, error: { code: -32603, message: "fixture usage error" } })}\n`,
-                          ),
-                        )
+                      ? replyError(frame.id)
                       : respond(frame.id, { rateLimits });
                   }
                   if (frame.method === "skills/list") {
@@ -1127,13 +1144,33 @@ it.layer(layerTest)("CodexDriver", (it) => {
           }),
           Effect.provideService(FileSystem.FileSystem, {
             ...fs,
-            watch: () => Stream.never,
+            watch: () => Stream.fromQueue(homeEvents),
           }),
         );
 
         const serverConfig = yield* ServerConfig.ServerConfig;
         const changes = yield* PubSub.unbounded<void>();
+        const filePath = path.join(cacheDir, "codex.json");
+        const writes: Array<ServerProvider> = [];
         const registryLayer = ProviderRegistry.layer.pipe(
+          Layer.provide(
+            Layer.succeed(FileSystem.FileSystem, {
+              ...fs,
+              rename: (from, to) =>
+                to === filePath
+                  ? readProviderStatusCache(from).pipe(
+                      Effect.provideService(FileSystem.FileSystem, fs),
+                      Effect.tap(() => fs.rename(from, to)),
+                      Effect.tap((provider) =>
+                        Effect.sync(() => {
+                          if (provider) writes.push(provider);
+                        }),
+                      ),
+                      Effect.asVoid,
+                    )
+                  : fs.rename(from, to),
+            }),
+          ),
           Layer.provide(
             Layer.succeed(ServerConfig.ServerConfig, {
               ...serverConfig,
@@ -1166,7 +1203,6 @@ it.layer(layerTest)("CodexDriver", (it) => {
         const registry = (yield* Layer.build(registryLayer)).pipe(
           Context.get(ProviderRegistry.ProviderRegistry),
         );
-        const filePath = path.join(cacheDir, "codex.json");
         const persisted = (matches: (provider: ServerProvider) => boolean) =>
           registry.streamChanges.pipe(
             Stream.filter((providers) => providers.some(matches)),
@@ -1194,6 +1230,56 @@ it.layer(layerTest)("CodexDriver", (it) => {
           const usage = (yield* Fiber.join(update))?.usageLimits;
           expect(usage?.windows).toMatchObject([{ id: "primary", usedPercent: 10 }]);
           expect(usage?.checkedAt).not.toBe(previousUsage.checkedAt);
+          return;
+        }
+
+        if (mode === "switch during manual usage" || mode === "switch during timer usage") {
+          const initial = yield* persisted((provider) => provider.auth.email === account);
+          yield* instance.snapshot.refresh;
+          yield* Fiber.join(initial);
+          holdUsage = true;
+          if (mode === "switch during manual usage") {
+            yield* Effect.forkChild(registry.refreshUsageLimits(instanceId, { fresh: true }));
+          } else {
+            yield* TestClock.adjust("10 minutes");
+          }
+          yield* Deferred.await(usageRequested);
+          const invalidated = yield* Effect.forkChild(
+            instance.orchestrationAdapter.viewedIdlePolicy!().invalidated,
+            {
+              startImmediately: true,
+            },
+          );
+          const nextAccount = "after-switch@example.test";
+          account = nextAccount;
+          rateLimits = { ...exhausted, primary: { usedPercent: 42 } };
+          yield* Queue.offer(homeEvents, { _tag: "Update", path: "auth.json" });
+          yield* Fiber.join(invalidated);
+          const verified = yield* persisted((provider) => provider.auth.email === nextAccount);
+          yield* Deferred.succeed(releaseUsage, undefined);
+          yield* TestClock.adjust("250 millis");
+          expect((yield* Fiber.join(verified))?.usageLimits?.windows[0]?.usedPercent).toBe(42);
+          expect(
+            writes.some(
+              (provider) =>
+                provider.auth.email === "fixture@example.test" &&
+                provider.usageLimits?.windows[0]?.usedPercent === 42,
+            ),
+          ).toBe(false);
+
+          const next = yield* persisted(
+            (provider) => provider.usageLimits?.windows[0]?.usedPercent === 72,
+          );
+          rateLimits = { ...exhausted, primary: { usedPercent: 72 } };
+          if (mode === "switch during manual usage") {
+            yield* registry.refreshUsageLimits(instanceId, { fresh: true });
+          } else {
+            yield* TestClock.adjust("10 minutes");
+          }
+          expect(yield* Fiber.join(next)).toMatchObject({
+            auth: { email: nextAccount },
+            usageLimits: { windows: [{ usedPercent: 72 }, { usedPercent: 50 }] },
+          });
           return;
         }
 
@@ -1251,6 +1337,33 @@ it.layer(layerTest)("CodexDriver", (it) => {
           const signedOutCache = yield* Fiber.join(signedOut);
           expect(signedOutCache?.auth).toEqual({ status: "unauthenticated" });
           expect(signedOutCache?.usageLimits?.windows).toEqual([]);
+
+          account = "reauthenticated@example.test";
+          const signedIn = yield* persisted((provider) => provider.auth.email === account);
+          yield* instance.snapshot.refresh;
+          const beforeSignOut = yield* Fiber.join(signedIn);
+          account = null;
+          unreadableAccount = true;
+          yield* registry.refreshUsageLimits(instanceId, { fresh: true });
+          expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("authenticated");
+          expect(yield* readProviderStatusCache(filePath)).toEqual(beforeSignOut);
+
+          unreadableAccount = false;
+          const usageSignedOut = yield* persisted(
+            (provider) => provider.auth.status === "unauthenticated",
+          );
+          yield* registry.refreshUsageLimits(instanceId, { fresh: true });
+          expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
+          const usageSignOut = yield* Fiber.join(usageSignedOut);
+          expect(usageSignOut?.auth).toEqual({ status: "unauthenticated" });
+          expect(usageSignOut?.usageLimits?.windows).toEqual([]);
+          yield* instance.snapshot.applyUsageLimits({
+            checkedAt: DateTime.formatIso(yield* DateTime.now),
+            windows: [{ id: "primary", kind: "session", label: "Session", usedPercent: 60 }],
+          });
+          expect((yield* instance.snapshot.getSnapshot).usageLimits?.windows).toEqual([]);
+          yield* registry.refreshUsageLimits(instanceId, { fresh: true });
+          expect(yield* readProviderStatusCache(filePath)).toEqual(usageSignOut);
           return;
         }
 
@@ -1303,17 +1416,33 @@ it.layer(layerTest)("CodexDriver", (it) => {
           });
 
           yield* TestClock.adjust("1 second");
+          const turnWritten = yield* persisted(
+            (provider) => provider.usageLimits?.windows[0]?.usedPercent === 95,
+          );
+          yield* instance.snapshot.applyUsageLimits({
+            checkedAt: DateTime.formatIso(yield* DateTime.now),
+            windows: [{ ...published.usageLimits!.windows[0]!, usedPercent: 95 }],
+          });
+          const turnUsage = (yield* Fiber.join(turnWritten))?.usageLimits;
+          expect(turnUsage).toEqual({
+            checkedAt: secondTickAt,
+            windows: [
+              { ...published.usageLimits!.windows[0], usedPercent: 95 },
+              published.usageLimits!.windows[1],
+            ],
+          });
+          const afterTurn = yield* instance.snapshot.getSnapshot;
           for (const incomplete of [{}, { primary: { usedPercent: 10 } }]) {
             rateLimits = incomplete;
             yield* instance.snapshot.refreshUsage!();
             expect((yield* instance.snapshot.getSnapshot).usageLimits).toEqual(
-              published.usageLimits,
+              afterTurn.usageLimits,
             );
           }
           rateLimits = null;
           yield* TestClock.adjust("599 seconds");
           yield* instance.snapshot.refreshUsage!();
-          expect((yield* instance.snapshot.getSnapshot).usageLimits).toEqual(published.usageLimits);
+          expect((yield* instance.snapshot.getSnapshot).usageLimits).toEqual(afterTurn.usageLimits);
 
           rateLimits = {
             primary: { usedPercent: 20, windowDurationMins: 300 },
