@@ -6,6 +6,7 @@ import {
   sessionGrantsScope,
   type AuthSessionState,
   type OperationsStreamEvent,
+  type OperationsSubscribeInput,
   type OperationsSummary,
   type OperationsSummaryInput,
   type OperationsViewInput,
@@ -13,9 +14,11 @@ import {
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
@@ -32,6 +35,21 @@ import {
 } from "../state/runtime.ts";
 import { createEnvironmentSessionAtoms, sessionDeniesScope } from "../state/session.ts";
 
+import {
+  operationsHasMore,
+  OperationsReadError,
+  readOperationsPages,
+  type OperationsList,
+  type OperationsViewData,
+} from "./operationsPaging.ts";
+
+export {
+  operationsHasMore,
+  type OperationsList,
+  type OperationsViewData,
+} from "./operationsPaging.ts";
+export type OperationsViewTarget = Target<Omit<OperationsViewInput, "cursor">>;
+
 type UnavailableStatus = "connecting" | "disconnected" | "denied" | "unsupported";
 
 /** @internal */
@@ -46,8 +64,8 @@ interface Target<Input> {
 
 interface OperationsReads<T, R, ReadError, StreamError> {
   readonly access: (id: EnvironmentId) => Atom.Atom<OperationsAccess<T>>;
-  readonly hello: (
-    target: Target<OperationsSummaryInput>,
+  readonly subscribe: (
+    target: Target<OperationsSubscribeInput>,
     transport: T,
   ) => Stream.Stream<OperationsStreamEvent, StreamError, R | AtomRegistry.AtomRegistry>;
   readonly getSummary: (
@@ -67,6 +85,9 @@ export interface OperationsQueryState<A> {
   readonly error: unknown;
 }
 
+type PagedState<A> = OperationsQueryState<A> & { readonly loadingMore: readonly OperationsList[] };
+export type OperationsViewState = PagedState<OperationsViewData>;
+
 type Identity = { readonly fingerprint: string };
 type Binding<T> = {
   readonly status: UnavailableStatus | "ready";
@@ -74,10 +95,17 @@ type Binding<T> = {
   readonly transport: T | null;
 };
 
-const EMPTY = { data: null, lastSuccessAt: null, error: null };
+const EMPTY = { data: null, lastSuccessAt: null, error: null, loadingMore: [] };
 const isAuthorizationError = Schema.is(EnvironmentAuthorizationError);
 const READ_SCOPE = AuthOrchestrationReadScope;
 const AUTOMATIC_INTERVAL_MS = 10_000;
+const VIEW_BYTES_PER_MINUTE = 192 * 1024;
+const SUMMARY_BYTES_PER_MINUTE = 48 * 1024;
+const STALE_REVISION = new OperationsReadError({ reason: "stale_revision" });
+const DISCONNECTED = new OperationsReadError({ reason: "disconnected" });
+const encoder = new TextEncoder();
+const replyBytes = (reply: OperationsSummary | OperationsViewResult) =>
+  encoder.encode(JSON.stringify(reply)).byteLength;
 
 const fingerprint = (session: AuthSessionState) =>
   JSON.stringify([
@@ -145,139 +173,241 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
         const current = get(binding);
         return current.identity === identity ? current.transport : null;
       });
-      const revision = Atom.make<{ readonly transport: T; readonly value: number } | null>(
-        null,
-      ).pipe(Atom.setIdleTTL(0));
+      type Observation = { readonly transport: T; readonly value: number };
+      const revision = Atom.make<Observation | null>(null).pipe(Atom.setIdleTTL(0));
+      const notice = Atom.make<Observation | null>(null).pipe(Atom.setIdleTTL(0));
       const hello = runtime
         .atom((get) => {
           get.mount(revision);
+          get.mount(notice);
           const transport = get(transportAtom);
           return transport === null
             ? Stream.never
-            : reads.hello(target, transport).pipe(
-                Stream.filter((event) => {
-                  const floor = get.once(revision);
-                  if (
-                    get.once(transportAtom) !== transport ||
-                    (floor?.transport === transport && event.revision < floor.value)
-                  )
-                    return false;
-                  get.set(revision, { transport, value: event.revision });
-                  return true;
-                }),
-                Stream.catch(() => Stream.empty),
+            : Stream.unwrap(
+                Effect.sync(() =>
+                  reads.subscribe(
+                    { ...target, input: { ...target.input, updates: true } },
+                    transport,
+                  ),
+                ),
+              ).pipe(
+                // A subscription RPC can defect without closing its transport.
+                Stream.catchCause((cause) => Stream.fail(cause)),
+                Stream.retry(Schedule.spaced(AUTOMATIC_INTERVAL_MS)),
+                Stream.filter(
+                  (event): event is Extract<OperationsStreamEvent, { _tag: "hello" }> => {
+                    if (get.once(transportAtom) !== transport) return false;
+                    const observation = { transport, value: event.revision };
+                    const floor = get.once(revision);
+                    const acceptedHello =
+                      event._tag === "hello" &&
+                      (floor?.transport !== transport || event.revision >= floor.value);
+                    if (acceptedHello) get.set(revision, observation);
+                    get.set(notice, observation);
+                    return acceptedHello;
+                  },
+                ),
+                Stream.map((event) => ({ transport, event })),
               );
         })
         .pipe(Atom.setIdleTTL(0));
-      return { hello, revision, transportAtom };
+      return { hello, notice, revision, transportAtom };
     });
   });
 
   function queryFamily<
     Input extends OperationsSummaryInput,
-    A extends OperationsSummary | OperationsViewResult,
+    A extends OperationsSummary | OperationsViewData,
   >(
     parse: (key: string) => Target<Input>,
+    budget: number,
     execute: (
       target: Target<Input>,
       transport: T,
-    ) => Effect.Effect<A, ReadError, R | AtomRegistry.AtomRegistry>,
+      account: (
+        reply: OperationsSummary | OperationsViewResult,
+        first: boolean,
+      ) => Effect.Effect<void, OperationsReadError>,
+      previous: { data: A | null; sameTransport: boolean },
+      loaded: ReadonlyMap<OperationsList, number>,
+      more: OperationsList | null,
+    ) => Effect.Effect<
+      { data: A; counts?: ReadonlyMap<OperationsList, number> },
+      ReadError | OperationsReadError,
+      R | AtomRegistry.AtomRegistry
+    >,
+    canLoad?: (data: A | null, list: OperationsList) => boolean,
   ) {
+    type Snapshot = PagedState<A> & { readonly transport: T | null };
     return Atom.family((key: string) => {
       const target = parse(key);
       const binding = bindings(target.environmentId);
       const scopeForIdentity = scopes(summaryKey(target));
       const refresh = Atom.make(() => ({})).pipe(Atom.setIdleTTL(0));
+      const load = Atom.make<{ list: OperationsList } | null>(null).pipe(Atom.setIdleTTL(0));
       const cache = Atom.family((identity: Identity) => {
         const scope = scopeForIdentity(identity);
         return runtime
-          .atom<OperationsQueryState<A> & { readonly transport: T | null }, never>((get) =>
+          .atom<Snapshot, never>((get) =>
             Effect.gen(function* () {
               const queue = yield* Queue.sliding<void>(1);
               let manual = false;
+              let automatic = false;
               let recovery = false;
               let active = true;
-              let lastStart = -Infinity;
-              let snapshot: OperationsQueryState<A> & { readonly transport: T | null } = {
-                ...EMPTY,
-                status: "loading",
-                transport: null,
+              let cancel: Deferred.Deferred<never, OperationsReadError> | undefined;
+              let nextAutomatic = -Infinity;
+              let update: { transport: T; value: number } | null = null;
+              const pending = new Set<OperationsList>();
+              let loaded: ReadonlyMap<OperationsList, number> = new Map();
+              let snapshot: Snapshot = { ...EMPTY, status: "loading", transport: null };
+              const wake = () => Queue.offerUnsafe(queue, undefined);
+              const publish = (value: typeof snapshot) => {
+                snapshot = value;
+                get.setSelf(AsyncResult.success(value));
               };
               get.mount(scope.revision);
               get.mount(scope.hello);
               get.subscribe(
                 scope.transportAtom,
                 (transport) => {
+                  if (cancel) Deferred.doneUnsafe(cancel, Effect.fail(DISCONNECTED));
+                  if (pending.size > 0) {
+                    pending.clear();
+                    publish({ ...snapshot, status: "error", error: DISCONNECTED, loadingMore: [] });
+                  }
                   if (transport !== null) {
+                    automatic = true;
                     recovery = false;
-                    Queue.offerUnsafe(queue, undefined);
+                    wake();
                   }
                 },
                 { immediate: true },
               );
+              get.subscribe(scope.notice, (notice) => {
+                if (notice === null || notice.transport !== get.once(scope.transportAtom)) return;
+                if (update?.transport === notice.transport && update.value >= notice.value) return;
+                update = notice;
+                recovery = false;
+                wake();
+              });
               get.subscribe(refresh, () => {
                 manual = true;
                 recovery = false;
-                Queue.offerUnsafe(queue, undefined);
+                wake();
+              });
+              get.subscribe(load, (request) => {
+                if (
+                  !request ||
+                  pending.has(request.list) ||
+                  !canLoad?.(snapshot.data, request.list)
+                )
+                  return;
+                const transport = get.once(scope.transportAtom);
+                if (transport === null) {
+                  publish({ ...snapshot, status: "error", error: DISCONNECTED });
+                  return;
+                }
+                pending.add(request.list);
+                publish({ ...snapshot, loadingMore: [...pending] });
+                wake();
               });
               get.addFinalizer(() => {
                 active = false;
               });
 
-              const publish = (value: typeof snapshot) => {
-                snapshot = value;
-                get.setSelf(AsyncResult.success(value));
-              };
               const fetch = Effect.gen(function* () {
                 yield* Queue.take(queue);
-                let remaining =
-                  lastStart + AUTOMATIC_INTERVAL_MS - (yield* Clock.currentTimeMillis);
-                while (!manual && remaining > 0) {
+                let remaining = nextAutomatic - (yield* Clock.currentTimeMillis);
+                while (!manual && pending.size === 0 && remaining > 0) {
                   yield* Queue.take(queue).pipe(Effect.timeoutOption(remaining));
-                  remaining = lastStart + AUTOMATIC_INTERVAL_MS - (yield* Clock.currentTimeMillis);
+                  remaining = nextAutomatic - (yield* Clock.currentTimeMillis);
                 }
-                yield* Queue.clear(queue);
-                manual = false;
                 const transport = get.once(scope.transportAtom);
+                const more = pending.values().next().value ?? null;
+                const shown =
+                  snapshot.transport === transport ? (snapshot.data?.revision ?? -1) : -1;
+                const refreshNeeded =
+                  automatic || (update?.transport === transport && update.value > shown);
+                if (!manual && more === null && !refreshNeeded) return;
                 if (!active || transport === null) return;
-                lastStart = yield* Clock.currentTimeMillis;
-                const result = yield* Effect.exit(execute(target, transport));
-                if (!active || get.once(scope.transportAtom) !== transport) return;
-                if (result._tag === "Failure") {
-                  if (!Cause.hasInterruptsOnly(result.cause)) {
+                if (more === null) {
+                  manual = false;
+                  automatic = false;
+                  update = null;
+                }
+                const start = yield* Clock.currentTimeMillis;
+                let bytes = 0;
+                const account = (reply: OperationsSummary | OperationsViewResult, first: boolean) =>
+                  Effect.suspend(() => {
+                    bytes += replyBytes(reply);
+                    if (!active || get.once(scope.transportAtom) !== transport)
+                      return Effect.fail(DISCONNECTED);
+                    if (first) {
+                      const floor = get.once(scope.revision);
+                      if (floor?.transport === transport && reply.revision < floor.value)
+                        return Effect.fail(STALE_REVISION);
+                      get.set(scope.revision, { transport, value: reply.revision });
+                    }
+                    return Effect.void;
+                  });
+                const cancelled = yield* Deferred.make<never, OperationsReadError>();
+                cancel = cancelled;
+                const result = yield* Effect.exit(
+                  execute(
+                    target,
+                    transport,
+                    account,
+                    {
+                      data: snapshot.data,
+                      sameTransport: snapshot.transport === transport,
+                    },
+                    loaded,
+                    more,
+                  ).pipe(Effect.raceFirst(Deferred.await(cancelled))),
+                );
+                cancel = undefined;
+                nextAutomatic = Math.max(
+                  nextAutomatic,
+                  start + Math.max(AUTOMATIC_INTERVAL_MS, Math.ceil((bytes * 60_000) / budget)),
+                );
+                if (!active) return;
+                if (
+                  get.once(scope.transportAtom) !== transport ||
+                  Deferred.isDoneUnsafe(cancelled)
+                ) {
+                  if (!Deferred.isDoneUnsafe(cancelled) && more !== null && pending.delete(more))
                     publish({
                       ...snapshot,
                       status: "error",
-                      error: Cause.squash(result.cause),
-                      transport,
+                      error: DISCONNECTED,
+                      loadingMore: [...pending],
                     });
-                  }
                   return;
                 }
-                const data = result.value;
-                const floor = get.once(scope.revision);
-                if (floor?.transport === transport && data.revision < floor.value) {
-                  if (!recovery) {
+                if (more !== null) pending.delete(more);
+                if (pending.size > 0 || manual || automatic || update !== null) wake();
+                const loadingMore = [...pending];
+                const error = result._tag === "Failure" ? Cause.squash(result.cause) : null;
+                if (result._tag === "Failure") {
+                  if (error === STALE_REVISION && more === null && !recovery) {
                     recovery = true;
-                    Queue.offerUnsafe(queue, undefined);
-                  } else {
-                    publish({
-                      ...snapshot,
-                      status: "error",
-                      error: new Error("stale_revision"),
-                      transport,
-                    });
+                    automatic = true;
+                    wake();
+                  } else if (more !== null || !Cause.hasInterruptsOnly(result.cause)) {
+                    publish({ ...snapshot, status: "error", error, transport, loadingMore });
                   }
                   return;
                 }
                 recovery = false;
-                get.set(scope.revision, { transport, value: data.revision });
+                loaded = result.value.counts ?? loaded;
                 publish({
                   status: "ready",
-                  data,
+                  data: result.value.data,
                   lastSuccessAt: yield* Clock.currentTimeMillis,
                   error: null,
                   transport,
+                  loadingMore,
                 });
               });
               return yield* Effect.forever(fetch);
@@ -286,33 +416,69 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
           .pipe(Atom.setIdleTTL(0));
       });
 
-      return Atom.readable(
-        (get): OperationsQueryState<A> => {
+      return Atom.writable(
+        (get): PagedState<A> => {
           const current = get(binding);
-          if (current.identity === null) {
-            return { ...EMPTY, status: current.status === "ready" ? "loading" : current.status };
-          }
+          if (current.identity === null) return { ...EMPTY, status: current.status };
           const snapshot = AsyncResult.getOrElse(get(cache(current.identity)), () => null);
-          const { data, lastSuccessAt, error } = snapshot ?? EMPTY;
+          const { data, lastSuccessAt, error, loadingMore } = snapshot ?? EMPTY;
           const status =
             current.status !== "ready"
               ? current.status
               : snapshot !== null && snapshot.transport === current.transport
                 ? snapshot.status
                 : "loading";
-          return { status, data, lastSuccessAt, error };
+          return { status, data, lastSuccessAt, error, loadingMore };
         },
+        (ctx, list: OperationsList) => ctx.set(load, { list }),
         (invalidate) => invalidate(refresh),
       ).pipe(Atom.setIdleTTL(0));
     });
   }
 
-  const summaries = queryFamily(summaryTarget, reads.getSummary);
-  const views = queryFamily((key) => {
-    const [summary, view] = JSON.parse(key) as [string, OperationsViewInput["view"]];
-    const target = summaryTarget(summary);
-    return { ...target, input: { ...target.input, view } };
-  }, reads.getView);
+  const summaries = queryFamily(
+    summaryTarget,
+    SUMMARY_BYTES_PER_MINUTE,
+    (target, transport, account) =>
+      reads.getSummary(target, transport).pipe(
+        Effect.tap((reply) => account(reply, true)),
+        Effect.map((data) => ({ data })),
+      ),
+  );
+  const views = queryFamily<OperationsViewTarget["input"], OperationsViewData>(
+    (key): OperationsViewTarget => {
+      const [summary, view] = JSON.parse(key) as [string, OperationsViewInput["view"]];
+      const target = summaryTarget(summary);
+      return { ...target, input: { ...target.input, view } };
+    },
+    VIEW_BYTES_PER_MINUTE,
+    (target, transport, account, previous, loaded, more) =>
+      readOperationsPages<ReadError | OperationsReadError, R | AtomRegistry.AtomRegistry>(
+        (cursor) =>
+          reads
+            .getView(
+              {
+                ...target,
+                input: cursor === undefined ? target.input : { ...target.input, cursor },
+              },
+              transport,
+            )
+            .pipe(
+              Effect.tap((reply) =>
+                account(reply, cursor === undefined && reply._tag !== "cursorMismatch"),
+              ),
+            ),
+        loaded,
+        previous.data && more
+          ? {
+              data: previous.data,
+              list: more,
+              restart: !previous.sameTransport,
+            }
+          : null,
+      ),
+    operationsHasMore,
+  );
 
   const hellos = Atom.family((key: string) => {
     const target = summaryTarget(key);
@@ -321,13 +487,19 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
       const current = get(bindings(target.environmentId));
       if (current.identity === null || current.transport === null) return null;
       const hello = get(scopeForIdentity(current.identity).hello);
-      return hello.waiting || hello._tag !== "Success" ? null : hello.value;
+      return hello._tag === "Success" && hello.value.transport === current.transport
+        ? hello.value.event
+        : null;
     }).pipe(Atom.setIdleTTL(0));
   });
 
   return {
-    operationsSummary: (target: Target<OperationsSummaryInput>) => summaries(summaryKey(target)),
-    operationsView: (target: Target<OperationsViewInput>) =>
+    operationsSummary: (
+      target: Target<OperationsSummaryInput>,
+    ): Atom.Atom<OperationsQueryState<OperationsSummary>> => summaries(summaryKey(target)),
+    operationsView: (
+      target: OperationsViewTarget,
+    ): Atom.Writable<OperationsViewState, OperationsList> =>
       views(JSON.stringify([summaryKey(target), target.input.view])),
     operationsHello: (target: Target<OperationsSummaryInput>) => hellos(summaryKey(target)),
   };
@@ -432,7 +604,7 @@ export function createOperationsDashboardAtoms<R, E>(
     access,
     getSummary: read(WS_METHODS.operationsGetSummary),
     getView: read(WS_METHODS.operationsGetView),
-    hello: (target, transport) =>
+    subscribe: (target, transport) =>
       Stream.unwrap(
         Effect.gen(function* () {
           const atoms = yield* AtomRegistry.AtomRegistry;
