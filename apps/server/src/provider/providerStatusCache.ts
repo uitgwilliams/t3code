@@ -3,6 +3,7 @@ import {
   type ServerProvider,
   ServerProvider as ServerProviderSchema,
 } from "@t3tools/contracts";
+import { usageProbeTime } from "@t3tools/provider-core/server/usageLimits";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -141,6 +142,10 @@ export const writeProviderStatusCache = (input: {
   readonly provider: ServerProvider;
 }) => {
   const { updateState: _updateState, ...cacheableProvider } = input.provider;
+  const { usageLimits } = cacheableProvider;
+  // Router freshness uses the last probe, even when a turn has updated a single window.
+  const checkedAt = input.provider.driver === "codex" ? usageProbeTime(input.provider) : undefined;
+  if (usageLimits && checkedAt) cacheableProvider.usageLimits = { ...usageLimits, checkedAt };
   return writeFileStringAtomically({
     filePath: input.filePath,
     contents: `${JSON.stringify(cacheableProvider, null, 2)}\n`,

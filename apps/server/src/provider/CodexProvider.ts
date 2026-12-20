@@ -57,7 +57,7 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import {
   codexRateLimitsFailureMessage,
-  codexRateLimitsToLimits,
+  codexRateLimitsToLimits as convertCodexRateLimits,
   type CodexRateLimitSnapshot,
   type CodexResetCreditsSummary,
 } from "./codexUsageLimits.ts";
@@ -825,8 +825,8 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
         Effect.flatMap((config) => {
           // Only a confirmed native route may probe or publish the login's quota.
           const nativeUsage =
+            config &&
             !input.skipNativeUsage &&
-            config !== undefined &&
             codexRoutesSpendNativeQuota(accountResponse, config.config);
           const readUsage: Effect.Effect<CodexRateLimitsProbe | undefined> = nativeUsage
             ? readCodexRateLimits(client, deadlineMs)
@@ -858,7 +858,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
   return {
     account: accountResponse,
     endpoint: config ? codexCustomEndpoint(config) : undefined,
-    nativeUsage,
+    ...(nativeUsage === undefined ? {} : { nativeUsage }),
     ...(rateLimits ? { rateLimits } : {}),
     version,
     models,
@@ -1012,6 +1012,13 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
   });
 });
 
+function codexRateLimitsToLimits(input: Parameters<typeof convertCodexRateLimits>[0]) {
+  const limits = convertCodexRateLimits(input);
+  return limits.windows.length
+    ? limits
+    : makeUnavailableUsageLimits({ checkedAt: input.checkedAt, reason: "probeFailed" });
+}
+
 export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function* (input: {
   readonly helper: Effect.Success<ReturnType<typeof makeCodexAppServerHelper>>;
   readonly codexSettings: CodexSettings;
@@ -1048,7 +1055,10 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
           { concurrency: 2 },
         );
         if (!accountResponse.account && accountResponse.requiresOpenaiAuth) {
-          return undefined;
+          return {
+            auth: { status: "unauthenticated" as const },
+            usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" }),
+          };
         }
         const email = codexAccountEmail(accountResponse.account);
         const baseAuth = email ? { email } : undefined;
@@ -1346,7 +1356,7 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
       );
   // Sign-in guidance still applies when Codex itself says it needs an OpenAI login.
   const usageLimits =
-    !snapshot.nativeUsage && !accountStatus.message
+    snapshot.nativeUsage === false && !accountStatus.message
       ? makeUnavailableUsageLimits({ checkedAt, reason: "unsupported" })
       : snapshot.rateLimits === undefined || "failure" in snapshot.rateLimits
         ? makeUnavailableUsageLimits({
@@ -1393,8 +1403,8 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   });
 });
 
-// Each check starts a codex app-server whose startup work outlives the probe. Healthy and
-// signed-out instances update from turns, auth watches and explicit refreshes instead.
+// A full check starts a Codex app-server whose startup work can outlive the probe.
+// Healthy and signed-out instances skip the full interval check.
 export const shouldRefreshCodexProviderOnInterval = (snapshot: ServerProvider): boolean =>
   snapshot.auth.status !== "unauthenticated" &&
   (snapshot.status !== "ready" || snapshot.usageLimits?.unavailable?.reason === "probeFailed");

@@ -1,5 +1,5 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
-import { CodexSettings, ProviderDriverKind } from "@t3tools/contracts";
+import { CodexSettings, ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -44,6 +44,8 @@ import {
   shouldRefreshCodexProviderOnInterval,
   withCodexAppServerClient,
 } from "../CodexProvider.ts";
+import { restoredUsage } from "@t3tools/provider-core/server/usageLimits";
+import { readProviderStatusCache } from "../providerStatusCache.ts";
 import { resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
 import {
   watchDirectoryEntry,
@@ -240,6 +242,11 @@ export const CodexDriver: ProviderDriver<
         : config;
     const homeLayout = yield* resolveCodexHomeLayout(homeConfig);
     let login = { changed: Deferred.makeUnsafe<void>(), account: "" };
+    const invalidateLogin = Effect.sync(() => {
+      const previous = login.changed;
+      login = { changed: Deferred.makeUnsafe<void>(), account: "" };
+      Deferred.doneUnsafe(previous, Exit.void);
+    });
     const continuationIdentity = codexContinuationIdentity(homeLayout);
     const stampInstance = withInstanceIdentity({
       instanceId,
@@ -343,11 +350,47 @@ export const CodexDriver: ProviderDriver<
     const codexHelper = yield* makeCodexAppServerHelper().pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
-    const checkUsageLimits = probeCodexUsageLimits({
+    const probeUsageLimits = probeCodexUsageLimits({
       helper: codexHelper,
       codexSettings: effectiveConfig,
       environment: processEnv,
     }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+    let cached = yield* readProviderStatusCache(
+      pathService.join(host.paths.providerStatusCacheDir, `${instanceId}.json`),
+    );
+    if (cached?.instanceId !== instanceId || cached.driver !== DRIVER_KIND) cached = undefined;
+    const restoreUsage = (
+      limits: ServerProvider["usageLimits"],
+      auth?: Partial<ServerProvider["auth"]>,
+    ) => {
+      if (
+        auth?.status === "unauthenticated" ||
+        (auth?.email && cached?.auth.email?.toLowerCase() !== auth.email.toLowerCase()) ||
+        (auth?.workspaceId && cached?.auth.workspaceId !== auth.workspaceId)
+      )
+        cached = undefined;
+      if (!cached?.usageLimits?.windows.length) return limits;
+      if (!limits || limits.unavailable?.reason === "probeFailed")
+        return { ...cached.usageLimits, unavailable: { reason: "probeFailed" as const } };
+      if (limits.unavailable || !auth?.email) return limits;
+      restoredUsage.set(
+        limits.windows,
+        cached.auth.workspaceId === auth.workspaceId ? cached.usageLimits : null,
+      );
+      cached = undefined;
+      return limits;
+    };
+    const checkUsageLimits = Effect.suspend(() => {
+      const checked = login;
+      return probeUsageLimits.pipe(
+        Effect.map((result) => {
+          if (checked !== login) return undefined;
+          return result && "usageLimits" in result
+            ? { ...result, usageLimits: restoreUsage(result.usageLimits, result.auth) }
+            : result;
+        }),
+      );
+    });
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CodexSettings>>({
       resolveMaintenance,
@@ -369,9 +412,20 @@ export const CodexDriver: ProviderDriver<
         if (checked === login && email && workspaceId) {
           login.account = `${email}\0${workspaceId}`;
         }
-        return provider;
+        if (checked !== login || !provider.enabled) return provider;
+        const usageLimits = restoreUsage(provider.usageLimits, provider.auth);
+        const auth =
+          cached && usageLimits && usageLimits.windows === cached.usageLimits?.windows
+            ? { ...cached.auth, ...provider.auth }
+            : provider.auth;
+        return { ...provider, auth, usageLimits };
       }),
       checkUsageLimits,
+      headlessUsageRefresh: {
+        interval: "10 minutes",
+        shouldRefresh: (snapshot) => snapshot.usageLimits?.unavailable?.reason !== "unsupported",
+        checkUsageLimits,
+      },
       awaitEnrichmentOnRefresh: true,
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
@@ -407,7 +461,8 @@ export const CodexDriver: ProviderDriver<
         launchArgs: resolveCodexLaunchArgs(effectiveConfig.launchArgs, processEnv),
         environment: processEnv,
       },
-      onChanged: codexHelper.invalidateAll.pipe(
+      onChanged: invalidateLogin.pipe(
+        Effect.andThen(codexHelper.invalidateAll),
         Effect.andThen(snapshot.refresh),
         Effect.ignoreCause({ log: true }),
       ),
@@ -534,13 +589,7 @@ export const CodexDriver: ProviderDriver<
     if (effectiveConfig.enabled) {
       yield* homeChanges.pipe(
         // A running app-server can keep using the previous login after auth.json changes.
-        Stream.tap(() =>
-          Effect.sync(() => {
-            const previous = login.changed;
-            login = { changed: Deferred.makeUnsafe<void>(), account: "" };
-            Deferred.doneUnsafe(previous, Exit.void);
-          }),
-        ),
+        Stream.tap(() => invalidateLogin),
         Stream.debounce(Duration.millis(250)),
         Stream.runForEach(() =>
           codexHelper.invalidateAll.pipe(

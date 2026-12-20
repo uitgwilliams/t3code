@@ -57,6 +57,8 @@ const probes = new WeakMap<
   ServerProviderUsageLimits["windows"],
   ServerProviderUsageLimits | null
 >();
+type UsageWindows = ServerProviderUsageLimits["windows"];
+export const restoredUsage = new WeakMap<UsageWindows, ServerProviderUsageLimits | null>();
 const updateTimes = new WeakMap<ServerProviderUsageWindow, string>();
 // A usage or health check can omit the workspace id. Its windows are fresh, but
 // the retained id still dates from the last probe that supplied it.
@@ -161,12 +163,41 @@ function usageWindowEquals(a: ServerProviderUsageWindow, b: ServerProviderUsageW
   );
 }
 
+const missingByProbe = new WeakMap<ServerProviderUsageLimits["windows"], ReadonlyArray<string>>();
+
 export function resolveUsageLimitsAfterProbe(input: {
   readonly published: ServerProviderUsageLimits | undefined;
   readonly probed: ServerProviderUsageLimits | undefined;
   readonly retainedWorkspace?: ServerProvider | undefined;
+  readonly requireCompleteWindows?: boolean;
 }): ServerProviderUsageLimits | undefined {
-  const { published, probed, retainedWorkspace } = input;
+  const { probed, retainedWorkspace } = input;
+  const cached = probed && restoredUsage.get(probed.windows);
+  if (cached === null) return probed;
+  const published = input.published ?? cached;
+  const previous = published && probes.get(published.windows);
+  let missing: ReadonlyArray<string> = [];
+  if (input.requireCompleteWindows && published) {
+    if (!probed && published.unavailable?.reason !== "unsupported")
+      return { ...published, unavailable: { reason: "probeFailed" } };
+    if (
+      probed?.unavailable?.reason === "probeFailed" &&
+      published.unavailable?.reason !== "unsupported"
+    )
+      return published;
+    if (probed && !probed.unavailable) {
+      const key = (previous ?? published).windows;
+      if (cached) restoredUsage.set(key, cached);
+      restoredUsage.delete(probed.windows);
+      const known = [...published.windows, ...(restoredUsage.get(key)?.windows ?? [])];
+      const seen = new Set(probed.windows.map(({ id }) => id));
+      missing = known.map(({ id }) => id).filter((id) => !seen.has(id));
+      const prior = missingByProbe.get(key);
+      missingByProbe.set(key, missing);
+      if (missing.some((id) => !prior?.includes(id))) return published;
+      restoredUsage.delete(key);
+    }
+  }
   if (probed && retainedWorkspace?.auth.workspaceId) {
     retainedWorkspaceTime.set(
       probed.windows,
@@ -174,7 +205,6 @@ export function resolveUsageLimitsAfterProbe(input: {
     );
   }
   if (!published) return probed;
-  const previous = probes.get(published.windows);
   if (
     published.unavailable &&
     (published.unavailable.reason !== "probeFailed" || previous === undefined)
@@ -194,7 +224,8 @@ export function resolveUsageLimitsAfterProbe(input: {
     ) {
       const merged = new Map(probed.windows.map((window) => [window.id, window]));
       for (const window of published.windows) {
-        if ((updateTimes.get(window) ?? "") > probed.checkedAt) merged.set(window.id, window);
+        if (!missing.includes(window.id) && (updateTimes.get(window) ?? "") > probed.checkedAt)
+          merged.set(window.id, window);
       }
       const windows = sortWindows(merged.values());
       probes.set(windows, probed);

@@ -5,6 +5,8 @@ import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -20,7 +22,9 @@ import {
   codexCustomEndpoint,
   codexRoutesSpendNativeQuota,
   codexSupportedRuntimeModes,
+  makeCodexAppServerHelper,
   makeCodexSkillsProbe,
+  probeCodexUsageLimits,
   mapCodexModelCapabilities,
 } from "./CodexProvider.ts";
 
@@ -39,12 +43,20 @@ function makeFakeCodexAppServers() {
     polled: Deferred.makeUnsafe<void>(),
     holdAccount: false,
     accountRequested: Deferred.makeUnsafe<void>(),
+    signedIn: false,
+    holdConfig: false,
+    configRequested: Deferred.makeUnsafe<void>(),
+    holdSpawn: false,
+    spawnRequested: Deferred.makeUnsafe<void>(),
+    spawnCancelled: Deferred.makeUnsafe<void>(),
+    failSpawn: false,
   };
   const spawner = ChildProcessSpawner.make((command) =>
     Effect.gen(function* () {
-      if (command._tag === "StandardCommand" && command.command === "pgrep") {
-        yield* Deferred.succeed(startupWork.polled, undefined);
-        const code = ChildProcessSpawner.ExitCode(startupWork.busy ? 0 : 1);
+      const versionCheck = command._tag === "StandardCommand" && command.args.includes("--version");
+      if (versionCheck || (command._tag === "StandardCommand" && command.command === "pgrep")) {
+        if (!versionCheck) yield* Deferred.succeed(startupWork.polled, undefined);
+        const code = ChildProcessSpawner.ExitCode(versionCheck || startupWork.busy ? 0 : 1);
         return ChildProcessSpawner.makeHandle({
           pid: ChildProcessSpawner.ProcessId(1),
           exitCode: Effect.succeed(code),
@@ -53,12 +65,29 @@ function makeFakeCodexAppServers() {
           kill: () => Effect.void,
           unref: Effect.succeed(Effect.void),
           stdin: Sink.drain,
-          stdout: startupWork.busy ? Stream.make(new TextEncoder().encode("1\n")) : Stream.empty,
+          stdout: versionCheck
+            ? Stream.make(new TextEncoder().encode("codex-cli 0.156.1\n"))
+            : startupWork.busy
+              ? Stream.make(new TextEncoder().encode("1\n"))
+              : Stream.empty,
           stderr: Stream.empty,
           all: Stream.empty,
           getInputFd: () => Sink.drain,
           getOutputFd: () => Stream.empty,
         });
+      }
+      if (startupWork.failSpawn) {
+        return yield* PlatformError.badArgument({
+          module: "ChildProcessSpawner",
+          method: "spawn",
+          description: "fixture spawn failure",
+        });
+      }
+      if (startupWork.holdSpawn) {
+        yield* Deferred.succeed(startupWork.spawnRequested, undefined);
+        return yield* Effect.never.pipe(
+          Effect.ensuring(Deferred.succeed(startupWork.spawnCancelled, undefined)),
+        );
       }
       const output = yield* Queue.unbounded<Uint8Array, Cause.Done>();
       const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
@@ -106,7 +135,22 @@ function makeFakeCodexAppServers() {
               if (frame.method === "account/read") {
                 return startupWork.holdAccount
                   ? Deferred.succeed(startupWork.accountRequested, undefined)
-                  : respond(frame.id, { account: null, requiresOpenaiAuth: true });
+                  : respond(frame.id, {
+                      account: startupWork.signedIn
+                        ? { type: "chatgpt", email: "fixture@example.test", planType: "pro" }
+                        : null,
+                      requiresOpenaiAuth: true,
+                    });
+              }
+              if (frame.method === "config/read") {
+                return startupWork.holdConfig
+                  ? Deferred.succeed(startupWork.configRequested, undefined)
+                  : respond(frame.id, { config: {}, origins: {} });
+              }
+              if (frame.method === "account/rateLimits/read") {
+                return respond(frame.id, {
+                  rateLimits: { primary: { usedPercent: 20 }, secondary: { usedPercent: 40 } },
+                });
               }
               helper.requests.push(frame.params);
               return respond(frame.id, {
@@ -209,6 +253,55 @@ it.effect("closing the provider stops a probed Codex during or after the probe",
     yield* Scope.close(duringProbe, Exit.void);
     assert.strictEqual(helpers[1]!.closed, true);
   }).pipe(Effect.provide(NodeServices.layer), Effect.provideService(HostProcess.Platform, "linux")),
+);
+
+it.effect.each(["spawn error", "config timeout", "hung spawn"] as const)(
+  "bounds and reports a Codex usage helper failure (%s)",
+  (failure) =>
+    Effect.gen(function* () {
+      const { helpers, spawner, startupWork } = makeFakeCodexAppServers();
+      const helper = yield* makeCodexAppServerHelper().pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+      const probe = probeCodexUsageLimits({
+        helper,
+        codexSettings: { ...defaultCodexSettings, binaryPath: "/fixture/no-real-codex" },
+        environment: {},
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+      startupWork.signedIn = true;
+      startupWork.failSpawn = failure === "spawn error";
+      startupWork.holdConfig = failure === "config timeout";
+      startupWork.holdSpawn = failure === "hung spawn";
+      const pending = yield* Effect.forkChild(probe, { startImmediately: true });
+      if (failure === "hung spawn") {
+        yield* Deferred.await(startupWork.spawnRequested);
+        yield* TestClock.adjust("20 seconds");
+      } else if (failure === "config timeout") {
+        yield* Deferred.await(startupWork.configRequested);
+        yield* TestClock.adjust("3 seconds");
+      }
+      if (failure !== "spawn error") assert.isDefined(pending.pollUnsafe());
+      const failed = yield* Fiber.join(pending);
+      const limits = failed && "usageLimits" in failed ? failed.usageLimits : failed;
+      assert.strictEqual(limits?.unavailable?.reason, "probeFailed");
+      assert.deepStrictEqual(limits?.windows, []);
+
+      if (failure === "hung spawn") {
+        startupWork.holdSpawn = false;
+        assert.isTrue(yield* Deferred.isDone(startupWork.spawnCancelled));
+        const recovered = yield* probe;
+        assert.strictEqual(helpers.length, 1);
+        assert.deepStrictEqual(
+          recovered && "usageLimits" in recovered
+            ? recovered.usageLimits.windows.map(({ usedPercent }) => usedPercent)
+            : recovered,
+          [20, 40],
+        );
+      }
+    }).pipe(
+      Effect.provide(NodeServices.layer),
+      Effect.provideService(HostProcess.Platform, "linux"),
+    ),
 );
 
 it("maps current Codex model capability fields", () => {
