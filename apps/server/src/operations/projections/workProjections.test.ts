@@ -69,10 +69,13 @@ function link(
 }
 
 it("F1 F2 F10 rolls up member threads, preserves shared PR cards and ranks the failing base", () => {
+  const completed = [
+    { runId: RunId.make("done"), status: "completed", createdAt: updatedAt },
+  ] as const;
   const board = kanbanProjection({
     threads: [
-      thread("w1"),
-      thread("w2"),
+      thread("w1", { runs: completed }),
+      thread("w2", { runs: completed }),
       thread("stack"),
       thread("empty"),
       thread("archive", { archivedAt: updatedAt }),
@@ -118,6 +121,8 @@ it("F1 F2 F10 rolls up member threads, preserves shared PR cards and ranks the f
       linkedPrCount: 2,
     },
   ]);
+  expect(board.page("pending").totalCount).toBe(2);
+  expect(board.page("reviewing").totalCount).toBe(0);
   expect(board.projects).toMatchObject([
     {
       projectId: "owner",
@@ -177,14 +182,30 @@ it("F3 F4 F5 shares blocker reasons and projects active and runless workers", ()
     workerThreadId: running.threadId,
     paths: ["path"],
   });
-  const drift = claim("p3", { taskId: "drift", status: "needs-input" });
+  const failedClaim = claim("failed", {
+    taskId: "failed",
+    status: "running",
+    workerThreadId: failed.threadId,
+  });
+  const driftWorker = thread("drift-worker", { runs: running.runs });
+  const drift = claim("p3", {
+    taskId: "drift",
+    status: "needs-input",
+    workerThreadId: driftWorker.threadId,
+  });
   const nativeClaim = claim("native", { taskId: "native", workerThreadId: native.threadId });
-  const input = { threads: [running, native, failed], linkedPrs: [], cutoff };
+  const input = { threads: [running, native, failed, driftWorker], linkedPrs: [], cutoff };
   const board = kanbanProjection({
     ...input,
-    board: { claims: [old, active, drift, nativeClaim], stale: [old] },
+    board: { claims: [old, active, drift, nativeClaim, failedClaim], stale: [old] },
   });
   expect(board.page("running").items.map(({ pickId }) => pickId)).toEqual(["native", "p2"]);
+  expect(board.page("blocked").items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ pickId: "failed", blockerCode: "failed_or_interrupted_run" }),
+      expect.objectContaining({ pickId: "p3", blockerCode: "lead_sync_drift" }),
+    ]),
+  );
   const expected = [
     "stale_claim_parallel_unreleased",
     "failed_or_interrupted_run",
@@ -204,6 +225,11 @@ it("F3 F4 F5 shares blocker reasons and projects active and runless workers", ()
   expect(workersProjection(board, now)).toEqual(
     expect.arrayContaining([
       expect.objectContaining({
+        threadId: "drift-worker",
+        activeRunId: "running",
+        status: "running",
+      }),
+      expect.objectContaining({
         threadId: "worker",
         parentThreadId: "parent",
         activeRunId: "running",
@@ -219,14 +245,20 @@ it("F3 F4 F5 shares blocker reasons and projects active and runless workers", ()
       }),
     ]),
   );
-  const settled = kanbanProjection({
-    ...input,
-    board: { claims: [{ ...old, status: "released" }, active], stale: [] },
-  });
-  expect(settled.page("completed").totalCount).toBe(0);
-  expect(blockersProjection(settled).map((row) => row.reasonCode)).toEqual([
-    "failed_or_interrupted_run",
-  ]);
+  for (const status of ["running", "done"]) {
+    const settled = kanbanProjection({
+      ...input,
+      board: {
+        claims: [{ ...old, status: "released" }, active, { ...drift, status }, failedClaim],
+        stale: [],
+      },
+    });
+    expect(settled.page("completed").totalCount).toBe(0);
+    expect(settled.page("running").items.map(({ pickId }) => pickId)).toContain("p2");
+    expect(blockersProjection(settled).map((row) => row.reasonCode)).toEqual([
+      "failed_or_interrupted_run",
+    ]);
+  }
 });
 
 const earlier = "2026-12-17T00:00:00Z";

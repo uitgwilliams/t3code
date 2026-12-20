@@ -48,9 +48,10 @@ type ThreadRow = Pick<
   readonly isProjectLead: 0 | 1 | null;
   readonly currentRunId: RunId | null;
   readonly settled: 0 | 1;
+  readonly independentlySelected: 0 | 1;
+  readonly bound: 0 | 1;
 };
 type LinkRow = Pick<Link, "host" | "repository" | "number" | "url" | "source"> & {
-  readonly selected: 0 | 1;
   readonly threadId: ThreadId;
   readonly state: NonNullable<Link["snapshot"]>["state"] | null;
   readonly title: string | null;
@@ -60,6 +61,14 @@ type LinkRow = Pick<Link, "host" | "repository" | "number" | "url" | "source"> &
   readonly reviewDecision: NonNullable<Link["snapshot"]>["reviewDecision"];
   readonly headSha: NonNullable<Link["watch"]>["headSha"] | null;
 };
+
+function linkSnapshotTime(row: LinkRow) {
+  const time =
+    row.state === null || row.title === null || row.isDraft === null
+      ? Number.NaN
+      : Date.parse(row.syncedAt ?? "");
+  return Number.isFinite(time) ? time : Number.NEGATIVE_INFINITY;
+}
 
 const threadLimit = 8_192;
 const rowLimit = 32_768;
@@ -152,7 +161,7 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
             ? sql``
             : sql`AND t.project_id IN (SELECT value FROM json_each(${encodeJson(input.projectIds)}))`
         })
-    )
+    ), candidates AS (
     SELECT t.thread_id AS threadId, t.project_id AS projectId, substr(t.title, 1, 160) AS title,
       coalesce(t.provider_instance_id, t.default_provider) AS instanceId, pt.driver,
       t.updated_at AS updatedAt, t.archived_at AS archivedAt,
@@ -170,13 +179,8 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
       ) AS effort,
       json_extract(t.payload_json, '$.branch') AS branch,
       json_extract(t.payload_json, '$.lineage.parentThreadId') AS parentThreadId,
-      p.lead_thread_id = f.thread_id AS isProjectLead
-    FROM facts f JOIN orchestration_v2_projection_threads t USING (thread_id)
-    LEFT JOIN projection_projects p ON p.project_id = t.project_id
-    LEFT JOIN orchestration_v2_projection_runs current ON current.run_id = f.current_run_id
-    LEFT JOIN orchestration_v2_projection_provider_threads pt
-      ON pt.provider_thread_id = coalesce(current.provider_thread_id, t.active_provider_thread_id)
-    WHERE f.bound OR f.updated_at >= ${cutoff} OR f.settled_at >= ${cutoff}
+      p.lead_thread_id = f.thread_id AS isProjectLead, f.bound,
+      (f.deleted_at IS NULL AND (f.updated_at >= ${cutoff} OR f.settled_at >= ${cutoff}
       OR (f.archived_at IS NULL AND (
         f.runless_status IN ('pending', 'running', 'waiting') OR
         current.status IN ('queued', 'preparing', 'starting', 'running', 'waiting') OR
@@ -195,8 +199,15 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
                 WHERE q.thread_id = f.thread_id AND q.status = 'pending') OR
         EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i
                 WHERE i.thread_id = f.thread_id AND i.type = 'link_request' AND ${waiting})
-      ))
-    ORDER BY f.bound DESC, f.updated_at DESC, f.thread_id ASC
+      )))) IS TRUE AS independentlySelected
+    FROM facts f JOIN orchestration_v2_projection_threads t USING (thread_id)
+    LEFT JOIN projection_projects p ON p.project_id = t.project_id
+    LEFT JOIN orchestration_v2_projection_runs current ON current.run_id = f.current_run_id
+    LEFT JOIN orchestration_v2_projection_provider_threads pt
+      ON pt.provider_thread_id = coalesce(current.provider_thread_id, t.active_provider_thread_id)
+    )
+    SELECT * FROM candidates WHERE bound OR independentlySelected
+    ORDER BY bound DESC, updatedAt DESC, threadId ASC
     LIMIT ${threadLimit + 1}
   `;
 
@@ -268,23 +279,9 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
     LIMIT ${rowLimit + 1}
   `;
     const claimedKeys = new Set(input.claims.map(claimPullRequestKey).filter((key) => key != null));
-    const inSelection = sql`t.thread_id IN (SELECT thread_id FROM selected)`;
-    const linkKey = sql`json_array(lower(json_extract(pr.value, '$.host')),
-      lower(json_extract(pr.value, '$.repository')), json_extract(pr.value, '$.number'))`;
-    // SQLite folds ASCII only. Keep non-ASCII candidates by number for the shared key check below.
-    const nonAscii = sql`length(${linkKey}) <> length(CAST(${linkKey} AS BLOB))`;
-    const links = yield* sql<LinkRow>`
-    WITH selected AS MATERIALIZED (${selectedThreads}), claimed AS MATERIALIZED (
-      SELECT value AS key FROM json_each(${encodeJson([...claimedKeys])})
-    ), linking_threads AS (
-      SELECT thread_id FROM selected
-      UNION
-      SELECT thread_id FROM orchestration_v2_projection_threads
-      WHERE EXISTS (SELECT 1 FROM claimed) AND deleted_at IS NULL
-        AND (CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.pullRequests[0]') END) IS NOT NULL
-    )
-    SELECT t.thread_id AS threadId, ${inSelection} AS selected, json_extract(pr.value, '$.host') AS host,
-      json_extract(pr.value, '$.repository') AS repository, json_extract(pr.value, '$.number') AS number,
+    const identity = sql`json_extract(pr.value, '$.host') AS host,
+      json_extract(pr.value, '$.repository') AS repository, json_extract(pr.value, '$.number') AS number`;
+    const details = sql`
       json_extract(pr.value, '$.url') AS url, json_extract(pr.value, '$.source') AS source,
       json_extract(pr.value, '$.snapshot.state') AS state,
       substr(json_extract(pr.value, '$.snapshot.title'), 1, 160) AS title,
@@ -293,16 +290,66 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
       json_extract(pr.value, '$.snapshot.checksState') AS checksState,
       json_extract(pr.value, '$.snapshot.reviewDecision') AS reviewDecision,
       json_extract(pr.value, '$.watch.headSha') AS headSha
-    FROM linking_threads CROSS JOIN orchestration_v2_projection_threads t USING (thread_id)
+    `;
+    const links = yield* sql<LinkRow>`
+    WITH selected AS MATERIALIZED (${selectedThreads})
+    SELECT t.thread_id AS threadId, ${identity}, ${details}
+    FROM selected CROSS JOIN orchestration_v2_projection_threads t USING (thread_id)
     CROSS JOIN json_each(t.payload_json, '$.pullRequests') pr
     WHERE t.deleted_at IS NULL AND json_extract(pr.value, '$.source') IS NOT 'stack-dismissed'
-      AND (${inSelection} OR ${linkKey} IN (SELECT key FROM claimed) OR
-        (${nonAscii} AND json_extract(pr.value, '$.number') IN (
-          SELECT json_extract(key, '$[2]') FROM claimed
-        )))
     ORDER BY t.thread_id, pr.key
     LIMIT ${rowLimit + 1}
   `;
+    const wanted = new Set(links.slice(0, rowLimit).map(pullRequestKey));
+    for (const key of claimedKeys) wanted.add(key);
+    const linkKey = sql`json_array(lower(host), lower(repository), number)`;
+    const foreign =
+      wanted.size === 0
+        ? []
+        : yield* sql<LinkRow>`
+    WITH selected AS MATERIALIZED (${selectedThreads}), wanted AS MATERIALIZED (
+      SELECT value AS key FROM json_each(${encodeJson([...wanted].slice(0, rowLimit))})
+    ), wanted_numbers AS MATERIALIZED (
+      SELECT DISTINCT json_extract(key, '$[2]') AS number FROM wanted
+    ), candidates AS (
+      SELECT t.thread_id AS threadId, pr.key AS ordinal, ${identity}, ${details}
+      FROM orchestration_v2_projection_threads t
+      CROSS JOIN json_each(t.payload_json, '$.pullRequests') pr
+      WHERE t.deleted_at IS NULL AND t.thread_id NOT IN (SELECT thread_id FROM selected)
+        AND (CASE WHEN json_valid(t.payload_json) THEN json_type(t.payload_json, '$.pullRequests[0]') END) IS NOT NULL
+        AND json_extract(pr.value, '$.number') IN (SELECT number FROM wanted_numbers)
+        AND json_extract(pr.value, '$.source') IS NOT 'stack-dismissed'
+    ), ranked AS (
+      SELECT *, row_number() OVER (
+        PARTITION BY ${linkKey}
+        ORDER BY CASE WHEN state IS NOT NULL AND title IS NOT NULL AND isDraft IS NOT NULL
+          THEN unixepoch(syncedAt, 'subsec') END DESC, threadId, ordinal
+      ) AS rank
+      FROM candidates
+      WHERE ${linkKey} IN (SELECT key FROM wanted)
+        OR length(${linkKey}) <> length(CAST(${linkKey} AS BLOB))
+    )
+    SELECT threadId, host, repository, number, url, source, state, title, isDraft,
+      syncedAt, checksState, reviewDecision, headSha
+    FROM ranked WHERE rank = 1
+    LIMIT ${rowLimit + 1}
+  `;
+    // SQLite folds ASCII only. Merge its Unicode candidates with the same key used by the projections.
+    const foreignByKey = new Map<string, LinkRow>();
+    for (const row of foreign.slice(0, rowLimit)) {
+      const key = pullRequestKey(row);
+      if (!wanted.has(key)) continue;
+      const previous = foreignByKey.get(key);
+      const observed = linkSnapshotTime(row);
+      const prior = previous ? linkSnapshotTime(previous) : Number.NEGATIVE_INFINITY;
+      if (
+        !previous ||
+        observed > prior ||
+        (observed === prior && row.threadId < previous.threadId)
+      ) {
+        foreignByKey.set(key, row);
+      }
+    }
 
     const runsByThread = new Map<ThreadId, Run[]>();
     for (const { threadId, ...run } of runs.slice(0, rowLimit)) {
@@ -312,7 +359,10 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
     }
     const coverage =
       foundThreads.length > threadLimit ||
-      [liveRelays ?? [], requests, turnItems, runs, links].some((rows) => rows.length > rowLimit)
+      wanted.size > rowLimit ||
+      [liveRelays ?? [], requests, turnItems, runs, links, foreign].some(
+        (rows) => rows.length > rowLimit,
+      )
         ? "partial"
         : "covered";
     return {
@@ -329,9 +379,11 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
           parentThreadId,
           isProjectLead,
           settled,
+          independentlySelected,
+          bound: _bound,
           currentRunId: _,
           ...row
-        }): Thread => ({
+        }): Thread & { readonly independentlySelected: boolean } => ({
           ...row,
           environmentId,
           owningProjectId: row.projectId,
@@ -342,6 +394,7 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
           ...(parentThreadId !== null && { parentThreadId }),
           isProjectLead: isProjectLead === 1,
           settled: settled === 1,
+          independentlySelected: independentlySelected === 1,
           runs: runsByThread.get(row.threadId) ?? [],
         }),
       ),
@@ -353,34 +406,30 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
         ...row,
         waitsOnUser: row.kind === "link_request",
       })),
-      linkedPrs: links
-        .slice(0, rowLimit)
-        .filter((row) => row.selected || claimedKeys.has(pullRequestKey(row)))
-        .map(
-          ({
-            threadId,
-            selected: _,
-            headSha,
-            state,
-            title,
-            isDraft,
-            syncedAt,
-            checksState,
-            reviewDecision,
-            ...identity
-          }) => ({
-            environmentId,
-            threadId,
-            link: {
-              ...identity,
-              snapshot:
-                state === null || title === null || isDraft === null || syncedAt === null
-                  ? null
-                  : { state, title, isDraft: isDraft === 1, syncedAt, checksState, reviewDecision },
-              ...(headSha !== null && { watch: { headSha } }),
-            } satisfies Link,
-          }),
-        ),
+      linkedPrs: [...links.slice(0, rowLimit), ...foreignByKey.values()].map(
+        ({
+          threadId,
+          headSha,
+          state,
+          title,
+          isDraft,
+          syncedAt,
+          checksState,
+          reviewDecision,
+          ...identity
+        }) => ({
+          environmentId,
+          threadId,
+          link: {
+            ...identity,
+            snapshot:
+              state === null || title === null || isDraft === null || syncedAt === null
+                ? null
+                : { state, title, isDraft: isDraft === 1, syncedAt, checksState, reviewDecision },
+            ...(headSha !== null && { watch: { headSha } }),
+          } satisfies Link,
+        }),
+      ),
     };
   },
   (effect) =>

@@ -53,6 +53,25 @@ const setup = Effect.fn("pendingCards.test.setup")(function* () {
       '2027-01-01T00:00:00Z', ${expires}, ${createdAt})`;
 });
 
+function boardWithDecisions(decisions: Effect.Success<ReturnType<typeof pendingCardsProjection>>) {
+  return kanbanProjection({
+    threads: [
+      {
+        ...thread,
+        environmentId,
+        owningProjectId: projectId,
+        title: "Worker",
+        updatedAt: createdAt,
+        provider: ProviderDriverKind.make("codex"),
+      },
+    ],
+    board: null,
+    linkedPrs: [],
+    cutoff: now,
+    decisions: new Map([[environmentId, decisions]]),
+  });
+}
+
 it.effect.each([
   ["reserved", 1, 0, "pm"],
   ["attached_to_desk", 1, 0, "desk"],
@@ -83,6 +102,10 @@ it.effect.each([
       expect(result.openDecisionCount).toBe(pending);
       expect(result.deliveryIssueCount).toBe(issues);
       expect(result.pending[0]?.destination.threadId ?? null).toBe(destination);
+      if (state === "answer_committed" || state === "dispatched") {
+        expect(result.pending).toEqual([]);
+        expect(boardWithDecisions(result).page("blocked").totalCount).toBe(0);
+      }
     }).pipe(Effect.provide(sqlite)),
 );
 
@@ -135,6 +158,20 @@ it.effect("F7 separates delivery, relay questions and message decisions and reda
     });
     expect(result.openDecisionCount).toBe(3);
     expect(result.deliveryIssueCount).toBe(1);
+    expect(result.deliveryIssues).toMatchObject([{ requestId: "callback" }]);
+    expect(result.pending.map(({ requestId, blocking }) => [requestId, blocking])).toEqual(
+      expect.arrayContaining([
+        ["handoff", true],
+        ["message", false],
+        ["secret", true],
+      ]),
+    );
+    expect(boardWithDecisions(result).page("blocked").items).toMatchObject([
+      { blockerCode: "decision_delivery_issue" },
+    ]);
+    expect(blockersProjection(boardWithDecisions(result))).toMatchObject([
+      { reasonCode: "decision_delivery_issue" },
+    ]);
     expect(result.pending.find((card) => card.kind === "secret_request")).toEqual({
       kind: "secret_request",
       requestId: "secret",
