@@ -153,10 +153,8 @@ const make = Effect.gen(function* () {
   const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
   const selectProjects = selectOverviewProjects(sql);
 
-  const load = Effect.fn("OperationsService.read")(function* (
-    input: OperationsSummaryInput,
-    revision: number,
-  ) {
+  const read = Effect.fn("OperationsService.read")(function* (input: OperationsSummaryInput) {
+    const revision = hub.currentRevision();
     const environmentId = yield* environment.getEnvironmentId;
     const now = yield* Clock.currentTimeMillis;
     const attempt = DateTime.formatIso(DateTime.makeUnsafe(now));
@@ -307,7 +305,6 @@ const make = Effect.gen(function* () {
       members,
       owner,
       sources,
-      boards,
       boardResults,
       boardsCovered: (projectId?: ProjectId) => boardsCovered(registry, boards, projectId),
       claims,
@@ -316,21 +313,7 @@ const make = Effect.gen(function* () {
     };
   });
 
-  const read = (input: OperationsSummaryInput) =>
-    hub.load(
-      JSON.stringify([input.projectId ?? null, input.window === "7d" ? "7d" : "24h"]),
-      (revision) => load(input, revision),
-      (result, now) =>
-        result.data !== null &&
-        result.registry.kind !== "failure" &&
-        [...result.boards].every(
-          ([projectId, board]) =>
-            board?.kind === "current" &&
-            now - Date.parse(board.lastSuccessAt) < (result.focus === projectId ? 60_000 : 180_000),
-        ),
-    );
-
-  type Read = Effect.Success<ReturnType<typeof load>>;
+  type Read = Effect.Success<ReturnType<typeof read>>;
   const summarize = Effect.fn("OperationsService.summarize")(function* (result: Read) {
     const { revision, data, decisions, work, environmentId, focus, registry, sources } = result;
     const rows = yield* selectProjects(focus === undefined ? {} : { projectId: focus }).pipe(

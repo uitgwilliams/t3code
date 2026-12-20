@@ -274,18 +274,13 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
     // SQLite folds ASCII only. Keep non-ASCII candidates by number for the shared key check below.
     const nonAscii = sql`length(${linkKey}) <> length(CAST(${linkKey} AS BLOB))`;
     const links = yield* sql<LinkRow>`
-    WITH selected AS MATERIALIZED (${selectedThreads}), wanted AS MATERIALIZED (
-      SELECT value AS key, json_extract(value, '$[2]') AS number FROM json_each(${encodeJson([...claimedKeys])})
-      UNION
-      SELECT ${linkKey} AS key, json_extract(pr.value, '$.number') AS number
-      FROM selected CROSS JOIN orchestration_v2_projection_threads t USING (thread_id)
-      CROSS JOIN json_each(t.payload_json, '$.pullRequests') pr
-      WHERE t.deleted_at IS NULL AND json_extract(pr.value, '$.source') IS NOT 'stack-dismissed'
+    WITH selected AS MATERIALIZED (${selectedThreads}), claimed AS MATERIALIZED (
+      SELECT value AS key FROM json_each(${encodeJson([...claimedKeys])})
     ), linking_threads AS (
       SELECT thread_id FROM selected
       UNION
       SELECT thread_id FROM orchestration_v2_projection_threads
-      WHERE EXISTS (SELECT 1 FROM wanted) AND deleted_at IS NULL
+      WHERE EXISTS (SELECT 1 FROM claimed) AND deleted_at IS NULL
         AND (CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.pullRequests[0]') END) IS NOT NULL
     )
     SELECT t.thread_id AS threadId, ${inSelection} AS selected, json_extract(pr.value, '$.host') AS host,
@@ -301,11 +296,10 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
     FROM linking_threads CROSS JOIN orchestration_v2_projection_threads t USING (thread_id)
     CROSS JOIN json_each(t.payload_json, '$.pullRequests') pr
     WHERE t.deleted_at IS NULL AND json_extract(pr.value, '$.source') IS NOT 'stack-dismissed'
-      AND (${inSelection} OR ${linkKey} IN (SELECT key FROM wanted) OR
-        (${nonAscii} AND json_extract(pr.value, '$.number') IN (SELECT number FROM wanted)) OR
-        json_extract(pr.value, '$.number') IN (
-          SELECT number FROM wanted WHERE length(key) <> length(CAST(key AS BLOB))
-        ))
+      AND (${inSelection} OR ${linkKey} IN (SELECT key FROM claimed) OR
+        (${nonAscii} AND json_extract(pr.value, '$.number') IN (
+          SELECT json_extract(key, '$[2]') FROM claimed
+        )))
     ORDER BY t.thread_id, pr.key
     LIMIT ${rowLimit + 1}
   `;
@@ -315,11 +309,6 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
       const group = runsByThread.get(threadId);
       if (group) group.push(run);
       else runsByThread.set(threadId, [run]);
-    }
-    const wantedKeys = new Set(claimedKeys);
-    const boundedLinks = links.slice(0, rowLimit);
-    for (const row of boundedLinks) {
-      if (row.selected) wantedKeys.add(pullRequestKey(row));
     }
     const coverage =
       foundThreads.length > threadLimit ||
@@ -364,8 +353,9 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
         ...row,
         waitsOnUser: row.kind === "link_request",
       })),
-      linkedPrs: boundedLinks
-        .filter((row) => row.selected || wantedKeys.has(pullRequestKey(row)))
+      linkedPrs: links
+        .slice(0, rowLimit)
+        .filter((row) => row.selected || claimedKeys.has(pullRequestKey(row)))
         .map(
           ({
             threadId,

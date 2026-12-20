@@ -405,9 +405,7 @@ it.effect(
       yield* scheduler.pruneBoards(environmentId, trackedWith65);
       yield* scheduler(environmentId, b65, false);
       yield* TestClock.adjust("10 millis");
-      while (Option.isSome(yield* Queue.poll(updates))) {
-        /* drain */
-      }
+      yield* Queue.clear(updates);
 
       // Release old b-64 -> must NOT cache, must NOT notify, and must NOT evict b-01!
       yield* Deferred.succeed(gateOld64, undefined);
@@ -426,9 +424,7 @@ it.effect(
       });
       yield* Deferred.await(failEntered);
       yield* scheduler.pruneBoards(environmentId, new Set([b01]));
-      while (Option.isSome(yield* Queue.poll(updates))) {
-        /* drain */
-      }
+      yield* Queue.clear(updates);
       yield* Deferred.succeed(gateFail, undefined);
       expect((yield* Fiber.join(failFiber)).kind).toBe("unavailable");
       yield* TestClock.adjust("10 millis");
@@ -444,9 +440,7 @@ it.effect(
       yield* scheduler.pruneBoards(environmentId, new Set([b01, projNotCfg]));
       expect((yield* scheduler(environmentId, projNotCfg, false)).kind).toBe("current");
       yield* TestClock.adjust("10 millis");
-      while (Option.isSome(yield* Queue.poll(updates))) {
-        /* drain */
-      }
+      yield* Queue.clear(updates);
       yield* Deferred.succeed(gateNotCfg1, undefined);
       expect((yield* Fiber.join(notCfgFiber)).kind).toBe("not_configured");
       yield* TestClock.adjust("10 millis");
@@ -470,9 +464,7 @@ it.effect(
         kind: "current",
         board: { active: true },
       });
-      while (Option.isSome(yield* Queue.poll(updates))) {
-        /* drain */
-      }
+      yield* Queue.clear(updates);
 
       // Old read #1 finishes after #2 -> writes nothing, notifies nothing, and releases its running slot cleanly.
       yield* Deferred.succeed(gateRe1, undefined);
@@ -498,4 +490,65 @@ it.effect(
       expect((yield* Fiber.join(f1)).kind).toBe("current");
       expect((yield* Fiber.join(f2)).kind).toBe("current");
     }).pipe(Effect.scoped),
+);
+
+it.effect("only reports a not-configured board when it removes an observation", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project");
+    let next: typeof success | { readonly kind: "not_configured" } = success;
+    const scheduler = yield* makeBoardScheduler(
+      () => Effect.sync(() => next),
+      () => 0.5,
+    );
+    const updates = yield* Queue.unbounded<{
+      readonly projectId: ProjectId;
+      readonly changed: boolean;
+    }>();
+    yield* Stream.runForEach(scheduler.boardUpdates, (update) => Queue.offer(updates, update)).pipe(
+      Effect.forkScoped({ startImmediately: true }),
+    );
+    yield* scheduler(environmentId, projectId, false);
+    expect(yield* Queue.take(updates)).toMatchObject({ projectId, changed: true });
+
+    next = { kind: "not_configured" };
+    yield* scheduler(environmentId, projectId, false);
+    expect(yield* Queue.take(updates)).toMatchObject({ projectId, changed: true });
+
+    yield* scheduler(environmentId, projectId, false);
+    yield* TestClock.adjust("1 millis");
+    expect(yield* Queue.poll(updates)).toEqual(Option.none());
+  }).pipe(Effect.scoped),
+);
+
+it.effect("waits for a pruned refresh to finish cancelling at shutdown", () =>
+  Effect.gen(function* () {
+    const projectId = ProjectId.make("project");
+    const started = yield* Deferred.make<void>();
+    const cancelling = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const scheduler = yield* makeBoardScheduler(
+      () =>
+        Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Effect.never),
+          Effect.onInterrupt(() =>
+            Deferred.succeed(cancelling, undefined).pipe(Effect.andThen(Deferred.await(release))),
+          ),
+        ),
+      () => 0.5,
+    );
+    yield* Effect.gen(function* () {
+      yield* scheduler.pruneBoards(environmentId, new Set([projectId]));
+      yield* scheduler.observeBoard(environmentId, projectId, false, { background: true });
+      yield* Deferred.await(started);
+      yield* scheduler.pruneBoards(environmentId, new Set());
+      yield* Deferred.await(cancelling);
+
+      const shutdown = yield* scheduler.cancelBackgroundRefreshes.pipe(
+        Effect.forkScoped({ startImmediately: true }),
+      );
+      expect(shutdown.pollUnsafe()).toBeUndefined();
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(shutdown);
+    }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+  }).pipe(Effect.scoped),
 );

@@ -400,7 +400,7 @@ it.effect(
 );
 
 it.effect(
-  "triggers updates on F6(b) relay expiry, window lookback drop, and 10s relay table edits",
+  "triggers updates on relay expiry, subscribed window cutoffs, and 10s relay table edits",
   () =>
     Effect.gen(function* () {
       const startMs = Date.parse("2026-12-20T00:00:00.000Z");
@@ -484,8 +484,29 @@ it.effect(
         expect(afterFloor.rollup.openDecisionCount).toBe(0);
         expect(afterFloor.rollup.progress?.doneInWindow).toBe(1);
 
-        // Item leaves 24h window at +8001ms with NO domain event -> raises revision.
-        yield* TestClock.adjust("3 seconds");
+        // B's earlier cutoff belongs only to the unfiltered read.
+        const otherDoneIso = iso(startMs - 86_400_000 + 6_500);
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES ('t-done-b', 'proj-b', 'Done in B', 'codex', 'local', 'default', ${otherDoneIso}, ${otherDoneIso},
+            ${JSON.stringify({ settledOverride: "settled", settledAt: otherDoneIso })})
+        `;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES ('r-done-b', 't-done-b', 1, 'codex', 'completed', ${otherDoneIso}, ${otherDoneIso}, '{}')
+        `;
+        const allBeforeDrop = yield* operations.getSummary({ window: "24h" });
+        expect(allBeforeDrop.rollup.progress?.doneInWindow).toBe(2);
+        yield* TestClock.adjust("1501 millis");
+        expect(yield* Queue.poll(updates)).toEqual(Option.none());
+        const allAfterDrop = yield* operations.getSummary({ window: "24h" });
+        expect(allAfterDrop.revision).toBe(allBeforeDrop.revision);
+        expect(allAfterDrop.rollup.progress?.doneInWindow).toBe(1);
+
+        // A's item leaves the window at +8001ms and raises a revision.
+        yield* TestClock.adjust("1499 millis");
         expect(yield* Queue.poll(updates)).toEqual(Option.none());
         yield* TestClock.adjust("1 millis");
         const lookbackUpdate = yield* Queue.take(updates);
@@ -595,6 +616,490 @@ it.effect(
     }).pipe(Effect.scoped),
 );
 
+it.effect("keeps the pre-read revision when a change lands during a Summary read", () =>
+  Effect.gen(function* () {
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    let holdRead = false;
+    const harness = yield* makeHarness({
+      hostLayer: Layer.effect(
+        OperationsSources.OperationsSources,
+        Effect.map(OperationsSources.OperationsSources, (host) => ({
+          ...host,
+          projects: () =>
+            Effect.suspend(() =>
+              holdRead
+                ? Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release)))
+                : Effect.void,
+            ).pipe(Effect.andThen(host.projects())),
+        })),
+      ).pipe(Layer.provide(OperationsSources.layerDisabled)),
+    });
+    yield* Effect.gen(function* () {
+      yield* setupDb();
+      const operations = yield* Operations.OperationsService;
+      const subScope = yield* Scope.make();
+      const updates = yield* operations
+        .subscribe({ updates: true })
+        .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+      yield* Queue.take(updates);
+      yield* TestClock.adjust("2 seconds");
+      const before = yield* Queue.take(updates);
+
+      holdRead = true;
+      const read = yield* operations
+        .getSummary({})
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(entered);
+      yield* harness.emit(fakeEvent("thread.created"));
+      yield* TestClock.adjust("10 millis");
+      yield* TestClock.adjust("2 seconds");
+      const update = yield* Queue.take(updates);
+      expect(update.revision).toBeGreaterThan(before.revision);
+
+      yield* Deferred.succeed(release, undefined);
+      expect((yield* Fiber.join(read)).revision).toBe(before.revision);
+      expect((yield* operations.getSummary({})).revision).toBe(update.revision);
+      for (const view of ["overview", "kanban", "workers", "blockers"] as const) {
+        expect((yield* operations.getView({ view })).revision).toBe(update.revision);
+      }
+      yield* Scope.close(subScope, Exit.void);
+    }).pipe(Effect.provide(harness.ctx));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("leaves host board reads idle when host sources are disabled", () =>
+  Effect.gen(function* () {
+    let boardCalls = 0;
+    const hostLayer = Layer.succeed(OperationsSources.OperationsSources, {
+      projects: () => Effect.succeed({ kind: "not_configured" }),
+      observeBoard: () =>
+        Effect.sync(() => {
+          boardCalls++;
+          return null;
+        }),
+      readBoard: () =>
+        Effect.sync(() => {
+          boardCalls++;
+          return { kind: "not_configured" } as const;
+        }),
+    });
+    const harness = yield* makeHarness({ hostLayer });
+    yield* Effect.gen(function* () {
+      yield* setupDb();
+      const operations = yield* Operations.OperationsService;
+
+      const subScope = yield* Scope.make();
+      const updates = yield* operations
+        .subscribe({ projectId: projectA, updates: true })
+        .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+      yield* Queue.take(updates);
+
+      // Host sources off -> advancing 180s never runs observeBoard or readBoard.
+      yield* TestClock.adjust("180 seconds");
+      expect(boardCalls).toBe(0);
+      yield* Scope.close(subScope, Exit.void);
+    }).pipe(Effect.provide(harness.ctx));
+  }).pipe(Effect.scoped),
+);
+
+// Type check that OperationsStreamEvent accepts both hello and update.
+const _assertEventType = (e: OperationsStreamEvent) => e._tag;
+void _assertEventType;
+
+it.effect("resubscribes with backoff and marks dirty when domainEvents ends or fails", () =>
+  Effect.gen(function* () {
+    let attempts = 0;
+    const end1 = yield* Deferred.make<void>();
+    const fail2 = yield* Deferred.make<void>();
+    const fail3 = yield* Deferred.make<void>();
+    const fail4 = yield* Deferred.make<void>();
+    const liveQueue = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+    const warnings: string[] = [];
+
+    const domainEvents = Stream.unwrap(
+      Effect.sync(() => {
+        const n = ++attempts;
+        if (n === 1) return Stream.fromEffect(Deferred.await(end1)).pipe(Stream.drain);
+        if (n === 2)
+          return Stream.fromEffect(
+            Deferred.await(fail2).pipe(Effect.andThen(Effect.fail("PRIVATE_CAUSE_SECRET"))),
+          ).pipe(Stream.drain);
+        if (n === 3) {
+          // Attaches quietly, then emits an event and fails before backoff can reset.
+          return Stream.fromEffect(Deferred.await(fail3)).pipe(
+            Stream.flatMap(() =>
+              Stream.concat(
+                Stream.make(fakeEvent("thread.created")),
+                Stream.fail("PRIVATE_CAUSE_SECRET"),
+              ),
+            ),
+          );
+        }
+        if (n === 4) {
+          // Stays up >= 30s then fails -> resets backoff to 1s.
+          return Stream.fromEffect(
+            Deferred.await(fail4).pipe(Effect.andThen(Effect.fail("PRIVATE_CAUSE_SECRET"))),
+          ).pipe(Stream.drain);
+        }
+        return Stream.fromQueue(liveQueue);
+      }),
+    );
+
+    const logger = Logger.make(({ logLevel, message }) => {
+      if (logLevel === "Warn") warnings.push(JSON.stringify(message));
+    });
+
+    const harness = yield* makeHarness({ domainEvents });
+    yield* Effect.gen(function* () {
+      yield* setupDb();
+      const operations = yield* Operations.OperationsService;
+      const subScope = yield* Scope.make();
+      const updates = yield* operations
+        .subscribe({ updates: true })
+        .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+      const hello = yield* Queue.take(updates);
+      expect(hello._tag).toBe("hello");
+      expect(attempts).toBe(1);
+      // Drain initial attach-sync update if emitted.
+      yield* TestClock.adjust("2 seconds");
+      yield* Queue.poll(updates);
+
+      // Stream 1 ends cleanly -> logs warning (no raw cause text), marks dirty, resubscribes after 1s.
+      yield* Deferred.succeed(end1, undefined);
+      yield* TestClock.adjust("100 millis");
+      expect(attempts).toBe(1);
+      yield* TestClock.adjust("1 second");
+      expect(attempts).toBe(2);
+      yield* TestClock.adjust("2 seconds");
+      const afterEnd = yield* Queue.poll(updates);
+      expect(Option.isSome(afterEnd)).toBe(true);
+      if (Option.isSome(afterEnd)) expect(afterEnd.value.revision).toBeGreaterThan(hello.revision);
+
+      // Stream 2 fails and retries after a 2s backoff.
+      yield* Deferred.succeed(fail2, undefined);
+      yield* TestClock.adjust("1100 millis");
+      expect(attempts).toBe(2);
+      yield* TestClock.adjust("900 millis");
+      yield* Queue.poll(updates);
+      yield* TestClock.adjust("200 millis");
+      expect(attempts).toBe(3);
+      yield* TestClock.adjust("2 seconds");
+      yield* Queue.poll(updates);
+
+      // Stream 3 emitted an event and fails after <30s -> backoff MUST keep growing to 4s (not reset to 1s).
+      yield* Deferred.succeed(fail3, undefined);
+      yield* TestClock.adjust("2100 millis");
+      expect(attempts).toBe(3);
+      const failureUpdate = Option.getOrThrow(yield* Queue.poll(updates));
+      yield* TestClock.adjust("2 seconds");
+      expect(attempts).toBe(4);
+      // Quiet reattach signals changes that may have occurred during backoff.
+      yield* TestClock.adjust("2 seconds");
+      const attachUpdate = Option.getOrThrow(yield* Queue.poll(updates));
+      expect(attachUpdate.revision).toBeGreaterThan(failureUpdate.revision);
+
+      // Stream 4 stays up >= 30s then fails -> backoff resets to 1s!
+      yield* TestClock.adjust("30 seconds");
+      yield* Deferred.succeed(fail4, undefined);
+      yield* TestClock.adjust("1100 millis");
+      expect(attempts).toBe(5);
+      yield* TestClock.adjust("2 seconds");
+      yield* Queue.poll(updates);
+
+      // No warning leaked raw Cause.pretty error detail.
+      expect(warnings.length).toBeGreaterThanOrEqual(4);
+      for (const line of warnings) expect(line).not.toContain("PRIVATE_CAUSE_SECRET");
+
+      // Stream 5 delivers live events normally.
+      yield* Queue.offer(liveQueue, fakeEvent("thread.created"));
+      yield* TestClock.adjust("10 millis");
+      yield* TestClock.adjust("2 seconds");
+      const liveUpdate = yield* Queue.poll(updates);
+      expect(Option.isSome(liveUpdate)).toBe(true);
+
+      // Leaving stops resubscription.
+      yield* Scope.close(subScope, Exit.void);
+      yield* TestClock.adjust("60 seconds");
+      expect(attempts).toBe(5);
+    }).pipe(Effect.provide(harness.ctx), Effect.provide(Logger.layer([logger])));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("serializes last-viewer shutdown against a joining viewer", () =>
+  Effect.gen(function* () {
+    const shutdownEntered = yield* Deferred.make<void>();
+    const shutdownGate = yield* Deferred.make<void>();
+    let gateShutdownOnce = true;
+
+    const harness = yield* makeHarness({
+      onStreamClose: Effect.suspend(() => {
+        if (!gateShutdownOnce) return Effect.void;
+        gateShutdownOnce = false;
+        return Deferred.succeed(shutdownEntered, undefined).pipe(
+          Effect.andThen(Deferred.await(shutdownGate)),
+        );
+      }),
+    });
+
+    yield* Effect.gen(function* () {
+      yield* setupDb();
+      const operations = yield* Operations.OperationsService;
+      const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
+
+      // Viewer 1 joins and drains its initial attach invalidation.
+      const sub1Scope = yield* Scope.make();
+      const sub1 = yield* operations
+        .subscribe({ updates: true })
+        .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(sub1Scope));
+      yield* Queue.take(sub1);
+      yield* TestClock.adjust("2 seconds");
+      yield* Queue.take(sub1);
+
+      // Viewer 1 leaves -> blocked inside Scope.close at shutdownGate.
+      const close1 = yield* Scope.close(sub1Scope, Exit.void).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(shutdownEntered);
+
+      // Viewer 2 joins while Viewer 1 is still shutting down.
+      const sub2Scope = yield* Scope.make();
+      const sub2Fiber = yield* operations
+        .subscribe({ projectId: projectA, updates: true })
+        .pipe(
+          Stream.toQueue({ capacity: "unbounded" }),
+          Scope.provide(sub2Scope),
+          Effect.forkChild({ startImmediately: true }),
+        );
+      yield* TestClock.adjust("10 millis");
+
+      yield* Deferred.succeed(shutdownGate, undefined);
+      yield* Fiber.join(close1);
+      const sub2 = yield* Fiber.join(sub2Fiber);
+      const hello2 = yield* Queue.take(sub2);
+      expect(hello2._tag).toBe("hello");
+      expect(harness.activeEventSubscriptions).toBe(1);
+      yield* TestClock.adjust("2 seconds");
+      yield* Queue.take(sub2);
+
+      // Viewer 2's watcher survives and delivers subsequent domain events.
+      yield* harness.emit(fakeEvent("thread.created"));
+      yield* TestClock.adjust("10 millis");
+      yield* TestClock.adjust("2 seconds");
+      const arrived = yield* Queue.take(sub2);
+      expect(arrived._tag).toBe("update");
+
+      yield* hub.observeTimerHint({
+        focus: projectA,
+        window: "24h",
+        expiry: (yield* Clock.currentTimeMillis) + 1_000,
+        drop: null,
+      });
+      yield* Scope.close(sub2Scope, Exit.void);
+      expect(harness.activeEventSubscriptions).toBe(0);
+      yield* TestClock.adjust("35 seconds");
+      expect(hub.currentRevision()).toBe(arrived.revision);
+    }).pipe(Effect.provide(harness.ctx));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("rolls back a failed first subscription so the next viewer starts cleanly", () =>
+  Effect.gen(function* () {
+    let envCalls = 0;
+    const harness = yield* makeHarness({
+      getEnvironmentId: Effect.suspend(() =>
+        ++envCalls === 1 ? Effect.die("env-defect") : Effect.succeed(environmentId),
+      ),
+    });
+
+    yield* Effect.gen(function* () {
+      yield* setupDb();
+      const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
+
+      // First subscription dies inside register -> must leave zero subscribers and zero watchers.
+      const failed = yield* Effect.exit(
+        hub
+          .subscribe({}, Effect.succeed({ revision: hub.currentRevision() }))
+          .pipe(Stream.runCollect),
+      );
+      expect(Exit.isFailure(failed)).toBe(true);
+      expect(harness.activeEventSubscriptions).toBe(0);
+
+      // Next subscription starts watchers cleanly and cleans up on close.
+      const subScope = yield* Scope.make();
+      const sub = yield* hub
+        .subscribe(
+          {},
+          Effect.sync(() => ({ revision: hub.currentRevision() })),
+        )
+        .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+      const hello = yield* Queue.take(sub);
+      expect(hello.revision).toBe(hub.currentRevision());
+      expect(harness.activeEventSubscriptions).toBe(1);
+
+      yield* Scope.close(subScope, Exit.void);
+      expect(harness.activeEventSubscriptions).toBe(0);
+    }).pipe(Effect.provide(harness.ctx));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("delivers coalesced updates within 5s even when wall clock steps backward", () =>
+  Effect.gen(function* () {
+    const baseClock = yield* Clock.Clock;
+    let wallOffsetMs = 0;
+    const shiftClock: Clock.Clock = {
+      ...baseClock,
+      currentTimeMillis: Effect.map(baseClock.currentTimeMillis, (ms) => ms + wallOffsetMs),
+      currentTimeMillisUnsafe: () => baseClock.currentTimeMillisUnsafe() + wallOffsetMs,
+      currentTimeNanos: Effect.map(
+        baseClock.currentTimeNanos,
+        (ns) => ns + BigInt(wallOffsetMs) * 1_000_000n,
+      ),
+      currentTimeNanosUnsafe: () =>
+        baseClock.currentTimeNanosUnsafe() + BigInt(wallOffsetMs) * 1_000_000n,
+    };
+
+    yield* Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-12-20T01:00:00.000Z"));
+      const harness = yield* makeHarness();
+      yield* Effect.gen(function* () {
+        yield* setupDb();
+        const operations = yield* Operations.OperationsService;
+        const subScope = yield* Scope.make();
+        const updates = yield* operations
+          .subscribe({ updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+        const hello = yield* Queue.take(updates);
+        // Drain initial attach-sync update if present.
+        yield* TestClock.adjust("2 seconds");
+        const baseRev = Option.match(yield* Queue.poll(updates), {
+          onNone: () => hello.revision,
+          onSome: (u) => u.revision,
+        });
+
+        // Mark dirty, then roll wall clock back 1 hour while monotonic clock and sleeps keep advancing.
+        yield* harness.emit(fakeEvent("thread.created"));
+        yield* TestClock.adjust("100 millis");
+        wallOffsetMs = -3_600_000;
+        yield* TestClock.adjust("5 seconds");
+        const rolled = yield* Queue.poll(updates);
+        expect(Option.isSome(rolled)).toBe(true);
+        if (Option.isSome(rolled)) expect(rolled.value.revision).toBeGreaterThan(baseRev);
+        yield* Scope.close(subScope, Exit.void);
+      }).pipe(Effect.provide(harness.ctx));
+    }).pipe(Effect.provideService(Clock.Clock, shiftClock));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("preserves a new viewer's board refresh during last-viewer shutdown", () =>
+  Effect.gen(function* () {
+    const shutdownEntered = yield* Deferred.make<void>();
+    const shutdownGate = yield* Deferred.make<void>();
+    let gateShutdownOnce = true;
+
+    let readCount = 0;
+    const interruptedReads: number[] = [];
+    const gate1 = yield* Deferred.make<void>();
+    const gate2 = yield* Deferred.make<void>();
+
+    const hostLayer = Layer.effect(
+      OperationsSources.OperationsSources,
+      Effect.gen(function* () {
+        const schedule = yield* OperationsSources.makeBoardScheduler(
+          (_envId, projectId) =>
+            Effect.gen(function* () {
+              const n = ++readCount;
+              yield* Deferred.await(n === 1 ? gate1 : gate2).pipe(
+                Effect.onInterrupt(() => Effect.sync(() => void interruptedReads.push(n))),
+              );
+              return { kind: "success" as const, board: makeBoardJson(projectId, `run-${n}`) };
+            }),
+          () => 0.5,
+        );
+        return OperationsSources.OperationsSources.of({
+          projects: () =>
+            Effect.succeed({
+              kind: "registered" as const,
+              projects: new Map([[projectA, { projectId: projectA, shortName: "A" }]]),
+              members: new Map(),
+            }),
+          readBoard: schedule,
+          observeBoard: schedule.observeBoard,
+          boardUpdates: schedule.boardUpdates,
+          cancelBackgroundRefreshes: schedule.cancelBackgroundRefreshes,
+        });
+      }),
+    );
+
+    const harness = yield* makeHarness({
+      hostLayer,
+      onStreamClose: Effect.suspend(() => {
+        if (!gateShutdownOnce) return Effect.void;
+        gateShutdownOnce = false;
+        return Deferred.succeed(shutdownEntered, undefined).pipe(
+          Effect.andThen(Deferred.await(shutdownGate)),
+        );
+      }),
+    });
+
+    yield* Effect.gen(function* () {
+      yield* setupDb();
+      const operations = yield* Operations.OperationsService;
+
+      // Viewer 1 joins unfiltered (180s interval) and finishes board read #1; at +65s it is still fresh for Viewer 1 but stale for a focused Viewer 2 (60s).
+      const sub1Scope = yield* Scope.make();
+      const sub1 = yield* operations
+        .subscribe({ updates: true })
+        .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(sub1Scope));
+      yield* Queue.take(sub1);
+      yield* Deferred.succeed(gate1, undefined);
+      yield* TestClock.adjust("2 seconds");
+      yield* Queue.take(sub1);
+      expect(readCount).toBe(1);
+      yield* TestClock.adjust("65 seconds");
+      expect(readCount).toBe(1);
+
+      // Viewer 1 leaves -> blocked inside Scope.close at shutdownGate.
+      const close1 = yield* Scope.close(sub1Scope, Exit.void).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.await(shutdownEntered);
+
+      // Viewer 2 joins while Viewer 1 is still shutting down.
+      const sub2Scope = yield* Scope.make();
+      const sub2Fiber = yield* operations
+        .subscribe({ projectId: projectA, updates: true })
+        .pipe(
+          Stream.toQueue({ capacity: "unbounded" }),
+          Scope.provide(sub2Scope),
+          Effect.forkChild({ startImmediately: true }),
+        );
+      yield* TestClock.adjust("10 millis");
+
+      // Release Viewer 1's shutdown -> Viewer 1 must NOT cancel Viewer 2's board refresh.
+      yield* Deferred.succeed(shutdownGate, undefined);
+      yield* Fiber.join(close1);
+      const sub2 = yield* Fiber.join(sub2Fiber);
+      const hello2 = yield* Queue.take(sub2);
+      expect(hello2._tag).toBe("hello");
+      expect(harness.activeEventSubscriptions).toBe(1);
+      yield* TestClock.adjust("10 millis");
+
+      // Viewer 2's board refresh must survive and deliver its update.
+      const activeRead = readCount;
+      expect(activeRead).toBe(2);
+      expect(interruptedReads).not.toContain(activeRead);
+      yield* Deferred.succeed(gate2, undefined);
+      yield* TestClock.adjust("10 millis");
+      yield* TestClock.adjust("2 seconds");
+      const arrived = yield* Queue.poll(sub2);
+      expect(Option.isSome(arrived)).toBe(true);
+
+      yield* Scope.close(sub2Scope, Exit.void);
+    }).pipe(Effect.provide(harness.ctx));
+  }).pipe(Effect.scoped),
+);
+
 it.effect(
   "refreshes boards at 60s focused / 180s unfocused, notifies first/changed/freshness only, and stops at 0 viewers",
   () =>
@@ -612,6 +1117,7 @@ it.effect(
       };
       const nextB = { kind: "success" as const, board: makeBoardJson(projectB, "running") };
       let cancelledReads = 0;
+      let registryReads = 0;
 
       const hostLayer = Layer.effect(
         OperationsSources.OperationsSources,
@@ -630,13 +1136,16 @@ it.effect(
           );
           return OperationsSources.OperationsSources.of({
             projects: () =>
-              Effect.succeed({
-                kind: "registered",
-                projects: new Map([
-                  [projectA, { projectId: projectA, shortName: "A" }],
-                  [projectB, { projectId: projectB, shortName: "B" }],
-                ]),
-                members: new Map(),
+              Effect.sync(() => {
+                registryReads++;
+                return {
+                  kind: "registered",
+                  projects: new Map([
+                    [projectA, { projectId: projectA, shortName: "A" }],
+                    [projectB, { projectId: projectB, shortName: "B" }],
+                  ]),
+                  members: new Map(),
+                } as const;
               }),
             readBoard: schedule,
             observeBoard: schedule.observeBoard,
@@ -664,14 +1173,35 @@ it.effect(
         expect(hello._tag).toBe("hello");
         expect(reads.map((r) => r.projectId).sort()).toEqual([projectA, projectB]);
 
+        const beforeRequests = registryReads;
+        const [cold, coldView] = yield* Effect.all(
+          [
+            operations.getSummary({ projectId: projectA }),
+            operations.getView({ projectId: projectA, view: "kanban" }),
+          ],
+          { concurrency: "unbounded" },
+        );
+        expect(registryReads).toBe(beforeRequests + 2);
+        expect(cold.rollup.progress).toBeNull();
+        expect(coldView).toMatchObject({
+          _tag: "kanban",
+          columns: { running: { totalCount: null } },
+        });
+        expect(reads.map((r) => r.projectId).sort()).toEqual([projectA, projectB]);
+
         // First boards arrive -> raises revision!
         yield* Deferred.succeed(gateA, undefined);
         yield* Deferred.succeed(gateB, undefined);
         yield* TestClock.adjust("2 seconds");
         const firstArrival = yield* Queue.take(updates);
         expect(firstArrival.revision).toBeGreaterThan(hello.revision);
+        const warm = yield* operations.getSummary({ projectId: projectA });
+        expect(warm.rollup.progress?.running).toBe(1);
+        yield* TestClock.adjust("5 seconds");
+        expect(yield* Queue.poll(updates)).toEqual(Option.none());
+        expect(reads.map((r) => r.projectId).sort()).toEqual([projectA, projectB]);
 
-        // Prepare gates for next cycle: A unchanged at +60s -> NO revision bump, B NOT read at +60s.
+        // A refreshes at +60s. An unchanged board does not raise a revision.
         gateA = yield* Deferred.make<void>();
         gateB = yield* Deferred.make<void>();
         reads.length = 0;
@@ -687,6 +1217,12 @@ it.effect(
         nextA = { kind: "success", board: makeBoardJson(projectA, "done") };
         reads.length = 0;
         yield* TestClock.adjust("60 seconds");
+        expect(reads.map((r) => r.projectId)).toEqual([projectA]);
+        const pending = yield* operations.getSummary({ projectId: projectA });
+        expect(pending.sources.find((s) => s.sourceId === "uit_lead_boards")).toMatchObject({
+          state: "stale",
+          lastErrorCode: "refresh_pending",
+        });
         expect(reads.map((r) => r.projectId)).toEqual([projectA]);
         yield* Deferred.succeed(gateA, undefined);
         yield* TestClock.adjust("2 seconds");
@@ -741,395 +1277,6 @@ it.effect(
         expect(reads).toEqual([]);
       }).pipe(Effect.provide(harness.ctx));
     }).pipe(Effect.scoped),
-);
-
-it.effect(
-  "shares single-flight reads across callers, isolates interruption, ignores failures, and captures pre-read revision",
-  () =>
-    Effect.gen(function* () {
-      const harness = yield* makeHarness();
-      yield* Effect.gen(function* () {
-        yield* setupDb();
-        const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
-        const operations = yield* Operations.OperationsService;
-
-        // With no subscribers, calls always read fresh.
-        let directCalls = 0;
-        yield* hub.load(
-          "k",
-          (rev) => Effect.sync(() => ({ rev, n: ++directCalls })),
-          () => true,
-        );
-        yield* hub.load(
-          "k",
-          (rev) => Effect.sync(() => ({ rev, n: ++directCalls })),
-          () => true,
-        );
-        expect(directCalls).toBe(2);
-
-        // Subscribe so H-9 read sharing activates.
-        const subScope = yield* Scope.make();
-        const updates = yield* operations
-          .subscribe({ updates: true })
-          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
-        const hello = yield* Queue.take(updates);
-
-        // Two concurrent callers share one in-flight load; interrupting caller 1 does NOT cancel caller 2.
-        let sharedLoads = 0;
-        const started = yield* Deferred.make<void>();
-        const finish = yield* Deferred.make<string>();
-        const call = () =>
-          hub.load(
-            "shared",
-            (rev) =>
-              Effect.gen(function* () {
-                sharedLoads++;
-                yield* Deferred.succeed(started, undefined);
-                const payload = yield* Deferred.await(finish);
-                return { rev, payload };
-              }),
-            () => true,
-          );
-        const first = yield* call().pipe(Effect.forkChild({ startImmediately: true }));
-        yield* Deferred.await(started);
-        const second = yield* call().pipe(Effect.forkChild({ startImmediately: true }));
-        expect(sharedLoads).toBe(1);
-        yield* Fiber.interrupt(first);
-        yield* Deferred.succeed(finish, "ok");
-        expect(yield* Fiber.join(second)).toEqual({ rev: hello.revision, payload: "ok" });
-        // Subsequent call at the same revision hits cache.
-        expect(yield* call()).toEqual({ rev: hello.revision, payload: "ok" });
-        expect(sharedLoads).toBe(1);
-
-        // Change during a read: reply carries revision taken BEFORE the read started and is not cached at new revision.
-        const midStart = yield* Deferred.make<void>();
-        const midFinish = yield* Deferred.make<void>();
-        let midCalls = 0;
-        const midRead = yield* hub
-          .load(
-            "mid",
-            (rev) =>
-              Effect.gen(function* () {
-                const n = ++midCalls;
-                yield* Deferred.succeed(midStart, undefined);
-                if (n === 1) yield* Deferred.await(midFinish);
-                return { rev, n };
-              }),
-            () => true,
-          )
-          .pipe(Effect.forkChild({ startImmediately: true }));
-        yield* Deferred.await(midStart);
-        yield* harness.emit(fakeEvent("thread.created"));
-        yield* TestClock.adjust("2 seconds");
-        const update = yield* Queue.take(updates);
-        expect(update.revision).toBeGreaterThan(hello.revision);
-        yield* Deferred.succeed(midFinish, undefined);
-        expect(yield* Fiber.join(midRead)).toEqual({ rev: hello.revision, n: 1 });
-        // New call at updated revision does not get the old revision's cached result.
-        expect(
-          yield* hub.load(
-            "mid",
-            (rev) => Effect.succeed({ rev, n: ++midCalls }),
-            () => true,
-          ),
-        ).toEqual({ rev: update.revision, n: 2 });
-
-        // Failed or uncacheable load is never cached.
-        let failAttempts = 0;
-        const failExit = yield* Effect.exit(
-          hub.load(
-            "fails",
-            () => Effect.fail(`boom-${++failAttempts}`),
-            () => true,
-          ),
-        );
-        expect(Exit.isFailure(failExit)).toBe(true);
-        expect(
-          yield* hub.load(
-            "fails",
-            (rev) => Effect.succeed({ rev, ok: ++failAttempts }),
-            () => true,
-          ),
-        ).toEqual({ rev: update.revision, ok: 2 });
-
-        let nullAttempts = 0;
-        yield* hub.load(
-          "uncacheable",
-          () => Effect.sync(() => ({ data: null, n: ++nullAttempts })),
-          (v) => v.data !== null,
-        );
-        yield* hub.load(
-          "uncacheable",
-          () => Effect.sync(() => ({ data: "ok", n: ++nullAttempts })),
-          (v) => v.data !== null,
-        );
-        expect(nullAttempts).toBe(2);
-
-        // Summary + 4 views at the same scope and revision share one underlying SQL load (verify via Revision & consistent result).
-        const summary = yield* operations.getSummary({ projectId: projectA });
-        const views = yield* Effect.forEach(
-          ["overview", "kanban", "workers", "blockers"] as const,
-          (view) => operations.getView({ projectId: projectA, view }),
-        );
-        for (const view of views) expect(view.revision).toBe(summary.revision);
-
-        // Leaving drops cache after 30s and reads fresh while 0 subscribers.
-        yield* Scope.close(subScope, Exit.void);
-        let afterLeave = 0;
-        yield* hub.load(
-          "shared",
-          (rev) => Effect.sync(() => ({ rev, n: ++afterLeave })),
-          () => true,
-        );
-        expect(afterLeave).toBe(1);
-        yield* TestClock.adjust("30 seconds");
-      }).pipe(Effect.provide(harness.ctx));
-    }).pipe(Effect.scoped),
-);
-
-it.effect(
-  "cancels unshared interrupted loads, enforces LRU cap, and shares Summary + 4 views in one read",
-  () =>
-    Effect.gen(function* () {
-      let projectReads = 0;
-      let boardCalls = 0;
-      const hostLayer = Layer.succeed(OperationsSources.OperationsSources, {
-        projects: () =>
-          Effect.sync(() => {
-            projectReads++;
-            return { kind: "not_configured" } as const;
-          }),
-        observeBoard: () =>
-          Effect.sync(() => {
-            boardCalls++;
-            return null;
-          }),
-        readBoard: () =>
-          Effect.sync(() => {
-            boardCalls++;
-            return { kind: "not_configured" } as const;
-          }),
-      });
-      const harness = yield* makeHarness({ hostLayer });
-      yield* Effect.gen(function* () {
-        yield* setupDb();
-        const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
-        const operations = yield* Operations.OperationsService;
-
-        const subScope = yield* Scope.make();
-        const updates = yield* operations
-          .subscribe({ projectId: projectA, updates: true })
-          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
-        yield* Queue.take(updates);
-
-        // Summary + 4 views for projectB share ONE load (projectReads increments once for projectB).
-        const before = projectReads;
-        yield* operations.getSummary({ projectId: projectB });
-        for (const view of ["overview", "kanban", "workers", "blockers"] as const) {
-          yield* operations.getView({ projectId: projectB, view });
-        }
-        expect(projectReads - before).toBe(1);
-
-        // Only waiter interrupted cancels the underlying load and does not cache it.
-        let interrupted = false;
-        let attempts = 0;
-        const gate = yield* Deferred.make<void>();
-        const entered = yield* Deferred.make<void>();
-        const lonely = yield* hub
-          .load(
-            "lonely",
-            () =>
-              Effect.gen(function* () {
-                attempts++;
-                yield* Deferred.succeed(entered, undefined);
-                yield* Deferred.await(gate).pipe(
-                  Effect.onInterrupt(() => Effect.sync(() => void (interrupted = true))),
-                );
-                return "never";
-              }),
-            () => true,
-          )
-          .pipe(Effect.forkChild({ startImmediately: true }));
-        yield* Deferred.await(entered);
-        yield* Fiber.interrupt(lonely);
-        expect(interrupted).toBe(true);
-        expect(
-          yield* hub.load(
-            "lonely",
-            () => Effect.sync(() => `attempt-${++attempts}`),
-            () => true,
-          ),
-        ).toBe("attempt-2");
-
-        // Bounded LRU cap (8 entries): 9th entry evicts the 1st.
-        let lruCalls = 0;
-        for (let i = 0; i < 9; i++) {
-          yield* hub.load(
-            `lru-${i}`,
-            () => Effect.sync(() => ++lruCalls),
-            () => true,
-          );
-        }
-        expect(lruCalls).toBe(9);
-        yield* hub.load(
-          "lru-8",
-          () => Effect.sync(() => ++lruCalls),
-          () => true,
-        );
-        expect(lruCalls).toBe(9);
-        yield* hub.load(
-          "lru-0",
-          () => Effect.sync(() => ++lruCalls),
-          () => true,
-        );
-        expect(lruCalls).toBe(10);
-
-        // Host sources off -> advancing 180s never runs observeBoard or readBoard.
-        yield* TestClock.adjust("180 seconds");
-        expect(boardCalls).toBe(0);
-        yield* Scope.close(subScope, Exit.void);
-      }).pipe(Effect.provide(harness.ctx));
-    }).pipe(Effect.scoped),
-);
-
-// Type check that OperationsStreamEvent accepts both hello and update.
-const _assertEventType = (e: OperationsStreamEvent) => e._tag;
-void _assertEventType;
-
-it.effect("resubscribes with backoff and marks dirty when domainEvents ends or fails", () =>
-  Effect.gen(function* () {
-    let attempts = 0;
-    const end1 = yield* Deferred.make<void>();
-    const fail2 = yield* Deferred.make<void>();
-    const fail3 = yield* Deferred.make<void>();
-    const fail4 = yield* Deferred.make<void>();
-    const liveQueue = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
-    const warnings: string[] = [];
-
-    const domainEvents = Stream.unwrap(
-      Effect.sync(() => {
-        const n = ++attempts;
-        if (n === 1) return Stream.fromEffect(Deferred.await(end1)).pipe(Stream.drain);
-        if (n === 2)
-          return Stream.fromEffect(
-            Deferred.await(fail2).pipe(Effect.andThen(Effect.fail("PRIVATE_CAUSE_SECRET"))),
-          ).pipe(Stream.drain);
-        if (n === 3) {
-          // F-2: stays quiet on attach (so attach invalidation alone must drop cached "old"),
-          // then emits 1 event and fails quickly (<30s) -> must NOT reset backoff.
-          return Stream.fromEffect(Deferred.await(fail3)).pipe(
-            Stream.flatMap(() =>
-              Stream.concat(
-                Stream.make(fakeEvent("thread.created")),
-                Stream.fail("PRIVATE_CAUSE_SECRET"),
-              ),
-            ),
-          );
-        }
-        if (n === 4) {
-          // Stays up >= 30s then fails -> resets backoff to 1s.
-          return Stream.fromEffect(
-            Deferred.await(fail4).pipe(Effect.andThen(Effect.fail("PRIVATE_CAUSE_SECRET"))),
-          ).pipe(Stream.drain);
-        }
-        return Stream.fromQueue(liveQueue);
-      }),
-    );
-
-    const logger = Logger.make(({ logLevel, message }) => {
-      if (logLevel === "Warn") warnings.push(JSON.stringify(message));
-    });
-
-    const harness = yield* makeHarness({ domainEvents });
-    yield* Effect.gen(function* () {
-      yield* setupDb();
-      const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
-      const operations = yield* Operations.OperationsService;
-      const subScope = yield* Scope.make();
-      const updates = yield* operations
-        .subscribe({ updates: true })
-        .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
-      const hello = yield* Queue.take(updates);
-      expect(hello._tag).toBe("hello");
-      expect(attempts).toBe(1);
-      // Drain initial attach-sync update if emitted.
-      yield* TestClock.adjust("2 seconds");
-      yield* Queue.poll(updates);
-
-      // Stream 1 ends cleanly -> logs warning (no raw cause text), marks dirty, resubscribes after 1s.
-      yield* Deferred.succeed(end1, undefined);
-      yield* TestClock.adjust("100 millis");
-      expect(attempts).toBe(1);
-      yield* TestClock.adjust("1 second");
-      expect(attempts).toBe(2);
-      yield* TestClock.adjust("2 seconds");
-      const afterEnd = yield* Queue.poll(updates);
-      expect(Option.isSome(afterEnd)).toBe(true);
-      if (Option.isSome(afterEnd)) expect(afterEnd.value.revision).toBeGreaterThan(hello.revision);
-
-      // Stream 2 fails -> 2s backoff; cache an old value after failure invalidation, mutate during backoff.
-      let value = "old";
-      yield* Deferred.succeed(fail2, undefined);
-      yield* TestClock.adjust("100 millis");
-      yield* TestClock.adjust("1 second");
-      expect(attempts).toBe(2);
-      // Wait for failure invalidation to land while still in 2s backoff, cache "old", then mutate to "new".
-      yield* TestClock.adjust("900 millis");
-      yield* Queue.poll(updates);
-      expect(
-        yield* hub.load(
-          "backoff-gap",
-          () => Effect.sync(() => value),
-          () => true,
-        ),
-      ).toBe("old");
-      value = "new";
-      // Finish backoff so stream 3 attaches -> F-2 attach invalidation must drop cached "old"!
-      yield* TestClock.adjust("200 millis");
-      expect(attempts).toBe(3);
-      yield* TestClock.adjust("2 seconds");
-      expect(
-        yield* hub.load(
-          "backoff-gap",
-          () => Effect.sync(() => value),
-          () => true,
-        ),
-      ).toBe("new");
-
-      // Stream 3 emitted an event and fails after <30s -> backoff MUST keep growing to 4s (not reset to 1s).
-      yield* Deferred.succeed(fail3, undefined);
-      yield* TestClock.adjust("2 seconds");
-      expect(attempts).toBe(3);
-      yield* TestClock.adjust("2100 millis");
-      expect(attempts).toBe(4);
-      yield* TestClock.adjust("2 seconds");
-      yield* Queue.poll(updates);
-
-      // Stream 4 stays up >= 30s then fails -> backoff resets to 1s!
-      yield* TestClock.adjust("30 seconds");
-      yield* Deferred.succeed(fail4, undefined);
-      yield* TestClock.adjust("1100 millis");
-      expect(attempts).toBe(5);
-      yield* TestClock.adjust("2 seconds");
-      yield* Queue.poll(updates);
-
-      // No warning leaked raw Cause.pretty error detail.
-      expect(warnings.length).toBeGreaterThanOrEqual(4);
-      for (const line of warnings) expect(line).not.toContain("PRIVATE_CAUSE_SECRET");
-
-      // Stream 5 delivers live events normally.
-      yield* Queue.offer(liveQueue, fakeEvent("thread.created"));
-      yield* TestClock.adjust("10 millis");
-      yield* TestClock.adjust("2 seconds");
-      const liveUpdate = yield* Queue.poll(updates);
-      expect(Option.isSome(liveUpdate)).toBe(true);
-
-      // Leaving stops resubscription.
-      yield* Scope.close(subScope, Exit.void);
-      yield* TestClock.adjust("60 seconds");
-      expect(attempts).toBe(5);
-    }).pipe(Effect.provide(harness.ctx), Effect.provide(Logger.layer([logger])));
-  }).pipe(Effect.scoped),
 );
 
 it.effect(
@@ -1228,9 +1375,7 @@ it.effect(
         yield* TestClock.adjust("2 seconds");
         const firstArrival = yield* Queue.poll(updates);
         expect(Option.isSome(firstArrival)).toBe(true);
-        while (Option.isSome(yield* Queue.poll(updates))) {
-          /* drain */
-        }
+        yield* Queue.clear(updates);
 
         // Transient mid-session registry failure -> loop keeps running and recovers on next sweep.
         registryMode = "failure";
@@ -1251,9 +1396,7 @@ it.effect(
         yield* TestClock.adjust("2 seconds");
         const recovered = yield* Queue.poll(updates);
         expect(Option.isSome(recovered)).toBe(true);
-        while (Option.isSome(yield* Queue.poll(updates))) {
-          /* drain */
-        }
+        yield* Queue.clear(updates);
 
         // F-7: adding member B to A (same kind "registered", unchanged board) must mark dirty!
         gateA = yield* Deferred.make<void>();
@@ -1266,9 +1409,7 @@ it.effect(
         yield* TestClock.adjust("100 millis");
         yield* TestClock.adjust("2 seconds");
         expect(Option.isSome(yield* Queue.poll(updates))).toBe(true);
-        while (Option.isSome(yield* Queue.poll(updates))) {
-          /* drain */
-        }
+        yield* Queue.clear(updates);
 
         // F-7: renaming shortName must mark dirty!
         gateA = yield* Deferred.make<void>();
@@ -1278,9 +1419,7 @@ it.effect(
         yield* TestClock.adjust("100 millis");
         yield* TestClock.adjust("2 seconds");
         expect(Option.isSome(yield* Queue.poll(updates))).toBe(true);
-        while (Option.isSome(yield* Queue.poll(updates))) {
-          /* drain */
-        }
+        yield* Queue.clear(updates);
 
         // F-7: same 2-project registry in reversed Map order -> no spurious update.
         gateA = yield* Deferred.make<void>();
@@ -1307,236 +1446,6 @@ it.effect(
 );
 
 it.effect(
-  "serializes last-viewer shutdown against a joining viewer so refreshes and dropCacheFiber stay intact",
-  () =>
-    Effect.gen(function* () {
-      const shutdownEntered = yield* Deferred.make<void>();
-      const shutdownGate = yield* Deferred.make<void>();
-      let gateShutdownOnce = true;
-
-      let readCount = 0;
-      const interruptedReads: number[] = [];
-      let gate1 = yield* Deferred.make<void>();
-      let gate2 = yield* Deferred.make<void>();
-
-      const hostLayer = Layer.effect(
-        OperationsSources.OperationsSources,
-        Effect.gen(function* () {
-          const schedule = yield* OperationsSources.makeBoardScheduler(
-            (_envId, projectId) =>
-              Effect.gen(function* () {
-                const n = ++readCount;
-                yield* Deferred.await(n === 1 ? gate1 : gate2).pipe(
-                  Effect.onInterrupt(() => Effect.sync(() => void interruptedReads.push(n))),
-                );
-                return { kind: "success" as const, board: makeBoardJson(projectId, `run-${n}`) };
-              }),
-            () => 0.5,
-          );
-          return OperationsSources.OperationsSources.of({
-            projects: () =>
-              Effect.succeed({
-                kind: "registered" as const,
-                projects: new Map([[projectA, { projectId: projectA, shortName: "A" }]]),
-                members: new Map(),
-              }),
-            readBoard: schedule,
-            observeBoard: schedule.observeBoard,
-            boardUpdates: schedule.boardUpdates,
-            cancelBackgroundRefreshes: schedule.cancelBackgroundRefreshes,
-          });
-        }),
-      );
-
-      const harness = yield* makeHarness({
-        hostLayer,
-        onStreamClose: Effect.suspend(() => {
-          if (!gateShutdownOnce) return Effect.void;
-          gateShutdownOnce = false;
-          return Deferred.succeed(shutdownEntered, undefined).pipe(
-            Effect.andThen(Deferred.await(shutdownGate)),
-          );
-        }),
-      });
-
-      yield* Effect.gen(function* () {
-        yield* setupDb();
-        const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
-        const operations = yield* Operations.OperationsService;
-
-        // Viewer 1 joins unfiltered (180s interval) and finishes board read #1; at +65s it is still fresh for Viewer 1 but stale for a focused Viewer 2 (60s).
-        const sub1Scope = yield* Scope.make();
-        const sub1 = yield* operations
-          .subscribe({ updates: true })
-          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(sub1Scope));
-        yield* Queue.take(sub1);
-        yield* Deferred.succeed(gate1, undefined);
-        yield* TestClock.adjust("2 seconds");
-        yield* Queue.take(sub1);
-        expect(readCount).toBe(1);
-        yield* TestClock.adjust("65 seconds");
-        expect(readCount).toBe(1);
-
-        // Viewer 1 leaves -> blocked inside Scope.close at shutdownGate.
-        const close1 = yield* Scope.close(sub1Scope, Exit.void).pipe(
-          Effect.forkChild({ startImmediately: true }),
-        );
-        yield* Deferred.await(shutdownEntered);
-
-        // Viewer 2 joins while Viewer 1 is still shutting down.
-        const sub2Scope = yield* Scope.make();
-        const sub2Fiber = yield* operations
-          .subscribe({ projectId: projectA, updates: true })
-          .pipe(
-            Stream.toQueue({ capacity: "unbounded" }),
-            Scope.provide(sub2Scope),
-            Effect.forkChild({ startImmediately: true }),
-          );
-        yield* TestClock.adjust("10 millis");
-
-        // Release Viewer 1's shutdown -> Viewer 1 must NOT cancel Viewer 2's board refresh or leak dropCacheFiber.
-        yield* Deferred.succeed(shutdownGate, undefined);
-        yield* Fiber.join(close1);
-        const sub2 = yield* Fiber.join(sub2Fiber);
-        const hello2 = yield* Queue.take(sub2);
-        expect(hello2._tag).toBe("hello");
-        expect(harness.activeEventSubscriptions).toBe(1);
-        yield* TestClock.adjust("10 millis");
-
-        // Viewer 2's board refresh must survive and deliver its update.
-        const activeRead = readCount;
-        expect(interruptedReads).not.toContain(activeRead);
-        yield* Deferred.succeed(gate2, undefined);
-        yield* TestClock.adjust("10 millis");
-        yield* TestClock.adjust("2 seconds");
-        const arrived = yield* Queue.poll(sub2);
-        expect(Option.isSome(arrived)).toBe(true);
-
-        // Viewer 1's 30s dropCacheFiber must have been cancelled and must not clear Viewer 2's cache.
-        let cachedLoads = 0;
-        yield* hub.load(
-          "overlap-cache",
-          () => Effect.sync(() => ++cachedLoads),
-          () => true,
-        );
-        yield* TestClock.adjust("35 seconds");
-        yield* hub.load(
-          "overlap-cache",
-          () => Effect.sync(() => ++cachedLoads),
-          () => true,
-        );
-        expect(cachedLoads).toBe(1);
-
-        yield* Scope.close(sub2Scope, Exit.void);
-      }).pipe(Effect.provide(harness.ctx));
-    }).pipe(Effect.scoped),
-);
-
-it.effect(
-  "rolls back a failed first subscription and does not block lifecycle permit on slow registry I/O",
-  () =>
-    Effect.gen(function* () {
-      let envCalls = 0;
-      const registryGate = yield* Deferred.make<void>();
-      const hostLayer = Layer.succeed(OperationsSources.OperationsSources, {
-        projects: () =>
-          Deferred.await(registryGate).pipe(Effect.as({ kind: "not_configured" as const })),
-        observeBoard: () => Effect.succeed(null),
-        readBoard: () => Effect.succeed({ kind: "not_configured" as const }),
-      });
-
-      const harness = yield* makeHarness({
-        hostLayer,
-        getEnvironmentId: Effect.suspend(() =>
-          ++envCalls === 1 ? Effect.die("env-defect") : Effect.succeed(environmentId),
-        ),
-      });
-
-      yield* Effect.gen(function* () {
-        yield* setupDb();
-        const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
-
-        // First subscription dies inside register -> must leave zero subscribers and zero watchers.
-        const failed = yield* Effect.exit(
-          hub
-            .subscribe({}, Effect.succeed({ revision: hub.currentRevision() }))
-            .pipe(Stream.runCollect),
-        );
-        expect(Exit.isFailure(failed)).toBe(true);
-        expect(harness.activeEventSubscriptions).toBe(0);
-
-        // Next subscription must NOT block on slow host.projects() and must start watchers cleanly.
-        const subScope = yield* Scope.make();
-        const subFiber = yield* hub
-          .subscribe({}, Effect.succeed({ revision: hub.currentRevision() }))
-          .pipe(
-            Stream.toQueue({ capacity: "unbounded" }),
-            Scope.provide(subScope),
-            Effect.forkChild({ startImmediately: true }),
-          );
-        yield* TestClock.adjust("10 millis");
-        const subOpt = subFiber.pollUnsafe();
-        expect(subOpt).toBeDefined();
-        yield* Deferred.succeed(registryGate, undefined);
-        const sub = yield* Fiber.join(subFiber);
-        expect(Option.isSome(yield* Queue.poll(sub))).toBe(true);
-        expect(harness.activeEventSubscriptions).toBe(1);
-
-        yield* Scope.close(subScope, Exit.void);
-        expect(harness.activeEventSubscriptions).toBe(0);
-      }).pipe(Effect.provide(harness.ctx));
-    }).pipe(Effect.scoped),
-);
-
-it.effect("delivers coalesced updates within 5s even when wall clock steps backward", () =>
-  Effect.gen(function* () {
-    const baseClock = yield* Clock.Clock;
-    let wallOffsetMs = 0;
-    const shiftClock: Clock.Clock = {
-      ...baseClock,
-      currentTimeMillis: Effect.map(baseClock.currentTimeMillis, (ms) => ms + wallOffsetMs),
-      currentTimeMillisUnsafe: () => baseClock.currentTimeMillisUnsafe() + wallOffsetMs,
-      currentTimeNanos: Effect.map(
-        baseClock.currentTimeNanos,
-        (ns) => ns + BigInt(wallOffsetMs) * 1_000_000n,
-      ),
-      currentTimeNanosUnsafe: () =>
-        baseClock.currentTimeNanosUnsafe() + BigInt(wallOffsetMs) * 1_000_000n,
-    };
-
-    yield* Effect.gen(function* () {
-      yield* TestClock.setTime(Date.parse("2026-12-20T01:00:00.000Z"));
-      const harness = yield* makeHarness();
-      yield* Effect.gen(function* () {
-        yield* setupDb();
-        const operations = yield* Operations.OperationsService;
-        const subScope = yield* Scope.make();
-        const updates = yield* operations
-          .subscribe({ updates: true })
-          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
-        const hello = yield* Queue.take(updates);
-        // Drain initial attach-sync update if present.
-        yield* TestClock.adjust("2 seconds");
-        const baseRev = Option.match(yield* Queue.poll(updates), {
-          onNone: () => hello.revision,
-          onSome: (u) => u.revision,
-        });
-
-        // Mark dirty, then roll wall clock back 1 hour while monotonic clock and sleeps keep advancing.
-        yield* harness.emit(fakeEvent("thread.created"));
-        yield* TestClock.adjust("100 millis");
-        wallOffsetMs = -3_600_000;
-        yield* TestClock.adjust("5 seconds");
-        const rolled = yield* Queue.poll(updates);
-        expect(Option.isSome(rolled)).toBe(true);
-        if (Option.isSome(rolled)) expect(rolled.value.revision).toBeGreaterThan(baseRev);
-        yield* Scope.close(subScope, Exit.void);
-      }).pipe(Effect.provide(harness.ctx));
-    }).pipe(Effect.provideService(Clock.Clock, shiftClock));
-  }).pipe(Effect.scoped),
-);
-
-it.effect(
   "reads each registered board at most once per interval for 17 boards and bounds 65-board registries",
   () =>
     Effect.gen(function* () {
@@ -1553,10 +1462,9 @@ it.effect(
             Effect.gen(function* () {
               const schedule = yield* OperationsSources.makeBoardScheduler(
                 (_envId, projectId) =>
-                  Effect.gen(function* () {
+                  Effect.sync(() => {
                     totalStarts++;
                     counts.set(projectId, (counts.get(projectId) ?? 0) + 1);
-                    yield* Effect.sleep("10 millis");
                     return { kind: "success" as const, board: makeBoardJson(projectId, "running") };
                   }),
                 () => 0.5,
@@ -1592,7 +1500,7 @@ it.effect(
           .subscribe({ updates: true })
           .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
         yield* Queue.take(updates);
-        for (let i = 0; i < 12; i++) yield* TestClock.adjust("5 seconds");
+        yield* TestClock.adjust("60 seconds");
         expect(h17.getTotalStarts()).toBe(17);
         for (const id of h17.ids) expect(h17.counts.get(id)).toBe(1);
         yield* Scope.close(subScope, Exit.void);
@@ -1608,7 +1516,7 @@ it.effect(
           .subscribe({ updates: true })
           .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
         yield* Queue.take(updates);
-        for (let i = 0; i < 40; i++) yield* TestClock.adjust("1 second");
+        yield* TestClock.adjust("40 seconds");
         const summary = yield* operations.getSummary({});
         expect(summary.sources.find((s) => s.sourceId === "uit_lead_boards")?.coverage).toBe(
           "partial",
@@ -1778,19 +1686,15 @@ it.effect(
           .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
         yield* Queue.take(updates);
         // Complete initial 64-board sweep + attach update (all 64 boards fresh at t ~ 0..2s, next sweep at 180s).
-        for (let i = 0; i < 4; i++) yield* TestClock.adjust("100 millis");
+        yield* TestClock.adjust("400 millis");
         yield* TestClock.adjust("2 seconds");
-        while (Option.isSome(yield* Queue.poll(updates))) {
-          /* drain */
-        }
+        yield* Queue.clear(updates);
         // Swap r-64 for r-65 and trigger prompt sweep via view load of r-65.
         rActive = [...rIds.slice(0, 63), rIds[64]!];
         yield* operations.getSummary({});
-        for (let i = 0; i < 4; i++) yield* TestClock.adjust("100 millis");
+        yield* TestClock.adjust("400 millis");
         yield* TestClock.adjust("5 seconds");
-        while (Option.isSome(yield* Queue.poll(updates))) {
-          /* drain */
-        }
+        yield* Queue.clear(updates);
         const r01ReadsBeforeLate = rCounts.get(rIds[0]!) ?? 0;
         const regReadsBeforeLate = rRegReads;
 
@@ -1821,7 +1725,7 @@ it.effect(
 
 it.effect("invalidates after a delayed first registry observation", () =>
   Effect.gen(function* () {
-    // R-3: delayed first registry observation must invalidate cached Summary from before it completed.
+    // R-3: delayed first registry observation must send an update for the registry change.
     const firstRegGate = yield* Deferred.make<void>();
     let firstRegCalls = 0;
     let currentName = "A";
@@ -1860,9 +1764,9 @@ it.effect("invalidates after a delayed first registry observation", () =>
       yield* TestClock.adjust("2 seconds");
       yield* Queue.take(updates);
 
-      // Cache Summary showing "A", then change registry to "Renamed A" and release initial board-loop read.
-      const cachedSummary = yield* operations.getSummary({});
-      expect(cachedSummary.projects.find((p) => p.projectId === projectA)?.shortName).toBe("A");
+      // Change the registry before releasing the initial board-loop read.
+      const initialSummary = yield* operations.getSummary({});
+      expect(initialSummary.projects.find((p) => p.projectId === projectA)?.shortName).toBe("A");
       currentName = "Renamed A";
       yield* Deferred.succeed(firstRegGate, undefined);
       yield* TestClock.adjust("100 millis");
@@ -1921,166 +1825,6 @@ it.effect("survives an unexpected board-loop defect and retries at normal sweep 
       expect(sweepCalls).toBe(2);
     }).pipe(Effect.provide(h4.ctx), Effect.provide(Logger.layer([logger])));
   }).pipe(Effect.scoped),
-);
-
-it.effect(
-  "does not freeze null, refresh_pending, stale or registry-failure board states in the hub cache while still sharing fresh current boards",
-  () =>
-    Effect.gen(function* () {
-      const startMs = Date.parse("2026-12-20T00:00:00.000Z");
-      yield* TestClock.setTime(startMs);
-      let registryMode: "registered" | "failure" = "registered";
-      let projectCalls = 0;
-      let boardReads = 0;
-      let gate = yield* Deferred.make<void>();
-      let nextBoard:
-        | { readonly kind: "success"; readonly board: ReturnType<typeof makeBoardJson> }
-        | { readonly kind: "failure"; readonly code: "timeout" } = {
-        kind: "success",
-        board: makeBoardJson(projectA, "running"),
-      };
-
-      const hostLayer = Layer.effect(
-        OperationsSources.OperationsSources,
-        Effect.gen(function* () {
-          const schedule = yield* OperationsSources.makeBoardScheduler(
-            () =>
-              Effect.gen(function* () {
-                boardReads++;
-                yield* Deferred.await(gate);
-                return nextBoard;
-              }),
-            () => 0.5,
-          );
-          return OperationsSources.OperationsSources.of({
-            projects: () =>
-              Effect.sync(() => {
-                projectCalls++;
-                return registryMode === "failure"
-                  ? ({ kind: "failure", code: "invalid_registry" } as const)
-                  : ({
-                      kind: "registered",
-                      projects: new Map([[projectA, { projectId: projectA, shortName: "A" }]]),
-                      members: new Map(),
-                    } as const);
-              }),
-            readBoard: schedule,
-            observeBoard: schedule.observeBoard,
-          });
-        }),
-      );
-
-      const harness = yield* makeHarness({ hostLayer });
-      yield* Effect.gen(function* () {
-        yield* setupDb();
-        const operations = yield* Operations.OperationsService;
-        const subScope = yield* Scope.make();
-        const updates = yield* operations
-          .subscribe({ projectId: projectA, updates: true })
-          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
-        const hello = yield* Queue.take(updates);
-        // hello started cold board read #1 and saw null; drain attach-sync update so revision stays fixed.
-        expect(hello._tag).toBe("hello");
-        if (hello._tag === "hello") {
-          expect(hello.sources.find((s) => s.sourceId === "uit_lead_boards")?.state).toBe(
-            "unavailable",
-          );
-        }
-        expect(boardReads).toBe(1);
-        yield* TestClock.adjust("2 seconds");
-        const rev = (yield* Queue.take(updates)).revision;
-
-        // 1. Cold start (null board): not frozen in cache; finishing read becomes visible at the same revision.
-        const cold = yield* operations.getSummary({ projectId: projectA });
-        expect(cold.revision).toBe(rev);
-        expect(cold.projects.find((p) => p.projectId === projectA)?.leadStatus).toBe("unavailable");
-        yield* Deferred.succeed(gate, undefined);
-        yield* TestClock.adjust("10 millis");
-        const warm = yield* operations.getSummary({ projectId: projectA });
-        expect(warm.revision).toBe(rev);
-        expect(warm.projects.find((p) => p.projectId === projectA)?.leadStatus).toBe("active");
-        expect(warm.rollup.progress?.running).toBe(1);
-        expect(warm.sources.find((s) => s.sourceId === "uit_lead_boards")?.state).toBe("fresh");
-
-        // 2. Fresh current board IS cached: Summary + views share one load while inside 60s window.
-        const callsWhileWarm = projectCalls;
-        for (const view of ["overview", "kanban", "workers", "blockers"] as const) {
-          const v = yield* operations.getView({ projectId: projectA, view });
-          expect(v.revision).toBe(rev);
-        }
-        expect(projectCalls).toBe(callsWhileWarm);
-
-        // 3. Focused freshness window (60s) expires with no domain event: cache must re-read, kick off refresh_pending, and show finished board without waiting for an event.
-        gate = yield* Deferred.make<void>();
-        nextBoard = { kind: "success", board: makeBoardJson(projectA, "done") };
-        yield* TestClock.adjust("60 seconds");
-        const pending = yield* operations.getSummary({ projectId: projectA });
-        expect(pending.revision).toBe(rev);
-        expect(pending.sources.find((s) => s.sourceId === "uit_lead_boards")).toMatchObject({
-          state: "stale",
-          lastErrorCode: "refresh_pending",
-        });
-        expect(boardReads).toBe(2);
-        yield* Deferred.succeed(gate, undefined);
-        yield* TestClock.adjust("10 millis");
-        const refreshed = yield* operations.getSummary({ projectId: projectA });
-        expect(refreshed.revision).toBe(rev);
-        expect(refreshed.sources.find((s) => s.sourceId === "uit_lead_boards")?.state).toBe(
-          "fresh",
-        );
-        expect(refreshed.rollup.progress?.doneInWindow).toBe(1);
-        expect(refreshed.rollup.progress?.running).toBe(0);
-
-        // 4. Stale failure board is not frozen: after backoff expires, retry recovery becomes visible at the same revision.
-        gate = yield* Deferred.make<void>();
-        nextBoard = { kind: "failure", code: "timeout" };
-        yield* TestClock.adjust("60 seconds");
-        yield* operations.getSummary({ projectId: projectA });
-        yield* Deferred.succeed(gate, undefined);
-        yield* TestClock.adjust("10 millis");
-        const failed = yield* operations.getSummary({ projectId: projectA });
-        expect(failed.revision).toBe(rev);
-        expect(failed.sources.find((s) => s.sourceId === "uit_lead_boards")).toMatchObject({
-          state: "stale",
-          lastErrorCode: "timeout",
-          consecutiveFailures: 1,
-        });
-        gate = yield* Deferred.make<void>();
-        nextBoard = { kind: "success", board: makeBoardJson(projectA, "running") };
-        yield* TestClock.adjust("30 seconds");
-        yield* operations.getSummary({ projectId: projectA });
-        yield* Deferred.succeed(gate, undefined);
-        yield* TestClock.adjust("10 millis");
-        const recovered = yield* operations.getSummary({ projectId: projectA });
-        expect(recovered.revision).toBe(rev);
-        expect(recovered.sources.find((s) => s.sourceId === "uit_lead_boards")).toMatchObject({
-          state: "fresh",
-          consecutiveFailures: 0,
-        });
-        expect(recovered.rollup.progress?.running).toBe(1);
-
-        // 5. Registry failure is not frozen once registry recovers.
-        yield* TestClock.adjust("60 seconds");
-        registryMode = "failure";
-        const regFailed = yield* operations.getSummary({ projectId: projectA });
-        expect(regFailed.revision).toBe(rev);
-        expect(regFailed.sources.find((s) => s.sourceId === "uit_lead_boards")).toMatchObject({
-          availability: "error",
-          lastErrorCode: "invalid_registry",
-        });
-        registryMode = "registered";
-        gate = yield* Deferred.make<void>();
-        const regRecoveredPending = yield* operations.getSummary({ projectId: projectA });
-        expect(regRecoveredPending.revision).toBe(rev);
-        expect(
-          regRecoveredPending.sources.find((s) => s.sourceId === "uit_lead_boards")?.availability,
-        ).toBe("available");
-        yield* Deferred.succeed(gate, undefined);
-        yield* TestClock.adjust("10 millis");
-
-        yield* Scope.close(subScope, Exit.void);
-      }).pipe(Effect.provide(harness.ctx));
-    }).pipe(Effect.scoped),
 );
 
 it.effect(
@@ -2171,9 +1915,7 @@ it.effect(
           .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(sub2Scope));
         yield* Queue.take(sub2);
         yield* TestClock.adjust("2 seconds");
-        while (Option.isSome(yield* Queue.poll(sub1))) {
-          /* drain */
-        }
+        yield* Queue.clear(sub1);
 
         // 2. Trigger sweep #2 with an older registry snapshot {A} by closing sub2, and hold sweep #2 before pruneBoards.
         holdNextSweepRegistry = true;

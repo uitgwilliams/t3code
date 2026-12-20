@@ -155,7 +155,7 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
     const retired = job.pruned || (tracked !== undefined && !tracked.has(projectId));
     const previous = retired ? undefined : cache.get(job.key)?.result;
     if (observed.kind === "not_configured") {
-      if (!retired) {
+      if (previous) {
         cache.delete(job.key);
         notify(job.key, projectId, previous, observed, 0);
       }
@@ -267,6 +267,7 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
     );
   });
   const refreshing = new Map<string, Fiber.Fiber<BoardResult>>();
+  const cancelling = new Set<Fiber.Fiber<BoardResult>>();
   const observeBoard = Effect.fn("OperationsSources.observeBoard")(function* (
     environmentId: EnvironmentId,
     projectId: ProjectId,
@@ -312,7 +313,7 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
     );
   });
   const cancelBackgroundRefreshes = Effect.suspend(() => {
-    const fibers = [...refreshing.values()];
+    const fibers = [...refreshing.values(), ...cancelling];
     refreshing.clear();
     exposedPending.clear();
     trackedByEnv.clear();
@@ -349,6 +350,8 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
       for (const [k, fiber] of refreshing) {
         if (!isRemoved(k)) continue;
         refreshing.delete(k);
+        cancelling.add(fiber);
+        fiber.addObserver(() => cancelling.delete(fiber));
         fibers.push(fiber);
         wakeOnInit(k);
       }

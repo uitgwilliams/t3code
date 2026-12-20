@@ -3,11 +3,9 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
-import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
@@ -32,14 +30,6 @@ type Subscriber = {
   readonly window: "24h" | "7d";
   readonly queue: Queue.Queue<number>;
 };
-type Inflight = {
-  readonly revision: number;
-  readonly done: Deferred.Deferred<Exit.Exit<unknown, unknown>>;
-  fiber?: Fiber.Fiber<unknown, unknown>;
-  waiters: number;
-};
-type CacheEntry = Inflight | { readonly revision: number; readonly value: unknown; done?: never };
-
 export const relevantOperationsEventTypes = [
   "thread.created",
   "thread.archived",
@@ -100,11 +90,6 @@ export class OperationsRefreshHub extends Context.Service<
   OperationsRefreshHub,
   {
     readonly currentRevision: () => number;
-    readonly load: <A, E>(
-      key: string,
-      run: (revision: number) => Effect.Effect<A, E>,
-      isCacheable: (value: A, now: number) => boolean,
-    ) => Effect.Effect<A, E>;
     readonly observeTimerHint: (hint: TimerHint) => Effect.Effect<void>;
     readonly subscribe: <A extends { readonly revision: number }, E>(
       input: { readonly projectId?: ProjectId; readonly window?: "24h" | "7d" },
@@ -139,25 +124,17 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
 
   let revision = Math.max(0, Math.floor(yield* Clock.currentTimeMillis));
   const subscribers = new Set<Subscriber>();
-  const cache = new Map<string, CacheEntry>();
   const timerHints = new Map<string, TimerHint>();
   const boardRetryAt = new Map<ProjectId, number>();
   const hubWake = yield* Queue.sliding<void>(1);
   const boardWake = yield* Queue.sliding<void>(1);
   const lifecycle = Semaphore.makeUnsafe(1);
   let activeScope: Scope.Closeable | null = null;
-  let dropCacheFiber: Fiber.Fiber<void> | null = null;
   let dirty: { first: number; last: number } | null = null;
   let timer: { deadline: number; fireAt: number } | null = null;
 
-  const rememberCache = (key: string, entry: CacheEntry) => {
-    cache.delete(key);
-    cache.set(key, entry);
-    if (cache.size > 8) cache.delete(cache.keys().next().value!);
-  };
   const bumpRevision = (now: number) => {
     revision = Math.max(revision + 1, Math.floor(now));
-    cache.clear();
     return revision;
   };
   const syncTimer = (now: number, notify = true) => {
@@ -239,7 +216,10 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
     }
   });
 
-  const runBoardLoop = Effect.fnUntraced(function* (envId: EnvironmentId, scope: Scope.Scope) {
+  const runBoardLoop = Effect.fn("OperationsRefreshHub.runBoardLoop")(function* (
+    envId: EnvironmentId,
+    scope: Scope.Scope,
+  ) {
     let lastSig: string | null = null;
     let listeningBoards = false;
     let trackedProjects: ReadonlySet<ProjectId> | null = null;
@@ -339,8 +319,6 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
             syncTimer(yield* Clock.currentTimeMillis);
             return sub;
           }
-          if (dropCacheFiber) yield* Fiber.interrupt(dropCacheFiber);
-          dropCacheFiber = null;
           yield* Queue.clear(hubWake);
           yield* Queue.clear(boardWake);
           bumpRevision(yield* Clock.currentTimeMillis);
@@ -406,75 +384,9 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
         boardRetryAt.clear();
         if (scope) yield* Scope.close(scope, Exit.void);
         if (host.cancelBackgroundRefreshes) yield* host.cancelBackgroundRefreshes;
-        dropCacheFiber = yield* Effect.sleep("30 seconds").pipe(
-          Effect.andThen(Effect.sync(() => void (subscribers.size === 0 && cache.clear()))),
-          Effect.forkIn(hubScope, { startImmediately: true }),
-        );
       }),
     );
   });
-
-  const load = <A, E2>(
-    key: string,
-    run: (rev: number) => Effect.Effect<A, E2>,
-    isCacheable: (value: A, now: number) => boolean,
-  ): Effect.Effect<A, E2> =>
-    Effect.suspend(() =>
-      subscribers.size === 0
-        ? run(revision)
-        : Effect.uninterruptibleMask((restore) =>
-            Effect.gen(function* () {
-              const now = yield* Clock.currentTimeMillis;
-              const rev = revision;
-              const hit = cache.get(key);
-              if (hit?.revision === rev && !hit.done) {
-                if (isCacheable(hit.value as A, now)) {
-                  rememberCache(key, hit);
-                  return hit.value as A;
-                }
-                cache.delete(key);
-              }
-              const entry: Inflight =
-                hit?.revision === rev && hit.done
-                  ? (rememberCache(key, hit), hit.waiters++, hit)
-                  : { revision: rev, done: Deferred.makeUnsafe(), waiters: 1 };
-              if (!entry.fiber) {
-                rememberCache(key, entry);
-                entry.fiber = yield* Effect.exit(restore(run(rev))).pipe(
-                  Effect.tap((exit) =>
-                    Effect.map(Clock.currentTimeMillis, (doneAt) => {
-                      if (cache.get(key) === entry) {
-                        if (
-                          Exit.isSuccess(exit) &&
-                          isCacheable(exit.value, doneAt) &&
-                          revision === rev &&
-                          subscribers.size > 0
-                        )
-                          rememberCache(key, { revision: rev, value: exit.value });
-                        else cache.delete(key);
-                      }
-                      Deferred.doneUnsafe(entry.done, Exit.succeed(exit));
-                    }),
-                  ),
-                  Effect.forkIn(hubScope, { startImmediately: true }),
-                );
-              }
-              const exit = yield* restore(Deferred.await(entry.done)).pipe(
-                Effect.onInterrupt(() =>
-                  Effect.suspend(() =>
-                    --entry.waiters > 0
-                      ? Effect.void
-                      : (cache.get(key) === entry && cache.delete(key),
-                        entry.fiber ? Fiber.interrupt(entry.fiber) : Effect.void),
-                  ),
-                ),
-              );
-              return Exit.isSuccess(exit)
-                ? (exit.value as A)
-                : yield* Effect.failCause(exit.cause as Cause.Cause<E2>);
-            }),
-          ),
-    );
 
   const observeTimerHint = Effect.fnUntraced(function* (hint: TimerHint) {
     if (subscribers.size === 0) return;
@@ -505,7 +417,6 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
 
   return OperationsRefreshHub.of({
     currentRevision: () => revision,
-    load,
     observeTimerHint,
     subscribe,
   });
