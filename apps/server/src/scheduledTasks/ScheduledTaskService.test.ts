@@ -1,7 +1,7 @@
 import * as NodeUtil from "node:util";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import { assert, it } from "@effect/vitest";
+import { assert, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import {
   CommandId,
@@ -49,6 +49,7 @@ import { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { ServerActivation } from "../serverActivation.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -2297,5 +2298,59 @@ it.effect(
           ["worktree"],
         );
       }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
+it.effect.each(["accepted", "rejected", "absent", "unverified"] as const)(
+  "recovers a one-time consume claim with a %s receipt",
+  (receipt) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const runAt = "2026-09-09T12:00:00.000Z";
+      const startedAt = "2026-09-09T11:59:00.000Z";
+      const id = "once-consume-restart";
+      const token = "consume-token";
+      yield* insertRow(
+        sql,
+        {
+          id,
+          next: null,
+          enabled: 1,
+          status: "running",
+          scheduleJson: JSON.stringify({ type: "once", runAt }),
+        },
+        startedAt,
+      );
+      yield* sql`
+        UPDATE scheduled_tasks SET last_run_at = ${startedAt}, consumed_run_at = ${runAt},
+          consume_claim_json = ${JSON.stringify({ token, nextRunAt: runAt, threadId: null })}
+        WHERE task_id = ${id}
+      `;
+      if (receipt !== "absent") {
+        yield* sql`
+          INSERT INTO orchestration_command_receipts
+            (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+          VALUES (${`scheduled-task:${id}:${Date.parse(startedAt)}:manual:${token}`}, 'thread',
+            'thread:once', ${receipt === "unverified" ? "message.dispatch" : "thread.create"},
+            ${startedAt}, 1, ${receipt === "rejected" ? "rejected" : "accepted"}, NULL)
+        `;
+      }
+      yield* TestClock.setTime(Date.parse(startedAt));
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const task = yield* service.find(ScheduledTaskId.make(id));
+        expect(task).toMatchObject({
+          enabled: receipt !== "unverified",
+          nextRunAt: receipt === "absent" || receipt === "rejected" ? runAt : null,
+          lastRunStatus: receipt === "accepted" ? "succeeded" : "failed",
+          runCount: 1,
+        });
+        if (receipt === "unverified") {
+          expect(task?.lastRunError).toContain("could not verify delivery");
+        }
+      }).pipe(
+        Effect.provide(makeScheduledTaskServiceLayer({ sql })),
+        Effect.provideService(ServerActivation, Effect.never),
+      );
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );

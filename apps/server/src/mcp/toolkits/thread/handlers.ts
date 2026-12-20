@@ -207,7 +207,11 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           message: "The scheduled task was not found.",
         });
       const { task, threadId } = yield* scheduler
-        .runNow({ id: input.taskId })
+        .runNow({
+          id: input.taskId,
+          consumeSchedule: input.consumeSchedule,
+          expectedNextRunAt: input.expectedNextRunAt,
+        })
         .pipe(
           Effect.mapError(
             (error) =>

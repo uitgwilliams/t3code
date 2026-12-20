@@ -461,3 +461,220 @@ it.effect("a gate that fails after the clock steps back does not reopen its slot
     }).pipe(Effect.provide(gatedLayer));
   }),
 );
+
+it.effect.each([false, true])(
+  "consumes a one-time slot atomically and cannot rearm it (timer due during dispatch: %s)",
+  (dueDuringDispatch) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-11-01T07:59:00.000Z"));
+      const expectedNextRunAt = "2026-11-01T08:00:00.000Z";
+      const gateLaunch = yield* Ref.make(false);
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const launches = yield* Ref.make<ReadonlyArray<string>>([]);
+      const launchedThread = ThreadId.make("thread:consumed-once");
+      const layer = makeScheduledTaskServiceLayer({
+        decorateLaunch: (real) => ({
+          ...real,
+          launch: (request) =>
+            Ref.update(launches, (all) => [...all, request.initialMessage?.text ?? ""]).pipe(
+              Effect.andThen(Deferred.succeed(entered, undefined)),
+              Effect.andThen(Ref.get(gateLaunch)),
+              Effect.flatMap((gate) => (gate ? Deferred.await(release) : Effect.void)),
+              Effect.as(makeStubLaunchResult(launchedThread, request)),
+            ),
+          isNonGitProject: () => Effect.succeed(false),
+        }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const original = yield* decodeInput({
+          ...input,
+          schedule: { type: "once", runAt: expectedNextRunAt },
+        });
+        const { task } = yield* service.upsert(original);
+        const claim = { id: task.id, consumeSchedule: true, expectedNextRunAt };
+        const stale = yield* Effect.result(
+          service.runNow({ ...claim, expectedNextRunAt: "2026-11-01T08:01:00.000Z" }),
+        );
+        expect(stale._tag).toBe("Failure");
+
+        const missing = yield* service
+          .runNow({ id: task.id, consumeSchedule: true })
+          .pipe(Effect.flip);
+        expect(missing.message).toContain("expectedNextRunAt");
+        for (const consumeSchedule of [undefined, false]) {
+          const unexpected = yield* service
+            .runNow({ id: task.id, consumeSchedule, expectedNextRunAt })
+            .pipe(Effect.flip);
+          expect(unexpected).toMatchObject({
+            _tag: "ScheduledTaskError",
+            message: "Set consumeSchedule to true when passing expectedNextRunAt.",
+          });
+        }
+        expect(yield* Ref.get(launches)).toEqual([]);
+        expect(yield* service.find(task.id)).toMatchObject({
+          nextRunAt: expectedNextRunAt,
+          lastRunStatus: "never",
+          runCount: 0,
+        });
+        yield* service.setEnabled({ id: task.id, enabled: false });
+        const paused = yield* service.runNow(claim).pipe(Effect.flip);
+        expect(paused.message).toContain("enabled one-time schedule");
+        yield* service.setEnabled({ id: task.id, enabled: true });
+
+        yield* Ref.set(gateLaunch, true);
+        const early = yield* Effect.forkChild(service.runNow(claim));
+        yield* Deferred.await(entered);
+        expect(yield* service.find(task.id)).toMatchObject({
+          lastRunStatus: "running",
+          nextRunAt: null,
+        });
+        const concurrent = yield* Effect.result(service.runNow(claim));
+        expect(concurrent._tag).toBe("Failure");
+        if (dueDuringDispatch) yield* TestClock.adjust("66 seconds");
+        yield* Deferred.succeed(release, undefined);
+        expect(yield* Fiber.join(early)).toMatchObject({
+          threadId: launchedThread,
+          task: { id: task.id, projectId: task.projectId, nextRunAt: null, runCount: 1 },
+        });
+        yield* TestClock.adjust(dueDuringDispatch ? "6 seconds" : "66 seconds");
+        expect(yield* Ref.get(launches)).toEqual([task.prompt]);
+        expect((yield* service.listRuns({ id: task.id })).runs).toMatchObject([
+          { taskId: task.id, trigger: "manual", threadId: launchedThread },
+        ]);
+
+        yield* service.setEnabled({ id: task.id, enabled: false });
+        expect(
+          (yield* service.setEnabled({ id: task.id, enabled: true })).task.nextRunAt,
+        ).toBeNull();
+        expect(
+          (yield* service.upsert({ ...original, id: task.id, title: "Edited" })).task.nextRunAt,
+        ).toBeNull();
+        const newTime = "2026-11-01T08:10:00.000Z";
+        expect(
+          (yield* service.upsert({
+            ...original,
+            id: task.id,
+            schedule: { type: "once", runAt: newTime },
+          })).task.nextRunAt,
+        ).toBe(newTime);
+      }).pipe(Effect.provide(layer));
+    }),
+);
+
+it.effect.each([false, true])("restores an undelivered one-time slot (past: %s)", (past) =>
+  Effect.gen(function* () {
+    const expectedNextRunAt = "2026-11-01T08:00:00.000Z";
+    yield* TestClock.setTime(Date.parse("2026-11-01T07:59:00.000Z"));
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* decodeInput({
+          ...input,
+          schedule: { type: "once", runAt: expectedNextRunAt },
+        }),
+      );
+      const attempted = yield* service.runNow({
+        id: task.id,
+        consumeSchedule: true,
+        expectedNextRunAt,
+      });
+      expect(attempted.threadId).toBeNull();
+      expect(attempted.task.nextRunAt).toBe(expectedNextRunAt);
+      expect(attempted.task.lastRunStatus).toBe("failed");
+    }).pipe(Effect.provide(past ? slowLaunchLayer : failingLaunchLayer));
+  }).pipe(Effect.provideService(ServerActivation, Effect.never)),
+);
+
+it.effect("refuses to consume a recurring task", () =>
+  Effect.gen(function* () {
+    const service = yield* ScheduledTaskService.ScheduledTaskService;
+    const { task } = yield* service.upsert(
+      yield* decodeInput({
+        ...input,
+        schedule: { type: "interval", everyMs: 60_000 },
+      }),
+    );
+    const error = yield* service
+      .runNow({
+        id: task.id,
+        consumeSchedule: true,
+        expectedNextRunAt: task.nextRunAt ?? undefined,
+      })
+      .pipe(Effect.flip);
+    expect(error.message).toContain("one-time");
+    expect(yield* service.find(task.id)).toMatchObject({ lastRunStatus: "never", runCount: 0 });
+  }).pipe(
+    Effect.provide(failingLaunchLayer),
+    Effect.provideService(ServerActivation, Effect.never),
+  ),
+);
+
+it.effect("refuses a consume claim while the one-time timer is dispatching", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-01T07:59:00.000Z"));
+    const expectedNextRunAt = "2026-11-01T08:00:00.000Z";
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    const layer = makeScheduledTaskServiceLayer({
+      decorateLaunch: (real) => ({
+        ...real,
+        launch: (request) =>
+          Deferred.succeed(entered, undefined).pipe(
+            Effect.andThen(Deferred.await(release)),
+            Effect.as(makeStubLaunchResult(ThreadId.make("thread:timer-wins"), request)),
+          ),
+        isNonGitProject: () => Effect.succeed(false),
+      }),
+    });
+    yield* Effect.gen(function* () {
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { task } = yield* service.upsert(
+        yield* decodeInput({
+          ...input,
+          schedule: { type: "once", runAt: expectedNextRunAt },
+        }),
+      );
+      yield* TestClock.adjust("66 seconds");
+      yield* Deferred.await(entered);
+      const error = yield* service
+        .runNow({
+          id: task.id,
+          consumeSchedule: true,
+          expectedNextRunAt,
+        })
+        .pipe(Effect.flip);
+      expect(error.message).toContain("already running");
+      yield* Deferred.succeed(release, undefined);
+      yield* service.subscribeList().pipe(
+        Stream.filter(({ tasks }) =>
+          tasks.some(({ id, runCount }) => id === task.id && runCount === 1),
+        ),
+        Stream.runHead,
+      );
+      expect((yield* service.listRuns({ id: task.id })).runs).toMatchObject([
+        { trigger: "scheduled", threadId: "thread:timer-wins" },
+      ]);
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
+it.effect("keeps the one-time slot when consumeSchedule is explicitly false", () =>
+  Effect.gen(function* () {
+    const expectedNextRunAt = "2026-11-01T08:00:00.000Z";
+    yield* TestClock.setTime(Date.parse("2026-11-01T07:59:00.000Z"));
+    const service = yield* ScheduledTaskService.ScheduledTaskService;
+    const { task } = yield* service.upsert(
+      yield* decodeInput({
+        ...input,
+        schedule: { type: "once", runAt: expectedNextRunAt },
+      }),
+    );
+    const early = yield* service.runNow({
+      id: task.id,
+      consumeSchedule: false,
+    });
+    expect(early.task.nextRunAt).toBe(expectedNextRunAt);
+  }).pipe(Effect.provide(slowLaunchLayer), Effect.provideService(ServerActivation, Effect.never)),
+);
