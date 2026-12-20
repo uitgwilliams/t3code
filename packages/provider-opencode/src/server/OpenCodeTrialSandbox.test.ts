@@ -614,6 +614,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
         ["gpg.ssh.defaultKeyCommand", "fixture-command"],
         ["core.sshCommand", "fixture-command"],
         ["core.askPass", "fixture-command"],
+        ["core.gitProxy", "fixture-command"],
         ["credential.helper", "!fixture-command"],
         ["credential.https://example.invalid.helper", "!fixture-command"],
         ["credential.https://example.invalid/repo.git.helper", "/usr/bin/fixture-helper"],
@@ -685,6 +686,143 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAva
         assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
         git(fixture.cwd, "config", "--unset", setting);
       }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+  "refuses nested bare repositories and nested Git dirs before write-back",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const worktree = {
+        cwd: fixture.cwd,
+        protectedPath: () => false,
+        writable: true,
+      };
+      const trial = yield* prepareWorktree(worktree);
+      yield* fs.writeFileString(NodePath.join(trial.directory, "edit.txt"), "trial edit");
+
+      // Nested bare repository created by the trial.
+      const bareRepo = NodePath.join(trial.directory, "nested", "bare-repo");
+      yield* fs.makeDirectory(NodePath.join(bareRepo, "objects"), { recursive: true });
+      yield* fs.makeDirectory(NodePath.join(bareRepo, "refs"), { recursive: true });
+      yield* fs.writeFileString(NodePath.join(bareRepo, "HEAD"), "ref: refs/heads/main\n");
+      const bareRefusal = yield* trial.writeBack.pipe(Effect.flip);
+      assert.strictEqual(bareRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", "bare-repo")));
+      yield* fs.remove(bareRepo, { recursive: true });
+
+      // Nested .git directory created by the trial even without extra protectedPath rules.
+      const nestedGit = NodePath.join(trial.directory, "nested", ".git");
+      yield* fs.makeDirectory(nestedGit, { recursive: true });
+      yield* fs.writeFileString(NodePath.join(nestedGit, "HEAD"), "ref: refs/heads/main\n");
+      const nestedGitRefusal = yield* trial.writeBack.pipe(Effect.flip);
+      assert.strictEqual(nestedGitRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", ".git")));
+      yield* fs.remove(nestedGit, { recursive: true });
+
+      // Nested bare repository whose objects and refs entries are executable regular files.
+      const execFilesBare = NodePath.join(trial.directory, "nested", "exec-files-bare");
+      yield* fs.makeDirectory(execFilesBare, { recursive: true });
+      yield* fs.writeFileString(NodePath.join(execFilesBare, "objects"), "placeholder\n");
+      yield* fs.chmod(NodePath.join(execFilesBare, "objects"), 0o755);
+      yield* fs.writeFileString(NodePath.join(execFilesBare, "refs"), "placeholder\n");
+      yield* fs.chmod(NodePath.join(execFilesBare, "refs"), 0o755);
+      yield* fs.writeFileString(NodePath.join(execFilesBare, "HEAD"), "ref: refs/heads/main\n");
+      const execFilesRefusal = yield* trial.writeBack.pipe(Effect.flip);
+      assert.strictEqual(execFilesRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", "exec-files-bare")));
+      yield* fs.remove(execFilesBare, { recursive: true });
+
+      // Completing an existing directory into a bare repo by adding HEAD.
+      const partial = NodePath.join(fixture.cwd, "nested", "partial-bare");
+      yield* fs.makeDirectory(NodePath.join(partial, "objects"), { recursive: true });
+      yield* fs.makeDirectory(NodePath.join(partial, "refs"), { recursive: true });
+      const trial2 = yield* prepareWorktree(worktree);
+      yield* fs.writeFileString(NodePath.join(trial2.directory, "edit2.txt"), "trial edit");
+      yield* fs.writeFileString(
+        NodePath.join(trial2.directory, "nested", "partial-bare", "HEAD"),
+        "ref: refs/heads/main\n",
+      );
+      const completedBareRefusal = yield* trial2.writeBack.pipe(Effect.flip);
+      assert.strictEqual(completedBareRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit2.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(partial, "HEAD")));
+
+      // Modifying an existing nested bare repository inside the worktree.
+      const existingBare = NodePath.join(fixture.cwd, "nested", "existing-bare");
+      yield* fs.makeDirectory(NodePath.join(existingBare, "objects"), { recursive: true });
+      yield* fs.makeDirectory(NodePath.join(existingBare, "refs"), { recursive: true });
+      yield* fs.writeFileString(NodePath.join(existingBare, "HEAD"), "ref: refs/heads/main\n");
+      const trial3 = yield* prepareWorktree(worktree);
+      yield* fs.writeFileString(NodePath.join(trial3.directory, "edit3.txt"), "trial edit");
+      yield* fs.writeFileString(
+        NodePath.join(trial3.directory, "nested", "existing-bare", "config"),
+        "[core]\n\tbare = true\n",
+      );
+      const modifiedBareRefusal = yield* trial3.writeBack.pipe(Effect.flip);
+      assert.strictEqual(modifiedBareRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit3.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(existingBare, "config")));
+
+      // Legacy HEAD symlink restored from the live tree completed into a bare repo by the trial.
+      const symlinkHeadBare = NodePath.join(fixture.cwd, "nested", "symlink-head-bare");
+      yield* fs.makeDirectory(symlinkHeadBare, { recursive: true });
+      yield* fs.symlink("refs/heads/main", NodePath.join(symlinkHeadBare, "HEAD"));
+      const trial4 = yield* prepareWorktree(worktree);
+      yield* fs.writeFileString(NodePath.join(trial4.directory, "edit4.txt"), "trial edit");
+      yield* fs.makeDirectory(
+        NodePath.join(trial4.directory, "nested", "symlink-head-bare", "objects"),
+        { recursive: true },
+      );
+      yield* fs.makeDirectory(
+        NodePath.join(trial4.directory, "nested", "symlink-head-bare", "refs"),
+        { recursive: true },
+      );
+      const symlinkHeadRefusal = yield* trial4.writeBack.pipe(Effect.flip);
+      assert.strictEqual(symlinkHeadRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit4.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(symlinkHeadBare, "objects")));
+
+      // Preserved omitted-directory objects/refs completed into a bare repo by the trial.
+      const omittedBare = NodePath.join(fixture.cwd, "nested", "omitted-bare");
+      yield* fs.makeDirectory(NodePath.join(omittedBare, "objects"), { recursive: true });
+      yield* fs.makeDirectory(NodePath.join(omittedBare, "refs"), { recursive: true });
+      const trial5 = yield* prepareWorktree({
+        cwd: fixture.cwd,
+        protectedPath: (relative) =>
+          relative === "nested/omitted-bare/objects" || relative === "nested/omitted-bare/refs",
+        writable: true,
+      });
+      yield* fs.writeFileString(NodePath.join(trial5.directory, "edit5.txt"), "trial edit");
+      yield* fs.writeFileString(
+        NodePath.join(trial5.directory, "nested", "omitted-bare", "HEAD"),
+        "ref: refs/heads/main\n",
+      );
+      const omittedBareRefusal = yield* trial5.writeBack.pipe(Effect.flip);
+      assert.strictEqual(omittedBareRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit5.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(omittedBare, "HEAD")));
+
+      // Live worktree symlink objects/refs completed into a bare repo by the trial.
+      const symlinkEntriesBare = NodePath.join(fixture.cwd, "nested", "symlink-entries-bare");
+      yield* fs.makeDirectory(symlinkEntriesBare, { recursive: true });
+      yield* fs.symlink(".", NodePath.join(symlinkEntriesBare, "objects"));
+      yield* fs.symlink(".", NodePath.join(symlinkEntriesBare, "refs"));
+      const trial6 = yield* prepareWorktree(worktree);
+      yield* fs.writeFileString(NodePath.join(trial6.directory, "edit6.txt"), "trial edit");
+      yield* fs.writeFileString(
+        NodePath.join(trial6.directory, "nested", "symlink-entries-bare", "HEAD"),
+        "ref: refs/heads/main\n",
+      );
+      const symlinkEntriesRefusal = yield* trial6.writeBack.pipe(Effect.flip);
+      assert.strictEqual(symlinkEntriesRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit6.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(symlinkEntriesBare, "HEAD")));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
