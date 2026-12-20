@@ -1,8 +1,12 @@
 import type { OperationsViewResult } from "@t3tools/contracts";
 
+import { rowPosition } from "../viewBudget.ts";
 import type { kanbanProjection } from "./kanbanProjection.ts";
 
 type Blocker = Extract<OperationsViewResult, { readonly _tag: "blockers" }>["items"][number];
+
+export const blockerPosition = (blocker: Blocker) =>
+  rowPosition(blocker.observedAt, blocker.id, Number(blocker.id.startsWith("lead_health:")));
 
 const descriptions = {
   stale_claim: ["stale_claim", "release_stale_claim"],
@@ -15,7 +19,10 @@ const descriptions = {
   linked_pr_checks_failed: ["linked_pr_checks_failed", "inspect_pull_request"],
 } as const;
 
-export function blockersProjection(board: ReturnType<typeof kanbanProjection>): Blocker[] {
+export function blockersProjection(
+  board: ReturnType<typeof kanbanProjection>,
+  relayComplete?: boolean,
+): Blocker[] {
   const blocked = board.page("blocked", 0, Number.POSITIVE_INFINITY).items;
   return blocked.flatMap((card): Blocker[] => {
     if (card.column !== "blocked") return [];
@@ -25,7 +32,7 @@ export function blockersProjection(board: ReturnType<typeof kanbanProjection>): 
       kind === "linked_pr_checks_failed"
         ? "linked_only"
         : (kind === "decision_delivery_issue" || kind === "pending_decision_blocking") &&
-            board.decisions?.get(environmentId)?.relayCoverageComplete === false
+            (relayComplete ?? board.decisions?.get(environmentId)?.relayCoverageComplete) === false
           ? "partial"
           : "covered";
     return [
