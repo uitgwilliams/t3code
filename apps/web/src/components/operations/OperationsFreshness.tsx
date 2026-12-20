@@ -7,6 +7,7 @@ import { msg, T, useGT, useMessages } from "gt-react";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
+import { freshnessOverride } from "./overview.logic";
 
 const sourceNames = {
   t3_projections: msg("T3 activity"),
@@ -39,14 +40,16 @@ export function operationsTime(value: string | number | null) {
 
 export function OperationsFreshness({
   sources,
-  connected,
+  queryStatus,
 }: {
   sources: OperationsSummary["sources"];
-  connected: boolean;
+  queryStatus: Parameters<typeof freshnessOverride>[0];
 }) {
   const gt = useGT();
   const m = useMessages();
-  const rows = sources.map((source) => operationsFreshness(source, connected));
+  const override = freshnessOverride(queryStatus, sources.length > 0);
+  if (override === "hidden") return null;
+  const rows = sources.map((source) => operationsFreshness(source, override !== "disconnected"));
   const offered = rows.filter(
     ({ availability }) =>
       availability !== "not_configured_on_environment" &&
@@ -55,17 +58,15 @@ export function OperationsFreshness({
   const deferred = rows.filter((row) => !offered.includes(row));
   const fresh = offered.filter(({ status }) => status === "live" || status === "fresh").length;
   const total = offered.length;
-  const aggregate = !connected
-    ? "disconnected"
-    : offered.some(
-          ({ status }) => status === "stale" || status === "aging" || status === "degraded",
-        )
+  const aggregate =
+    override ??
+    (offered.some(({ status }) => status === "stale" || status === "aging" || status === "degraded")
       ? "stale"
       : offered.every(({ status }) => status === "unavailable")
         ? "unavailable"
         : fresh === total && offered.every(({ coverage }) => coverage !== "partial")
           ? "live"
-          : "partial";
+          : "partial");
   const [symbol, label, variant] = states[aggregate];
   const status = m(label);
   return (
@@ -74,15 +75,10 @@ export function OperationsFreshness({
         render={<Badge variant={variant} size="control" render={<button type="button" />} />}
       >
         <span aria-hidden="true">{symbol}</span>
-        {total === 0 ? status : gt`${{ status }} ${{ fresh }}/${{ total }}`}
+        {total === 0 || override === "stale" ? status : gt`${{ status }} ${{ fresh }}/${{ total }}`}
       </PopoverTrigger>
       <PopoverPopup width="md">
         <PopoverTitle>{m(msg("Source freshness"))}</PopoverTitle>
-        {rows.length === 0 && (
-          <p className="my-2 text-sm text-muted-foreground">
-            <T>No source observations are available.</T>
-          </p>
-        )}
         <ul className="divide-y">
           {offered.map((row) => (
             <li
@@ -90,10 +86,7 @@ export function OperationsFreshness({
               className="grid gap-1 py-2 text-sm wrap-anywhere"
             >
               <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                <strong>
-                  {m(sourceNames[row.sourceId])}
-                  {row.scopeKey && ` · ${row.scopeKey}`}
-                </strong>
+                <strong>{m(sourceNames[row.sourceId])}</strong>
                 <Badge variant={states[row.status][2]}>
                   {states[row.status][0]} {m(states[row.status][1])}
                 </Badge>

@@ -4,6 +4,7 @@ import type { OperationsCoverageState, OperationsSummary } from "@t3tools/contra
 import { msg, useGT, useMessages } from "gt-react";
 import { Badge } from "../ui/badge";
 import { InlineButton } from "../ui/button";
+import { leadThreadState, progressCoverage } from "./overview.logic";
 
 const progress = [
   ["pending", msg("Pending"), "bg-muted-foreground"],
@@ -42,11 +43,15 @@ function OverviewCounts({
   const checkCounts = checks.map(([key]) =>
     operationsCoveredCount(value.linkedPrChecksSummary?.[key] ?? null, coverage.linkedPrs),
   );
-  const workLine = progressCounts.every((value) => value !== null)
-    ? progress
-        .map(([, label], i) => `${m(label)}\u00a0${progressCounts[i]?.toLocaleString()}`)
-        .join(" · ")
-    : gt`Work progress: ${{ status: countText(null, coverage.progress, m) }}`;
+  const coverageState = progressCoverage(coverage.progress, progressCounts);
+  const workCounts =
+    coverageState !== "unknown"
+      ? progress
+          .map(([, label], i) => `${m(label)}\u00a0${progressCounts[i]?.toLocaleString()}`)
+          .join(" · ")
+      : gt`Work progress: ${{ status: countText(null, coverage.progress, m) }}`;
+  const workLine =
+    coverageState === "partial" ? `${workCounts} (${m(msg("Partial"))})` : workCounts;
   const checkLine = checkCounts.every((value) => value !== null)
     ? checks
         .map(([, label], i) => `${m(label)}\u00a0${checkCounts[i]?.toLocaleString()}`)
@@ -55,7 +60,7 @@ function OverviewCounts({
   const linked = countText(value.linkedOpenPrCount, coverage.linkedPrs, m);
   return (
     <>
-      {showBar && progressCounts.every((amount) => amount !== null) && (
+      {showBar && coverageState !== "unknown" && (
         <div
           role="img"
           aria-label={workLine}
@@ -93,10 +98,12 @@ function ProjectCard({ row, coverage }: { row: Project; coverage: Coverage }) {
   const decisions = operationsCoveredCount(row.openDecisionCount, coverage.decisions);
   const issues = countText(row.deliveryIssueCount, coverage.decisions, m);
   const status = row.leadStatus === null ? m(msg("Unknown")) : m(leads[row.leadStatus]);
-  const thread = row.leadThreadId && {
-    environmentId: row.environmentId,
-    threadId: row.leadThreadId,
-  };
+  const leadState = leadThreadState(coverage.leadThreadId, row.leadThreadId !== null);
+  const thread = leadState === "known" &&
+    row.leadThreadId && {
+      environmentId: row.environmentId,
+      threadId: row.leadThreadId,
+    };
   const disagreement = row.leadDisagreement
     ? msg("PM thread sources disagree.")
     : coverage.leadHealth === "not_covered"
@@ -132,7 +139,7 @@ function ProjectCard({ row, coverage }: { row: Project; coverage: Coverage }) {
             {gt`PM thread · ${{ status }}`}
           </InlineButton>
         ) : (
-          <span>{m(msg("PM thread unknown"))}</span>
+          <span>{m(leadState === "none" ? msg("No PM thread") : msg("PM thread unknown"))}</span>
         )}
         <InlineButton touchTarget="padded" render={roleLink(row.environmentId, row.roleScope)}>
           {m(msg("Roles"))}
@@ -150,7 +157,13 @@ export function Overview({ data }: { data: OperationsSummary }) {
   const gt = useGT();
   const { fieldCoverage, rollup, projects, truncated } = data;
   const decisions = operationsCoveredCount(rollup.openDecisionCount, fieldCoverage.decisions);
-  const pmThreads = projects.filter(({ leadThreadId }) => leadThreadId !== null).length;
+  const leadCount = projects.filter(({ leadThreadId }) => leadThreadId !== null).length;
+  const pmThreads =
+    leadThreadState(fieldCoverage.leadThreadId, leadCount > 0) === "unknown"
+      ? m(msg("Unknown"))
+      : leadCount;
+  const running = rollup.progress?.running ?? null;
+  const runningCount = countText(running, fieldCoverage.progress, m);
   const tiles = [
     {
       label: msg("Projects in scope"),
@@ -159,7 +172,10 @@ export function Overview({ data }: { data: OperationsSummary }) {
     },
     {
       label: msg("Running"),
-      amount: countText(rollup.progress?.running ?? null, fieldCoverage.progress, m),
+      amount:
+        progressCoverage(fieldCoverage.progress, [running]) === "partial"
+          ? `${runningCount} (${m(msg("Partial"))})`
+          : runningCount,
       detail: gt`Linked open PRs: ${{ linked: countText(rollup.linkedOpenPrCount, fieldCoverage.linkedPrs, m) }}`,
     },
     {

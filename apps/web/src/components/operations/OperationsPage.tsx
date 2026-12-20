@@ -116,10 +116,7 @@ function OperationsQuery({ atom, environmentId, label, children }: OperationsQue
           >
             {m(msg("Roles"))}
           </Button>
-          <OperationsFreshness
-            sources={data?.sources ?? []}
-            connected={status !== "disconnected"}
-          />
+          <OperationsFreshness sources={data?.sources ?? []} queryStatus={status} />
           <Button
             variant="outline"
             size="sm"

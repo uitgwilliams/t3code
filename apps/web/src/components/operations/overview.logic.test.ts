@@ -1,6 +1,12 @@
 import { expect, it } from "vite-plus/test";
 import type { EnvironmentPresentation } from "../../state/environments";
-import { offersOperations, readOperationsSearch } from "./overview.logic";
+import {
+  freshnessOverride,
+  leadThreadState,
+  offersOperations,
+  progressCoverage,
+  readOperationsSearch,
+} from "./overview.logic";
 
 it.each([
   ["connected", true, ["overview"], true],
@@ -32,4 +38,40 @@ it("round-trips a valid filter and rejects unsupported search values", () => {
     window: undefined,
   });
   expect(readOperationsSearch({ window: "24h" }).window).toBeUndefined();
+});
+
+it.each([
+  ["connecting", false, "hidden"],
+  ["loading", false, "hidden"],
+  ["error", false, "hidden"],
+  ["error", true, "stale"],
+  ["disconnected", true, "disconnected"],
+  ["ready", true, null],
+] as const)(
+  "uses the right freshness override for %s with data=%s",
+  (status, hasSources, expected) => {
+    expect(freshnessOverride(status, hasSources)).toBe(expected);
+  },
+);
+
+it.each([
+  ["unavailable", false, "unknown"],
+  ["not_covered", true, "unknown"],
+  ["covered", false, "none"],
+  ["covered", true, "known"],
+  ["partial", false, "unknown"],
+] as const)(
+  "respects %s PM thread coverage when an id is present=%s",
+  (coverage, hasThread, expected) => {
+    expect(leadThreadState(coverage, hasThread)).toBe(expected);
+  },
+);
+
+it.each([
+  ["covered", [0, 2], "complete"],
+  ["partial", [0, 2], "partial"],
+  ["partial", [0, null], "unknown"],
+  ["unavailable", [0, 2], "unknown"],
+] as const)("distinguishes %s progress with counts %j", (coverage, counts, expected) => {
+  expect(progressCoverage(coverage, counts)).toBe(expected);
 });

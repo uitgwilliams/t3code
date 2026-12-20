@@ -1,4 +1,5 @@
-import type { OperationsCapabilities } from "@t3tools/contracts";
+import type { OperationsQueryState } from "@t3tools/client-runtime/operations-dashboard/state";
+import type { OperationsCapabilities, OperationsCoverageState } from "@t3tools/contracts";
 import type { EnvironmentPresentation } from "../../state/environments";
 
 export function supportsOverview(capability: OperationsCapabilities | undefined) {
@@ -26,4 +27,28 @@ export function readOperationsSearch(raw: Record<string, unknown>): {
     project: readId(raw.project),
     window: raw.window === "7d" ? "7d" : undefined,
   };
+}
+
+export function freshnessOverride(
+  status: OperationsQueryState<unknown>["status"],
+  hasSources: boolean,
+) {
+  if (!hasSources) return "hidden";
+  if (status === "error") return "stale";
+  return status === "disconnected" ? "disconnected" : null;
+}
+
+export function leadThreadState(coverage: OperationsCoverageState, hasThread: boolean) {
+  if (coverage === "unavailable" || coverage === "not_covered") return "unknown";
+  if (hasThread) return "known";
+  return coverage === "covered" ? "none" : "unknown";
+}
+
+export function progressCoverage(
+  coverage: OperationsCoverageState,
+  counts: readonly (number | null)[],
+) {
+  if (coverage === "unavailable" || coverage === "not_covered" || counts.includes(null))
+    return "unknown";
+  return coverage === "partial" ? "partial" : "complete";
 }
