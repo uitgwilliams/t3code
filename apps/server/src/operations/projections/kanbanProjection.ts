@@ -185,10 +185,6 @@ export function kanbanProjection(input: {
     if (!previous || time(pr.syncedAt) > time(previous.syncedAt)) allPrs.set(key, pr);
   }
 
-  const newestPr = (environmentId: EnvironmentId, pr: LinkedPr) => {
-    const latest = allPrs.get(scoped(environmentId, pullRequestKey(pr)));
-    return latest && time(latest.syncedAt) > time(pr.syncedAt) ? latest : pr;
-  };
   const threads = new Map(
     input.threads.map((thread) => [scoped(thread.environmentId, thread.threadId), thread]),
   );
@@ -235,7 +231,7 @@ export function kanbanProjection(input: {
     const pendingBlocker = input.decisions
       ?.get(thread.environmentId)
       ?.blockersByThread.get(thread.threadId);
-    const ownPrs = threadPrs.get(key)?.map((pr) => newestPr(thread.environmentId, pr));
+    const ownPrs = threadPrs.get(key);
     const bound = bindings.get(key) ?? [];
     const workerClaim =
       newest(
@@ -327,8 +323,7 @@ export function kanbanProjection(input: {
         : input.decisions?.get(environmentId)?.blockersByThread.get(workerThreadId);
     const prKey = claimPullRequestKey(claim);
     const claimPr = prKey ? allPrs.get(scoped(environmentId, prKey)) : undefined;
-    const ownPrs =
-      key === null ? [] : (threadPrs.get(key) ?? []).map((pr) => newestPr(environmentId, pr));
+    const ownPrs = key === null ? [] : (threadPrs.get(key) ?? []);
     const provider = thread?.provider ?? claim.provider;
     const model = thread?.model ?? claim.model;
     const effort = thread?.effort ?? claim.effort;
