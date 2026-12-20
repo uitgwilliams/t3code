@@ -7,6 +7,7 @@ import * as Fiber from "effect/Fiber";
 import * as Logger from "effect/Logger";
 import * as Layer from "effect/Layer";
 import * as References from "effect/References";
+import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 import { vi } from "vite-plus/test";
@@ -56,8 +57,16 @@ it("projects nulls, unknown status, partial coverage and exact stale and disagre
     JSON.stringify({
       active: true,
       projectId,
-      tasks: { pick: task, bad: "SENTINEL_BAD_TASK" },
-      stale: [{ ...stale, note: "SENTINEL_STALE_NOTE" }],
+      tasks: {
+        pick: { ...task, pr: "http://github.com/owner/repo/pull/1" },
+        wrongKey: { ...task, pickId: "different" },
+        bad: "SENTINEL_BAD_TASK",
+      },
+      stale: [
+        { ...stale, note: "SENTINEL_STALE_NOTE" },
+        { ...stale, projectId: "another-project" },
+        { ...stale, disposition: "invalid" },
+      ],
       leadDisagreement: { ...leadDisagreement, note: "SENTINEL_LEAD_NOTE" },
       scheduleHolderMissing: true,
       rotateLead: { rotate: true, reason: "SENTINEL_ROTATE_REASON" },
@@ -70,7 +79,8 @@ it("projects nulls, unknown status, partial coverage and exact stale and disagre
   );
   expect(result).toMatchObject({
     active: true,
-    skippedTasks: 1,
+    skippedTasks: 2,
+    skippedStale: 2,
     coverage: "partial",
     stale: [stale],
     leadDisagreement,
@@ -86,6 +96,9 @@ it("projects nulls, unknown status, partial coverage and exact stale and disagre
   if (result?.active)
     expect(toKanbanBoard(result, environmentId).claims[0]).not.toHaveProperty("effort");
   expect(decodeBoard("SENTINEL_INVALID_JSON", environmentId, projectId)).toBeNull();
+  expect(
+    decodeBoard(JSON.stringify({ active: false, projectId: "other" }), environmentId, projectId),
+  ).toBeNull();
   expect(
     decodeBoard(JSON.stringify({ active: false, projectId }), environmentId, projectId),
   ).toEqual({ active: false });
@@ -119,7 +132,7 @@ it("projects 1,100 tasks from a board greater than 1.5 MB", () => {
   });
 });
 
-const fixture = Effect.fn("test.leadFixture")(function* () {
+const fixture = Effect.fn("test.leadFixture")(function* (projectIds = ["team"]) {
   const home = yield* Effect.acquireRelease(
     Effect.promise(() => NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "lead-reader-"))),
     (path) => Effect.promise(() => NodeFSP.rm(path, { recursive: true, force: true })),
@@ -151,13 +164,15 @@ const fixture = Effect.fn("test.leadFixture")(function* () {
     await NodeFSP.writeFile(
       binary,
       `#!/usr/bin/python3
-import os, sys
+import json, os, sys
 actual = dict(os.environ)
+actual.pop("NODE_V8_COVERAGE", None)
 assert actual == {"HOME": ${JSON.stringify(home)}, "USER": "fixture", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "TZ": "UTC"}, actual
-assert sys.argv[1:] == ["status", "--all", "--json", "--no-mark-seen", "--project", "team"]
+assert sys.argv[1:-1] == ["status", "--all", "--json", "--no-mark-seen", "--project"]
+assert sys.argv[-1] in ${JSON.stringify(projectIds)}
 with open(os.path.join(os.environ["HOME"], "launches"), "a") as launches:
     launches.write("called\\n")
-print('{"active":false,"projectId":"team"}')
+print(json.dumps({"active": False, "projectId": sys.argv[-1]}))
 `,
       { mode: 0o700 },
     );
@@ -174,7 +189,7 @@ print('{"active":false,"projectId":"team"}')
 });
 
 it.live(
-  "gates startup, checks binary and registry and executes fixed argv with five variables",
+  "gates startup, checks binary and registry and executes fixed argv with an exact environment allowlist",
   () =>
     Effect.gen(function* () {
       const config = yield* fixture();
@@ -238,18 +253,33 @@ it.live(
       });
       const alias = NodePath.join(config.home, "binary-alias");
       yield* Effect.promise(() => NodeFSP.symlink(config.binary, alias));
-      for (const binary of [alias, "uit-lead", NodePath.join(config.home, "missing")]) {
+      for (const binary of [
+        alias,
+        NodePath.relative(process.cwd(), config.binary),
+        NodePath.join(config.home, "missing"),
+      ]) {
         const alternate = yield* makeUitLeadSource({ ...config, binary });
         expect(yield* alternate.read(environmentId, projectId)).toEqual({
           kind: "failure",
           code: "untrusted_binary",
         });
       }
-      yield* Effect.promise(() => NodeFSP.chmod(config.binary, 0o720));
-      expect(yield* source.read(environmentId, projectId)).toEqual({
-        kind: "failure",
-        code: "untrusted_binary",
-      });
+      {
+        const uid = process.getuid?.();
+        if (uid === undefined) return yield* Effect.die("Expected a POSIX uid");
+        using _getuid = vi.spyOn(process, "getuid").mockReturnValue(uid + 1);
+        expect(yield* source.read(environmentId, projectId)).toEqual({
+          kind: "failure",
+          code: "untrusted_binary",
+        });
+      }
+      for (const mode of [0o720, 0o702]) {
+        yield* Effect.promise(() => NodeFSP.chmod(config.binary, mode));
+        expect(yield* source.read(environmentId, projectId)).toEqual({
+          kind: "failure",
+          code: "untrusted_binary",
+        });
+      }
       expect(yield* Effect.promise(() => NodeFSP.readFile(launches, "utf8"))).toBe(
         "called\ncalled\n",
       );
@@ -258,9 +288,62 @@ it.live(
       expect(yield* source.projects()).toEqual({ kind: "failure", code: "invalid_registry" });
       yield* Effect.promise(() => NodeFSP.writeFile(registry, "{invalid"));
       expect(yield* source.projects()).toEqual({ kind: "failure", code: "invalid_registry" });
-      yield* Effect.promise(() => NodeFSP.writeFile(registry, " ".repeat(1_048_577)));
+      for (const contents of [
+        JSON.stringify({ leads: { "--invalid": {} } }),
+        JSON.stringify({ leads: { team: {} }, padding: "x".repeat(1_048_576) }),
+      ]) {
+        yield* Effect.promise(() => NodeFSP.writeFile(registry, contents));
+        expect(yield* source.projects()).toEqual({ kind: "failure", code: "invalid_registry" });
+      }
+      yield* Effect.promise(async () => {
+        const target = NodePath.join(config.registryDir, "valid-leads.json");
+        await NodeFSP.writeFile(target, JSON.stringify({ leads: { team: {} } }));
+        await NodeFSP.rm(registry);
+        await NodeFSP.symlink(target, registry);
+      });
       expect(yield* source.projects()).toEqual({ kind: "failure", code: "invalid_registry" });
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.live("unknown projects never replace a cached board or back off after registration", () =>
+  Effect.gen(function* () {
+    const config = yield* fixture(["team", "unknown-0"]);
+    const run = Effect.gen(function* () {
+      const { readBoard } = yield* OperationsSources.OperationsSources;
+      const read = (id: string) => readBoard(environmentId, ProjectId.make(id), false);
+      expect(yield* read("team")).toMatchObject({ kind: "current" });
+      for (let index = 0; index < 16; index++) {
+        expect(yield* read(`unknown-${index}`)).toMatchObject({
+          kind: "unavailable",
+          code: "unregistered_project",
+        });
+      }
+      const leads = NodePath.join(config.registryDir, "project-leads.json");
+      yield* Effect.promise(() => NodeFSP.rm(leads));
+      expect(yield* read("team")).toMatchObject({ kind: "stale", code: "invalid_registry" });
+      expect(yield* read("other")).toMatchObject({ kind: "unavailable", code: "invalid_registry" });
+      yield* Effect.promise(() =>
+        NodeFSP.writeFile(
+          leads,
+          JSON.stringify({
+            leads: { team: {}, "unknown-0": {} },
+          }),
+        ),
+      );
+      expect(yield* read("unknown-0")).toMatchObject({ kind: "current" });
+    });
+    yield* run.pipe(
+      Effect.provide(
+        OperationsSources.layer(config).pipe(
+          Layer.provide(
+            ConfigProvider.layer(
+              ConfigProvider.fromEnv({ env: { T3CODE_OPERATIONS_HOST_SOURCES: "1" } }),
+            ),
+          ),
+        ),
+      ),
+    );
+  }).pipe(Effect.scoped, Effect.provide(Layer.merge(TestClock.layer(), NodeServices.layer))),
 );
 
 it.live.each([
@@ -268,6 +351,16 @@ it.live.each([
   ["stderr_limit", 'os.write(2, b"SENTINEL_STDERR_SECRET" * 1024)'],
   ["timeout", ""],
   ["interrupt", ""],
+  [
+    "nonzero_exit",
+    `os.write(1, b'{"active":false,"projectId":"team"}')
+raise SystemExit(3)`,
+  ],
+  [
+    "invalid_board",
+    String.raw`os.write(1, b'{"active":false,"projectId":"team","ignored":"\xff"}')
+raise SystemExit(0)`,
+  ],
 ] as const)("reaps the real child on %s and keeps diagnostics redacted", ([reason, output]) =>
   Effect.gen(function* () {
     const config = yield* fixture();
@@ -277,6 +370,17 @@ it.live.each([
         `#!/usr/bin/python3
 import os, signal
 ${output}
+${
+  reason === "interrupt"
+    ? `with os.fdopen(os.dup(1), "w") as ready:
+    descendant = os.fork()
+    if descendant == 0:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        ready.write(str(os.getpid()) + "\\n")
+        ready.flush()
+`
+    : ""
+}
 while True:
     signal.pause()
 `,
@@ -284,10 +388,23 @@ while True:
     );
     const platformSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const started = yield* Deferred.make<number>();
+    const descendant = yield* Deferred.make<number>();
     const spawner = ChildProcessSpawner.make((command) =>
-      platformSpawner
-        .spawn(command)
-        .pipe(Effect.tap((child) => Deferred.succeed(started, child.pid))),
+      platformSpawner.spawn(command).pipe(
+        Effect.tap((child) => Deferred.succeed(started, child.pid)),
+        Effect.map((child) =>
+          reason === "interrupt"
+            ? ChildProcessSpawner.makeHandle({
+                ...child,
+                stdout: child.stdout.pipe(
+                  Stream.tap((bytes) =>
+                    Deferred.succeed(descendant, Number(Buffer.from(bytes).toString().trim())),
+                  ),
+                ),
+              })
+            : child,
+        ),
+      ),
     );
     const source = yield* makeUitLeadSource(config).pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
@@ -307,7 +424,19 @@ while True:
       yield* TestClock.adjust("1 millis");
     }
     if (reason === "interrupt") {
+      const nestedPid = yield* Deferred.await(descendant);
       yield* Fiber.interrupt(fiber);
+      const alive = yield* Effect.promise(async () => {
+        const status = await NodeFSP.readFile(`/proc/${nestedPid}/status`, "utf8").catch(
+          (error: NodeJS.ErrnoException) => {
+            if (error.code === "ENOENT") return "";
+            throw error;
+          },
+        );
+        return /^State:\s+[^ZX]/m.test(status);
+      });
+      if (alive) process.kill(nestedPid, "SIGKILL");
+      expect(alive).toBe(false);
     } else {
       expect(yield* Fiber.join(fiber)).toEqual({ kind: "failure", code: reason });
     }

@@ -265,17 +265,23 @@ describe("bucketWorkItems", () => {
 
   it("counts terminal claims with unresolved PRs that age out", () => {
     const evidence = { claimPrKey: null, claimStatus: "done" };
+    const old = { ...evidence, settledAt: "2026-12-17T00:00:00.000Z" };
     const board = bucketWorkItems(
       [
-        item("old", { ...evidence, settledAt: "2026-12-17T00:00:00.000Z" }),
+        item("old", old),
+        item("old-active", { ...old, claimStatus: "running", runStatus: "completed" }),
+        item("old-known-open", { ...old, linkedPrs: [pr(12, { state: "open", isDraft: null })] }),
+        item("old-failed", { ...old, runStatus: "failed" }),
         item("recent", { ...evidence, claimStatus: "released" }),
       ],
       cutoff,
     );
-    expect(board.droppedUnresolvedWorkItems).toBe(1);
     expect(board.page("pending").items).toMatchObject([
+      { cardKey: "old-active", pendingReason: "unknown_source_state" },
+      { cardKey: "old-known-open", pendingReason: "unknown_source_state" },
       { cardKey: "recent", pendingReason: "unknown_source_state" },
     ]);
+    expect(board.droppedUnresolvedWorkItems).toBe(2);
   });
 
   it("applies blocking evidence before run activity and allows settled archived work at the cutoff", () => {

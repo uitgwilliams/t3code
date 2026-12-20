@@ -140,6 +140,7 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
+        if (scope.state._tag === "Closed") return yield* Effect.interrupt;
         const cached = cache.get(key);
         if (cached) {
           remember(key, cached);
@@ -231,6 +232,15 @@ export const layer = (config: Omit<UitLeadConfig, "enabled">) =>
           registry.kind === "registered"
             ? (registry.projects.get(projectId) ?? registry.members.get(projectId))
             : undefined;
+        if (registry.kind === "registered" && !project) {
+          return {
+            kind: "unavailable",
+            code: "unregistered_project",
+            lastAttemptAt: DateTime.formatIso(yield* DateTime.now),
+            lastSuccessAt: null,
+            consecutiveFailures: 1,
+          } as const;
+        }
         return yield* schedule(environmentId, project?.projectId ?? projectId, focused);
       });
       return OperationsSources.of({ projects: source.projects, readBoard });

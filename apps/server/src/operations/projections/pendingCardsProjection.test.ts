@@ -256,9 +256,11 @@ it.effect("F-4 compares successor order against the request run", () =>
     for (const [originTime, otherTime, expected] of [
       ["2026-12-18T23:59:50Z", beforeRequest, undefined],
       [beforeRequest, "2026-12-18T23:59:50Z", "unresumable_pending_request"],
+      [null, afterRequest, undefined],
+      [null, beforeRequest, "unresumable_pending_request"],
     ] as const) {
       const runs = [
-        { runId, status: "interrupted", createdAt: originTime },
+        ...(originTime === null ? [] : [{ runId, status: "interrupted", createdAt: originTime }]),
         {
           runId: RunId.make("other"),
           status: "completed",
