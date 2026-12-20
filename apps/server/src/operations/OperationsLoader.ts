@@ -62,14 +62,6 @@ type LinkRow = Pick<Link, "host" | "repository" | "number" | "url" | "source"> &
   readonly headSha: NonNullable<Link["watch"]>["headSha"] | null;
 };
 
-function linkSnapshotTime(row: LinkRow) {
-  const time =
-    row.state === null || row.title === null || row.isDraft === null
-      ? Number.NaN
-      : Date.parse(row.syncedAt ?? "");
-  return Number.isFinite(time) ? time : Number.NEGATIVE_INFINITY;
-}
-
 const threadLimit = 8_192;
 const rowLimit = 32_768;
 const activeRuns = "('preparing', 'starting', 'running', 'waiting')";
@@ -312,44 +304,39 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
     ), wanted_numbers AS MATERIALIZED (
       SELECT DISTINCT json_extract(key, '$[2]') AS number FROM wanted
     ), candidates AS (
-      SELECT t.thread_id AS threadId, pr.key AS ordinal, ${identity}, ${details}
+      SELECT t.thread_id AS threadId, ${identity}, ${details}
       FROM orchestration_v2_projection_threads t
       CROSS JOIN json_each(t.payload_json, '$.pullRequests') pr
       WHERE t.deleted_at IS NULL AND t.thread_id NOT IN (SELECT thread_id FROM selected)
         AND (CASE WHEN json_valid(t.payload_json) THEN json_type(t.payload_json, '$.pullRequests[0]') END) IS NOT NULL
         AND json_extract(pr.value, '$.number') IN (SELECT number FROM wanted_numbers)
         AND json_extract(pr.value, '$.source') IS NOT 'stack-dismissed'
-    ), ranked AS (
-      SELECT *, row_number() OVER (
-        PARTITION BY ${linkKey}
-        ORDER BY CASE WHEN state IS NOT NULL AND title IS NOT NULL AND isDraft IS NOT NULL
-          THEN unixepoch(syncedAt, 'subsec') END DESC, threadId, ordinal
-      ) AS rank
+    ), complete AS (
+      SELECT *, state IS NOT NULL AND title IS NOT NULL AND isDraft IS NOT NULL
+        AND syncedAt IS NOT NULL AS hasSnapshot
       FROM candidates
       WHERE ${linkKey} IN (SELECT key FROM wanted)
         OR length(${linkKey}) <> length(CAST(${linkKey} AS BLOB))
+    ), comparable AS (
+      SELECT *, (hasSnapshot AND syncedAt IS NOT strftime('%Y-%m-%dT%H:%M:%fZ', syncedAt))
+        OR length(threadId) <> length(CAST(threadId AS BLOB)) AS fallback
+      FROM complete
+    ), ranked AS (
+      SELECT *, dense_rank() OVER (
+        PARTITION BY ${linkKey}, fallback
+        ORDER BY hasSnapshot DESC, CASE WHEN hasSnapshot THEN unixepoch(syncedAt, 'subsec') END DESC, threadId
+      ) AS rank
+      FROM comparable
     )
     SELECT threadId, host, repository, number, url, source, state, title, isDraft,
       syncedAt, checksState, reviewDecision, headSha
-    FROM ranked WHERE rank = 1
+    FROM ranked WHERE rank = 1 OR fallback
     LIMIT ${rowLimit + 1}
   `;
-    // SQLite folds ASCII only. Merge its Unicode candidates with the same key used by the projections.
-    const foreignByKey = new Map<string, LinkRow>();
-    for (const row of foreign.slice(0, rowLimit)) {
-      const key = pullRequestKey(row);
-      if (!wanted.has(key)) continue;
-      const previous = foreignByKey.get(key);
-      const observed = linkSnapshotTime(row);
-      const prior = previous ? linkSnapshotTime(previous) : Number.NEGATIVE_INFINITY;
-      if (
-        !previous ||
-        observed > prior ||
-        (observed === prior && row.threadId < previous.threadId)
-      ) {
-        foreignByKey.set(key, row);
-      }
-    }
+    // Let the shared index resolve Unicode keys and times SQLite cannot rank like JavaScript.
+    const foreignLinks = foreign
+      .slice(0, rowLimit)
+      .filter((row) => wanted.has(pullRequestKey(row)));
 
     const runsByThread = new Map<ThreadId, Run[]>();
     for (const { threadId, ...run } of runs.slice(0, rowLimit)) {
@@ -406,7 +393,7 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
         ...row,
         waitsOnUser: row.kind === "link_request",
       })),
-      linkedPrs: [...links.slice(0, rowLimit), ...foreignByKey.values()].map(
+      linkedPrs: [...links.slice(0, rowLimit), ...foreignLinks].map(
         ({
           threadId,
           headSha,

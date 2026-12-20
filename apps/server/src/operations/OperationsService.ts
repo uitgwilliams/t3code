@@ -325,6 +325,7 @@ const make = Effect.gen(function* () {
     return {
       revision,
       data,
+      threads,
       decisions,
       work,
       environmentId,
@@ -386,13 +387,14 @@ const make = Effect.gen(function* () {
     return result;
   });
   const summarize = Effect.fn("OperationsService.summarize")(function* (result: Read) {
-    const { revision, data, decisions, work, environmentId, focus, registry, sources } = result;
+    const { revision, data, threads, decisions, work, environmentId, focus, registry, sources } =
+      result;
     const rows = yield* selectProjects(focus === undefined ? {} : { projectId: focus }).pipe(
       Effect.orElseSucceed(() => null),
     );
     const facts =
-      data && decisions && work
-        ? overviewTotals(data, work, decisions, result.claims, result.boardsCovered)
+      data && threads && decisions && work
+        ? overviewTotals({ ...data, threads }, work, decisions, result.claims, result.boardsCovered)
         : () => unknownTotals;
     const rollup = facts(focus);
     const projects: Array<OperationsSummary["projects"][number]> = [];

@@ -8,51 +8,76 @@ import * as TestClock from "effect/testing/TestClock";
 
 import { makeSharedReads } from "./OperationsSharedReads.ts";
 
-it.effect.each(["relay expiry", "window cutoff", "board replacement", "board freshness"] as const)(
-  "validates each result's own %s on cache hits and for late joiners",
-  (reason) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const scope = yield* Scope.Scope;
-        const cutoff = reason === "relay expiry" || reason === "window cutoff";
-        let board = { current: true };
-        const reads = yield* makeSharedReads(
-          { currentRevision: () => 0, subscriberScope: () => scope },
-          (value: { board: typeof board; deadline: number | null }) => value.deadline,
-          (value) => value.board === board && value.board.current,
-        );
-        const entered = yield* Deferred.make<void>();
-        const release = yield* Deferred.make<void>();
-        let starts = 0;
-        const load = Effect.gen(function* () {
-          const value = { board, deadline: cutoff && starts === 0 ? 1_000 : null };
-          if (++starts === 1) {
-            yield* Deferred.succeed(entered, undefined);
-            yield* Deferred.await(release);
-          }
-          return value;
+it.effect.each([
+  "relay expiry",
+  "window cutoff",
+  "board replacement",
+  "board freshness",
+  "retry at capacity",
+] as const)("validates each result's own %s on cache hits and for late joiners", (reason) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const scope = yield* Scope.Scope;
+      const atCapacity = reason === "retry at capacity";
+      const cutoff = reason === "relay expiry" || reason === "window cutoff" || atCapacity;
+      let board = { current: true };
+      const reads = yield* makeSharedReads(
+        { currentRevision: () => 0, subscriberScope: () => scope },
+        (value: { board: typeof board; deadline: number | null }) => value.deadline,
+        (value) => value.board === board && value.board.current,
+      );
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const retryStarted = yield* Deferred.make<void>();
+      const retryRelease = yield* Deferred.make<void>();
+      const filler = Effect.never;
+      const fill = (key: number) =>
+        Effect.forkIn(reads(String(key), 0, filler), scope, {
+          startImmediately: true,
         });
-        const read = reads("project", 0, load);
-        const original = yield* Effect.forkChild(read, { startImmediately: true });
-        yield* Deferred.await(entered);
-        const old = board;
-        if (cutoff) yield* TestClock.adjust("1 second");
-        if (reason === "board replacement") board = { current: true };
-        if (reason === "board freshness") board.current = false;
-        const second = yield* Effect.forkChild(read, { startImmediately: true });
-        const third = yield* Effect.forkChild(read, { startImmediately: true });
-        yield* Deferred.succeed(release, undefined);
-        expect((yield* Fiber.join(original)).board).toBe(old);
-        const fresh = yield* Fiber.join(second);
-        expect(yield* Fiber.join(third)).toBe(fresh);
-        expect(fresh).toMatchObject({ board, deadline: null });
-        expect(starts).toBe(2);
-        if (reason === "board freshness") board = { current: true };
-        else board.current = false;
-        expect((yield* read).board).toBe(board);
-        expect(starts).toBe(3);
-      }),
-    ),
+      let starts = 0;
+      const load = Effect.gen(function* () {
+        const value = { board, deadline: cutoff && starts === 0 ? 1_000 : null };
+        if (++starts === 1) {
+          yield* Deferred.succeed(entered, undefined);
+          yield* Deferred.await(release);
+        } else if (atCapacity) {
+          yield* Deferred.succeed(retryStarted, undefined);
+          yield* Deferred.await(retryRelease);
+        }
+        return value;
+      });
+      const read = reads("project", 0, load);
+      const original = yield* Effect.forkChild(
+        atCapacity ? Effect.tap(read, () => fill(7)) : read,
+        { startImmediately: true },
+      );
+      yield* Deferred.await(entered);
+      if (atCapacity) {
+        for (let key = 0; key < 7; key++) yield* fill(key);
+      }
+      const old = board;
+      if (cutoff) yield* TestClock.adjust("1 second");
+      if (reason === "board replacement") board = { current: true };
+      if (reason === "board freshness") board.current = false;
+      const second = yield* Effect.forkChild(read, { startImmediately: true });
+      const third = yield* Effect.forkChild(read, { startImmediately: true });
+      yield* Deferred.succeed(release, undefined);
+      expect((yield* Fiber.join(original)).board).toBe(old);
+      if (atCapacity) {
+        yield* Deferred.await(retryStarted);
+        yield* Deferred.succeed(retryRelease, undefined);
+      }
+      const fresh = yield* Fiber.join(second);
+      expect(yield* Fiber.join(third)).toBe(fresh);
+      expect(fresh).toMatchObject({ board, deadline: null });
+      expect(starts).toBe(2);
+      if (reason === "board freshness") board = { current: true };
+      else board.current = false;
+      expect((yield* read).board).toBe(board);
+      expect(starts).toBe(3);
+    }),
+  ),
 );
 
 it.effect("keeps eight running loads, shares them without a subscriber, and cancels orphans", () =>
