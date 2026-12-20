@@ -238,7 +238,9 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
         subscribers.add(sub);
         return yield* Effect.gen(function* () {
           if (subscribers.size > 1) {
-            syncTimer(yield* Clock.currentTimeMillis);
+            const now = yield* Clock.currentTimeMillis;
+            bumpRevision(now);
+            syncTimer(now);
             return sub;
           }
           yield* Queue.clear(hubWake);

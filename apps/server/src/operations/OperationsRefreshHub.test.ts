@@ -1350,3 +1350,146 @@ it.effect("emits one update for a lone deadline and none on an early 60s timer w
     }).pipe(Effect.provide(harness.ctx));
   }).pipe(Effect.scoped),
 );
+
+it.effect.each(
+  [
+    {
+      name: "relay expiry",
+      seed: (sql: SqlClient.SqlClient, startMs: number, nowIso: string) =>
+        Effect.all([
+          sql`
+          INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES ('t-relay', 'proj-a', 'Relay Thread', 'codex', 'local', 'default', ${nowIso}, ${nowIso}, '{}')
+        `,
+          insertRelay(sql, "h-away", startMs + 10_000, nowIso),
+        ]).pipe(Effect.asVoid),
+      count: (
+        summary: Effect.Success<ReturnType<Operations.OperationsService["Service"]["getSummary"]>>,
+      ) => summary.rollup.openDecisionCount,
+    },
+    {
+      name: "24h window drop",
+      seed: (sql: SqlClient.SqlClient, startMs: number) =>
+        insertCompletedThread(sql, "t-done-away", startMs - 86_400_000 + 9_999),
+      count: (
+        summary: Effect.Success<ReturnType<Operations.OperationsService["Service"]["getSummary"]>>,
+      ) => summary.rollup.progress?.doneInWindow ?? null,
+    },
+  ].flatMap((deadline) => [
+    { ...deadline, mode: "reconnect" as const },
+    { ...deadline, mode: "switch-and-back" as const },
+  ]),
+)(
+  "bumps hello revision on rejoin without notifying other viewers when a deadline passes while away ($name, $mode)",
+  (row) =>
+    Effect.gen(function* () {
+      const startMs = Date.parse("2026-12-20T00:00:00.000Z");
+      yield* TestClock.setTime(startMs);
+      const harness = yield* makeHarness();
+      yield* Effect.gen(function* () {
+        const sql = yield* setupDb();
+        const operations = yield* Operations.OperationsService;
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(startMs));
+        yield* row.seed(sql, startMs, nowIso);
+
+        if (row.mode === "reconnect") {
+          const scopeB = yield* Scope.make();
+          const subB = yield* operations
+            .subscribe({ projectId: projectB, window: "24h", updates: true })
+            .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeB));
+          yield* Queue.take(subB);
+          yield* TestClock.adjust("2 seconds");
+          yield* Queue.take(subB);
+
+          const scopeA1 = yield* Scope.make();
+          const subA1 = yield* operations
+            .subscribe({ projectId: projectA, window: "24h", updates: true })
+            .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeA1));
+          const helloA1 = yield* Queue.take(subA1);
+          expect(yield* Queue.poll(subB)).toEqual(Option.none());
+
+          const before = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+          expect(row.count(before)).toBe(1);
+          expect(before.revision).toBe(helloA1.revision);
+
+          yield* Scope.close(scopeA1, Exit.void);
+          expect(harness.activeEventSubscriptions).toBe(1);
+
+          yield* TestClock.adjust("2 minutes");
+          expect(yield* Queue.poll(subB)).toEqual(Option.none());
+
+          const scopeA2 = yield* Scope.make();
+          const subA2 = yield* operations
+            .subscribe({ projectId: projectA, window: "24h", updates: true })
+            .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeA2));
+          const helloA2 = yield* Queue.take(subA2);
+          expect(helloA2._tag).toBe("hello");
+          expect(helloA2.revision).toBeGreaterThan(before.revision);
+          expect(harness.eventSubscriptions).toBe(1);
+          expect(harness.activeEventSubscriptions).toBe(1);
+          expect(yield* Queue.poll(subB)).toEqual(Option.none());
+
+          const after = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+          expect(row.count(after)).toBe(0);
+          expect(after.revision).toBe(helloA2.revision);
+
+          yield* TestClock.adjust("10 seconds");
+          expect(yield* Queue.poll(subB)).toEqual(Option.none());
+          expect(yield* Queue.poll(subA2)).toEqual(Option.none());
+          yield* Scope.close(scopeA2, Exit.void);
+          yield* Scope.close(scopeB, Exit.void);
+          return;
+        }
+
+        // Switch project A -> B -> A, opening each new subscription before the previous closes.
+        const scopeA1 = yield* Scope.make();
+        const subA1 = yield* operations
+          .subscribe({ projectId: projectA, window: "24h", updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeA1));
+        yield* Queue.take(subA1);
+        yield* TestClock.adjust("2 seconds");
+        const attachA1 = yield* Queue.take(subA1);
+
+        const before = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+        expect(row.count(before)).toBe(1);
+        expect(before.revision).toBe(attachA1.revision);
+
+        const scopeB = yield* Scope.make();
+        const subB = yield* operations
+          .subscribe({ projectId: projectB, window: "24h", updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeB));
+        const helloB = yield* Queue.take(subB);
+        expect(yield* Queue.poll(subA1)).toEqual(Option.none());
+        expect(harness.eventSubscriptions).toBe(1);
+        expect(harness.activeEventSubscriptions).toBe(1);
+
+        yield* Scope.close(scopeA1, Exit.void);
+        expect(harness.activeEventSubscriptions).toBe(1);
+
+        yield* TestClock.adjust("2 minutes");
+        expect(yield* Queue.poll(subB)).toEqual(Option.none());
+
+        const scopeA2 = yield* Scope.make();
+        const subA2 = yield* operations
+          .subscribe({ projectId: projectA, window: "24h", updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeA2));
+        const helloA2 = yield* Queue.take(subA2);
+        expect(helloA2._tag).toBe("hello");
+        expect(helloA2.revision).toBeGreaterThan(before.revision);
+        expect(helloA2.revision).toBeGreaterThan(helloB.revision);
+        expect(yield* Queue.poll(subB)).toEqual(Option.none());
+        expect(harness.eventSubscriptions).toBe(1);
+        expect(harness.activeEventSubscriptions).toBe(1);
+
+        yield* Scope.close(scopeB, Exit.void);
+        const after = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+        expect(row.count(after)).toBe(0);
+        expect(after.revision).toBe(helloA2.revision);
+
+        yield* TestClock.adjust("10 seconds");
+        expect(yield* Queue.poll(subA2)).toEqual(Option.none());
+        yield* Scope.close(scopeA2, Exit.void);
+      }).pipe(Effect.provide(harness.ctx));
+    }).pipe(Effect.scoped),
+);

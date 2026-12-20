@@ -767,7 +767,7 @@ it.effect("shares one OperationsRefreshHub across two WebSocket connections", ()
     const second = yield* openSocket;
     const hello2 = yield* second.nextChunk;
     assert.strictEqual(hello2._tag, "hello");
-    assert.strictEqual(hello2.revision, hello1.revision);
+    assert.isAbove(hello2.revision, hello1.revision);
     assert.strictEqual(eventSubscriptions, 1);
     assert.strictEqual(activeEventSubscriptions, 1);
 
