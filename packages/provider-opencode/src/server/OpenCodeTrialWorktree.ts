@@ -31,7 +31,7 @@ export class TrialWorkspaceError extends Schema.TaggedError<TrialWorkspaceError>
   "OpenCodeTrialWorkspaceError",
   {
     detail: Schema.String,
-    reason: Schema.optional(Schema.Literals(["git-command-driver", "nested-git-dir"])),
+    reason: Schema.optional(Schema.Literal("git-command-driver")),
   },
 ) {
   override get message() {
@@ -65,12 +65,6 @@ async function snapshot(
 
   async function visit(source: string, relative: string, copy: boolean): Promise<void> {
     if (relative && options.reject?.(relative)) {
-      if (relative.split("/").some((part) => part.toLowerCase() === ".git")) {
-        throw new TrialWorkspaceError({
-          reason: "nested-git-dir",
-          detail: "OpenCode trial output contains a protected or omitted path.",
-        });
-      }
       throw new Error("OpenCode trial output contains a protected or omitted path.");
     }
     const expected = await NodeFSP.lstat(source, { bigint: true });
@@ -337,45 +331,6 @@ async function rejectGitCommandDrivers(cwd: string): Promise<void> {
   }
 }
 
-const isDirectoryEntry = (entry: Entry | undefined) =>
-  entry?.kind === "directory" || entry?.kind === "omitted-directory";
-const isNonDirectoryEntry = (entry: Entry | undefined) =>
-  entry?.kind === "file" || entry?.kind === "link";
-
-function rejectNestedGitDirs(
-  lookup: (path: string) => Entry | undefined,
-  changes: ReadonlyArray<string>,
-): void {
-  const candidates = new Set<string>();
-  for (const changed of changes) {
-    if (changed.split("/").some((part) => part.toLowerCase() === ".git")) {
-      throw new TrialWorkspaceError({
-        reason: "nested-git-dir",
-        detail: "OpenCode trial output contains a nested Git repository or Git directory.",
-      });
-    }
-    if (isDirectoryEntry(lookup(changed))) candidates.add(changed);
-    for (let dir = NodePath.dirname(changed); ; dir = NodePath.dirname(dir)) {
-      const normalized = dir === "." ? "" : dir;
-      candidates.add(normalized);
-      if (normalized === "") break;
-    }
-  }
-  for (const dir of candidates) {
-    const child = (name: string) => (dir === "" ? name : `${dir}/${name}`);
-    if (!isNonDirectoryEntry(lookup(child("HEAD")))) continue;
-    const hasObjectsAndRefs =
-      isDirectoryEntry(lookup(child("objects"))) &&
-      (isDirectoryEntry(lookup(child("refs"))) || isDirectoryEntry(lookup(child("reftable"))));
-    if (hasObjectsAndRefs || isNonDirectoryEntry(lookup(child("commondir")))) {
-      throw new TrialWorkspaceError({
-        reason: "nested-git-dir",
-        detail: "OpenCode trial output contains a nested Git repository or Git directory.",
-      });
-    }
-  }
-}
-
 async function rejectIgnored(
   cwd: string,
   gitDirectory: string,
@@ -535,10 +490,6 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
 
               const changes = Array.from(new Set([...visible.keys(), ...output.keys()])).filter(
                 (path) => !sameEntry(visible.get(path), output.get(path)),
-              );
-              rejectNestedGitDirs(
-                (path) => output.get(path) ?? (isOmitted(path) ? baseline.get(path) : undefined),
-                changes,
               );
               const currentHooks = await hooksPath(input.cwd);
               if (changes.some((path) => underPath(input.cwd, path, currentHooks)))
