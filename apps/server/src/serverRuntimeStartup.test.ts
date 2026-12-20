@@ -5,10 +5,15 @@ import {
   CommandId,
   DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
+  EventId,
   GitCommandError,
+  MessageId,
+  type OrchestrationV2Run,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
+  RuntimeRequestId,
+  ThreadId,
   TrimmedNonEmptyString,
   VcsProcessSpawnError,
 } from "@t3tools/contracts";
@@ -48,10 +53,14 @@ import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as Keybindings from "./keybindings.ts";
 import * as McpSessionRegistryTestkit from "./mcp/McpSessionRegistry.testkit.ts";
+import { CodexProviderCapabilities } from "./orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
+import * as EventSink from "./orchestration-v2/EventSink.ts";
+import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
 import * as RuntimeLayer from "./orchestration-v2/runtimeLayer.ts";
 import * as RuntimePolicy from "./orchestration-v2/RuntimePolicy.ts";
@@ -195,6 +204,7 @@ const layerStartupDependencies = (options: {
   readonly wrapProjectService?: (
     base: ProjectService.ProjectService["Service"],
   ) => Effect.Effect<ProjectService.ProjectService["Service"]>;
+  readonly adapters?: Parameters<typeof ProviderAdapterRegistry.layerFromAdapters>[0];
   readonly launchThread?: ThreadLaunch.ThreadLaunchService["Service"]["launch"];
   readonly launcherClient?: ServiceLauncherClient.ServiceLauncherClient["Service"];
 }) => {
@@ -269,7 +279,7 @@ const layerStartupDependencies = (options: {
     Layer.provideMerge(
       Layer.mergeAll(
         ProjectionStore.layer,
-        ProviderAdapterRegistry.layerFromAdapters([]),
+        ProviderAdapterRegistry.layerFromAdapters(options.adapters ?? []),
         ProviderContinuationRequests.layer,
         McpProviderSessions.layer,
         McpSessionRegistryTestkit.layer,
@@ -550,6 +560,134 @@ it.effect.each([
     }).pipe(
       Effect.provide(
         ServerRuntimeStartup.layerWithOptions().pipe(Layer.provideMerge(dependencies)),
+      ),
+      Effect.provideService(ServerActivation, Effect.never),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect("starts only a card's unsent answer at startup with restart continuation off", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-startup-card-answer-" });
+    const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+    const adapter = {
+      instanceId: modelSelection.instanceId,
+      driver: ProviderDriverKind.make("codex"),
+      getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+      openSession: () => Effect.die("the effect worker stays parked"),
+    } as ProviderAdapter.ProviderAdapter["Service"];
+
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const runs = (threadId: ThreadId) =>
+        Effect.map(orchestrator.getThreadProjection(threadId), (projection) => projection.runs);
+      const states = (threadId: ThreadId) =>
+        Effect.map(runs(threadId), (all) =>
+          all.map((run) => [
+            run.userMessageId.replace(`${threadId}:`, ""),
+            run.status,
+            run.queueHeld === true,
+          ]),
+        );
+      // The first message starts and the rest queue. No worker runs, so no provider sees any.
+      const seed = (name: string, keys: ReadonlyArray<"active" | "answer" | "person">) =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make(name);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:create`),
+            threadId,
+            projectId: ProjectId.make(`${threadId}:project`),
+            title: name,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+          for (const [index, key] of keys.entries()) {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`${threadId}:${key}`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:${key}`),
+              text: key,
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: index === 0 ? "start_immediately" : "queue_after_active" },
+            });
+          }
+          const answer = (yield* runs(threadId)).find(
+            (run) => run.userMessageId === `${threadId}:answer`,
+          );
+          if (answer === undefined) return threadId;
+          const payload: OrchestrationV2Run = {
+            ...answer,
+            answersRuntimeRequestId: RuntimeRequestId.make(`${threadId}:card`),
+          };
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:mark`),
+                type: "run.updated",
+                threadId,
+                runId: answer.id,
+                occurredAt: yield* DateTime.now,
+                payload,
+              },
+            ],
+          });
+          return threadId;
+        });
+      const unsent = yield* seed("card-answer-unsent", ["answer", "person"]);
+      const queued = yield* seed("card-answer-queued", ["active", "person", "answer"]);
+      const other = yield* seed("no-card", ["active", "person"]);
+      yield* TestClock.adjust("1 second");
+
+      yield* Effect.gen(function* () {
+        const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+        yield* startup.markHttpListening;
+        yield* startup.awaitCommandReady;
+
+        assert.sameDeepMembers(yield* states(unsent), [
+          ["answer", "starting", false],
+          ["person", "queued", true],
+        ]);
+        assert.sameDeepMembers(yield* states(queued), [
+          ["active", "queued", true],
+          ["person", "queued", true],
+          ["answer", "starting", false],
+        ]);
+        assert.sameDeepMembers(yield* states(other), [
+          ["active", "queued", true],
+          ["person", "queued", true],
+        ]);
+        for (const threadId of [unsent, queued]) {
+          const answer = (yield* runs(threadId)).find((run) => run.status === "starting");
+          const effects = yield* outbox.listByCommandId(
+            CommandId.make(`command:system:start-queued:${answer?.id}`),
+          );
+          assert.deepEqual(
+            effects.map((effect) => [effect.request.type, effect.status]),
+            [["provider-turn.start", "pending"]],
+          );
+        }
+      }).pipe(Effect.provide(ServerRuntimeStartup.layerWithOptions()));
+    }).pipe(
+      Effect.provide(
+        layerStartupDependencies({
+          cwd,
+          adapters: [adapter],
+          settings: { continueThreadsAfterServerUpdate: false },
+        }),
       ),
       Effect.provideService(ServerActivation, Effect.never),
     );

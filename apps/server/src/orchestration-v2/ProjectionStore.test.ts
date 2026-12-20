@@ -5323,28 +5323,34 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
     "resolves a guest share id through an index instead of scanning every thread",
     () => guestShareLookupUsesAnIndex,
   );
-  it.effect("keeps a run's explicit queue marker through a run.updated that omits it", () =>
-    Effect.gen(function* () {
-      const store = yield* ProjectionStore.ProjectionStoreV2;
-      const threadId = yield* addRolledBackRecoveryCandidate("explicit-queue-stale-update");
-      const run = (yield* store.getThreadProjection(threadId)).runs[0]!;
-      const now = yield* DateTime.now;
-      const update = (id: string, payload: typeof run) =>
-        store.apply({
-          id: EventId.make(`event:explicit-queue-stale-update:${id}`),
-          type: "run.updated",
-          threadId,
-          runId: run.id,
-          providerInstanceId,
-          occurredAt: now,
-          payload,
-        });
-      yield* update("marked", { ...run, explicitQueue: true });
-      yield* update("completed", { ...run, status: "completed", completedAt: now });
-      const updated = (yield* store.getThreadProjection(threadId)).runs[0];
-      assert.equal(updated?.status, "completed");
-      assert.equal(updated?.explicitQueue, true);
-    }),
+  it.effect(
+    "keeps a run's explicit queue and card answer marks through a run.updated that omits them",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const threadId = yield* addRolledBackRecoveryCandidate("explicit-queue-stale-update");
+        const run = (yield* store.getThreadProjection(threadId)).runs[0]!;
+        const now = yield* DateTime.now;
+        const update = (id: string, payload: typeof run) =>
+          store.apply({
+            id: EventId.make(`event:explicit-queue-stale-update:${id}`),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            providerInstanceId,
+            occurredAt: now,
+            payload,
+          });
+        const answersRuntimeRequestId = RuntimeRequestId.make(
+          "request:explicit-queue-stale-update",
+        );
+        yield* update("marked", { ...run, explicitQueue: true, answersRuntimeRequestId });
+        yield* update("completed", { ...run, status: "completed", completedAt: now });
+        const updated = (yield* store.getThreadProjection(threadId)).runs[0];
+        assert.equal(updated?.status, "completed");
+        assert.equal(updated?.explicitQueue, true);
+        assert.equal(updated?.answersRuntimeRequestId, answersRuntimeRequestId);
+      }),
   );
   it.effect("records restart-cancelled work without regressing a run that completed since", () =>
     Effect.gen(function* () {

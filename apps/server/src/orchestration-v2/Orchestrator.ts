@@ -535,6 +535,8 @@ export interface OrchestratorV2DispatchResult {
 
 export interface OrchestratorV2Shape {
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
+  /** Startup calls this after recovery, which leaves only a person's unsent card answers due. */
+  readonly startRecoveredCardAnswers: Effect.Effect<void>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (
     threadId: ThreadId,
@@ -3217,6 +3219,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         /** Treat the latest executed run as the one that just ended, as its run-end handler would. */
         readonly latestRunEnded?: boolean;
         readonly userStarted?: boolean;
+        /** Start the next run only if it answers a card that a restart left open. */
+        readonly cardAnswersOnly?: boolean;
       },
     ) {
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
@@ -3256,6 +3260,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection = yield* readCommandProjection(threadId, recentRuns);
         storedQueuedRun = nextQueuedRun(projection);
       }
+      if (
+        options?.cardAnswersOnly === true &&
+        storedQueuedRun?.answersRuntimeRequestId === undefined
+      )
+        return;
       // A wake that outlived some of its pull requests tells only the current ones.
       const currentWake =
         storedQueuedRun === undefined
@@ -3306,11 +3315,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       // Failed worktree creation would run queued work in the project checkout; wait for the user.
       const failedRun = latestExecutedRun(projection.runs);
-      const endedRunId = options?.latestRunEnded === true ? failedRun?.id : options?.endedRunId;
+      // The process can exit after a run ends and before its run-end handler holds the queue.
+      const latestRunEnded =
+        options?.latestRunEnded === true ||
+        (options?.cardAnswersOnly === true &&
+          failedRun?.completedAt != null &&
+          DateTime.isGreaterThanOrEqualTo(failedRun.completedAt, queuedRun.requestedAt));
+      const endedRunId = latestRunEnded ? failedRun?.id : options?.endedRunId;
       const failedRunId =
-        options?.latestRunEnded === true && failedRun?.status === "failed"
-          ? failedRun.id
-          : options?.failedRunId;
+        latestRunEnded && failedRun?.status === "failed" ? failedRun.id : options?.failedRunId;
       const failureClass =
         failedRun && failedRunId !== undefined && failedRun.id === failedRunId
           ? latestRootProviderFailure(failedRun, projection.turnItems)?.class
@@ -4182,7 +4195,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const startNextQueuedRun = (...args: Parameters<typeof startNextQueuedRunOnce>) =>
     startNextQueuedRunOnce(...args).pipe(
       Effect.flatMap((wakeLeftUnheld) =>
-        wakeLeftUnheld === true ? startNextQueuedRunOnce(args[0]) : Effect.void,
+        wakeLeftUnheld === true && args[1]?.cardAnswersOnly !== true
+          ? startNextQueuedRunOnce(args[0])
+          : Effect.void,
       ),
     );
 
@@ -4298,8 +4313,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
     // Only the newest run completing shows the thread moved past the hold; a late or
     // bookkeeping update to an older run, overtaken by a failure or Stop, does not.
+    const latest = latestExecutedRun(projection.runs);
     if (
-      latestExecutedRun(projection.runs)?.id !== completedRunId ||
+      latest?.id !== completedRunId ||
+      // A card answer passes held messages without moving the thread past the hold.
+      latest.answersRuntimeRequestId !== undefined ||
       projection.turnItems.length > 0 ||
       worktreeSetupPending(projection)
     )
@@ -4662,6 +4680,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause,
         }),
     ),
+  );
+
+  const startRecoveredCardAnswers = Effect.gen(function* () {
+    for (const threadId of yield* projectionStore.getRecoveryThreadIds("card-answers")) {
+      yield* threadDispatch
+        .withLock(threadId, startNextQueuedRun(threadId, { cardAnswersOnly: true }))
+        .pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Failed to start a card answer after recovery", { threadId, cause }),
+          ),
+        );
+    }
+  }).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("Failed to read card answers after recovery", { cause }),
+    ),
+    Effect.withSpan("Orchestrator.startRecoveredCardAnswers"),
   );
 
   const dispatchDelegatedTaskCompletionDeliveryResolution = Effect.fn(
@@ -8868,6 +8903,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
     notificationOwner?: NodeId,
     directOwnerProvenance?: DirectOwnerProvenance,
+    answeredRequestId?: RuntimeRequestId,
   ) {
     yield* ensureWithinTurnInputLimit(command, command.text);
     const keepRunIds = [
@@ -9967,6 +10003,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.createdBy === "agent" &&
         command.creationSource === "provider" &&
         !(yield* stopReachedRun(command, command.threadId, activeRun.id));
+      // A card answer from a client app gets its own turn past held messages, unless Stop is in progress.
+      const answerStopped =
+        answeredRequestId !== undefined &&
+        activeRun !== undefined &&
+        (yield* stopReachedRun(command, command.threadId, activeRun.id));
+      const answerSkipsHold =
+        !worktreeSetupUnresolved && answeredRequestId !== undefined && !answerStopped;
       let steerFollowUpQueuePosition: number | undefined;
       if (command.steerFollowUpAfterRunOrdinal !== undefined) {
         const afterRunOrdinal = command.steerFollowUpAfterRunOrdinal;
@@ -10009,9 +10052,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
         ...(worktreeMissingRun !== undefined ||
         steerFollowUpSource?.status === "cancelled" ||
+        // With nothing else queued, only this hold shows a restart that a Stop was in progress.
+        answerStopped ||
         (heldRunsToRelease.length === 0 &&
           queueIsHeld &&
           !wakeSkipsHold &&
+          !answerSkipsHold &&
           queuedRunStop?.skipsHeldQueue !== true)
           ? { queueHeld: true }
           : {}),
@@ -10031,6 +10077,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         checkpointId: null,
         contextHandoffId: null,
         ...(command.sourcePlanRef === undefined ? {} : { sourcePlanRef: command.sourcePlanRef }),
+        ...(answeredRequestId === undefined ? {} : { answersRuntimeRequestId: answeredRequestId }),
         ...(command.restartContinuationOfRunId === undefined
           ? {}
           : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
@@ -10456,6 +10503,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         checkpointId: null,
         contextHandoffId: legacyImportHandoff?.id ?? null,
         ...(command.sourcePlanRef === undefined ? {} : { sourcePlanRef: command.sourcePlanRef }),
+        ...(answeredRequestId === undefined ? {} : { answersRuntimeRequestId: answeredRequestId }),
         ...(command.restartContinuationOfRunId === undefined
           ? {}
           : { restartContinuationOfRunId: command.restartContinuationOfRunId }),
@@ -14273,7 +14321,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ...(answerModel === undefined ? {} : { modelSelection: answerModel }),
           dispatchMode,
         };
-        yield* dispatchMessage(answer, events, effects);
+        // Queue order only, not proof a person authorized anything: a web or mobile answer from a
+        // session not known to be an agent's. creationSource alone is the client's word.
+        const answeredFromClientApp =
+          command.createdBy === "user" &&
+          (command.creationSource === "web" || command.creationSource === "mobile") &&
+          responder !== undefined &&
+          responder.agentOriginated !== true;
+        yield* dispatchMessage(
+          answer,
+          events,
+          effects,
+          undefined,
+          undefined,
+          answeredFromClientApp ? command.requestId : undefined,
+        );
         return yield* recordSubagentFollowup(answer, events).pipe(mapDispatchError(answer));
       }
       if (providerSessionId === null) return;
@@ -21712,6 +21774,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   return OrchestratorV2.of({
     resumeQueuedRuns,
+    startRecoveredCardAnswers,
     recoverDelegatedTasks,
     recoverDelegatedTask,
     cancelDelegatedTask,
