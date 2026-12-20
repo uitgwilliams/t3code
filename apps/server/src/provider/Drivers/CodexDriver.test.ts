@@ -970,7 +970,11 @@ it.layer(layerTest)("CodexDriver", (it) => {
       let rateLimits: unknown = mode === "headless usage recovery" ? {} : exhausted;
       const instanceId = ProviderInstanceId.make("codex");
       const cacheDir = yield* fs.makeTempDirectoryScoped();
-      const config = { ...CodexDriver.defaultConfig(), homePath: codexHome };
+      const config = {
+        ...CodexDriver.defaultConfig(),
+        binaryPath: path.join(codexHome, "fixture-codex"),
+        homePath: codexHome,
+      };
       const previousUsage = {
         checkedAt: DateTime.formatIso(DateTime.subtract(yield* DateTime.now, { minutes: 5 })),
         windows: [
@@ -1005,8 +1009,11 @@ it.layer(layerTest)("CodexDriver", (it) => {
       }
       const spawner = ChildProcessSpawner.make((command) =>
         Effect.gen(function* () {
-          if (ChildProcess.isStandardCommand(command) && command.args.includes("--version")) {
-            const code = ChildProcessSpawner.ExitCode(0);
+          if (!ChildProcess.isStandardCommand(command))
+            return yield* Effect.die("Expected a single Codex fixture command");
+          const versionCheck = command.args.includes("--version");
+          if (versionCheck || command.command === "pgrep") {
+            const code = ChildProcessSpawner.ExitCode(versionCheck ? 0 : 1);
             return ChildProcessSpawner.makeHandle({
               pid: ChildProcessSpawner.ProcessId(1),
               exitCode: Effect.succeed(code),
@@ -1015,13 +1022,17 @@ it.layer(layerTest)("CodexDriver", (it) => {
               kill: () => Effect.void,
               unref: Effect.succeed(Effect.void),
               stdin: Sink.drain,
-              stdout: Stream.make(new TextEncoder().encode("codex-cli 0.156.1\n")),
+              stdout: versionCheck
+                ? Stream.make(new TextEncoder().encode("codex-cli 0.156.1\n"))
+                : Stream.empty,
               stderr: Stream.empty,
               all: Stream.empty,
               getInputFd: () => Sink.drain,
               getOutputFd: () => Stream.empty,
             });
           }
+          if (!command.args.includes("app-server"))
+            return yield* Effect.die(`Unexpected Codex fixture command: ${command.command}`);
           const output = yield* Queue.unbounded<Uint8Array, Cause.Done>();
           const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
           const methods: Array<string> = [];
@@ -1139,6 +1150,13 @@ it.layer(layerTest)("CodexDriver", (it) => {
           Effect.provideService(ProviderHost.ProviderHost, {
             ...host,
             paths: { ...host.paths, providerStatusCacheDir: cacheDir },
+            settings: {
+              ...host.settings,
+              get: host.settings.get.pipe(
+                Effect.map((settings) => ({ ...settings, enableProviderUpdateChecks: false })),
+              ),
+              changes: Stream.empty,
+            },
             ...(mode !== "invalidateCaches" ? { awaitServerReady: Effect.never } : {}),
             shouldRunBackgroundWork: () => Effect.succeed(false),
           }),
@@ -1480,7 +1498,10 @@ it.layer(layerTest)("CodexDriver", (it) => {
         expect(skillHelpers.map((helper) => helper.closed)).toEqual([true, false]);
         yield* instance.invalidateCaches ?? Effect.void;
         expect(skillHelpers.map((helper) => helper.closed)).toEqual([true, true]);
-      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(HostProcess.Environment, {}),
+      );
     }),
   );
 });
