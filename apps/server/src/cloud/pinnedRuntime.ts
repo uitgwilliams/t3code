@@ -148,6 +148,7 @@ const isTransientDownloadFailure = (
 ): boolean => {
   // A slow link stalls past the bound and then recovers; the retry resumes from the bytes held.
   if (error._tag === "TimeoutError") return true;
+  if (error.reason._tag === "TransportError") return true;
   // Body bytes are read raw, so a DecodeError is a body that failed after the host answered.
   if (error.reason._tag === "DecodeError") return true;
   const status = error.response?.status;
