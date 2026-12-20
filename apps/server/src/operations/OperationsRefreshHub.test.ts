@@ -1100,6 +1100,397 @@ it.effect("preserves a new viewer's board refresh during last-viewer shutdown", 
   }).pipe(Effect.scoped),
 );
 
+const insertRelay = (
+  sql: SqlClient.SqlClient,
+  handoffKey: string,
+  expiresAtMs: number,
+  nowIso: string,
+  projectId: ProjectId = projectA,
+) =>
+  sql`
+    INSERT INTO g3_desk_card_relays
+      (environment_id, handoff_key, project_id, item_id, pm_thread_id, owner_generation, card_kind,
+       origin_id, origin_revision, desk_thread_id, desk_generation, state, fallback_deadline_at,
+       expires_at, expires_at_ms, updated_at)
+    VALUES (${environmentId}, ${handoffKey}, ${projectId}, ${`item-${handoffKey}`}, 't-relay', 'g1',
+      'relayed_question', ${`orig-${handoffKey}`}, 1, 'desk-1', 1, 'attached_to_desk',
+      ${expiresAtMs + 30_000}, ${DateTime.formatIso(DateTime.makeUnsafe(expiresAtMs))},
+      ${expiresAtMs}, ${nowIso})
+  `;
+
+const insertCompletedThread = (
+  sql: SqlClient.SqlClient,
+  threadId: string,
+  completedAtMs: number,
+  projectId: ProjectId = projectA,
+) => {
+  const completedIso = DateTime.formatIso(DateTime.makeUnsafe(completedAtMs));
+  return Effect.all([
+    sql`
+      INSERT INTO orchestration_v2_projection_threads
+        (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+      VALUES (${threadId}, ${projectId}, ${threadId}, 'codex', 'local', 'default', ${completedIso}, ${completedIso},
+        ${JSON.stringify({ settledOverride: "settled", settledAt: completedIso })})
+    `,
+    sql`
+      INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+      VALUES (${`r-${threadId}`}, ${threadId}, 1, 'codex', 'completed', ${completedIso}, ${completedIso}, '{}')
+    `,
+  ]).pipe(Effect.asVoid);
+};
+
+it.effect.each([
+  {
+    name: "relay expiry",
+    seed: (sql: SqlClient.SqlClient, startMs: number, nowIso: string) =>
+      Effect.all([
+        sql`
+          INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES ('t-relay', 'proj-a', 'Relay Thread', 'codex', 'local', 'default', ${nowIso}, ${nowIso}, '{}')
+        `,
+        insertRelay(sql, "h-1", startMs + 4_000, nowIso),
+        insertRelay(sql, "h-2", startMs + 4_500, nowIso),
+      ]).pipe(Effect.asVoid),
+    count: (
+      summary: Effect.Success<ReturnType<Operations.OperationsService["Service"]["getSummary"]>>,
+    ) => summary.rollup.openDecisionCount,
+  },
+  {
+    name: "24h window drop",
+    seed: (sql: SqlClient.SqlClient, startMs: number) =>
+      Effect.all([
+        insertCompletedThread(sql, "t-done-1", startMs - 86_400_000 + 3_999),
+        insertCompletedThread(sql, "t-done-2", startMs - 86_400_000 + 4_499),
+      ]).pipe(Effect.asVoid),
+    count: (
+      summary: Effect.Success<ReturnType<Operations.OperationsService["Service"]["getSummary"]>>,
+    ) => summary.rollup.progress?.doneInWindow ?? null,
+  },
+] as const)(
+  "keeps a pending floor deadline when another viewer re-reads after expiry ($name)",
+  (row) =>
+    Effect.gen(function* () {
+      const startMs = Date.parse("2026-12-20T00:00:00.000Z");
+      yield* TestClock.setTime(startMs);
+      const harness = yield* makeHarness();
+      yield* Effect.gen(function* () {
+        const sql = yield* setupDb();
+        const operations = yield* Operations.OperationsService;
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(startMs));
+        yield* row.seed(sql, startMs, nowIso);
+
+        const scopeA = yield* Scope.make();
+        const scopeB = yield* Scope.make();
+        const subA = yield* operations
+          .subscribe({ projectId: projectA, window: "24h", updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeA));
+        const subB = yield* operations
+          .subscribe({ projectId: projectA, window: "24h", updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeB));
+        yield* Queue.take(subA);
+        yield* Queue.take(subB);
+
+        // Drain initial attach-sync invalidation at +2s, then first deadline fires at +4s.
+        yield* TestClock.adjust("2 seconds");
+        yield* Queue.take(subA);
+        yield* Queue.take(subB);
+        yield* TestClock.adjust("2 seconds");
+        const firstA = yield* Queue.take(subA);
+        yield* Queue.take(subB);
+
+        // Viewer A re-reads 50ms later -> sees 1 remaining item expiring in 450ms (floor +5050ms).
+        yield* TestClock.adjust("50 millis");
+        const summaryA = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+        expect(row.count(summaryA)).toBe(1);
+
+        // Second item expires at +4500ms; Viewer B re-reads at +4600ms and sees 0.
+        yield* TestClock.adjust("550 millis");
+        const summaryB = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+        expect(row.count(summaryB)).toBe(0);
+
+        // Viewer A must still receive the floor update at +5050ms and then no re-arm loop.
+        yield* TestClock.adjust("450 millis");
+        const secondA = yield* Queue.poll(subA);
+        expect(Option.isSome(secondA)).toBe(true);
+        if (Option.isSome(secondA)) expect(secondA.value.revision).toBeGreaterThan(firstA.revision);
+        const refreshedA = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+        expect(row.count(refreshedA)).toBe(0);
+
+        yield* TestClock.adjust("10 seconds");
+        expect(yield* Queue.poll(subA)).toEqual(Option.none());
+        yield* Scope.close(scopeB, Exit.void);
+        yield* Scope.close(scopeA, Exit.void);
+      }).pipe(Effect.provide(harness.ctx));
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "delivers an update when a client reads Summary 300ms before relay expiry then Blockers 400ms later",
+  () =>
+    Effect.gen(function* () {
+      const startMs = Date.parse("2026-12-20T00:00:00.000Z");
+      yield* TestClock.setTime(startMs);
+      const harness = yield* makeHarness();
+      yield* Effect.gen(function* () {
+        const sql = yield* setupDb();
+        const operations = yield* Operations.OperationsService;
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(startMs));
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES ('t-relay', 'proj-a', 'Relay Thread', 'codex', 'local', 'default', ${nowIso}, ${nowIso}, '{}')
+        `;
+        yield* insertRelay(sql, "h-only", startMs + 2_300, nowIso);
+
+        // Another viewer is already connected and past its attach-sync update.
+        const otherScope = yield* Scope.make();
+        const other = yield* operations
+          .subscribe({ projectId: projectB, window: "24h", updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(otherScope));
+        yield* Queue.take(other);
+        yield* TestClock.adjust("2 seconds");
+        yield* Queue.take(other);
+
+        // Client opens projectA 300ms before its only relay expires, reading Summary (sees 1).
+        const clientScope = yield* Scope.make();
+        const client = yield* operations
+          .subscribe({ projectId: projectA, window: "24h", updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(clientScope));
+        const hello = yield* Queue.take(client);
+        const before = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+        expect(before.rollup.openDecisionCount).toBe(1);
+
+        // 400ms later (100ms after expiry), client reads Blockers view (empty) before the 1s floor.
+        yield* TestClock.adjust("400 millis");
+        const blockers = yield* operations.getView({
+          projectId: projectA,
+          window: "24h",
+          view: "blockers",
+        });
+        expect(blockers._tag === "blockers" ? blockers.items.length : -1).toBe(0);
+
+        // The 1s floor still fires 600ms later so Summary refreshes from 1 to 0.
+        yield* TestClock.adjust("600 millis");
+        const update = yield* Queue.poll(client);
+        expect(Option.isSome(update)).toBe(true);
+        if (Option.isSome(update)) expect(update.value.revision).toBeGreaterThan(hello.revision);
+        const after = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+        expect(after.rollup.openDecisionCount).toBe(0);
+
+        yield* TestClock.adjust("10 seconds");
+        expect(yield* Queue.poll(client)).toEqual(Option.none());
+        yield* Scope.close(clientScope, Exit.void);
+        yield* Scope.close(otherScope, Exit.void);
+      }).pipe(Effect.provide(harness.ctx));
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "preserves memberProjectIds across hint merges and learns a later deadline after the kept floor fires",
+  () =>
+    Effect.gen(function* () {
+      const startMs = Date.parse("2026-12-20T00:00:00.000Z");
+      yield* TestClock.setTime(startMs);
+      let registryAvailable = true;
+      const ownerRecord = { projectId: projectA, shortName: "Project A" } as const;
+      const hostLayer = Layer.succeed(OperationsSources.OperationsSources, {
+        projects: () =>
+          Effect.sync(() =>
+            registryAvailable
+              ? ({
+                  kind: "registered",
+                  projects: new Map([[projectA, ownerRecord]]),
+                  members: new Map([[projectB, ownerRecord]]),
+                } as const)
+              : ({ kind: "failure", code: "invalid_registry" } as const),
+          ),
+        observeBoard: () => Effect.succeed(null),
+        readBoard: () => Effect.succeed({ kind: "not_configured" } as const),
+      });
+      const harness = yield* makeHarness({ hostLayer });
+      yield* Effect.gen(function* () {
+        const sql = yield* setupDb();
+        const operations = yield* Operations.OperationsService;
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(startMs));
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES ('t-relay', 'proj-a', 'Relay Thread', 'codex', 'local', 'default', ${nowIso}, ${nowIso}, '{}')
+        `;
+        yield* insertRelay(sql, "h-m1", startMs + 4_000, nowIso);
+        yield* insertRelay(sql, "h-m2", startMs + 4_500, nowIso);
+        yield* insertRelay(sql, "h-m3", startMs + 9_000, nowIso);
+
+        // Viewer A subscribes to member projectB (resolved to focus projectA with memberProjectIds=[projectB]).
+        const scopeA = yield* Scope.make();
+        const subA = yield* operations
+          .subscribe({ projectId: projectB, window: "24h", updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeA));
+        yield* Queue.take(subA);
+
+        yield* TestClock.adjust("2 seconds");
+        yield* Queue.take(subA);
+        yield* TestClock.adjust("2 seconds");
+        const first = yield* Queue.take(subA);
+
+        // At +4050ms, member viewer re-reads -> sees h-m2 (+4500ms) and h-m3 (+9000ms), arming floor at +5050ms.
+        yield* TestClock.adjust("50 millis");
+        expect(
+          (yield* operations.getSummary({ projectId: projectB, window: "24h" })).rollup
+            .openDecisionCount,
+        ).toBe(2);
+
+        // At +4600ms, registry transiently fails (memberProjectIds=[]) and a focus read sees only later h-m3 (+9000ms).
+        yield* TestClock.adjust("550 millis");
+        registryAvailable = false;
+        expect(
+          (yield* operations.getSummary({ projectId: projectA, window: "24h" })).rollup
+            .openDecisionCount,
+        ).toBe(1);
+
+        // Member viewer must still match the pending +4500ms deadline and get the +5050ms floor update.
+        yield* TestClock.adjust("450 millis");
+        const floorUpdate = yield* Queue.poll(subA);
+        expect(Option.isSome(floorUpdate)).toBe(true);
+        if (Option.isSome(floorUpdate))
+          expect(floorUpdate.value.revision).toBeGreaterThan(first.revision);
+
+        // Re-reading after the floor update learns the later h-m3 deadline (+9000ms) and fires on time.
+        registryAvailable = true;
+        expect(
+          (yield* operations.getSummary({ projectId: projectB, window: "24h" })).rollup
+            .openDecisionCount,
+        ).toBe(1);
+        yield* TestClock.adjust("3949 millis");
+        expect(yield* Queue.poll(subA)).toEqual(Option.none());
+        yield* TestClock.adjust("1 millis");
+        const laterUpdate = yield* Queue.poll(subA);
+        expect(Option.isSome(laterUpdate)).toBe(true);
+        expect(
+          (yield* operations.getSummary({ projectId: projectB, window: "24h" })).rollup
+            .openDecisionCount,
+        ).toBe(0);
+
+        yield* TestClock.adjust("10 seconds");
+        expect(yield* Queue.poll(subA)).toEqual(Option.none());
+        yield* Scope.close(scopeA, Exit.void);
+      }).pipe(Effect.provide(harness.ctx));
+    }).pipe(Effect.scoped),
+);
+
+it.effect("caps timer waits at 60s so a forward 1h wall-clock jump fires within 60s", () =>
+  Effect.gen(function* () {
+    const baseClock = yield* Clock.Clock;
+    let wallOffsetMs = 0;
+    const shiftClock: Clock.Clock = {
+      ...baseClock,
+      currentTimeMillis: Effect.map(baseClock.currentTimeMillis, (ms) => ms + wallOffsetMs),
+      currentTimeMillisUnsafe: () => baseClock.currentTimeMillisUnsafe() + wallOffsetMs,
+      currentTimeNanos: Effect.map(
+        baseClock.currentTimeNanos,
+        (ns) => ns + BigInt(wallOffsetMs) * 1_000_000n,
+      ),
+      currentTimeNanosUnsafe: () =>
+        baseClock.currentTimeNanosUnsafe() + BigInt(wallOffsetMs) * 1_000_000n,
+    };
+
+    yield* Effect.gen(function* () {
+      const startMs = Date.parse("2026-12-20T01:00:00.000Z");
+      yield* TestClock.setTime(startMs);
+      const harness = yield* makeHarness();
+      yield* Effect.gen(function* () {
+        const sql = yield* setupDb();
+        const operations = yield* Operations.OperationsService;
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(startMs));
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES ('t-relay', 'proj-a', 'Relay Thread', 'codex', 'local', 'default', ${nowIso}, ${nowIso}, '{}')
+        `;
+        yield* insertRelay(sql, "h-jump", startMs + 3_660_000, nowIso);
+
+        const subScope = yield* Scope.make();
+        const updates = yield* operations
+          .subscribe({ projectId: projectA, window: "24h", updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+        yield* Queue.take(updates);
+        yield* TestClock.adjust("2 seconds");
+        const attach = yield* Queue.take(updates);
+
+        // Jump wall clock forward 1 hour after 70s elapsed so wall time passes the 61m deadline.
+        yield* TestClock.adjust("70 seconds");
+        wallOffsetMs = 3_600_000;
+        yield* TestClock.adjust("60 seconds");
+        const jumpUpdate = yield* Queue.poll(updates);
+        expect(Option.isSome(jumpUpdate)).toBe(true);
+        if (Option.isSome(jumpUpdate))
+          expect(jumpUpdate.value.revision).toBeGreaterThan(attach.revision);
+
+        expect(
+          (yield* operations.getSummary({ projectId: projectA, window: "24h" })).rollup
+            .openDecisionCount,
+        ).toBe(0);
+        yield* TestClock.adjust("5 minutes");
+        expect(yield* Queue.poll(updates)).toEqual(Option.none());
+        yield* Scope.close(subScope, Exit.void);
+      }).pipe(Effect.provide(harness.ctx));
+    }).pipe(Effect.provideService(Clock.Clock, shiftClock));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("emits one update for a lone deadline and none on an early 60s timer wake", () =>
+  Effect.gen(function* () {
+    const startMs = Date.parse("2026-12-20T01:00:00.000Z");
+    yield* TestClock.setTime(startMs);
+    const harness = yield* makeHarness();
+    yield* Effect.gen(function* () {
+      const sql = yield* setupDb();
+      const operations = yield* Operations.OperationsService;
+      const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
+      const nowIso = DateTime.formatIso(DateTime.makeUnsafe(startMs));
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+        VALUES ('t-relay', 'proj-a', 'Relay Thread', 'codex', 'local', 'default', ${nowIso}, ${nowIso}, '{}')
+      `;
+      yield* insertRelay(sql, "h-lone", startMs + 180_000, nowIso);
+
+      const subScope = yield* Scope.make();
+      const updates = yield* operations
+        .subscribe({ projectId: projectA, window: "24h", updates: true })
+        .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+      yield* Queue.take(updates);
+      yield* TestClock.adjust("2 seconds");
+      const attach = yield* Queue.take(updates);
+      const revAfterAttach = hub.currentRevision();
+
+      // Early 60s wake before the 180s deadline must raise no update and no revision bump.
+      yield* TestClock.adjust("60 seconds");
+      expect(yield* Queue.poll(updates)).toEqual(Option.none());
+      expect(hub.currentRevision()).toBe(revAfterAttach);
+
+      // The lone deadline fires once at +180s and then emits nothing further.
+      yield* TestClock.adjust("118 seconds");
+      const fired = yield* Queue.poll(updates);
+      expect(Option.isSome(fired)).toBe(true);
+      if (Option.isSome(fired)) expect(fired.value.revision).toBeGreaterThan(attach.revision);
+      expect(yield* Queue.poll(updates)).toEqual(Option.none());
+      expect(
+        (yield* operations.getSummary({ projectId: projectA, window: "24h" })).rollup
+          .openDecisionCount,
+      ).toBe(0);
+
+      const revAfterExpiry = hub.currentRevision();
+      yield* TestClock.adjust("10 minutes");
+      expect(yield* Queue.poll(updates)).toEqual(Option.none());
+      expect(hub.currentRevision()).toBe(revAfterExpiry);
+      yield* Scope.close(subScope, Exit.void);
+    }).pipe(Effect.provide(harness.ctx));
+  }).pipe(Effect.scoped),
+);
+
 it.effect(
   "refreshes boards at 60s focused / 180s unfocused, notifies first/changed/freshness only, and stops at 0 viewers",
   () =>
@@ -1969,5 +2360,148 @@ it.effect(
         ),
         Effect.provide(harness.ctx),
       );
+    }).pipe(Effect.scoped),
+);
+
+it.effect.each(
+  [
+    {
+      name: "relay expiry",
+      seed: (sql: SqlClient.SqlClient, startMs: number, nowIso: string) =>
+        Effect.all([
+          sql`
+          INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES ('t-relay', 'proj-a', 'Relay Thread', 'codex', 'local', 'default', ${nowIso}, ${nowIso}, '{}')
+        `,
+          insertRelay(sql, "h-away", startMs + 10_000, nowIso),
+        ]).pipe(Effect.asVoid),
+      count: (
+        summary: Effect.Success<ReturnType<Operations.OperationsService["Service"]["getSummary"]>>,
+      ) => summary.rollup.openDecisionCount,
+    },
+    {
+      name: "24h window drop",
+      seed: (sql: SqlClient.SqlClient, startMs: number) =>
+        insertCompletedThread(sql, "t-done-away", startMs - 86_400_000 + 9_999),
+      count: (
+        summary: Effect.Success<ReturnType<Operations.OperationsService["Service"]["getSummary"]>>,
+      ) => summary.rollup.progress?.doneInWindow ?? null,
+    },
+  ].flatMap((deadline) => [
+    { ...deadline, mode: "reconnect" as const },
+    { ...deadline, mode: "switch-and-back" as const },
+  ]),
+)(
+  "bumps hello revision on rejoin without notifying other viewers when a deadline passes while away ($name, $mode)",
+  (row) =>
+    Effect.gen(function* () {
+      const startMs = Date.parse("2026-12-20T00:00:00.000Z");
+      yield* TestClock.setTime(startMs);
+      const harness = yield* makeHarness();
+      yield* Effect.gen(function* () {
+        const sql = yield* setupDb();
+        const operations = yield* Operations.OperationsService;
+        const nowIso = DateTime.formatIso(DateTime.makeUnsafe(startMs));
+        yield* row.seed(sql, startMs, nowIso);
+
+        if (row.mode === "reconnect") {
+          const scopeB = yield* Scope.make();
+          const subB = yield* operations
+            .subscribe({ projectId: projectB, window: "24h", updates: true })
+            .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeB));
+          yield* Queue.take(subB);
+          yield* TestClock.adjust("2 seconds");
+          yield* Queue.take(subB);
+
+          const scopeA1 = yield* Scope.make();
+          const subA1 = yield* operations
+            .subscribe({ projectId: projectA, window: "24h", updates: true })
+            .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeA1));
+          const helloA1 = yield* Queue.take(subA1);
+          expect(yield* Queue.poll(subB)).toEqual(Option.none());
+
+          const before = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+          expect(row.count(before)).toBe(1);
+          expect(before.revision).toBe(helloA1.revision);
+
+          yield* Scope.close(scopeA1, Exit.void);
+          expect(harness.activeEventSubscriptions).toBe(1);
+
+          yield* TestClock.adjust("2 minutes");
+          expect(yield* Queue.poll(subB)).toEqual(Option.none());
+
+          const scopeA2 = yield* Scope.make();
+          const subA2 = yield* operations
+            .subscribe({ projectId: projectA, window: "24h", updates: true })
+            .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeA2));
+          const helloA2 = yield* Queue.take(subA2);
+          expect(helloA2._tag).toBe("hello");
+          expect(helloA2.revision).toBeGreaterThan(before.revision);
+          expect(harness.eventSubscriptions).toBe(1);
+          expect(harness.activeEventSubscriptions).toBe(1);
+          expect(yield* Queue.poll(subB)).toEqual(Option.none());
+
+          const after = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+          expect(row.count(after)).toBe(0);
+          expect(after.revision).toBe(helloA2.revision);
+
+          yield* TestClock.adjust("10 seconds");
+          expect(yield* Queue.poll(subB)).toEqual(Option.none());
+          expect(yield* Queue.poll(subA2)).toEqual(Option.none());
+          yield* Scope.close(scopeA2, Exit.void);
+          yield* Scope.close(scopeB, Exit.void);
+          return;
+        }
+
+        // Switch project A -> B -> A, opening each new subscription before the previous closes.
+        const scopeA1 = yield* Scope.make();
+        const subA1 = yield* operations
+          .subscribe({ projectId: projectA, window: "24h", updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeA1));
+        yield* Queue.take(subA1);
+        yield* TestClock.adjust("2 seconds");
+        const attachA1 = yield* Queue.take(subA1);
+
+        const before = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+        expect(row.count(before)).toBe(1);
+        expect(before.revision).toBe(attachA1.revision);
+
+        const scopeB = yield* Scope.make();
+        const subB = yield* operations
+          .subscribe({ projectId: projectB, window: "24h", updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeB));
+        const helloB = yield* Queue.take(subB);
+        expect(yield* Queue.poll(subA1)).toEqual(Option.none());
+        expect(harness.eventSubscriptions).toBe(1);
+        expect(harness.activeEventSubscriptions).toBe(1);
+
+        yield* Scope.close(scopeA1, Exit.void);
+        expect(harness.activeEventSubscriptions).toBe(1);
+
+        yield* TestClock.adjust("2 minutes");
+        expect(yield* Queue.poll(subB)).toEqual(Option.none());
+
+        const scopeA2 = yield* Scope.make();
+        const subA2 = yield* operations
+          .subscribe({ projectId: projectA, window: "24h", updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scopeA2));
+        const helloA2 = yield* Queue.take(subA2);
+        expect(helloA2._tag).toBe("hello");
+        expect(helloA2.revision).toBeGreaterThan(before.revision);
+        expect(helloA2.revision).toBeGreaterThan(helloB.revision);
+        expect(yield* Queue.poll(subB)).toEqual(Option.none());
+        expect(harness.eventSubscriptions).toBe(1);
+        expect(harness.activeEventSubscriptions).toBe(1);
+
+        yield* Scope.close(scopeB, Exit.void);
+        const after = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+        expect(row.count(after)).toBe(0);
+        expect(after.revision).toBe(helloA2.revision);
+
+        yield* TestClock.adjust("10 seconds");
+        expect(yield* Queue.poll(subA2)).toEqual(Option.none());
+        yield* Scope.close(scopeA2, Exit.void);
+      }).pipe(Effect.provide(harness.ctx));
     }).pipe(Effect.scoped),
 );

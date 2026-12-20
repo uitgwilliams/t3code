@@ -70,15 +70,25 @@ export function isRelevantOperationsEvent(event: OrchestrationV2DomainEvent): bo
   return relevantSet.has(event.type);
 }
 
+function matchesSubscriber(hint: TimerHint, sub: Subscriber): boolean {
+  return hint.focus === undefined
+    ? sub.projectId === undefined
+    : !sub.projectId ||
+        sub.projectId === hint.focus ||
+        Boolean(hint.memberProjectIds?.includes(sub.projectId));
+}
+
+function minDeadline(a: number | null, b: number | null): number | null {
+  if (a === null) return b;
+  if (b === null) return a;
+  return Math.min(a, b);
+}
+
 function earliestDeadline(hints: Iterable<TimerHint>, subs: Iterable<Subscriber>) {
   let min = Number.POSITIVE_INFINITY;
   for (const h of hints) {
     for (const s of subs) {
-      const ok =
-        h.focus === undefined
-          ? s.projectId === undefined
-          : !s.projectId || s.projectId === h.focus || h.memberProjectIds?.includes(s.projectId);
-      if (!ok) continue;
+      if (!matchesSubscriber(h, s)) continue;
       if (h.expiry !== null && h.expiry < min) min = h.expiry;
       if (s.window === h.window && h.drop !== null && h.drop < min) min = h.drop;
     }
@@ -137,11 +147,29 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
     revision = Math.max(revision + 1, Math.floor(now));
     return revision;
   };
+  const pruneHint = (h: TimerHint): boolean => {
+    let matchExpiry = false;
+    let matchDrop = false;
+    for (const s of subscribers) {
+      if (!matchesSubscriber(h, s)) continue;
+      matchExpiry = true;
+      if (s.window === h.window) matchDrop = true;
+      if (matchExpiry && matchDrop) break;
+    }
+    if (!matchExpiry) h.expiry = null;
+    if (!matchDrop) h.drop = null;
+    return h.expiry !== null || h.drop !== null;
+  };
   const syncTimer = (now: number, notify = true) => {
     const next = earliestDeadline(timerHints.values(), subscribers);
     if (next === null) timer = null;
-    else if (next !== timer?.deadline)
-      timer = { deadline: next, fireAt: Math.max(now + 1_000, next) };
+    else if (next !== timer?.deadline) {
+      const floorFireAt = Math.max(now + 1_000, next);
+      timer = {
+        deadline: next,
+        fireAt: timer && next < timer.deadline ? Math.min(timer.fireAt, floorFireAt) : floorFireAt,
+      };
+    }
     if (notify) Queue.offerUnsafe(hubWake, undefined);
   };
   // Untraced internal transitions run under caller spans or background hub loops.
@@ -164,10 +192,8 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
           ? 0
           : Math.min(dirty.last + 2_000, dirty.first + 5_000) - mNow
         : Number.POSITIVE_INFINITY;
-      const waitMs = Math.min(
-        coalesceWait,
-        timer ? timer.fireAt - wallNow : Number.POSITIVE_INFINITY,
-      );
+      const timerWait = timer ? Math.min(timer.fireAt - wallNow, 60_000) : Number.POSITIVE_INFINITY;
+      const waitMs = Math.min(coalesceWait, timerWait);
       if (!Number.isFinite(waitMs)) return yield* Queue.take(hubWake);
       if (waitMs > 0)
         return yield* Effect.raceFirst(Effect.sleep(Duration.millis(waitMs)), Queue.take(hubWake));
@@ -315,8 +341,10 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
         subscribers.add(sub);
         return yield* Effect.gen(function* () {
           if (subscribers.size > 1) {
+            const now = yield* Clock.currentTimeMillis;
+            bumpRevision(now);
             Queue.offerUnsafe(boardWake, undefined);
-            syncTimer(yield* Clock.currentTimeMillis);
+            syncTimer(now);
             return sub;
           }
           yield* Queue.clear(hubWake);
@@ -374,6 +402,9 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
       Effect.gen(function* () {
         subscribers.delete(sub);
         if (subscribers.size > 0) {
+          for (const [k, h] of timerHints) {
+            if (!pruneHint(h)) timerHints.delete(k);
+          }
           Queue.offerUnsafe(boardWake, undefined);
           syncTimer(yield* Clock.currentTimeMillis);
           return;
@@ -389,11 +420,27 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
   });
 
   const observeTimerHint = Effect.fnUntraced(function* (hint: TimerHint) {
+    const now = yield* Clock.currentTimeMillis;
     if (subscribers.size === 0) return;
     const key = `${hint.window}:${hint.focus ?? ""}`;
-    if (hint.expiry === null && hint.drop === null) timerHints.delete(key);
-    else timerHints.set(key, { ...hint });
-    syncTimer(yield* Clock.currentTimeMillis);
+    const prev = timerHints.get(key);
+    const expiry = minDeadline(prev?.expiry ?? null, hint.expiry);
+    const drop = minDeadline(prev?.drop ?? null, hint.drop);
+    if (expiry === null && drop === null) return;
+    const memberProjectIds =
+      prev?.memberProjectIds?.length || hint.memberProjectIds?.length
+        ? [...new Set([...(prev?.memberProjectIds ?? []), ...(hint.memberProjectIds ?? [])])]
+        : undefined;
+    const merged: TimerHint = {
+      focus: hint.focus,
+      ...(memberProjectIds !== undefined && { memberProjectIds }),
+      window: hint.window,
+      expiry,
+      drop,
+    };
+    if (!pruneHint(merged)) return;
+    timerHints.set(key, merged);
+    syncTimer(now);
   });
 
   const subscribe = <A extends { readonly revision: number }, E2>(
