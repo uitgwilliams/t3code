@@ -378,6 +378,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
                     published: state.snapshot.usageLimits,
                     probed: probedSnapshot.usageLimits,
                     retainedWorkspace: probedSnapshot.auth.workspaceId ? undefined : state.snapshot,
+                    requireCompleteWindows: probedSnapshot.driver === "codex",
                   });
           const workspaceId =
             switchedAccount ||
@@ -553,6 +554,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
             published: state.snapshot.usageLimits,
             probed,
             retainedWorkspace: probedAuth?.workspaceId ? undefined : state.snapshot,
+            requireCompleteWindows: state.snapshot.driver === "codex",
           });
       const baseAuth = state.snapshot.auth;
       let nextAuth = baseAuth;

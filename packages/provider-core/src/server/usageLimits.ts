@@ -165,8 +165,22 @@ export function resolveUsageLimitsAfterProbe(input: {
   readonly published: ServerProviderUsageLimits | undefined;
   readonly probed: ServerProviderUsageLimits | undefined;
   readonly retainedWorkspace?: ServerProvider | undefined;
+  readonly requireCompleteWindows?: boolean;
 }): ServerProviderUsageLimits | undefined {
   const { published, probed, retainedWorkspace } = input;
+  const previous = published && probes.get(published.windows);
+  if (input.requireCompleteWindows && probed && !probed.unavailable) {
+    const knownWindows = (previous ?? published)?.windows ?? [];
+    if (
+      probed.windows.length === 0 ||
+      knownWindows.some((window) => !probed.windows.some(({ id }) => id === window.id))
+    ) {
+      return (
+        published ??
+        makeUnavailableUsageLimits({ checkedAt: probed.checkedAt, reason: "probeFailed" })
+      );
+    }
+  }
   if (probed && retainedWorkspace?.auth.workspaceId) {
     retainedWorkspaceTime.set(
       probed.windows,
@@ -174,7 +188,6 @@ export function resolveUsageLimitsAfterProbe(input: {
     );
   }
   if (!published) return probed;
-  const previous = probes.get(published.windows);
   if (
     published.unavailable &&
     (published.unavailable.reason !== "probeFailed" || previous === undefined)

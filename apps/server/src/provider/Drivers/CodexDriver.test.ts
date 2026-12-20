@@ -8,6 +8,7 @@ import { expect, it } from "@effect/vitest";
 import { EnvironmentId, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
@@ -47,6 +48,7 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProviderCredentialStore from "../ProviderCredentialStore.ts";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
 
 const layerDeps = ServerConfig.layerTest(process.cwd(), {
@@ -925,11 +927,28 @@ it.layer(layerTest)("CodexDriver", (it) => {
     }),
   );
 
-  it.effect("stops the warm app-server helper on beforeUpdate and invalidateCaches", () =>
+  it.effect.each([
+    "invalidateCaches",
+    "headless usage refresh",
+    "headless usage recovery",
+  ] as const)("warm app-server helper: %s", (mode) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const codexHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-helper-update-" });
+      const path = yield* Path.Path;
+      yield* fs.writeFileString(
+        path.join(codexHome, "models_cache.json"),
+        JSON.stringify({ fetched_at: "2099-01-01T00:00:00.000Z" }),
+      );
+      const host = yield* ProviderHost.ProviderHost;
       const skillHelpers: Array<{ closed: boolean }> = [];
+      const requests: Array<Array<string>> = [];
+      const exhausted = {
+        planType: "pro",
+        primary: { usedPercent: 100, windowDurationMins: 300 },
+        secondary: { usedPercent: 50, windowDurationMins: 10080 },
+      };
+      let rateLimits: unknown = mode === "headless usage recovery" ? {} : exhausted;
       const spawner = ChildProcessSpawner.make((command) =>
         Effect.gen(function* () {
           if (ChildProcess.isStandardCommand(command) && command.args.includes("--version")) {
@@ -951,6 +970,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
           }
           const output = yield* Queue.unbounded<Uint8Array, Cause.Done>();
           const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+          const methods: Array<string> = [];
+          requests.push(methods);
           const helper = { closed: false };
           const close = Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0)).pipe(
             Effect.andThen(Queue.end(output)),
@@ -981,6 +1002,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
                       readonly forceReload?: boolean;
                     };
                   };
+                  methods.push(frame.method);
                   if (frame.id === undefined) return Effect.void;
                   if (frame.method === "initialize") {
                     return respond(frame.id, {
@@ -991,10 +1013,26 @@ it.layer(layerTest)("CodexDriver", (it) => {
                     });
                   }
                   if (frame.method === "account/read") {
-                    return respond(frame.id, { account: null, requiresOpenaiAuth: false });
+                    return respond(frame.id, {
+                      account: { type: "chatgpt", email: "fixture@example.test", planType: "pro" },
+                      requiresOpenaiAuth: true,
+                    });
                   }
                   if (frame.method === "model/list") {
                     return respond(frame.id, { data: [] });
+                  }
+                  if (frame.method === "config/read") {
+                    return respond(frame.id, { config: {}, origins: {} });
+                  }
+                  if (frame.method === "account/rateLimits/read") {
+                    return rateLimits === null
+                      ? Queue.offer(
+                          output,
+                          new TextEncoder().encode(
+                            `${JSON.stringify({ id: frame.id, error: { code: -32603, message: "fixture usage error" } })}\n`,
+                          ),
+                        )
+                      : respond(frame.id, { rateLimits });
                   }
                   if (frame.method === "skills/list") {
                     // Only the warm helper forces a reload; the provider check spawns its own.
@@ -1031,11 +1069,82 @@ it.layer(layerTest)("CodexDriver", (it) => {
           config: { ...CodexDriver.defaultConfig(), homePath: codexHome },
         }).pipe(
           Effect.provideService(CodexHomeParentWatcher, silentParentWatcher),
+          Effect.provideService(ProviderHost.ProviderHost, {
+            ...host,
+            shouldRunBackgroundWork: () => Effect.succeed(false),
+          }),
           Effect.provideService(FileSystem.FileSystem, {
             ...fs,
             watch: () => Stream.never,
           }),
         );
+
+        if (mode !== "invalidateCaches") {
+          const startedAt = yield* DateTime.now;
+          const firstTickAt = DateTime.formatIso(DateTime.add(startedAt, { minutes: 10 }));
+          const thirdTickAt = DateTime.formatIso(DateTime.add(startedAt, { minutes: 30 }));
+          const first = yield* instance.snapshot.refresh;
+          expect(first).toMatchObject({
+            status: "ready",
+            auth: { status: "authenticated" },
+            usageLimits:
+              mode === "headless usage recovery"
+                ? { unavailable: { reason: "probeFailed" } }
+                : { windows: [{ usedPercent: 100 }, { usedPercent: 50 }] },
+          });
+          rateLimits = exhausted;
+          const report = yield* instance.snapshot.streamChanges.pipe(
+            Stream.filter((snapshot) => snapshot.usageLimits?.checkedAt === firstTickAt),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          const startupProcesses = requests.length;
+          yield* TestClock.adjust("599 seconds");
+          expect(requests).toHaveLength(startupProcesses);
+          yield* TestClock.adjust("1 second");
+          expect(requests).toHaveLength(startupProcesses + 1);
+          const published = Option.getOrThrow(yield* Fiber.join(report));
+          expect(requests.slice(startupProcesses).map((methods) => methods.toSorted())).toEqual([
+            ["account/rateLimits/read", "account/read", "config/read", "initialize", "initialized"],
+          ]);
+          expect(published.usageLimits).toMatchObject({
+            checkedAt: firstTickAt,
+            windows: [{ usedPercent: 100 }, { usedPercent: 50 }],
+          });
+          if (mode === "headless usage recovery") return;
+          expect(published.usageLimits?.windows).toEqual(first.usageLimits?.windows);
+
+          yield* TestClock.adjust("1 second");
+          for (const incomplete of [{}, { primary: { usedPercent: 10 } }]) {
+            rateLimits = incomplete;
+            yield* instance.snapshot.refreshUsage!();
+            expect((yield* instance.snapshot.getSnapshot).usageLimits).toEqual(
+              published.usageLimits,
+            );
+          }
+          rateLimits = null;
+          yield* TestClock.adjust("599 seconds");
+          yield* instance.snapshot.refreshUsage!();
+          expect((yield* instance.snapshot.getSnapshot).usageLimits).toEqual(published.usageLimits);
+
+          rateLimits = {
+            primary: { usedPercent: 20, windowDurationMins: 300 },
+            secondary: { usedPercent: 50, windowDurationMins: 10080 },
+          };
+          const recovered = yield* instance.snapshot.streamChanges.pipe(
+            Stream.filter((snapshot) => snapshot.usageLimits?.windows[0]?.usedPercent === 20),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          const beforeRecovery = requests.length;
+          yield* TestClock.adjust("10 minutes");
+          expect(requests).toHaveLength(beforeRecovery + 1);
+          expect(Option.getOrThrow(yield* Fiber.join(recovered)).usageLimits).toMatchObject({
+            checkedAt: thirdTickAt,
+            windows: [{ usedPercent: 20 }, { usedPercent: 50 }],
+          });
+          return;
+        }
 
         yield* instance.snapshotForCwd!(codexHome);
         expect(skillHelpers.map((helper) => helper.closed)).toEqual([false]);

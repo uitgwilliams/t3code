@@ -20,6 +20,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderHost from "./ProviderHost.ts";
 import { makeManagedServerProvider } from "./managedProvider.ts";
+import { usageProbeTime } from "./usageLimits.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 const fastModeCapabilities = createModelCapabilities({
@@ -714,10 +715,24 @@ describe("makeManagedServerProvider", () => {
         Effect.gen(function* () {
           const providerChecks = yield* Ref.make(0);
           const usageChecks = yield* Ref.make(0);
+          const session = {
+            id: "five_hour",
+            kind: "session",
+            label: "Session",
+            usedPercent: 42,
+          } as const;
+          const weekly = {
+            id: "weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 50,
+          } as const;
           const updatedLimits = {
             checkedAt: "2026-04-10T00:05:00.000Z",
-            windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 42 }],
+            windows: [session, weekly],
           } as const;
+          const partialRead = yield* Deferred.make<void>();
+          const finishPartialRead = yield* Deferred.make<void>();
           const switchedFailure = {
             checkedAt: "2026-04-10T00:06:00.000Z",
             windows: [],
@@ -730,6 +745,10 @@ describe("makeManagedServerProvider", () => {
             }>
           >([
             { usageLimits: updatedLimits, auth: { email: "a@example.com", label: "Pro" } },
+            {
+              usageLimits: { checkedAt: "2026-04-10T00:05:01.000Z", windows: [session] },
+              auth: { email: "a@example.com" },
+            },
             { usageLimits: switchedFailure, auth: { email: "b@example.com" } },
           ]);
           const staleEnrichment = yield* Deferred.make<() => Effect.Effect<void>>();
@@ -750,7 +769,14 @@ describe("makeManagedServerProvider", () => {
                 },
               }),
             ),
-            checkUsageLimits: Ref.update(usageChecks, (count) => count + 1).pipe(
+            checkUsageLimits: Ref.updateAndGet(usageChecks, (count) => count + 1).pipe(
+              Effect.flatMap((count) =>
+                count === 2
+                  ? Deferred.succeed(partialRead, undefined).pipe(
+                      Effect.andThen(Deferred.await(finishPartialRead)),
+                    )
+                  : Effect.void,
+              ),
               Effect.andThen(Ref.modify(probeResults, ([head, ...rest]) => [head, rest] as const)),
             ),
             enrichSnapshot: ({ snapshot, publishSnapshot }) =>
@@ -764,6 +790,19 @@ describe("makeManagedServerProvider", () => {
           const sameAccount = yield* provider.getSnapshot;
           assert.deepStrictEqual(sameAccount.usageLimits, updatedLimits);
           assert.strictEqual(sameAccount.auth.label, "Pro");
+          const inFlight = yield* Effect.forkChild(provider.refreshUsage!());
+          yield* Deferred.await(partialRead);
+          const turnUpdate = { ...session, usedPercent: 55 };
+          yield* provider.applyUsageLimits({
+            checkedAt: "2026-04-10T00:05:02.000Z",
+            windows: [turnUpdate],
+          });
+          yield* Deferred.succeed(finishPartialRead, undefined);
+          yield* Fiber.join(inFlight);
+          const afterPartial = yield* provider.getSnapshot;
+          assert.deepStrictEqual(afterPartial.usageLimits?.windows, [turnUpdate, weekly]);
+          assert.strictEqual(usageProbeTime(afterPartial), updatedLimits.checkedAt);
+
           yield* provider.refreshUsage!();
           const switched = yield* provider.getSnapshot;
           assert.strictEqual(switched.auth.email, "b@example.com");
@@ -1135,6 +1174,7 @@ describe("makeManagedServerProvider", () => {
           let maxUsageInFlight = 0;
           let providerChecks = 0;
           let headlessChecks = 0;
+          let manualUsageChecks = 0;
           let providerGate: Deferred.Deferred<void> | undefined;
           let providerGateReached: Deferred.Deferred<void> | undefined;
           let tickGate: Deferred.Deferred<void> | undefined;
@@ -1184,6 +1224,11 @@ describe("makeManagedServerProvider", () => {
               }),
             ),
             refreshOnInterval: false,
+            checkUsageLimits: trackUsageRead(
+              Effect.sync(() => {
+                manualUsageChecks += 1;
+              }).pipe(Effect.andThen(makeLimits(70))),
+            ),
             headlessUsageRefresh: {
               interval: "10 minutes",
               shouldRefresh: (snapshot) => snapshot.status === "ready",
@@ -1237,7 +1282,10 @@ describe("makeManagedServerProvider", () => {
           const refreshAfterTick = yield* Effect.forkChild(provider.refresh, {
             startImmediately: true,
           });
-          yield* Effect.yieldNow;
+          const manualAfterTick = yield* Effect.forkChild(provider.refreshUsage!(), {
+            startImmediately: true,
+          });
+          assert.strictEqual(manualUsageChecks, 0);
           assert.strictEqual(usageInFlight, 1);
           assert.strictEqual(maxUsageInFlight, 1);
           assert.strictEqual(providerChecks, 2);
@@ -1247,6 +1295,8 @@ describe("makeManagedServerProvider", () => {
           tickGate = undefined;
           tickGateReached = undefined;
           const refreshed = yield* Fiber.join(refreshAfterTick);
+          yield* Fiber.join(manualAfterTick);
+          assert.strictEqual(manualUsageChecks, 1);
           assert.strictEqual(providerChecks, 3);
           assert.strictEqual(maxUsageInFlight, 1);
           assert.strictEqual(refreshed.usageLimits?.windows[0]?.usedPercent, 30);

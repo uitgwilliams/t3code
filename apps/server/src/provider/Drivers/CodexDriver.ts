@@ -372,6 +372,14 @@ export const CodexDriver: ProviderDriver<
         return provider;
       }),
       checkUsageLimits,
+      headlessUsageRefresh: {
+        interval: "10 minutes",
+        shouldRefresh: (snapshot) =>
+          snapshot.installed &&
+          snapshot.auth.status !== "unauthenticated" &&
+          snapshot.usageLimits?.unavailable?.reason !== "unsupported",
+        checkUsageLimits,
+      },
       awaitEnrichmentOnRefresh: true,
       enrichSnapshot: ({ settings, snapshot, publishSnapshot }) =>
         resolveMaintenance().pipe(
