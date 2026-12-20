@@ -70,7 +70,11 @@ describe("bucketWorkItems", () => {
       item("queued-b", { runStatus: "queued" }),
       item("queued-c", { runStatus: "queued" }),
       item("running", { runStatus: "running" }),
-      item("review", { linkedPrs: [pr(1, { reviewDecision: "review-required" })] }),
+      item("review", {
+        claimStatus: "done",
+        runStatus: "failed",
+        linkedPrs: [pr(1, { reviewDecision: "review-required" })],
+      }),
       item("blocked", { claimStatus: "claimed", staleClaim: "stale_claim" }),
       item("completed", { runStatus: "completed" }),
     ];
@@ -90,7 +94,11 @@ describe("bucketWorkItems", () => {
         },
         item("deleted", { deleted: true, runStatus: "running" }),
         item("archived", { archived: true, linkedPrs: [pr(3)] }),
-        item("old", { runStatus: "completed", settledAt: "2026-12-17T00:00:00.000Z" }),
+        item("old", {
+          claimStatus: "done",
+          runStatus: "failed",
+          settledAt: "2026-12-17T00:00:00.000Z",
+        }),
         item("released", { claimStatus: "released", superseded: true }),
       ],
       cutoff,
@@ -147,16 +155,22 @@ describe("bucketWorkItems", () => {
     const tip = pr(185, { checksState: "passing", reviewDecision: "approved" });
     const board = bucketWorkItems(
       [
-        item("stack", { linkedPrs: [tip, base, tip] }),
+        item("stack", { claimStatus: "done", runStatus: "failed", linkedPrs: [tip, base, tip] }),
         item("worker", { linkedPrs: [tip] }),
         item("draft", { linkedPrs: [pr(186, { isDraft: true, checksState: "failing" })] }),
-        item("unknown-review", { linkedPrs: [pr(187)] }),
+        item("unknown-review", { claimStatus: "done", runStatus: "failed", linkedPrs: [pr(187)] }),
         item("fix", { runStatus: "starting", linkedPrs: [base] }),
       ],
       cutoff,
     );
     expect(board.page("blocked").items).toMatchObject([
-      { cardKey: "stack", prRef: base, linkedPrCount: 2, additionalPrNumbers: [185] },
+      {
+        cardKey: "stack",
+        blockerCode: "linked_pr_checks_failed",
+        prRef: base,
+        linkedPrCount: 2,
+        additionalPrNumbers: [185],
+      },
     ]);
     expect(board.page("pending").items).toMatchObject([
       { cardKey: "draft", pendingReason: "draft_pr_idle" },
@@ -167,18 +181,28 @@ describe("bucketWorkItems", () => {
   });
 
   it.each([
-    ["preparing", "running"],
-    ["starting", "running"],
-    ["running", "running"],
-    ["waiting", "running"],
-    ["queued", "pending"],
-    ["failed", "blocked"],
-    ["interrupted", "blocked"],
-    ["rolled_back", "blocked"],
-    ["cancelled", "completed"],
-    ["completed", "completed"],
-  ] as const)("classifies a %s run in %s", (runStatus, column) => {
-    expect(bucketWorkItems([item("run", { runStatus })], cutoff).page(column).totalCount).toBe(1);
+    ["preparing", null, "running"],
+    ["starting", null, "running"],
+    ["running", null, "running"],
+    ["waiting", null, "running"],
+    ["queued", null, "pending"],
+    ["failed", null, "blocked"],
+    ["failed", "running", "blocked"],
+    ["failed", "done", "completed"],
+    ["failed", "released", "completed"],
+    ["interrupted", null, "blocked"],
+    ["interrupted", "running", "blocked"],
+    ["interrupted", "done", "completed"],
+    ["interrupted", "released", "completed"],
+    ["rolled_back", null, "blocked"],
+    ["rolled_back", "running", "blocked"],
+    ["rolled_back", "done", "completed"],
+    ["rolled_back", "released", "completed"],
+    ["cancelled", null, "completed"],
+    ["completed", null, "completed"],
+  ] as const)("classifies a %s run with claim %s in %s", (runStatus, claimStatus, column) => {
+    const board = bucketWorkItems([item("run", { runStatus, claimStatus })], cutoff);
+    expect(board.page(column).totalCount).toBe(1);
   });
 
   it("applies blocking evidence before run activity and allows settled archived work at the cutoff", () => {
@@ -186,6 +210,11 @@ describe("bucketWorkItems", () => {
       [
         item("waiting", { runStatus: "waiting", pendingBlocker: "pending_decision_blocking" }),
         item("drift", { runStatus: "running", claimStatus: "needs-input" }),
+        item("live-card", {
+          runStatus: "failed",
+          claimStatus: "done",
+          pendingBlocker: "pending_decision_blocking",
+        }),
         item("archive", {
           runStatus: "completed",
           archived: true,
@@ -196,6 +225,7 @@ describe("bucketWorkItems", () => {
     );
     expect(board.page("blocked").items).toMatchObject([
       { cardKey: "drift", blockerCode: "lead_sync_drift" },
+      { cardKey: "live-card", blockerCode: "pending_decision_blocking" },
       { cardKey: "waiting", blockerCode: "pending_decision_blocking" },
     ]);
     expect(board.page("completed").items).toMatchObject([{ cardKey: "archive" }]);

@@ -106,13 +106,16 @@ function classify(
   if (activeClaim && item.staleClaim) return { column: "blocked", blockerCode: item.staleClaim };
   if (item.pendingBlocker) return { column: "blocked", blockerCode: item.pendingBlocker };
   if (claimStatus === "needs-input") return { column: "blocked", blockerCode: "lead_sync_drift" };
-  if (failed) return { column: "blocked", blockerCode: "failed_or_interrupted_run" };
+  if (failed && (activeClaim || claimStatus === null)) {
+    return { column: "blocked", blockerCode: "failed_or_interrupted_run" };
+  }
 
   const unknown: Placement = { column: "pending", pendingReason: "unknown_source_state" };
   const knownRun =
     runStatus === null ||
     executing ||
     terminalRun ||
+    failed ||
     runStatus === "waiting" ||
     runStatus === "queued";
   if (!knownRun || (!activeClaim && !terminalClaim && claimStatus !== null)) return unknown;
