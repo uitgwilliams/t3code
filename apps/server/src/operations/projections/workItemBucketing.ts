@@ -7,6 +7,7 @@ type PrRef = NonNullable<KanbanCard["prRef"]>;
 type LinkedPr = Omit<PrRef, "state" | "isDraft"> & {
   readonly state: string | null;
   readonly isDraft: boolean | null;
+  readonly title?: string | null;
 };
 
 type WorkItem = {
@@ -18,22 +19,29 @@ type WorkItem = {
   readonly runStatus: string | null | undefined;
   readonly claimStatus: string | null | undefined;
   readonly linkedPrs: readonly LinkedPr[] | null;
-  readonly claimPrUrl?: string | null;
+  readonly claimPrKey?: string | null;
   readonly staleClaim?: "stale_claim" | "stale_claim_parallel_unreleased";
   readonly pendingBlocker?:
     | "pending_decision_blocking"
     | "decision_delivery_issue"
     | "unresumable_pending_request";
+  readonly failedRunHasSuccessor?: boolean;
   readonly superseded?: boolean;
+  readonly fallbackTitle?: string;
   readonly deleted?: boolean;
   readonly archived?: boolean;
   readonly settledAt?: string | null;
 };
 
 type PendingReason = NonNullable<KanbanCard["pendingReason"]> | "unknown_source_state";
+type BlockerCode =
+  | NonNullable<WorkItem["staleClaim"] | WorkItem["pendingBlocker"]>
+  | "lead_sync_drift"
+  | "failed_or_interrupted_run"
+  | "linked_pr_checks_failed";
 type Placement =
   | { readonly column: "pending"; readonly pendingReason: PendingReason }
-  | { readonly column: "blocked"; readonly blockerCode: string }
+  | { readonly column: "blocked"; readonly blockerCode: BlockerCode }
   | { readonly column: "running" | "reviewing" | "completed" };
 type BucketedCard = Omit<KanbanCard, "column" | "pendingReason" | "blockerCode"> & Placement;
 
@@ -51,17 +59,22 @@ function hasPrFailure(pr: LinkedPr): boolean {
   return pr.checksState === "failing" || pr.reviewDecision === "changes-requested";
 }
 
-function isKnownPr(pr: LinkedPr): pr is PrRef {
+function isKnownPr(pr: LinkedPr | undefined): pr is PrRef & Pick<LinkedPr, "title"> {
   return (
+    pr !== undefined &&
     (pr.state === "open" || pr.state === "closed" || pr.state === "merged") &&
     typeof pr.isDraft === "boolean"
   );
 }
 
-function rankPrs(prs: readonly LinkedPr[], claimPrUrl: WorkItem["claimPrUrl"]) {
+export function pullRequestKey(pr: Pick<LinkedPr, "host" | "repository" | "number">) {
+  return JSON.stringify([pr.host.toLowerCase(), pr.repository.toLowerCase(), pr.number]);
+}
+
+function rankPrs(prs: readonly LinkedPr[], claimPrKey: WorkItem["claimPrKey"]) {
   const byKey = new Map<string, LinkedPr>();
   for (const pr of prs) {
-    const key = JSON.stringify([pr.host.toLowerCase(), pr.repository.toLowerCase(), pr.number]);
+    const key = pullRequestKey(pr);
     const previous = byKey.get(key);
     if (!previous || newestFirst(pr.syncedAt, previous.syncedAt) < 0) byKey.set(key, pr);
   }
@@ -72,7 +85,7 @@ function rankPrs(prs: readonly LinkedPr[], claimPrUrl: WorkItem["claimPrUrl"]) {
     Number(left.isDraft) - Number(right.isDraft) ||
     Number(!right.isDraft && right.reviewDecision === "review-required") -
       Number(!left.isDraft && left.reviewDecision === "review-required") ||
-    Number(right.url === claimPrUrl) - Number(left.url === claimPrUrl);
+    Number(pullRequestKey(right) === claimPrKey) - Number(pullRequestKey(left) === claimPrKey);
   const unique = Array.from(byKey.values());
   const ranked = unique
     .filter(isKnownPr)
@@ -86,8 +99,29 @@ function rankPrs(prs: readonly LinkedPr[], claimPrUrl: WorkItem["claimPrUrl"]) {
         compareKeys(left.repository.toLowerCase(), right.repository.toLowerCase()),
     );
 
-  const claimPrUnobserved = claimPrUrl != null && !unique.some((pr) => pr.url === claimPrUrl);
+  const claimPrUnobserved =
+    claimPrKey !== undefined && (claimPrKey === null || !isKnownPr(byKey.get(claimPrKey)));
   return { ranked, count: unique.length, claimPrUnobserved };
+}
+
+function splitPrTitle({ title, ...ref }: PrRef & Pick<LinkedPr, "title">) {
+  return { title, ref };
+}
+
+function hasUnresolvedPr(item: WorkItem, prs: ReturnType<typeof rankPrs>) {
+  return item.linkedPrs === null || prs.claimPrUnobserved || prs.ranked.length < prs.count;
+}
+
+function isFinished(item: WorkItem) {
+  const { claimStatus, runStatus } = item;
+  const settledRun = runStatus === "completed" || runStatus === "cancelled";
+  if (claimStatus === null) return settledRun;
+  return (
+    (claimStatus === "done" || claimStatus === "released") &&
+    (settledRun ||
+      runStatus === null ||
+      (typeof runStatus === "string" && failedRuns.has(runStatus)))
+  );
 }
 
 function classify(
@@ -106,7 +140,7 @@ function classify(
   if (activeClaim && item.staleClaim) return { column: "blocked", blockerCode: item.staleClaim };
   if (item.pendingBlocker) return { column: "blocked", blockerCode: item.pendingBlocker };
   if (claimStatus === "needs-input") return { column: "blocked", blockerCode: "lead_sync_drift" };
-  if (failed && (activeClaim || claimStatus === null)) {
+  if (failed && !item.failedRunHasSuccessor && (activeClaim || claimStatus === null)) {
     return { column: "blocked", blockerCode: "failed_or_interrupted_run" };
   }
 
@@ -142,8 +176,11 @@ function classify(
         : "idle_open_pr_unreviewed";
     return { column: "pending", pendingReason };
   }
-  if (item.linkedPrs == null || prs.claimPrUnobserved || prs.ranked.length < prs.count)
-    return unknown;
+  if (claimStatus === "running" && failed && item.failedRunHasSuccessor) {
+    return { column: "pending", pendingReason: "active_claim_awaiting_board_reconciliation" };
+  }
+
+  if (hasUnresolvedPr(item, prs)) return unknown;
   if (claimStatus === "running" && terminalRun) {
     return { column: "pending", pendingReason: "active_claim_awaiting_board_reconciliation" };
   }
@@ -185,18 +222,37 @@ export function bucketWorkItems(items: readonly WorkItem[], cutoff: number) {
       compareKeys(left.card.cardKey, right.card.cardKey),
   );
 
+  let droppedUnresolvedWorkItems = 0;
   for (const item of ordered) {
     if (item.deleted || item.superseded) continue;
-    const prs = rankPrs(item.linkedPrs ?? [], item.claimPrUrl);
+    const prs = rankPrs(item.linkedPrs ?? [], item.claimPrKey);
     const placement = classify(item, prs, cutoff);
+    const settledTime = timestamp(item.settledAt ?? item.card.updatedAt);
+    if (
+      placement?.column === "pending" &&
+      placement.pendingReason === "unknown_source_state" &&
+      hasUnresolvedPr(item, prs) &&
+      !item.linkedPrs?.some((pr) => pr.state === "open") &&
+      isFinished(item) &&
+      settledTime < cutoff &&
+      Number.isFinite(settledTime)
+    ) {
+      droppedUnresolvedWorkItems++;
+      continue;
+    }
     if (!placement || (item.archived && placement.column !== "completed")) continue;
 
-    const [primary, ...additional] = prs.ranked;
+    const [rankedPrimary, ...additional] = prs.ranked;
+    const primary = rankedPrimary && splitPrTitle(rankedPrimary);
     columns[placement.column].push({
       ...item.card,
       ...placement,
+      title: (item.card.title || primary?.title || item.fallbackTitle || item.card.cardKey).slice(
+        0,
+        160,
+      ),
       linkedPrCount: item.linkedPrs == null || prs.claimPrUnobserved ? null : prs.count,
-      ...(primary && { prRef: primary }),
+      ...(primary && { prRef: primary.ref }),
       ...(additional.length > 0 && {
         additionalPrNumbers: additional.slice(0, 5).map((pr) => pr.number),
       }),
@@ -218,6 +274,7 @@ export function bucketWorkItems(items: readonly WorkItem[], cutoff: number) {
 
   return {
     projects: Array.from(projects.values()),
+    droppedUnresolvedWorkItems,
     page(column: Column, offset = 0, limit = 25) {
       const bucket = columns[column];
       const items = bucket.slice(offset, offset + limit);
