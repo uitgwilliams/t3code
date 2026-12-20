@@ -111,7 +111,7 @@ function currentThreadRun(runs: readonly Run[]) {
   return newest(runs, (run) => run.createdAt, activeRun) ?? newest(runs, (run) => run.createdAt);
 }
 
-function claimPullRequestKey(claim: Claim) {
+export function claimPullRequestKey(claim: Pick<Claim, "pr" | "repo">) {
   if (claim.pr === null) return undefined;
   const value = String(claim.pr).trim();
   if (/^#?[1-9]\d*$/.test(value)) {

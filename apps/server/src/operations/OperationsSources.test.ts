@@ -231,9 +231,10 @@ it.effect("settles two replacement reads when the scheduler closes during job cl
     );
     yield* Deferred.succeed(release, undefined);
     yield* Fiber.join(shutdown);
-    expect((yield* Fiber.await(first))._tag).toBe("Failure");
-    expect((yield* Fiber.await(second))._tag).toBe("Failure");
     yield* Fiber.join(interrupting);
+    yield* Effect.yieldNow;
+    expect(first.pollUnsafe()?._tag).toBe("Failure");
+    expect(second.pollUnsafe()?._tag).toBe("Failure");
     expect(starts).toBe(1);
   }),
 );

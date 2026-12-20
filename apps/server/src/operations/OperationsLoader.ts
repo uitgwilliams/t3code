@@ -12,14 +12,19 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
-import type { kanbanProjection } from "./projections/kanbanProjection.ts";
+import { isIdleCompactionMessage } from "../orchestration-v2/idleCompactionSql.ts";
+import { claimPullRequestKey, type kanbanProjection } from "./projections/kanbanProjection.ts";
 import type { pendingCardsProjection } from "./projections/pendingCardsProjection.ts";
+import { pullRequestKey } from "./projections/workItemBucketing.ts";
 
 type Kanban = Parameters<typeof kanbanProjection>[0];
 type Cards = Parameters<typeof pendingCardsProjection>[0];
 type Thread = Kanban["threads"][number];
 type Run = Thread["runs"][number];
-type Claim = Pick<NonNullable<Kanban["board"]>["claims"][number], "workerThreadId" | "runId">;
+type Claim = Pick<
+  NonNullable<Kanban["board"]>["claims"][number],
+  "workerThreadId" | "runId" | "repo" | "pr"
+>;
 type Request = Cards["requests"][number];
 type TurnItem = Cards["turnItems"][number];
 type Link = NonNullable<Kanban["linkedPrs"]>[number]["link"];
@@ -45,6 +50,7 @@ type ThreadRow = Pick<
   readonly settled: 0 | 1;
 };
 type LinkRow = Pick<Link, "host" | "repository" | "number" | "url" | "source"> & {
+  readonly selected: 0 | 1;
   readonly threadId: ThreadId;
   readonly state: NonNullable<Link["snapshot"]>["state"] | null;
   readonly title: string | null;
@@ -95,7 +101,7 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
             AND NOT EXISTS (
               SELECT 1 FROM orchestration_v2_projection_messages m
               WHERE m.message_id = json_extract(r.payload_json, '$.userMessageId')
-                AND json_extract(m.payload_json, '$.idleCompaction') IS NOT NULL
+                AND ${isIdleCompactionMessage(sql, "m")}
             )
         )
         AND NOT EXISTS (
@@ -104,6 +110,7 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
             AND m.updated_at > coalesce(json_extract(i.payload_json, '$.startedAt'), i.updated_at)
             AND json_extract(m.payload_json, '$.createdBy') = 'user'
             AND json_extract(m.payload_json, '$.scheduledTaskId') IS NULL
+            AND NOT ${isIdleCompactionMessage(sql, "m")}
         ))
     )
   `;
@@ -183,7 +190,7 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
         EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests q
                 WHERE q.thread_id = f.thread_id AND q.status = 'pending') OR
         EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items i
-                WHERE i.thread_id = f.thread_id AND ${waiting})
+                WHERE i.thread_id = f.thread_id AND i.type = 'link_request' AND ${waiting})
       ))
     ORDER BY f.bound DESC, f.updated_at DESC, f.thread_id ASC
     LIMIT ${threadLimit + 1}
@@ -256,9 +263,23 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
     ORDER BY r.thread_id, r.requested_at DESC, r.ordinal ASC
     LIMIT ${rowLimit + 1}
   `;
+    const claimedKeys = new Set(input.claims.map(claimPullRequestKey).filter((key) => key != null));
+    const inSelection = sql`t.thread_id IN (SELECT thread_id FROM selected)`;
+    const linkKey = sql`json_array(lower(json_extract(pr.value, '$.host')),
+      lower(json_extract(pr.value, '$.repository')), json_extract(pr.value, '$.number'))`;
+    // SQLite folds ASCII only. Keep non-ASCII candidates by number for the shared key check below.
+    const nonAscii = sql`length(${linkKey}) <> length(CAST(${linkKey} AS BLOB))`;
     const links = yield* sql<LinkRow>`
-    WITH selected AS MATERIALIZED (${selectedThreads})
-    SELECT t.thread_id AS threadId, json_extract(pr.value, '$.host') AS host,
+    WITH selected AS MATERIALIZED (${selectedThreads}), claimed AS MATERIALIZED (
+      SELECT value AS key FROM json_each(${encodeJson([...claimedKeys])})
+    ), linking_threads AS (
+      SELECT thread_id FROM selected
+      UNION
+      SELECT thread_id FROM orchestration_v2_projection_threads
+      WHERE EXISTS (SELECT 1 FROM claimed) AND deleted_at IS NULL
+        AND (CASE WHEN json_valid(payload_json) THEN json_type(payload_json, '$.pullRequests[0]') END) IS NOT NULL
+    )
+    SELECT t.thread_id AS threadId, ${inSelection} AS selected, json_extract(pr.value, '$.host') AS host,
       json_extract(pr.value, '$.repository') AS repository, json_extract(pr.value, '$.number') AS number,
       json_extract(pr.value, '$.url') AS url, json_extract(pr.value, '$.source') AS source,
       json_extract(pr.value, '$.snapshot.state') AS state,
@@ -268,9 +289,13 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
       json_extract(pr.value, '$.snapshot.checksState') AS checksState,
       json_extract(pr.value, '$.snapshot.reviewDecision') AS reviewDecision,
       json_extract(pr.value, '$.watch.headSha') AS headSha
-    FROM selected CROSS JOIN orchestration_v2_projection_threads t USING (thread_id)
+    FROM linking_threads CROSS JOIN orchestration_v2_projection_threads t USING (thread_id)
     CROSS JOIN json_each(t.payload_json, '$.pullRequests') pr
-    WHERE json_extract(pr.value, '$.source') IS NOT 'stack-dismissed'
+    WHERE t.deleted_at IS NULL AND json_extract(pr.value, '$.source') IS NOT 'stack-dismissed'
+      AND (${inSelection} OR ${linkKey} IN (SELECT key FROM claimed) OR
+        (${nonAscii} AND json_extract(pr.value, '$.number') IN (
+          SELECT json_extract(key, '$[2]') FROM claimed
+        )))
     ORDER BY t.thread_id, pr.key
     LIMIT ${rowLimit + 1}
   `;
@@ -326,9 +351,11 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
       })),
       linkedPrs: links
         .slice(0, rowLimit)
+        .filter((row) => row.selected || claimedKeys.has(pullRequestKey(row)))
         .map(
           ({
             threadId,
+            selected: _,
             headSha,
             state,
             title,

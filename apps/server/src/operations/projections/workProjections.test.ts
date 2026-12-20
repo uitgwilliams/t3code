@@ -716,3 +716,50 @@ it.each(["failed", "interrupted", "rolled_back"] as const)(
     ).toMatchObject([{ reasonCode: "pending_decision_blocking" }]);
   },
 );
+
+it("keeps settled failures visible when a decision is pending or settlement has no time", () => {
+  const worker = thread("worker", { runs: [run(r1, "failed")], settled: true });
+  const build = (value: Thread, decisions?: Input["decisions"]) =>
+    kanbanProjection({
+      threads: [value],
+      linkedPrs: [],
+      board: null,
+      cutoff,
+      ...(decisions && { decisions }),
+    });
+  expect(build(worker).page("pending").items).toMatchObject([
+    { pendingReason: "unknown_source_state", updatedAt },
+  ]);
+  const settled = { ...worker, settledAt: earlier };
+  const pending = {
+    environmentId,
+    threadId: worker.threadId,
+    projectId,
+    requestId: "choice",
+    kind: "user_input",
+    status: "pending",
+    runId: r1,
+    createdAt: updatedAt,
+    blocking: false,
+    destination: { kind: "thread", environmentId, threadId: worker.threadId },
+  } as const;
+  const evidence = { relayCoverageComplete: true, blockersByThread: new Map() };
+  expect(
+    build(settled, new Map([[environmentId, { ...evidence, pending: [pending] }]])).page("blocked")
+      .items,
+  ).toMatchObject([{ blockerCode: "failed_or_interrupted_run", updatedAt }]);
+  expect(
+    build(
+      settled,
+      new Map([
+        [
+          environmentId,
+          {
+            ...evidence,
+            blockersByThread: new Map([[worker.threadId, "pending_decision_blocking"]]),
+          },
+        ],
+      ]),
+    ).page("blocked").items,
+  ).toMatchObject([{ blockerCode: "pending_decision_blocking", updatedAt }]);
+});
