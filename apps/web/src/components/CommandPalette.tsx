@@ -144,6 +144,7 @@ import { useAtomCommand } from "../state/use-atom-command";
 import { useOrchestrationCommand } from "../state/use-orchestration-command";
 import { useAtomQueryRunner } from "../state/use-atom-query-runner";
 import { useScratchProject } from "../hooks/useScratchProject";
+import { offersOperations } from "./operations/overview.logic";
 import { useWorkflowEnvironmentIds } from "./workflows/useWorkflowEnvironmentIds";
 import { useStartTriage } from "../hooks/useStartTriage";
 import { pickTriageEnvironment } from "../lib/triageTarget";
@@ -621,6 +622,7 @@ function OpenCommandPaletteDialog(props: {
           project.id === activeCopyThreadOrDraft.projectId,
       )
     : undefined;
+  const hasOperations = environments.some(offersOperations);
   const workflowsReachable = useWorkflowEnvironmentIds().length > 0;
   const activeThreadServerConfig = useServerConfigs().get(
     activeThread?.environmentId ?? ("" as EnvironmentId),
@@ -2131,6 +2133,18 @@ function OpenCommandPaletteDialog(props: {
     },
   });
 
+  if (hasOperations) {
+    actionItems.push({
+      kind: "action",
+      value: "action:operations",
+      searchTerms: ["operations", "overview"],
+      title: gt`Open Operations`,
+      icon: <ChartNoAxesColumnIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({ to: "/operations" });
+      },
+    });
+  }
   if (workflowsReachable) {
     actionItems.push({
       kind: "action",

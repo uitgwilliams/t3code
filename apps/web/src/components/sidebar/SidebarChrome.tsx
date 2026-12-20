@@ -1,4 +1,10 @@
-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import {
+  ActivityIcon,
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  ChartNoAxesColumnIcon,
+  SettingsIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -32,6 +38,8 @@ import {
   SidebarTrigger,
   useSidebarMobile,
 } from "../ui/sidebar";
+import { useEnvironments } from "../../state/environments";
+import { offersOperations } from "../operations/overview.logic";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
 import { SidebarUsageCounters } from "./SidebarUsageCounters";
 import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
@@ -232,6 +240,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   const isOnUtilityPage = useLocation({
     select: (location) => isSidebarUtilityPage(location.pathname),
   });
+  const hasOperations = useEnvironments().environments.some(offersOperations);
   const hasMcpFailures = useAtomValue(hasMcpFailuresAtom);
   const closeMobileSidebar = () => {
     if (isMobile) {
@@ -278,6 +287,16 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
               onClick={() => handleUsageClick(false)}
             />
           }
+        />
+      )}
+      {!isOnUtilityPage && hasOperations && (
+        <SidebarUtilityItem
+          icon={<ActivityIcon />}
+          label={gt`Operations`}
+          onClick={() => {
+            closeMobileSidebar();
+            void navigate({ to: "/operations" });
+          }}
         />
       )}
       <SidebarThreadUndoNotice />

@@ -31,6 +31,7 @@ import {
   SearchIcon,
   ServerIcon,
   Settings2Icon,
+  ActivityIcon,
   ShieldCheckIcon,
   SmartphoneIcon,
   WrenchIcon,
@@ -41,6 +42,8 @@ import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
 import { T, useGT, useMessages, part, plural } from "gt-react";
 
+import { useEnvironments } from "../../state/environments";
+import { offersOperations } from "../operations/overview.logic";
 import { mcpFailuresByEnvironmentAtom } from "../../state/presentation";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { cn } from "../../lib/utils";
@@ -113,6 +116,7 @@ const SETTINGS_SECTION_ICONS: Readonly<
   "/settings/snap-shot": SnapShotIcon,
   "/settings/providers": BotIcon,
   "/settings/roles": ShieldCheckIcon,
+  "/operations": ActivityIcon,
   "/settings/tools": PlugIcon,
   "/settings/threads": MessagesSquareIcon,
   "/settings/browser": GlobeIcon,
@@ -167,6 +171,7 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
     useHasSecretProvidersEnvironment(),
     useHasMcpGatewayEnvironment(),
     roles.supported,
+    useEnvironments().environments.some(offersOperations),
   );
   const results = searchSettings(query, searchableItems, m);
   const isSearching = query.trim().length > 0;
