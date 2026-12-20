@@ -194,3 +194,46 @@ it.effect("settles repeated reads after the scheduler scope closes", () =>
     expect(second.pollUnsafe()).toMatchObject({ _tag: "Failure" });
   }),
 );
+
+it.effect("settles two replacement reads when the scheduler closes during job cleanup", () =>
+  Effect.gen(function* () {
+    const scope = yield* Scope.make();
+    const closing = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    let starts = 0;
+    const scheduler = yield* makeBoardScheduler(
+      () =>
+        Effect.sync(() => ++starts).pipe(
+          Effect.flatMap((attempt) =>
+            attempt === 1
+              ? Effect.never.pipe(
+                  Effect.ensuring(
+                    Deferred.succeed(closing, undefined).pipe(
+                      Effect.andThen(Deferred.await(release)),
+                    ),
+                  ),
+                )
+              : Effect.succeed(success),
+          ),
+        ),
+      () => 0.5,
+    ).pipe(Effect.provideService(Scope.Scope, scope));
+    const read = scheduler(environmentId, ProjectId.make("closing"), false);
+    const original = yield* read.pipe(Effect.forkChild({ startImmediately: true }));
+    const interrupting = yield* Fiber.interrupt(original).pipe(Effect.forkChild);
+    yield* Deferred.await(closing);
+    const first = yield* read.pipe(Effect.forkChild({ startImmediately: true }));
+    const second = yield* read.pipe(Effect.forkChild({ startImmediately: true }));
+    expect(first.pollUnsafe()).toBeUndefined();
+    expect(second.pollUnsafe()).toBeUndefined();
+    const shutdown = yield* Scope.close(scope, Exit.void).pipe(
+      Effect.forkChild({ startImmediately: true }),
+    );
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(shutdown);
+    expect((yield* Fiber.await(first))._tag).toBe("Failure");
+    expect((yield* Fiber.await(second))._tag).toBe("Failure");
+    yield* Fiber.join(interrupting);
+    expect(starts).toBe(1);
+  }),
+);

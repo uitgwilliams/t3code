@@ -254,6 +254,33 @@ describe("bucketWorkItems", () => {
       "pending",
       { pendingReason: "unknown_source_state" },
     ],
+    [
+      "unknown run with failing PR",
+      undefined,
+      "running",
+      [pr(1, { checksState: "failing" })],
+      {},
+      "blocked",
+      { blockerCode: "linked_pr_checks_failed" },
+    ],
+    [
+      "unknown run with required review",
+      undefined,
+      "running",
+      [pr(1, { reviewDecision: "review-required" })],
+      {},
+      "reviewing",
+      {},
+    ],
+    [
+      "unknown run without PR evidence",
+      undefined,
+      "running",
+      [],
+      {},
+      "pending",
+      { pendingReason: "unknown_source_state" },
+    ],
     ["obsolete stale marker", null, "done", [], { staleClaim: "stale_claim" }, "completed", {}],
   ] as const)("%s", (_, runStatus, claimStatus, linkedPrs, evidence, column, placement) => {
     const board = bucketWorkItems(

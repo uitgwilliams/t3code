@@ -152,7 +152,6 @@ function classify(
     failed ||
     runStatus === "waiting" ||
     runStatus === "queued";
-  if (!knownRun || (!activeClaim && !terminalClaim && claimStatus !== null)) return unknown;
 
   const open = prs.ranked.filter((pr) => pr.state === "open");
   if (!executing && open.some((pr) => !pr.isDraft && hasPrFailure(pr))) {
@@ -161,6 +160,7 @@ function classify(
   if (!executing && open.some((pr) => !pr.isDraft && pr.reviewDecision === "review-required")) {
     return { column: "reviewing" };
   }
+  if (!knownRun || (!activeClaim && !terminalClaim && claimStatus !== null)) return unknown;
   if (executing || runStatus === "waiting" || (claimStatus === "running" && runStatus === null)) {
     return { column: "running" };
   }
@@ -186,7 +186,7 @@ function classify(
   }
 
   if (terminalClaim || terminalRun || prs.count > 0) {
-    const settledAt = item.settledAt ?? item.card.updatedAt;
+    const settledAt = item.settledAt === undefined ? item.card.updatedAt : item.settledAt;
     const settledTime = timestamp(settledAt);
     if (!Number.isFinite(settledTime)) return unknown;
     return settledTime >= cutoff ? { column: "completed" } : undefined;
@@ -227,7 +227,9 @@ export function bucketWorkItems(items: readonly WorkItem[], cutoff: number) {
     if (item.deleted || item.superseded) continue;
     const prs = rankPrs(item.linkedPrs ?? [], item.claimPrKey);
     const placement = classify(item, prs, cutoff);
-    const settledTime = timestamp(item.settledAt ?? item.card.updatedAt);
+    const settledTime = timestamp(
+      item.settledAt === undefined ? item.card.updatedAt : item.settledAt,
+    );
     if (
       placement?.column === "pending" &&
       placement.pendingReason === "unknown_source_state" &&
