@@ -49,6 +49,8 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProviderCredentialStore from "../ProviderCredentialStore.ts";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { makePendingCodexProvider } from "../CodexProvider.ts";
+import { writeProviderStatusCache } from "../providerStatusCache.ts";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
 
 const layerDeps = ServerConfig.layerTest(process.cwd(), {
@@ -931,6 +933,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
     "invalidateCaches",
     "headless usage refresh",
     "headless usage recovery",
+    "cached missing window",
   ] as const)("warm app-server helper: %s", (mode) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -949,6 +952,30 @@ it.layer(layerTest)("CodexDriver", (it) => {
         secondary: { usedPercent: 50, windowDurationMins: 10080 },
       };
       let rateLimits: unknown = mode === "headless usage recovery" ? {} : exhausted;
+      const instanceId = ProviderInstanceId.make("codex-helper-update");
+      const cacheDir = yield* fs.makeTempDirectoryScoped();
+      const config = { ...CodexDriver.defaultConfig(), homePath: codexHome };
+      const previousUsage = {
+        checkedAt: DateTime.formatIso(DateTime.subtract(yield* DateTime.now, { minutes: 5 })),
+        windows: [
+          { id: "primary", kind: "session", label: "Session", usedPercent: 100 },
+          { id: "individual", kind: "monthly", label: "Monthly credit limit", usedPercent: 50 },
+        ],
+      } as const;
+      if (mode === "cached missing window") {
+        const pending = yield* makePendingCodexProvider(config);
+        yield* writeProviderStatusCache({
+          filePath: path.join(cacheDir, `${instanceId}.json`),
+          provider: {
+            ...pending,
+            instanceId,
+            driver: CodexDriver.driverKind,
+            auth: { status: "authenticated", email: "fixture@example.test" },
+            usageLimits: previousUsage,
+          },
+        });
+        rateLimits = { primary: { usedPercent: 10 } };
+      }
       const spawner = ChildProcessSpawner.make((command) =>
         Effect.gen(function* () {
           if (ChildProcess.isStandardCommand(command) && command.args.includes("--version")) {
@@ -1062,15 +1089,17 @@ it.layer(layerTest)("CodexDriver", (it) => {
       );
       yield* Effect.gen(function* () {
         const instance = yield* CodexDriver.create({
-          instanceId: ProviderInstanceId.make("codex-helper-update"),
+          instanceId,
           displayName: "Codex helper update",
           enabled: true,
           environment: [],
-          config: { ...CodexDriver.defaultConfig(), homePath: codexHome },
+          config,
         }).pipe(
           Effect.provideService(CodexHomeParentWatcher, silentParentWatcher),
           Effect.provideService(ProviderHost.ProviderHost, {
             ...host,
+            paths: { ...host.paths, providerStatusCacheDir: cacheDir },
+            ...(mode === "cached missing window" ? { awaitServerReady: Effect.never } : {}),
             shouldRunBackgroundWork: () => Effect.succeed(false),
           }),
           Effect.provideService(FileSystem.FileSystem, {
@@ -1078,6 +1107,20 @@ it.layer(layerTest)("CodexDriver", (it) => {
             watch: () => Stream.never,
           }),
         );
+
+        if (mode === "cached missing window") {
+          expect((yield* instance.snapshot.refresh).usageLimits).toEqual(previousUsage);
+          const update = yield* instance.snapshot.streamChanges.pipe(
+            Stream.filter((snapshot) => snapshot.usageLimits?.windows.length === 1),
+            Stream.runHead,
+            Effect.forkChild({ startImmediately: true }),
+          );
+          yield* TestClock.adjust("10 minutes");
+          const usage = Option.getOrThrow(yield* Fiber.join(update)).usageLimits;
+          expect(usage?.windows).toMatchObject([{ id: "primary", usedPercent: 10 }]);
+          expect(usage?.checkedAt).not.toBe(previousUsage.checkedAt);
+          return;
+        }
 
         if (mode !== "invalidateCaches") {
           const startedAt = yield* DateTime.now;
@@ -1139,10 +1182,19 @@ it.layer(layerTest)("CodexDriver", (it) => {
           const beforeRecovery = requests.length;
           yield* TestClock.adjust("10 minutes");
           expect(requests).toHaveLength(beforeRecovery + 1);
-          expect(Option.getOrThrow(yield* Fiber.join(recovered)).usageLimits).toMatchObject({
+          const recoveredUsage = Option.getOrThrow(yield* Fiber.join(recovered)).usageLimits;
+          expect(recoveredUsage).toMatchObject({
             checkedAt: thirdTickAt,
             windows: [{ usedPercent: 20 }, { usedPercent: 50 }],
           });
+          yield* TestClock.adjust("1 second");
+          rateLimits = { primary: { usedPercent: 25 } };
+          yield* instance.snapshot.refreshUsage!();
+          expect((yield* instance.snapshot.getSnapshot).usageLimits).toEqual(recoveredUsage);
+          yield* instance.snapshot.refreshUsage!();
+          const confirmedUsage = (yield* instance.snapshot.getSnapshot).usageLimits;
+          expect(confirmedUsage?.windows).toMatchObject([{ id: "primary", usedPercent: 25 }]);
+          expect(confirmedUsage?.checkedAt).not.toBe(recoveredUsage?.checkedAt);
           return;
         }
 

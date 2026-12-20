@@ -161,6 +161,8 @@ function usageWindowEquals(a: ServerProviderUsageWindow, b: ServerProviderUsageW
   );
 }
 
+const missingByProbe = new WeakMap<ServerProviderUsageLimits["windows"], ReadonlyArray<string>>();
+
 export function resolveUsageLimitsAfterProbe(input: {
   readonly published: ServerProviderUsageLimits | undefined;
   readonly probed: ServerProviderUsageLimits | undefined;
@@ -169,17 +171,15 @@ export function resolveUsageLimitsAfterProbe(input: {
 }): ServerProviderUsageLimits | undefined {
   const { published, probed, retainedWorkspace } = input;
   const previous = published && probes.get(published.windows);
+  let missing: ReadonlyArray<string> = [];
   if (input.requireCompleteWindows && probed && !probed.unavailable) {
-    const knownWindows = (previous ?? published)?.windows ?? [];
-    if (
-      probed.windows.length === 0 ||
-      knownWindows.some((window) => !probed.windows.some(({ id }) => id === window.id))
-    ) {
-      return (
-        published ??
-        makeUnavailableUsageLimits({ checkedAt: probed.checkedAt, reason: "probeFailed" })
-      );
-    }
+    const known = (previous ?? published)?.windows ?? [];
+    missing = known
+      .map(({ id }) => id)
+      .filter((id) => !probed.windows.some((window) => window.id === id));
+    const prior = missingByProbe.get(known);
+    missingByProbe.set(known, missing);
+    if (missing.some((id) => !prior?.includes(id))) return published;
   }
   if (probed && retainedWorkspace?.auth.workspaceId) {
     retainedWorkspaceTime.set(
@@ -207,7 +207,8 @@ export function resolveUsageLimitsAfterProbe(input: {
     ) {
       const merged = new Map(probed.windows.map((window) => [window.id, window]));
       for (const window of published.windows) {
-        if ((updateTimes.get(window) ?? "") > probed.checkedAt) merged.set(window.id, window);
+        if (!missing.includes(window.id) && (updateTimes.get(window) ?? "") > probed.checkedAt)
+          merged.set(window.id, window);
       }
       const windows = sortWindows(merged.values());
       probes.set(windows, probed);

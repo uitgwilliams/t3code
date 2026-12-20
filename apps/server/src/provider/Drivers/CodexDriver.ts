@@ -44,6 +44,8 @@ import {
   shouldRefreshCodexProviderOnInterval,
   withCodexAppServerClient,
 } from "../CodexProvider.ts";
+import { resolveUsageLimitsAfterProbe } from "@t3tools/provider-core/server/usageLimits";
+import { readProviderStatusCache } from "../providerStatusCache.ts";
 import { resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
 import {
   watchDirectoryEntry,
@@ -349,6 +351,7 @@ export const CodexDriver: ProviderDriver<
       environment: processEnv,
     }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
+    let restoreUsage = true;
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CodexSettings>>({
       resolveMaintenance,
       getSettings: snapshotSettings.getSettings,
@@ -369,15 +372,25 @@ export const CodexDriver: ProviderDriver<
         if (checked === login && email && workspaceId) {
           login.account = `${email}\0${workspaceId}`;
         }
-        return provider;
+        if (!restoreUsage || !email || checked !== login) return provider;
+        restoreUsage = false;
+        const cached = yield* readProviderStatusCache(
+          pathService.join(host.paths.providerStatusCacheDir, `${instanceId}.json`),
+        ).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
+        if (cached?.instanceId !== instanceId || cached.driver !== DRIVER_KIND) return provider;
+        if (cached.auth.email?.toLowerCase() !== email.toLowerCase()) return provider;
+        if (cached.auth.workspaceId !== workspaceId) return provider;
+        const usageLimits = resolveUsageLimitsAfterProbe({
+          published: cached.usageLimits,
+          probed: provider.usageLimits,
+          requireCompleteWindows: true,
+        });
+        return usageLimits ? { ...provider, usageLimits } : provider;
       }),
       checkUsageLimits,
       headlessUsageRefresh: {
         interval: "10 minutes",
-        shouldRefresh: (snapshot) =>
-          snapshot.installed &&
-          snapshot.auth.status !== "unauthenticated" &&
-          snapshot.usageLimits?.unavailable?.reason !== "unsupported",
+        shouldRefresh: (snapshot) => snapshot.usageLimits?.unavailable?.reason !== "unsupported",
         checkUsageLimits,
       },
       awaitEnrichmentOnRefresh: true,

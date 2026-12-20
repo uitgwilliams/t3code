@@ -57,7 +57,7 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { makeUnavailableUsageLimits } from "@t3tools/provider-core/server/usageLimits";
 import {
   codexRateLimitsFailureMessage,
-  codexRateLimitsToLimits,
+  codexRateLimitsToLimits as convertCodexRateLimits,
   type CodexRateLimitSnapshot,
   type CodexResetCreditsSummary,
 } from "./codexUsageLimits.ts";
@@ -825,9 +825,9 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
         Effect.flatMap((config) => {
           // Only a confirmed native route may probe or publish the login's quota.
           const nativeUsage =
-            config && !input.skipNativeUsage
-              ? codexRoutesSpendNativeQuota(accountResponse, config.config)
-              : undefined;
+            config &&
+            !input.skipNativeUsage &&
+            codexRoutesSpendNativeQuota(accountResponse, config.config);
           const readUsage: Effect.Effect<CodexRateLimitsProbe | undefined> = nativeUsage
             ? readCodexRateLimits(client, deadlineMs)
             : Effect.undefined;
@@ -1011,6 +1011,13 @@ export const makeCodexSkillsProbe = Effect.fn("makeCodexSkillsProbe")(function* 
     return parseCodexSkillsListResponse(skillsResponse, cwd);
   });
 });
+
+function codexRateLimitsToLimits(input: Parameters<typeof convertCodexRateLimits>[0]) {
+  const limits = convertCodexRateLimits(input);
+  return limits.windows.length
+    ? limits
+    : makeUnavailableUsageLimits({ checkedAt: input.checkedAt, reason: "probeFailed" });
+}
 
 export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function* (input: {
   readonly helper: Effect.Success<ReturnType<typeof makeCodexAppServerHelper>>;

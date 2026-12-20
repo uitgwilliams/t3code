@@ -1,3 +1,4 @@
+import type { ServerProviderUsageLimits } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
 import { applyUsageLimitsUpdate, resolveUsageLimitsAfterProbe } from "./usageLimits.ts";
@@ -110,5 +111,20 @@ describe("resolveUsageLimitsAfterProbe", () => {
     expect(resolveUsageLimitsAfterProbe({ published, probed: failed })).toBe(published);
     expect(resolveUsageLimitsAfterProbe({ published, probed: unsupported })).toBe(unsupported);
     expect(resolveUsageLimitsAfterProbe({ published: undefined, probed: failed })).toBe(failed);
+
+    const baseline = structuredClone(published);
+    const partial = { checkedAt: "2026-09-03T12:01:00.000Z", windows: [session] };
+    const empty = { ...failed, checkedAt: partial.checkedAt };
+    const resolve = (probed: ServerProviderUsageLimits) =>
+      resolveUsageLimitsAfterProbe({ published: baseline, probed, requireCompleteWindows: true });
+    expect(resolve(partial)).toBe(baseline);
+    const complete = { ...baseline, checkedAt: "2026-09-03T12:02:00.000Z" };
+    expect(resolve(complete)).toBe(complete);
+    expect(resolve(partial)).toBe(baseline);
+    expect(resolve(failed)).toBe(baseline);
+    expect(resolve(empty)).toBe(baseline);
+    expect(resolve(empty)).toBe(baseline);
+    const confirmed = { ...partial, checkedAt: "2026-09-03T12:03:00.000Z" };
+    expect(resolve(confirmed)).toBe(confirmed);
   });
 });
