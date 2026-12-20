@@ -1617,6 +1617,204 @@ it.effect(
         expect(h65.counts.get(h65.ids[64]!)).toBeUndefined();
         yield* Scope.close(subScope, Exit.void);
       }).pipe(Effect.provide(h65.harness.ctx));
+
+      // X-1: project registered between 180s sweeps wakes the board loop promptly, caches B (and
+      // applies backoff when failing), and a late view read of a removed project neither caches,
+      // evicts, nor loops.
+      const projA = ProjectId.make("x-01");
+      const projB = ProjectId.make("x-new-ok");
+      const projFail = ProjectId.make("x-new-fail");
+      let activeIds: ProjectId[] = [projA];
+      const xCounts = new Map<ProjectId, number>();
+      let xSchedule!: Effect.Success<ReturnType<typeof OperationsSources.makeBoardScheduler>>;
+
+      const xHostLayer = Layer.effect(
+        OperationsSources.OperationsSources,
+        Effect.gen(function* () {
+          xSchedule = yield* OperationsSources.makeBoardScheduler(
+            (_envId, projectId) =>
+              Effect.sync(() => {
+                xCounts.set(projectId, (xCounts.get(projectId) ?? 0) + 1);
+                if (projectId === projFail) {
+                  return { kind: "failure" as const, code: "timeout" as const };
+                }
+                return { kind: "success" as const, board: makeBoardJson(projectId, "running") };
+              }),
+            () => 0.5,
+          );
+          return OperationsSources.OperationsSources.of({
+            projects: () =>
+              Effect.succeed({
+                kind: "registered" as const,
+                projects: new Map(
+                  activeIds.map((id) => [id, { projectId: id, shortName: id }] as const),
+                ),
+                members: new Map(),
+              }),
+            readBoard: xSchedule,
+            observeBoard: xSchedule.observeBoard,
+            boardUpdates: xSchedule.boardUpdates,
+            cancelBackgroundRefreshes: xSchedule.cancelBackgroundRefreshes,
+            pruneBoards: xSchedule.pruneBoards,
+          });
+        }),
+      );
+
+      const hx = yield* makeHarness({ hostLayer: xHostLayer });
+      yield* Effect.gen(function* () {
+        yield* setupDb();
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`INSERT INTO projection_projects (project_id, title)
+          VALUES (${projA}, 'X01'), (${projB}, 'NewOK'), (${projFail}, 'NewFail')`;
+        const operations = yield* Operations.OperationsService;
+        const subScope = yield* Scope.make();
+        const updates = yield* operations
+          .subscribe({ updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+        yield* Queue.take(updates);
+        // Complete initial sweep with only x-01 (next normal unfocused sweep is 180s away).
+        yield* TestClock.adjust("2 seconds");
+        while (Option.isSome(yield* Queue.poll(updates))) {
+          /* drain attach + initial board update */
+        }
+        expect(xCounts.get(projA)).toBe(1);
+        expect(xCounts.get(projB)).toBeUndefined();
+
+        // 1. Register B between sweeps; view load triggers prompt sweep, caches B, sends update well before 180s.
+        activeIds = [projA, projB];
+        yield* operations.getSummary({});
+        yield* TestClock.adjust("100 millis");
+        yield* TestClock.adjust("100 millis");
+        yield* TestClock.adjust("2 seconds");
+        expect(Option.isSome(yield* Queue.poll(updates))).toBe(true);
+        const withB = yield* operations.getSummary({});
+        expect(withB.rollup.progress).not.toBeNull();
+        expect(withB.projects.find((p) => p.projectId === projB)?.leadStatus).toBe("active");
+        const bReadsAfterCache = xCounts.get(projB) ?? 0;
+        expect(bReadsAfterCache).toBeGreaterThanOrEqual(1);
+
+        // Further revisions inside freshness window start zero new reads of B.
+        for (let i = 0; i < 3; i++) {
+          yield* hx.emit(fakeEvent("thread.created"));
+          yield* TestClock.adjust("2 seconds");
+          yield* Queue.take(updates);
+          yield* operations.getSummary({});
+        }
+        expect(xCounts.get(projB)).toBe(bReadsAfterCache);
+
+        // 2. Register failing project between sweeps: fresh view load wakes sweep, tracks it, and backoff applies across revisions.
+        activeIds = [projA, projB, projFail];
+        yield* operations.getSummary({ window: "7d" });
+        yield* TestClock.adjust("100 millis");
+        yield* TestClock.adjust("100 millis");
+        yield* TestClock.adjust("2 seconds");
+        expect(Option.isSome(yield* Queue.poll(updates))).toBe(true);
+        const failReadsAfterSweep = xCounts.get(projFail) ?? 0;
+        expect(failReadsAfterSweep).toBeGreaterThanOrEqual(1);
+        for (let i = 0; i < 3; i++) {
+          yield* hx.emit(fakeEvent("thread.created"));
+          yield* TestClock.adjust("2 seconds");
+          yield* Queue.take(updates);
+          yield* operations.getSummary({});
+        }
+        expect(xCounts.get(projFail)).toBe(failReadsAfterSweep);
+        yield* Scope.close(subScope, Exit.void);
+      }).pipe(Effect.provide(hx.ctx));
+
+      // 3. Full 64-board cache; remove r-64 & admit r-65, then simulate a late view reading removed r-64.
+      const rIds = Array.from({ length: 65 }, (_, i) =>
+        ProjectId.make(`r-${String(i + 1).padStart(2, "0")}`),
+      );
+      let rActive: ProjectId[] = rIds.slice(0, 64);
+      const rCounts = new Map<ProjectId, number>();
+      let rRegReads = 0;
+      const lateReadDone = yield* Deferred.make<void>();
+      let watchLate = false;
+      let rSchedule!: Effect.Success<ReturnType<typeof OperationsSources.makeBoardScheduler>>;
+
+      const rHostLayer = Layer.effect(
+        OperationsSources.OperationsSources,
+        Effect.gen(function* () {
+          rSchedule = yield* OperationsSources.makeBoardScheduler(
+            (_envId, projectId) =>
+              Effect.gen(function* () {
+                rCounts.set(projectId, (rCounts.get(projectId) ?? 0) + 1);
+                if (watchLate && projectId === rIds[63]) {
+                  yield* Deferred.succeed(lateReadDone, undefined);
+                }
+                return { kind: "success" as const, board: makeBoardJson(projectId, "running") };
+              }),
+            () => 0.5,
+          );
+          return OperationsSources.OperationsSources.of({
+            projects: () =>
+              Effect.sync(() => {
+                rRegReads++;
+                return {
+                  kind: "registered" as const,
+                  projects: new Map(
+                    rActive.map((id) => [id, { projectId: id, shortName: id }] as const),
+                  ),
+                  members: new Map(),
+                };
+              }),
+            readBoard: rSchedule,
+            observeBoard: rSchedule.observeBoard,
+            boardUpdates: rSchedule.boardUpdates,
+            cancelBackgroundRefreshes: rSchedule.cancelBackgroundRefreshes,
+            pruneBoards: rSchedule.pruneBoards,
+          });
+        }),
+      );
+
+      const hr = yield* makeHarness({ hostLayer: rHostLayer });
+      yield* Effect.gen(function* () {
+        yield* setupDb();
+        const operations = yield* Operations.OperationsService;
+        const subScope = yield* Scope.make();
+        const updates = yield* operations
+          .subscribe({ updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+        yield* Queue.take(updates);
+        // Complete initial 64-board sweep + attach update (all 64 boards fresh at t ~ 0..2s, next sweep at 180s).
+        for (let i = 0; i < 4; i++) yield* TestClock.adjust("100 millis");
+        yield* TestClock.adjust("2 seconds");
+        while (Option.isSome(yield* Queue.poll(updates))) {
+          /* drain */
+        }
+        // Swap r-64 for r-65 and trigger prompt sweep via view load of r-65.
+        rActive = [...rIds.slice(0, 63), rIds[64]!];
+        yield* operations.getSummary({});
+        for (let i = 0; i < 4; i++) yield* TestClock.adjust("100 millis");
+        yield* TestClock.adjust("5 seconds");
+        while (Option.isSome(yield* Queue.poll(updates))) {
+          /* drain */
+        }
+        const r01ReadsBeforeLate = rCounts.get(rIds[0]!) ?? 0;
+        const regReadsBeforeLate = rRegReads;
+
+        // Late view (holding stale registry) observes removed r-64: no cache entry, no eviction of r-01,
+        // at most one extra registry sweep, no update, and no repeated wake.
+        watchLate = true;
+        expect(yield* rSchedule.observeBoard(environmentId, rIds[63]!, false)).toBeNull();
+        yield* Deferred.await(lateReadDone);
+        yield* TestClock.adjust("100 millis");
+        yield* TestClock.adjust("100 millis");
+        expect(rRegReads).toBe(regReadsBeforeLate + 1);
+        yield* TestClock.adjust("30 seconds");
+        expect(rRegReads).toBe(regReadsBeforeLate + 1);
+        expect(yield* Queue.poll(updates)).toEqual(Option.none());
+        // r-01 was not evicted (still current without a new host read).
+        expect(yield* rSchedule.observeBoard(environmentId, rIds[0]!, false)).toMatchObject({
+          kind: "current",
+        });
+        expect(rCounts.get(rIds[0]!)).toBe(r01ReadsBeforeLate);
+        // r-64 was not cached (observing it returns null).
+        watchLate = false;
+        expect(yield* rSchedule.observeBoard(environmentId, rIds[63]!, false)).toBeNull();
+        yield* TestClock.adjust("100 millis");
+        yield* Scope.close(subScope, Exit.void);
+      }).pipe(Effect.provide(hr.ctx));
     }).pipe(Effect.scoped),
 );
 

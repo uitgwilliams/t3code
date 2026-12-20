@@ -152,12 +152,20 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
     const observed = yield* read(environmentId, projectId);
     const now = yield* Clock.currentTimeMillis;
     const tracked = trackedByEnv.get(environmentId);
-    const retired = job.pruned || (tracked !== undefined && !tracked.has(projectId));
+    const untracked = tracked !== undefined && !tracked.has(projectId);
+    const retired = job.pruned || untracked;
     const previous = retired ? undefined : cache.get(job.key)?.result;
+    const wakeIfUntracked = () => {
+      if (!job.pruned && untracked) {
+        for (const listener of listeners) listener({ projectId, changed: false, retryAt: 0 });
+      }
+    };
     if (observed.kind === "not_configured") {
       if (!retired) {
         cache.delete(job.key);
         notify(job.key, projectId, previous, observed, 0);
+      } else {
+        wakeIfUntracked();
       }
       return observed;
     }
@@ -172,6 +180,8 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
       if (!retired) {
         remember(job.key, { result, retryAt: 0 });
         notify(job.key, projectId, previous, result, 0);
+      } else {
+        wakeIfUntracked();
       }
       return result;
     }
@@ -191,6 +201,8 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
     if (!retired) {
       remember(job.key, { result, retryAt });
       notify(job.key, projectId, previous, result, retryAt);
+    } else {
+      wakeIfUntracked();
     }
     return result;
   });

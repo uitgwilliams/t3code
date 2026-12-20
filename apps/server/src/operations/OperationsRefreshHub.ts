@@ -263,9 +263,9 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
             listeningBoards = true;
             yield* Effect.forkIn(
               Stream.runForEach(host.boardUpdates, (u) => {
+                Queue.offerUnsafe(boardWake, undefined);
                 if (trackedProjects && !trackedProjects.has(u.projectId)) return Effect.void;
                 boardRetryAt.set(u.projectId, u.retryAt);
-                Queue.offerUnsafe(boardWake, undefined);
                 return u.changed ? markDirty() : Effect.void;
               }).pipe(Effect.ignore),
               scope,
