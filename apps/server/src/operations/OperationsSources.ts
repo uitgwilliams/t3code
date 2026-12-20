@@ -61,11 +61,32 @@ type Job = {
   closing: boolean;
 };
 
+const maxTrackedBoards = 64;
+export const trackedBoardProjects = (
+  projects: ReadonlyMap<string, { readonly projectId: ProjectId }>,
+) =>
+  [...projects.values()]
+    .map((p) => p.projectId)
+    .toSorted((a, b) => a.localeCompare(b))
+    .slice(0, maxTrackedBoards);
+
 const boardKey = (environmentId: EnvironmentId, projectId: ProjectId) =>
   `${environmentId.length}:${environmentId}${projectId}`;
 
 const boardSignature = (r: BoardResult | undefined) =>
-  r ? JSON.stringify([r.kind, "code" in r ? r.code : null, "board" in r ? r.board : null]) : "none";
+  !r
+    ? "none"
+    : r.kind === "current"
+      ? JSON.stringify([r.kind, r.board])
+      : r.kind === "not_configured"
+        ? r.kind
+        : JSON.stringify([
+            r.kind,
+            r.code,
+            r.consecutiveFailures,
+            r.lastAttemptAt,
+            "board" in r ? r.board : null,
+          ]);
 
 const backoffMs = [30_000, 60_000, 120_000, 300_000] as const;
 
@@ -113,7 +134,7 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
   const remember = (key: string, entry: Cached) => {
     cache.delete(key);
     cache.set(key, entry);
-    if (cache.size > 16) {
+    if (cache.size > maxTrackedBoards) {
       const oldest = cache.keys().next();
       if (!oldest.done) cache.delete(oldest.value);
     }
@@ -280,7 +301,21 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
     exposedPending.clear();
     return fibers.length ? Fiber.interruptAll(fibers) : Effect.void;
   });
-  return Object.assign(readBoard, { observeBoard, boardUpdates, cancelBackgroundRefreshes });
+  const pruneBoards = (envId: EnvironmentId, keep: ReadonlySet<ProjectId>) =>
+    Effect.sync(() => {
+      const prefix = `${envId.length}:${envId}`;
+      for (const k of cache.keys())
+        if (k.startsWith(prefix) && !keep.has(k.slice(prefix.length) as ProjectId)) {
+          cache.delete(k);
+          exposedPending.delete(k);
+        }
+    });
+  return Object.assign(readBoard, {
+    observeBoard,
+    boardUpdates,
+    cancelBackgroundRefreshes,
+    pruneBoards,
+  });
 });
 
 export class OperationsSources extends Context.Service<
@@ -300,6 +335,10 @@ export class OperationsSources extends Context.Service<
     ) => Effect.Effect<BoardResult | null>;
     readonly boardUpdates?: Stream.Stream<BoardUpdate>;
     readonly cancelBackgroundRefreshes?: Effect.Effect<void>;
+    readonly pruneBoards?: (
+      envId: EnvironmentId,
+      keep: ReadonlySet<ProjectId>,
+    ) => Effect.Effect<void>;
   }
 >()("t3/operations/OperationsSources") {}
 
@@ -341,6 +380,7 @@ export const layer = (config: Omit<UitLeadConfig, "enabled">) =>
         readBoard,
         boardUpdates: schedule.boardUpdates,
         cancelBackgroundRefreshes: schedule.cancelBackgroundRefreshes,
+        pruneBoards: schedule.pruneBoards,
       });
     }),
   );

@@ -49,6 +49,7 @@ import * as DeskRelay from "./desk/DeskRelay.ts";
 import * as DeskReservationAuthority from "./desk/DeskReservationAuthority.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
+import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
@@ -647,20 +648,24 @@ it.effect("shares one OperationsRefreshHub across two WebSocket connections", ()
         profileReporter: Effect.succeed(() => Effect.void),
       }),
       Layer.mock(DeskRelay.DeskRelay)({}),
+      Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({
+        latestAgentSequence: () => Effect.succeed(0),
+      }),
       Layer.mock(Orchestrator.OrchestratorV2)({
-        streamDomainEvents: Stream.unwrap(
-          Effect.sync(() => {
-            eventSubscriptions++;
-            activeEventSubscriptions++;
-            return Stream.fromQueue(eventQueue).pipe(
-              Stream.ensuring(
-                Effect.sync(() => {
-                  activeEventSubscriptions--;
-                }).pipe(Effect.andThen(Deferred.succeed(closed, undefined))),
-              ),
-            );
-          }),
-        ) as Orchestrator.OrchestratorV2["Service"]["streamDomainEvents"],
+        streamDomainEventsFrom: (() =>
+          Stream.unwrap(
+            Effect.sync(() => {
+              eventSubscriptions++;
+              activeEventSubscriptions++;
+              return Stream.fromQueue(eventQueue).pipe(
+                Stream.ensuring(
+                  Effect.sync(() => {
+                    activeEventSubscriptions--;
+                  }).pipe(Effect.andThen(Deferred.succeed(closed, undefined))),
+                ),
+              );
+            }),
+          )) as Orchestrator.OrchestratorV2["Service"]["streamDomainEventsFrom"],
       }),
       Layer.mock(EnvironmentAuth.EnvironmentAuth)({
         resolveDirectOwnerTransport: (request) =>

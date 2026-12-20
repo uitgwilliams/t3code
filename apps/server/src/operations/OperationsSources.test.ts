@@ -60,7 +60,7 @@ it.effect("shares reads, promotes focused work, and cancels queued and last runn
 );
 
 it.effect(
-  "backs off with stale results, resets on success and evicts the oldest of 16 projects",
+  "backs off with stale results, resets on success and evicts the oldest of 64 projects",
   () =>
     Effect.gen(function* () {
       let next: typeof success | typeof failure | { kind: "not_configured" } = success;
@@ -109,21 +109,21 @@ it.effect(
       next = failure;
       expect(yield* read("first")).toMatchObject({ kind: "stale", consecutiveFailures: 1 });
       next = success;
-      for (let index = 0; index < 15; index++) yield* read(`extra-${index}`);
+      for (let index = 0; index < 63; index++) yield* read(`extra-${index}`);
       expect((yield* read("first")).kind).toBe("stale");
-      yield* read("extra-15");
+      yield* read("extra-63");
       yield* TestClock.adjust("30 seconds");
       next = failure;
       expect(yield* read("first")).toMatchObject({ kind: "stale", consecutiveFailures: 2 });
       expect(yield* read("extra-0")).toMatchObject({ kind: "unavailable", consecutiveFailures: 1 });
 
-      const cached = yield* read("extra-15");
+      const cached = yield* read("extra-63");
       expect(cached).toMatchObject({ kind: "stale", consecutiveFailures: 1 });
       yield* TestClock.adjust("30 seconds");
       next = { kind: "not_configured" };
-      expect(yield* read("extra-15")).toEqual({ kind: "not_configured" });
+      expect(yield* read("extra-63")).toEqual({ kind: "not_configured" });
       next = failure;
-      expect(yield* read("extra-15")).toMatchObject({
+      expect(yield* read("extra-63")).toMatchObject({
         kind: "unavailable",
         consecutiveFailures: 1,
       });

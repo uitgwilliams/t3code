@@ -231,20 +231,18 @@ export function bucketWorkItems(items: readonly WorkItem[], cutoff: number) {
     const settledTime = timestamp(
       item.settledAt === undefined ? item.card.updatedAt : item.settledAt,
     );
-    if (
+    const finishedUnresolved =
       placement?.column === "pending" &&
       placement.pendingReason === "unknown_source_state" &&
       hasUnresolvedPr(item, prs) &&
       !item.linkedPrs?.some((pr) => pr.state === "open") &&
-      isFinished(item) &&
-      settledTime < cutoff &&
-      Number.isFinite(settledTime)
-    ) {
+      isFinished(item);
+    if (finishedUnresolved && settledTime < cutoff && Number.isFinite(settledTime)) {
       droppedUnresolvedWorkItems++;
       continue;
     }
     if (!placement || (item.archived && placement.column !== "completed")) continue;
-    if (placement.column === "completed" && Number.isFinite(settledTime)) {
+    if ((placement.column === "completed" || finishedUnresolved) && Number.isFinite(settledTime)) {
       earliestCompletedAtMs =
         earliestCompletedAtMs === null ? settledTime : Math.min(earliestCompletedAtMs, settledTime);
     }

@@ -156,10 +156,13 @@ const make = Effect.gen(function* () {
     const focus = input.projectId === undefined ? undefined : owner(input.projectId);
     const boards = new Map<ProjectId, BoardResult>();
     if (registry.kind === "registered") {
+      const tracked = new Set(OperationsSources.trackedBoardProjects(registry.projects));
       for (const { projectId } of registry.projects.values()) {
         boards.set(
           projectId,
-          yield* host.observeBoard(environmentId, projectId, focus === projectId),
+          tracked.has(projectId)
+            ? yield* host.observeBoard(environmentId, projectId, focus === projectId)
+            : null,
         );
       }
     }
@@ -208,14 +211,42 @@ const make = Effect.gen(function* () {
             ]),
           })
         : null;
-    if (decisions && work) {
+    if (data && decisions && work) {
+      const bound = new Set(claims.map((c) => c.workerThreadId));
+      const keep = new Set<string>([
+        ...decisions.blockersByThread.keys(),
+        ...data.requests.map((r) => r.threadId),
+        ...data.turnItems.filter((i) => i.waitsOnUser).map((i) => i.threadId),
+        ...data.linkedPrs
+          .filter((p) => !p.link.snapshot || p.link.snapshot.state === "open")
+          .map((p) => p.threadId),
+      ]);
+      const active = new Set(["pending", "queued", "preparing", "starting", "running", "waiting"]);
+      const failed = new Set(["failed", "interrupted", "rolled_back"]);
+      let earliest = work.earliestCompletedAtMs;
+      for (const t of data.threads) {
+        if (bound.has(t.threadId)) continue;
+        const st = t.runs.find((r) => active.has(r.status))?.status ?? t.runs[0]?.status;
+        if (
+          !t.archivedAt &&
+          (keep.has(t.threadId) ||
+            (t.runlessStatus != null && active.has(t.runlessStatus)) ||
+            (st != null && (active.has(st) || ((!t.settled || !t.settledAt) && failed.has(st)))))
+        )
+          continue;
+        const at = Math.max(
+          Date.parse(t.updatedAt),
+          t.settledAt ? Date.parse(t.settledAt) : Number.NEGATIVE_INFINITY,
+        );
+        if (Number.isFinite(at) && at >= cutoff)
+          earliest = earliest === null ? at : Math.min(earliest, at);
+      }
       yield* hub.observeTimerHint({
         focus,
         ...(focus !== undefined && { memberProjectIds: members.get(focus) ?? [] }),
         window,
         expiry: decisions.nextExpiryAtMs,
-        drop:
-          work.earliestCompletedAtMs === null ? null : work.earliestCompletedAtMs + windowMs + 1,
+        drop: earliest === null ? null : earliest + windowMs + 1,
       });
     }
     const sources = baseSources.map((entry): SourceFreshnessEntry => {
