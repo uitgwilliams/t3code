@@ -6,7 +6,8 @@ import {
   ExecutionEnvironmentCapabilities,
   ExecutionEnvironmentDescriptor,
 } from "../environment.ts";
-import { OperationsSourceId } from "./common.ts";
+import { OperationsSourceId, OperationsSubscribeInput } from "./common.ts";
+import { OperationsStreamEvent } from "./m1.ts";
 
 const decodeLegacyDescriptor = Schema.decodeUnknownSync(
   Schema.Struct({
@@ -51,4 +52,17 @@ it("keeps the source roster closed and environment advertisements additive", () 
   expect(decodeLegacyDescriptor(newWireValue)).toEqual(oldWireValue);
   expect(decodeDescriptor(oldWireValue)).toEqual(oldWireValue);
   expect(decodeDescriptor(newWireValue).capabilities.operations?.views).toEqual(["overview"]);
+});
+
+it("keeps subscribe updates additive and update frames minimal", () => {
+  const decodeSub = Schema.decodeUnknownSync(OperationsSubscribeInput);
+  const decodeEvent = Schema.decodeUnknownSync(OperationsStreamEvent);
+  const encodeEvent = Schema.encodeSync(OperationsStreamEvent);
+  expect(decodeSub({})).toEqual({});
+  expect(decodeSub({ updates: true })).toEqual({ updates: true });
+  expect(decodeSub({ updates: false })).toEqual({ updates: false });
+
+  const update = decodeEvent({ _tag: "update", revision: 1_797_000_000_001 });
+  expect(update).toEqual({ _tag: "update", revision: 1_797_000_000_001 });
+  expect(Object.keys(encodeEvent(update)).sort()).toEqual(["_tag", "revision"]);
 });

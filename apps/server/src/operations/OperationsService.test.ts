@@ -20,6 +20,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as OperationsRefreshHub from "./OperationsRefreshHub.ts";
 import * as Operations from "./OperationsService.ts";
 import { capabilities } from "./capabilities.ts";
 import { fitViewRows, viewPage } from "./viewBudget.ts";
@@ -31,6 +32,7 @@ const encodeStreamEvent = Schema.encodeSync(OperationsStreamEvent);
 const environmentId = EnvironmentId.make("test-env");
 const fixture = (host = Sources.layerDisabled) =>
   Operations.layer.pipe(
+    Layer.provide(OperationsRefreshHub.layerWithEvents(Stream.never)),
     Layer.provide(host),
     Layer.provide(
       Layer.succeed(ServerEnvironment.ServerEnvironment, {
@@ -446,8 +448,8 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
       const incomplete = yield* operations.getView({ ...input, view });
       expect(incomplete._tag).toBe(view);
       if (incomplete._tag === "kanban") expect(incomplete.columns.blocked.totalCount).toBeNull();
-      if (incomplete._tag === "workers" || incomplete._tag === "blockers")
-        expect(incomplete.totalCount).toBeNull();
+      if (incomplete._tag === "blockers") expect(incomplete.totalCount).toBeNull();
+      if (incomplete._tag === "workers") expect(incomplete.totalCount).toBe(1);
     }
   }).pipe(Effect.withTracer(tracer), Effect.provide(fixture(host)));
 });
@@ -746,5 +748,92 @@ it.effect("keeps capped loads partial with unknown totals", () =>
       _tag: "kanban",
       columns: { pending: { totalCount: null, truncated: true } },
     });
+    const workers = yield* operations.getView({ view: "workers" });
+    expect(workers).toMatchObject({ _tag: "workers", totalCount: null, truncated: true });
+  }).pipe(Effect.provide(fixture())),
+);
+
+it.effect("uses the newest PR snapshot across projects in focused and unfiltered views", () =>
+  Effect.gen(function* () {
+    const sql = yield* setup();
+    const past = "2026-12-16T20:00:00.000Z";
+    const now = "2026-12-19T20:00:00.000Z";
+    yield* TestClock.setTime(Date.parse(now));
+    yield* sql`INSERT INTO projection_projects (project_id, title) VALUES ('proj-p', 'P'), ('proj-x', 'X')`;
+    const baseLink = {
+      host: "github.com",
+      repository: "owner/repo",
+      number: 7,
+      url: "https://github.com/owner/repo/pull/7",
+      source: "manual",
+    };
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_threads
+        (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+      VALUES
+        ('t-p', 'proj-p', 'Settled P', 'codex', 'local', 'default', ${past}, ${past}, ${JSON.stringify(
+          {
+            settledOverride: "settled",
+            settledAt: past,
+            pullRequests: [
+              {
+                ...baseLink,
+                snapshot: {
+                  state: "open",
+                  title: "PR 7",
+                  isDraft: false,
+                  checksState: "failing",
+                  syncedAt: past,
+                },
+              },
+            ],
+          },
+        )}),
+        ('t-x', 'proj-x', 'Live X', 'codex', 'local', 'default', ${past}, ${now}, ${JSON.stringify({
+          pullRequests: [
+            {
+              ...baseLink,
+              snapshot: {
+                state: "merged",
+                title: "PR 7",
+                isDraft: false,
+                checksState: "passing",
+                syncedAt: now,
+              },
+            },
+          ],
+        })})
+    `;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+      VALUES ('r-p', 't-p', 1, 'codex', 'completed', ${past}, ${past}, '{}'),
+        ('r-x', 't-x', 1, 'codex', 'completed', ${now}, ${now}, '{}')
+    `;
+
+    const operations = yield* Operations.OperationsService;
+    const pId = ProjectId.make("proj-p");
+    const allSummary = yield* operations.getSummary({});
+    const focusedSummary = yield* operations.getSummary({ projectId: pId });
+    const allP = allSummary.projects.find((p) => p.projectId === pId)!;
+    expect(allP.linkedOpenPrCount).toBe(0);
+    expect(allSummary.rollup.linkedOpenPrCount).toBe(0);
+    expect(focusedSummary.projects).toEqual([allP]);
+    expect(focusedSummary.rollup.linkedOpenPrCount).toBe(0);
+
+    for (const view of ["kanban", "blockers"] as const) {
+      const allView = yield* operations.getView({ view });
+      const focusedView = yield* operations.getView({ view, projectId: pId });
+      if (allView._tag === "kanban" && focusedView._tag === "kanban") {
+        expect(allView.columns.blocked.items).toEqual([]);
+        expect(allView.columns.pending.items).toEqual([]);
+        expect(focusedView.columns.blocked.items).toEqual([]);
+        expect(focusedView.columns.pending.items).toEqual([]);
+      }
+      if (allView._tag === "blockers" && focusedView._tag === "blockers") {
+        expect(allView.items).toEqual([]);
+        expect(focusedView.items).toEqual([]);
+      }
+    }
   }).pipe(Effect.provide(fixture())),
 );

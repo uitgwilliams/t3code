@@ -223,6 +223,7 @@ export function bucketWorkItems(items: readonly WorkItem[], cutoff: number) {
   );
 
   let droppedUnresolvedWorkItems = 0;
+  let earliestCompletedAtMs: number | null = null;
   for (const item of ordered) {
     if (item.deleted || item.superseded) continue;
     const prs = rankPrs(item.linkedPrs ?? [], item.claimPrKey);
@@ -243,6 +244,10 @@ export function bucketWorkItems(items: readonly WorkItem[], cutoff: number) {
       continue;
     }
     if (!placement || (item.archived && placement.column !== "completed")) continue;
+    if (placement.column === "completed" && Number.isFinite(settledTime)) {
+      earliestCompletedAtMs =
+        earliestCompletedAtMs === null ? settledTime : Math.min(earliestCompletedAtMs, settledTime);
+    }
 
     const [rankedPrimary, ...additional] = prs.ranked;
     const primary = rankedPrimary && splitPrTitle(rankedPrimary);
@@ -276,6 +281,7 @@ export function bucketWorkItems(items: readonly WorkItem[], cutoff: number) {
   return {
     projects: Array.from(projects.values()),
     droppedUnresolvedWorkItems,
+    earliestCompletedAtMs,
     page(column: Column, offset = 0, limit = 25) {
       const bucket = columns[column];
       const items = bucket.slice(offset, offset + limit);

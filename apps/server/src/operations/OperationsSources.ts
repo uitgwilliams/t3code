@@ -10,7 +10,9 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
 import { makeUitLeadSource, type UitLeadConfig } from "./uitLeadSource.ts";
 
@@ -44,6 +46,11 @@ type Cached = {
   readonly result: Exclude<BoardResult, { kind: "not_configured" }>;
   readonly retryAt: number;
 };
+type BoardUpdate = {
+  readonly projectId: ProjectId;
+  readonly changed: boolean;
+  readonly retryAt: number;
+};
 type Job = {
   readonly key: string;
   readonly gate: Deferred.Deferred<void>;
@@ -57,6 +64,9 @@ type Job = {
 const boardKey = (environmentId: EnvironmentId, projectId: ProjectId) =>
   `${environmentId.length}:${environmentId}${projectId}`;
 
+const boardSignature = (r: BoardResult | undefined) =>
+  r ? JSON.stringify([r.kind, "code" in r ? r.code : null, "board" in r ? r.board : null]) : "none";
+
 const backoffMs = [30_000, 60_000, 120_000, 300_000] as const;
 
 export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardScheduler")(function* (
@@ -67,7 +77,20 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
   const jobs = new Map<string, Job>();
   const queue = new Set<Job>();
   const cache = new Map<string, Cached>();
+  const listeners = new Set<(update: BoardUpdate) => void>();
+  const exposedPending = new Set<string>();
   let running = 0;
+
+  const notify = (
+    k: string,
+    projectId: ProjectId,
+    prev: BoardResult | undefined,
+    r: BoardResult,
+    retryAt = 0,
+  ) => {
+    const changed = exposedPending.delete(k) || boardSignature(prev) !== boardSignature(r);
+    for (const listener of listeners) listener({ projectId, changed, retryAt });
+  };
 
   const dispatch = () => {
     while (running < 2 && queue.size > 0) {
@@ -108,6 +131,7 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
     const previous = cache.get(job.key)?.result;
     if (observed.kind === "not_configured") {
       cache.delete(job.key);
+      notify(job.key, projectId, previous, observed, 0);
       return observed;
     }
     if (observed.kind === "success") {
@@ -119,6 +143,7 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
         lastAttemptAt,
       } as const;
       remember(job.key, { result, retryAt: 0 });
+      notify(job.key, projectId, previous, result, 0);
       return result;
     }
     const consecutiveFailures = (previous?.consecutiveFailures ?? 0) + 1;
@@ -133,7 +158,9 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
             ...facts,
           } as const)
         : ({ kind: "unavailable", lastSuccessAt: null, ...facts } as const);
-    remember(job.key, { result, retryAt: now + delay * (0.85 + 0.3 * random()) });
+    const retryAt = now + delay * (0.85 + 0.3 * random());
+    remember(job.key, { result, retryAt });
+    notify(job.key, projectId, previous, result, retryAt);
     return result;
   });
 
@@ -206,11 +233,12 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
       }),
     );
   });
-  const refreshing = new Set<string>();
+  const refreshing = new Map<string, Fiber.Fiber<BoardResult>>();
   const observeBoard = Effect.fn("OperationsSources.observeBoard")(function* (
     environmentId: EnvironmentId,
     projectId: ProjectId,
     focused: boolean,
+    options?: { readonly background?: boolean },
   ) {
     const now = yield* Clock.currentTimeMillis;
     const key = boardKey(environmentId, projectId);
@@ -225,17 +253,34 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
       return previous;
 
     if (!refreshing.has(key)) {
-      refreshing.add(key);
-      yield* readBoard(environmentId, projectId, focused).pipe(
-        Effect.ensuring(Effect.sync(() => refreshing.delete(key))),
+      const fiber = yield* readBoard(environmentId, projectId, focused).pipe(
+        Effect.ensuring(
+          Effect.sync(() => void (refreshing.get(key) === fiber && refreshing.delete(key))),
+        ),
         Effect.forkIn(scope, { startImmediately: true }),
       );
+      if (fiber.pollUnsafe() === undefined) refreshing.set(key, fiber);
     }
-    return previous?.kind === "current"
-      ? ({ ...previous, kind: "stale", code: "refresh_pending" } as const)
-      : (previous ?? null);
+    if (previous?.kind === "current") {
+      if (!options?.background) exposedPending.add(key);
+      return { ...previous, kind: "stale", code: "refresh_pending" } as const;
+    }
+    return previous ?? null;
   });
-  return Object.assign(readBoard, { observeBoard });
+  const boardUpdates = Stream.callback<BoardUpdate>((updates) => {
+    const fn = (u: BoardUpdate) => void Queue.offerUnsafe(updates, u);
+    return Effect.acquireRelease(
+      Effect.sync(() => void listeners.add(fn)),
+      () => Effect.sync(() => void listeners.delete(fn)),
+    );
+  });
+  const cancelBackgroundRefreshes = Effect.suspend(() => {
+    const fibers = [...refreshing.values()];
+    refreshing.clear();
+    exposedPending.clear();
+    return fibers.length ? Fiber.interruptAll(fibers) : Effect.void;
+  });
+  return Object.assign(readBoard, { observeBoard, boardUpdates, cancelBackgroundRefreshes });
 });
 
 export class OperationsSources extends Context.Service<
@@ -251,7 +296,10 @@ export class OperationsSources extends Context.Service<
       environmentId: EnvironmentId,
       projectId: ProjectId,
       focused: boolean,
+      options?: { readonly background?: boolean },
     ) => Effect.Effect<BoardResult | null>;
+    readonly boardUpdates?: Stream.Stream<BoardUpdate>;
+    readonly cancelBackgroundRefreshes?: Effect.Effect<void>;
   }
 >()("t3/operations/OperationsSources") {}
 
@@ -291,6 +339,8 @@ export const layer = (config: Omit<UitLeadConfig, "enabled">) =>
         projects: source.projects,
         observeBoard: schedule.observeBoard,
         readBoard,
+        boardUpdates: schedule.boardUpdates,
+        cancelBackgroundRefreshes: schedule.cancelBackgroundRefreshes,
       });
     }),
   );

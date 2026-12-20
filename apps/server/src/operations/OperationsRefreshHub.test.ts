@@ -1,0 +1,832 @@
+import {
+  EnvironmentId,
+  OrchestrationV2DomainEvent,
+  ProjectId,
+  type OperationsStreamEvent,
+} from "@t3tools/contracts";
+import { expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Scope from "effect/Scope";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as Sqlite from "../persistence/Sqlite.ts";
+import * as OperationsRefreshHub from "./OperationsRefreshHub.ts";
+import { isRelevantOperationsEvent, relevantOperationsEventTypes } from "./OperationsRefreshHub.ts";
+import * as Operations from "./OperationsService.ts";
+import * as OperationsSources from "./OperationsSources.ts";
+import { decodeBoard } from "./uitLeadSource.ts";
+
+const environmentId = EnvironmentId.make("hub-test-env");
+const projectA = ProjectId.make("proj-a");
+const projectB = ProjectId.make("proj-b");
+
+const ignoredEventTypes = [
+  "thread.snoozed",
+  "thread.unsnoozed",
+  "thread.pinned",
+  "thread.auto-settle-set",
+  "thread.unpinned",
+  "thread.pin-reordered",
+  "thread.active-reordered",
+  "thread.tags-updated",
+  "thread.tool-overrides-updated",
+  "thread.visited",
+  "thread.marked-unread",
+  "thread.issue-synced",
+  "thread.runtime-mode-updated",
+  "thread.interaction-mode-updated",
+  "thread.model-selection-updated",
+  "thread.provider-switched",
+  "thread.guest-share-updated",
+  "thread.visit-recorded",
+  "run.background-work-cancelled",
+  "run.output-submitted",
+  "run-attempt.created",
+  "run-attempt.updated",
+  "node.updated",
+  "subagent.updated",
+  "provider-session.attached",
+  "provider-session.updated",
+  "provider-session.detached",
+  "provider-thread.updated",
+  "provider-turn.updated",
+  "message.updated",
+  "plan.updated",
+  "checkpoint-scope.created",
+  "checkpoint.captured",
+  "checkpoint.rollback-requested",
+  "context-handoff.updated",
+  "context-transfer.created",
+  "context-transfer.updated",
+] as const satisfies readonly OrchestrationV2DomainEvent["type"][];
+
+// Compile-time exhaustiveness guard: any new OrchestrationV2DomainEvent type fails typecheck here.
+type UnclassifiedDomainEvent = Exclude<
+  OrchestrationV2DomainEvent["type"],
+  | (typeof relevantOperationsEventTypes)[number]
+  | (typeof ignoredEventTypes)[number]
+  | "turn-item.updated"
+>;
+const exhaustiveEventClassification: UnclassifiedDomainEvent extends never ? true : never = true;
+
+const fakeEvent = (
+  type: OrchestrationV2DomainEvent["type"],
+  payload: Record<string, unknown> = {},
+) => ({ type, payload }) as unknown as OrchestrationV2DomainEvent;
+
+const makeBoardJson = (projectId: ProjectId, status = "running") =>
+  decodeBoard(
+    JSON.stringify({
+      projectId,
+      active: true,
+      scheduleHolderMissing: false,
+      leadDisagreement: null,
+      rotateLead: { rotate: false },
+      stale: [],
+      tasks: {
+        pick1: {
+          id: "t-1",
+          pickId: "pick1",
+          status,
+          repo: "owner/repo",
+          branch: "feat",
+          model: null,
+          effort: null,
+          workerThreadId: null,
+          runId: null,
+          pr: null,
+          createdAt: "2026-12-19T20:00:00.000Z",
+          updatedAt: "2026-12-19T20:00:00.000Z",
+        },
+      },
+    }),
+    environmentId,
+    projectId,
+  )!;
+
+const setupDb = Effect.fn("OperationsRefreshHub.test.setupDb")(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql`DROP TABLE projection_projects`;
+  yield* sql`
+    CREATE TABLE projection_projects (
+      project_id TEXT PRIMARY KEY, title TEXT NOT NULL, lead_thread_id TEXT,
+      deleted_at TEXT, archived_at TEXT, scripts_json TEXT
+    )
+  `;
+  yield* sql`INSERT INTO projection_projects VALUES ('proj-a', 'Project A', NULL, NULL, NULL, NULL), ('proj-b', 'Project B', NULL, NULL, NULL, NULL)`;
+  return sql;
+});
+
+const makeHarness = Effect.fn("OperationsRefreshHub.test.makeHarness")(function* (options?: {
+  readonly hostLayer?: Layer.Layer<OperationsSources.OperationsSources>;
+}) {
+  const eventQueue = yield* Queue.unbounded<OrchestrationV2DomainEvent>();
+  let eventSubscriptions = 0;
+  let activeEventSubscriptions = 0;
+  let streamClosed = yield* Deferred.make<void>();
+
+  const domainEvents = Stream.unwrap(
+    Effect.sync(() => {
+      eventSubscriptions++;
+      activeEventSubscriptions++;
+      return Stream.fromQueue(eventQueue).pipe(
+        Stream.ensuring(
+          Effect.sync(() => {
+            activeEventSubscriptions--;
+          }).pipe(Effect.andThen(Deferred.succeed(streamClosed, undefined))),
+        ),
+      );
+    }),
+  );
+
+  const envLayer = Layer.succeed(ServerEnvironment.ServerEnvironment, {
+    getEnvironmentId: Effect.succeed(environmentId),
+    getDescriptor: Effect.die("unused"),
+  });
+
+  const hostLayer = options?.hostLayer ?? OperationsSources.layerDisabled;
+  const fullLayer = Operations.layer.pipe(
+    Layer.provideMerge(OperationsRefreshHub.layerWithEvents(domainEvents)),
+    Layer.provide(hostLayer),
+    Layer.provide(envLayer),
+    Layer.provideMerge(Sqlite.layerMemory),
+  );
+
+  const ctx = yield* Layer.build(fullLayer);
+  const emit = (event: OrchestrationV2DomainEvent) => Queue.offer(eventQueue, event);
+  return {
+    ctx,
+    emit,
+    get eventSubscriptions() {
+      return eventSubscriptions;
+    },
+    get activeEventSubscriptions() {
+      return activeEventSubscriptions;
+    },
+    resetClosed: () =>
+      Effect.gen(function* () {
+        streamClosed = yield* Deferred.make<void>();
+      }),
+    awaitClosed: () => Deferred.await(streamClosed),
+  };
+});
+
+it.effect("classifies every domain event explicitly and ignores streaming noise", () =>
+  Effect.gen(function* () {
+    expect(exhaustiveEventClassification).toBe(true);
+    for (const type of relevantOperationsEventTypes) {
+      expect(isRelevantOperationsEvent(fakeEvent(type))).toBe(true);
+    }
+    for (const type of ignoredEventTypes) {
+      expect(isRelevantOperationsEvent(fakeEvent(type))).toBe(false);
+    }
+    expect(
+      isRelevantOperationsEvent(fakeEvent("turn-item.updated", { type: "secret_request" })),
+    ).toBe(true);
+    expect(
+      isRelevantOperationsEvent(fakeEvent("turn-item.updated", { type: "link_request" })),
+    ).toBe(true);
+    for (const noisy of ["command_execution", "agent_message", "reasoning", "file_change"]) {
+      expect(isRelevantOperationsEvent(fakeEvent("turn-item.updated", { type: noisy }))).toBe(
+        false,
+      );
+    }
+
+    const harness = yield* makeHarness();
+    yield* Effect.gen(function* () {
+      yield* setupDb();
+      const operations = yield* Operations.OperationsService;
+      const updates = yield* operations
+        .subscribe({ updates: true })
+        .pipe(Stream.toQueue({ capacity: "unbounded" }));
+      const hello = yield* Queue.take(updates);
+      expect(hello._tag).toBe("hello");
+
+      for (let i = 0; i < 20; i++) {
+        yield* harness.emit(fakeEvent("message.updated"));
+        yield* harness.emit(fakeEvent("provider-turn.updated"));
+        yield* harness.emit(fakeEvent("turn-item.updated", { type: "command_execution" }));
+      }
+      yield* TestClock.adjust("6 seconds");
+      expect(yield* Queue.poll(updates)).toEqual(Option.none());
+
+      yield* harness.emit(fakeEvent("turn-item.updated", { type: "secret_request" }));
+      yield* TestClock.adjust("2 seconds");
+      const update = yield* Queue.take(updates);
+      expect(update._tag).toBe("update");
+      expect(update.revision).toBeGreaterThan(hello.revision);
+    }).pipe(Effect.provide(harness.ctx));
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "coalesces bursts to 2s trailing, caps steady streams at 5s, and drops stale slow frames",
+  () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1_797_000_000_000);
+      const harness = yield* makeHarness();
+      yield* Effect.gen(function* () {
+        yield* setupDb();
+        const operations = yield* Operations.OperationsService;
+
+        // Legacy subscriber without updates sends one hello, ends, and starts no watcher.
+        const legacy = yield* operations.subscribe({}).pipe(Stream.runCollect);
+        expect(legacy).toHaveLength(1);
+        expect(legacy[0]).toMatchObject({ _tag: "hello", revision: 1_797_000_000_000 });
+        expect(harness.eventSubscriptions).toBe(0);
+
+        // First updates:true subscriber starts ONE watcher and bumps revision after quiet period.
+        const sub1Scope = yield* Scope.make();
+        const sub1 = yield* operations
+          .subscribe({ updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(sub1Scope));
+        const hello1 = yield* Queue.take(sub1);
+        expect(hello1.revision).toBeGreaterThan(1_797_000_000_000);
+        expect(harness.eventSubscriptions).toBe(1);
+
+        // Burst: events at t=0, +1s, +1.5s emit ONE update at +3.5s (not at +2s or +3.4s).
+        yield* harness.emit(fakeEvent("thread.created"));
+        yield* TestClock.adjust("1 second");
+        yield* harness.emit(fakeEvent("run.updated"));
+        yield* TestClock.adjust("500 millis");
+        yield* harness.emit(fakeEvent("thread.metadata-updated"));
+        yield* TestClock.adjust("1900 millis");
+        expect(yield* Queue.poll(sub1)).toEqual(Option.none());
+        yield* TestClock.adjust("100 millis");
+        const burstUpdate = yield* Queue.take(sub1);
+        expect(burstUpdate).toEqual({ _tag: "update", revision: expect.any(Number) });
+        expect(burstUpdate.revision).toBeGreaterThan(hello1.revision);
+        expect(yield* Queue.poll(sub1)).toEqual(Option.none());
+
+        // Steady stream every 1s still emits at 5s and 10s.
+        let lastRev = burstUpdate.revision;
+        for (let sec = 0; sec < 5; sec++) {
+          yield* harness.emit(fakeEvent("run.updated"));
+          yield* TestClock.adjust("1 second");
+        }
+        const cap1 = yield* Queue.take(sub1);
+        expect(cap1.revision).toBeGreaterThan(lastRev);
+        lastRev = cap1.revision;
+        for (let sec = 0; sec < 5; sec++) {
+          yield* harness.emit(fakeEvent("run.updated"));
+          yield* TestClock.adjust("1 second");
+        }
+        const cap2 = yield* Queue.take(sub1);
+        expect(cap2.revision).toBeGreaterThan(lastRev);
+
+        // Slow subscriber keeps only the newest revision without blocking a fast subscriber.
+        const slowScope = yield* Scope.make();
+        const slowFiber = yield* operations
+          .subscribe({ updates: true })
+          .pipe(Stream.take(2), Stream.runCollect, Effect.forkIn(slowScope));
+        expect(harness.eventSubscriptions).toBe(1);
+
+        // Push 3 distinct updates while slow subscriber only pulls 1 after hello.
+        let newestRev = cap2.revision;
+        for (let round = 0; round < 3; round++) {
+          yield* harness.emit(fakeEvent("thread.settled"));
+          yield* TestClock.adjust("2 seconds");
+          const fast = yield* Queue.take(sub1);
+          expect(fast.revision).toBeGreaterThan(newestRev);
+          newestRev = fast.revision;
+        }
+
+        // Close slow subscriber (second viewer) -> watcher stays active for sub1.
+        const slowFrames = yield* Fiber.join(slowFiber);
+        yield* Scope.close(slowScope, Exit.void);
+        expect(slowFrames[0]?._tag).toBe("hello");
+        expect(slowFrames[1]?._tag).toBe("update");
+        expect(harness.activeEventSubscriptions).toBe(1);
+
+        // Slow pull via Stream.toQueue with capacity 1 verifies latest-only semantics directly:
+        // Pause taking from sub1 across 3 updates using an unpolled Stream.take(1) after updates.
+        const sub2Scope = yield* Scope.make();
+        const sub2Stream = operations.subscribe({ updates: true });
+        const pull = yield* Stream.toPull(sub2Stream).pipe(Scope.provide(sub2Scope));
+        const sub2Hello = yield* pull;
+        expect(sub2Hello).toMatchObject([{ _tag: "hello" }]);
+        let latest = newestRev;
+        for (let round = 0; round < 3; round++) {
+          yield* harness.emit(fakeEvent("thread.unsettled"));
+          yield* TestClock.adjust("2 seconds");
+          const fast = yield* Queue.take(sub1);
+          latest = fast.revision;
+        }
+        const slowNext = yield* pull;
+        expect(slowNext).toEqual([{ _tag: "update", revision: latest }]);
+
+        // Leaving both subscribers stops watcher immediately, and rejoining after quiet bumps revision.
+        yield* Scope.close(sub2Scope, Exit.void);
+        expect(harness.activeEventSubscriptions).toBe(1);
+        yield* Scope.close(sub1Scope, Exit.void);
+        yield* harness.awaitClosed();
+        expect(harness.activeEventSubscriptions).toBe(0);
+
+        const rejoinScope = yield* Scope.make();
+        const rejoin = yield* operations
+          .subscribe({ updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(rejoinScope));
+        const rejoinHello = yield* Queue.take(rejoin);
+        expect(rejoinHello.revision).toBeGreaterThan(latest);
+        yield* Scope.close(rejoinScope, Exit.void);
+      }).pipe(Effect.provide(harness.ctx));
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "triggers updates on F6(b) relay expiry, window lookback drop, and 10s relay table edits",
+  () =>
+    Effect.gen(function* () {
+      const startMs = Date.parse("2026-12-20T00:00:00.000Z");
+      yield* TestClock.setTime(startMs);
+      const harness = yield* makeHarness();
+      yield* Effect.gen(function* () {
+        const sql = yield* setupDb();
+        const operations = yield* Operations.OperationsService;
+        const iso = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+        const nowIso = iso(startMs);
+        const expiringSoonIso = iso(startMs - 86_400_000 + 8_000);
+
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+        VALUES
+          ('t-relay', 'proj-a', 'Relay Thread', 'codex', 'local', 'default', ${nowIso}, ${nowIso}, '{}'),
+          ('t-done', 'proj-a', 'Done Thread', 'codex', 'local', 'default', ${expiringSoonIso}, ${expiringSoonIso},
+           ${JSON.stringify({ settledOverride: "settled", settledAt: expiringSoonIso })})
+      `;
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+        VALUES ('r-done', 't-done', 1, 'codex', 'completed', ${expiringSoonIso}, ${expiringSoonIso}, '{}')
+      `;
+        yield* sql`
+        INSERT INTO g3_desk_card_relays
+          (environment_id, handoff_key, project_id, item_id, pm_thread_id, owner_generation, card_kind,
+           origin_id, origin_revision, desk_thread_id, desk_generation, state, fallback_deadline_at,
+           expires_at, expires_at_ms, answer_provenance_json, updated_at)
+        VALUES (${environmentId}, 'h-exp', 'proj-a', 'item-1', 't-relay', 'g1', 'relayed_question',
+          'orig-1', 1, 'desk-1', 1, 'attached_to_desk', ${startMs + 30_000},
+          ${iso(startMs + 4_000)}, ${startMs + 4_000}, '{"secret":"SENTINEL_PAYLOAD"}', ${nowIso})
+      `;
+
+        const subScope = yield* Scope.make();
+        const updates = yield* operations
+          .subscribe({ projectId: projectA, window: "24h", updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+        const hello = yield* Queue.take(updates);
+        expect(hello._tag).toBe("hello");
+
+        const initial = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+        expect(initial.rollup.openDecisionCount).toBe(1);
+        expect(initial.rollup.progress?.doneInWindow).toBe(1);
+
+        // F6(b): relay expires at +4s with NO domain event -> raises revision.
+        yield* TestClock.adjust("3999 millis");
+        expect(yield* Queue.poll(updates)).toEqual(Option.none());
+        yield* TestClock.adjust("1 millis");
+        const expiryUpdate = yield* Queue.take(updates);
+        expect(expiryUpdate._tag).toBe("update");
+        expect(expiryUpdate.revision).toBeGreaterThan(hello.revision);
+
+        // Re-reading at +4s sees expired relay gone; also insert a relay expiring in 200ms to prove 1s floor.
+        yield* sql`
+        INSERT INTO g3_desk_card_relays
+          (environment_id, handoff_key, project_id, item_id, pm_thread_id, owner_generation, card_kind,
+           origin_id, origin_revision, desk_thread_id, desk_generation, state, fallback_deadline_at,
+           expires_at, expires_at_ms, updated_at)
+        VALUES (${environmentId}, 'h-min', 'proj-a', 'item-2', 't-relay', 'g1', 'relayed_question',
+          'orig-2', 1, 'desk-1', 1, 'attached_to_desk', ${startMs + 30_000},
+          ${iso(startMs + 4_200)}, ${startMs + 4_200}, ${nowIso})
+      `;
+        const afterExpiry = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+        expect(afterExpiry.rollup.openDecisionCount).toBe(1);
+        expect(afterExpiry.rollup.progress?.doneInWindow).toBe(1);
+
+        // Minimum 1s floor: 200ms away does NOT fire at +4.2s, fires at +5.0s.
+        yield* TestClock.adjust("200 millis");
+        expect(yield* Queue.poll(updates)).toEqual(Option.none());
+        yield* TestClock.adjust("800 millis");
+        const floorUpdate = yield* Queue.take(updates);
+        expect(floorUpdate.revision).toBeGreaterThan(expiryUpdate.revision);
+
+        // Re-reading at +5s sees h-min expired and re-arms timer for t-done leaving 24h window at +8001ms.
+        const afterFloor = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+        expect(afterFloor.rollup.openDecisionCount).toBe(0);
+        expect(afterFloor.rollup.progress?.doneInWindow).toBe(1);
+
+        // Item leaves 24h window at +8001ms with NO domain event -> raises revision.
+        yield* TestClock.adjust("3 seconds");
+        expect(yield* Queue.poll(updates)).toEqual(Option.none());
+        yield* TestClock.adjust("1 millis");
+        const lookbackUpdate = yield* Queue.take(updates);
+        expect(lookbackUpdate.revision).toBeGreaterThan(floorUpdate.revision);
+        const afterDrop = yield* operations.getSummary({ projectId: projectA, window: "24h" });
+        expect(afterDrop.rollup.progress?.doneInWindow).toBe(0);
+
+        // Direct Desk relay write with NO domain event is caught by the 10s table signature check (+2s coalesce).
+        yield* sql`
+        INSERT INTO g3_desk_card_relays
+          (environment_id, handoff_key, project_id, item_id, pm_thread_id, owner_generation, card_kind,
+           origin_id, origin_revision, desk_thread_id, desk_generation, state, fallback_deadline_at, updated_at)
+        VALUES (${environmentId}, 'h-poll', 'proj-a', 'item-3', 't-relay', 'g1', 'relayed_question',
+          'orig-3', 1, 'desk-1', 1, 'attached_to_desk', ${startMs + 60_000}, ${iso(startMs + 8_001)})
+      `;
+        yield* TestClock.adjust("4 seconds");
+        const pollUpdate = yield* Queue.take(updates);
+        expect(pollUpdate.revision).toBeGreaterThan(lookbackUpdate.revision);
+
+        yield* Scope.close(subScope, Exit.void);
+      }).pipe(Effect.provide(harness.ctx));
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "refreshes boards at 60s focused / 180s unfocused, notifies first/changed/freshness only, and stops at 0 viewers",
+  () =>
+    Effect.gen(function* () {
+      const startMs = Date.parse("2026-12-20T00:00:00.000Z");
+      yield* TestClock.setTime(startMs);
+      const reads: Array<{ projectId: ProjectId; at: number }> = [];
+      let gateA = yield* Deferred.make<void>();
+      let gateB = yield* Deferred.make<void>();
+      let nextA:
+        | { kind: "success"; board: ReturnType<typeof makeBoardJson> }
+        | { kind: "failure"; code: "timeout" } = {
+        kind: "success",
+        board: makeBoardJson(projectA, "running"),
+      };
+      const nextB = { kind: "success" as const, board: makeBoardJson(projectB, "running") };
+      let cancelledReads = 0;
+
+      const hostLayer = Layer.effect(
+        OperationsSources.OperationsSources,
+        Effect.gen(function* () {
+          const schedule = yield* OperationsSources.makeBoardScheduler(
+            (_, projectId) =>
+              Effect.gen(function* () {
+                reads.push({ projectId, at: yield* Clock.currentTimeMillis });
+                const gate = projectId === projectA ? gateA : gateB;
+                yield* Deferred.await(gate).pipe(
+                  Effect.onInterrupt(() => Effect.sync(() => void cancelledReads++)),
+                );
+                return projectId === projectA ? nextA : nextB;
+              }),
+            () => 0.5,
+          );
+          return OperationsSources.OperationsSources.of({
+            projects: () =>
+              Effect.succeed({
+                kind: "registered",
+                projects: new Map([
+                  [projectA, { projectId: projectA, shortName: "A" }],
+                  [projectB, { projectId: projectB, shortName: "B" }],
+                ]),
+                members: new Map(),
+              }),
+            readBoard: schedule,
+            observeBoard: schedule.observeBoard,
+            boardUpdates: schedule.boardUpdates,
+            cancelBackgroundRefreshes: schedule.cancelBackgroundRefreshes,
+          });
+        }),
+      );
+
+      const harness = yield* makeHarness({ hostLayer });
+      yield* Effect.gen(function* () {
+        yield* setupDb();
+        const operations = yield* Operations.OperationsService;
+
+        // Zero subscribers -> zero board commands.
+        yield* TestClock.adjust("200 seconds");
+        expect(reads).toEqual([]);
+
+        // Subscribe focusing projectA -> starts cold reads for A and B.
+        const subScope = yield* Scope.make();
+        const updates = yield* operations
+          .subscribe({ projectId: projectA, updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+        const hello = yield* Queue.take(updates);
+        expect(hello._tag).toBe("hello");
+        expect(reads.map((r) => r.projectId).sort()).toEqual([projectA, projectB]);
+
+        // First boards arrive -> raises revision!
+        yield* Deferred.succeed(gateA, undefined);
+        yield* Deferred.succeed(gateB, undefined);
+        yield* TestClock.adjust("2 seconds");
+        const firstArrival = yield* Queue.take(updates);
+        expect(firstArrival.revision).toBeGreaterThan(hello.revision);
+
+        // Prepare gates for next cycle: A unchanged at +60s -> NO revision bump, B NOT read at +60s.
+        gateA = yield* Deferred.make<void>();
+        gateB = yield* Deferred.make<void>();
+        reads.length = 0;
+        yield* TestClock.adjust("60 seconds");
+        expect(reads.map((r) => r.projectId)).toEqual([projectA]);
+        yield* Deferred.succeed(gateA, undefined);
+        yield* TestClock.adjust("100 millis");
+        yield* TestClock.adjust("5 seconds");
+        expect(yield* Queue.poll(updates)).toEqual(Option.none());
+
+        // Next 60s: A board changes -> raises revision!
+        gateA = yield* Deferred.make<void>();
+        nextA = { kind: "success", board: makeBoardJson(projectA, "done") };
+        reads.length = 0;
+        yield* TestClock.adjust("60 seconds");
+        expect(reads.map((r) => r.projectId)).toEqual([projectA]);
+        yield* Deferred.succeed(gateA, undefined);
+        yield* TestClock.adjust("2 seconds");
+        const changedBoard = yield* Queue.take(updates);
+        expect(changedBoard.revision).toBeGreaterThan(firstArrival.revision);
+
+        // Next 60s (total 180s since first arrival): BOTH A (focused 60s) and B (unfocused 180s) refresh.
+        // Fail A to verify freshness change (current -> stale) raises revision!
+        gateA = yield* Deferred.make<void>();
+        nextA = { kind: "failure", code: "timeout" };
+        reads.length = 0;
+        yield* TestClock.adjust("60 seconds");
+        expect(reads.map((r) => r.projectId).sort()).toEqual([projectA, projectB]);
+        yield* Deferred.succeed(gateA, undefined);
+        yield* Deferred.succeed(gateB, undefined);
+        yield* TestClock.adjust("2 seconds");
+        const freshnessDegraded = yield* Queue.take(updates);
+        expect(freshnessDegraded.revision).toBeGreaterThan(changedBoard.revision);
+
+        // Start an in-flight refresh and unsubscribe -> in-flight read cancelled immediately, zero further reads.
+        gateA = yield* Deferred.make<void>();
+        nextA = { kind: "success", board: makeBoardJson(projectA, "done") };
+        reads.length = 0;
+        yield* TestClock.adjust("30 seconds");
+        expect(reads.map((r) => r.projectId)).toEqual([projectA]);
+        yield* Scope.close(subScope, Exit.void);
+        expect(cancelledReads).toBe(1);
+        reads.length = 0;
+        yield* TestClock.adjust("300 seconds");
+        expect(reads).toEqual([]);
+      }).pipe(Effect.provide(harness.ctx));
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "shares single-flight reads across callers, isolates interruption, ignores failures, and captures pre-read revision",
+  () =>
+    Effect.gen(function* () {
+      const harness = yield* makeHarness();
+      yield* Effect.gen(function* () {
+        yield* setupDb();
+        const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
+        const operations = yield* Operations.OperationsService;
+
+        // With no subscribers, calls always read fresh.
+        let directCalls = 0;
+        yield* hub.load(
+          "k",
+          (rev) => Effect.sync(() => ({ rev, n: ++directCalls })),
+          () => true,
+        );
+        yield* hub.load(
+          "k",
+          (rev) => Effect.sync(() => ({ rev, n: ++directCalls })),
+          () => true,
+        );
+        expect(directCalls).toBe(2);
+
+        // Subscribe so H-9 read sharing activates.
+        const subScope = yield* Scope.make();
+        const updates = yield* operations
+          .subscribe({ updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+        const hello = yield* Queue.take(updates);
+
+        // Two concurrent callers share one in-flight load; interrupting caller 1 does NOT cancel caller 2.
+        let sharedLoads = 0;
+        const started = yield* Deferred.make<void>();
+        const finish = yield* Deferred.make<string>();
+        const call = () =>
+          hub.load(
+            "shared",
+            (rev) =>
+              Effect.gen(function* () {
+                sharedLoads++;
+                yield* Deferred.succeed(started, undefined);
+                const payload = yield* Deferred.await(finish);
+                return { rev, payload };
+              }),
+            () => true,
+          );
+        const first = yield* call().pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(started);
+        const second = yield* call().pipe(Effect.forkChild({ startImmediately: true }));
+        expect(sharedLoads).toBe(1);
+        yield* Fiber.interrupt(first);
+        yield* Deferred.succeed(finish, "ok");
+        expect(yield* Fiber.join(second)).toEqual({ rev: hello.revision, payload: "ok" });
+        // Subsequent call at the same revision hits cache.
+        expect(yield* call()).toEqual({ rev: hello.revision, payload: "ok" });
+        expect(sharedLoads).toBe(1);
+
+        // Change during a read: reply carries revision taken BEFORE the read started and is not cached at new revision.
+        const midStart = yield* Deferred.make<void>();
+        const midFinish = yield* Deferred.make<void>();
+        let midCalls = 0;
+        const midRead = yield* hub
+          .load(
+            "mid",
+            (rev) =>
+              Effect.gen(function* () {
+                const n = ++midCalls;
+                yield* Deferred.succeed(midStart, undefined);
+                if (n === 1) yield* Deferred.await(midFinish);
+                return { rev, n };
+              }),
+            () => true,
+          )
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(midStart);
+        yield* harness.emit(fakeEvent("thread.created"));
+        yield* TestClock.adjust("2 seconds");
+        const update = yield* Queue.take(updates);
+        expect(update.revision).toBeGreaterThan(hello.revision);
+        yield* Deferred.succeed(midFinish, undefined);
+        expect(yield* Fiber.join(midRead)).toEqual({ rev: hello.revision, n: 1 });
+        // New call at updated revision does not get the old revision's cached result.
+        expect(
+          yield* hub.load(
+            "mid",
+            (rev) => Effect.succeed({ rev, n: ++midCalls }),
+            () => true,
+          ),
+        ).toEqual({ rev: update.revision, n: 2 });
+
+        // Failed or uncacheable load is never cached.
+        let failAttempts = 0;
+        const failExit = yield* Effect.exit(
+          hub.load(
+            "fails",
+            () => Effect.fail(`boom-${++failAttempts}`),
+            () => true,
+          ),
+        );
+        expect(Exit.isFailure(failExit)).toBe(true);
+        expect(
+          yield* hub.load(
+            "fails",
+            (rev) => Effect.succeed({ rev, ok: ++failAttempts }),
+            () => true,
+          ),
+        ).toEqual({ rev: update.revision, ok: 2 });
+
+        let nullAttempts = 0;
+        yield* hub.load(
+          "uncacheable",
+          () => Effect.sync(() => ({ data: null, n: ++nullAttempts })),
+          (v) => v.data !== null,
+        );
+        yield* hub.load(
+          "uncacheable",
+          () => Effect.sync(() => ({ data: "ok", n: ++nullAttempts })),
+          (v) => v.data !== null,
+        );
+        expect(nullAttempts).toBe(2);
+
+        // Summary + 4 views at the same scope and revision share one underlying SQL load (verify via Revision & consistent result).
+        const summary = yield* operations.getSummary({ projectId: projectA });
+        const views = yield* Effect.forEach(
+          ["overview", "kanban", "workers", "blockers"] as const,
+          (view) => operations.getView({ projectId: projectA, view }),
+        );
+        for (const view of views) expect(view.revision).toBe(summary.revision);
+
+        // Leaving drops cache after 30s and reads fresh while 0 subscribers.
+        yield* Scope.close(subScope, Exit.void);
+        let afterLeave = 0;
+        yield* hub.load(
+          "shared",
+          (rev) => Effect.sync(() => ({ rev, n: ++afterLeave })),
+          () => true,
+        );
+        expect(afterLeave).toBe(1);
+        yield* TestClock.adjust("30 seconds");
+      }).pipe(Effect.provide(harness.ctx));
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "cancels unshared interrupted loads, enforces LRU cap, and shares Summary + 4 views in one read",
+  () =>
+    Effect.gen(function* () {
+      let projectReads = 0;
+      let boardCalls = 0;
+      const hostLayer = Layer.succeed(OperationsSources.OperationsSources, {
+        projects: () =>
+          Effect.sync(() => {
+            projectReads++;
+            return { kind: "not_configured" } as const;
+          }),
+        observeBoard: () =>
+          Effect.sync(() => {
+            boardCalls++;
+            return null;
+          }),
+        readBoard: () =>
+          Effect.sync(() => {
+            boardCalls++;
+            return { kind: "not_configured" } as const;
+          }),
+      });
+      const harness = yield* makeHarness({ hostLayer });
+      yield* Effect.gen(function* () {
+        yield* setupDb();
+        const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
+        const operations = yield* Operations.OperationsService;
+
+        const subScope = yield* Scope.make();
+        const updates = yield* operations
+          .subscribe({ projectId: projectA, updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+        yield* Queue.take(updates);
+
+        // Summary + 4 views for projectB share ONE load (projectReads increments once for projectB).
+        const before = projectReads;
+        yield* operations.getSummary({ projectId: projectB });
+        for (const view of ["overview", "kanban", "workers", "blockers"] as const) {
+          yield* operations.getView({ projectId: projectB, view });
+        }
+        expect(projectReads - before).toBe(1);
+
+        // Only waiter interrupted cancels the underlying load and does not cache it.
+        let interrupted = false;
+        let attempts = 0;
+        const gate = yield* Deferred.make<void>();
+        const entered = yield* Deferred.make<void>();
+        const lonely = yield* hub
+          .load(
+            "lonely",
+            () =>
+              Effect.gen(function* () {
+                attempts++;
+                yield* Deferred.succeed(entered, undefined);
+                yield* Deferred.await(gate).pipe(
+                  Effect.onInterrupt(() => Effect.sync(() => void (interrupted = true))),
+                );
+                return "never";
+              }),
+            () => true,
+          )
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.await(entered);
+        yield* Fiber.interrupt(lonely);
+        expect(interrupted).toBe(true);
+        expect(
+          yield* hub.load(
+            "lonely",
+            () => Effect.sync(() => `attempt-${++attempts}`),
+            () => true,
+          ),
+        ).toBe("attempt-2");
+
+        // Bounded LRU cap (8 entries): 9th entry evicts the 1st.
+        let lruCalls = 0;
+        for (let i = 0; i < 9; i++) {
+          yield* hub.load(
+            `lru-${i}`,
+            () => Effect.sync(() => ++lruCalls),
+            () => true,
+          );
+        }
+        expect(lruCalls).toBe(9);
+        yield* hub.load(
+          "lru-8",
+          () => Effect.sync(() => ++lruCalls),
+          () => true,
+        );
+        expect(lruCalls).toBe(9);
+        yield* hub.load(
+          "lru-0",
+          () => Effect.sync(() => ++lruCalls),
+          () => true,
+        );
+        expect(lruCalls).toBe(10);
+
+        // Host sources off -> advancing 180s never runs observeBoard or readBoard.
+        yield* TestClock.adjust("180 seconds");
+        expect(boardCalls).toBe(0);
+        yield* Scope.close(subScope, Exit.void);
+      }).pipe(Effect.provide(harness.ctx));
+    }).pipe(Effect.scoped),
+);
+
+// Type check that OperationsStreamEvent accepts both hello and update.
+const _assertEventType = (e: OperationsStreamEvent) => e._tag;
+void _assertEventType;

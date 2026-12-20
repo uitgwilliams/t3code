@@ -20,6 +20,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { loadOperationsData } from "./OperationsLoader.ts";
+import * as OperationsRefreshHub from "./OperationsRefreshHub.ts";
 import * as OperationsSources from "./OperationsSources.ts";
 import { toKanbanBoard } from "./uitLeadSource.ts";
 import { blockersProjection } from "./projections/blockersProjection.ts";
@@ -45,7 +46,6 @@ export class OperationsService extends Context.Service<
   }
 >()("t3/operations/OperationsService") {}
 
-const revision = 0;
 const baseSources = OperationsSourceId.literals.map((sourceId): SourceFreshnessEntry => ({
   sourceId,
   state: "unavailable",
@@ -127,13 +127,19 @@ const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const host = yield* OperationsSources.OperationsSources;
+  const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
   const selectProjects = selectOverviewProjects(sql);
 
-  const read = Effect.fn("OperationsService.read")(function* (input: OperationsSummaryInput) {
+  const load = Effect.fn("OperationsService.read")(function* (
+    input: OperationsSummaryInput,
+    revision: number,
+  ) {
     const environmentId = yield* environment.getEnvironmentId;
     const now = yield* Clock.currentTimeMillis;
     const attempt = DateTime.formatIso(DateTime.makeUnsafe(now));
-    const cutoff = now - (input.window === "7d" ? 7 : 1) * 86_400_000;
+    const window = input.window === "7d" ? "7d" : "24h";
+    const windowMs = (window === "7d" ? 7 : 1) * 86_400_000;
+    const cutoff = now - windowMs;
     const registry = yield* host.projects();
     const members = new Map<ProjectId, ProjectId[]>();
     const owner = (id: ProjectId) =>
@@ -202,6 +208,16 @@ const make = Effect.gen(function* () {
             ]),
           })
         : null;
+    if (decisions && work) {
+      yield* hub.observeTimerHint({
+        focus,
+        ...(focus !== undefined && { memberProjectIds: members.get(focus) ?? [] }),
+        window,
+        expiry: decisions.nextExpiryAtMs,
+        drop:
+          work.earliestCompletedAtMs === null ? null : work.earliestCompletedAtMs + windowMs + 1,
+      });
+    }
     const sources = baseSources.map((entry): SourceFreshnessEntry => {
       const { sourceId } = entry;
       if (sourceId === "uit_lead_boards") return { ...entry, ...boardFreshness(registry, boards) };
@@ -226,6 +242,7 @@ const make = Effect.gen(function* () {
       };
     });
     return {
+      revision,
       data,
       decisions,
       work,
@@ -243,9 +260,16 @@ const make = Effect.gen(function* () {
     };
   });
 
-  type Read = Effect.Success<ReturnType<typeof read>>;
+  const read = (input: OperationsSummaryInput) =>
+    hub.load(
+      JSON.stringify([input.projectId ?? null, input.window === "7d" ? "7d" : "24h"]),
+      (revision) => load(input, revision),
+      (result) => result.data !== null,
+    );
+
+  type Read = Effect.Success<ReturnType<typeof load>>;
   const summarize = Effect.fn("OperationsService.summarize")(function* (result: Read) {
-    const { data, decisions, work, environmentId, focus, registry, sources } = result;
+    const { revision, data, decisions, work, environmentId, focus, registry, sources } = result;
     const rows = yield* selectProjects(focus === undefined ? {} : { projectId: focus }).pipe(
       Effect.orElseSucceed(() => null),
     );
@@ -336,7 +360,7 @@ const make = Effect.gen(function* () {
     const { view } = input;
     if (!["overview", "kanban", "workers", "blockers"].includes(view)) {
       return {
-        revision,
+        revision: hub.currentRevision(),
         _tag: "unavailable",
         view,
         reason: "not_implemented",
@@ -348,7 +372,7 @@ const make = Effect.gen(function* () {
       };
     }
     const result = yield* read(input);
-    const { work, sources, data, now, environmentId } = result;
+    const { revision, work, sources, data, now, environmentId } = result;
     const unavailable = {
       revision,
       _tag: "unavailable",
@@ -381,7 +405,9 @@ const make = Effect.gen(function* () {
     }
     if (view === "workers") {
       const candidates = workersProjection(work, now);
-      const page = viewPage<(typeof candidates)[number]>(count(candidates.length));
+      const page = viewPage<(typeof candidates)[number]>(
+        data.coverage === "covered" ? candidates.length : null,
+      );
       const output = { _tag: view, ...observation, ...page } as const;
       fitViewRows(output, [{ candidates, page: output }]);
       return output;
@@ -414,17 +440,17 @@ const make = Effect.gen(function* () {
     return output;
   });
 
-  const subscribe = (input: OperationsSubscribeInput) =>
-    Stream.fromEffect(
-      getSummary(input).pipe(
-        Effect.map((summary): OperationsStreamEvent => ({
-          revision,
-          _tag: "hello",
-          sources: summary.sources,
-          viewCounts: { overview: summary.rollup.projectCount },
-        })),
-      ),
+  const subscribe = (input: OperationsSubscribeInput) => {
+    const hello = getSummary(input).pipe(
+      Effect.map((summary): Extract<OperationsStreamEvent, { readonly _tag: "hello" }> => ({
+        revision: summary.revision,
+        _tag: "hello",
+        sources: summary.sources,
+        viewCounts: { overview: summary.rollup.projectCount },
+      })),
     );
+    return input.updates === true ? hub.subscribe(input, hello) : Stream.fromEffect(hello);
+  };
 
   return OperationsService.of({ getSummary, getView, subscribe });
 });
