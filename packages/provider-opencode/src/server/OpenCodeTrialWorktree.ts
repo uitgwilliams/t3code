@@ -31,7 +31,7 @@ export class TrialWorkspaceError extends Schema.TaggedError<TrialWorkspaceError>
   "OpenCodeTrialWorkspaceError",
   {
     detail: Schema.String,
-    reason: Schema.optional(Schema.Literal("git-command-driver")),
+    reason: Schema.optional(Schema.Literals(["git-command-driver", "nested-git-dir"])),
   },
 ) {
   override get message() {
@@ -65,6 +65,12 @@ async function snapshot(
 
   async function visit(source: string, relative: string, copy: boolean): Promise<void> {
     if (relative && options.reject?.(relative)) {
+      if (relative.split("/").some((part) => part.toLowerCase() === ".git")) {
+        throw new TrialWorkspaceError({
+          reason: "nested-git-dir",
+          detail: "OpenCode trial output contains a protected or omitted path.",
+        });
+      }
       throw new Error("OpenCode trial output contains a protected or omitted path.");
     }
     const expected = await NodeFSP.lstat(source, { bigint: true });
@@ -313,7 +319,7 @@ async function rejectGitCommandDrivers(cwd: string): Promise<void> {
     "--show-scope",
     "--includes",
     "--get-regexp",
-    "^(gpg\\.(program|.*\\.program|ssh\\.defaultkeycommand)|core\\.(sshcommand|askpass)|credential\\.(.+\\.)?helper|remote\\..*\\.(receivepack|uploadpack))$",
+    "^(gpg\\.(program|.*\\.program|ssh\\.defaultkeycommand)|core\\.(sshcommand|askpass|gitproxy)|credential\\.(.+\\.)?helper|remote\\..*\\.(receivepack|uploadpack))$",
   ]);
   const fields = localCommands.stdout.split("\0");
   const unsafeLocal = fields.some((scope, index) => {
@@ -328,6 +334,55 @@ async function rejectGitCommandDrivers(cwd: string): Promise<void> {
       detail:
         "OpenCode trials require a worktree without configured Git commands that can run during checkpointing or publication.",
     });
+  }
+}
+
+const isFileOrLink = (entry: Entry) => entry.kind === "file" || entry.kind === "link";
+const isGitDirSubentry = (entry: Entry) =>
+  entry.kind === "directory" ||
+  entry.kind === "omitted-directory" ||
+  entry.kind === "link" ||
+  (entry.kind === "file" && (entry.mode & 0o111) !== 0);
+
+function nestedGitDirError() {
+  return new TrialWorkspaceError({
+    reason: "nested-git-dir",
+    detail: "OpenCode trial output contains a nested Git repository or Git directory.",
+  });
+}
+
+function rejectNestedGitDirs(
+  output: Tree,
+  baseline: Tree,
+  isOmitted: (path: string) => boolean,
+  changes: ReadonlyArray<string>,
+): void {
+  for (const changed of changes) {
+    if (changed.split("/").some((part) => part.toLowerCase() === ".git")) {
+      throw nestedGitDirError();
+    }
+  }
+  const shapes = new Map<string, number>();
+  const record = (path: string, entry: Entry) => {
+    if (path === "") return;
+    const name = NodePath.basename(path).toLowerCase();
+    let bit = 0;
+    if (name === "head" && isFileOrLink(entry)) bit = 1;
+    else if (name === "objects" && isGitDirSubentry(entry)) bit = 2;
+    else if (name === "refs" && isGitDirSubentry(entry)) bit = 4;
+    else if (name === "commondir" && isFileOrLink(entry)) bit = 8;
+    if (bit === 0) return;
+    const parent = NodePath.dirname(path);
+    const dir = parent === "." ? "" : parent;
+    const mask = (shapes.get(dir) ?? 0) | bit;
+    if ((mask & 1) !== 0 && ((mask & 6) === 6 || (mask & 8) !== 0)) {
+      throw nestedGitDirError();
+    }
+    shapes.set(dir, mask);
+  };
+  for (const [path, entry] of output) record(path, entry);
+  for (const [path, entry] of baseline) {
+    if (isOmitted(path)) record(path, entry);
   }
 }
 
@@ -491,6 +546,7 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
               const changes = Array.from(new Set([...visible.keys(), ...output.keys()])).filter(
                 (path) => !sameEntry(visible.get(path), output.get(path)),
               );
+              rejectNestedGitDirs(output, baseline, isOmitted, changes);
               const currentHooks = await hooksPath(input.cwd);
               if (changes.some((path) => underPath(input.cwd, path, currentHooks)))
                 throw new Error("OpenCode trial output changes the configured Git hooks path.");
