@@ -1,5 +1,5 @@
 import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
-import { CodexSettings, ProviderDriverKind } from "@t3tools/contracts";
+import { CodexSettings, ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -44,7 +44,10 @@ import {
   shouldRefreshCodexProviderOnInterval,
   withCodexAppServerClient,
 } from "../CodexProvider.ts";
-import { resolveUsageLimitsAfterProbe } from "@t3tools/provider-core/server/usageLimits";
+import {
+  makeUnavailableUsageLimits,
+  restoredUsage,
+} from "@t3tools/provider-core/server/usageLimits";
 import { readProviderStatusCache } from "../providerStatusCache.ts";
 import { resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
 import {
@@ -355,14 +358,40 @@ export const CodexDriver: ProviderDriver<
       codexSettings: effectiveConfig,
       environment: processEnv,
     }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+    let cached = yield* readProviderStatusCache(
+      pathService.join(host.paths.providerStatusCacheDir, `${instanceId}.json`),
+    );
+    if (cached?.instanceId !== instanceId || cached.driver !== DRIVER_KIND || !cached.usageLimits)
+      cached = undefined;
+    const restoreUsage = (
+      limits: ServerProvider["usageLimits"],
+      auth?: Partial<ServerProvider["auth"]>,
+    ) => {
+      if (
+        auth?.status === "unauthenticated" ||
+        (auth?.email && cached?.auth.email?.toLowerCase() !== auth.email.toLowerCase()) ||
+        (auth?.workspaceId && cached?.auth.workspaceId !== auth.workspaceId)
+      )
+        cached = undefined;
+      if (!cached || !limits || limits.unavailable || !auth?.email) return limits;
+      if (cached.auth.workspaceId !== auth.workspaceId)
+        return makeUnavailableUsageLimits({ checkedAt: limits.checkedAt, reason: "probeFailed" });
+      if (cached.usageLimits) restoredUsage.set(limits.windows, cached.usageLimits);
+      cached = undefined;
+      return limits;
+    };
     const checkUsageLimits = Effect.suspend(() => {
       const checked = login;
       return probeUsageLimits.pipe(
-        Effect.map((result) => (checked === login ? result : undefined)),
+        Effect.map((result) => {
+          if (checked !== login) return undefined;
+          return result && "usageLimits" in result
+            ? { ...result, usageLimits: restoreUsage(result.usageLimits, result.auth) }
+            : result;
+        }),
       );
     });
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
-    let restoreUsage = true;
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<CodexSettings>>({
       resolveMaintenance,
       getSettings: snapshotSettings.getSettings,
@@ -383,20 +412,9 @@ export const CodexDriver: ProviderDriver<
         if (checked === login && email && workspaceId) {
           login.account = `${email}\0${workspaceId}`;
         }
-        if (!restoreUsage || !email || checked !== login) return provider;
-        restoreUsage = false;
-        const cached = yield* readProviderStatusCache(
-          pathService.join(host.paths.providerStatusCacheDir, `${instanceId}.json`),
-        ).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
-        if (cached?.instanceId !== instanceId || cached.driver !== DRIVER_KIND) return provider;
-        if (cached.auth.email?.toLowerCase() !== email.toLowerCase()) return provider;
-        if (cached.auth.workspaceId !== workspaceId) return provider;
-        const usageLimits = resolveUsageLimitsAfterProbe({
-          published: cached.usageLimits,
-          probed: provider.usageLimits,
-          requireCompleteWindows: true,
-        });
-        return usageLimits ? { ...provider, usageLimits } : provider;
+        return checked === login
+          ? { ...provider, usageLimits: restoreUsage(provider.usageLimits, provider.auth) }
+          : provider;
       }),
       checkUsageLimits,
       headlessUsageRefresh: {

@@ -57,6 +57,8 @@ const probes = new WeakMap<
   ServerProviderUsageLimits["windows"],
   ServerProviderUsageLimits | null
 >();
+type UsageWindows = ServerProviderUsageLimits["windows"];
+export const restoredUsage = new WeakMap<UsageWindows, ServerProviderUsageLimits>();
 const updateTimes = new WeakMap<ServerProviderUsageWindow, string>();
 // A usage or health check can omit the workspace id. Its windows are fresh, but
 // the retained id still dates from the last probe that supplied it.
@@ -169,17 +171,30 @@ export function resolveUsageLimitsAfterProbe(input: {
   readonly retainedWorkspace?: ServerProvider | undefined;
   readonly requireCompleteWindows?: boolean;
 }): ServerProviderUsageLimits | undefined {
-  const { published, probed, retainedWorkspace } = input;
+  const { probed, retainedWorkspace } = input;
+  const cached = probed && restoredUsage.get(probed.windows);
+  const published = input.published ?? cached;
   const previous = published && probes.get(published.windows);
   let missing: ReadonlyArray<string> = [];
-  if (input.requireCompleteWindows && probed && !probed.unavailable) {
-    const known = (previous ?? published)?.windows ?? [];
-    missing = known
-      .map(({ id }) => id)
-      .filter((id) => !probed.windows.some((window) => window.id === id));
-    const prior = missingByProbe.get(known);
-    missingByProbe.set(known, missing);
-    if (missing.some((id) => !prior?.includes(id))) return published;
+  if (input.requireCompleteWindows && published) {
+    if (!probed) return { ...published, unavailable: { reason: "probeFailed" } };
+    if (
+      probed.unavailable?.reason === "probeFailed" &&
+      published.unavailable?.reason !== "unsupported"
+    )
+      return published;
+    if (!probed.unavailable) {
+      const key = (previous ?? published).windows;
+      if (cached) restoredUsage.set(key, cached);
+      restoredUsage.delete(probed.windows);
+      const known = [...published.windows, ...(restoredUsage.get(key)?.windows ?? [])];
+      const seen = new Set(probed.windows.map(({ id }) => id));
+      missing = known.map(({ id }) => id).filter((id) => !seen.has(id));
+      const prior = missingByProbe.get(key);
+      missingByProbe.set(key, missing);
+      if (missing.some((id) => !prior?.includes(id))) return published;
+      restoredUsage.delete(key);
+    }
   }
   if (probed && retainedWorkspace?.auth.workspaceId) {
     retainedWorkspaceTime.set(

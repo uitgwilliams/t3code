@@ -335,11 +335,15 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
     // A probe without usage must not erase a report published while its I/O was in flight.
     const usageBeforeProbe = (yield* Ref.get(snapshotStateRef)).snapshot.usageLimits;
     // Always acquired after refreshSemaphore so full checks never overlap or deadlock with usage ticks.
-    const probedSnapshot = yield* usageRefreshSemaphore.withPermits(1)(
+    const checkedSnapshot = yield* usageRefreshSemaphore.withPermits(1)(
       input.checkProvider.pipe(
         Effect.provideService(DeferringFailedCheck, options?.deferFailure === true),
       ),
     );
+    const probedSnapshot =
+      checkedSnapshot.driver === "codex" && checkedSnapshot.auth.status === "unknown"
+        ? { ...checkedSnapshot, auth: { ...currentSnapshot.auth, ...checkedSnapshot.auth } }
+        : checkedSnapshot;
     // One failed periodic check over a ready provider is often transient; recheck before showing it.
     if (
       options?.deferFailure === true &&

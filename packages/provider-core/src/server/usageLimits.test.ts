@@ -126,5 +126,32 @@ describe("resolveUsageLimitsAfterProbe", () => {
     expect(resolve(empty)).toBe(baseline);
     const confirmed = { ...partial, checkedAt: "2026-09-03T12:03:00.000Z" };
     expect(resolve(confirmed)).toBe(confirmed);
+
+    const credit = { ...session, id: "individual", kind: "monthly" as const };
+    const streamed = applyUsageLimitsUpdate({
+      previous: baseline,
+      update: { windows: [credit] },
+      checkedAt: "2026-09-03T12:04:00.000Z",
+    });
+    expect(
+      resolveUsageLimitsAfterProbe({
+        published: streamed,
+        probed: complete,
+        requireCompleteWindows: true,
+      }),
+    ).toBe(streamed);
+
+    const onlyFromTurn = applyUsageLimitsUpdate({
+      previous: failed,
+      update: { windows: [session, weekly] },
+      checkedAt: "2026-09-03T12:04:00.000Z",
+    });
+    expect(
+      resolveUsageLimitsAfterProbe({
+        published: onlyFromTurn,
+        probed: confirmed,
+        requireCompleteWindows: true,
+      }),
+    ).toBe(onlyFromTurn);
   });
 });

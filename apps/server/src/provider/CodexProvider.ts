@@ -1057,11 +1057,7 @@ export const probeCodexUsageLimits = Effect.fn("probeCodexUsageLimits")(function
         if (!accountResponse.account && accountResponse.requiresOpenaiAuth) {
           return {
             auth: { status: "unauthenticated" as const },
-            usageLimits: makeUnavailableUsageLimits({
-              checkedAt,
-              reason: "probeFailed",
-              message: "Codex CLI is not signed in.",
-            }),
+            usageLimits: makeUnavailableUsageLimits({ checkedAt, reason: "probeFailed" }),
           };
         }
         const email = codexAccountEmail(accountResponse.account);
