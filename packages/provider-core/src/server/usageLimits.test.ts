@@ -111,6 +111,13 @@ describe("resolveUsageLimitsAfterProbe", () => {
     expect(resolveUsageLimitsAfterProbe({ published, probed: failed })).toBe(published);
     expect(resolveUsageLimitsAfterProbe({ published, probed: unsupported })).toBe(unsupported);
     expect(resolveUsageLimitsAfterProbe({ published: undefined, probed: failed })).toBe(failed);
+    expect(
+      resolveUsageLimitsAfterProbe({
+        published: unsupported,
+        probed: undefined,
+        requireCompleteWindows: true,
+      }),
+    ).toBeUndefined();
 
     const baseline = structuredClone(published);
     const partial = { checkedAt: "2026-09-03T12:01:00.000Z", windows: [session] };

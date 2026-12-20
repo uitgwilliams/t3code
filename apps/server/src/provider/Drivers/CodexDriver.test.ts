@@ -947,6 +947,9 @@ it.layer(layerTest)("CodexDriver", (it) => {
     "headless usage recovery",
     "cached missing window",
     "cached failed read",
+    "two restarts without a successful read",
+    "cached workspace without a reply account ID",
+    "cached failed read without a reply account ID",
     "cached different workspace",
     "full check without config reply",
     "timer after failed health check",
@@ -988,11 +991,18 @@ it.layer(layerTest)("CodexDriver", (it) => {
           { id: "individual", kind: "monthly", label: "Monthly credit limit", usedPercent: 50 },
         ],
       } as const;
+      const secondRestart = mode === "two restarts without a successful read";
+      const failedWithoutWorkspace = mode === "cached failed read without a reply account ID";
       const failedBoot =
-        mode === "cached failed read" || mode === "cached failed read then different workspace";
+        secondRestart ||
+        failedWithoutWorkspace ||
+        mode === "cached failed read" ||
+        mode === "cached failed read then different workspace";
+      const omittedWorkspace = mode === "cached workspace without a reply account ID";
       const differentWorkspace = mode === "cached different workspace";
       const cachedBoot =
         failedBoot ||
+        omittedWorkspace ||
         differentWorkspace ||
         mode === "cached missing window" ||
         mode === "account changed while stopped";
@@ -1003,6 +1013,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
       let unreadableAccount = mode === "timer after failed health check";
       const homeEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
       const usageRequested = yield* Deferred.make<void>();
+      const firstOmissionReplied = yield* Deferred.make<void>();
+      let trackFirstOmission = false;
       const releaseUsage = yield* Deferred.make<void>();
       let holdUsage = false;
       if (cachedBoot) {
@@ -1016,17 +1028,21 @@ it.layer(layerTest)("CodexDriver", (it) => {
             auth: {
               status: "authenticated",
               email: mode === "account changed while stopped" ? "previous@example.test" : account,
-              ...(failedBoot || differentWorkspace ? { workspaceId: "cached-workspace" } : {}),
+              ...(failedBoot || differentWorkspace || omittedWorkspace
+                ? { workspaceId: "cached-workspace" }
+                : {}),
             },
-            usageLimits: failedBoot
-              ? {
-                  ...previousUsage,
-                  windows: [
-                    previousUsage.windows[0],
-                    { id: "secondary", kind: "weekly", label: "Weekly", usedPercent: 22 },
-                  ],
-                }
-              : previousUsage,
+            usageLimits: omittedWorkspace
+              ? { ...previousUsage, windows: [previousUsage.windows[0]] }
+              : failedBoot
+                ? {
+                    ...previousUsage,
+                    windows: [
+                      previousUsage.windows[0],
+                      { id: "secondary", kind: "weekly", label: "Weekly", usedPercent: 22 },
+                    ],
+                  }
+                : previousUsage,
           },
         });
         rateLimits = failedBoot ? null : { primary: { usedPercent: 10 } };
@@ -1140,7 +1156,13 @@ it.layer(layerTest)("CodexDriver", (it) => {
                     }
                     return rateLimits === null
                       ? replyError(frame.id)
-                      : respond(frame.id, { rateLimits, accountId: workspaceId });
+                      : respond(frame.id, { rateLimits, accountId: workspaceId }).pipe(
+                          Effect.tap(() =>
+                            trackFirstOmission
+                              ? Deferred.succeed(firstOmissionReplied, undefined)
+                              : Effect.void,
+                          ),
+                        );
                   }
                   if (frame.method === "skills/list") {
                     // Only the warm helper forces a reload; the provider check spawns its own.
@@ -1168,7 +1190,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
           });
         }),
       );
-      yield* Effect.gen(function* () {
+      let restarted = false;
+      const exercise = Effect.gen(function* () {
         const instance = yield* CodexDriver.create({
           instanceId,
           displayName: "Codex helper update",
@@ -1291,17 +1314,75 @@ it.layer(layerTest)("CodexDriver", (it) => {
           return;
         }
 
+        if (omittedWorkspace) {
+          const initial = yield* persisted((provider) => provider.auth.email === account);
+          yield* instance.snapshot.refresh;
+          const first = (yield* Fiber.join(initial))?.usageLimits;
+          expect(first?.unavailable).toBeUndefined();
+          expect(first?.windows).toMatchObject([{ id: "primary", usedPercent: 10 }]);
+          const tick = yield* persisted(
+            (provider) => provider.usageLimits?.checkedAt !== first?.checkedAt,
+          );
+          yield* TestClock.adjust("10 minutes");
+          const refreshed = (yield* Fiber.join(tick))?.usageLimits;
+          expect(refreshed?.windows).toEqual(first?.windows);
+          expect(refreshed?.checkedAt).not.toBe(first?.checkedAt);
+          return;
+        }
+
+        if (restarted) {
+          const initial = yield* persisted((provider) => provider.auth.email === account);
+          yield* instance.snapshot.refresh;
+          const partial = (yield* Fiber.join(initial))?.usageLimits;
+          expect(partial?.unavailable?.reason).toBe("probeFailed");
+          expect(partial?.windows.map(({ id }) => id)).toEqual(["primary", "secondary"]);
+          const confirmed = yield* persisted(
+            (provider) =>
+              !provider.usageLimits?.unavailable &&
+              provider.usageLimits?.windows[0]?.id === "secondary",
+          );
+          yield* TestClock.adjust("10 minutes");
+          expect((yield* Fiber.join(confirmed))?.usageLimits?.windows.map(({ id }) => id)).toEqual([
+            "secondary",
+          ]);
+          return;
+        }
+
         if (failedBoot) {
           const failed = yield* persisted(
             (provider) => provider.usageLimits?.unavailable?.reason === "probeFailed",
           );
           yield* instance.snapshot.refresh;
           const failedFile = yield* Fiber.join(failed);
-          expect(failedFile?.usageLimits?.windows).toEqual([]);
-          workspaceId = mode === "cached failed read" ? "cached-workspace" : "new-workspace";
+          workspaceId = failedWithoutWorkspace
+            ? undefined
+            : mode === "cached failed read then different workspace"
+              ? "new-workspace"
+              : "cached-workspace";
           rateLimits = { secondary: { usedPercent: 22 } };
-          if (mode === "cached failed read") {
+          if (secondRestart) return;
+          const next = yield* persisted(
+            (provider) => provider.usageLimits?.windows[0]?.usedPercent === 22,
+          );
+          if (mode === "cached failed read" || failedWithoutWorkspace) {
+            trackFirstOmission = true;
             yield* TestClock.adjust("10 minutes");
+            yield* Deferred.await(firstOmissionReplied);
+            holdUsage = true;
+            yield* Effect.forkChild(instance.snapshot.refreshUsage!());
+            yield* Deferred.await(usageRequested);
+            if (failedWithoutWorkspace) {
+              expect(
+                (yield* instance.snapshot.getSnapshot).usageLimits?.unavailable,
+              ).toBeUndefined();
+              const accepted = yield* Fiber.join(next);
+              expect(accepted?.auth.workspaceId).toBeUndefined();
+              expect(accepted?.usageLimits?.windows).toMatchObject([
+                { id: "secondary", usedPercent: 22 },
+              ]);
+              yield* Deferred.succeed(releaseUsage, undefined);
+              return;
+            }
             expect((yield* instance.snapshot.getSnapshot).usageLimits).toEqual(
               failedFile?.usageLimits,
             );
@@ -1309,14 +1390,16 @@ it.layer(layerTest)("CodexDriver", (it) => {
               failedFile?.usageLimits,
             );
           }
-          const next = yield* persisted(
-            (provider) => provider.usageLimits?.windows[0]?.usedPercent === 22,
-          );
-          yield* TestClock.adjust("10 minutes");
+          if (mode === "cached failed read") yield* Deferred.succeed(releaseUsage, undefined);
+          else yield* TestClock.adjust("10 minutes");
           expect(yield* Fiber.join(next)).toMatchObject({
             auth: { workspaceId },
             usageLimits: { windows: [{ id: "secondary", usedPercent: 22 }] },
           });
+          expect(failedFile?.usageLimits?.windows.map(({ id }) => id)).toEqual([
+            "primary",
+            "secondary",
+          ]);
           return;
         }
 
@@ -1640,6 +1723,11 @@ it.layer(layerTest)("CodexDriver", (it) => {
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(HostProcess.Environment, {}),
       );
+      yield* Effect.scoped(exercise);
+      if (secondRestart) {
+        restarted = true;
+        yield* Effect.scoped(exercise);
+      }
     }),
   );
 });

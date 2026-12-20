@@ -44,10 +44,7 @@ import {
   shouldRefreshCodexProviderOnInterval,
   withCodexAppServerClient,
 } from "../CodexProvider.ts";
-import {
-  makeUnavailableUsageLimits,
-  restoredUsage,
-} from "@t3tools/provider-core/server/usageLimits";
+import { restoredUsage } from "@t3tools/provider-core/server/usageLimits";
 import { readProviderStatusCache } from "../providerStatusCache.ts";
 import { resolveCodexLaunchArgs } from "../codexLaunchArgs.ts";
 import {
@@ -361,8 +358,7 @@ export const CodexDriver: ProviderDriver<
     let cached = yield* readProviderStatusCache(
       pathService.join(host.paths.providerStatusCacheDir, `${instanceId}.json`),
     );
-    if (cached?.instanceId !== instanceId || cached.driver !== DRIVER_KIND || !cached.usageLimits)
-      cached = undefined;
+    if (cached?.instanceId !== instanceId || cached.driver !== DRIVER_KIND) cached = undefined;
     const restoreUsage = (
       limits: ServerProvider["usageLimits"],
       auth?: Partial<ServerProvider["auth"]>,
@@ -373,10 +369,14 @@ export const CodexDriver: ProviderDriver<
         (auth?.workspaceId && cached?.auth.workspaceId !== auth.workspaceId)
       )
         cached = undefined;
-      if (!cached || !limits || limits.unavailable || !auth?.email) return limits;
-      if (cached.auth.workspaceId !== auth.workspaceId)
-        return makeUnavailableUsageLimits({ checkedAt: limits.checkedAt, reason: "probeFailed" });
-      if (cached.usageLimits) restoredUsage.set(limits.windows, cached.usageLimits);
+      if (!cached?.usageLimits?.windows.length) return limits;
+      if (!limits || limits.unavailable?.reason === "probeFailed")
+        return { ...cached.usageLimits, unavailable: { reason: "probeFailed" as const } };
+      if (limits.unavailable || !auth?.email) return limits;
+      restoredUsage.set(
+        limits.windows,
+        cached.auth.workspaceId === auth.workspaceId ? cached.usageLimits : null,
+      );
       cached = undefined;
       return limits;
     };
@@ -412,9 +412,13 @@ export const CodexDriver: ProviderDriver<
         if (checked === login && email && workspaceId) {
           login.account = `${email}\0${workspaceId}`;
         }
-        return checked === login
-          ? { ...provider, usageLimits: restoreUsage(provider.usageLimits, provider.auth) }
-          : provider;
+        if (checked !== login || !provider.enabled) return provider;
+        const usageLimits = restoreUsage(provider.usageLimits, provider.auth);
+        const auth =
+          cached && usageLimits && usageLimits.windows === cached.usageLimits?.windows
+            ? { ...cached.auth, ...provider.auth }
+            : provider.auth;
+        return { ...provider, auth, usageLimits };
       }),
       checkUsageLimits,
       headlessUsageRefresh: {

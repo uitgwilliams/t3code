@@ -25,6 +25,7 @@ import {
   applyUsageLimitsUpdate,
   makeUsageLimits,
   resolveUsageLimitsAfterProbe,
+  restoredUsage,
   usageProbeTime,
 } from "./usageLimits.ts";
 import type { ManagedServerProvider } from "./snapshot.ts";
@@ -390,6 +391,7 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           const workspaceId =
             switchedAccount ||
             !usageLimits ||
+            restoredUsage.get(usageLimits.windows) === null ||
             probedSnapshot.auth.status !== "authenticated" ||
             probedSnapshot.auth.type !== previous.type
               ? undefined
@@ -596,6 +598,8 @@ export const makeManagedServerProvider = Effect.fn("makeManagedServerProvider")(
           };
         }
       }
+      if (restoredUsage.get(probed.windows) === null)
+        nextAuth = { ...nextAuth, workspaceId: undefined };
       const snapshot = withUsageLimits(
         nextAuth === baseAuth ? state.snapshot : { ...state.snapshot, auth: nextAuth },
         usageLimits,

@@ -58,7 +58,7 @@ const probes = new WeakMap<
   ServerProviderUsageLimits | null
 >();
 type UsageWindows = ServerProviderUsageLimits["windows"];
-export const restoredUsage = new WeakMap<UsageWindows, ServerProviderUsageLimits>();
+export const restoredUsage = new WeakMap<UsageWindows, ServerProviderUsageLimits | null>();
 const updateTimes = new WeakMap<ServerProviderUsageWindow, string>();
 // A usage or health check can omit the workspace id. Its windows are fresh, but
 // the retained id still dates from the last probe that supplied it.
@@ -173,17 +173,19 @@ export function resolveUsageLimitsAfterProbe(input: {
 }): ServerProviderUsageLimits | undefined {
   const { probed, retainedWorkspace } = input;
   const cached = probed && restoredUsage.get(probed.windows);
+  if (cached === null) return probed;
   const published = input.published ?? cached;
   const previous = published && probes.get(published.windows);
   let missing: ReadonlyArray<string> = [];
   if (input.requireCompleteWindows && published) {
-    if (!probed) return { ...published, unavailable: { reason: "probeFailed" } };
+    if (!probed && published.unavailable?.reason !== "unsupported")
+      return { ...published, unavailable: { reason: "probeFailed" } };
     if (
-      probed.unavailable?.reason === "probeFailed" &&
+      probed?.unavailable?.reason === "probeFailed" &&
       published.unavailable?.reason !== "unsupported"
     )
       return published;
-    if (!probed.unavailable) {
+    if (probed && !probed.unavailable) {
       const key = (previous ?? published).windows;
       if (cached) restoredUsage.set(key, cached);
       restoredUsage.delete(probed.windows);
