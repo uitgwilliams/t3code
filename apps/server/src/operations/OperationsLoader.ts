@@ -146,12 +146,12 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
            WHERE r.thread_id = t.thread_id ${newest})
         ) AS current_run_id
       FROM orchestration_v2_projection_threads t
-      WHERE (${isBound} OR t.deleted_at IS NULL)
+      WHERE ${isBound} OR (t.deleted_at IS NULL
         ${
           input.projectIds === undefined
             ? sql``
             : sql`AND t.project_id IN (SELECT value FROM json_each(${encodeJson(input.projectIds)}))`
-        }
+        })
     )
     SELECT t.thread_id AS threadId, t.project_id AS projectId, substr(t.title, 1, 160) AS title,
       coalesce(t.provider_instance_id, t.default_provider) AS instanceId, pt.driver,

@@ -97,6 +97,9 @@ it.effect(
         yield* TestClock.adjust(`${delay - 1} millis`);
         const before = calls;
         expect((yield* read("first")).kind).toBe("stale");
+        expect(
+          (yield* scheduler.observeBoard(environmentId, ProjectId.make("first"), true))?.kind,
+        ).toBe("stale");
         expect(calls).toBe(before);
         yield* TestClock.adjust("1 millis");
       }

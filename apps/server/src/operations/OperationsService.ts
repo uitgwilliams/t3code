@@ -149,18 +149,13 @@ const make = Effect.gen(function* () {
     }
     const focus = input.projectId === undefined ? undefined : owner(input.projectId);
     const boards = new Map<ProjectId, BoardResult>();
-    const rows =
-      registry.kind === "registered"
-        ? focus === undefined
-          ? registry.projects.values()
-          : [registry.projects.get(focus)]
-        : [];
-    for (const row of rows) {
-      if (row)
+    if (registry.kind === "registered") {
+      for (const { projectId } of registry.projects.values()) {
         boards.set(
-          row.projectId,
-          yield* host.observeBoard(environmentId, row.projectId, focus !== undefined),
+          projectId,
+          yield* host.observeBoard(environmentId, projectId, focus === projectId),
         );
+      }
     }
     const boardResults = [...boards].flatMap(([id, result]) =>
       result && "board" in result ? [{ id, board: result.board, at: result.lastSuccessAt }] : [],
@@ -198,6 +193,7 @@ const make = Effect.gen(function* () {
             ...data,
             threads,
             cutoff,
+            projectId: focus,
             board: snapshots.length
               ? { claims, stale: snapshots.flatMap((board) => board.stale) }
               : null,
@@ -257,7 +253,7 @@ const make = Effect.gen(function* () {
       data && decisions && work
         ? overviewTotals(data, work, decisions, result.claims)
         : () => unknownTotals;
-    const rollup = facts();
+    const rollup = facts(focus);
     const projects: Array<OperationsSummary["projects"][number]> = [];
     const boardCoverage = sources.find(({ sourceId }) => sourceId === "uit_lead_boards")!.coverage;
     const summary: OperationsSummary = {
@@ -362,7 +358,7 @@ const make = Effect.gen(function* () {
     } as const;
     if (!work || !data) return unavailable;
     const observation = { revision, sources };
-    const count = (n: number) => (data.coverage === "covered" ? n : null);
+    const count = (n: number) => (result.complete ? n : null);
     if (view === "overview") {
       const summary = yield* summarize(result);
       return summary.fieldCoverage.projects === "unavailable"
@@ -372,8 +368,8 @@ const make = Effect.gen(function* () {
     if (view === "kanban") {
       type Card = ReturnType<typeof work.page>["items"][number];
       const lists = columns.map((column) => {
-        const { items, totalCount } = work.page(column);
-        return { column, candidates: items, page: viewPage<Card>(count(totalCount)) };
+        const { items, totalCount } = work.page(column, 0, Number.POSITIVE_INFINITY);
+        return { column, candidates: items, limit: 25, page: viewPage<Card>(count(totalCount)) };
       });
       const pages = Object.fromEntries(lists.map(({ column, page }) => [column, page])) as Record<
         (typeof columns)[number],
@@ -393,6 +389,7 @@ const make = Effect.gen(function* () {
     const candidates = blockersProjection(work);
     for (const { id, board, at } of result.boardResults) {
       if (
+        (result.focus !== undefined && id !== result.focus) ||
         !board.active ||
         !(board.leadDisagreement || board.scheduleHolderMissing || board.rotateLead.rotate)
       )

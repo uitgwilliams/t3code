@@ -22,6 +22,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Operations from "./OperationsService.ts";
 import { capabilities } from "./capabilities.ts";
+import { fitViewRows, viewPage } from "./viewBudget.ts";
 
 const encodeSummary = Schema.encodeSync(OperationsSummary);
 const encodeView = Schema.encodeSync(OperationsViewResult);
@@ -158,7 +159,7 @@ it.effect("keeps secret text out of success, SQL failure, logs and stream output
 
     recording = false;
     yield* sql`DROP TABLE orchestration_v2_projection_threads`;
-    yield* sql`CREATE VIEW orchestration_v2_projection_threads AS SELECT 'SENTINEL_STDERR_SECRET' AS thread_id`;
+    yield* sql`CREATE VIEW orchestration_v2_projection_threads AS SELECT * FROM SENTINEL_SQL_CAUSE`;
     recording = true;
     const failedSummary = yield* operations.getSummary({});
     const errors = yield* Effect.forEach(capabilities.views, (view) =>
@@ -168,6 +169,7 @@ it.effect("keeps secret text out of success, SQL failure, logs and stream output
       projects: [{ shortName: "Safe", openDecisionCount: 1 }],
       rollup: { openDecisionCount: 1 },
     });
+    expect(summary.fieldCoverage.rolesAndMembers).toBe("not_covered");
     expect(failedSummary).toMatchObject({
       rollup: { projectCount: 1, progress: null },
       fieldCoverage: { progress: "unavailable" },
@@ -235,6 +237,14 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
   )!;
   if (!decoded.active) throw new Error("Fixture board should be active");
   let board = decoded;
+  const spans: Tracer.NativeSpan[] = [];
+  const tracer = Tracer.make({
+    span: (options) => {
+      const span = new Tracer.NativeSpan(options);
+      spans.push(span);
+      return span;
+    },
+  });
   const ownerRow = { projectId: owner, shortName: "Coordinating project" };
   const host = Layer.succeed(Sources.OperationsSources, {
     projects: () =>
@@ -275,7 +285,16 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
     };
     const past = "2026-12-16T20:00:00.000Z";
     for (const [id, project, updated, payload] of [
-      ["member-thread", member, now, {}],
+      [
+        "member-thread",
+        member,
+        now,
+        {
+          pullRequests: [
+            { ...link, snapshot: { ...link.snapshot, syncedAt: past, checksState: "passing" } },
+          ],
+        },
+      ],
       ["settled", member, past, { settledOverride: "settled", settledAt: past }],
       [
         "outside-thread",
@@ -345,7 +364,13 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
       },
       fieldCoverage: { leadHealth: "partial", progress: "partial", rolesAndMembers: "covered" },
     });
-    expect(JSON.stringify({ blockers, overview })).not.toMatch(/SENTINEL_/);
+    expect(
+      JSON.stringify({
+        blockers,
+        overview,
+        attributes: spans.map((span) => [...span.attributes]),
+      }),
+    ).not.toMatch(/SENTINEL_/);
     expect((yield* operations.getSummary({ projectId: owner })).rollup.progress?.doneInWindow).toBe(
       0,
     );
@@ -382,7 +407,33 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
     expect(yield* operations.getSummary({ projectId: owner })).toMatchObject({
       fieldCoverage: { progress: "partial", leadHealth: "covered", decisions: "covered" },
     });
-    board = { ...decoded, coverage: "covered" };
+    board = {
+      ...decoded,
+      coverage: "covered",
+      claims: [
+        ...decoded.claims,
+        {
+          ...unresolved,
+          repo: "invalid",
+          pickId: "unknown-pr",
+          taskId: "unknown-pr",
+        },
+      ],
+    };
+    for (const projectId of [owner, undefined]) {
+      const missing = yield* operations.getSummary(projectId === undefined ? {} : { projectId });
+      expect(missing.rollup).toMatchObject({
+        linkedOpenPrCount: null,
+        linkedPrChecksSummary: null,
+      });
+      expect(missing.projects.find((row) => row.projectId === owner)?.linkedOpenPrCount).toBeNull();
+    }
+    board = {
+      ...decoded,
+      coverage: "covered",
+      claims: [...decoded.claims, { ...unresolved, pr: null }],
+    };
+    expect((yield* operations.getSummary(input)).rollup.linkedOpenPrCount).toBe(1);
     yield* sql`DROP TABLE g3_desk_card_relays`;
     expect(yield* operations.getSummary(input)).toMatchObject({
       rollup: { openDecisionCount: null, deliveryIssueCount: null, linkedOpenPrCount: 1 },
@@ -391,14 +442,21 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
         expect.objectContaining({ sourceId: "t3_projections", coverage: "partial" }),
       ]),
     });
-  }).pipe(Effect.provide(fixture(host)));
+    for (const view of ["kanban", "workers", "blockers"] as const) {
+      const incomplete = yield* operations.getView({ ...input, view });
+      expect(incomplete._tag).toBe(view);
+      if (incomplete._tag === "kanban") expect(incomplete.columns.blocked.totalCount).toBeNull();
+      if (incomplete._tag === "workers" || incomplete._tag === "blockers")
+        expect(incomplete.totalCount).toBeNull();
+    }
+  }).pipe(Effect.withTracer(tracer), Effect.provide(fixture(host)));
 });
 
 it.effect("keeps ordered Kanban columns and real totals under a multibyte view budget", () =>
   Effect.gen(function* () {
     const sql = yield* setup();
     const stamp = "1970-01-01T00:00:00.000Z";
-    const title = "\u0001".repeat(157) + "界😀";
+    const title = "\u0001".repeat(158) + "界😀";
     for (const [status, branch] of [
       ["queued", "😀".repeat(30_000)],
       ["running", "界".repeat(1_000)],
@@ -409,7 +467,21 @@ it.effect("keeps ordered Kanban columns and real totals under a multibyte view b
         INSERT INTO orchestration_v2_projection_threads
           (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
         SELECT printf('%s-%02d', ${status}, i), 'project', ${title}, 'codex', 'local', 'default',
-          ${stamp}, ${stamp}, CASE i WHEN 1 THEN ${JSON.stringify({ branch })}
+          ${stamp}, ${stamp}, CASE
+            WHEN i = 2 AND ${status} = 'running' THEN ${JSON.stringify({ branch: "a" + "😀".repeat(30_000) })}
+            WHEN i = 2 AND ${status} = 'queued' THEN ${JSON.stringify({
+              pullRequests: [
+                {
+                  host: "github.com",
+                  repository: "owner/repo",
+                  number: 1,
+                  source: "manual",
+                  url: "https://github.com/owner/repo/pull/1?" + "x".repeat(120_000),
+                  snapshot: { state: "open", isDraft: false, syncedAt: stamp, title: "PR" },
+                },
+              ],
+            })}
+            WHEN i = 1 THEN ${JSON.stringify({ branch })}
             ELSE ${JSON.stringify({ branch: "界".repeat(1_000) })} END FROM numbers
       `;
       yield* sql`
@@ -437,7 +509,7 @@ it.effect("keeps ordered Kanban columns and real totals under a multibyte view b
       expect(page.items.map((item) => item.threadRef?.threadId)).toEqual(
         Array.from(
           { length: page.items.length },
-          (_, i) => `${id}-${String(i + 1).padStart(2, "0")}`,
+          (_, i) => `${id}-${String(i + (id === "queued" && i > 0 ? 2 : 1)).padStart(2, "0")}`,
         ),
       );
       expect(page.items.length).toBeGreaterThan(0);
@@ -447,11 +519,232 @@ it.effect("keeps ordered Kanban columns and real totals under a multibyte view b
         ),
       ).toBe(true);
     }
+    expect(view.columns.pending.items[1]?.threadRef?.threadId).toBe("queued-03");
+    expect(view.columns.running.items[2]?.threadRef?.threadId).toBe("running-03");
+    const page = viewPage<{ title: string }>(2);
+    fitViewRows({ page, filler: "x".repeat(96 * 1024 - 2048) }, [
+      {
+        page,
+        candidates: [{ title: "界".repeat(500) }, { title: "Small" }],
+      },
+    ]);
+    expect(page).toMatchObject({ items: [], totalCount: 2, truncated: true });
     expect(Buffer.byteLength(JSON.stringify(encodeView(view)))).toBeLessThan(96 * 1024);
     for (const viewId of ["workers", "blockers"] as const) {
       const output = yield* operations.getView({ view: viewId });
       expect(output).toMatchObject({ _tag: viewId, truncated: true, nextCursor: null });
+      if (output._tag === "workers" || output._tag === "blockers") {
+        expect(output.items.every((row) => row.title.isWellFormed())).toBe(true);
+      }
       expect(Buffer.byteLength(JSON.stringify(encodeView(output)))).toBeLessThan(96 * 1024);
     }
+  }).pipe(Effect.provide(fixture())),
+);
+
+it.effect("focused views match unfiltered work across board and thread owners", () => {
+  const now = "1970-01-01T00:00:00.000Z";
+  const outside = ProjectId.make("outside");
+  const solo = ProjectId.make("solo");
+  const ownerRow = { projectId: owner, shortName: null };
+  const boards = new Map([
+    [
+      owner,
+      decodeBoard(
+        JSON.stringify({
+          projectId: owner,
+          active: true,
+          stale: [],
+          leadDisagreement: null,
+          scheduleHolderMissing: false,
+          rotateLead: { rotate: false },
+          tasks: Object.fromEntries(
+            ["failed", "running", "solo"].map((id) => [
+              id,
+              {
+                id,
+                pickId: id,
+                status: id === "running" ? "done" : "running",
+                workerThreadId: id,
+                runId: null,
+                repo: "owner/repo",
+                pr: null,
+                model: null,
+                effort: null,
+                branch: "work",
+                createdAt: now,
+                updatedAt: now,
+              },
+            ]),
+          ),
+        }),
+        environmentId,
+        owner,
+      )!,
+    ],
+    [outside, { active: false } as const],
+  ]);
+  const observed = new Map<ProjectId, boolean>();
+  const host = Layer.succeed(Sources.OperationsSources, {
+    projects: () =>
+      Effect.succeed({
+        kind: "registered",
+        projects: new Map([
+          [owner, ownerRow],
+          [outside, { projectId: outside, shortName: null }],
+        ]),
+        members: new Map([[member, ownerRow]]),
+      }),
+    observeBoard: (_, id, focused) =>
+      Effect.sync(() => {
+        observed.set(id, focused);
+        const board = boards.get(id);
+        return board
+          ? ({
+              kind: "current",
+              board,
+              lastAttemptAt: now,
+              lastSuccessAt: now,
+              consecutiveFailures: 0,
+            } as const)
+          : null;
+      }),
+    readBoard: () => Effect.die("unexpected blocking board read"),
+  });
+  return Effect.gen(function* () {
+    const sql = yield* setup();
+    yield* sql`INSERT INTO projection_projects (project_id,title) VALUES ('owner','P'), ('outside','X'), ('member','Member'), ('solo','Solo')`;
+    const link = {
+      host: "github.com",
+      repository: "owner/repo",
+      number: 12,
+      source: "manual",
+      url: "https://github.com/owner/repo/pull/12",
+      snapshot: {
+        state: "open",
+        isDraft: false,
+        syncedAt: now,
+        title: "PR",
+        checksState: "passing",
+      },
+    };
+    for (const [id, project, status, payload] of [
+      ["failed", outside, "failed", {}],
+      ["running", outside, "running", { pullRequests: [link] }],
+      ["solo", solo, "running", {}],
+      ["member", member, "running", {}],
+    ] as const) {
+      yield* sql`INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+        VALUES (${id},${project},${id},'codex','local','default',${now},${now},${JSON.stringify(payload)})`;
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
+        (run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
+        VALUES (${id},${id},1,'codex',${status},${now},'{}')`;
+    }
+    yield* sql`INSERT INTO orchestration_v2_projection_turn_items
+      (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
+      VALUES ('member-card','member',NULL,1,'link_request','waiting',${now},'{}'),
+        ('foreign-card','running',NULL,1,'link_request','waiting',${now},'{}')`;
+    const operations = yield* Operations.OperationsService;
+    for (const view of capabilities.views) {
+      const all = yield* operations.getView({ view });
+      if (all._tag === "kanban") {
+        expect(all.columns.blocked.items).toContainEqual(
+          expect.objectContaining({
+            projectId: owner,
+            threadRef: { environmentId, threadId: "failed" },
+            blockerCode: "failed_or_interrupted_run",
+          }),
+        );
+        expect(all.columns.running.items).toContainEqual(
+          expect.objectContaining({
+            projectId: owner,
+            threadRef: { environmentId, threadId: "running" },
+            linkedPrCount: 1,
+          }),
+        );
+      }
+      for (const [projectId, owningId] of [
+        [owner, owner],
+        [member, owner],
+        [outside, outside],
+        [solo, solo],
+      ] as const) {
+        observed.clear();
+        const focused = yield* operations.getView({ view, projectId });
+        expect(focused._tag).toBe(all._tag);
+        if (focused._tag === "kanban" && all._tag === "kanban") {
+          for (const column of [
+            "pending",
+            "running",
+            "reviewing",
+            "blocked",
+            "completed",
+          ] as const) {
+            const items = all.columns[column].items.filter((item) => item.projectId === owningId);
+            expect(focused.columns[column]).toMatchObject({ items, totalCount: items.length });
+          }
+        } else if (
+          (focused._tag === "workers" || focused._tag === "blockers") &&
+          (all._tag === "workers" || all._tag === "blockers")
+        ) {
+          const items = all.items.filter((item) => item.projectId === owningId);
+          expect(focused).toMatchObject({ items, totalCount: items.length });
+        } else if (focused._tag === "overview" && all._tag === "overview") {
+          const expected = all.projects.find((row) => row.projectId === owningId)!;
+          expect(focused.projects).toEqual([expected]);
+          expect(focused.rollup).toMatchObject({
+            projectCount: 1,
+            progress: expected.progress,
+            linkedOpenPrCount: expected.linkedOpenPrCount,
+            openDecisionCount: owningId === solo ? 0 : 1,
+          });
+        }
+        expect(observed).toEqual(
+          new Map([
+            [owner, owningId === owner],
+            [outside, owningId === outside],
+          ]),
+        );
+      }
+    }
+    boards.delete(outside);
+    expect(yield* operations.getSummary({ projectId: owner })).toMatchObject({
+      fieldCoverage: { progress: "partial" },
+      sources: expect.arrayContaining([
+        expect.objectContaining({ sourceId: "uit_lead_boards", coverage: "partial" }),
+      ]),
+    });
+  }).pipe(Effect.provide(fixture(host)));
+});
+
+it.effect("keeps capped loads partial with unknown totals", () =>
+  Effect.gen(function* () {
+    const sql = yield* setup();
+    yield* sql`INSERT INTO projection_projects (project_id,title) VALUES ('project','Project')`;
+    const now = "1970-01-01T00:00:00.000Z";
+    yield* sql`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 8193)
+      INSERT INTO orchestration_v2_projection_threads
+        (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
+      SELECT printf('t-%d',i),'project','Thread','codex','local','default',${now},${now},'{}' FROM n
+    `;
+    const operations = yield* Operations.OperationsService;
+    const totals = {
+      progress: null,
+      linkedOpenPrCount: null,
+      linkedPrChecksSummary: null,
+      openDecisionCount: null,
+      deliveryIssueCount: null,
+    };
+    expect(yield* operations.getSummary({})).toMatchObject({
+      rollup: totals,
+      projects: [totals],
+      fieldCoverage: { progress: "partial" },
+    });
+    const kanban = yield* operations.getView({ view: "kanban" });
+    expect(kanban).toMatchObject({
+      _tag: "kanban",
+      columns: { pending: { totalCount: null, truncated: true } },
+    });
   }).pipe(Effect.provide(fixture())),
 );
