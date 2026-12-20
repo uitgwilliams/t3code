@@ -22,7 +22,13 @@ export const unknownTotals: Totals = {
   deliveryIssueCount: null,
 };
 
-export function overviewTotals(data: Data, board: Board, decisions: Decisions, claims: Claims) {
+export function overviewTotals(
+  data: Data,
+  board: Board,
+  decisions: Decisions,
+  claims: Claims,
+  boardsCovered: (projectId?: ProjectId) => boolean,
+) {
   const projectsByThread = new Map(data.threads.map((t) => [t.threadId, t.owningProjectId]));
   const snapshots = new Map<string, Snapshot>();
   const linksByProject = new Map<ProjectId, Map<string, Snapshot>>();
@@ -63,6 +69,7 @@ export function overviewTotals(data: Data, board: Board, decisions: Decisions, c
     for (const row of rows) counts.set(row.projectId, (counts.get(row.projectId) ?? 0) + 1);
   }
   const relayComplete = data.relayCandidatesComplete && decisions.relayCoverageComplete;
+  const workBoardsCovered = boardsCovered();
   return (projectId?: ProjectId): Totals => {
     if (data.coverage === "partial") return unknownTotals;
     const links = new Map(projectId === undefined ? undefined : linksByProject.get(projectId));
@@ -71,7 +78,8 @@ export function overviewTotals(data: Data, board: Board, decisions: Decisions, c
     const checks = { passing: 0, failing: 0, pending: 0, unknown: 0 };
     let linkedOpenPrCount = 0;
     let missingSnapshot =
-      projectId === undefined ? unknownPrProjects.size > 0 : unknownPrProjects.has(projectId);
+      !boardsCovered(projectId) ||
+      (projectId === undefined ? unknownPrProjects.size > 0 : unknownPrProjects.has(projectId));
     for (const snapshot of links.values()) {
       if (!snapshot) missingSnapshot = true;
       else if (snapshot.state === "open") {
@@ -80,8 +88,9 @@ export function overviewTotals(data: Data, board: Board, decisions: Decisions, c
       }
     }
     return {
-      progress:
-        projectId === undefined
+      progress: !workBoardsCovered
+        ? null
+        : projectId === undefined
           ? {
               pending: board.page("pending", 0, 0).totalCount,
               running: board.page("running", 0, 0).totalCount,

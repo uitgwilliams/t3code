@@ -1,4 +1,4 @@
-import type { OrchestrationV2DomainEvent, ProjectId } from "@t3tools/contracts";
+import type { EnvironmentId, OrchestrationV2DomainEvent, ProjectId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -16,6 +16,7 @@ import * as Stream from "effect/Stream";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
+import * as OperationsSources from "./OperationsSources.ts";
 
 type TimerHint = {
   readonly focus: ProjectId | undefined;
@@ -107,18 +108,36 @@ export class OperationsRefreshHub extends Context.Service<
   }
 >()("t3/operations/OperationsRefreshHub") {}
 
+type RegistryResult = Effect.Success<
+  ReturnType<OperationsSources.OperationsSources["Service"]["projects"]>
+>;
+
+function registrySignature(reg: RegistryResult): string {
+  if (reg.kind !== "registered") return reg.kind === "failure" ? `failure:${reg.code}` : reg.kind;
+  const projects = [...reg.projects.values()]
+    .map((p) => [p.projectId, p.shortName] as const)
+    .toSorted((a, b) => a[0].localeCompare(b[0]));
+  const members = [...reg.members.entries()]
+    .map(([member, owner]) => [member, owner.projectId] as const)
+    .toSorted((a, b) => a[0].localeCompare(b[0]));
+  return JSON.stringify([projects, members]);
+}
+
 const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
   openEvents: Effect.Effect<Stream.Stream<OrchestrationV2DomainEvent, EStream>, EOpen>,
 ) {
   const hubScope = yield* Scope.Scope;
   const sql = yield* SqlClient.SqlClient;
   const environment = yield* ServerEnvironment.ServerEnvironment;
+  const host = yield* OperationsSources.OperationsSources;
   const monoMs = Effect.map(Clock.monotonicTimeNanos, (ns) => Number(ns / 1_000_000n));
 
   let revision = Math.max(0, Math.floor(yield* Clock.currentTimeMillis));
   const subscribers = new Set<Subscriber>();
   const timerHints = new Map<string, TimerHint>();
+  const boardRetryAt = new Map<ProjectId, number>();
   const hubWake = yield* Queue.sliding<void>(1);
+  const boardWake = yield* Queue.sliding<void>(1);
   const lifecycle = Semaphore.makeUnsafe(1);
   let activeScope: Scope.Closeable | null = null;
   let dirty: { first: number; last: number } | null = null;
@@ -223,6 +242,90 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
     }
   });
 
+  const runBoardLoop = Effect.fn("OperationsRefreshHub.runBoardLoop")(function* (
+    envId: EnvironmentId,
+    scope: Scope.Scope,
+  ) {
+    let lastSig: string | null = null;
+    let listeningBoards = false;
+    let trackedProjects: ReadonlySet<ProjectId> | null = null;
+    const sweepPace = () => ([...subscribers].some((s) => s.projectId) ? 60_000 : 180_000);
+    while (true) {
+      const pass = yield* Effect.exit(
+        Effect.gen(function* () {
+          const reg = yield* host.projects();
+          const sig = registrySignature(reg);
+          if (lastSig === null || sig !== lastSig) {
+            lastSig = sig;
+            yield* markDirty();
+          }
+          if (reg.kind === "not_configured") {
+            trackedProjects = new Set();
+            boardRetryAt.clear();
+            if (host.pruneBoards) yield* host.pruneBoards(envId, trackedProjects);
+            return "stop" as const;
+          }
+          if (!listeningBoards && host.boardUpdates) {
+            listeningBoards = true;
+            yield* Effect.forkIn(
+              Stream.runForEach(host.boardUpdates, (u) => {
+                Queue.offerUnsafe(boardWake, undefined);
+                if (trackedProjects && !trackedProjects.has(u.projectId)) return Effect.void;
+                boardRetryAt.set(u.projectId, u.retryAt);
+                return u.changed ? markDirty() : Effect.void;
+              }).pipe(Effect.ignore),
+              scope,
+              { startImmediately: true },
+            );
+          }
+          const now = yield* Clock.currentTimeMillis;
+          let nextWakeAt = Number.POSITIVE_INFINITY;
+          if (reg.kind === "registered") {
+            const tracked = OperationsSources.trackedBoardProjects(reg.projects);
+            trackedProjects = new Set(tracked);
+            for (const id of boardRetryAt.keys())
+              if (!trackedProjects.has(id)) boardRetryAt.delete(id);
+            if (host.pruneBoards) yield* host.pruneBoards(envId, trackedProjects);
+            const focused = new Set<ProjectId>();
+            for (const s of subscribers)
+              if (s.projectId) focused.add(reg.members.get(s.projectId)?.projectId ?? s.projectId);
+            for (const projectId of tracked) {
+              const isFocused = focused.has(projectId);
+              const interval = isFocused ? 60_000 : 180_000;
+              const obs = yield* host.observeBoard(envId, projectId, isFocused, {
+                background: true,
+              });
+              if (obs?.kind === "not_configured") continue;
+              const due =
+                obs?.kind === "current"
+                  ? Date.parse(obs.lastSuccessAt) + interval
+                  : obs && !(obs.kind === "stale" && obs.code === "refresh_pending")
+                    ? Math.max(boardRetryAt.get(projectId) ?? 0, now + 30_000)
+                    : now + interval;
+              if (due < nextWakeAt) nextWakeAt = due;
+            }
+          } else {
+            nextWakeAt = now + sweepPace();
+          }
+          const target = Number.isFinite(nextWakeAt) ? nextWakeAt : now + 60_000;
+          return Math.min(180_000, Math.max(1_000, target - (yield* Clock.currentTimeMillis)));
+        }),
+      );
+      let wait: number;
+      if (Exit.isFailure(pass)) {
+        if (Cause.hasInterruptsOnly(pass.cause)) return;
+        yield* Effect.logWarning("OperationsRefreshHub board sweep failed", {
+          reason: "board_sweep_failed",
+        });
+        wait = sweepPace();
+      } else {
+        if (pass.value === "stop") return;
+        wait = pass.value;
+      }
+      yield* Effect.raceFirst(Effect.sleep(Duration.millis(wait)), Queue.take(boardWake));
+    }
+  });
+
   const register = Effect.fn("OperationsRefreshHub.registerSubscriber")(function* (input: {
     readonly projectId?: ProjectId;
     readonly window?: "24h" | "7d";
@@ -240,10 +343,12 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
           if (subscribers.size > 1) {
             const now = yield* Clock.currentTimeMillis;
             bumpRevision(now);
+            Queue.offerUnsafe(boardWake, undefined);
             syncTimer(now);
             return sub;
           }
           yield* Queue.clear(hubWake);
+          yield* Queue.clear(boardWake);
           bumpRevision(yield* Clock.currentTimeMillis);
           const scope = (createdScope = activeScope = yield* Scope.fork(hubScope));
           const envId = yield* environment.getEnvironmentId;
@@ -272,6 +377,7 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
               );
             }),
           );
+          yield* fork(runBoardLoop(envId, scope));
           return sub;
         }).pipe(
           Effect.onError(() =>
@@ -280,6 +386,7 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
               if (!createdScope) return Effect.void;
               activeScope = dirty = timer = null;
               timerHints.clear();
+              boardRetryAt.clear();
               return Scope.close(createdScope, Exit.void);
             }),
           ),
@@ -298,13 +405,16 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
           for (const [k, h] of timerHints) {
             if (!pruneHint(h)) timerHints.delete(k);
           }
+          Queue.offerUnsafe(boardWake, undefined);
           syncTimer(yield* Clock.currentTimeMillis);
           return;
         }
         const scope = activeScope;
         activeScope = dirty = timer = null;
         timerHints.clear();
+        boardRetryAt.clear();
         if (scope) yield* Scope.close(scope, Exit.void);
+        if (host.cancelBackgroundRefreshes) yield* host.cancelBackgroundRefreshes;
       }),
     );
   });
