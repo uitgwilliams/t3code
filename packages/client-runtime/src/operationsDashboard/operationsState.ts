@@ -171,7 +171,7 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
     return Atom.family((identity: Identity) => {
       const transportAtom = Atom.make((get) => {
         const current = get(binding);
-        return current.identity === identity ? current.transport : null;
+        return current.identity?.fingerprint === identity.fingerprint ? current.transport : null;
       });
       type Observation = { readonly transport: T; readonly value: number };
       const revision = Atom.make<Observation | null>(null).pipe(Atom.setIdleTTL(0));
