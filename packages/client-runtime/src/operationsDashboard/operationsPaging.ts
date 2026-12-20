@@ -116,6 +116,7 @@ export const readOperationsPages = Effect.fn("Operations.readPages")(function* <
     let mismatch = first._tag === "cursorMismatch";
     if (first._tag === "kanbanColumn" || (isLoad && first._tag === "unavailable"))
       return yield* new OperationsReadError({ reason: "page_unavailable" });
+    if (first._tag === "unavailable") return { data: first, counts: loaded };
     if (first._tag !== "cursorMismatch") {
       let data = more ? first : firstPage(first);
       const counts = more ? new Map(loaded) : new Map<OperationsList, number>();

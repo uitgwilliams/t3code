@@ -14,6 +14,7 @@ import {
   type ServerConfig,
   WS_METHODS,
 } from "@t3tools/contracts";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -108,7 +109,7 @@ const helloEvent = (revision: number): OperationsStreamEvent => ({
 });
 
 const setup = (
-  helloRevision: (transport: object) => number = () => 1,
+  helloRevision: (transport: object) => number | null = () => 1,
   live?: {
     readonly view?: (input: OperationsViewInput) => Effect.Effect<OperationsViewResult>;
     readonly summary?: () => Effect.Effect<OperationsSummary>;
@@ -134,13 +135,14 @@ const setup = (
           return yield* Deferred.await(reply);
         }),
     );
-    const hello = vi.fn((_target: unknown, connection: object) =>
-      Stream.make(helloEvent(helloRevision(connection))).pipe(
+    const hello = vi.fn((_target: unknown, connection: object) => {
+      const revision = helloRevision(connection);
+      return (revision === null ? Stream.empty : Stream.make(helloEvent(revision))).pipe(
         Stream.concat(
           live?.subscribe?.(connection) ?? (live ? Stream.fromQueue(events) : Stream.empty),
         ),
-      ),
-    );
+      );
+    });
     const clock = yield* Clock.Clock;
     const queries = makeOperationsQueries(Atom.runtime(Layer.succeed(Clock.Clock, clock)), {
       access,
@@ -398,7 +400,7 @@ it.effect.each([
           revision: 0,
           sources: [],
           viewCounts: { overview: null },
-        }),
+        }).pipe(Stream.concat(Stream.never)),
       );
       const transport = {
         initialConfig: Effect.succeed(config),
@@ -599,11 +601,13 @@ it.effect.each([
       expect(second.cursor).toBe("fresh");
       expect(pageIds(registry.get(atom).data)).toEqual(["a", "b"]);
       yield* Queue.offer(events, { _tag: "update", revision: 3 });
+      yield* TestClock.adjust(0);
       yield* Deferred.succeed(second.reply, workerPage(["d"], null, { revision: secondRevision }));
       yield* TestClock.adjust(0);
       expect(pageIds(registry.get(atom).data)).toEqual(["c", "d"]);
       expect(registry.get(atom).data).toMatchObject({ revision: 2, sources, truncated: false });
       yield* TestClock.adjust("10 seconds");
+      expect(read).toHaveBeenCalledTimes(5);
       expect((yield* request).cursor).toBeUndefined();
     }),
 );
@@ -669,72 +673,78 @@ it.effect.each([false, true])("restarts a cursor mismatch once (second mismatch:
   }),
 );
 
-it.effect("retries a failed subscription at ten seconds and refreshes from the new hello", () =>
-  Effect.gen(function* () {
-    const failures = yield* Queue.unbounded<OperationsStreamEvent, string>();
-    let revision = 1;
-    const { hello, read, replies, waitFor, stopInitial, registry, queries } = yield* setup(
-      () => revision,
-      {
-        subscribe: () => Stream.fromQueue(failures),
-        summary: () => Effect.succeed(summary(revision)),
-      },
-    );
-    const stopSummary = registry.mount(queries.operationsSummary({ environmentId, input: {} }));
-    const initial = workers(1, 1);
-    yield* Deferred.succeed(yield* replies, initial);
-    yield* waitFor(initial);
-    expect(hello).toHaveBeenCalledTimes(1);
-    yield* Queue.fail(failures, "stream failed");
-    yield* TestClock.adjust(0);
-    revision = 2;
-    yield* TestClock.adjust("9 seconds");
-    expect(hello).toHaveBeenCalledTimes(1);
-    expect(read).toHaveBeenCalledTimes(1);
-    yield* TestClock.adjust("1 second");
-    expect(hello).toHaveBeenCalledTimes(2);
-    const fresh = workers(1, 2);
-    yield* Deferred.succeed(yield* replies, fresh);
-    yield* waitFor(fresh);
-    expect(hello).toHaveBeenCalledTimes(2);
-    stopInitial();
-    stopSummary();
-    yield* TestClock.adjust("30 seconds");
-    expect(hello).toHaveBeenCalledTimes(2);
-    expect(read).toHaveBeenCalledTimes(2);
-  }),
+it.effect.each([Cause.fail("stream failed"), Cause.die("stream defect")])(
+  "retries a failed subscription at ten seconds and refreshes from the new hello (%s)",
+  (cause) =>
+    Effect.gen(function* () {
+      const failures = yield* Queue.unbounded<OperationsStreamEvent, string>();
+      let revision = 1;
+      const { hello, read, replies, waitFor, stopInitial, registry, queries } = yield* setup(
+        () => revision,
+        {
+          subscribe: () => Stream.fromQueue(failures),
+          summary: () => Effect.succeed(summary(revision)),
+        },
+      );
+      const stopSummary = registry.mount(queries.operationsSummary({ environmentId, input: {} }));
+      const initial = workers(1, 1);
+      yield* Deferred.succeed(yield* replies, initial);
+      yield* waitFor(initial);
+      expect(hello).toHaveBeenCalledTimes(1);
+      yield* Queue.failCause(failures, cause);
+      yield* TestClock.adjust(0);
+      revision = 2;
+      yield* TestClock.adjust("9 seconds");
+      expect(hello).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalledTimes(1);
+      yield* TestClock.adjust("1 second");
+      expect(hello).toHaveBeenCalledTimes(2);
+      const fresh = workers(1, 2);
+      yield* Deferred.succeed(yield* replies, fresh);
+      yield* waitFor(fresh);
+      expect(hello).toHaveBeenCalledTimes(2);
+      stopInitial();
+      stopSummary();
+      yield* TestClock.adjust("30 seconds");
+      expect(hello).toHaveBeenCalledTimes(2);
+      expect(read).toHaveBeenCalledTimes(2);
+    }),
 );
 
-it.effect("uses stream updates, not revisions observed by sibling reads, to trigger queries", () =>
-  Effect.gen(function* () {
-    let rev = 1;
-    const readSummary = vi.fn(() => Effect.succeed(summary(rev)));
-    const { atom, events, hello, read, replies, waitFor, registry, queries } = yield* setup(
-      () => 1,
-      { summary: readSummary },
-    );
-    const summaryAtom = queries.operationsSummary({ environmentId, input: {} });
-    registry.mount(summaryAtom);
-    const initial = workers(1, 1);
-    yield* Deferred.succeed(yield* replies, initial);
-    yield* waitFor(initial);
-    rev = 2;
-    registry.refresh(summaryAtom);
-    yield* TestClock.adjust("10 seconds");
-    expect(read).toHaveBeenCalledTimes(1);
-    rev = 3;
-    yield* Queue.offer(events, { _tag: "update", revision: rev });
-    yield* TestClock.adjust(0);
-    expect(read).toHaveBeenCalledTimes(2);
-    const fresh = workers(1, 3);
-    yield* Deferred.succeed(yield* replies, fresh);
-    yield* waitFor(fresh);
-    yield* TestClock.adjust("30 seconds");
-    expect(read).toHaveBeenCalledTimes(2);
-    expect(readSummary).toHaveBeenCalledTimes(3);
-    expect(hello).toHaveBeenCalledTimes(1);
-    expect(registry.get(atom).data).toBe(fresh);
-  }),
+it.effect.each(["hello", "update"] as const)(
+  "uses a stream %s below a sibling reply's revision to refresh a lagging query",
+  (kind) =>
+    Effect.gen(function* () {
+      let rev = 1;
+      const readSummary = vi.fn(() => Effect.succeed(summary(rev)));
+      const { atom, events, hello, read, replies, waitFor, registry, queries } = yield* setup(
+        () => 1,
+        { summary: readSummary },
+      );
+      const summaryAtom = queries.operationsSummary({ environmentId, input: {} });
+      registry.mount(summaryAtom);
+      const initial = workers(1, 1);
+      yield* Deferred.succeed(yield* replies, initial);
+      yield* waitFor(initial);
+      rev = 6;
+      registry.refresh(summaryAtom);
+      yield* TestClock.adjust("10 seconds");
+      expect(read).toHaveBeenCalledTimes(1);
+      yield* Queue.offer(
+        events,
+        kind === "hello" ? helloEvent(5) : { _tag: "update", revision: 5 },
+      );
+      yield* TestClock.adjust(0);
+      expect(read).toHaveBeenCalledTimes(2);
+      const fresh = workers(1, 6);
+      yield* Deferred.succeed(yield* replies, fresh);
+      yield* waitFor(fresh);
+      yield* TestClock.adjust("30 seconds");
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(readSummary).toHaveBeenCalledTimes(2);
+      expect(hello).toHaveBeenCalledTimes(1);
+      expect(registry.get(atom).data).toBe(fresh);
+    }),
 );
 
 const encodedSize = (reply: unknown) => new TextEncoder().encode(JSON.stringify(reply)).byteLength;
@@ -838,7 +848,7 @@ it.effect("charges all replies in a failed refresh chain as UTF-8 before refresh
     yield* TestClock.adjust(0);
     registry.refresh(atom);
     const large = 94 * 1024;
-    const first = sizedReply(workerPage(["c"], "fresh"), large);
+    const first = sizedReply(workerPage(["c"], "fresh"), large + 1);
     const failure = sizedReply(
       {
         _tag: "unavailable",
@@ -849,14 +859,19 @@ it.effect("charges all replies in a failed refresh chain as UTF-8 before refresh
       } as const,
       large,
     );
-    expect([encodedSize(first), encodedSize(failure)]).toEqual([large, large]);
+    expect([encodedSize(first), encodedSize(failure)]).toEqual([large + 1, large]);
     yield* Deferred.succeed(yield* replies, first);
     yield* Deferred.succeed(yield* replies, failure);
     yield* Queue.offer(events, { _tag: "update", revision: 2 });
-    yield* TestClock.adjust("58 seconds");
+    yield* TestClock.adjust(0);
+    const timers = yield* TestClock.testClockWith((clock) =>
+      Effect.sync(() => clock.stateUnsafe().sleeps.map(([deadline]) => deadline)),
+    );
+    expect(timers).toContain(58_751);
+    yield* TestClock.adjust(58_750);
     expect(read).toHaveBeenCalledTimes(4);
     expect(pageIds(registry.get(atom).data)).toEqual(["a", "b"]);
-    yield* TestClock.adjust("1 second");
+    yield* TestClock.adjust(1);
     expect(read).toHaveBeenCalledTimes(5);
     expect((yield* request).cursor).toBeUndefined();
   }),
@@ -973,5 +988,88 @@ it.effect("merges Blockers by id even when two blockers point to the same thread
       truncated: false,
     });
     expect(operationsHasMore(registry.get(atom).data, "blockers")).toBe(false);
+  }),
+);
+
+it.effect("shows hello on an open stream and clears it when the transport changes", () =>
+  Effect.gen(function* () {
+    const nextTransport = {};
+    const { access, events, registry, queries, replies } = yield* setup(
+      (connection) => (connection === nextTransport ? null : 1),
+      {},
+    );
+    const atom = queries.operationsHello({ environmentId, input: {} });
+    registry.mount(atom);
+    yield* Deferred.succeed(yield* replies, workers(1, 1));
+    yield* TestClock.adjust(0);
+    expect(registry.get(atom)).toEqual(helloEvent(1));
+    registry.set(access(environmentId), ready(auth(), nextTransport));
+    yield* TestClock.adjust(0);
+    expect(registry.get(atom)).toBeNull();
+    yield* Queue.offer(events, helloEvent(2));
+    yield* TestClock.adjust(0);
+    expect(registry.get(atom)).toEqual(helloEvent(2));
+  }),
+);
+
+it.effect.each(["first load", "refresh"] as const)(
+  "publishes a reply after a newer update during %s",
+  (mode) =>
+    Effect.gen(function* () {
+      const { atom, events, read, registry, replies, waitFor } = yield* setup(() => 1, {});
+      if (mode === "refresh") {
+        const initial = workers(1, 1);
+        yield* Deferred.succeed(yield* replies, initial);
+        yield* waitFor(initial);
+        registry.refresh(atom);
+      }
+      const request = yield* replies;
+      yield* Queue.offer(events, { _tag: "update", revision: 3 });
+      yield* TestClock.adjust(0);
+      const received = workers(2, 2);
+      yield* Deferred.succeed(request, received);
+      yield* TestClock.adjust(0);
+      expect(registry.get(atom).data).toBe(received);
+      const count = mode === "refresh" ? 2 : 1;
+      yield* TestClock.adjust("9 seconds");
+      expect(read).toHaveBeenCalledTimes(count);
+      yield* TestClock.adjust("1 second");
+      expect(read).toHaveBeenCalledTimes(count + 1);
+      const fresh = workers(3, 3);
+      yield* Deferred.succeed(yield* replies, fresh);
+      yield* waitFor(fresh);
+      yield* TestClock.adjust("30 seconds");
+      expect(read).toHaveBeenCalledTimes(count + 1);
+    }),
+);
+
+it.effect("restores the loaded page depth after an unavailable refresh", () =>
+  Effect.gen(function* () {
+    const { atom, registry, replies, request, read, waitFor } = yield* setup();
+    const initial = workerPage(["a"], "first");
+    yield* Deferred.succeed(yield* replies, initial);
+    yield* waitFor(initial);
+    registry.set(atom, "workers");
+    yield* Deferred.succeed(yield* replies, workerPage(["b"], null));
+    yield* TestClock.adjust(0);
+    registry.refresh(atom);
+    const unavailable = {
+      _tag: "unavailable",
+      view: "workers",
+      reason: "source_unavailable",
+      revision: 2,
+      sources: [],
+    } as const;
+    yield* Deferred.succeed(yield* replies, unavailable);
+    yield* waitFor(unavailable);
+    registry.refresh(atom);
+    yield* Deferred.succeed(yield* replies, workerPage(["c"], "recovered", { revision: 3 }));
+    yield* TestClock.adjust(0);
+    expect(read).toHaveBeenCalledTimes(5);
+    const next = yield* request;
+    expect(next.cursor).toBe("recovered");
+    yield* Deferred.succeed(next.reply, workerPage(["d"], null, { revision: 3 }));
+    yield* TestClock.adjust(0);
+    expect(pageIds(registry.get(atom).data)).toEqual(["c", "d"]);
   }),
 );

@@ -191,21 +191,23 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
                   ),
                 ),
               ).pipe(
+                // A subscription RPC can defect without closing its transport.
+                Stream.catchCause((cause) => Stream.fail(cause)),
                 Stream.retry(Schedule.spaced(AUTOMATIC_INTERVAL_MS)),
                 Stream.filter(
                   (event): event is Extract<OperationsStreamEvent, { _tag: "hello" }> => {
-                    const floor = get.once(revision);
-                    if (
-                      get.once(transportAtom) !== transport ||
-                      (floor?.transport === transport && event.revision < floor.value)
-                    )
-                      return false;
+                    if (get.once(transportAtom) !== transport) return false;
                     const observation = { transport, value: event.revision };
-                    get.set(revision, observation);
+                    const floor = get.once(revision);
+                    const acceptedHello =
+                      event._tag === "hello" &&
+                      (floor?.transport !== transport || event.revision >= floor.value);
+                    if (acceptedHello) get.set(revision, observation);
                     get.set(notice, observation);
-                    return event._tag === "hello";
+                    return acceptedHello;
                   },
                 ),
+                Stream.map((event) => ({ transport, event })),
               );
         })
         .pipe(Atom.setIdleTTL(0));
@@ -367,7 +369,7 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
                 cancel = undefined;
                 nextAutomatic = Math.max(
                   nextAutomatic,
-                  start + Math.max(AUTOMATIC_INTERVAL_MS, (bytes * 60_000) / budget),
+                  start + Math.max(AUTOMATIC_INTERVAL_MS, Math.ceil((bytes * 60_000) / budget)),
                 );
                 if (!active) return;
                 if (
@@ -485,7 +487,9 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
       const current = get(bindings(target.environmentId));
       if (current.identity === null || current.transport === null) return null;
       const hello = get(scopeForIdentity(current.identity).hello);
-      return hello.waiting || hello._tag !== "Success" ? null : hello.value;
+      return hello._tag === "Success" && hello.value.transport === current.transport
+        ? hello.value.event
+        : null;
     }).pipe(Atom.setIdleTTL(0));
   });
 
