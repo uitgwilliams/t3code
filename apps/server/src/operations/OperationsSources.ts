@@ -268,6 +268,23 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
   });
   const refreshing = new Map<string, Fiber.Fiber<BoardResult>>();
   const cancelling = new Set<Fiber.Fiber<BoardResult>>();
+  const isFresh = (lastSuccessAt: string, focused: boolean, now: number) =>
+    now - Date.parse(lastSuccessAt) < (focused ? 60_000 : 180_000);
+  const peekBoard = (
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    focused: boolean,
+    now: number,
+  ) => {
+    const key = boardKey(environmentId, projectId);
+    const previous = cache.get(key)?.result;
+    return previous?.kind === "current" &&
+      !jobs.has(key) &&
+      !refreshing.has(key) &&
+      isFresh(previous.lastSuccessAt, focused, now)
+      ? previous
+      : null;
+  };
   const observeBoard = Effect.fn("OperationsSources.observeBoard")(function* (
     environmentId: EnvironmentId,
     projectId: ProjectId,
@@ -280,10 +297,7 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
     const cached = cache.get(key);
     if (cached && now < cached.retryAt) return cached.result;
     const previous = cached?.result;
-    if (
-      previous?.kind === "current" &&
-      now - Date.parse(previous.lastSuccessAt) < (focused ? 60_000 : 180_000)
-    )
+    if (previous?.kind === "current" && isFresh(previous.lastSuccessAt, focused, now))
       return previous;
 
     if (!refreshing.has(key)) {
@@ -363,6 +377,7 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
     });
   return Object.assign(readBoard, {
     observeBoard,
+    peekBoard,
     boardUpdates,
     cancelBackgroundRefreshes,
     pruneBoards,
@@ -384,6 +399,12 @@ export class OperationsSources extends Context.Service<
       focused: boolean,
       options?: { readonly background?: boolean },
     ) => Effect.Effect<BoardResult | null>;
+    readonly peekBoard?: (
+      environmentId: EnvironmentId,
+      projectId: ProjectId,
+      focused: boolean,
+      now: number,
+    ) => BoardResult | null;
     readonly boardUpdates?: Stream.Stream<BoardUpdate>;
     readonly cancelBackgroundRefreshes?: Effect.Effect<void>;
     readonly pruneBoards?: (
@@ -428,6 +449,7 @@ export const layer = (config: Omit<UitLeadConfig, "enabled">) =>
       return OperationsSources.of({
         projects: source.projects,
         observeBoard: schedule.observeBoard,
+        peekBoard: schedule.peekBoard,
         readBoard,
         boardUpdates: schedule.boardUpdates,
         cancelBackgroundRefreshes: schedule.cancelBackgroundRefreshes,

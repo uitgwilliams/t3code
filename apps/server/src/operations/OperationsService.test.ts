@@ -14,6 +14,9 @@ import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
+import * as Queue from "effect/Queue";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Schema from "effect/Schema";
@@ -24,16 +27,26 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as OperationsRefreshHub from "./OperationsRefreshHub.ts";
 import * as Operations from "./OperationsService.ts";
 import { capabilities } from "./capabilities.ts";
-import { fitViewRows, rowPosition, viewPage } from "./viewBudget.ts";
+import { blockerPosition } from "./projections/blockersProjection.ts";
+import {
+  comparePosition,
+  fitViewRows,
+  rowPosition,
+  viewPage,
+  viewRequestHash,
+} from "./viewBudget.ts";
 
 const encodeSummary = Schema.encodeSync(OperationsSummary);
 const encodeView = Schema.encodeSync(OperationsViewResult);
 const encodeStreamEvent = Schema.encodeSync(OperationsStreamEvent);
 
 const environmentId = EnvironmentId.make("test-env");
-const fixture = (host = Sources.layerDisabled) =>
+const fixture = (
+  host = Sources.layerDisabled,
+  hub = OperationsRefreshHub.layerWithEvents(Stream.never),
+) =>
   Operations.layer.pipe(
-    Layer.provide(OperationsRefreshHub.layerWithEvents(Stream.never)),
+    Layer.provide(hub),
     Layer.provide(host),
     Layer.provide(
       Layer.succeed(ServerEnvironment.ServerEnvironment, {
@@ -116,6 +129,116 @@ it.effect("serves bounded UTF-8 Overview and summary pages and one hello", () =>
       });
     }
   }).pipe(Effect.provide(fixture())),
+);
+
+it.effect("shares four views after an update and expires an unconfigured host read", () => {
+  let loads = 0;
+  let hints = 0;
+  const hub = Layer.effect(
+    OperationsRefreshHub.OperationsRefreshHub,
+    Effect.map(OperationsRefreshHub.OperationsRefreshHub, (service) => ({
+      ...service,
+      observeTimerHint: (hint: Parameters<typeof service.observeTimerHint>[0]) =>
+        Effect.sync(() => void hints++).pipe(Effect.andThen(service.observeTimerHint(hint))),
+    })),
+  ).pipe(Layer.provide(OperationsRefreshHub.layerWithEvents(Stream.never)));
+  const tracer = Tracer.make({
+    span: (options) => {
+      if (options.name === "OperationsLoader.load") loads++;
+      return new Tracer.NativeSpan(options);
+    },
+  });
+  return Effect.gen(function* () {
+    yield* setup();
+    const operations = yield* Operations.OperationsService;
+    const subScope = yield* Scope.make();
+    const first = yield* operations
+      .subscribe({ updates: true })
+      .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+    yield* Queue.take(first);
+    const second = yield* operations
+      .subscribe({ updates: true })
+      .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+    yield* Queue.take(second);
+    yield* TestClock.adjust("2 seconds");
+    expect(yield* Queue.take(first)).toMatchObject({ _tag: "update" });
+    expect(yield* Queue.take(second)).toMatchObject({ _tag: "update" });
+
+    loads = 0;
+    hints = 0;
+    for (let viewer = 0; viewer < 2; viewer++) {
+      for (const view of capabilities.views) {
+        expect(yield* operations.getView({ view })).toMatchObject({ _tag: view });
+      }
+    }
+    expect(loads).toBe(1);
+    expect(hints).toBe(8);
+    yield* TestClock.adjust("10 seconds");
+    yield* operations.getSummary({});
+    expect(loads).toBe(2);
+    yield* Scope.close(subScope, Exit.void);
+    yield* operations.getSummary({});
+    yield* operations.getSummary({});
+    expect(loads).toBe(4);
+  }).pipe(Effect.provide(fixture(Sources.layerDisabled, hub)), Effect.withTracer(tracer));
+});
+
+it.effect("drops finished Workers after two hours for a viewer on another window", () =>
+  Effect.gen(function* () {
+    const sql = yield* setup();
+    const last = "2026-12-19T12:00:00.000Z";
+    yield* TestClock.setTime(Date.parse(last) + 2 * 60 * 60 * 1_000 - 3_000);
+    const operations = yield* Operations.OperationsService;
+    const frames = yield* operations
+      .subscribe({ updates: true, window: "7d" })
+      .pipe(Stream.toQueue({ capacity: "unbounded" }));
+    yield* Queue.take(frames);
+    yield* TestClock.adjust("2 seconds");
+    yield* Queue.take(frames);
+    yield* sql`INSERT INTO orchestration_v2_projection_threads
+      (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+      VALUES ('worker', 'project', 'Worker', 'codex', 'local', 'default', ${last}, ${last}, '{}')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_runs
+      (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+      VALUES ('run', 'worker', 1, 'codex', 'completed', ${last}, ${last}, '{}')`;
+    yield* operations.getView({ view: "workers", window: "24h" });
+    yield* TestClock.adjust("1 second");
+    expect(yield* operations.getView({ view: "workers", window: "24h" })).toMatchObject({
+      totalCount: 1,
+    });
+    yield* TestClock.adjust("1 millis");
+    expect(Queue.sizeUnsafe(frames)).toBe(1);
+    expect(yield* operations.getView({ view: "workers", window: "24h" })).toMatchObject({
+      totalCount: 0,
+    });
+  }).pipe(Effect.scoped, Effect.provide(fixture())),
+);
+
+it.effect("expires a read at its own window boundary with a different focused subscriber", () =>
+  Effect.gen(function* () {
+    const sql = yield* setup();
+    const completed = "2026-12-19T12:00:00.000Z";
+    yield* TestClock.setTime(Date.parse(completed) + 86_400_000 - 5_000);
+    yield* sql`INSERT INTO orchestration_v2_projection_threads
+      (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+      VALUES ('done', 'outside', 'Done', 'codex', 'local', 'default', ${completed}, ${completed},
+        ${JSON.stringify({ settledOverride: "settled", settledAt: completed })})`;
+    yield* sql`INSERT INTO orchestration_v2_projection_runs
+      (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+      VALUES ('done', 'done', 1, 'codex', 'completed', ${completed}, ${completed}, '{}')`;
+    const operations = yield* Operations.OperationsService;
+    const frames = yield* operations
+      .subscribe({ projectId: ProjectId.make("other"), updates: true })
+      .pipe(Stream.toQueue({ capacity: "unbounded" }));
+    yield* Queue.take(frames);
+    yield* TestClock.adjust("2 seconds");
+    yield* Queue.take(frames);
+    expect((yield* operations.getSummary({})).rollup.progress?.doneInWindow).toBe(1);
+    yield* TestClock.adjust("3001 millis");
+    expect(Queue.sizeUnsafe(frames)).toBe(0);
+    expect((yield* operations.getSummary({})).rollup.progress?.doneInWindow).toBe(0);
+    expect((yield* operations.getSummary({ window: "7d" })).rollup.progress?.doneInWindow).toBe(1);
+  }).pipe(Effect.scoped, Effect.provide(fixture())),
 );
 
 it.effect("keeps secret text out of success, SQL failure, logs and stream output", () => {
@@ -248,6 +371,17 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
       return span;
     },
   });
+  const boardObservation = () => {
+    if (observation.board !== board) observation = { ...observation, board };
+    return observation;
+  };
+  let observation = {
+    kind: "current" as const,
+    board,
+    lastSuccessAt: now,
+    lastAttemptAt: now,
+    consecutiveFailures: 0,
+  };
   const ownerRow = { projectId: owner, shortName: "Coordinating project" };
   const host = Layer.succeed(Sources.OperationsSources, {
     projects: () =>
@@ -256,14 +390,8 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
         projects: new Map([[owner, ownerRow]]),
         members: new Map([[member, ownerRow]]),
       }),
-    observeBoard: () =>
-      Effect.succeed({
-        kind: "current",
-        board,
-        lastSuccessAt: now,
-        lastAttemptAt: now,
-        consecutiveFailures: 0,
-      }),
+    observeBoard: () => Effect.sync(boardObservation),
+    peekBoard: boardObservation,
     readBoard: () => Effect.die("The Operations service must not wait on a board read"),
   });
   return Effect.gen(function* () {
@@ -316,6 +444,23 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
         ('member-run', 'member-thread', 1, 'codex', 'completed', ${now}, ${now}, '{}')`;
     const operations = yield* Operations.OperationsService;
     const input = { projectId: owner, window: "7d" } as const;
+    const subScope = yield* Scope.make();
+    const frame = yield* operations
+      .subscribe({ ...input, updates: true })
+      .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+    yield* Queue.take(frame);
+    const readCount = () => spans.filter(({ name }) => name === "OperationsLoader.load").length;
+    const beforeAlias = readCount();
+    const alias = yield* operations.getSummary({ ...input, projectId: member });
+    expect(alias.projects.map(({ projectId }) => projectId)).toEqual([owner]);
+    expect(readCount()).toBe(beforeAlias);
+    board = { ...board, scheduleHolderMissing: true };
+    yield* operations.getSummary(input);
+    expect(readCount()).toBe(beforeAlias + 1);
+    board = decoded;
+
+    yield* Scope.close(subScope, Exit.void);
+
     const kanban = yield* operations.getView({ ...input, view: "kanban" });
     const workers = yield* operations.getView({ ...input, view: "workers" });
     const blockers = yield* operations.getView({ ...input, view: "blockers" });
@@ -343,6 +488,25 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
       _tag: "blockers",
       totalCount: 2,
       items: [{ kind: "linked_pr_checks_failed" }, { kind: "lead_health" }],
+    });
+    if (blockers._tag !== "blockers") throw new Error("expected Blockers");
+    const health = blockers.items.find(({ kind }) => kind === "lead_health")!;
+    const later = { ...health, id: "lead_health:z", observedAt: "2027-01-01T00:00:00.000Z" };
+    expect(comparePosition(blockerPosition(health), blockerPosition(later))).toBeLessThan(0);
+    expect(blockerPosition(health)).toEqual(
+      blockerPosition({ ...health, observedAt: later.observedAt }),
+    );
+    const blockerInput = { ...input, view: "blockers" } as const;
+    const legacyCursor = Buffer.from(
+      JSON.stringify({
+        v: 1,
+        requestHash: viewRequestHash(environmentId, blockerInput),
+        list: "blockers",
+        position: rowPosition(health.observedAt, health.id, 1),
+      }),
+    ).toString("base64url");
+    expect(yield* operations.getView({ ...blockerInput, cursor: legacyCursor })).toMatchObject({
+      _tag: "cursorMismatch",
     });
     expect(overview).toEqual({ _tag: "overview", ...summary });
     expect(summary).toMatchObject({
@@ -547,6 +711,8 @@ it.effect("keeps ordered Kanban columns and real totals under a multibyte view b
     );
     expect(page).toMatchObject({ items: [], totalCount: 2, truncated: true });
     expect(Buffer.byteLength(JSON.stringify(encodeView(view)))).toBeLessThan(96 * 1024);
+    yield* sql`UPDATE orchestration_v2_projection_runs
+      SET requested_at = '1970-01-01T00:00:01.000Z' WHERE run_id = 'run-queued-28'`;
     for (const viewId of ["workers", "blockers"] as const) {
       const output = yield* operations.getView({ view: viewId });
       expect(output).toMatchObject({
@@ -581,12 +747,12 @@ it.effect("keeps ordered Kanban columns and real totals under a multibyte view b
       const expected = (id: string, length: number) =>
         Array.from({ length }, (_, i) => `${id}-${String(i + 1).padStart(2, "0")}`);
       expect(current.nextCursor).toBeNull();
-      expect(ids).toEqual(
-        [
-          ...expected("failed", 130),
-          ...(viewId === "workers" ? [...expected("queued", 28), ...expected("running", 28)] : []),
-        ].sort(),
-      );
+      const expectedIds = [
+        ...expected("failed", 130),
+        ...(viewId === "workers" ? [...expected("queued", 27), ...expected("running", 28)] : []),
+      ].sort();
+      if (viewId === "workers") expectedIds.unshift("queued-28");
+      expect(ids).toEqual(expectedIds);
     }
 
     yield* sql`UPDATE orchestration_v2_projection_threads SET title = thread_id, payload_json = json_remove(payload_json, '$.branch')`;

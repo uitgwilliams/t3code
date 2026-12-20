@@ -5,8 +5,15 @@ import type { kanbanProjection } from "./kanbanProjection.ts";
 
 type Blocker = Extract<OperationsViewResult, { readonly _tag: "blockers" }>["items"][number];
 
+const leadHealthGroup = 1;
+
 export const blockerPosition = (blocker: Blocker) =>
-  rowPosition(blocker.observedAt, blocker.id, Number(blocker.id.startsWith("lead_health:")));
+  blocker.id.startsWith("lead_health:")
+    ? rowPosition("", blocker.id, leadHealthGroup)
+    : rowPosition(blocker.observedAt, blocker.id);
+
+export const isLegacyBlockerPosition = ([group, at]: ReturnType<typeof blockerPosition>) =>
+  group === leadHealthGroup && at !== Number.MIN_SAFE_INTEGER;
 
 const descriptions = {
   stale_claim: ["stale_claim", "release_stale_claim"],

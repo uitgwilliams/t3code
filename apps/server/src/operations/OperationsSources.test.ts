@@ -1,5 +1,6 @@
 import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -277,13 +278,21 @@ it.effect(
         kind: "current",
       });
 
-      yield* TestClock.adjust("61 seconds");
+      const peek = (focused: boolean) =>
+        Effect.map(Clock.currentTimeMillis, (now) =>
+          scheduler.peekBoard(environmentId, projectId, focused, now),
+        );
+      yield* TestClock.adjust("60 seconds");
+      expect(yield* peek(true)).toBeNull();
+      expect(yield* peek(false)).toMatchObject({ kind: "current" });
+      expect(yield* Queue.size(started)).toBe(0);
       expect(yield* scheduler.observeBoard(environmentId, projectId, true)).toMatchObject({
         kind: "stale",
         board: { active: false },
         code: "refresh_pending",
       });
       expect(yield* Queue.take(started)).toBe(projectId);
+      expect(yield* peek(false)).toBeNull();
       yield* Scope.close(scope, Exit.void);
       expect(yield* Queue.take(stopped)).toBe(projectId);
     }),

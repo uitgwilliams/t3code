@@ -22,10 +22,19 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { loadOperationsData } from "./OperationsLoader.ts";
 import * as OperationsRefreshHub from "./OperationsRefreshHub.ts";
+import { makeSharedReads } from "./OperationsSharedReads.ts";
 import * as OperationsSources from "./OperationsSources.ts";
 import { toKanbanBoard } from "./uitLeadSource.ts";
-import { blockerPosition, blockersProjection } from "./projections/blockersProjection.ts";
-import { workerPosition, workersProjection } from "./projections/workersProjection.ts";
+import {
+  blockerPosition,
+  blockersProjection,
+  isLegacyBlockerPosition,
+} from "./projections/blockersProjection.ts";
+import {
+  workerDropAt,
+  workerPosition,
+  workersProjection,
+} from "./projections/workersProjection.ts";
 import { pendingCardsProjection } from "./projections/pendingCardsProjection.ts";
 import { kanbanProjection } from "./projections/kanbanProjection.ts";
 import { overviewTotals, unknownTotals } from "./projections/overviewTotals.ts";
@@ -156,6 +165,12 @@ function boardFreshness(
   };
 }
 
+const readScopeKey = (
+  environmentId: EnvironmentId,
+  focus: ProjectId | undefined,
+  window: "24h" | "7d",
+) => JSON.stringify([environmentId, focus, window]);
+
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const environment = yield* ServerEnvironment.ServerEnvironment;
@@ -163,22 +178,19 @@ const make = Effect.gen(function* () {
   const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
   const selectProjects = selectOverviewProjects(sql);
 
-  const read = Effect.fn("OperationsService.read")(function* (
-    input: OperationsSummaryInput,
+  const load = Effect.fn("OperationsService.read")(function* (
     environmentId: EnvironmentId,
+    revision: number,
+    window: "24h" | "7d",
+    registry: RegistryResult,
+    focus: ProjectId | undefined,
+    owner: (id: ProjectId) => ProjectId,
   ) {
-    const revision = hub.currentRevision();
     const now = yield* Clock.currentTimeMillis;
     const attempt = DateTime.formatIso(DateTime.makeUnsafe(now));
-    const window = input.window === "7d" ? "7d" : "24h";
     const windowMs = (window === "7d" ? 7 : 1) * 86_400_000;
     const cutoff = now - windowMs;
-    const registry = yield* host.projects();
-    if (registry.kind === "failure") yield* hub.observeRegistryFailure;
     const members = new Map<ProjectId, ProjectId[]>();
-    const owner = (id: ProjectId) =>
-      registry.kind === "registered" ? (registry.members.get(id)?.projectId ?? id) : id;
-
     if (registry.kind === "registered") {
       for (const [member, project] of registry.members) {
         const id = project.projectId;
@@ -187,7 +199,6 @@ const make = Effect.gen(function* () {
         members.set(id, ids);
       }
     }
-    const focus = input.projectId === undefined ? undefined : owner(input.projectId);
     const boards = new Map<ProjectId, BoardResult>();
     if (registry.kind === "registered") {
       const tracked = new Set(OperationsSources.trackedBoardProjects(registry.projects));
@@ -243,6 +254,7 @@ const make = Effect.gen(function* () {
             decisions: new Map([[environmentId, decisions]]),
           })
         : null;
+    let timerHint: Parameters<typeof hub.observeTimerHint>[0] | null = null;
     if (data && decisions && work) {
       const bound = new Set(claims.map((c) => c.workerThreadId));
       const keep = new Set<string>([
@@ -273,13 +285,19 @@ const make = Effect.gen(function* () {
         if (Number.isFinite(at) && at >= cutoff)
           earliest = earliest === null ? at : Math.min(earliest, at);
       }
-      yield* hub.observeTimerHint({
+      let workersDrop = Infinity;
+      for (const worker of work.workers) {
+        const drop = workerDropAt(worker);
+        if (now < drop && drop < workersDrop) workersDrop = drop;
+      }
+      timerHint = {
         focus,
         ...(focus !== undefined && { memberProjectIds: members.get(focus) ?? [] }),
         window,
         expiry: decisions.nextExpiryAtMs,
         drop: earliest === null ? null : earliest + windowMs + 1,
-      });
+        workersDrop: Number.isFinite(workersDrop) ? workersDrop : null,
+      };
     }
     const sources = baseSources.map((entry): SourceFreshnessEntry => {
       const { sourceId } = entry;
@@ -317,6 +335,8 @@ const make = Effect.gen(function* () {
       owner,
       sources,
       boardResults,
+      boards,
+      timerHint,
       boardsCovered: (projectId?: ProjectId) => boardsCovered(registry, boards, projectId),
       claims,
       complete,
@@ -324,7 +344,47 @@ const make = Effect.gen(function* () {
     };
   });
 
-  type Read = Effect.Success<ReturnType<typeof read>>;
+  type Read = Effect.Success<ReturnType<typeof load>>;
+  const sharedRead = yield* makeSharedReads<Read>(
+    hub,
+    ({ timerHint }) =>
+      Math.min(
+        timerHint?.expiry ?? Infinity,
+        timerHint?.drop ?? Infinity,
+        timerHint?.workersDrop ?? Infinity,
+      ),
+    (result, now) => {
+      if (!result.data || result.registry.kind === "failure") return false;
+      for (const [id, observed] of result.boards) {
+        if (
+          observed?.kind !== "current" ||
+          host.peekBoard?.(result.environmentId, id, result.focus === id, now) !== observed
+        )
+          return false;
+      }
+      return true;
+    },
+  );
+  const read = Effect.fn("OperationsService.readShared")(function* (
+    input: OperationsSummaryInput,
+    environmentId: EnvironmentId,
+  ) {
+    const revision = hub.currentRevision();
+    const registry = yield* host.projects();
+    if (registry.kind === "failure") yield* hub.observeRegistryFailure;
+    const owner = (id: ProjectId) =>
+      registry.kind === "registered" ? (registry.members.get(id)?.projectId ?? id) : id;
+    const focus = input.projectId === undefined ? undefined : owner(input.projectId);
+    const window = input.window ?? "24h";
+    const key = readScopeKey(environmentId, focus, window);
+    const observation = load(environmentId, revision, window, registry, focus, owner);
+    const result =
+      registry.kind === "failure"
+        ? yield* observation
+        : yield* sharedRead(key, revision, observation);
+    if (result.timerHint) yield* hub.observeTimerHint(result.timerHint);
+    return result;
+  });
   const summarize = Effect.fn("OperationsService.summarize")(function* (result: Read) {
     const { revision, data, decisions, work, environmentId, focus, registry, sources } = result;
     const rows = yield* selectProjects(focus === undefined ? {} : { projectId: focus }).pipe(
@@ -427,7 +487,10 @@ const make = Effect.gen(function* () {
     const requestHash = viewRequestHash(environmentId, input);
     const cursor =
       input.cursor === undefined ? null : decodeViewCursor(input.cursor, requestHash, view);
-    if (input.cursor !== undefined && cursor === null) {
+    if (
+      input.cursor !== undefined &&
+      (cursor === null || (cursor.list === "blockers" && isLegacyBlockerPosition(cursor.position)))
+    ) {
       return {
         _tag: "cursorMismatch",
         view,

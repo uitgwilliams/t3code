@@ -71,6 +71,7 @@ const OverviewProject = Schema.Struct({
 });
 const OverviewFields = {
   projects: Schema.Array(OverviewProject),
+  // This page is not the whole list.
   truncated: Schema.Boolean,
   rollup: Schema.Struct({ projectCount: Count, ...OverviewTotals }),
   fieldCoverage: Schema.Struct({
@@ -145,6 +146,7 @@ const Page = <Item extends Schema.Top>(item: Item) =>
   Schema.Struct({
     totalCount: Count,
     nextCursor: Cursor,
+    // This page is not the whole list.
     truncated: Schema.Boolean,
     items: Schema.Array(item),
   });
@@ -209,6 +211,7 @@ export const OperationsViewResult = Schema.Union([
     column: Column,
     ...Page(KanbanCard).fields,
   }),
+  // Clients ignore sources on cursorMismatch.
   Schema.TaggedStruct("cursorMismatch", {
     ...OperationsObservation.fields,
     view: OperationsViewId,
