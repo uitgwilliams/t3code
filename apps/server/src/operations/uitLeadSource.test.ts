@@ -220,8 +220,16 @@ it.live(
         Effect.provide(runtime("0")),
       );
       const outside = yield* makeUitLeadSource({ ...config, stateDir: config.home });
+      const missingState = yield* makeUitLeadSource({
+        ...config,
+        stateDir: NodePath.join(config.home, "missing-state-dir"),
+      });
       expect(yield* disabled).toEqual({ kind: "not_configured" });
       expect(yield* outside.projects()).toEqual({ kind: "not_configured" });
+      expect(yield* missingState.projects()).toEqual({
+        kind: "failure",
+        code: "invalid_registry",
+      });
       const projects = yield* source.projects();
       expect(projects).toMatchObject({ kind: "registered" });
       if (projects.kind !== "registered") return yield* Effect.die("Missing fixture registry");

@@ -242,54 +242,80 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
   const runBoardLoop = Effect.fnUntraced(function* (envId: EnvironmentId, scope: Scope.Scope) {
     let lastSig: string | null = null;
     let listeningBoards = false;
+    let trackedProjects: ReadonlySet<ProjectId> | null = null;
+    const sweepPace = () => ([...subscribers].some((s) => s.projectId) ? 60_000 : 180_000);
     while (true) {
-      const reg = yield* host.projects();
-      const sig = registrySignature(reg);
-      if (lastSig === null && reg.kind === "not_configured") return;
-      if (lastSig !== null && sig !== lastSig) yield* markDirty();
-      lastSig = sig;
-      if (reg.kind === "not_configured") {
-        if (host.pruneBoards) yield* host.pruneBoards(envId, new Set());
-        return;
-      }
-      if (!listeningBoards && host.boardUpdates) {
-        listeningBoards = true;
-        yield* Effect.forkIn(
-          Stream.runForEach(host.boardUpdates, (u) => {
-            boardRetryAt.set(u.projectId, u.retryAt);
-            Queue.offerUnsafe(boardWake, undefined);
-            return u.changed ? markDirty() : Effect.void;
-          }).pipe(Effect.ignore),
-          scope,
-          { startImmediately: true },
-        );
-      }
-      const now = yield* Clock.currentTimeMillis;
-      let nextWakeAt = Number.POSITIVE_INFINITY;
-      if (reg.kind === "registered") {
-        const tracked = OperationsSources.trackedBoardProjects(reg.projects);
-        if (host.pruneBoards) yield* host.pruneBoards(envId, new Set(tracked));
-        const focused = new Set<ProjectId>();
-        for (const s of subscribers)
-          if (s.projectId) focused.add(reg.members.get(s.projectId)?.projectId ?? s.projectId);
-        for (const projectId of tracked) {
-          const isFocused = focused.has(projectId);
-          const interval = isFocused ? 60_000 : 180_000;
-          const obs = yield* host.observeBoard(envId, projectId, isFocused, { background: true });
-          if (obs?.kind === "not_configured") continue;
-          const due =
-            obs?.kind === "current"
-              ? Date.parse(obs.lastSuccessAt) + interval
-              : obs && !(obs.kind === "stale" && obs.code === "refresh_pending")
-                ? Math.max(boardRetryAt.get(projectId) ?? 0, now + 30_000)
-                : now + interval;
-          if (due < nextWakeAt) nextWakeAt = due;
-        }
+      const pass = yield* Effect.exit(
+        Effect.gen(function* () {
+          const reg = yield* host.projects();
+          const sig = registrySignature(reg);
+          if (lastSig === null || sig !== lastSig) {
+            lastSig = sig;
+            yield* markDirty();
+          }
+          if (reg.kind === "not_configured") {
+            trackedProjects = new Set();
+            boardRetryAt.clear();
+            if (host.pruneBoards) yield* host.pruneBoards(envId, trackedProjects);
+            return "stop" as const;
+          }
+          if (!listeningBoards && host.boardUpdates) {
+            listeningBoards = true;
+            yield* Effect.forkIn(
+              Stream.runForEach(host.boardUpdates, (u) => {
+                if (trackedProjects && !trackedProjects.has(u.projectId)) return Effect.void;
+                boardRetryAt.set(u.projectId, u.retryAt);
+                Queue.offerUnsafe(boardWake, undefined);
+                return u.changed ? markDirty() : Effect.void;
+              }).pipe(Effect.ignore),
+              scope,
+              { startImmediately: true },
+            );
+          }
+          const now = yield* Clock.currentTimeMillis;
+          let nextWakeAt = Number.POSITIVE_INFINITY;
+          if (reg.kind === "registered") {
+            const tracked = OperationsSources.trackedBoardProjects(reg.projects);
+            trackedProjects = new Set(tracked);
+            for (const id of boardRetryAt.keys())
+              if (!trackedProjects.has(id)) boardRetryAt.delete(id);
+            if (host.pruneBoards) yield* host.pruneBoards(envId, trackedProjects);
+            const focused = new Set<ProjectId>();
+            for (const s of subscribers)
+              if (s.projectId) focused.add(reg.members.get(s.projectId)?.projectId ?? s.projectId);
+            for (const projectId of tracked) {
+              const isFocused = focused.has(projectId);
+              const interval = isFocused ? 60_000 : 180_000;
+              const obs = yield* host.observeBoard(envId, projectId, isFocused, {
+                background: true,
+              });
+              if (obs?.kind === "not_configured") continue;
+              const due =
+                obs?.kind === "current"
+                  ? Date.parse(obs.lastSuccessAt) + interval
+                  : obs && !(obs.kind === "stale" && obs.code === "refresh_pending")
+                    ? Math.max(boardRetryAt.get(projectId) ?? 0, now + 30_000)
+                    : now + interval;
+              if (due < nextWakeAt) nextWakeAt = due;
+            }
+          } else {
+            nextWakeAt = now + sweepPace();
+          }
+          const target = Number.isFinite(nextWakeAt) ? nextWakeAt : now + 60_000;
+          return Math.min(180_000, Math.max(1_000, target - (yield* Clock.currentTimeMillis)));
+        }),
+      );
+      let wait: number;
+      if (Exit.isFailure(pass)) {
+        if (Cause.hasInterruptsOnly(pass.cause)) return;
+        yield* Effect.logWarning("OperationsRefreshHub board sweep failed", {
+          reason: "board_sweep_failed",
+        });
+        wait = sweepPace();
       } else {
-        nextWakeAt = now + ([...subscribers].some((s) => s.projectId) ? 60_000 : 180_000);
+        if (pass.value === "stop") return;
+        wait = pass.value;
       }
-      const target = Number.isFinite(nextWakeAt) ? nextWakeAt : now + 60_000;
-      const wait = Math.min(180_000, Math.max(1_000, target - (yield* Clock.currentTimeMillis)));
       yield* Effect.raceFirst(Effect.sleep(Duration.millis(wait)), Queue.take(boardWake));
     }
   });

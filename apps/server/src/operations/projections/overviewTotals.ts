@@ -22,7 +22,13 @@ export const unknownTotals: Totals = {
   deliveryIssueCount: null,
 };
 
-export function overviewTotals(data: Data, board: Board, decisions: Decisions, claims: Claims) {
+export function overviewTotals(
+  data: Data,
+  board: Board,
+  decisions: Decisions,
+  claims: Claims,
+  boardsCovered: (projectId?: ProjectId) => boolean = () => true,
+) {
   const projectsByThread = new Map(data.threads.map((t) => [t.threadId, t.owningProjectId]));
   const snapshots = new Map<string, Snapshot>();
   const projectLinks = new Map<ProjectId, Set<string>>();
@@ -65,22 +71,27 @@ export function overviewTotals(data: Data, board: Board, decisions: Decisions, c
   const relayComplete = data.relayCandidatesComplete && decisions.relayCoverageComplete;
   return (projectId?: ProjectId): Totals => {
     if (data.coverage === "partial") return unknownTotals;
+    const claimCovered = boardsCovered(projectId);
     const keys = projectId === undefined ? rollupLinks : (projectLinks.get(projectId) ?? []);
     const checks = { passing: 0, failing: 0, pending: 0, unknown: 0 };
     let linkedOpenPrCount = 0;
     let missingSnapshot =
-      projectId === undefined ? unknownPrProjects.size > 0 : unknownPrProjects.has(projectId);
-    for (const key of keys) {
-      const snapshot = snapshots.get(key) ?? null;
-      if (!snapshot) missingSnapshot = true;
-      else if (snapshot.state === "open") {
-        linkedOpenPrCount++;
-        checks[snapshot.checksState ?? "unknown"]++;
+      !claimCovered ||
+      (projectId === undefined ? unknownPrProjects.size > 0 : unknownPrProjects.has(projectId));
+    if (!missingSnapshot) {
+      for (const key of keys) {
+        const snapshot = snapshots.get(key) ?? null;
+        if (!snapshot) missingSnapshot = true;
+        else if (snapshot.state === "open") {
+          linkedOpenPrCount++;
+          checks[snapshot.checksState ?? "unknown"]++;
+        }
       }
     }
     return {
-      progress:
-        projectId === undefined
+      progress: !claimCovered
+        ? null
+        : projectId === undefined
           ? {
               pending: board.page("pending", 0, 0).totalCount,
               running: board.page("running", 0, 0).totalCount,

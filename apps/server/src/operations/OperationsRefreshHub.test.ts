@@ -552,6 +552,44 @@ it.effect(
         });
         expect(afterUnres._tag === "kanban" ? afterUnres.columns.pending.items.length : -1).toBe(0);
 
+        // F-5 loader cut-off deadline: unbound row with unrecognized run status appears in Pending
+        // (neither Completed nor finishedUnresolved) and drops out at updated_at + 24h + 1ms with no event.
+        const nowBeforeLoaderDrop = yield* Clock.currentTimeMillis;
+        const loaderDropIso = iso(nowBeforeLoaderDrop - 86_400_000 + 6_000);
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES ('t-loader-drop', 'proj-a', 'Unknown Run Status', 'codex', 'local', 'default', ${loaderDropIso}, ${loaderDropIso}, '{}')
+        `;
+        yield* sql`
+          INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES ('r-loader-drop', 't-loader-drop', 1, 'codex', 'future_status', ${loaderDropIso}, ${loaderDropIso}, '{}')
+        `;
+        yield* harness.emit(fakeEvent("thread.created"));
+        yield* TestClock.adjust("10 millis");
+        yield* TestClock.adjust("2 seconds");
+        yield* Queue.take(updates);
+        const beforeLoaderDrop = yield* operations.getView({
+          projectId: projectA,
+          window: "24h",
+          view: "kanban",
+        });
+        expect(
+          beforeLoaderDrop._tag === "kanban" ? beforeLoaderDrop.columns.pending.items.length : -1,
+        ).toBe(1);
+        yield* TestClock.adjust("4 seconds");
+        const loaderDropUpdate = yield* Queue.poll(updates);
+        expect(Option.isSome(loaderDropUpdate)).toBe(true);
+        const afterLoaderDrop = yield* operations.getView({
+          projectId: projectA,
+          window: "24h",
+          view: "kanban",
+        });
+        expect(
+          afterLoaderDrop._tag === "kanban" ? afterLoaderDrop.columns.pending.items.length : -1,
+        ).toBe(0);
+
         yield* Scope.close(subScope, Exit.void);
       }).pipe(Effect.provide(harness.ctx));
     }).pipe(Effect.scoped),
@@ -1580,4 +1618,108 @@ it.effect(
         yield* Scope.close(subScope, Exit.void);
       }).pipe(Effect.provide(h65.harness.ctx));
     }).pipe(Effect.scoped),
+);
+
+it.effect("invalidates after a delayed first registry observation", () =>
+  Effect.gen(function* () {
+    // R-3: delayed first registry observation must invalidate cached Summary from before it completed.
+    const firstRegGate = yield* Deferred.make<void>();
+    let firstRegCalls = 0;
+    let currentName = "A";
+    const r3Host = Layer.succeed(OperationsSources.OperationsSources, {
+      projects: () =>
+        Effect.suspend(() => {
+          if (++firstRegCalls === 1) {
+            return Deferred.await(firstRegGate).pipe(
+              Effect.map(() => ({
+                kind: "registered" as const,
+                projects: new Map([[projectA, { projectId: projectA, shortName: currentName }]]),
+                members: new Map(),
+              })),
+            );
+          }
+          return Effect.succeed({
+            kind: "registered" as const,
+            projects: new Map([[projectA, { projectId: projectA, shortName: currentName }]]),
+            members: new Map(),
+          });
+        }),
+      observeBoard: () => Effect.succeed(null),
+      readBoard: () => Effect.succeed({ kind: "not_configured" } as const),
+    });
+
+    const h3 = yield* makeHarness({ hostLayer: r3Host });
+    yield* Effect.gen(function* () {
+      yield* setupDb();
+      const operations = yield* Operations.OperationsService;
+      const subScope = yield* Scope.make();
+      const updates = yield* operations
+        .subscribe({ updates: true })
+        .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+      yield* Queue.take(updates);
+      // Let attach update fire while initial board-loop registry read is still held.
+      yield* TestClock.adjust("2 seconds");
+      yield* Queue.take(updates);
+
+      // Cache Summary showing "A", then change registry to "Renamed A" and release initial board-loop read.
+      const cachedSummary = yield* operations.getSummary({});
+      expect(cachedSummary.projects.find((p) => p.projectId === projectA)?.shortName).toBe("A");
+      currentName = "Renamed A";
+      yield* Deferred.succeed(firstRegGate, undefined);
+      yield* TestClock.adjust("100 millis");
+      yield* TestClock.adjust("2 seconds");
+      expect(Option.isSome(yield* Queue.poll(updates))).toBe(true);
+      const refreshed = yield* operations.getSummary({});
+      expect(refreshed.projects.find((p) => p.projectId === projectA)?.shortName).toBe("Renamed A");
+      yield* Scope.close(subScope, Exit.void);
+    }).pipe(Effect.provide(h3.ctx));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("survives an unexpected board-loop defect and retries at normal sweep pace", () =>
+  Effect.gen(function* () {
+    // R-4: unexpected defect in one pass of board loop logs fixed reason (no cause text) and retries at normal pace.
+    let sweepCalls = 0;
+    const warnings: string[] = [];
+    const r4Host = Layer.succeed(OperationsSources.OperationsSources, {
+      projects: () =>
+        Effect.suspend(() =>
+          ++sweepCalls === 1
+            ? Effect.die("PRIVATE_SWEEP_SECRET")
+            : Effect.succeed({
+                kind: "registered" as const,
+                projects: new Map([[projectA, { projectId: projectA, shortName: "A" }]]),
+                members: new Map(),
+              }),
+        ),
+      observeBoard: () => Effect.succeed(null),
+      readBoard: () => Effect.succeed({ kind: "not_configured" } as const),
+    });
+    const logger = Logger.make(({ logLevel, message }) => {
+      if (logLevel === "Warn") warnings.push(JSON.stringify(message));
+    });
+    const h4 = yield* makeHarness({ hostLayer: r4Host });
+    yield* Effect.gen(function* () {
+      yield* setupDb();
+      const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
+      const subScope = yield* Scope.make();
+      const sub = yield* hub
+        .subscribe({ projectId: projectA }, Effect.succeed({ revision: hub.currentRevision() }))
+        .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+      yield* Queue.take(sub);
+      yield* TestClock.adjust("100 millis");
+      expect(sweepCalls).toBe(1);
+      expect(warnings.length).toBeGreaterThanOrEqual(1);
+      for (const w of warnings) expect(w).not.toContain("PRIVATE_SWEEP_SECRET");
+
+      // Loop survived the defect and retries at the focused 60s sweep pace.
+      yield* TestClock.adjust("60 seconds");
+      expect(sweepCalls).toBe(2);
+
+      // Unsubscribing still stops the loop cleanly.
+      yield* Scope.close(subScope, Exit.void);
+      yield* TestClock.adjust("180 seconds");
+      expect(sweepCalls).toBe(2);
+    }).pipe(Effect.provide(h4.ctx), Effect.provide(Logger.layer([logger])));
+  }).pipe(Effect.scoped),
 );

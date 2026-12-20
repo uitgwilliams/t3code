@@ -69,8 +69,31 @@ type BoardResult = Effect.Success<
   ReturnType<OperationsSources.OperationsSources["Service"]["observeBoard"]>
 >;
 
+type RegistryResult = Effect.Success<
+  ReturnType<OperationsSources.OperationsSources["Service"]["projects"]>
+>;
+
+function boardsCovered(
+  registry: RegistryResult,
+  boards: ReadonlyMap<ProjectId, BoardResult>,
+  projectId?: ProjectId,
+): boolean {
+  if (registry.kind === "not_configured") return true;
+  if (registry.kind === "failure") return false;
+  if (projectId !== undefined) {
+    if (!registry.projects.has(projectId)) return true;
+    const entry = boards.get(projectId);
+    return entry != null && "board" in entry;
+  }
+  for (const { projectId: id } of registry.projects.values()) {
+    const entry = boards.get(id);
+    if (entry == null || !("board" in entry)) return false;
+  }
+  return true;
+}
+
 function boardFreshness(
-  registry: Effect.Success<ReturnType<OperationsSources.OperationsSources["Service"]["projects"]>>,
+  registry: RegistryResult,
   boards: ReadonlyMap<ProjectId, BoardResult>,
 ): Partial<SourceFreshnessEntry> {
   if (registry.kind === "not_configured") return {};
@@ -285,6 +308,7 @@ const make = Effect.gen(function* () {
       owner,
       sources,
       boardResults,
+      boardsCovered: (projectId?: ProjectId) => boardsCovered(registry, boards, projectId),
       claims,
       complete,
       relayComplete,
@@ -306,7 +330,7 @@ const make = Effect.gen(function* () {
     );
     const facts =
       data && decisions && work
-        ? overviewTotals(data, work, decisions, result.claims)
+        ? overviewTotals(data, work, decisions, result.claims, result.boardsCovered)
         : () => unknownTotals;
     const rollup = facts(focus);
     const projects: Array<OperationsSummary["projects"][number]> = [];
@@ -320,12 +344,18 @@ const make = Effect.gen(function* () {
       fieldCoverage: {
         projects: rows === null ? "unavailable" : "partial",
         leadThreadId: rows === null ? "unavailable" : "covered",
-        rolesAndMembers: registry.kind === "registered" ? "covered" : "not_covered",
+        rolesAndMembers:
+          registry.kind === "registered"
+            ? "covered"
+            : registry.kind === "failure"
+              ? "unavailable"
+              : "not_covered",
         repos: "not_covered",
         leadHealth: boardCoverage,
         progress: !work
           ? "unavailable"
-          : !result.complete ||
+          : rollup.progress === null ||
+              !result.complete ||
               work.droppedUnresolvedWorkItems > 0 ||
               (boardCoverage !== "covered" && boardCoverage !== "not_covered")
             ? "partial"
@@ -413,7 +443,7 @@ const make = Effect.gen(function* () {
     } as const;
     if (!work || !data) return unavailable;
     const observation = { revision, sources };
-    const count = (n: number) => (result.complete ? n : null);
+    const count = (n: number) => (result.complete && result.boardsCovered(result.focus) ? n : null);
     if (view === "overview") {
       const summary = yield* summarize(result);
       return summary.fieldCoverage.projects === "unavailable"
