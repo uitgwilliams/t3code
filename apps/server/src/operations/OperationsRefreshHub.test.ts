@@ -1674,6 +1674,7 @@ it.effect(
   "retries board loop on transient registry failure and still stops on not_configured",
   () =>
     Effect.gen(function* () {
+      let failNextRegistryRead = false;
       let registryMode: "failure" | "registered" | "not_configured" = "failure";
       let shortNameA = "A";
       let includeMemberB = false;
@@ -1711,7 +1712,8 @@ it.effect(
               Effect.sync(() => {
                 projectCalls++;
                 if (registryMode === "not_configured") return { kind: "not_configured" } as const;
-                if (registryMode === "failure") {
+                if (registryMode === "failure" || failNextRegistryRead) {
+                  failNextRegistryRead = false;
                   return { kind: "failure", code: "invalid_registry" } as const;
                 }
                 const entries: Array<
@@ -1819,6 +1821,17 @@ it.effect(
         yield* Deferred.succeed(gateA, undefined);
         yield* TestClock.adjust("100 millis");
         yield* TestClock.adjust("5 seconds");
+        expect(yield* Queue.poll(updates)).toEqual(Option.none());
+
+        const beforeRead = projectCalls;
+        failNextRegistryRead = true;
+        expect(yield* operations.getView({ view: "kanban" })).toMatchObject({
+          columns: { running: { totalCount: null } },
+        });
+        yield* TestClock.adjust("5 seconds");
+        expect(projectCalls).toBe(beforeRead + 2);
+        expect(Option.isSome(yield* Queue.poll(updates))).toBe(true);
+        yield* TestClock.adjust("2 seconds");
         expect(yield* Queue.poll(updates)).toEqual(Option.none());
 
         // not_configured marks dirty once before stopping the loop with zero further host commands.

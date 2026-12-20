@@ -100,6 +100,7 @@ export class OperationsRefreshHub extends Context.Service<
   OperationsRefreshHub,
   {
     readonly currentRevision: () => number;
+    readonly observeRegistryFailure: Effect.Effect<void>;
     readonly observeTimerHint: (hint: TimerHint) => Effect.Effect<void>;
     readonly subscribe: <A extends { readonly revision: number }, E>(
       input: { readonly projectId?: ProjectId; readonly window?: "24h" | "7d" },
@@ -139,6 +140,7 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
   const hubWake = yield* Queue.sliding<void>(1);
   const boardWake = yield* Queue.sliding<void>(1);
   const lifecycle = Semaphore.makeUnsafe(1);
+  let registryFailedInRead = false;
   let activeScope: Scope.Closeable | null = null;
   let dirty: { first: number; last: number } | null = null;
   let timer: { deadline: number; fireAt: number } | null = null;
@@ -253,9 +255,12 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
     while (true) {
       const pass = yield* Effect.exit(
         Effect.gen(function* () {
+          const sawReadFailure = registryFailedInRead;
           const reg = yield* host.projects();
+          const recovered = sawReadFailure && reg.kind !== "failure";
+          if (recovered) registryFailedInRead = false;
           const sig = registrySignature(reg);
-          if (lastSig === null || sig !== lastSig) {
+          if (recovered || sig !== lastSig) {
             lastSig = sig;
             yield* markDirty();
           }
@@ -385,6 +390,7 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
               subscribers.delete(sub);
               if (!createdScope) return Effect.void;
               activeScope = dirty = timer = null;
+              registryFailedInRead = false;
               timerHints.clear();
               boardRetryAt.clear();
               return Scope.close(createdScope, Exit.void);
@@ -411,6 +417,7 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
         }
         const scope = activeScope;
         activeScope = dirty = timer = null;
+        registryFailedInRead = false;
         timerHints.clear();
         boardRetryAt.clear();
         if (scope) yield* Scope.close(scope, Exit.void);
@@ -464,6 +471,11 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
 
   return OperationsRefreshHub.of({
     currentRevision: () => revision,
+    observeRegistryFailure: Effect.sync(() => {
+      if (subscribers.size === 0 || registryFailedInRead) return;
+      registryFailedInRead = true;
+      Queue.offerUnsafe(boardWake, undefined);
+    }),
     observeTimerHint,
     subscribe,
   });

@@ -6,8 +6,8 @@ import {
   ExecutionEnvironmentCapabilities,
   ExecutionEnvironmentDescriptor,
 } from "../environment.ts";
-import { OperationsSourceId, OperationsSubscribeInput } from "./common.ts";
-import { OperationsStreamEvent } from "./m1.ts";
+import { OperationsSourceId, OperationsSubscribeInput, OperationsViewInput } from "./common.ts";
+import { OperationsStreamEvent, OperationsViewResult } from "./m1.ts";
 
 const decodeLegacyDescriptor = Schema.decodeUnknownSync(
   Schema.Struct({
@@ -18,6 +18,8 @@ const decodeLegacyDescriptor = Schema.decodeUnknownSync(
   }),
 );
 const decodeDescriptor = Schema.decodeUnknownSync(ExecutionEnvironmentDescriptor);
+const decodeViewInput = Schema.decodeUnknownSync(OperationsViewInput);
+const decodeViewResult = Schema.decodeUnknownSync(OperationsViewResult);
 
 it("keeps the source roster closed and environment advertisements additive", () => {
   expect(OperationsSourceId.literals).toEqual([
@@ -65,4 +67,23 @@ it("keeps subscribe updates additive and update frames minimal", () => {
   const update = decodeEvent({ _tag: "update", revision: 1_797_000_000_001 });
   expect(update).toEqual({ _tag: "update", revision: 1_797_000_000_001 });
   expect(Object.keys(encodeEvent(update)).sort()).toEqual(["_tag", "revision"]);
+});
+
+it("decodes legacy view requests and replies alongside a bounded optional cursor", () => {
+  expect(decodeViewInput({ view: "workers" })).toEqual({ view: "workers" });
+  expect(decodeViewInput({ view: "workers", cursor: "abc" })).toEqual({
+    view: "workers",
+    cursor: "abc",
+  });
+  expect(() => decodeViewInput({ view: "workers", cursor: "x".repeat(1025) })).toThrow();
+  const legacy = {
+    _tag: "workers",
+    revision: 1,
+    sources: [],
+    totalCount: 0,
+    nextCursor: null,
+    truncated: false,
+    items: [],
+  };
+  expect(decodeViewResult(legacy)).toEqual(legacy);
 });

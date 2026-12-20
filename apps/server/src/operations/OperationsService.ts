@@ -1,5 +1,6 @@
 import {
   RoleRoutingScopeId,
+  type EnvironmentId,
   ProjectId,
   type OperationsStreamEvent,
   type OperationsSubscribeInput,
@@ -23,12 +24,22 @@ import { loadOperationsData } from "./OperationsLoader.ts";
 import * as OperationsRefreshHub from "./OperationsRefreshHub.ts";
 import * as OperationsSources from "./OperationsSources.ts";
 import { toKanbanBoard } from "./uitLeadSource.ts";
-import { blockersProjection } from "./projections/blockersProjection.ts";
-import { workersProjection } from "./projections/workersProjection.ts";
+import { blockerPosition, blockersProjection } from "./projections/blockersProjection.ts";
+import { workerPosition, workersProjection } from "./projections/workersProjection.ts";
 import { pendingCardsProjection } from "./projections/pendingCardsProjection.ts";
 import { kanbanProjection } from "./projections/kanbanProjection.ts";
 import { overviewTotals, unknownTotals } from "./projections/overviewTotals.ts";
-import { encodedBytes, fitViewRows, summaryBudget, viewPage } from "./viewBudget.ts";
+import { cardPosition } from "./projections/workItemBucketing.ts";
+import {
+  columns,
+  comparePosition,
+  decodeViewCursor,
+  encodedBytes,
+  fitViewRows,
+  summaryBudget,
+  viewPage,
+  viewRequestHash,
+} from "./viewBudget.ts";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
@@ -58,7 +69,6 @@ const baseSources = OperationsSourceId.literals.map((sourceId): SourceFreshnessE
       ? "disabled_pending_contract"
       : "not_configured_on_environment",
 }));
-const columns = ["pending", "running", "reviewing", "blocked", "completed"] as const;
 const isRoleScope = Schema.is(RoleRoutingScopeId);
 const roleScope = (id: ProjectId) => {
   const scope = `project:${id}`;
@@ -153,15 +163,18 @@ const make = Effect.gen(function* () {
   const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
   const selectProjects = selectOverviewProjects(sql);
 
-  const read = Effect.fn("OperationsService.read")(function* (input: OperationsSummaryInput) {
+  const read = Effect.fn("OperationsService.read")(function* (
+    input: OperationsSummaryInput,
+    environmentId: EnvironmentId,
+  ) {
     const revision = hub.currentRevision();
-    const environmentId = yield* environment.getEnvironmentId;
     const now = yield* Clock.currentTimeMillis;
     const attempt = DateTime.formatIso(DateTime.makeUnsafe(now));
     const window = input.window === "7d" ? "7d" : "24h";
     const windowMs = (window === "7d" ? 7 : 1) * 86_400_000;
     const cutoff = now - windowMs;
     const registry = yield* host.projects();
+    if (registry.kind === "failure") yield* hub.observeRegistryFailure;
     const members = new Map<ProjectId, ProjectId[]>();
     const owner = (id: ProjectId) =>
       registry.kind === "registered" ? (registry.members.get(id)?.projectId ?? id) : id;
@@ -227,9 +240,7 @@ const make = Effect.gen(function* () {
             board: snapshots.length
               ? { claims, stale: snapshots.flatMap((board) => board.stale) }
               : null,
-            decisions: new Map([
-              [environmentId, { ...decisions, relayCoverageComplete: !!relayComplete }],
-            ]),
+            decisions: new Map([[environmentId, decisions]]),
           })
         : null;
     if (data && decisions && work) {
@@ -403,13 +414,27 @@ const make = Effect.gen(function* () {
   });
 
   const getSummary = Effect.fn("OperationsService.getSummary")((input: OperationsSummaryInput) =>
-    Effect.flatMap(read(input), summarize),
+    Effect.flatMap(environment.getEnvironmentId, (environmentId) =>
+      Effect.flatMap(read(input, environmentId), summarize),
+    ),
   );
 
   const getView = Effect.fn("OperationsService.getView")(function* (
     input: OperationsViewInput,
   ): Effect.fn.Return<OperationsViewResult> {
     const { view } = input;
+    const environmentId = yield* environment.getEnvironmentId;
+    const requestHash = viewRequestHash(environmentId, input);
+    const cursor =
+      input.cursor === undefined ? null : decodeViewCursor(input.cursor, requestHash, view);
+    if (input.cursor !== undefined && cursor === null) {
+      return {
+        _tag: "cursorMismatch",
+        view,
+        revision: hub.currentRevision(),
+        sources: baseSources,
+      };
+    }
     if (!["overview", "kanban", "workers", "blockers"].includes(view)) {
       return {
         revision: hub.currentRevision(),
@@ -423,8 +448,8 @@ const make = Effect.gen(function* () {
         ),
       };
     }
-    const result = yield* read(input);
-    const { revision, work, sources, data, now, environmentId } = result;
+    const result = yield* read(input, environmentId);
+    const { revision, work, sources, data, now } = result;
     const unavailable = {
       revision,
       _tag: "unavailable",
@@ -443,16 +468,34 @@ const make = Effect.gen(function* () {
     }
     if (view === "kanban") {
       type Card = ReturnType<typeof work.page>["items"][number];
-      const lists = columns.map((column) => {
+      const columnList = (column: (typeof columns)[number]) => {
         const { items, totalCount } = work.page(column, 0, Number.POSITIVE_INFINITY);
-        return { column, candidates: items, limit: 25, page: viewPage<Card>(count(totalCount)) };
-      });
-      const pages = Object.fromEntries(lists.map(({ column, page }) => [column, page])) as Record<
+        return {
+          list: column,
+          candidates: items,
+          position: cardPosition,
+          limit: 25,
+          page: viewPage<Card>(count(totalCount)),
+        };
+      };
+      if (cursor && cursor.list !== "workers" && cursor.list !== "blockers") {
+        const { page, ...list } = columnList(cursor.list);
+        const output = {
+          _tag: "kanbanColumn",
+          column: cursor.list,
+          ...observation,
+          ...page,
+        } as const;
+        fitViewRows(output, [{ ...list, page: output }], requestHash, cursor);
+        return output;
+      }
+      const lists = columns.map(columnList);
+      const pages = Object.fromEntries(lists.map(({ list, page }) => [list, page])) as Record<
         (typeof columns)[number],
         ReturnType<typeof viewPage<Card>>
       >;
       const output = { _tag: view, ...observation, columns: pages } as const;
-      fitViewRows(output, lists);
+      fitViewRows(output, lists, requestHash);
       return output;
     }
     if (view === "workers") {
@@ -461,10 +504,15 @@ const make = Effect.gen(function* () {
         data.coverage === "covered" ? candidates.length : null,
       );
       const output = { _tag: view, ...observation, ...page } as const;
-      fitViewRows(output, [{ candidates, page: output }]);
+      fitViewRows(
+        output,
+        [{ list: view, position: workerPosition, candidates, page: output }],
+        requestHash,
+        cursor,
+      );
       return output;
     }
-    const candidates = blockersProjection(work);
+    const candidates = blockersProjection(work, result.relayComplete);
     for (const { id, board, at } of result.boardResults) {
       if (
         (result.focus !== undefined && id !== result.focus) ||
@@ -486,9 +534,17 @@ const make = Effect.gen(function* () {
         target: { kind: "roles", environmentId, roleScope: roleScope(id) },
       });
     }
+    candidates.sort((left, right) =>
+      comparePosition(blockerPosition(left), blockerPosition(right)),
+    );
     const page = viewPage<(typeof candidates)[number]>(count(candidates.length));
     const output = { _tag: "blockers", ...observation, ...page } as const;
-    fitViewRows(output, [{ candidates, page: output }]);
+    fitViewRows(
+      output,
+      [{ list: "blockers", position: blockerPosition, candidates, page: output }],
+      requestHash,
+      cursor,
+    );
     return output;
   });
 

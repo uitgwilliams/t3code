@@ -24,7 +24,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as OperationsRefreshHub from "./OperationsRefreshHub.ts";
 import * as Operations from "./OperationsService.ts";
 import { capabilities } from "./capabilities.ts";
-import { fitViewRows, viewPage } from "./viewBudget.ts";
+import { fitViewRows, rowPosition, viewPage } from "./viewBudget.ts";
 
 const encodeSummary = Schema.encodeSync(OperationsSummary);
 const encodeView = Schema.encodeSync(OperationsViewResult);
@@ -455,8 +455,16 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
   }).pipe(Effect.withTracer(tracer), Effect.provide(fixture(host)));
 });
 
-it.effect("keeps ordered Kanban columns and real totals under a multibyte view budget", () =>
-  Effect.gen(function* () {
+it.effect("keeps ordered Kanban columns and real totals under a multibyte view budget", () => {
+  let registryReads = 0;
+  const host = Layer.effect(
+    Sources.OperationsSources,
+    Effect.map(Sources.OperationsSources, (source) => ({
+      ...source,
+      projects: () => Effect.sync(() => registryReads++).pipe(Effect.andThen(source.projects())),
+    })),
+  ).pipe(Layer.provide(Sources.layerDisabled));
+  return Effect.gen(function* () {
     const sql = yield* setup();
     const stamp = "1970-01-01T00:00:00.000Z";
     const title = "\u0001".repeat(158) + "界😀";
@@ -507,7 +515,7 @@ it.effect("keeps ordered Kanban columns and real totals under a multibyte view b
       expect(page).toMatchObject({
         totalCount: id === "failed" ? 130 : 28,
         truncated: true,
-        nextCursor: null,
+        nextCursor: expect.any(String),
       });
       expect(page.items.map((item) => item.threadRef?.threadId)).toEqual(
         Array.from(
@@ -525,24 +533,109 @@ it.effect("keeps ordered Kanban columns and real totals under a multibyte view b
     expect(view.columns.pending.items[1]?.threadRef?.threadId).toBe("queued-03");
     expect(view.columns.running.items[2]?.threadRef?.threadId).toBe("running-03");
     const page = viewPage<{ title: string }>(2);
-    fitViewRows({ page, filler: "x".repeat(96 * 1024 - 2048) }, [
-      {
-        page,
-        candidates: [{ title: "界".repeat(500) }, { title: "Small" }],
-      },
-    ]);
+    fitViewRows(
+      { page, filler: "x".repeat(96 * 1024 - 2048) },
+      [
+        {
+          page,
+          candidates: [{ title: "界".repeat(500) }, { title: "Small" }],
+          list: "workers",
+          position: (row) => rowPosition(stamp, row.title),
+        },
+      ],
+      "hash",
+    );
     expect(page).toMatchObject({ items: [], totalCount: 2, truncated: true });
     expect(Buffer.byteLength(JSON.stringify(encodeView(view)))).toBeLessThan(96 * 1024);
     for (const viewId of ["workers", "blockers"] as const) {
       const output = yield* operations.getView({ view: viewId });
-      expect(output).toMatchObject({ _tag: viewId, truncated: true, nextCursor: null });
+      expect(output).toMatchObject({
+        _tag: viewId,
+        truncated: true,
+        nextCursor: expect.any(String),
+      });
       if (output._tag === "workers" || output._tag === "blockers") {
         expect(output.items.every((row) => row.title.isWellFormed())).toBe(true);
       }
       expect(Buffer.byteLength(JSON.stringify(encodeView(output)))).toBeLessThan(96 * 1024);
+      if (output._tag !== "workers" && output._tag !== "blockers") throw new Error("expected list");
+      const ids = [];
+      let current = output;
+      for (let i = 0; i < 30; i++) {
+        ids.push(
+          ...current.items.map((row) =>
+            "threadId" in row
+              ? row.threadId
+              : row.target.kind === "thread"
+                ? row.target.threadId
+                : row.id,
+          ),
+        );
+        if (current.nextCursor === null) break;
+        const next = yield* operations.getView({ view: viewId, cursor: current.nextCursor });
+        if (next._tag !== "workers" && next._tag !== "blockers") throw new Error("expected list");
+        expect(next._tag).toBe(viewId);
+        expect(Buffer.byteLength(JSON.stringify(encodeView(next)))).toBeLessThan(96 * 1024);
+        current = next;
+      }
+      const expected = (id: string, length: number) =>
+        Array.from({ length }, (_, i) => `${id}-${String(i + 1).padStart(2, "0")}`);
+      expect(current.nextCursor).toBeNull();
+      expect(ids).toEqual(
+        [
+          ...expected("failed", 130),
+          ...(viewId === "workers" ? [...expected("queued", 28), ...expected("running", 28)] : []),
+        ].sort(),
+      );
     }
-  }).pipe(Effect.provide(fixture())),
-);
+
+    yield* sql`UPDATE orchestration_v2_projection_threads SET title = thread_id, payload_json = json_remove(payload_json, '$.branch')`;
+    const first = yield* operations.getView({ view: "kanban" });
+    if (first._tag !== "kanban") throw new Error("expected Kanban");
+    const pending = first.columns.pending;
+    expect(pending.items).toHaveLength(25);
+    expect(pending.items.at(-1)?.threadRef?.threadId).toBe("queued-26");
+    const cursor = pending.nextCursor!;
+    const token = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+    expect(token).toMatchObject({
+      v: 1,
+      list: "pending",
+      requestHash: expect.stringMatching(/^[0-9a-f]{16}$/),
+    });
+    expect(JSON.stringify(token)).not.toContain(title);
+    yield* sql`DELETE FROM orchestration_v2_projection_threads WHERE thread_id = 'queued-26'`;
+    yield* sql`UPDATE orchestration_v2_projection_threads SET updated_at = '1970-01-01T00:01:00.000Z' WHERE thread_id = 'queued-27'`;
+    const next = yield* operations.getView({ view: "kanban", cursor, window: "24h" });
+    expect(encodeView(next)).toMatchObject({
+      _tag: "kanbanColumn",
+      column: "pending",
+      nextCursor: null,
+      items: [{ threadRef: { threadId: "queued-28" } }],
+    });
+
+    const readsBeforeBadCursors = registryReads;
+    for (const input of [
+      { view: "kanban", cursor: "broken" },
+      {
+        view: "kanban",
+        cursor: Buffer.from(JSON.stringify({ ...token, v: 2 })).toString("base64url"),
+      },
+      {
+        view: "kanban",
+        cursor: Buffer.from(JSON.stringify({ ...token, list: "workers" })).toString("base64url"),
+      },
+      { view: "kanban", cursor, window: "7d" },
+      { view: "kanban", cursor, projectId: ProjectId.make("project") },
+      { view: "workers", cursor },
+    ] as const) {
+      expect(encodeView(yield* operations.getView(input))).toMatchObject({
+        _tag: "cursorMismatch",
+        view: input.view,
+      });
+    }
+    expect(registryReads).toBe(readsBeforeBadCursors);
+  }).pipe(Effect.provide(fixture(host)));
+});
 
 it.effect("focused views match unfiltered work across board and thread owners", () => {
   const now = "1970-01-01T00:00:00.000Z";
@@ -1073,7 +1166,7 @@ it.effect(
                 ],
                 stale: [],
                 leadDisagreement: null,
-                scheduleHolderMissing: false,
+                scheduleHolderMissing: true,
                 rotateLead: { rotate: false },
               },
               lastSuccessAt: now,
@@ -1147,6 +1240,14 @@ it.effect(
         });
         if (beforeBlockers._tag === "blockers") expect(beforeBlockers.items).toHaveLength(1);
 
+        yield* sql`ALTER TABLE g3_desk_card_relays RENAME TO saved_relays`;
+        expect(yield* operations.getView({ projectId: projA, view: "blockers" })).toMatchObject({
+          items: [
+            expect.objectContaining({ kind: "pending_decision_blocking", coverage: "partial" }),
+          ],
+        });
+        yield* sql`ALTER TABLE saved_relays RENAME TO g3_desk_card_relays`;
+
         // Once projB's board arrives with a claim bound to projA's blocked worker thread,
         // projA's blocked count drops to 0 and all focused/per-project totals become exact.
         foreignArrived = true;
@@ -1184,6 +1285,9 @@ it.effect(
           },
         });
 
+        expect(yield* operations.getView({ view: "blockers" })).toMatchObject({
+          items: expect.arrayContaining([expect.objectContaining({ id: `lead_health:${projB}` })]),
+        });
         const afterBlockers = yield* operations.getView({ projectId: projA, view: "blockers" });
         expect(afterBlockers).toMatchObject({
           _tag: "blockers",

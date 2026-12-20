@@ -76,9 +76,12 @@ export const OperationsSummaryInput = Schema.Struct({
 });
 export type OperationsSummaryInput = typeof OperationsSummaryInput.Type;
 
+export const OPERATIONS_CURSOR_MAX_LENGTH = 1024;
+
 export const OperationsViewInput = Schema.Struct({
   ...OperationsSummaryInput.fields,
   view: OperationsViewId,
+  cursor: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(OPERATIONS_CURSOR_MAX_LENGTH))),
 });
 export type OperationsViewInput = typeof OperationsViewInput.Type;
 

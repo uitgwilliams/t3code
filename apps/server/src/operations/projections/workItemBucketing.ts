@@ -1,8 +1,13 @@
 import type { OperationsSummary, OperationsViewResult } from "@t3tools/contracts";
 
+import { comparePosition, rowPosition } from "../viewBudget.ts";
+
 type Kanban = Extract<OperationsViewResult, { readonly _tag: "kanban" }>;
 type Column = keyof Kanban["columns"];
 type KanbanCard = Kanban["columns"][Column]["items"][number];
+export const cardPosition = (card: Pick<KanbanCard, "updatedAt" | "cardKey">) =>
+  rowPosition(card.updatedAt, card.cardKey);
+
 type PrRef = NonNullable<KanbanCard["prRef"]>;
 type LinkedPr = Omit<PrRef, "state" | "isDraft"> & {
   readonly state: string | null;
@@ -216,10 +221,8 @@ export function bucketWorkItems(items: readonly WorkItem[], cutoff: number) {
     completed: [],
   };
   const projects = new Map<string, ProjectCounts>();
-  const ordered = Array.from(byKey.values()).sort(
-    (left, right) =>
-      newestFirst(left.card.updatedAt, right.card.updatedAt) ||
-      compareKeys(left.card.cardKey, right.card.cardKey),
+  const ordered = Array.from(byKey.values()).sort((left, right) =>
+    comparePosition(cardPosition(left.card), cardPosition(right.card)),
   );
 
   let droppedUnresolvedWorkItems = 0;

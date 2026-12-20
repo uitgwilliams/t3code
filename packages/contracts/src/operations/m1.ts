@@ -204,6 +204,15 @@ export const OperationsViewResult = Schema.Union([
     ...OperationsObservation.fields,
     columns: Schema.Record(Column, Page(KanbanCard)),
   }),
+  Schema.TaggedStruct("kanbanColumn", {
+    ...OperationsObservation.fields,
+    column: Column,
+    ...Page(KanbanCard).fields,
+  }),
+  Schema.TaggedStruct("cursorMismatch", {
+    ...OperationsObservation.fields,
+    view: OperationsViewId,
+  }),
   Schema.TaggedStruct("workers", { ...OperationsObservation.fields, ...Page(Worker).fields }),
   Schema.TaggedStruct("blockers", { ...OperationsObservation.fields, ...Page(Blocker).fields }),
   Schema.TaggedStruct("unavailable", {
