@@ -107,6 +107,65 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
   );
 
   it.effect.each([
+    { name: "recovers from", failures: 1 },
+    { name: "exhausts retries for", failures: Infinity },
+  ])("$name a transport failure while downloading release checksums", ({ failures }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pinned-retry-transport-" });
+      const checksums = yield* validChecksums;
+      const checksumsRequested = yield* Deferred.make<void>();
+      const requests: string[] = [];
+      const commands: string[] = [];
+      const install = yield* ensurePinnedRuntimeInstalled({
+        baseDir,
+        version,
+        fs,
+        path,
+        platform: "linux",
+        arch: "x64",
+        releaseBaseUrl: "https://releases.example/download",
+        httpClient: HttpClient.make((request) => {
+          const fileName = new URL(request.url).pathname.split("/").at(-1)!;
+          requests.push(fileName);
+          if (fileName === "SHA256SUMS") {
+            Deferred.doneUnsafe(checksumsRequested, Effect.void);
+            if (requests.length <= failures) {
+              return Effect.fail(
+                new HttpClientError.HttpClientError({
+                  reason: new HttpClientError.TransportError({ request }),
+                }),
+              );
+            }
+          }
+          const body = fileName === "SHA256SUMS" ? checksums : archiveBytes;
+          return Effect.succeed(HttpClientResponse.fromWeb(request, new Response(body)));
+        }),
+        runner: extractingRunner(fs, path, commands),
+        validate: () => Effect.void,
+      }).pipe(Effect.forkScoped);
+      yield* Deferred.await(checksumsRequested);
+      yield* TestClock.adjust(Duration.seconds(15));
+
+      if (failures === 1) {
+        const paths = yield* Fiber.join(install);
+        assert.deepEqual(requests, ["SHA256SUMS", "SHA256SUMS", archiveName]);
+        assert.deepEqual(commands, ["tar"]);
+        assert.equal(yield* fs.readFileString(paths.sentinelPath), `${version}\n`);
+      } else {
+        const error = yield* Fiber.join(install).pipe(Effect.flip);
+        assert.instanceOf(error, PinnedRuntimeInstallError);
+        assert.equal(error.step, "downloading the t3 release checksums");
+        assert.equal(error.downloadHost, "releases.example");
+        assert.isUndefined(error.httpStatus);
+        assert.deepEqual(requests, ["SHA256SUMS", "SHA256SUMS", "SHA256SUMS", "SHA256SUMS"]);
+        assert.deepEqual(commands, []);
+      }
+    }),
+  );
+
+  it.effect.each([
     { name: "body fails after the host answered", first: "body fails", honorsRange: true },
     {
       name: "body stalls and its resume ends early",
