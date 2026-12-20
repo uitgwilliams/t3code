@@ -1,16 +1,16 @@
 import { Link } from "@tanstack/react-router";
 import { operationsCoveredCount } from "@t3tools/client-runtime/operations-dashboard/presentation";
 import type { OperationsCoverageState, OperationsSummary } from "@t3tools/contracts";
-import { msg, T, useMessages } from "gt-react";
-import { buildThreadRouteParams } from "../../threadRoutes";
-import { Button } from "../ui/button";
+import { msg, useGT, useMessages } from "gt-react";
+import { Badge } from "../ui/badge";
+import { InlineButton } from "../ui/button";
 
 const progress = [
   ["pending", msg("Pending"), "bg-muted-foreground"],
   ["running", msg("Running"), "bg-primary"],
   ["reviewing", msg("Reviewing"), "bg-info"],
   ["blocked", msg("Blocked"), "bg-destructive"],
-  ["doneInWindow", msg("Done in window"), "bg-success"],
+  ["doneInWindow", msg("Done"), "bg-success"],
 ] as const;
 const checks = [
   ["passing", msg("Passing")],
@@ -19,149 +19,188 @@ const checks = [
   ["unknown", msg("Unknown")],
 ] as const;
 const leads = { active: msg("Active"), idle: msg("Idle"), unavailable: msg("Unknown") };
+const roleLink = (environmentId: Project["environmentId"], scope: Project["roleScope"]) => (
+  <Link to="/settings/roles" search={{ env: environmentId, scope }} />
+);
 const panel = "min-w-0 rounded-lg border bg-card p-3 text-card-foreground";
+type Project = OperationsSummary["projects"][number];
+type Coverage = OperationsSummary["fieldCoverage"];
 
-function Totals({
+function OverviewCounts({
   value,
   coverage,
 }: {
-  value: OperationsSummary["rollup"] | OperationsSummary["projects"][number];
-  coverage: OperationsSummary["fieldCoverage"];
+  value: OperationsSummary["rollup"] | Project;
+  coverage: Coverage;
 }) {
   const m = useMessages();
-  const count = (value: number | null | undefined, field: OperationsCoverageState) =>
-    operationsCoveredCount(value ?? null, field)?.toLocaleString() ??
-    m(field === "not_covered" ? msg("Not covered") : msg("Unknown"));
-  const metrics: readonly (readonly [string, string])[] = [
-    ...("projectCount" in value
-      ? [[msg("Projects in scope"), count(value.projectCount, coverage.projects)] as const]
-      : []),
-    [msg("Linked open PRs"), count(value.linkedOpenPrCount, coverage.linkedPrs)],
-    [msg("Open decisions"), count(value.openDecisionCount, coverage.decisions)],
-    [msg("Delivery issues"), count(value.deliveryIssueCount, coverage.decisions)],
-  ];
+  const gt = useGT();
+  const showBar = "projectId" in value;
   const progressCounts = progress.map(([key]) =>
     operationsCoveredCount(value.progress?.[key] ?? null, coverage.progress),
   );
+  const checkCounts = checks.map(([key]) =>
+    operationsCoveredCount(value.linkedPrChecksSummary?.[key] ?? null, coverage.linkedPrs),
+  );
+  const workLine = progressCounts.every((value) => value !== null)
+    ? progress
+        .map(([, label], i) => `${m(label)}\u00a0${progressCounts[i]?.toLocaleString()}`)
+        .join(" · ")
+    : gt`Work progress: ${{ status: countText(null, coverage.progress, m) }}`;
+  const checkLine = checkCounts.every((value) => value !== null)
+    ? checks
+        .map(([, label], i) => `${m(label)}\u00a0${checkCounts[i]?.toLocaleString()}`)
+        .join(" · ")
+    : countText(null, coverage.linkedPrs, m);
+  const linked = countText(value.linkedOpenPrCount, coverage.linkedPrs, m);
   return (
     <>
-      <dl className="grid grid-cols-2 gap-2 @2xl:grid-cols-4">
-        {metrics.map(([label, amount]) => (
-          <div className="min-w-0 rounded-md bg-muted/50 p-2 break-words" key={label}>
-            <dt className="text-xs text-muted-foreground">{m(label)}</dt>
-            <dd className="font-semibold tabular-nums">{amount}</dd>
-          </div>
-        ))}
-      </dl>
-      {progressCounts.every((amount) => amount !== null) &&
-        progressCounts.some((amount) => amount > 0) && (
-          <div aria-hidden="true" className="my-2 flex h-1.5 overflow-hidden rounded-full bg-muted">
-            {progress.map(([key, , color], index) => (
-              <span key={key} className={color} style={{ flexGrow: progressCounts[index] ?? 0 }} />
-            ))}
-          </div>
-        )}
-      <dl className="my-2 flex flex-wrap gap-x-3 gap-y-1 text-sm">
-        {progress.map(([key, label]) => (
-          <div key={key} className="flex flex-wrap gap-x-1">
-            <dt className="text-muted-foreground">{m(label)}</dt>
-            <dd>{count(value.progress?.[key], coverage.progress)}</dd>
-          </div>
-        ))}
-      </dl>
-      <h3 className="text-xs font-medium">
-        <T>Linked PR checks</T>
-      </h3>
-      <dl className="flex flex-wrap gap-x-3 gap-y-1 text-sm">
-        {checks.map(([key, label]) => (
-          <div key={key} className="flex flex-wrap gap-x-1">
-            <dt className="text-muted-foreground">{m(label)}</dt>
-            <dd>{count(value.linkedPrChecksSummary?.[key], coverage.linkedPrs)}</dd>
-          </div>
-        ))}
-      </dl>
+      {showBar && progressCounts.every((amount) => amount !== null) && (
+        <div
+          role="img"
+          aria-label={workLine}
+          className="flex h-1.5 overflow-hidden rounded-full bg-muted"
+        >
+          {progress.map(([key, , color], index) => (
+            <span key={key} className={color} style={{ flexGrow: progressCounts[index] ?? 0 }} />
+          ))}
+        </div>
+      )}
+      <p>{[workLine, showBar && gt`Linked open PRs: ${{ linked }}`].filter(Boolean).join(" · ")}</p>
+      <p>
+        <strong className="text-foreground">{m(msg("Linked PR checks"))}</strong>
+        {" · "}
+        {checkLine}
+      </p>
     </>
+  );
+}
+
+function countText(
+  value: number | null,
+  coverage: OperationsCoverageState,
+  m: ReturnType<typeof useMessages>,
+) {
+  return (
+    operationsCoveredCount(value, coverage)?.toLocaleString() ??
+    m(coverage === "not_covered" ? msg("Not covered") : msg("Unknown"))
+  );
+}
+
+function ProjectCard({ row, coverage }: { row: Project; coverage: Coverage }) {
+  const m = useMessages();
+  const gt = useGT();
+  const decisions = operationsCoveredCount(row.openDecisionCount, coverage.decisions);
+  const issues = countText(row.deliveryIssueCount, coverage.decisions, m);
+  const status = row.leadStatus === null ? m(msg("Unknown")) : m(leads[row.leadStatus]);
+  const thread = row.leadThreadId && {
+    environmentId: row.environmentId,
+    threadId: row.leadThreadId,
+  };
+  const disagreement = row.leadDisagreement
+    ? msg("PM thread sources disagree.")
+    : coverage.leadHealth === "not_covered"
+      ? msg("PM agreement not covered")
+      : msg("PM agreement unknown");
+  return (
+    <article className={`${panel} grid content-start gap-1.5 text-xs text-muted-foreground`}>
+      <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
+        <h3 className="text-sm font-semibold break-words text-foreground">{row.shortName}</h3>
+        {row.repos?.length ? (
+          <span className="min-w-0 wrap-anywhere">{row.repos.join(" · ")}</span>
+        ) : null}
+        {decisions !== null && decisions > 0 && (
+          <Badge variant="warning">▲ {gt`Open decisions: ${{ count: decisions }}`}</Badge>
+        )}
+      </div>
+      <OverviewCounts value={row} coverage={coverage} />
+      <p>
+        {[
+          gt`Delivery issues: ${{ issues }}`,
+          !decisions &&
+            gt`Open decisions: ${{ count: countText(row.openDecisionCount, coverage.decisions, m) }}`,
+        ]
+          .filter(Boolean)
+          .join(" · ")}
+      </p>
+      <div className="flex flex-wrap items-center justify-between gap-x-2">
+        {thread ? (
+          <InlineButton
+            touchTarget="padded"
+            render={<Link to="/$environmentId/$threadId" params={thread} />}
+          >
+            {gt`PM thread · ${{ status }}`}
+          </InlineButton>
+        ) : (
+          <span>{m(msg("PM thread unknown"))}</span>
+        )}
+        <InlineButton touchTarget="padded" render={roleLink(row.environmentId, row.roleScope)}>
+          {m(msg("Roles"))}
+        </InlineButton>
+      </div>
+      <p className={row.leadDisagreement ? "text-warning-foreground" : undefined}>
+        {m(disagreement)}
+      </p>
+    </article>
   );
 }
 
 export function Overview({ data }: { data: OperationsSummary }) {
   const m = useMessages();
+  const gt = useGT();
   const { fieldCoverage, rollup, projects, truncated } = data;
+  const decisions = operationsCoveredCount(rollup.openDecisionCount, fieldCoverage.decisions);
+  const pmThreads = projects.filter(({ leadThreadId }) => leadThreadId !== null).length;
+  const tiles = [
+    {
+      label: msg("Projects in scope"),
+      amount: countText(rollup.projectCount, fieldCoverage.projects, m),
+      detail: gt`PM threads shown: ${{ count: pmThreads }}`,
+    },
+    {
+      label: msg("Running"),
+      amount: countText(rollup.progress?.running ?? null, fieldCoverage.progress, m),
+      detail: gt`Linked open PRs: ${{ linked: countText(rollup.linkedOpenPrCount, fieldCoverage.linkedPrs, m) }}`,
+    },
+    {
+      label: msg("Open decisions"),
+      amount: countText(rollup.openDecisionCount, fieldCoverage.decisions, m),
+      detail: gt`Delivery issues: ${{ issues: countText(rollup.deliveryIssueCount, fieldCoverage.decisions, m) }}`,
+      warning: decisions !== null && decisions > 0,
+    },
+  ];
   return (
     <section className="grid gap-3" aria-labelledby="operations-overview">
       <h2 id="operations-overview" className="text-base font-semibold">
-        <T>Overview</T>
+        {m(msg("Overview"))}
       </h2>
-      <div className={panel}>
-        <Totals value={rollup} coverage={fieldCoverage} />
+      <dl className="grid grid-cols-2 gap-2 @min-[23rem]:grid-cols-3">
+        {tiles.map(({ label, amount, detail, warning }) => (
+          <div key={label} className={panel}>
+            <dt className="text-xs text-muted-foreground">{m(label)}</dt>
+            <dd
+              className={`text-lg font-semibold tabular-nums ${warning ? "text-warning-foreground" : ""}`}
+            >
+              {amount}
+            </dd>
+            <dd className="text-xs text-muted-foreground">{detail}</dd>
+          </div>
+        ))}
+      </dl>
+      <div className="grid gap-1 text-xs text-muted-foreground">
+        <OverviewCounts value={rollup} coverage={fieldCoverage} />
       </div>
       {truncated && (
         <p role="status" className="text-sm text-muted-foreground">
-          <T>The project list is incomplete. Select a project to see its overview.</T>
+          {m(msg("The project list is incomplete. Select a project to see its overview."))}
         </p>
       )}
       {rollup.projectCount === 0 && fieldCoverage.projects === "covered" && (
-        <p className={panel}>
-          <T>No projects in scope.</T>
-        </p>
+        <p className={panel}>{m(msg("No projects in scope."))}</p>
       )}
       <div className="grid gap-3 @3xl:grid-cols-2">
         {projects.map((row) => (
-          <article key={row.projectId} className={panel}>
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-              <h3 className="min-w-0 font-semibold break-words">{row.shortName}</h3>
-              <Button
-                size="sm"
-                variant="outline"
-
-                render={
-                  <Link
-                    to="/settings/roles"
-                    search={{ env: row.environmentId, scope: row.roleScope }}
-                  />
-                }
-              >
-                <T>Roles</T>
-              </Button>
-            </div>
-            <Totals value={row} coverage={fieldCoverage} />
-            <p className="mt-2 text-sm">
-              {row.leadThreadId ? (
-                <Button
-                  variant="link"
-                  size="sm"
-                  render={
-                    <Link
-                      to="/$environmentId/$threadId"
-                      params={buildThreadRouteParams({
-                        environmentId: row.environmentId,
-                        threadId: row.leadThreadId,
-                      })}
-                    />
-                  }
-                >
-                  <T>PM thread</T>
-                </Button>
-              ) : (
-                <T>PM thread unknown</T>
-              )}
-              {" · "}
-              {m(row.leadStatus === null ? msg("Unknown") : leads[row.leadStatus])}
-            </p>
-            {row.leadDisagreement ? (
-              <p className="text-sm text-warning-foreground">
-                <T>PM thread sources disagree.</T>
-              </p>
-            ) : (
-              <p className="text-sm text-muted-foreground">
-                {fieldCoverage.leadHealth === "not_covered" ? (
-                  <T>PM agreement not covered</T>
-                ) : (
-                  <T>PM agreement unknown</T>
-                )}
-              </p>
-            )}
-          </article>
+          <ProjectCard key={row.projectId} row={row} coverage={fieldCoverage} />
         ))}
       </div>
     </section>

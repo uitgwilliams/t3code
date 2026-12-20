@@ -91,7 +91,7 @@ it("returns keyboard focus from the freshness dialog to its trigger", async () =
   const { registry, ui } = setup();
   using _dispose = { [Symbol.dispose]: () => registry.dispose() };
   await using screen = await render(ui, { router: "/operations" });
-  const trigger = screen.getByRole("button", { name: /Fresh sources/ });
+  const trigger = screen.getByRole("button", { name: /Live 1\/1/ });
   await trigger.click();
   await expect.element(page.getByRole("dialog", { name: "Source freshness" })).toBeVisible();
   await expect.element(page.getByText(/Last success:.*14:00 EST/)).toBeVisible();

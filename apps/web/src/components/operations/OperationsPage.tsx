@@ -3,14 +3,14 @@ import { Link, getRouteApi } from "@tanstack/react-router";
 import { createOperationsDashboardAtoms } from "@t3tools/client-runtime/operations-dashboard/state";
 import type { EnvironmentId } from "@t3tools/contracts";
 import { T, useGT, useMessages, msg } from "gt-react";
-import { RefreshCwIcon } from "lucide-react";
-import { useSyncExternalStore } from "react";
+import { useSyncExternalStore, type ReactNode } from "react";
 import { isElectron } from "../../env";
 import { connectionAtomRuntime } from "../../connection/runtime";
 import { getDocumentActivity, subscribeDocumentActivity } from "../../lib/documentActivity";
 import { useEnvironments, usePrimaryEnvironmentId } from "../../state/environments";
 import { environmentProjects } from "../../state/projects";
-import { WorkspacePageHeader } from "../WorkspacePageHeader";
+import { cn } from "../../lib/utils";
+import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "../../workspaceTitlebar";
 import { SidebarInset } from "../ui/sidebar";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -43,14 +43,14 @@ function Filter({
   onChange: (value: string) => void;
 }) {
   return (
-    <label className="grid min-w-0 max-w-56 gap-1 text-xs text-muted-foreground">
+    <label className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5 text-xs text-muted-foreground @max-md:flex-col @max-md:items-start">
       {label}
       <Select
         items={options}
         value={value}
         onValueChange={(next) => next !== null && onChange(next)}
       >
-        <SelectTrigger aria-label={label}>
+        <SelectTrigger aria-label={label} size="sm" className="w-auto max-w-52">
           <SelectValue />
         </SelectTrigger>
         <SelectPopup>
@@ -65,61 +65,85 @@ function Filter({
   );
 }
 
-type OperationsQueryProps = {
-  atom: ReturnType<typeof operationsSummary>;
-  environmentId: EnvironmentId;
-};
-
-export function VisibleOperationsQuery(props: OperationsQueryProps) {
+function OperationsHeader({ label, children }: { label?: string; children?: ReactNode }) {
+  const gt = useGT();
   return (
-    useSyncExternalStore(subscribeDocumentActivity, visible, visible) && (
-      <OperationsQuery {...props} />
-    )
+    <header
+      className={cn(
+        "flex min-h-(--workspace-topbar-height) shrink-0 flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b py-2 pl-(--workspace-gutter-start) pr-(--workspace-gutter-end)",
+        COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+        isElectron && "drag-region wco:pr-(--workspace-native-controls-inset)",
+      )}
+    >
+      <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+        <h1 className="text-lg font-semibold">{gt`Operations`}</h1>
+        {label && (
+          <p className="text-xs break-words text-muted-foreground">{gt`${label} · Read-only`}</p>
+        )}
+      </div>
+      {children}
+    </header>
   );
 }
 
-function OperationsQuery({ atom, environmentId }: OperationsQueryProps) {
+type OperationsQueryProps = {
+  atom: ReturnType<typeof operationsSummary>;
+  environmentId: EnvironmentId;
+  label?: string;
+  children?: ReactNode;
+};
+
+export function VisibleOperationsQuery(props: OperationsQueryProps) {
+  const shown = useSyncExternalStore(subscribeDocumentActivity, visible, visible);
+  return shown ? <OperationsQuery {...props} /> : null;
+}
+
+function OperationsQuery({ atom, environmentId, label, children }: OperationsQueryProps) {
   const m = useMessages();
   const gt = useGT();
   const { status, data, lastSuccessAt } = useAtomValue(atom);
   const refresh = useAtomRefresh(atom);
   const message = states[status];
-  const stale = status === "disconnected" || status === "error" || status === "loading";
+  const lastGood = data && operationsTime(lastSuccessAt);
   return (
     <>
-      <div className="flex flex-wrap items-center gap-2">
-        <OperationsFreshness sources={data?.sources ?? []} connected={status !== "disconnected"} />
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={refresh}
-          disabled={status !== "ready" && status !== "error"}
-        >
-          <RefreshCwIcon />
-          <T>Refresh</T>
-        </Button>
-        <Button
-          variant="outline"
-          size="sm"
-          render={<Link to="/settings/roles" search={{ env: environmentId }} />}
-        >
-          <T>Roles</T>
-        </Button>
-      </div>
-      {message && (
-        <div role="status" className="rounded-lg border bg-muted/30 p-3 text-sm">
-          {m(message)}{" "}
-          {stale &&
-            lastSuccessAt !== null &&
-            gt`Showing the last successful snapshot from ${operationsTime(lastSuccessAt)}.`}
-          {status === "error" && (
-            <Button variant="link" size="sm" onClick={refresh}>
-              <T>Retry</T>
-            </Button>
-          )}
+      <OperationsHeader {...(label && { label })}>
+        <div className="flex flex-wrap items-center gap-2 [-webkit-app-region:no-drag]">
+          <Button
+            variant="outline"
+            size="sm"
+            render={<Link to="/settings/roles" search={{ env: environmentId }} />}
+          >
+            {m(msg("Roles"))}
+          </Button>
+          <OperationsFreshness
+            sources={data?.sources ?? []}
+            connected={status !== "disconnected"}
+          />
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={refresh}
+            disabled={status !== "ready" && status !== "error"}
+          >
+            <T>Refresh</T>
+          </Button>
         </div>
-      )}
-      {data && <Overview data={data} />}
+      </OperationsHeader>
+      <div className="mx-auto grid w-full max-w-7xl gap-3 p-3 @xl:px-6">
+        {children}
+        {message && (
+          <div role="status" className="rounded-lg border bg-muted/30 p-3 text-sm">
+            {m(message)} {lastGood && gt`Showing the last successful snapshot from ${lastGood}.`}
+            {status === "error" && (
+              <Button variant="link" size="sm" onClick={refresh}>
+                <T>Retry</T>
+              </Button>
+            )}
+          </div>
+        )}
+        {data && <Overview data={data} />}
+      </div>
     </>
   );
 }
@@ -147,85 +171,73 @@ export function OperationsPage() {
   const setSearch = (search: ReturnType<typeof readOperationsSearch>) => void navigate({ search });
   return (
     <SidebarInset className="@container h-dvh overflow-y-auto scrollbar-gutter-both">
-      <WorkspacePageHeader electron={isElectron} className="border-b">
-        <h1 className="text-base font-semibold">
-          <T>Operations</T>
-        </h1>
-      </WorkspacePageHeader>
-      <div className="mx-auto grid w-full max-w-7xl gap-4 p-3 @xl:p-6">
-        {selected && (
-          <p className="text-sm break-words text-muted-foreground">{gt`${selected.label} · Read-only`}</p>
-        )}
-        {id === undefined ? (
-          <p role="status">{m(states[isReady ? "unsupported" : "connecting"])}</p>
-        ) : (
-          <>
-            <div className="flex flex-wrap items-end gap-2">
-              <Filter
-                label={gt`Environment`}
-                value={id}
-                options={supported.map((entry) => ({
-                  value: entry.environmentId,
-                  label: entry.label,
-                }))}
-                onChange={(env) =>
-                  setSearch({
-                    env,
-                    window,
-                    project: projectsByEnvironment.find(
-                      (entry) => entry.environmentId === env && entry.id === projectId,
-                    )?.id,
-                  })
-                }
-              />
-              <Filter
-                label={gt`Project`}
-                value={projectId ?? ""}
-                options={[
-                  { value: "", label: gt`All projects` },
-                  ...projects.map((entry) => ({ value: entry.id, label: entry.title })),
-                ]}
-                onChange={(project) =>
-                  setSearch({ env: id, project: project || undefined, window })
-                }
-              />
-              <Filter
-                label={gt`Time window`}
-                value={window ?? "24h"}
-                options={[
-                  { value: "24h", label: gt`Last 24 hours` },
-                  { value: "7d", label: gt`Last 7 days` },
-                ]}
-                onChange={(value) =>
-                  setSearch({
-                    env: id,
-                    project: projectId,
-                    window: value === "7d" ? "7d" : undefined,
-                  })
-                }
-              />
-            </div>
-            {lostEnv && (
-              <p role="status">
-                <T>The selected environment is unavailable. Showing another environment.</T>
-              </p>
-            )}
-            {project && !projectId && (
-              <p role="status">
-                <T>The selected project is unavailable. Showing all projects.</T>
-              </p>
-            )}
-            <VisibleOperationsQuery
-              key={id}
-              environmentId={id}
-              atom={operationsSummary({
-                environmentId: id,
-                input: { window: window ?? "24h", ...(projectId && { projectId }) },
-              })}
+      {selected === undefined ? (
+        <>
+          <OperationsHeader />
+          <p className="p-3" role="status">
+            {m(states[isReady ? "unsupported" : "connecting"])}
+          </p>
+        </>
+      ) : (
+        <VisibleOperationsQuery
+          key={selected.environmentId}
+          label={selected.label}
+          environmentId={selected.environmentId}
+          atom={operationsSummary({
+            environmentId: selected.environmentId,
+            input: { window: window ?? "24h", ...(projectId && { projectId }) },
+          })}
+        >
+          <div className="flex flex-wrap items-end gap-x-4 gap-y-2">
+            <Filter
+              label={gt`Environment`}
+              value={selected.environmentId}
+              options={supported.map(({ environmentId: value, label }) => ({ value, label }))}
+              onChange={(env) =>
+                setSearch({
+                  env,
+                  window,
+                  project: projectsByEnvironment.find(
+                    (entry) => entry.environmentId === env && entry.id === projectId,
+                  )?.id,
+                })
+              }
             />
-          </>
-        )}
-      </div>
+            <Filter
+              label={gt`Project`}
+              value={projectId ?? ""}
+              options={[
+                { value: "", label: gt`All projects` },
+                ...projects.map((entry) => ({ value: entry.id, label: entry.title })),
+              ]}
+              onChange={(project) =>
+                setSearch({ env: selected.environmentId, project: project || undefined, window })
+              }
+            />
+            <Filter
+              label={gt`Time window`}
+              value={window ?? "24h"}
+              options={[
+                { value: "24h", label: gt`Last 24 hours` },
+                { value: "7d", label: gt`Last 7 days` },
+              ]}
+              onChange={(value) =>
+                setSearch({
+                  env: selected.environmentId,
+                  project: projectId,
+                  window: value === "7d" ? "7d" : undefined,
+                })
+              }
+            />
+          </div>
+          {lostEnv && (
+            <p role="status">{gt`The selected environment is unavailable. Showing another environment.`}</p>
+          )}
+          {project && !projectId && (
+            <p role="status">{gt`The selected project is unavailable. Showing all projects.`}</p>
+          )}
+        </VisibleOperationsQuery>
+      )}
     </SidebarInset>
   );
 }
