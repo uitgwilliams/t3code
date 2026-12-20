@@ -208,15 +208,32 @@ async function setModes(root: string, entries: Tree): Promise<void> {
   }
 }
 
-async function cloneOmittedDirectory(source: string, destination: string): Promise<void> {
+async function moveWithoutReplace(source: string, destination: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     NodeChildProcess.execFile(
-      "/usr/bin/cp",
-      ["-a", "--link", "--no-target-directory", "--", source, destination],
+      "/usr/bin/mv",
+      ["--update=none-fail", "--no-copy", "-T", "--", source, destination],
       { env: { PATH: "/usr/bin:/bin" } },
       (error) => (error === null ? resolve() : reject(error)),
     );
   });
+}
+
+async function pathExists(path: string): Promise<boolean> {
+  try {
+    await NodeFSP.lstat(path);
+    return true;
+  } catch (cause) {
+    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return false;
+    return true;
+  }
+}
+
+async function hasAnyPath(root: string, paths: ReadonlyArray<string>): Promise<boolean> {
+  for (const path of paths) {
+    if (await pathExists(NodePath.join(root, path))) return true;
+  }
+  return false;
 }
 
 export function trialGit(
@@ -375,6 +392,11 @@ async function rejectGitCommandDrivers(cwd: string): Promise<void> {
   }
 }
 
+const isDirectoryEntry = (entry: Entry | undefined) =>
+  entry?.kind === "directory" || entry?.kind === "omitted-directory";
+const isNonDirectoryEntry = (entry: Entry | undefined) =>
+  entry?.kind === "file" || entry?.kind === "link";
+
 function rejectNestedGitDirs(
   lookup: (path: string) => Entry | undefined,
   changes: ReadonlyArray<string>,
@@ -387,7 +409,7 @@ function rejectNestedGitDirs(
         detail: "OpenCode trial output contains a nested Git repository or Git directory.",
       });
     }
-    if (lookup(changed)?.kind === "directory") candidates.add(changed);
+    if (isDirectoryEntry(lookup(changed))) candidates.add(changed);
     for (let dir = NodePath.dirname(changed); ; dir = NodePath.dirname(dir)) {
       const normalized = dir === "." ? "" : dir;
       candidates.add(normalized);
@@ -396,12 +418,11 @@ function rejectNestedGitDirs(
   }
   for (const dir of candidates) {
     const child = (name: string) => (dir === "" ? name : `${dir}/${name}`);
-    if (lookup(child("HEAD"))?.kind !== "file") continue;
+    if (!isNonDirectoryEntry(lookup(child("HEAD")))) continue;
     const hasObjectsAndRefs =
-      lookup(child("objects"))?.kind === "directory" &&
-      (lookup(child("refs"))?.kind === "directory" ||
-        lookup(child("reftable"))?.kind === "directory");
-    if (hasObjectsAndRefs || lookup(child("commondir"))?.kind === "file") {
+      isDirectoryEntry(lookup(child("objects"))) &&
+      (isDirectoryEntry(lookup(child("refs"))) || isDirectoryEntry(lookup(child("reftable"))));
+    if (hasObjectsAndRefs || isNonDirectoryEntry(lookup(child("commondir")))) {
       throw new TrialWorkspaceError({
         reason: "nested-git-dir",
         detail: "OpenCode trial output contains a nested Git repository or Git directory.",
@@ -458,15 +479,25 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
   readonly protectedPath: (relative: string) => boolean;
   readonly writable: boolean;
 }) {
+  const preservedScratches = new Set<string>();
   const root = yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: () => NodeFSP.mkdtemp(NodePath.join(NodePath.dirname(input.cwd), ".opencode-trial-")),
       catch: workspaceError,
     }),
     (path) =>
-      Effect.promise(() =>
-        NodeFSP.rm(path, { recursive: true, force: true }).catch(() => undefined),
-      ),
+      Effect.promise(async () => {
+        if (preservedScratches.size === 0) {
+          await NodeFSP.rm(path, { recursive: true, force: true }).catch(() => undefined);
+          return;
+        }
+        for (const name of await NodeFSP.readdir(path).catch(() => [])) {
+          const entry = NodePath.join(path, name);
+          if (!preservedScratches.has(entry)) {
+            await NodeFSP.rm(entry, { recursive: true, force: true }).catch(() => undefined);
+          }
+        }
+      }),
   );
 
   const workspace = yield* Effect.tryPromise({
@@ -533,9 +564,14 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
         yield* Effect.tryPromise({
           try: async () => {
             const scratch = await NodeFSP.mkdtemp(NodePath.join(root, "writeback-"));
+            const result = NodePath.join(scratch, "result");
+            const staged = NodePath.join(scratch, "staged");
+            const omittedDirs = Array.from(baseline).filter(
+              (item): item is [string, Extract<Entry, { readonly kind: "omitted-directory" }>] =>
+                item[1].kind === "omitted-directory",
+            );
+            const omittedPaths = omittedDirs.map(([path]) => path);
             try {
-              const result = NodePath.join(scratch, "result");
-              const staged = NodePath.join(scratch, "staged");
               const output = await snapshot(directory, {
                 destination: result,
                 reject: isOmitted,
@@ -612,37 +648,78 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
                 ...Array.from(baseline).filter(([path]) => isOmitted(path)),
               ]);
               await rejectIgnored(staged, gitDirectory, changes);
-              for (const [path, entry] of baseline) {
-                if (entry.kind === "omitted-directory") {
-                  await cloneOmittedDirectory(
-                    NodePath.join(input.cwd, path),
-                    NodePath.join(staged, path),
-                  );
-                }
-              }
               await setModes(staged, next);
-              for (const [path, entry] of next) {
-                if (entry.kind === "omitted-directory") {
-                  const cloned = await NodeFSP.lstat(NodePath.join(staged, path), { bigint: true });
-                  next.set(path, {
-                    kind: "omitted-directory",
-                    mode: Number(cloned.mode & 0o7777n),
-                    dev: cloned.dev,
-                    ino: cloned.ino,
-                    ctimeNs: cloned.ctimeNs,
-                    mtimeNs: cloned.mtimeNs,
-                  });
-                }
-              }
               if (!sameTree(baseline, await snapshot(input.cwd, { omitDirectories }))) {
                 throw new Error("The task worktree changed while trial output was being staged.");
               }
               await rejectGitCommandDrivers(input.cwd);
-              await exchange(staged, input.cwd);
+              const moved: Array<string> = [];
+              let exchanged = false;
+              try {
+                for (const [path, entry] of omittedDirs) {
+                  const livePath = NodePath.join(input.cwd, path);
+                  const stagedPath = NodePath.join(staged, path);
+                  const before = await NodeFSP.lstat(livePath, { bigint: true });
+                  if (
+                    !before.isDirectory() ||
+                    before.dev !== entry.dev ||
+                    before.ino !== entry.ino
+                  ) {
+                    throw new Error(
+                      "The task worktree changed while trial output was being staged.",
+                    );
+                  }
+                  await NodeFSP.rename(livePath, stagedPath);
+                  moved.push(path);
+                  const after = await NodeFSP.lstat(stagedPath, { bigint: true });
+                  if (!after.isDirectory() || after.dev !== entry.dev || after.ino !== entry.ino) {
+                    throw new Error(
+                      "The task worktree changed while trial output was being staged.",
+                    );
+                  }
+                  next.set(path, {
+                    kind: "omitted-directory",
+                    mode: Number(after.mode & 0o7777n),
+                    dev: after.dev,
+                    ino: after.ino,
+                    ctimeNs: after.ctimeNs,
+                    mtimeNs: after.mtimeNs,
+                  });
+                }
+                await exchange(staged, input.cwd);
+                exchanged = true;
+                if (await hasAnyPath(staged, omittedPaths)) {
+                  throw new Error(
+                    "An omitted path was recreated in the task worktree during write-back.",
+                  );
+                }
+              } catch (error) {
+                if (exchanged) {
+                  try {
+                    await exchange(staged, input.cwd);
+                    exchanged = false;
+                  } catch {
+                    // Preserved below if staged still holds an omitted path.
+                  }
+                }
+                if (!exchanged) {
+                  for (const path of moved.toReversed()) {
+                    await moveWithoutReplace(
+                      NodePath.join(staged, path),
+                      NodePath.join(input.cwd, path),
+                    ).catch(() => undefined);
+                  }
+                }
+                throw error;
+              }
               baseline = next;
               visible = output;
             } finally {
-              await NodeFSP.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+              if (await hasAnyPath(staged, omittedPaths)) {
+                preservedScratches.add(scratch);
+              } else {
+                await NodeFSP.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
+              }
             }
           },
           catch: workspaceError,

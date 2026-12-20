@@ -754,6 +754,45 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAva
       assert.strictEqual(modifiedBareRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit3.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(existingBare, "config")));
+
+      // Legacy HEAD symlink restored from the live tree completed into a bare repo by the trial.
+      const symlinkHeadBare = NodePath.join(fixture.cwd, "nested", "symlink-head-bare");
+      yield* fs.makeDirectory(symlinkHeadBare, { recursive: true });
+      yield* fs.symlink("refs/heads/main", NodePath.join(symlinkHeadBare, "HEAD"));
+      const trial4 = yield* prepareWorktree(worktree);
+      yield* fs.writeFileString(NodePath.join(trial4.directory, "edit4.txt"), "trial edit");
+      yield* fs.makeDirectory(
+        NodePath.join(trial4.directory, "nested", "symlink-head-bare", "objects"),
+        { recursive: true },
+      );
+      yield* fs.makeDirectory(
+        NodePath.join(trial4.directory, "nested", "symlink-head-bare", "refs"),
+        { recursive: true },
+      );
+      const symlinkHeadRefusal = yield* trial4.writeBack.pipe(Effect.flip);
+      assert.strictEqual(symlinkHeadRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit4.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(symlinkHeadBare, "objects")));
+
+      // Preserved omitted-directory objects/reftable completed into a bare repo by the trial.
+      const omittedBare = NodePath.join(fixture.cwd, "nested", "omitted-bare");
+      yield* fs.makeDirectory(NodePath.join(omittedBare, "objects"), { recursive: true });
+      yield* fs.makeDirectory(NodePath.join(omittedBare, "reftable"), { recursive: true });
+      const trial5 = yield* prepareWorktree({
+        cwd: fixture.cwd,
+        protectedPath: (relative) =>
+          relative === "nested/omitted-bare/objects" || relative === "nested/omitted-bare/reftable",
+        writable: true,
+      });
+      yield* fs.writeFileString(NodePath.join(trial5.directory, "edit5.txt"), "trial edit");
+      yield* fs.writeFileString(
+        NodePath.join(trial5.directory, "nested", "omitted-bare", "HEAD"),
+        "ref: refs/heads/main\n",
+      );
+      const omittedBareRefusal = yield* trial5.writeBack.pipe(Effect.flip);
+      assert.strictEqual(omittedBareRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit5.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(omittedBare, "HEAD")));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -1049,6 +1088,104 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
         mode: "opencode-trial-ro",
       }).pipe(Effect.flip);
       assert.include(copiedFailure.detail, "hard link or special file");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+  "preserves or fails closed without data loss on concurrent atomic saves in omitted dirs",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const storeFile = NodePath.join(NodePath.dirname(fixture.worktreesRoot), "concurrent-store");
+      yield* fs.writeFileString(storeFile, "initial-store\n");
+
+      const nodeModulesFile = NodePath.join(
+        fixture.cwd,
+        "node_modules",
+        ".pnpm",
+        "pkg",
+        "index.js",
+      );
+      yield* fs.makeDirectory(NodePath.dirname(nodeModulesFile), { recursive: true });
+      NodeFS.linkSync(storeFile, nodeModulesFile);
+
+      const extraProtectedFile = NodePath.join(fixture.cwd, "extra-secret", "nested", "key.txt");
+      const extraDirectFile = NodePath.join(fixture.cwd, "extra-secret", "direct.txt");
+      yield* fs.makeDirectory(NodePath.dirname(extraProtectedFile), { recursive: true });
+      NodeFS.linkSync(storeFile, extraProtectedFile);
+      yield* fs.writeFileString(extraDirectFile, "initial-direct\n");
+
+      const atomicSave = (target: string, content: string) => {
+        const temp = `${target}.tmp`;
+        NodeFS.writeFileSync(temp, content);
+        NodeFS.renameSync(temp, target);
+      };
+
+      let armStagingSave = false;
+      let stagingChecks = 0;
+      let stagingSaveRan = false;
+
+      const trial = yield* prepareWorktree({
+        cwd: fixture.cwd,
+        protectedPath: (relative) => {
+          const isExtra = relative === "extra-secret" || relative.startsWith("extra-secret/");
+          if (armStagingSave && relative === "extra-secret") {
+            stagingChecks++;
+            if (stagingChecks === 2) {
+              stagingSaveRan = true;
+              atomicSave(nodeModulesFile, "concurrent-staging-nm\n");
+              atomicSave(extraProtectedFile, "concurrent-staging-secret\n");
+            }
+          }
+          return isExtra;
+        },
+        writable: true,
+      });
+
+      // Concurrent atomic saves inside nested omitted subdirs during the trial.
+      yield* fs.writeFileString(NodePath.join(trial.directory, "edit1.txt"), "trial-edit-1");
+      atomicSave(nodeModulesFile, "concurrent-trial-nm\n");
+      atomicSave(extraProtectedFile, "concurrent-trial-secret\n");
+      const firstExit = yield* Effect.exit(trial.writeBack);
+      assert.strictEqual(yield* fs.readFileString(nodeModulesFile), "concurrent-trial-nm\n");
+      assert.strictEqual(yield* fs.readFileString(extraProtectedFile), "concurrent-trial-secret\n");
+      if (firstExit._tag === "Success") {
+        assert.strictEqual(
+          yield* fs.readFileString(NodePath.join(fixture.cwd, "edit1.txt")),
+          "trial-edit-1",
+        );
+      } else {
+        assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit1.txt")));
+      }
+
+      // Concurrent atomic saves inside nested omitted subdirs during write-back staging.
+      yield* fs.writeFileString(NodePath.join(trial.directory, "edit2.txt"), "trial-edit-2");
+      armStagingSave = true;
+      const secondExit = yield* Effect.exit(trial.writeBack);
+      armStagingSave = false;
+      assert.isTrue(stagingSaveRan);
+      assert.strictEqual(yield* fs.readFileString(nodeModulesFile), "concurrent-staging-nm\n");
+      assert.strictEqual(
+        yield* fs.readFileString(extraProtectedFile),
+        "concurrent-staging-secret\n",
+      );
+      if (secondExit._tag === "Success") {
+        assert.strictEqual(
+          yield* fs.readFileString(NodePath.join(fixture.cwd, "edit2.txt")),
+          "trial-edit-2",
+        );
+      } else {
+        assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit2.txt")));
+      }
+
+      // Concurrent atomic save directly in the root of an omitted dir fails closed without data loss.
+      yield* fs.writeFileString(NodePath.join(trial.directory, "edit3.txt"), "trial-edit-3");
+      atomicSave(extraDirectFile, "concurrent-direct-secret\n");
+      const directRefusal = yield* trial.writeBack.pipe(Effect.flip);
+      assert.include(directRefusal.detail, "task worktree changed");
+      assert.strictEqual(yield* fs.readFileString(extraDirectFile), "concurrent-direct-secret\n");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit3.txt")));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
