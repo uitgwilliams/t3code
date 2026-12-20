@@ -1,6 +1,7 @@
 import {
   OrchestratorMcpEnvironmentTarget,
   ScheduledTaskId,
+  ScheduledTaskRunNowOptions,
   ScheduledTask,
   OrchestrationSearchThreadsInput,
   OrchestrationThreadSearchMatch,
@@ -248,10 +249,11 @@ const ThreadSearchTool = Tool.make("t3_thread_search", {
 const ScheduledTaskRunTool = Tool.make("run_scheduled_task_now", {
   ...commandTool,
   description:
-    "Run one scheduled task now. Needs a full-access or default caller. Returns its thread, or null if not started. Success means started, not finished.",
+    "Run one scheduled task now. Needs a full-access or default caller. Returns its thread, or null if not started. Success means started, not finished. To use up an enabled one-time schedule, set consumeSchedule to true and pass its exact current nextRunAt as expectedNextRunAt.",
   parameters: Schema.Struct({
     environmentId: OrchestratorMcpEnvironmentTarget,
     taskId: ScheduledTaskId,
+    ...ScheduledTaskRunNowOptions,
   }),
   success: Schema.Struct({
     taskId: ScheduledTaskId,

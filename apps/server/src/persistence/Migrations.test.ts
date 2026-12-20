@@ -233,6 +233,7 @@ describe("runMigrations", () => {
         [12, "ScheduledTaskLastSucceededAt"],
         [13, "ThreadSendReceipts"],
         [14, "ThreadSendAttempts"],
+        [15, "ScheduledTaskConsumeClaim"],
       ]);
 
       assert.deepStrictEqual(
@@ -663,6 +664,7 @@ it.effect(
         [12, "ScheduledTaskLastSucceededAt"],
         [13, "ThreadSendReceipts"],
         [14, "ThreadSendAttempts"],
+        [15, "ScheduledTaskConsumeClaim"],
       ]);
       assert.deepEqual(
         yield* sql`
@@ -779,6 +781,7 @@ it.effect(
         [12, "ScheduledTaskLastSucceededAt"],
         [13, "ThreadSendReceipts"],
         [14, "ThreadSendAttempts"],
+        [15, "ScheduledTaskConsumeClaim"],
       ]);
       assert.deepEqual(yield* sql`SELECT * FROM g3_mcp_logical_requests`, []);
       assert.deepEqual(
@@ -846,10 +849,12 @@ it.effect("upgrades G3 slot 10 and leaves historical scheduled successes unknown
       [12, "ScheduledTaskLastSucceededAt"],
       [13, "ThreadSendReceipts"],
       [14, "ThreadSendAttempts"],
+      [15, "ScheduledTaskConsumeClaim"],
     ]);
-    assert.deepEqual(yield* sql`SELECT last_succeeded_at FROM scheduled_tasks`, [
-      { last_succeeded_at: null },
-    ]);
+    assert.deepEqual(
+      yield* sql`SELECT last_succeeded_at, consumed_run_at, consume_claim_json FROM scheduled_tasks`,
+      [{ last_succeeded_at: null, consumed_run_at: null, consume_claim_json: null }],
+    );
     assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_thread_sequences`, []);
     assert.isFalse((yield* checkMigrations()).pending);
     assert.deepStrictEqual(yield* runMigrations(), []);

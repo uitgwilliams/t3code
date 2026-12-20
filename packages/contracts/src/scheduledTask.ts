@@ -396,8 +396,14 @@ export const ScheduledTaskDeleteInput = Schema.Struct({
 });
 export type ScheduledTaskDeleteInput = typeof ScheduledTaskDeleteInput.Type;
 
+export const ScheduledTaskRunNowOptions = {
+  consumeSchedule: Schema.optional(Schema.Boolean),
+  expectedNextRunAt: Schema.optional(IsoDateTime),
+};
+
 export const ScheduledTaskRunNowInput = Schema.Struct({
   id: ScheduledTaskId,
+  ...ScheduledTaskRunNowOptions,
 });
 export type ScheduledTaskRunNowInput = typeof ScheduledTaskRunNowInput.Type;
 
