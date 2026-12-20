@@ -4144,8 +4144,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         });
       const runFor = (key: string) =>
         Effect.map(orchestrator.getThreadProjection(threadId), ({ runs }) => {
-          const run = runs.find(
-            (candidate) => candidate.userMessageId === MessageId.make(`${threadId}:message:${key}`),
+          const run = runs.find((candidate) =>
+            [`${threadId}:message:${key}`, key].includes(candidate.userMessageId),
           );
           assert.isDefined(run);
           return run;
@@ -4182,13 +4182,15 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         status: "completed" | "failed",
         revision = "",
         patch: Partial<OrchestrationV2Run> = {},
-        failureClass: "provider_error" | "usage_limit" = "provider_error",
+        failureClass: "provider_error" | "usage_limit" | "validation_error" = "provider_error",
+        commandId?: CommandId,
       ) =>
         Effect.gen(function* () {
           const run = yield* runFor(key);
           assert.isNotNull(run.rootNodeId);
           const now = yield* DateTime.now;
           yield* eventSink.write({
+            ...(commandId === undefined ? {} : { commandId }),
             events: [
               ...(status === "failed"
                 ? [
@@ -4298,7 +4300,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const restart = Effect.gen(function* () {
         yield* TestClock.adjust("1 second");
         yield* recovery.reconcile("startup");
-        yield* orchestrator.resumeQueuedRuns;
+        yield* orchestrator.startRecoveredCardAnswers;
       });
       yield* restart;
       const answerId = MessageId.make(`async-answer:${requestId}`);
@@ -4511,7 +4513,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const threadId = ThreadId.make("restart-card-answer-lookalike");
       const card = yield* restartWithOpenCard(threadId, ["person"]);
       yield* card.send("later", "agent", true);
+      // A payload cannot claim the place in the queue that only answering a card gives.
+      const claim = { answersRuntimeRequestId: card.requestId };
       yield* orchestrator.dispatch({
+        ...claim,
         type: "message.dispatch",
         createdBy: "user",
         creationSource: "server",
@@ -4531,21 +4536,94 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect("keeps a restarted card's queued answer held once the person stops the thread", () =>
+  it.effect.each([
+    ["the answer, then a settled Stop", ["person"], true],
+    ["Stop, then the answer", ["person"], true],
+    ["Stop, then the answer", [], true],
+    ["the answer, then Stop", [], false],
+  ] as const)("holds a restarted card's answer after %s, behind %j", ([order, held, heldAtOnce]) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const threadId = ThreadId.make("restart-card-answer-stopped");
-      const card = yield* restartWithOpenCard(threadId, ["person"]);
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make(
+        `restart-card-answer-${order.replaceAll(/[ ,]+/g, "-")}-${held.length}`,
+      );
+      const card = yield* restartWithOpenCard(threadId, held);
       yield* card.send("later", "agent", true);
+      const later = yield* card.runFor("later");
+      const { rootNodeId, providerThreadId } = later;
+      assert.isNotNull(rootNodeId);
+      assert.isNotNull(providerThreadId);
+      const now = yield* DateTime.now;
+      const providerTurnId = ProviderTurnId.make(`${threadId}:later-turn`);
+      const stop = order.endsWith("settled Stop")
+        ? orchestrator.dispatch({
+            type: "run.interrupt",
+            commandId: CommandId.make(`${threadId}:stop`),
+            threadId,
+            runId: later.id,
+            holdQueue: true,
+          })
+        : // A Stop the provider has not answered yet: its turn runs and only the request is stored.
+          eventSink.write({
+            events: [
+              {
+                id: EventId.make(`${threadId}:later-running`),
+                type: "run.updated",
+                threadId,
+                runId: later.id,
+                occurredAt: now,
+                payload: { ...later, status: "running", startedAt: now },
+              },
+              {
+                id: EventId.make(`${threadId}:later-turn`),
+                type: "provider-turn.updated",
+                threadId,
+                runId: later.id,
+                occurredAt: now,
+                payload: {
+                  id: providerTurnId,
+                  providerThreadId,
+                  nodeId: rootNodeId,
+                  runAttemptId: later.activeAttemptId,
+                  nativeTurnRef: null,
+                  ordinal: later.ordinal,
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+              {
+                id: EventId.make(`${threadId}:later-stop`),
+                type: "turn-item.updated",
+                threadId,
+                runId: later.id,
+                occurredAt: now,
+                payload: {
+                  id: TurnItemId.make(`${threadId}:later-stop`),
+                  type: "run_interrupt_request",
+                  threadId,
+                  runId: later.id,
+                  nodeId: rootNodeId,
+                  providerThreadId,
+                  providerTurnId,
+                  nativeItemRef: null,
+                  parentItemId: null,
+                  ordinal: 900,
+                  status: "completed",
+                  title: "Interrupt requested",
+                  message: "Stopped by user",
+                  startedAt: now,
+                  completedAt: now,
+                  updatedAt: now,
+                },
+              },
+            ],
+          });
+      if (order.startsWith("Stop")) yield* stop;
       yield* card.answer("answer");
-      yield* orchestrator.dispatch({
-        type: "run.interrupt",
-        commandId: CommandId.make(`${threadId}:stop`),
-        threadId,
-        runId: (yield* card.runFor("later")).id,
-        holdQueue: true,
-      });
-      assert.deepEqual(yield* card.answerState, ["queued", true]);
+      if (!order.startsWith("Stop")) yield* stop;
+      assert.deepEqual(yield* card.answerState, ["queued", heldAtOnce]);
       yield* card.restart;
       assert.deepEqual(yield* card.answerState, ["queued", true]);
     }),
@@ -4576,6 +4654,159 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  // The failure commits, then the process exits before the run-update listener holds the queue.
+  it.effect.each([
+    ["provider_error", ["queued", true]],
+    ["validation_error", ["starting", false]],
+    ["usage_limit", ["queued", false]],
+  ] as const)(
+    "applies the queue rules to a restarted card's answer when %s goes unhandled before a restart",
+    ([failureClass, expected]) =>
+      Effect.gen(function* () {
+        const threadId = ThreadId.make(`restart-card-answer-unhandled-${failureClass}`);
+        const card = yield* restartWithOpenCard(threadId, []);
+        yield* card.send("later", "agent", true);
+        yield* card.answer("answer");
+        // The listener skips a terminal update under this id, as if the process had exited.
+        const unhandled = CommandId.make(`command:runtime-reconcile:${threadId}`);
+        yield* card.end("later", "failed", "", {}, failureClass, unhandled);
+        assert.deepEqual(yield* card.answerState, ["queued", false]);
+        yield* card.restart;
+        assert.deepEqual(yield* card.answerState, [...expected]);
+      }),
+  );
+
+  it.effect("starts a card's answer given after the provider failure that a restart follows", () =>
+    Effect.gen(function* () {
+      const card = yield* restartWithOpenCard(ThreadId.make("restart-card-after-failure"), []);
+      yield* card.send("later", "agent", true);
+      yield* card.end("later", "failed");
+      yield* TestClock.adjust("1 second");
+      yield* card.answer("answer");
+      yield* card.restart;
+      assert.deepEqual(yield* card.answerState, ["starting", false]);
+    }),
+  );
+
+  it.effect("holds a restarted card's answer behind a worktree the restart left uncreated", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadId = ThreadId.make("restart-card-answer-worktree");
+      const card = yield* restartWithOpenCard(threadId, []);
+      yield* card.send("later", "agent", true);
+      const later = yield* card.runFor("later");
+      const { thread } = yield* orchestrator.getThreadProjection(threadId);
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make(`${threadId}:no-worktree`),
+            type: "thread.metadata-updated",
+            threadId,
+            occurredAt: now,
+            payload: { ...thread, worktreePath: null },
+          },
+          {
+            id: EventId.make(`${threadId}:preparing`),
+            type: "run.updated",
+            threadId,
+            runId: later.id,
+            occurredAt: now,
+            payload: {
+              ...later,
+              status: "preparing",
+              workspacePreparation: { type: "worktree", baseRef: "main" },
+            },
+          },
+        ],
+      });
+      yield* card.answer("answer");
+      assert.deepEqual(yield* card.answerState, ["queued", false]);
+      yield* card.restart;
+      assert.deepEqual(yield* card.answerState, ["queued", true]);
+    }),
+  );
+
+  // The run is stored as sending before the provider is called and its turn is stored after, so a
+  // process that exits between the two leaves no sign of whether the provider took the prompt.
+  it.effect.each(["starting", "running"] as const)(
+    "never sends a restarted card's answer again once its %s turn may have reached the provider",
+    (status) =>
+      Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const threadId = ThreadId.make(`restart-card-answer-maybe-sent-${status}`);
+        const card = yield* restartWithOpenCard(threadId, []);
+        yield* card.answer("answer");
+        const run = yield* card.runFor(card.answerId);
+        const startedAt = yield* DateTime.now;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`${threadId}:sending`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              occurredAt: startedAt,
+              payload: { ...run, status, startedAt },
+            },
+          ],
+        });
+        yield* card.restart;
+        assert.deepEqual(yield* card.answerState, ["queued", true]);
+        yield* card.restart;
+        assert.deepEqual(yield* card.answerState, ["queued", true]);
+      }),
+  );
+
+  it.effect("keeps what a restart held in order after the answer to its card completes", () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("restart-card-answer-keeps-holds");
+      const card = yield* restartWithOpenCard(threadId, ["person", "agent"]);
+      const witness = yield* queueTestThread(ThreadId.make(`${threadId}-witness`));
+      yield* card.send("later", "agent", true);
+      yield* card.answer("answer");
+      yield* card.end("later", "failed", "", {}, "validation_error");
+      assert.equal(yield* Queue.take(card.startedRunIds), (yield* card.runFor(card.answerId)).id);
+      assert.deepEqual(yield* card.heldKeys, ["person", "agent"]);
+      yield* witness.send("active", "agent", true);
+      yield* witness.send("queued", "agent", false);
+      yield* card.end(card.answerId, "completed");
+      // Commits after the answer's ending, so its own start means that ending was handled.
+      yield* witness.end("active", "completed");
+      assert.equal(yield* Queue.take(witness.startedRunIds), (yield* witness.runFor("queued")).id);
+      assert.deepEqual(yield* card.heldKeys, ["person", "agent"]);
+    }),
+  );
+
+  it.effect(
+    "starts only a card's answer after a restart, in no other thread and no other run",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const threadId = ThreadId.make("restart-card-answer-only");
+        const card = yield* restartWithOpenCard(threadId, []);
+        const other = yield* queueTestThread(ThreadId.make(`${threadId}-other`));
+        yield* other.send("active", "agent", true);
+        yield* other.send("queued", "agent", false);
+        const unhandled = CommandId.make(`command:runtime-reconcile:${threadId}`);
+        yield* other.end("active", "completed", "", {}, "provider_error", unhandled);
+        // Nothing holds it and nothing runs ahead of it, so only the missing mark keeps it waiting.
+        yield* orchestrator.startRecoveredCardAnswers;
+        const waiting = yield* other.runFor("queued");
+        assert.deepEqual([waiting.status, waiting.queueHeld === true], ["queued", false]);
+
+        // An unmarked run ahead of the answer in its own thread is not started in its place.
+        yield* card.send("later", "agent", true);
+        yield* card.send("ahead", "agent", false);
+        yield* card.answer("answer");
+        yield* card.end("later", "completed", "", {}, "provider_error", unhandled);
+        yield* orchestrator.startRecoveredCardAnswers;
+        assert.equal((yield* card.runFor("ahead")).status, "queued");
+        assert.deepEqual(yield* card.answerState, ["queued", false]);
+      }),
+  );
+
   it.effect("waits to start a restarted card's answer while the provider is over its limit", () =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("restart-card-answer-usage-limit");
@@ -4590,7 +4821,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       // means the limited turn's ending was handled too.
       yield* witness.end("active", "completed");
       assert.equal(yield* Queue.take(witness.startedRunIds), (yield* witness.runFor("queued")).id);
-      assert.equal((yield* card.answerState)[0], "queued");
+      assert.deepEqual(yield* card.answerState, ["queued", false]);
     }),
   );
 

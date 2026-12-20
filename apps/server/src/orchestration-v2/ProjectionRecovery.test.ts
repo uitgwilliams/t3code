@@ -335,6 +335,14 @@ it.effect("selects unfinished recovery work without reading settled thread histo
       yield* createRun(threadId, "queued", threadId === queued ? { ordinal: 2 } : {});
     }
     yield* createRun(blocked, "waiting", { ordinal: 2 });
+    const answersRuntimeRequestId = RuntimeRequestId.make("request:recovery:answered");
+    const answered = yield* createThread("card-answer");
+    yield* createRun(answered, "queued", { answersRuntimeRequestId });
+    const heldAnswer = yield* createThread("card-answer-held");
+    yield* createRun(heldAnswer, "queued", { answersRuntimeRequestId, queueHeld: true });
+    const behindAnswer = yield* createThread("card-answer-behind");
+    yield* createRun(behindAnswer, "queued", { answersRuntimeRequestId });
+    yield* createRun(behindAnswer, "waiting", { ordinal: 2 });
     const background = yield* createThread("background");
     yield* createRun(background, "completed");
     yield* projections.apply({
@@ -410,13 +418,14 @@ it.effect("selects unfinished recovery work without reading settled thread histo
     for (const [kind, expected, ...indexes] of [
       [
         "runtime",
-        [archived, background, blocked, outboxOnly, queued, requestOnly],
+        [archived, background, blocked, answered, behindAnswer, outboxOnly, queued, requestOnly],
         "nodes_live_idx",
         "runs_recovery_idx",
         "provider_threads_pending_tasks_idx",
         "subagents_settled_idx",
       ],
-      ["queued-runs", [queued], "runs_recovery_idx"],
+      ["queued-runs", [answered, heldAnswer, queued], "runs_recovery_idx"],
+      ["card-answers", [answered], "runs_recovery_idx"],
       ["restart-continuations", [], "turn_items_recovery_idx", "runs_recovery_idx"],
       ["unread-steers", [], "turn_items_active_run_idx"],
       ["delegated-completions", [delivery], "runs_delegated_delivery_idx"],
@@ -1410,7 +1419,7 @@ it.effect.each([
         status: "ready",
         cwd: "/workspace",
         model: modelSelection.model,
-        capabilities: CodexProviderCapabilitiesV2,
+        capabilities: CodexProviderCapabilities,
         createdAt: now,
         updatedAt: now,
         lastError: null,
