@@ -2,7 +2,10 @@ import { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Scope from "effect/Scope";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -60,7 +63,8 @@ it.effect(
   "backs off with stale results, resets on success and evicts the oldest of 16 projects",
   () =>
     Effect.gen(function* () {
-      let next: typeof success | typeof failure = success;
+      let next: typeof success | typeof failure | { kind: "not_configured" } = success;
+      let random = 0.5;
       let calls = 0;
       const scheduler = yield* makeBoardScheduler(
         () =>
@@ -68,14 +72,21 @@ it.effect(
             calls++;
             return next;
           }),
-        () => 0.5,
+        () => random,
       );
       const read = (id: string) => scheduler(environmentId, ProjectId.make(id), false);
       const first = yield* read("first");
       expect(first.kind).toBe("current");
       next = failure;
       let failures = 0;
-      for (const seconds of [30, 60, 120, 300, 300]) {
+      for (const [sample, delay] of [
+        [0, 25_500],
+        [1, 69_000],
+        [0.5, 120_000],
+        [0.5, 300_000],
+        [0.5, 300_000],
+      ] as const) {
+        random = sample;
         failures++;
         expect(yield* read("first")).toMatchObject({
           kind: "stale",
@@ -83,7 +94,7 @@ it.effect(
           consecutiveFailures: failures,
           ...(first.kind === "current" && { lastSuccessAt: first.lastSuccessAt }),
         });
-        yield* TestClock.adjust(`${seconds * 1000 - 1} millis`);
+        yield* TestClock.adjust(`${delay - 1} millis`);
         const before = calls;
         expect((yield* read("first")).kind).toBe("stale");
         expect(calls).toBe(before);
@@ -92,8 +103,94 @@ it.effect(
       expect((yield* read("absent")).kind).toBe("unavailable");
       next = success;
       expect(yield* read("first")).toMatchObject({ kind: "current", consecutiveFailures: 0 });
-      for (let index = 0; index < 16; index++) yield* read(`extra-${index}`);
       next = failure;
-      expect(yield* read("first")).toMatchObject({ kind: "unavailable", consecutiveFailures: 1 });
+      expect(yield* read("first")).toMatchObject({ kind: "stale", consecutiveFailures: 1 });
+      next = success;
+      for (let index = 0; index < 15; index++) yield* read(`extra-${index}`);
+      expect((yield* read("first")).kind).toBe("stale");
+      yield* read("extra-15");
+      yield* TestClock.adjust("30 seconds");
+      next = failure;
+      expect(yield* read("first")).toMatchObject({ kind: "stale", consecutiveFailures: 2 });
+      expect(yield* read("extra-0")).toMatchObject({ kind: "unavailable", consecutiveFailures: 1 });
+
+      const cached = yield* read("extra-15");
+      expect(cached).toMatchObject({ kind: "stale", consecutiveFailures: 1 });
+      yield* TestClock.adjust("30 seconds");
+      next = { kind: "not_configured" };
+      expect(yield* read("extra-15")).toEqual({ kind: "not_configured" });
+      next = failure;
+      expect(yield* read("extra-15")).toMatchObject({
+        kind: "unavailable",
+        consecutiveFailures: 1,
+      });
     }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "waits for a closing read and keeps the same project independent across environments",
+  () =>
+    Effect.gen(function* () {
+      const starts = yield* Queue.unbounded<EnvironmentId>();
+      const closing = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const otherEnvironment = EnvironmentId.make("other");
+      const id = ProjectId.make("project");
+      let first = true;
+      const scheduler = yield* makeBoardScheduler(
+        (environment) =>
+          Effect.gen(function* () {
+            yield* Queue.offer(starts, environment);
+            if (first) {
+              first = false;
+              return yield* Effect.never.pipe(
+                Effect.ensuring(
+                  Deferred.succeed(closing, undefined).pipe(
+                    Effect.andThen(Deferred.await(release)),
+                  ),
+                ),
+              );
+            }
+            return success;
+          }),
+        () => 0.5,
+      );
+      const original = yield* scheduler(environmentId, id, false).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      expect(yield* Queue.take(starts)).toBe(environmentId);
+      const interrupting = yield* Fiber.interrupt(original).pipe(Effect.forkChild);
+      yield* Deferred.await(closing);
+      yield* Effect.gen(function* () {
+        const replacement = yield* scheduler(environmentId, id, false).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        expect(replacement.pollUnsafe()).toBeUndefined();
+        expect(yield* Queue.size(starts)).toBe(0);
+        const independent = yield* scheduler(otherEnvironment, id, false).pipe(
+          Effect.forkChild({ startImmediately: true }),
+        );
+        expect(yield* Queue.poll(starts)).toEqual(Option.some(otherEnvironment));
+        expect(yield* Fiber.join(independent)).toMatchObject({ kind: "current" });
+        yield* Deferred.succeed(release, undefined);
+        expect(yield* Fiber.await(replacement)).toMatchObject(Exit.succeed({ kind: "current" }));
+        expect(yield* Queue.take(starts)).toBe(environmentId);
+      }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)));
+      yield* Fiber.join(interrupting);
+    }).pipe(Effect.scoped),
+);
+
+it.effect("settles repeated reads after the scheduler scope closes", () =>
+  Effect.gen(function* () {
+    const scope = yield* Scope.make();
+    const scheduler = yield* makeBoardScheduler(
+      () => Effect.succeed(success),
+      () => 0.5,
+    ).pipe(Effect.provideService(Scope.Scope, scope));
+    yield* Scope.close(scope, Exit.void);
+    const read = scheduler(environmentId, ProjectId.make("closed"), false);
+    expect((yield* Effect.exit(read))._tag).toBe("Failure");
+    const second = yield* read.pipe(Effect.forkChild({ startImmediately: true }));
+    expect(second.pollUnsafe()).toMatchObject({ _tag: "Failure" });
+  }),
 );

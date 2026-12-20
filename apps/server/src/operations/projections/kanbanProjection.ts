@@ -299,6 +299,8 @@ export function kanbanProjection(input: {
       : thread?.runs.find((entry) => entry.runId === claim.runId);
     const failedRunHasSuccessor = run !== undefined && failedRun(run) && newer(successor);
     const currentRun = run && activeRun(run) ? run.runId : null;
+    const finished = claim.status === "done" || claim.status === "released";
+    const runUpdatedAt = run?.updatedAt;
     const pendingBlocker =
       workerThreadId === null
         ? undefined
@@ -333,13 +335,25 @@ export function kanbanProjection(input: {
       fallbackTitle: claim.branch || taskId,
       claimStatus: claim.status,
       failedRunHasSuccessor,
-      runStatus: run?.status ?? (ownsCurrentRun ? work.runlessStatus : null),
+      runStatus:
+        run?.status ??
+        (ownsCurrentRun && work.runlessStatus
+          ? work.runlessStatus
+          : thread && claim.status === "running"
+            ? undefined
+            : null),
+      ...(finished &&
+        ownsCurrentRun &&
+        runUpdatedAt !== undefined &&
+        time(runUpdatedAt) > time(claim.updatedAt) && { settledAt: runUpdatedAt }),
       ...(prKey !== undefined && { claimPrKey: prKey }),
       linkedPrs: claimPr ? [...ownPrs, claimPr] : input.linkedPrs === null ? null : ownPrs,
       deleted: Boolean(thread?.deletedAt),
       archived: Boolean(thread?.archivedAt),
       superseded:
-        (claim.status === "done" || claim.status === "released") && newer(activeSuccessor),
+        finished &&
+        newer(activeSuccessor) &&
+        !(ownsCurrentRun && (currentRun !== null || pendingBlocker !== undefined)),
       ...(stale.has(pickKey(claim)) && {
         staleClaim:
           (activeCounts.get(task) ?? 0) > 1 ? "stale_claim_parallel_unreleased" : "stale_claim",
