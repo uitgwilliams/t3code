@@ -11,6 +11,7 @@ import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 
@@ -46,6 +47,8 @@ export const relevantOperationsEventTypes = [
   "thread.settled",
   "thread.unsettled",
   "thread.metadata-updated",
+  "thread.model-selection-updated",
+  "thread.provider-switched",
   "thread.pull-request-synced",
   "thread.pull-request-link-updated",
   "run.created",
@@ -56,9 +59,13 @@ export const relevantOperationsEventTypes = [
 const relevantSet: ReadonlySet<string> = new Set(relevantOperationsEventTypes);
 
 export function isRelevantOperationsEvent(event: OrchestrationV2DomainEvent): boolean {
-  return event.type === "turn-item.updated"
-    ? event.payload.type === "secret_request" || event.payload.type === "link_request"
-    : relevantSet.has(event.type);
+  if (event.type === "turn-item.updated") {
+    return event.payload.type === "secret_request" || event.payload.type === "link_request";
+  }
+  if (event.type === "node.updated") {
+    return event.payload.kind === "root_turn" && event.payload.runId === null;
+  }
+  return relevantSet.has(event.type);
 }
 
 function earliestDeadline(hints: Iterable<TimerHint>, subs: Iterable<Subscriber>) {
@@ -109,6 +116,7 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <E>(
   const boardRetryAt = new Map<ProjectId, number>();
   const hubWake = yield* Queue.sliding<void>(1);
   const boardWake = yield* Queue.sliding<void>(1);
+  const lifecycle = Semaphore.makeUnsafe(1);
   let activeScope: Scope.Closeable | null = null;
   let dropCacheFiber: Fiber.Fiber<void> | null = null;
   let dirty: { first: number; last: number } | null = null;
@@ -170,27 +178,64 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <E>(
     }),
   );
 
-  const runBoardLoop = Effect.fnUntraced(function* (envId: EnvironmentId) {
+  const watchDomainEvents = Effect.fnUntraced(function* () {
+    let attempt = 0;
     while (true) {
-      const reg = yield* host.projects();
-      if (reg.kind !== "registered") return;
-      const focused = new Set<ProjectId>();
-      for (const s of subscribers)
-        if (s.projectId) focused.add(reg.members.get(s.projectId)?.projectId ?? s.projectId);
+      const exit = yield* Effect.exit(
+        Stream.runForEach(domainEvents, (e) => {
+          attempt = 0;
+          return isRelevantOperationsEvent(e) ? markDirty() : Effect.void;
+        }),
+      );
+      if (Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)) return;
+      attempt++;
+      yield* Effect.logWarning("OperationsRefreshHub domainEvents stream ended; resubscribing", {
+        attempt,
+        cause: Exit.isFailure(exit) ? Cause.pretty(exit.cause) : "ended",
+      });
+      yield* markDirty();
+      yield* Effect.sleep(Duration.millis(Math.min(30_000, 1_000 * 2 ** Math.min(attempt - 1, 5))));
+    }
+  });
+
+  type RegistryResult = Effect.Success<
+    ReturnType<OperationsSources.OperationsSources["Service"]["projects"]>
+  >;
+  const runBoardLoop = Effect.fnUntraced(function* (
+    envId: EnvironmentId,
+    initial: Exclude<RegistryResult, { readonly kind: "not_configured" }>,
+  ) {
+    let pending: RegistryResult | null = initial;
+    let lastKind: "registered" | "failure" = initial.kind;
+    while (true) {
+      const reg: RegistryResult = pending ?? (yield* host.projects());
+      pending = null;
+      if (reg.kind === "not_configured") return;
+      if (reg.kind !== lastKind) {
+        lastKind = reg.kind;
+        yield* markDirty();
+      }
       const now = yield* Clock.currentTimeMillis;
       let nextWakeAt = Number.POSITIVE_INFINITY;
-      for (const { projectId } of reg.projects.values()) {
-        const isFocused = focused.has(projectId);
-        const interval = isFocused ? 60_000 : 180_000;
-        const obs = yield* host.observeBoard(envId, projectId, isFocused, { background: true });
-        if (obs?.kind === "not_configured") continue;
-        const due =
-          obs?.kind === "current"
-            ? Date.parse(obs.lastSuccessAt) + interval
-            : obs && !(obs.kind === "stale" && obs.code === "refresh_pending")
-              ? Math.max(boardRetryAt.get(projectId) ?? 0, now + 30_000)
-              : now + interval;
-        if (due < nextWakeAt) nextWakeAt = due;
+      if (reg.kind === "registered") {
+        const focused = new Set<ProjectId>();
+        for (const s of subscribers)
+          if (s.projectId) focused.add(reg.members.get(s.projectId)?.projectId ?? s.projectId);
+        for (const { projectId } of reg.projects.values()) {
+          const isFocused = focused.has(projectId);
+          const interval = isFocused ? 60_000 : 180_000;
+          const obs = yield* host.observeBoard(envId, projectId, isFocused, { background: true });
+          if (obs?.kind === "not_configured") continue;
+          const due =
+            obs?.kind === "current"
+              ? Date.parse(obs.lastSuccessAt) + interval
+              : obs && !(obs.kind === "stale" && obs.code === "refresh_pending")
+                ? Math.max(boardRetryAt.get(projectId) ?? 0, now + 30_000)
+                : now + interval;
+          if (due < nextWakeAt) nextWakeAt = due;
+        }
+      } else {
+        nextWakeAt = now + ([...subscribers].some((s) => s.projectId) ? 60_000 : 180_000);
       }
       const target = Number.isFinite(nextWakeAt) ? nextWakeAt : now + 60_000;
       const wait = Math.max(1_000, target - (yield* Clock.currentTimeMillis));
@@ -202,83 +247,90 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <E>(
     readonly projectId?: ProjectId;
     readonly window?: "24h" | "7d";
   }) {
-    const sub: Subscriber = {
-      projectId: input.projectId,
-      window: input.window ?? "24h",
-      queue: yield* Queue.sliding<number>(1),
-    };
-    subscribers.add(sub);
-    if (subscribers.size > 1) {
-      Queue.offerUnsafe(boardWake, undefined);
-      syncTimer(yield* Clock.currentTimeMillis);
-      return sub;
-    }
-    if (dropCacheFiber) yield* Fiber.interrupt(dropCacheFiber);
-    dropCacheFiber = null;
-    yield* Queue.clear(hubWake);
-    yield* Queue.clear(boardWake);
-    bumpRevision(yield* Clock.currentTimeMillis);
-    const scope = (activeScope = yield* Scope.fork(hubScope));
-    const envId = yield* environment.getEnvironmentId;
-    const fork = <A, E2>(e: Effect.Effect<A, E2>) =>
-      Effect.forkIn(e, scope, { startImmediately: true });
-    const relaySig =
-      sql`SELECT state, COUNT(*) AS n, MAX(updated_at) AS u, SUM(origin_revision) AS r,
-      SUM(desk_generation) AS g, MIN(expires_at_ms) AS e1, MAX(expires_at_ms) AS e2, MIN(expires_at) AS e3
-      FROM g3_desk_card_relays WHERE environment_id = ${envId} GROUP BY state ORDER BY state`.pipe(
-        NodeSqliteClient.readOnly,
-        Effect.map(JSON.stringify),
-        Effect.orElseSucceed(() => "error"),
-      );
-    yield* fork(
-      Stream.runForEach(domainEvents, (e) =>
-        isRelevantOperationsEvent(e) ? markDirty() : Effect.void,
-      ).pipe(Effect.ignore),
-    );
-    yield* fork(runScheduler);
-    yield* fork(
-      Effect.flatMap(relaySig, (initial) => {
-        let last = initial;
-        return Effect.forever(
-          Effect.sleep("10 seconds").pipe(
-            Effect.andThen(relaySig),
-            Effect.flatMap((next) => (next === last ? Effect.void : ((last = next), markDirty()))),
-          ),
+    return yield* lifecycle.withPermit(
+      Effect.gen(function* () {
+        const sub: Subscriber = {
+          projectId: input.projectId,
+          window: input.window ?? "24h",
+          queue: yield* Queue.sliding<number>(1),
+        };
+        subscribers.add(sub);
+        if (subscribers.size > 1) {
+          Queue.offerUnsafe(boardWake, undefined);
+          syncTimer(yield* Clock.currentTimeMillis);
+          return sub;
+        }
+        if (dropCacheFiber) yield* Fiber.interrupt(dropCacheFiber);
+        dropCacheFiber = null;
+        yield* Queue.clear(hubWake);
+        yield* Queue.clear(boardWake);
+        bumpRevision(yield* Clock.currentTimeMillis);
+        const scope = (activeScope = yield* Scope.fork(hubScope));
+        const envId = yield* environment.getEnvironmentId;
+        const fork = <A, E2>(e: Effect.Effect<A, E2>) =>
+          Effect.forkIn(e, scope, { startImmediately: true });
+        const relaySig =
+          sql`SELECT state, COUNT(*) AS n, MAX(updated_at) AS u, SUM(origin_revision) AS r,
+          SUM(desk_generation) AS g, MIN(expires_at_ms) AS e1, MAX(expires_at_ms) AS e2, MIN(expires_at) AS e3
+          FROM g3_desk_card_relays WHERE environment_id = ${envId} GROUP BY state ORDER BY state`.pipe(
+            NodeSqliteClient.readOnly,
+            Effect.map(JSON.stringify),
+            Effect.orElseSucceed(() => "error"),
+          );
+        yield* fork(watchDomainEvents());
+        yield* fork(runScheduler);
+        yield* fork(
+          Effect.flatMap(relaySig, (initial) => {
+            let last = initial;
+            return Effect.forever(
+              Effect.sleep("10 seconds").pipe(
+                Effect.andThen(relaySig),
+                Effect.flatMap((next) =>
+                  next === last ? Effect.void : ((last = next), markDirty()),
+                ),
+              ),
+            );
+          }),
         );
+        const initialReg = yield* host.projects();
+        if (initialReg.kind === "not_configured") return sub;
+        if (host.boardUpdates) {
+          yield* fork(
+            Stream.runForEach(host.boardUpdates, (u) => {
+              boardRetryAt.set(u.projectId, u.retryAt);
+              Queue.offerUnsafe(boardWake, undefined);
+              return u.changed ? markDirty() : Effect.void;
+            }).pipe(Effect.ignore),
+          );
+        }
+        yield* fork(runBoardLoop(envId, initialReg));
+        return sub;
       }),
     );
-    if ((yield* host.projects()).kind !== "registered") return sub;
-    if (host.boardUpdates) {
-      yield* fork(
-        Stream.runForEach(host.boardUpdates, (u) => {
-          boardRetryAt.set(u.projectId, u.retryAt);
-          Queue.offerUnsafe(boardWake, undefined);
-          return u.changed ? markDirty() : Effect.void;
-        }).pipe(Effect.ignore),
-      );
-    }
-    yield* fork(runBoardLoop(envId));
-    return sub;
   });
 
   const unregister = Effect.fn("OperationsRefreshHub.unregisterSubscriber")(function* (
     sub: Subscriber,
   ) {
-    subscribers.delete(sub);
-    if (subscribers.size > 0) {
-      Queue.offerUnsafe(boardWake, undefined);
-      syncTimer(yield* Clock.currentTimeMillis);
-      return;
-    }
-    const scope = activeScope;
-    activeScope = dirty = timer = null;
-    timerHints.clear();
-    boardRetryAt.clear();
-    if (scope) yield* Scope.close(scope, Exit.void);
-    if (host.cancelBackgroundRefreshes) yield* host.cancelBackgroundRefreshes;
-    dropCacheFiber = yield* Effect.sleep("30 seconds").pipe(
-      Effect.andThen(Effect.sync(() => void (subscribers.size === 0 && cache.clear()))),
-      Effect.forkIn(hubScope, { startImmediately: true }),
+    return yield* lifecycle.withPermit(
+      Effect.gen(function* () {
+        subscribers.delete(sub);
+        if (subscribers.size > 0) {
+          Queue.offerUnsafe(boardWake, undefined);
+          syncTimer(yield* Clock.currentTimeMillis);
+          return;
+        }
+        const scope = activeScope;
+        activeScope = dirty = timer = null;
+        timerHints.clear();
+        boardRetryAt.clear();
+        if (scope) yield* Scope.close(scope, Exit.void);
+        if (host.cancelBackgroundRefreshes) yield* host.cancelBackgroundRefreshes;
+        dropCacheFiber = yield* Effect.sleep("30 seconds").pipe(
+          Effect.andThen(Effect.sync(() => void (subscribers.size === 0 && cache.clear()))),
+          Effect.forkIn(hubScope, { startImmediately: true }),
+        );
+      }),
     );
   });
 
