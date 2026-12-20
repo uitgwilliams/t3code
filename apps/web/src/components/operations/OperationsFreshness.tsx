@@ -98,8 +98,8 @@ export function OperationsFreshness({
                   {states[row.status][0]} {m(states[row.status][1])}
                 </Badge>
               </div>
-              <span className="text-muted-foreground">{gt`Last success: ${operationsTime(row.lastSuccessAt) ?? gt`Unknown`}`}</span>
-              <span className="text-muted-foreground">{gt`Last attempt: ${operationsTime(row.lastAttemptAt) ?? gt`Unknown`}`}</span>
+              <span className="text-muted-foreground">{gt`Last success: ${{ time: operationsTime(row.lastSuccessAt) ?? gt`Unknown` }}`}</span>
+              <span className="text-muted-foreground">{gt`Last attempt: ${{ time: operationsTime(row.lastAttemptAt) ?? gt`Unknown` }}`}</span>
             </li>
           ))}
         </ul>

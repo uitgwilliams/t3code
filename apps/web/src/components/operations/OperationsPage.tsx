@@ -78,7 +78,7 @@ function OperationsHeader({ label, children }: { label?: string; children?: Reac
       <div className="flex min-w-0 flex-wrap items-baseline gap-x-2">
         <h1 className="text-lg font-semibold">{gt`Operations`}</h1>
         {label && (
-          <p className="text-xs break-words text-muted-foreground">{gt`${label} · Read-only`}</p>
+          <p className="text-xs break-words text-muted-foreground">{gt`${{ label }} · Read-only`}</p>
         )}
       </div>
       {children}
@@ -134,7 +134,8 @@ function OperationsQuery({ atom, environmentId, label, children }: OperationsQue
         {children}
         {message && (
           <div role="status" className="rounded-lg border bg-muted/30 p-3 text-sm">
-            {m(message)} {lastGood && gt`Showing the last successful snapshot from ${lastGood}.`}
+            {m(message)}{" "}
+            {lastGood && gt`Showing the last successful snapshot from ${{ lastGood }}.`}
             {status === "error" && (
               <Button variant="link" size="sm" onClick={refresh}>
                 <T>Retry</T>
