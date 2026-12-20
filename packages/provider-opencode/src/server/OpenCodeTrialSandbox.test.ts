@@ -21,6 +21,8 @@ import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
 import * as Sandbox from "./OpenCodeTrialSandbox.ts";
 import { openTrialNetwork, trialGoBaseUrl } from "./OpenCodeTrialNetwork.ts";
 import { prepareWorktree, trialGit } from "./OpenCodeTrialWorktree.ts";
+import type { Permission } from "@opencode/client/effect";
+import { OpenCodeTrialSandboxMode, ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
 
 const fakeCli = `#!/bin/sh
 case "$1" in
@@ -73,7 +75,10 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stub:
     test ! -e "$HOME/.launch" && test ! -e "$HOME/.local/share/opencode/auth.json" || exit 1
     exec /usr/bin/python3 -IS -c '
 import http.server, json, os, sys
-assert json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])["mcp"] == {}
+config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+assert config["mcp"] == {}
+assert config["plugin"] == []
+assert config["instructions"] == []
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -129,26 +134,91 @@ const runSandbox = (
     },
   );
 
-it("sets non-interactive OpenCode permissions for each trial mode", () => {
-  const policy = { runtimeMode: "full-access", interactionMode: "default" } as const;
-  const readOnly = Sandbox.permissionRules("opencode-trial-ro", policy);
-  const writable = Sandbox.permissionRules("opencode-trial-rw-sandbox", policy);
-  for (const action of ["shell", "bash", "edit"]) {
-    assert.deepInclude(readOnly, { action, resource: "*", effect: "deny" });
-    assert.deepInclude(writable, { action, resource: "*", effect: "allow" });
+const wildcardMatches = (value: string, pattern: string) =>
+  new RegExp(
+    `^${pattern
+      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+      .replace(/\*/g, ".*")
+      .replace(/\?/g, ".")}$`,
+    "s",
+  ).test(value);
+
+const evaluatePermission = (
+  rules: ReadonlyArray<Permission.Rule>,
+  action: string,
+  resource = "*",
+): Permission.Rule["effect"] | undefined => {
+  let effect: Permission.Rule["effect"] | undefined;
+  for (const rule of rules) {
+    if (wildcardMatches(action, rule.action) && wildcardMatches(resource, rule.resource)) {
+      effect = rule.effect;
+    }
   }
-  for (const permissions of [readOnly, writable]) {
-    assert.deepInclude(permissions, {
-      action: "external_directory",
-      resource: "*",
-      effect: "deny",
-    });
-    assert.deepInclude(permissions, { action: "read", resource: "*.env*", effect: "deny" });
-    assert.deepInclude(permissions, { action: "read", resource: "*/policies/*", effect: "deny" });
-    assert.notInclude(
-      permissions.map((rule) => rule.effect),
-      "ask",
-    );
+  return effect;
+};
+
+const envValueFromArgv = (argv: ReadonlyArray<string>, name: string): string | undefined => {
+  for (let index = 0; index + 2 < argv.length; index++) {
+    if (argv[index] === "--setenv" && argv[index + 1] === name) return argv[index + 2];
+  }
+  return undefined;
+};
+
+it("evaluates non-interactive OpenCode permissions for every trial and runtime mode", () => {
+  for (const mode of OpenCodeTrialSandboxMode.literals) {
+    for (const runtimeMode of RuntimeMode.literals) {
+      for (const interactionMode of ProviderInteractionMode.literals) {
+        const permissions = Sandbox.permissionRules(mode, { runtimeMode, interactionMode });
+        const context = `${mode}/${runtimeMode}/${interactionMode}`;
+        const writable = mode === "opencode-trial-rw-sandbox" && interactionMode !== "plan";
+        const expectShell = writable && runtimeMode === "full-access" ? "allow" : "deny";
+        const expectEdit =
+          writable && (runtimeMode === "full-access" || runtimeMode === "auto-accept-edits")
+            ? "allow"
+            : "deny";
+
+        assert.strictEqual(evaluatePermission(permissions, "task"), "deny", context);
+        assert.strictEqual(evaluatePermission(permissions, "subagent"), "deny", context);
+        assert.strictEqual(
+          evaluatePermission(permissions, "webfetch", "https://example.invalid"),
+          "deny",
+          context,
+        );
+        assert.strictEqual(evaluatePermission(permissions, "external_directory"), "deny", context);
+        assert.strictEqual(
+          evaluatePermission(permissions, "read", "src/index.ts"),
+          "allow",
+          context,
+        );
+        assert.strictEqual(
+          evaluatePermission(permissions, "read", "nested/.env.prod"),
+          "deny",
+          context,
+        );
+        assert.strictEqual(
+          evaluatePermission(permissions, "read", "sub/policies/routing.md"),
+          "deny",
+          context,
+        );
+        assert.strictEqual(evaluatePermission(permissions, "shell"), expectShell, context);
+        assert.strictEqual(evaluatePermission(permissions, "bash"), expectShell, context);
+        assert.strictEqual(
+          evaluatePermission(permissions, "edit", "src/index.ts"),
+          expectEdit,
+          context,
+        );
+        assert.strictEqual(
+          evaluatePermission(permissions, "edit", "nested/.env.prod"),
+          "deny",
+          context,
+        );
+        assert.notInclude(
+          permissions.map((rule) => rule.effect),
+          "ask",
+          context,
+        );
+      }
+    }
   }
 });
 
@@ -231,6 +301,12 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
         runSandbox(sandbox, fixture.environment, ...args);
 
       for (const sandbox of [ro, rw]) {
+        const trialConfig = JSON.parse(
+          envValueFromArgv(sandbox.argv, "OPENCODE_CONFIG_CONTENT") ?? "null",
+        ) as { mcp?: unknown; plugin?: unknown; instructions?: unknown };
+        assert.deepStrictEqual(trialConfig.mcp, {});
+        assert.deepStrictEqual(trialConfig.plugin, []);
+        assert.deepStrictEqual(trialConfig.instructions, []);
         const goodRead = run(sandbox, "read", NodePath.join(fixture.cwd, "source.txt"));
         assert.strictEqual(goodRead.status, 0, goodRead.stderr);
         assert.strictEqual(goodRead.stdout, "workspace-fixture");
@@ -504,8 +580,80 @@ function setGitConfig(value: string | undefined) {
   return previous;
 }
 
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "refuses trial worktrees with Git command drivers without requiring mv --exchange",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      const worktree = {
+        cwd: fixture.cwd,
+        protectedPath: () => false,
+        writable: false,
+      };
+
+      git(fixture.cwd, "config", "filter.fixture.clean", "fixture-command");
+      const previousConfig = setGitConfig("/dev/null");
+      try {
+        const refusal = yield* prepareWorktree(worktree).pipe(Effect.scoped, Effect.flip);
+        assert.strictEqual(refusal.reason, "git-command-driver");
+      } finally {
+        setGitConfig(previousConfig);
+      }
+      git(fixture.cwd, "config", "--unset", "filter.fixture.clean");
+
+      const settings: ReadonlyArray<readonly [string, string]> = [
+        ["filter.fixture.clean", "fixture-command"],
+        ["filter.fixture.smudge", "fixture-command"],
+        ["filter.fixture.process", "fixture-command"],
+        ["diff.external", "fixture-command"],
+        ["diff.fixture.textconv", "fixture-command"],
+        ["diff.fixture.command", "fixture-command"],
+        ["merge.fixture.driver", "fixture-command"],
+        ["gpg.program", "fixture-command"],
+        ["gpg.ssh.program", "fixture-command"],
+        ["gpg.ssh.defaultKeyCommand", "fixture-command"],
+        ["core.sshCommand", "fixture-command"],
+        ["core.askPass", "fixture-command"],
+        ["credential.helper", "!fixture-command"],
+        ["credential.https://example.invalid.helper", "!fixture-command"],
+        ["credential.https://example.invalid/repo.git.helper", "/usr/bin/fixture-helper"],
+        ["credential.https://example.invalid/store.helper", "store"],
+        ["remote.origin.receivepack", "fixture-receivepack"],
+        ["remote.origin.uploadpack", "fixture-uploadpack"],
+      ];
+      for (const [setting, value] of settings) {
+        git(fixture.cwd, "config", setting, value);
+        for (const writable of [false, true]) {
+          const refusal = yield* prepareWorktree({ ...worktree, writable }).pipe(
+            Effect.scoped,
+            Effect.flip,
+          );
+          assert.strictEqual(
+            refusal.reason,
+            "git-command-driver",
+            `${setting} (writable=${writable})`,
+          );
+        }
+        git(fixture.cwd, "config", "--unset", setting);
+      }
+
+      git(fixture.cwd, "config", "extensions.worktreeConfig", "true");
+      for (const [setting, value] of [
+        ["credential.https://example.invalid.helper", "!fixture-command"],
+        ["gpg.ssh.defaultKeyCommand", "fixture-command"],
+        ["remote.origin.receivepack", "fixture-receivepack"],
+        ["remote.origin.uploadpack", "fixture-uploadpack"],
+      ] as const) {
+        git(fixture.cwd, "config", "--worktree", setting, value);
+        const refusal = yield* prepareWorktree(worktree).pipe(Effect.scoped, Effect.flip);
+        assert.strictEqual(refusal.reason, "git-command-driver", `worktree ${setting}`);
+        git(fixture.cwd, "config", "--worktree", "--unset", setting);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
-  "refuses trial worktrees with Git command drivers and rechecks config before write-back",
+  "rechecks Git command drivers before write-back",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -525,38 +673,16 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAva
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
       git(fixture.cwd, "config", "--unset", "include.path");
 
-      git(fixture.cwd, "config", "filter.fixture.clean", "fixture-command");
-      const previousConfig = setGitConfig("/dev/null");
-      try {
-        const refusal = yield* prepareWorktree(worktree).pipe(Effect.scoped, Effect.flip);
-        assert.strictEqual(refusal.reason, "git-command-driver");
-      } finally {
-        setGitConfig(previousConfig);
-      }
-      git(fixture.cwd, "config", "--unset", "filter.fixture.clean");
-
-      for (const setting of [
-        "filter.fixture.clean",
-        "filter.fixture.smudge",
-        "filter.fixture.process",
-        "diff.external",
-        "diff.fixture.textconv",
-        "diff.fixture.command",
-        "merge.fixture.driver",
-        "gpg.program",
-        "gpg.ssh.program",
-        "core.sshCommand",
-        "core.askPass",
-        "credential.helper",
-      ]) {
-        git(
-          fixture.cwd,
-          "config",
-          setting,
-          setting === "credential.helper" ? "!fixture-command" : "fixture-command",
-        );
-        const refusal = yield* prepareWorktree(worktree).pipe(Effect.scoped, Effect.flip);
-        assert.strictEqual(refusal.reason, "git-command-driver", setting);
+      for (const [setting, value] of [
+        ["credential.https://example.invalid.helper", "!fixture-command"],
+        ["gpg.ssh.defaultKeyCommand", "fixture-command"],
+        ["remote.origin.receivepack", "fixture-receivepack"],
+        ["remote.origin.uploadpack", "fixture-uploadpack"],
+      ] as const) {
+        git(fixture.cwd, "config", setting, value);
+        const refusal = yield* trial.writeBack.pipe(Effect.flip);
+        assert.strictEqual(refusal.reason, "git-command-driver", `write-back ${setting}`);
+        assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
         git(fixture.cwd, "config", "--unset", setting);
       }
     }).pipe(Effect.provide(NodeServices.layer)),
@@ -727,6 +853,134 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
       assert.include(refused.detail, "task worktree changed");
       assert.strictEqual(yield* fs.readFileString(edited), "external change\n");
       assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+  "prepares hard-linked node_modules at any depth and refuses write-back before staging",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const storeFile = NodePath.join(NodePath.dirname(fixture.worktreesRoot), "pnpm-store-file");
+      yield* fs.writeFileString(storeFile, "store-fixture\n");
+      const dependencyPaths = ["node_modules", "nested/node_modules"];
+      for (const path of dependencyPaths) {
+        const file = NodePath.join(fixture.cwd, path, ".pnpm/pkg/index.js");
+        yield* fs.makeDirectory(NodePath.dirname(file), { recursive: true });
+        NodeFS.linkSync(storeFile, file);
+      }
+
+      const readLiveTree = () =>
+        NodeFS.readdirSync(fixture.cwd, { recursive: true, withFileTypes: true })
+          .map((entry) => {
+            const path = NodePath.join(entry.parentPath, entry.name);
+            const relative = NodePath.relative(fixture.cwd, path);
+            if (entry.isDirectory()) return [relative];
+            return [
+              relative,
+              entry.isSymbolicLink() ? NodeFS.readlinkSync(path) : NodeFS.readFileSync(path),
+            ];
+          })
+          .sort(([left], [right]) => String(left).localeCompare(String(right)));
+
+      const ro = yield* prepareWorktree({
+        cwd: fixture.cwd,
+        protectedPath: () => false,
+        writable: false,
+      });
+      const rw = yield* prepareWorktree({
+        cwd: fixture.cwd,
+        protectedPath: () => false,
+        writable: true,
+      });
+      for (const trial of [ro, rw]) {
+        for (const path of dependencyPaths) {
+          assert.isFalse(yield* fs.exists(NodePath.join(trial.directory, path)));
+        }
+      }
+
+      const before = readLiveTree();
+      yield* fs.writeFileString(NodePath.join(rw.directory, "source.txt"), "trial edit");
+      yield* fs.writeFileString(NodePath.join(rw.directory, "new.txt"), "trial output");
+      const result = yield* Effect.result(rw.writeBack);
+      assert(result._tag === "Failure", "Write-back unexpectedly succeeded with node_modules");
+      const refused = result.failure;
+      assert.strictEqual(refused._tag, "OpenCodeTrialWorkspaceError");
+      assert.include(refused.detail, "worktrees with node_modules");
+      assert.deepEqual(readLiveTree(), before);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "refuses hard links outside node_modules, including inside a protected directory",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const storeFile = NodePath.join(NodePath.dirname(fixture.worktreesRoot), "store-file");
+      yield* fs.writeFileString(storeFile, "store-fixture\n");
+      yield* fs.makeDirectory(NodePath.join(fixture.cwd, "extra-secret/nested"), {
+        recursive: true,
+      });
+
+      for (const relative of ["extra-secret/nested/key.txt", "copied-hardlink.txt"]) {
+        const file = NodePath.join(fixture.cwd, relative);
+        NodeFS.linkSync(storeFile, file);
+        const result = yield* Effect.result(
+          prepareWorktree({
+            cwd: fixture.cwd,
+            protectedPath: (path) => path === "extra-secret",
+            writable: false,
+          }),
+        );
+        assert(result._tag === "Failure", `Preparation unexpectedly accepted ${relative}`);
+        assert.include(result.failure.detail, "hard link or special file");
+        yield* fs.remove(file);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+  "writes back without node_modules and refuses a concurrent nested save inside a protected directory",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const protectedFile = NodePath.join(fixture.cwd, "extra-secret/nested/key.txt");
+      yield* fs.makeDirectory(NodePath.dirname(protectedFile), { recursive: true });
+      yield* fs.writeFileString(protectedFile, "protected data");
+      const trial = yield* prepareWorktree({
+        cwd: fixture.cwd,
+        protectedPath: (path) => path === "extra-secret",
+        writable: true,
+      });
+      const output = NodePath.join(trial.directory, "edit.txt");
+      const live = NodePath.join(fixture.cwd, "edit.txt");
+      const hardLink = NodePath.join(trial.directory, "hard-linked-output.txt");
+      NodeFS.linkSync(NodePath.join(trial.directory, "source.txt"), hardLink);
+      const hardLinkRefusal = yield* trial.writeBack.pipe(Effect.flip);
+      assert.include(hardLinkRefusal.detail, "hard link or special file");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "hard-linked-output.txt")));
+      yield* fs.remove(hardLink);
+
+      yield* fs.writeFileString(output, "first trial edit");
+      yield* trial.writeBack;
+      assert.strictEqual(yield* fs.readFileString(live), "first trial edit");
+      assert.strictEqual(yield* fs.readFileString(protectedFile), "protected data");
+
+      const save = `${protectedFile}.tmp`;
+      yield* fs.writeFileString(save, "concurrent save");
+      yield* fs.rename(save, protectedFile);
+      yield* fs.writeFileString(output, "second trial edit");
+      const result = yield* Effect.result(trial.writeBack);
+      assert(
+        result._tag === "Failure",
+        "Write-back unexpectedly accepted the concurrent protected save",
+      );
+      assert.include(result.failure.detail, "task worktree changed");
+      assert.strictEqual(yield* fs.readFileString(live), "first trial edit");
+      assert.strictEqual(yield* fs.readFileString(protectedFile), "concurrent save");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

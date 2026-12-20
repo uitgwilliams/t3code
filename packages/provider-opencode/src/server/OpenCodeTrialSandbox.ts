@@ -129,6 +129,9 @@ export function permissionRules(
     rule("shell", shell ? "allow" : "deny"),
     rule("bash", shell ? "allow" : "deny"),
     rule("edit", edit ? "allow" : "deny"),
+    rule("task", "deny"),
+    rule("subagent", "deny"),
+    rule("webfetch", "deny"),
     rule("external_directory", "deny"),
     ...protectedTrialGlobs.flatMap((resource): Permission.Rule[] => [
       { action: "read", resource, effect: "deny" },

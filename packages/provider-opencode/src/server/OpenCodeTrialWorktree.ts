@@ -11,6 +11,7 @@ import * as Semaphore from "effect/Semaphore";
 
 type Entry =
   | { readonly kind: "directory"; readonly mode: number }
+  | { readonly kind: "omitted-directory" }
   | {
       readonly kind: "file";
       readonly mode: number;
@@ -54,6 +55,7 @@ async function snapshot(
   options: {
     readonly destination?: string;
     readonly omit?: (relative: string) => boolean;
+    readonly omitNodeModules?: boolean;
     readonly reject?: (relative: string) => boolean;
     readonly omitLinks?: boolean;
     readonly omitGitPointers?: boolean;
@@ -96,6 +98,10 @@ async function snapshot(
     const opened = await handle.stat({ bigint: true });
     if (!stable(expected, opened)) throw new Error("The worktree changed during validation.");
     if (opened.isDirectory()) {
+      if (options.omitNodeModules && NodePath.basename(relative) === "node_modules") {
+        entries.set(relative, { kind: "omitted-directory" });
+        return;
+      }
       entries.set(relative, { kind: "directory", mode });
       if (destination !== undefined) await NodeFSP.mkdir(destination, { mode: 0o700 });
       const directory = fdPath(handle.fd);
@@ -146,9 +152,9 @@ async function snapshot(
 function sameEntry(left: Entry | undefined, right: Entry | undefined): boolean {
   if (left === undefined || right === undefined) return left === right;
   if (left.kind === "link") return right.kind === "link" && left.target === right.target;
+  if (left.kind === "omitted-directory") return right.kind === "omitted-directory";
   return (
-    right.kind !== "link" &&
-    left.kind === right.kind &&
+    right.kind === left.kind &&
     left.mode === right.mode &&
     (left.kind === "directory" || (right.kind === "file" && left.hash === right.hash))
   );
@@ -163,7 +169,9 @@ function sameTree(left: Tree, right: Tree): boolean {
 
 async function setModes(root: string, entries: Tree): Promise<void> {
   for (const [path, entry] of Array.from(entries).reverse()) {
-    if (entry.kind !== "link") await NodeFSP.chmod(NodePath.join(root, path), entry.mode);
+    if (entry.kind !== "link" && entry.kind !== "omitted-directory") {
+      await NodeFSP.chmod(NodePath.join(root, path), entry.mode);
+    }
   }
 }
 
@@ -305,13 +313,14 @@ async function rejectGitCommandDrivers(cwd: string): Promise<void> {
     "--show-scope",
     "--includes",
     "--get-regexp",
-    "^(gpg\\.(program|.*\\.program)|core\\.(sshcommand|askpass)|credential\\.helper)$",
+    "^(gpg\\.(program|.*\\.program|ssh\\.defaultkeycommand)|core\\.(sshcommand|askpass)|credential\\.(.+\\.)?helper|remote\\..*\\.(receivepack|uploadpack))$",
   ]);
   const fields = localCommands.stdout.split("\0");
   const unsafeLocal = fields.some((scope, index) => {
     if (index % 2 !== 0 || (scope !== "local" && scope !== "worktree")) return false;
     const [name, ...value] = (fields[index + 1] ?? "").split("\n");
-    return name !== "credential.helper" || value.join("\n").trimStart().startsWith("!");
+    const trimmed = value.join("\n").trimStart();
+    return name !== "credential.helper" || trimmed.startsWith("!") || trimmed.startsWith("/");
   });
   if (result.found || unsafeLocal) {
     throw new TrialWorkspaceError({
@@ -408,12 +417,14 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
       const initialConfig = await gitConfigPaths(input.cwd);
       const protectedPath = (relative: string) =>
         input.protectedPath(relative) ||
+        relative.split("/").includes("node_modules") ||
         underPath(input.cwd, relative, initialHooks) ||
         initialMonitors.some((path) => underPath(input.cwd, relative, path)) ||
         initialConfig.some((file) => underPath(input.cwd, relative, file));
       const source = await snapshot(input.cwd, {
         destination: directory,
         omit: (path) => path !== "" && protectedPath(path),
+        omitNodeModules: true,
         omitLinks: true,
         omitGitPointers: true,
       });
@@ -435,11 +446,20 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
         }
         return false;
       };
+      const hasOmittedDirectory = Array.from(source.values()).some(
+        (entry) => entry.kind === "omitted-directory",
+      );
       let baseline = source;
       let visible: Tree = new Map(Array.from(source).filter(([path]) => !isOmitted(path)));
       await setModes(directory, visible);
 
       const writeBack = Effect.fn("OpenCodeTrialWorktree.writeBack")(function* () {
+        if (hasOmittedDirectory) {
+          return yield* new TrialWorkspaceError({
+            detail:
+              "Read-write OpenCode trials are not supported yet for worktrees with node_modules.",
+          });
+        }
         yield* Effect.tryPromise({
           try: async () => {
             const scratch = await NodeFSP.mkdtemp(NodePath.join(root, "writeback-"));
@@ -509,7 +529,8 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
                 ...Array.from(output, ([path, entry]): [string, Entry] => {
                   const previous = baseline.get(path);
                   if (previous && sameEntry(visible.get(path), entry)) return [path, previous];
-                  if (entry.kind === "link") return [path, entry];
+                  if (entry.kind === "link" || entry.kind === "omitted-directory")
+                    return [path, entry];
                   const mode =
                     entry.kind === "directory" || (entry.mode & 0o111) !== 0 ? 0o755 : 0o644;
                   return [path, { ...entry, mode }];
