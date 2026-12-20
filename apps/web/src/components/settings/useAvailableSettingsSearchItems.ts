@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { useLocation } from "@tanstack/react-router";
 import type { EnvironmentId } from "@t3tools/contracts";
+import { offersOperations } from "../operations/overview.logic";
 import { useOptionalSettingsScope } from "./SettingsScopeContext";
 import { useMessages } from "gt-react";
 import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
@@ -134,6 +135,7 @@ export function useAvailableSettingsSearchItems(hasRolesEnvironment: boolean) {
     hasEnvironment,
     hasProviderSettingsEnvironment,
     hasRolesEnvironment,
+    hasOperationsEnvironment: environments.some(offersOperations),
     canManageLocalBackend,
     isWslSettingsRowVisible: wslSettingsRowVisible,
     hasThreadAutoSettlement,

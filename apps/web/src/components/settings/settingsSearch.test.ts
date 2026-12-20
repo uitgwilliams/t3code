@@ -102,6 +102,26 @@ describe("searchSettings", () => {
     }
   });
 
+  it("puts Operations next to Roles and gates its search entry", () => {
+    for (const enabled of [false, true]) {
+      const paths = settingsNavGroups(false, false, true, enabled).flatMap((group) => group.paths);
+      const items = filterAvailableSettingsSearchItems({
+        hasCloudPublicConfig: false,
+        hasEnvironment: true,
+        hasProviderSettingsEnvironment: true,
+        canManageLocalBackend: false,
+        isWslSettingsRowVisible: false,
+        hasThreadAutoSettlement: false,
+        hasOperationsEnvironment: enabled,
+      });
+      expect(paths.includes("/operations")).toBe(enabled);
+      expect(searchSettings("operations", items).some((item) => item.to === "/operations")).toBe(
+        enabled,
+      );
+      if (enabled) expect(paths[paths.indexOf("/settings/roles") + 1]).toBe("/operations");
+    }
+  });
+
   it("finds settings by the section heading they sit under", () => {
     const ids = (query: string) => searchSettings(query).map((item) => item.id);
     expect(ids("creation")).toEqual(

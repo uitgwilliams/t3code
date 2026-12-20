@@ -29,6 +29,7 @@ export type SettingsPath =
   | "/settings/snap-shot"
   | "/settings/providers"
   | "/settings/roles"
+  | "/operations"
   | "/settings/tools"
   | "/settings/threads"
   | "/settings/browser"
@@ -71,6 +72,7 @@ export interface SettingsSearchItem {
   readonly environmentOnly?: boolean;
   readonly providerSettingsOnly?: boolean;
   readonly roleRoutingOnly?: boolean;
+  readonly operationsOnly?: boolean;
   readonly localBackendManagementOnly?: boolean;
   readonly localEnvironmentOnly?: boolean;
   readonly primaryEnvironmentOnly?: boolean;
@@ -90,6 +92,7 @@ export interface SettingsSearchAvailability {
   readonly hasEnvironment: boolean;
   readonly hasProviderSettingsEnvironment: boolean;
   readonly hasRolesEnvironment?: boolean;
+  readonly hasOperationsEnvironment?: boolean;
   readonly canManageLocalBackend: boolean;
   readonly isWslSettingsRowVisible: boolean;
   readonly hasThreadAutoSettlement: boolean;
@@ -115,6 +118,7 @@ export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string>> = {
   "/settings/snap-shot": msg("SnapShots"),
   "/settings/providers": msg("Providers"),
   "/settings/roles": msg("Roles"),
+  "/operations": msg("Operations"),
   "/settings/threads": msg("Threads"),
   "/settings/browser": msg("Browser"),
   "/settings/devices": msg("Devices"),
@@ -165,6 +169,7 @@ const ALL_SETTINGS_NAV_GROUPS: ReadonlyArray<SettingsNavGroup> = [
     paths: [
       "/settings/providers",
       "/settings/roles",
+      "/operations",
       "/settings/tools",
       "/settings/threads",
       "/settings/browser",
@@ -195,21 +200,24 @@ export function settingsNavGroups(
   hasSecretProvidersEnvironment: boolean,
   hasMcpGatewayEnvironment: boolean,
   hasRolesEnvironment = false,
+  hasOperationsEnvironment = false,
 ) {
   const key =
     Number(hasSecretProvidersEnvironment) * 4 +
     Number(hasMcpGatewayEnvironment) * 2 +
-    Number(hasRolesEnvironment);
+    Number(hasRolesEnvironment) +
+    Number(hasOperationsEnvironment) * 8;
   return NAV_GROUPS_BY_AVAILABILITY[key]!;
 }
 
-const NAV_GROUPS_BY_AVAILABILITY = Array.from({ length: 8 }, (_, flags) =>
+const NAV_GROUPS_BY_AVAILABILITY = Array.from({ length: 16 }, (_, flags) =>
   ALL_SETTINGS_NAV_GROUPS.map((group) => ({
     ...group,
     paths: group.paths.filter(
       (path) =>
         (path !== "/settings/secrets" || (flags & 4) !== 0) &&
         (path !== "/settings/tools" || (flags & 2) !== 0) &&
+        (path !== "/operations" || (flags & 8) !== 0) &&
         (path !== "/settings/roles" || (flags & 1) !== 0),
     ),
   })),
@@ -279,6 +287,12 @@ const SOURCE_CONTROL_HOST_TERMS = sourceControlClients.definitions
   .join(" ");
 
 const SETTINGS_SEARCH_ITEMS = [
+  {
+    id: "operations-overview",
+    title: msg("Operations"),
+    to: "/operations",
+    operationsOnly: true,
+  },
   {
     id: "storage-worktree-keep-when",
     targetId: "storage-worktrees",
@@ -1841,6 +1855,7 @@ const SETTINGS_CATEGORY_SCOPES: Readonly<Record<SettingsPath, SettingsSearchScop
   "/settings/keybindings": null,
   "/settings/providers": null,
   "/settings/roles": null,
+  "/operations": null,
   "/settings/threads": null,
   "/settings/browser": null,
   "/settings/devices": null,
@@ -1982,6 +1997,7 @@ export function filterAvailableSettingsSearchItems(
       (!item.cloudOnly || availability.hasCloudPublicConfig) &&
       (!item.environmentOnly || availability.hasEnvironment) &&
       (!item.providerSettingsOnly || availability.hasProviderSettingsEnvironment) &&
+      (!item.operationsOnly || availability.hasOperationsEnvironment === true) &&
       (!item.roleRoutingOnly || availability.hasRolesEnvironment === true) &&
       (!item.localBackendManagementOnly || availability.canManageLocalBackend) &&
       (!item.localEnvironmentOnly || !availability.localEnvironmentDisabled) &&

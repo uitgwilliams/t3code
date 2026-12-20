@@ -190,6 +190,38 @@ const setup = (
   });
 
 describe("operations queries", () => {
+  it.effect("reads again after unmounting and remounting the same session", () =>
+    Effect.gen(function* () {
+      const { atom, registry, read, replies, waitFor, stopInitial } = yield* setup();
+      const initial = workers(1, 1);
+      yield* Deferred.succeed(yield* replies, initial);
+      yield* waitFor(initial);
+      stopInitial();
+      yield* TestClock.adjust(0);
+      const stop = registry.mount(atom);
+      yield* TestClock.adjust(0);
+      expect(read).toHaveBeenCalledTimes(2);
+      stop();
+    }),
+  );
+  it.effect("reads again after access is restored to the same session and transport", () =>
+    Effect.gen(function* () {
+      const { atom, access, registry, read, replies, waitFor } = yield* setup();
+      const initial = workers(1, 1);
+      yield* Deferred.succeed(yield* replies, initial);
+      yield* waitFor(initial);
+      const signal = access(environmentId);
+      registry.set(signal, { status: "denied" });
+      expect(registry.get(atom)).toMatchObject({ status: "denied", data: null });
+      yield* TestClock.adjust(0);
+      registry.set(signal, ready());
+      yield* TestClock.adjust(0);
+      expect(read).toHaveBeenCalledTimes(2);
+      const restored = workers(2, 1);
+      yield* Deferred.succeed(yield* replies, restored);
+      yield* waitFor(restored);
+    }),
+  );
   it.effect("accepts hello completion and equal revisions, rejecting older revisions", () =>
     Effect.gen(function* () {
       const { atom, hello, registry, replies, waitFor, read } = yield* setup();
