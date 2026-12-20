@@ -24,6 +24,7 @@ type TimerHint = {
   readonly window: "24h" | "7d";
   expiry: number | null;
   drop: number | null;
+  workersDrop?: number | null;
 };
 type Subscriber = {
   readonly projectId: ProjectId | undefined;
@@ -90,6 +91,7 @@ function earliestDeadline(hints: Iterable<TimerHint>, subs: Iterable<Subscriber>
     for (const s of subs) {
       if (!matchesSubscriber(h, s)) continue;
       if (h.expiry !== null && h.expiry < min) min = h.expiry;
+      if (h.workersDrop != null && h.workersDrop < min) min = h.workersDrop;
       if (s.window === h.window && h.drop !== null && h.drop < min) min = h.drop;
     }
   }
@@ -100,6 +102,7 @@ export class OperationsRefreshHub extends Context.Service<
   OperationsRefreshHub,
   {
     readonly currentRevision: () => number;
+    readonly subscriberScope: () => Scope.Scope | null;
     readonly observeRegistryFailure: Effect.Effect<void>;
     readonly observeTimerHint: (hint: TimerHint) => Effect.Effect<void>;
     readonly subscribe: <A extends { readonly revision: number }, E>(
@@ -158,9 +161,12 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
       if (s.window === h.window) matchDrop = true;
       if (matchExpiry && matchDrop) break;
     }
-    if (!matchExpiry) h.expiry = null;
+    if (!matchExpiry) {
+      h.expiry = null;
+      h.workersDrop = null;
+    }
     if (!matchDrop) h.drop = null;
-    return h.expiry !== null || h.drop !== null;
+    return h.expiry !== null || h.drop !== null || h.workersDrop != null;
   };
   const syncTimer = (now: number, notify = true) => {
     const next = earliestDeadline(timerHints.values(), subscribers);
@@ -203,7 +209,8 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
         for (const [k, h] of timerHints) {
           if (h.expiry !== null && h.expiry <= wallNow) h.expiry = null;
           if (h.drop !== null && h.drop <= wallNow) h.drop = null;
-          if (h.expiry === null && h.drop === null) timerHints.delete(k);
+          if (h.workersDrop != null && h.workersDrop <= wallNow) h.workersDrop = null;
+          if (h.expiry === null && h.drop === null && h.workersDrop == null) timerHints.delete(k);
         }
         timer = null;
         syncTimer(wallNow, false);
@@ -433,7 +440,8 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
     const prev = timerHints.get(key);
     const expiry = minDeadline(prev?.expiry ?? null, hint.expiry);
     const drop = minDeadline(prev?.drop ?? null, hint.drop);
-    if (expiry === null && drop === null) return;
+    const workersDrop = minDeadline(prev?.workersDrop ?? null, hint.workersDrop ?? null);
+    if (expiry === null && drop === null && workersDrop === null) return;
     const memberProjectIds =
       prev?.memberProjectIds?.length || hint.memberProjectIds?.length
         ? [...new Set([...(prev?.memberProjectIds ?? []), ...(hint.memberProjectIds ?? [])])]
@@ -444,6 +452,7 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
       window: hint.window,
       expiry,
       drop,
+      workersDrop,
     };
     if (!pruneHint(merged)) return;
     timerHints.set(key, merged);
@@ -471,6 +480,7 @@ const make = Effect.fn("OperationsRefreshHub.make")(function* <EOpen, EStream>(
 
   return OperationsRefreshHub.of({
     currentRevision: () => revision,
+    subscriberScope: () => activeScope,
     observeRegistryFailure: Effect.sync(() => {
       if (subscribers.size === 0 || registryFailedInRead) return;
       registryFailedInRead = true;
