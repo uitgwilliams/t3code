@@ -214,8 +214,13 @@ export const OperationsViewResult = Schema.Union([
 ]);
 export type OperationsViewResult = typeof OperationsViewResult.Type;
 
-export const OperationsStreamEvent = Schema.TaggedStruct("hello", {
-  ...OperationsObservation.fields,
-  viewCounts: Schema.Struct({ overview: Count }),
-});
+export const OperationsStreamEvent = Schema.Union([
+  Schema.TaggedStruct("hello", {
+    ...OperationsObservation.fields,
+    viewCounts: Schema.Struct({ overview: Count }),
+  }),
+  Schema.TaggedStruct("update", {
+    revision: NonNegativeInt,
+  }),
+]);
 export type OperationsStreamEvent = typeof OperationsStreamEvent.Type;

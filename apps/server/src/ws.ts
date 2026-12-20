@@ -182,6 +182,7 @@ import * as ScheduledTasks from "./scheduledTasks/ScheduledTaskService.ts";
 import * as Workflows from "./workflows/Workflows.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
+import * as OperationsRefreshHub from "./operations/OperationsRefreshHub.ts";
 import * as OperationsService from "./operations/OperationsService.ts";
 import * as OperationsSources from "./operations/OperationsSources.ts";
 import * as DeskRelay from "./desk/DeskRelay.ts";
@@ -5404,7 +5405,10 @@ export const layerWsRpc = (
   ).pipe(
     Layer.provide(
       operationsService === undefined
-        ? OperationsService.layer.pipe(Layer.provide(OperationsSources.layerDisabled))
+        ? OperationsService.layer.pipe(
+            Layer.provide(OperationsRefreshHub.layer),
+            Layer.provide(OperationsSources.layerDisabled),
+          )
         : Layer.succeed(OperationsService.OperationsService, operationsService),
     ),
   );
@@ -5684,5 +5688,10 @@ export const layer = Layer.unwrap(
   }),
 ).pipe(
   Layer.provide(NpmRelease.layer),
-  Layer.provide(OperationsService.layer.pipe(Layer.provide(OperationsSources.layerHost))),
+  Layer.provide(
+    OperationsService.layer.pipe(
+      Layer.provide(OperationsRefreshHub.layer),
+      Layer.provide(OperationsSources.layerHost),
+    ),
+  ),
 );

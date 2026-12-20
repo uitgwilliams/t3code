@@ -20,6 +20,7 @@ import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as OperationsRefreshHub from "./OperationsRefreshHub.ts";
 import * as Operations from "./OperationsService.ts";
 import { capabilities } from "./capabilities.ts";
 import { fitViewRows, viewPage } from "./viewBudget.ts";
@@ -31,6 +32,7 @@ const encodeStreamEvent = Schema.encodeSync(OperationsStreamEvent);
 const environmentId = EnvironmentId.make("test-env");
 const fixture = (host = Sources.layerDisabled) =>
   Operations.layer.pipe(
+    Layer.provide(OperationsRefreshHub.layerWithEvents(Stream.never)),
     Layer.provide(host),
     Layer.provide(
       Layer.succeed(ServerEnvironment.ServerEnvironment, {
@@ -446,8 +448,8 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
       const incomplete = yield* operations.getView({ ...input, view });
       expect(incomplete._tag).toBe(view);
       if (incomplete._tag === "kanban") expect(incomplete.columns.blocked.totalCount).toBeNull();
-      if (incomplete._tag === "workers" || incomplete._tag === "blockers")
-        expect(incomplete.totalCount).toBeNull();
+      if (incomplete._tag === "blockers") expect(incomplete.totalCount).toBeNull();
+      if (incomplete._tag === "workers") expect(incomplete.totalCount).toBe(1);
     }
   }).pipe(Effect.withTracer(tracer), Effect.provide(fixture(host)));
 });
@@ -746,5 +748,7 @@ it.effect("keeps capped loads partial with unknown totals", () =>
       _tag: "kanban",
       columns: { pending: { totalCount: null, truncated: true } },
     });
+    const workers = yield* operations.getView({ view: "workers" });
+    expect(workers).toMatchObject({ _tag: "workers", totalCount: null, truncated: true });
   }).pipe(Effect.provide(fixture())),
 );

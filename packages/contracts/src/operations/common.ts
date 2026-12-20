@@ -82,7 +82,10 @@ export const OperationsViewInput = Schema.Struct({
 });
 export type OperationsViewInput = typeof OperationsViewInput.Type;
 
-export const OperationsSubscribeInput = OperationsSummaryInput;
+export const OperationsSubscribeInput = Schema.Struct({
+  ...OperationsSummaryInput.fields,
+  updates: Schema.optionalKey(Schema.Boolean),
+});
 export type OperationsSubscribeInput = typeof OperationsSubscribeInput.Type;
 
 export const OperationsObservation = Schema.Struct({

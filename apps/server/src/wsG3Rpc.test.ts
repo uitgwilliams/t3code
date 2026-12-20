@@ -21,6 +21,7 @@ import {
 } from "@t3tools/contracts";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { Headers, HttpRouter, HttpServer } from "effect/http";
@@ -30,6 +31,7 @@ import { RpcMessage, RpcServer } from "effect/rpc";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import {
   layerRpcTestBase,
@@ -47,12 +49,14 @@ import * as DeskRelay from "./desk/DeskRelay.ts";
 import * as DeskReservationAuthority from "./desk/DeskReservationAuthority.ts";
 import * as ServerEnvironment from "./environment/ServerEnvironment.ts";
 import * as Orchestrator from "./orchestration-v2/Orchestrator.ts";
+import * as OrchestrationEventStore from "./persistence/OrchestrationEventStore.ts";
 import * as ThreadManagement from "./orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as PullRequestService from "./pullRequest/PullRequestService.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
 import * as AnalyticsService from "./telemetry/AnalyticsService.ts";
+import * as VcsProcess from "./vcs/VcsProcess.ts";
 import * as Ws from "./ws.ts";
 import { layerWsRpc, WS_RPC_SERVER_OPTIONS } from "./ws.ts";
 
@@ -259,6 +263,9 @@ it.live.each([
           new Promise<void>((resolve, reject) => {
             socket.once("open", resolve);
             socket.once("error", reject);
+            socket.once("unexpected-response", (_req, res) =>
+              reject(new Error(`Unexpected WS response: ${res.statusCode}`)),
+            );
           }),
       );
       assert.equal(socket.extensions, extensions);
@@ -612,4 +619,178 @@ it.effect(
       Effect.provide(Layer.merge(Layer.fresh(layerRpcTestBase), unusedService(RoleRoutingService))),
       Effect.scoped,
     ),
+);
+
+it.effect("shares one OperationsRefreshHub across two WebSocket connections", () =>
+  Effect.gen(function* () {
+    const environmentId = EnvironmentId.make("ws-ops-shared-env");
+    const eventQueue = yield* Queue.unbounded<unknown>();
+    let eventSubscriptions = 0;
+    let activeEventSubscriptions = 0;
+    const closed = yield* Deferred.make<void>();
+    const db = yield* Layer.build(SqlitePersistence.layerMemory);
+    const sql = Context.get(db, SqlClient.SqlClient);
+    yield* sql`DROP TABLE projection_projects`;
+    yield* sql`
+      CREATE TABLE projection_projects (
+        project_id TEXT PRIMARY KEY, title TEXT NOT NULL, lead_thread_id TEXT,
+        deleted_at TEXT, archived_at TEXT, scripts_json TEXT
+      )
+    `;
+    yield* sql`INSERT INTO projection_projects VALUES ('proj-ws', 'WS Project', NULL, NULL, NULL, NULL)`;
+
+    const services = Layer.mergeAll(
+      layerUnusedRpcServices,
+      unusedService(RoleRoutingService),
+      unusedService(VcsProcess.VcsProcess),
+      Layer.succeed(SqlClient.SqlClient, sql),
+      Layer.mock(ServerBrowser.ServerBrowser)({
+        profileReporter: Effect.succeed(() => Effect.void),
+      }),
+      Layer.mock(DeskRelay.DeskRelay)({}),
+      Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({
+        latestAgentSequence: () => Effect.succeed(0),
+      }),
+      Layer.mock(Orchestrator.OrchestratorV2)({
+        streamDomainEventsFrom: (() =>
+          Stream.unwrap(
+            Effect.sync(() => {
+              eventSubscriptions++;
+              activeEventSubscriptions++;
+              return Stream.fromQueue(eventQueue).pipe(
+                Stream.ensuring(
+                  Effect.sync(() => {
+                    activeEventSubscriptions--;
+                  }).pipe(Effect.andThen(Deferred.succeed(closed, undefined))),
+                ),
+              );
+            }),
+          )) as Orchestrator.OrchestratorV2["Service"]["streamDomainEventsFrom"],
+      }),
+      Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+        resolveDirectOwnerTransport: (request) =>
+          Effect.succeed(EnvironmentAuth.directOwnerTransport(request)),
+        resolveAuthenticatedInputTransport: (request) =>
+          Effect.succeed(EnvironmentAuth.authenticatedInputTransport(request)),
+        authenticateWebSocketUpgrade: () =>
+          Effect.succeed({
+            sessionId: AuthSessionId.make("ws-ops-session"),
+            subject: "desktop-bootstrap",
+            method: "bearer-access-token",
+            scopes: [AuthOrchestrationReadScope],
+            provenance: ownerUiProvenance,
+          }),
+      }),
+      Layer.mock(SessionStore.SessionStore)({
+        cookieName: "ws-ops-test",
+        legacyCookieName: undefined,
+        markConnected: () => Effect.void,
+        markDisconnected: () => Effect.void,
+        awaitInvalidation: () => Effect.never,
+      }),
+      Layer.mock(AnalyticsService.AnalyticsService)({
+        record: () => Effect.succeed(true),
+        recordOwners: () => Effect.void,
+      }),
+      Layer.mock(ServerEnvironment.ServerEnvironment)({
+        getEnvironmentId: Effect.succeed(environmentId),
+      }),
+    );
+
+    const context = yield* Layer.build(
+      HttpRouter.serve(Ws.layer, { disableListenLog: true }).pipe(
+        Layer.provideMerge(
+          NodeHttpServer.layer(NodeHttp.createServer, {
+            host: "127.0.0.1",
+            port: 0,
+          }),
+        ),
+        Layer.provide(services),
+        Layer.provide(Layer.fresh(layerRpcTestBase)),
+      ),
+    );
+    const server = Context.get(context, HttpServer.HttpServer);
+    const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+    const openSocket = Effect.gen(function* () {
+      const frames = yield* Queue.unbounded<unknown>();
+      const socket = yield* Effect.acquireRelease(
+        Effect.sync(
+          () =>
+            new WebSocket(
+              `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}`,
+              { origin: "t3code://app" },
+            ),
+        ),
+        (ws) => Effect.sync(() => ws.terminate()),
+      );
+      socket.on("message", (data) => {
+        Queue.offerUnsafe(frames, JSON.parse(data.toString()));
+      });
+      socket.on("close", (code, reason) => {
+        Queue.offerUnsafe(frames, { _tag: "Closed", code, reason: reason.toString() });
+      });
+      yield* Effect.promise(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            socket.once("open", resolve);
+            socket.once("error", reject);
+            socket.once("unexpected-response", (_req, res) =>
+              reject(new Error(`Unexpected WS response: ${res.statusCode}`)),
+            );
+          }),
+      );
+      socket.send(
+        JSON.stringify({
+          _tag: "Request",
+          id: "1",
+          tag: WS_METHODS.operationsSubscribe,
+          headers: [],
+          payload: { updates: true },
+        }),
+      );
+      const nextChunk = Effect.gen(function* () {
+        const msg = (yield* Queue.take(frames)) as {
+          readonly _tag: string;
+          readonly values?: Array<{ readonly _tag: string; readonly revision: number }>;
+        };
+        assert.strictEqual(msg._tag, "Chunk", JSON.stringify(msg));
+        socket.send(JSON.stringify({ _tag: "Ack", requestId: "1" }));
+        return msg.values![0]!;
+      });
+      return { socket, nextChunk };
+    });
+
+    const first = yield* openSocket;
+    const hello1 = yield* first.nextChunk;
+    assert.strictEqual(hello1._tag, "hello");
+
+    const second = yield* openSocket;
+    const hello2 = yield* second.nextChunk;
+    assert.strictEqual(hello2._tag, "hello");
+    assert.isAbove(hello2.revision, hello1.revision);
+    assert.strictEqual(eventSubscriptions, 1);
+    assert.strictEqual(activeEventSubscriptions, 1);
+
+    // One event notifies both sockets with the same new revision.
+    yield* Queue.offer(eventQueue, { type: "thread.created", payload: {} });
+    yield* TestClock.adjust("2 seconds");
+    const up1 = yield* first.nextChunk;
+    const up2 = yield* second.nextChunk;
+    assert.deepEqual(up1, up2);
+    assert.strictEqual(up1._tag, "update");
+    assert.isAbove(up1.revision, hello1.revision);
+
+    // Closing socket 1 keeps watching for socket 2; closing socket 2 stops watching immediately.
+    first.socket.terminate();
+    yield* Queue.offer(eventQueue, { type: "run.updated", payload: {} });
+    yield* TestClock.adjust("2 seconds");
+    const up2After = yield* second.nextChunk;
+    assert.strictEqual(up2After._tag, "update");
+    assert.isAbove(up2After.revision, up1.revision);
+    assert.strictEqual(activeEventSubscriptions, 1);
+
+    second.socket.terminate();
+    yield* Deferred.await(closed);
+    assert.strictEqual(activeEventSubscriptions, 0);
+  }).pipe(Effect.scoped),
 );
