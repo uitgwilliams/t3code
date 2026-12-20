@@ -247,3 +247,56 @@ it.effect("uses the ISO expiry only when milliseconds are absent", () =>
     expect(result.nextExpiryAtMs).toBeNull();
   }).pipe(Effect.provide(sqlite)),
 );
+
+it.effect("F-4 compares successor order against the request run", () =>
+  Effect.gen(function* () {
+    yield* setup();
+    const beforeRequest = "2026-12-18T23:59:58Z";
+    const afterRequest = "2026-12-19T00:00:01Z";
+    for (const [originTime, otherTime, expected] of [
+      ["2026-12-18T23:59:50Z", beforeRequest, undefined],
+      [beforeRequest, "2026-12-18T23:59:50Z", "unresumable_pending_request"],
+    ] as const) {
+      const runs = [
+        { runId, status: "interrupted", createdAt: originTime },
+        {
+          runId: RunId.make("other"),
+          status: "completed",
+          createdAt: otherTime,
+          updatedAt: afterRequest,
+        },
+      ];
+      const result = yield* pendingCardsProjection({
+        ...base,
+        threads: [{ ...thread, runs }],
+        requests: [{ ...request, responseCapability: { type: "not_resumable" } }],
+      });
+      expect(result.blockersByThread.get(threadId)).toBe(expected);
+    }
+  }).pipe(Effect.provide(sqlite)),
+);
+
+it.effect("F-6 excludes null-bound secret relays from standalone cards", () =>
+  Effect.gen(function* () {
+    const insert = yield* setup();
+    yield* insert("attached_to_desk", null, now + 1, "secret_request");
+    const result = yield* pendingCardsProjection({
+      ...base,
+      requests: [],
+      turnItems: [
+        {
+          threadId,
+          requestId: "native",
+          runId,
+          createdAt,
+          kind: "secret_request",
+          status: "waiting",
+          secretStatus: "pending",
+        },
+      ],
+    });
+    expect(result.pending).toMatchObject([
+      { requestId: "native", kind: "secret_request", destination: { threadId: "pm" } },
+    ]);
+  }).pipe(Effect.provide(sqlite)),
+);

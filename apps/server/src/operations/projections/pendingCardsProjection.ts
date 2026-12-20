@@ -76,6 +76,8 @@ const relayKey = (threadId: ThreadId, kind: string, id: string, standalone = fal
   JSON.stringify([threadId, kind, id, standalone]);
 
 function isActiveUnresumableRequest(request: Request, thread: Thread): boolean {
+  const requestRun = thread.runs.find((run) => run.runId === request.runId);
+  const baseline = Date.parse(requestRun?.createdAt ?? request.createdAt);
   return (
     thread.deletedAt === null &&
     thread.archivedAt === null &&
@@ -85,7 +87,7 @@ function isActiveUnresumableRequest(request: Request, thread: Thread): boolean {
     !thread.runs.some(
       (run) =>
         run.runId !== request.runId &&
-        Date.parse(run.createdAt) > Date.parse(request.createdAt) &&
+        Date.parse(run.createdAt) > baseline &&
         (liveRuns.has(run.status) || run.status === "completed"),
     )
   );

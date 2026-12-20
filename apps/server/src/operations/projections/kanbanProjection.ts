@@ -80,7 +80,7 @@ const taskKey = (claim: Claim) =>
   JSON.stringify([claim.environmentId, claim.owningProjectId, claim.taskId]);
 const activeClaim = (claim: Claim) => ["claimed", "running", "needs-input"].includes(claim.status);
 const activeRun = (run: Run) =>
-  ["queued", "preparing", "starting", "running", "waiting"].includes(run.status);
+  ["preparing", "starting", "running", "waiting"].includes(run.status);
 const failedRun = (run: Run) => ["failed", "interrupted", "rolled_back"].includes(run.status);
 const time = (value: string | null) => {
   const result = Date.parse(value ?? "");
@@ -102,6 +102,10 @@ function newest<T>(
     }
   }
   return result;
+}
+
+function currentThreadRun(runs: readonly Run[]) {
+  return newest(runs, (run) => run.createdAt, activeRun) ?? newest(runs, (run) => run.createdAt);
 }
 
 function claimPullRequestKey(claim: Claim) {
@@ -196,14 +200,25 @@ export function kanbanProjection(input: {
       bindings.set(key, bound);
     }
   }
+  const threadWork = new Map<
+    string,
+    {
+      run: Run | undefined;
+      runlessStatus: "starting" | "running" | "waiting" | null;
+      claim: Claim | undefined;
+    }
+  >();
   const workers: Worker[] = [];
   const items: WorkItem[] = [];
 
   for (const [key, thread] of threads) {
-    const run = newest(thread.runs, (entry) => entry.createdAt);
-    const active = newest(thread.runs, (entry) => entry.createdAt, activeRun);
-    const runless =
-      !run && (thread.runlessStatus === "pending" ? "starting" : thread.runlessStatus);
+    const run = currentThreadRun(thread.runs);
+    const activeRunId = run && activeRun(run) ? run.runId : null;
+    const runless = run
+      ? null
+      : thread.runlessStatus === "pending"
+        ? "starting"
+        : (thread.runlessStatus ?? null);
     const pendingBlocker = input.decisions
       ?.get(thread.environmentId)
       ?.blockersByThread.get(thread.threadId);
@@ -213,13 +228,9 @@ export function kanbanProjection(input: {
       newest(
         bound,
         (claim) => claim.createdAt,
-        (claim) => claim.runId !== null && claim.runId === (active ?? run)?.runId,
-      ) ??
-      newest(
-        bound,
-        (claim) => claim.createdAt,
-        (claim) => claim.runId === null,
-      );
+        (claim) => claim.runId === run?.runId,
+      ) ?? newest(bound, (claim) => claim.createdAt);
+    threadWork.set(key, { run, runlessStatus: runless, claim: workerClaim });
     const title = thread.title?.trim() || "";
     const threadRef = { environmentId: thread.environmentId, threadId: thread.threadId };
     const metadata = {
@@ -234,12 +245,12 @@ export function kanbanProjection(input: {
         projectId: thread.owningProjectId,
         title: (title || thread.threadId.slice(0, 12)).slice(0, 160),
         ...(thread.parentThreadId && { parentThreadId: thread.parentThreadId }),
-        activeRunId: active?.runId ?? null,
+        activeRunId,
         role: thread.isProjectLead ? "project_lead" : thread.parentThreadId ? "subagent" : "thread",
         provider: thread.provider,
-        status: active?.status ?? run?.status ?? (runless || "unknown"),
-        startedAt: (active ?? run)?.createdAt ?? null,
-        lastActivityAt: (active ?? run)?.updatedAt ?? thread.updatedAt,
+        status: run?.status ?? (runless || "unknown"),
+        startedAt: run?.createdAt ?? null,
+        lastActivityAt: run?.updatedAt ?? thread.updatedAt,
         ...(workerClaim && { taskId: workerClaim.taskId, pickId: workerClaim.pickId }),
         pathsCount: workerClaim?.paths?.length ?? null,
         isRunlessNative: Boolean(runless),
@@ -257,7 +268,7 @@ export function kanbanProjection(input: {
           title,
           threadRef,
           provider: thread.provider,
-          activeRunId: active?.runId ?? null,
+          activeRunId,
           updatedAt: thread.updatedAt,
           source: run || runless ? "t3_projections" : "t3_linked_prs",
         },
@@ -281,20 +292,12 @@ export function kanbanProjection(input: {
     const activeSuccessor = activePicks.get(task);
     const newer = (pick: Claim | undefined) =>
       pick !== undefined && time(pick.createdAt) > time(claim.createdAt);
-    const boundRun = thread?.runs.find((run) => run.runId === claim.runId);
-    const latestRun = newest(thread?.runs ?? [], (run) => run.createdAt);
-    let run = boundRun ?? (claim.runId === null ? latestRun : undefined);
-    if (run && failedRun(run)) {
-      const failed = run;
-      const newerRun = newest(
-        thread?.runs ?? [],
-        (entry) => entry.createdAt,
-        (entry) =>
-          time(entry.createdAt) > time(failed.createdAt) &&
-          (activeRun(entry) || entry.status === "completed"),
-      );
-      run = newerRun ?? (newer(successor) ? undefined : run);
-    }
+    const work = key === null ? undefined : threadWork.get(key);
+    const ownsCurrentRun = work?.claim === claim;
+    const run = ownsCurrentRun
+      ? work.run
+      : thread?.runs.find((entry) => entry.runId === claim.runId);
+    const failedRunHasSuccessor = run !== undefined && failedRun(run) && newer(successor);
     const currentRun = run && activeRun(run) ? run.runId : null;
     const pendingBlocker =
       workerThreadId === null
@@ -329,10 +332,8 @@ export function kanbanProjection(input: {
       },
       fallbackTitle: claim.branch || taskId,
       claimStatus: claim.status,
-      runStatus:
-        run?.status ??
-        (thread?.runlessStatus === "pending" ? "starting" : thread?.runlessStatus) ??
-        null,
+      failedRunHasSuccessor,
+      runStatus: run?.status ?? (ownsCurrentRun ? work.runlessStatus : null),
       ...(prKey !== undefined && { claimPrKey: prKey }),
       linkedPrs: claimPr ? [...ownPrs, claimPr] : input.linkedPrs === null ? null : ownPrs,
       deleted: Boolean(thread?.deletedAt),

@@ -156,7 +156,7 @@ it("F-2 resolves cross-thread claim PR URLs and bare numbers and counts past-win
   expect(board.page("pending").items).toMatchObject([
     { pickId: "unknown", pendingReason: "unknown_source_state" },
   ]);
-  expect(board.droppedUnresolvedClaims).toBe(1);
+  expect(board.droppedUnresolvedWorkItems).toBe(1);
 });
 
 it("F3 F4 F5 shares blocker reasons and projects active and runless workers", () => {
@@ -226,4 +226,306 @@ it("F3 F4 F5 shares blocker reasons and projects active and runless workers", ()
   expect(blockersProjection(settled).map((row) => row.reasonCode)).toEqual([
     "failed_or_interrupted_run",
   ]);
+});
+
+const earlier = "2026-12-17T00:00:00Z";
+const r1 = RunId.make("r1");
+const r2 = RunId.make("r2");
+const r3 = RunId.make("r3");
+
+function run(runId: typeof r1, status: Thread["runs"][number]["status"], createdAt = earlier) {
+  return { runId, status, createdAt };
+}
+
+it.each([false, true])(
+  "F-1 selects the executing run ahead of queued work (claimed %s)",
+  (claimed) => {
+    const worker = thread("worker", { runs: [run(r1, "running"), run(r2, "queued", updatedAt)] });
+    const board = kanbanProjection({
+      threads: [worker],
+      linkedPrs: [link("worker", 10, "open", "failing")],
+      cutoff,
+      board: claimed
+        ? {
+            claims: [claim("pick", { status: "running", workerThreadId: worker.threadId })],
+            stale: [],
+          }
+        : null,
+    });
+    expect(board.page("running").items).toMatchObject([{ activeRunId: r1 }]);
+    expect(blockersProjection(board)).toEqual([]);
+    expect(workersProjection(board, now)).toMatchObject([{ activeRunId: r1, status: "running" }]);
+  },
+);
+
+it("F-6 queues the only run without reporting it as active", () => {
+  const board = kanbanProjection({
+    threads: [thread("worker", { runs: [run(r1, "queued", updatedAt)] })],
+    linkedPrs: [],
+    board: null,
+    cutoff,
+  });
+  expect(board.page("pending").items).toMatchObject([
+    { pendingReason: "queued_run", activeRunId: null },
+  ]);
+  expect(workersProjection(board, now)).toMatchObject([{ activeRunId: null, status: "queued" }]);
+});
+
+it.each([
+  ["running", updatedAt, "running", "running", "completed"],
+  ["done", updatedAt, "running", "running", "completed"],
+  ["done", earlier, "running", "running", "completed"],
+  ["running", updatedAt, "failed", "blocked", "completed"],
+  ["running", updatedAt, "running", "running", "failed"],
+] as const)(
+  "F-2 follows current run for %s claim at %s with run %s into %s (previous %s)",
+  (status, claimUpdatedAt, runStatus, column, previousStatus) => {
+    const worker = thread("worker", {
+      runs: [run(r1, previousStatus), run(r2, runStatus, updatedAt)],
+    });
+    const board = kanbanProjection({
+      threads: [worker],
+      linkedPrs: [],
+      cutoff,
+      board: {
+        claims: [
+          claim("pick", {
+            status,
+            workerThreadId: worker.threadId,
+            runId: r1,
+            updatedAt: claimUpdatedAt,
+          }),
+        ],
+        stale: [],
+      },
+    });
+    expect(board.page(column).items).toMatchObject([{ pickId: "pick", column }]);
+    expect(board.projects[0]?.progress).toEqual({
+      pending: 0,
+      running: Number(column === "running"),
+      reviewing: 0,
+      blocked: Number(column === "blocked"),
+      doneInWindow: 0,
+    });
+    if (column === "blocked")
+      expect(blockersProjection(board)).toMatchObject([
+        { reasonCode: "failed_or_interrupted_run" },
+      ]);
+    else expect(workersProjection(board, now)).toMatchObject([{ pickId: "pick", activeRunId: r2 }]);
+  },
+);
+
+it.each([r2, r3])("F-2 assigns a shared thread current run %s to a single pick", (current) => {
+  const worker = thread("worker", {
+    runs: [run(r1, "failed"), run(current, "running", updatedAt)],
+  });
+  const first = claim("first", {
+    taskId: "first",
+    status: "running",
+    workerThreadId: worker.threadId,
+    runId: r1,
+    createdAt: earlier,
+  });
+  const second = claim("second", {
+    taskId: "second",
+    status: "running",
+    workerThreadId: worker.threadId,
+    runId: r2,
+  });
+  const board = kanbanProjection({
+    threads: [worker],
+    linkedPrs: [],
+    cutoff,
+    board: { claims: [second, first], stale: [] },
+  });
+  expect(board.page("running").items).toMatchObject([{ pickId: "second", activeRunId: current }]);
+  expect(blockersProjection(board)).toMatchObject([
+    { id: "claim:env:owner:first:first", reasonCode: "failed_or_interrupted_run" },
+  ]);
+  expect(workersProjection(board, now)).toMatchObject([{ pickId: "second", activeRunId: current }]);
+});
+
+it("F-2 prefers a matching pick over a newer pick on the same thread", () => {
+  const worker = thread("worker", { runs: [run(r1, "running"), run(r2, "queued", updatedAt)] });
+  const first = claim("first", {
+    status: "running",
+    workerThreadId: worker.threadId,
+    runId: r1,
+    createdAt: earlier,
+  });
+  const second = claim("second", { status: "running", workerThreadId: worker.threadId, runId: r2 });
+  const board = kanbanProjection({
+    threads: [worker],
+    linkedPrs: [],
+    cutoff,
+    board: { claims: [second, first], stale: [] },
+  });
+  expect(board.page("running").items).toMatchObject([{ pickId: "first", activeRunId: r1 }]);
+  expect(board.page("pending").items).toMatchObject([
+    { pickId: "second", pendingReason: "queued_run" },
+  ]);
+  expect(workersProjection(board, now)).toMatchObject([{ pickId: "first", activeRunId: r1 }]);
+});
+
+it("F-3 keeps a failed running claim pending board reconciliation when a newer pick exists", () => {
+  const worker = thread("worker", { runs: [run(r1, "failed")] });
+  const first = claim("first", {
+    status: "running",
+    workerThreadId: worker.threadId,
+    runId: r1,
+    createdAt: earlier,
+  });
+  const second = claim("second", { status: "running" });
+  const board = kanbanProjection({
+    threads: [worker],
+    linkedPrs: [],
+    cutoff,
+    board: { claims: [second, first], stale: [] },
+  });
+  expect(board.page("pending").items).toMatchObject([
+    { pickId: "first", pendingReason: "active_claim_awaiting_board_reconciliation" },
+  ]);
+  expect(board.page("running").items).toMatchObject([{ pickId: "second" }]);
+  expect(blockersProjection(board)).toEqual([]);
+});
+
+it.each([
+  [null],
+  [
+    [
+      {
+        ...link("worker", 10, "open"),
+        link: { ...link("worker", 10, "open").link, snapshot: null },
+      },
+    ],
+  ],
+] as const)("F-5 counts aged finished work with incomplete PR evidence (%j)", (linkedPrs) => {
+  for (const claimed of [true, false]) {
+    const first = thread("worker", { updatedAt: earlier, runs: [run(r1, "completed")] });
+    const input = {
+      linkedPrs,
+      cutoff,
+      board: claimed
+        ? {
+            claims: [claim("done", { workerThreadId: first.threadId, updatedAt: earlier })],
+            stale: [],
+          }
+        : null,
+    };
+    const old = kanbanProjection({ ...input, threads: [first] });
+    expect(old.page("pending").totalCount).toBe(0);
+    expect(old.droppedUnresolvedWorkItems).toBe(1);
+    const recent = kanbanProjection({
+      ...input,
+      threads: [{ ...first, updatedAt }],
+      board: input.board && {
+        claims: input.board.claims.map((entry) => ({ ...entry, updatedAt })),
+        stale: [],
+      },
+    });
+    expect(recent.page("pending").items).toMatchObject([{ pendingReason: "unknown_source_state" }]);
+    const active = kanbanProjection({
+      ...input,
+      threads: [{ ...first, runs: [run(r1, "running")] }],
+    });
+    expect(active.page("running").totalCount).toBe(1);
+    const open = kanbanProjection({
+      ...input,
+      threads: [first],
+      linkedPrs: [link("worker", 11, "open")],
+    });
+    expect(open.page("pending").totalCount).toBe(1);
+  }
+});
+
+it("F-6 respects pick chronology even when claims arrive newest first", () => {
+  const board = kanbanProjection({
+    threads: [],
+    linkedPrs: [],
+    cutoff,
+    board: {
+      stale: [],
+      claims: [
+        claim("active", { status: "running", createdAt: "2026-12-18T00:00:00Z" }),
+        claim("later"),
+        claim("earlier", { createdAt: earlier }),
+      ],
+    },
+  });
+  expect(board.page("completed").items).toMatchObject([{ pickId: "later" }]);
+});
+
+it("F-6 excludes deleted claims, archived active work and dismissed links", () => {
+  const deleted = thread("deleted", { deletedAt: updatedAt, runs: [run(r1, "running")] });
+  const archive = thread("archive", { archivedAt: updatedAt, runs: [run(r1, "running")] });
+  const dismissed = link("dismissed", 10, "open");
+  const board = kanbanProjection({
+    threads: [deleted, archive, thread("dismissed")],
+    cutoff,
+    linkedPrs: [{ ...dismissed, link: { ...dismissed.link, source: "stack-dismissed" } }],
+    board: {
+      claims: [claim("deleted", { workerThreadId: deleted.threadId, status: "running" })],
+      stale: [],
+    },
+  });
+  expect(board.projects).toEqual([]);
+  expect(workersProjection(board, now)).toEqual([]);
+});
+
+it("F-6 scopes matching thread, project and PR identities to their environments", () => {
+  const other = EnvironmentId.make("other");
+  const worker = thread("worker", { runs: [run(r1, "running")] });
+  const board = kanbanProjection({
+    threads: [worker, { ...worker, environmentId: other, runs: [run(r2, "completed")] }],
+    cutoff,
+    linkedPrs: [{ ...link("worker", 10, "open", "failing"), environmentId: other }],
+    board: {
+      claims: [claim("pick", { workerThreadId: worker.threadId, status: "running", pr: 10 })],
+      stale: [],
+    },
+  });
+  expect(board.page("running").items).toMatchObject([
+    { environmentId, pickId: "pick", linkedPrCount: null },
+  ]);
+  expect(blockersProjection(board)).toMatchObject([
+    { environmentId: other, id: "thread:other:owner:worker" },
+  ]);
+  expect(board.projects).toMatchObject([
+    { environmentId, projectId: owningProjectId },
+    { environmentId: other, projectId: owningProjectId },
+  ]);
+});
+
+it("F-6 carries all claimed pending blockers beyond the default Kanban page", () => {
+  const threads = Array.from({ length: 26 }, (_, index) =>
+    thread(`worker-${index}`, { runs: [run(r1, "running")] }),
+  );
+  const decisions = new Map([
+    [
+      environmentId,
+      {
+        relayCoverageComplete: true,
+        blockersByThread: new Map(
+          threads.map((worker) => [worker.threadId, "pending_decision_blocking"] as const),
+        ),
+      },
+    ],
+  ]);
+  const board = kanbanProjection({
+    threads,
+    linkedPrs: [],
+    cutoff,
+    decisions,
+    board: {
+      claims: threads.map((worker) =>
+        claim(worker.threadId, { status: "running", workerThreadId: worker.threadId }),
+      ),
+      stale: [],
+    },
+  });
+  expect(board.page("blocked").totalCount).toBe(26);
+  expect(blockersProjection(board)).toHaveLength(26);
+  expect(
+    blockersProjection(board).every((row) => row.reasonCode === "pending_decision_blocking"),
+  ).toBe(true);
 });

@@ -272,7 +272,7 @@ describe("bucketWorkItems", () => {
       ],
       cutoff,
     );
-    expect(board.droppedUnresolvedClaims).toBe(1);
+    expect(board.droppedUnresolvedWorkItems).toBe(1);
     expect(board.page("pending").items).toMatchObject([
       { cardKey: "recent", pendingReason: "unknown_source_state" },
     ]);

@@ -25,6 +25,7 @@ type WorkItem = {
     | "pending_decision_blocking"
     | "decision_delivery_issue"
     | "unresumable_pending_request";
+  readonly failedRunHasSuccessor?: boolean;
   readonly superseded?: boolean;
   readonly fallbackTitle?: string;
   readonly deleted?: boolean;
@@ -107,6 +108,22 @@ function splitPrTitle({ title, ...ref }: PrRef & Pick<LinkedPr, "title">) {
   return { title, ref };
 }
 
+function hasUnresolvedPr(item: WorkItem, prs: ReturnType<typeof rankPrs>) {
+  return item.linkedPrs === null || prs.claimPrUnobserved || prs.ranked.length < prs.count;
+}
+
+function isFinished(item: WorkItem) {
+  const { claimStatus, runStatus } = item;
+  const settledRun = runStatus === "completed" || runStatus === "cancelled";
+  if (claimStatus === null) return settledRun;
+  return (
+    (claimStatus === "done" || claimStatus === "released") &&
+    (settledRun ||
+      runStatus === null ||
+      (typeof runStatus === "string" && failedRuns.has(runStatus)))
+  );
+}
+
 function classify(
   item: WorkItem,
   prs: ReturnType<typeof rankPrs>,
@@ -123,7 +140,7 @@ function classify(
   if (activeClaim && item.staleClaim) return { column: "blocked", blockerCode: item.staleClaim };
   if (item.pendingBlocker) return { column: "blocked", blockerCode: item.pendingBlocker };
   if (claimStatus === "needs-input") return { column: "blocked", blockerCode: "lead_sync_drift" };
-  if (failed && (activeClaim || claimStatus === null)) {
+  if (failed && !item.failedRunHasSuccessor && (activeClaim || claimStatus === null)) {
     return { column: "blocked", blockerCode: "failed_or_interrupted_run" };
   }
 
@@ -150,7 +167,6 @@ function classify(
   if (runStatus === "queued") return { column: "pending", pendingReason: "queued_run" };
   if (claimStatus === "claimed") return { column: "pending", pendingReason: "claimed_not_started" };
 
-  if (terminalClaim && prs.claimPrUnobserved) return unknown;
   const primary = open[0];
   if (primary) {
     const pendingReason = primary.isDraft
@@ -160,8 +176,11 @@ function classify(
         : "idle_open_pr_unreviewed";
     return { column: "pending", pendingReason };
   }
-  if (item.linkedPrs == null || prs.claimPrUnobserved || prs.ranked.length < prs.count)
-    return unknown;
+  if (claimStatus === "running" && failed && item.failedRunHasSuccessor) {
+    return { column: "pending", pendingReason: "active_claim_awaiting_board_reconciliation" };
+  }
+
+  if (hasUnresolvedPr(item, prs)) return unknown;
   if (claimStatus === "running" && terminalRun) {
     return { column: "pending", pendingReason: "active_claim_awaiting_board_reconciliation" };
   }
@@ -203,7 +222,7 @@ export function bucketWorkItems(items: readonly WorkItem[], cutoff: number) {
       compareKeys(left.card.cardKey, right.card.cardKey),
   );
 
-  let droppedUnresolvedClaims = 0;
+  let droppedUnresolvedWorkItems = 0;
   for (const item of ordered) {
     if (item.deleted || item.superseded) continue;
     const prs = rankPrs(item.linkedPrs ?? [], item.claimPrKey);
@@ -212,12 +231,13 @@ export function bucketWorkItems(items: readonly WorkItem[], cutoff: number) {
     if (
       placement?.column === "pending" &&
       placement.pendingReason === "unknown_source_state" &&
-      prs.claimPrUnobserved &&
-      (item.claimStatus === "done" || item.claimStatus === "released") &&
+      hasUnresolvedPr(item, prs) &&
+      !item.linkedPrs?.some((pr) => pr.state === "open") &&
+      isFinished(item) &&
       settledTime < cutoff &&
       Number.isFinite(settledTime)
     ) {
-      droppedUnresolvedClaims++;
+      droppedUnresolvedWorkItems++;
       continue;
     }
     if (!placement || (item.archived && placement.column !== "completed")) continue;
@@ -254,7 +274,7 @@ export function bucketWorkItems(items: readonly WorkItem[], cutoff: number) {
 
   return {
     projects: Array.from(projects.values()),
-    droppedUnresolvedClaims,
+    droppedUnresolvedWorkItems,
     page(column: Column, offset = 0, limit = 25) {
       const bucket = columns[column];
       const items = bucket.slice(offset, offset + limit);
