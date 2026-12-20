@@ -768,6 +768,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAva
       assert.strictEqual(modifiedBareRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit3.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(existingBare, "config")));
+      yield* fs.remove(existingBare, { recursive: true });
 
       // Legacy HEAD symlink restored from the live tree completed into a bare repo by the trial.
       const symlinkHeadBare = NodePath.join(fixture.cwd, "nested", "symlink-head-bare");
@@ -823,6 +824,94 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAva
       assert.strictEqual(symlinkEntriesRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit6.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(symlinkEntriesBare, "HEAD")));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+  "refuses mixed-case nested Git directory entries before write-back",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const trial = yield* prepareWorktree({
+        cwd: fixture.cwd,
+        protectedPath: () => false,
+        writable: true,
+      });
+      yield* fs.writeFileString(NodePath.join(trial.directory, "edit.txt"), "trial edit");
+      const mixedBare = NodePath.join(trial.directory, "nested", "mixed-case-bare");
+      yield* fs.makeDirectory(NodePath.join(mixedBare, "Objects"), { recursive: true });
+      yield* fs.makeDirectory(NodePath.join(mixedBare, "REFS"), { recursive: true });
+      yield* fs.writeFileString(NodePath.join(mixedBare, "head"), "ref: refs/heads/main\n");
+      const refusal = yield* trial.writeBack.pipe(Effect.flip);
+      assert.strictEqual(refusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", "mixed-case-bare")));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+  "refuses write-back when an unchanged nested Git dir shares a commondir sibling",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const existingGitDir = NodePath.join(fixture.cwd, "nested", "worktree-gitdir");
+      const sharedCommonDir = NodePath.join(fixture.cwd, "nested", "shared-common");
+      yield* fs.makeDirectory(existingGitDir, { recursive: true });
+      yield* fs.makeDirectory(sharedCommonDir, { recursive: true });
+      yield* fs.writeFileString(NodePath.join(existingGitDir, "HEAD"), "ref: refs/heads/main\n");
+      yield* fs.writeFileString(NodePath.join(existingGitDir, "commondir"), "../shared-common\n");
+      yield* fs.writeFileString(NodePath.join(sharedCommonDir, "config"), "[core]\n");
+
+      const trial = yield* prepareWorktree({
+        cwd: fixture.cwd,
+        protectedPath: (relative) =>
+          relative.split("/").some((part) => part.toLowerCase() === "commondir"),
+        writable: true,
+      });
+      yield* fs.writeFileString(
+        NodePath.join(trial.directory, "nested", "shared-common", "config"),
+        "[core]\n\tfsmonitor = /bin/true\n",
+      );
+      const refusal = yield* trial.writeBack.pipe(Effect.flip);
+      assert.strictEqual(refusal.reason, "nested-git-dir");
+      assert.strictEqual(
+        yield* fs.readFileString(NodePath.join(sharedCommonDir, "config")),
+        "[core]\n",
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+  "accepts plain non-executable HEAD, objects, and refs files on write-back",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const plainDir = NodePath.join(fixture.cwd, "docs", "git-terms");
+      yield* fs.makeDirectory(plainDir, { recursive: true });
+      for (const name of ["HEAD", "objects", "refs"]) {
+        const file = NodePath.join(plainDir, name);
+        yield* fs.writeFileString(file, `${name} notes\n`);
+        yield* fs.chmod(file, 0o644);
+      }
+
+      const trial = yield* prepareWorktree({
+        cwd: fixture.cwd,
+        protectedPath: () => false,
+        writable: true,
+      });
+      yield* fs.writeFileString(
+        NodePath.join(trial.directory, "docs", "git-terms", "objects"),
+        "updated objects notes\n",
+      );
+      yield* fs.chmod(NodePath.join(trial.directory, "docs", "git-terms", "objects"), 0o644);
+      yield* trial.writeBack;
+      assert.strictEqual(
+        yield* fs.readFileString(NodePath.join(plainDir, "objects")),
+        "updated objects notes\n",
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
