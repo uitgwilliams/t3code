@@ -135,7 +135,7 @@ describe("bucketWorkItems", () => {
         item("unknown-run", { runStatus: "future-status", claimStatus: "done" }),
         item("unknown-claim", { claimStatus: "future-status", runStatus: "completed" }),
         item("missing-prs", { linkedPrs: null, runStatus: "completed" }),
-        item("unobserved-pr", { claimPrUrl: pr(1).url, claimStatus: "done" }),
+        item("unobserved-pr", { claimPrKey: null, claimStatus: "done" }),
         item("unknown-pr", { linkedPrs: [pr(1, { state: null })], runStatus: "completed" }),
       ],
       cutoff,
@@ -203,6 +203,79 @@ describe("bucketWorkItems", () => {
   ] as const)("classifies a %s run with claim %s in %s", (runStatus, claimStatus, column) => {
     const board = bucketWorkItems([item("run", { runStatus, claimStatus })], cutoff);
     expect(board.page(column).totalCount).toBe(1);
+  });
+
+  it.each([
+    ["F-1 queued claim", "queued", "running", [], {}, "pending", { pendingReason: "queued_run" }],
+    [
+      "changes requested",
+      null,
+      null,
+      [pr(1, { reviewDecision: "changes-requested" })],
+      {},
+      "blocked",
+      { blockerCode: "linked_pr_checks_failed" },
+    ],
+    [
+      "review requested during execution",
+      "running",
+      null,
+      [pr(1, { reviewDecision: "review-required" })],
+      {},
+      "running",
+      {},
+    ],
+    [
+      "draft in review",
+      null,
+      null,
+      [pr(1, { isDraft: true, reviewDecision: "review-required" })],
+      {},
+      "pending",
+      { pendingReason: "draft_pr_idle" },
+    ],
+    ["running unbound claim", null, "running", [], {}, "running", {}],
+    ["claimed work", null, "claimed", [], {}, "pending", { pendingReason: "claimed_not_started" }],
+    [
+      "all PRs merged",
+      null,
+      null,
+      [pr(1, { state: "merged" }), pr(2, { state: "merged" })],
+      {},
+      "completed",
+      {},
+    ],
+    [
+      "unreadable settle time",
+      "completed",
+      null,
+      [],
+      { settledAt: "unreadable" },
+      "pending",
+      { pendingReason: "unknown_source_state" },
+    ],
+    ["obsolete stale marker", null, "done", [], { staleClaim: "stale_claim" }, "completed", {}],
+  ] as const)("%s", (_, runStatus, claimStatus, linkedPrs, evidence, column, placement) => {
+    const board = bucketWorkItems(
+      [item("evidence", { runStatus, claimStatus, linkedPrs, ...evidence })],
+      cutoff,
+    );
+    expect(board.page(column).items).toMatchObject([{ cardKey: "evidence", column, ...placement }]);
+  });
+
+  it("counts terminal claims with unresolved PRs that age out", () => {
+    const evidence = { claimPrKey: null, claimStatus: "done" };
+    const board = bucketWorkItems(
+      [
+        item("old", { ...evidence, settledAt: "2026-12-17T00:00:00.000Z" }),
+        item("recent", { ...evidence, claimStatus: "released" }),
+      ],
+      cutoff,
+    );
+    expect(board.droppedUnresolvedClaims).toBe(1);
+    expect(board.page("pending").items).toMatchObject([
+      { cardKey: "recent", pendingReason: "unknown_source_state" },
+    ]);
   });
 
   it("applies blocking evidence before run activity and allows settled archived work at the cutoff", () => {
