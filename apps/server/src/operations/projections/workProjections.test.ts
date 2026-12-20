@@ -346,19 +346,26 @@ it.each([r2, r3])("F-2 assigns a shared thread current run %s to a single pick",
   expect(workersProjection(board, now)).toMatchObject([{ pickId: "second", activeRunId: current }]);
 });
 
-it.each([null, r3])("keeps a running pick with no usable run %s pending", (runId) => {
+it.each([
+  [null, "running", "pending"],
+  [r3, "running", "pending"],
+  [r3, "done", "completed"],
+] as const)("places a pick with no usable run %s and status %s in %s", (runId, status, column) => {
   const worker = thread("worker", { runs: [run(r2, "completed")] });
-  const running = claim("running", { status: "running", workerThreadId: worker.threadId, runId });
+  const missing = claim("missing", { status, workerThreadId: worker.threadId, runId });
   const done = claim("done", { workerThreadId: worker.threadId, runId: r2 });
   const board = kanbanProjection({
     threads: [worker],
     linkedPrs: [],
     cutoff,
-    board: { claims: [running, done], stale: [] },
+    board: { claims: [missing, done], stale: [] },
   });
-  expect(board.page("pending").items).toMatchObject([
-    { pickId: "running", pendingReason: "unknown_source_state" },
-  ]);
+  expect(board.page(column).items).toContainEqual(
+    expect.objectContaining({
+      pickId: "missing",
+      ...(column === "pending" && { pendingReason: "unknown_source_state" }),
+    }),
+  );
   expect(board.page("running").totalCount).toBe(0);
 });
 
@@ -369,10 +376,15 @@ it.each([
   ["released", "completed", true, "blocked"],
   ["done", "completed", false, null],
   ["released", "failed", false, null],
+  ["done", null, false, "running"],
+  ["done", "running", false, null, true],
 ] as const)(
   "retains a superseded %s pick with run %s and blocker %s only while needed",
-  (status, runStatus, blocked, column) => {
-    const worker = thread("worker", { runs: [run(r1, runStatus)] });
+  (status, runStatus, blocked, column, shared?: boolean) => {
+    const worker = thread(
+      "worker",
+      runStatus === null ? { runlessStatus: "running" } : { runs: [run(r1, runStatus)] },
+    );
     const old = claim("old", {
       status,
       workerThreadId: worker.threadId,
@@ -384,7 +396,23 @@ it.each([
       threads: [worker],
       linkedPrs: [],
       cutoff,
-      board: { claims: [old, latest], stale: [] },
+      board: {
+        claims: [
+          old,
+          latest,
+          ...(shared
+            ? [
+                claim("current", {
+                  taskId: "other",
+                  workerThreadId: worker.threadId,
+                  runId: r1,
+                  status: "running",
+                }),
+              ]
+            : []),
+        ],
+        stale: [],
+      },
       decisions: new Map([
         [
           environmentId,
@@ -397,9 +425,12 @@ it.each([
         ],
       ]),
     });
-    expect(board.page("running").items.map(({ pickId }) => pickId)).toEqual(
-      column === "running" ? ["old"] : [],
-    );
+    expect(
+      board
+        .page("running")
+        .items.filter(({ pickId }) => pickId === "old")
+        .map(({ pickId }) => pickId),
+    ).toEqual(column === "running" ? ["old"] : []);
     expect(blockersProjection(board)).toMatchObject(
       column === "blocked"
         ? [{ id: "claim:env:owner:task:old", reasonCode: "pending_decision_blocking" }]
@@ -412,9 +443,10 @@ it.each([
 it.each([
   ["2026-12-16T00:00:00Z", updatedAt],
   [updatedAt, "2026-12-16T00:00:00Z"],
-])(
+  ["2026-12-16T00:00:00Z", updatedAt, true],
+] as const)(
   "ages a finished pick from the later of settlement %s and run update %s",
-  (settledAt, runUpdatedAt) => {
+  (settledAt, runUpdatedAt, shared?: boolean) => {
     const worker = thread("worker", {
       runs: [{ ...run(r1, "completed"), updatedAt: runUpdatedAt }],
     });
@@ -423,11 +455,29 @@ it.each([
       linkedPrs: [],
       cutoff,
       board: {
-        claims: [claim("old", { workerThreadId: worker.threadId, updatedAt: settledAt })],
+        claims: [
+          claim("old", {
+            workerThreadId: worker.threadId,
+            updatedAt: settledAt,
+            ...(shared && { runId: r1, createdAt: earlier }),
+          }),
+          ...(shared
+            ? [
+                claim("current", {
+                  workerThreadId: worker.threadId,
+                  taskId: "other",
+                  runId: r1,
+                  status: "running",
+                }),
+              ]
+            : []),
+        ],
         stale: [],
       },
     });
-    expect(board.page("completed").items).toMatchObject([{ pickId: "old", updatedAt: settledAt }]);
+    expect(board.page("completed").items).toMatchObject(
+      shared ? [] : [{ pickId: "old", updatedAt: settledAt }],
+    );
   },
 );
 
@@ -619,4 +669,97 @@ it("F-6 carries all claimed pending blockers beyond the default Kanban page", ()
   expect(
     blockersProjection(board).every((row) => row.reasonCode === "pending_decision_blocking"),
   ).toBe(true);
+});
+
+it.each(["failed", "interrupted", "rolled_back"] as const)(
+  "ages an unclaimed settled thread with a %s run while preserving blockers",
+  (status) => {
+    const worker = thread("worker", { runs: [run(r1, status)] });
+    const settled = { ...worker, settledAt: updatedAt };
+    const project = (value: Thread, options: Partial<Input> = {}) =>
+      kanbanProjection({ threads: [value], linkedPrs: [], board: null, cutoff, ...options });
+
+    expect(project(settled).page("completed").items).toMatchObject([{ updatedAt }]);
+    expect(project({ ...settled, settledAt: earlier }).page("completed").totalCount).toBe(0);
+    expect(blockersProjection(project(worker))).toMatchObject([
+      { reasonCode: "failed_or_interrupted_run" },
+    ]);
+    expect(
+      blockersProjection(project(settled, { linkedPrs: [link("worker", 1, "open", "failing")] })),
+    ).toMatchObject([{ reasonCode: "linked_pr_checks_failed" }]);
+    expect(
+      blockersProjection(
+        project(settled, {
+          board: {
+            claims: [
+              claim("active", { workerThreadId: worker.threadId, status: "running", runId: r1 }),
+            ],
+            stale: [],
+          },
+        }),
+      ),
+    ).toMatchObject([{ reasonCode: "failed_or_interrupted_run" }]);
+    expect(
+      blockersProjection(
+        project(settled, {
+          decisions: new Map([
+            [
+              environmentId,
+              {
+                blockersByThread: new Map([[worker.threadId, "pending_decision_blocking"]]),
+                relayCoverageComplete: true,
+              },
+            ],
+          ]),
+        }),
+      ),
+    ).toMatchObject([{ reasonCode: "pending_decision_blocking" }]);
+  },
+);
+
+it("keeps settled failures visible when a decision is pending or settlement has no time", () => {
+  const worker = thread("worker", { runs: [run(r1, "failed")], settled: true });
+  const build = (value: Thread, decisions?: Input["decisions"]) =>
+    kanbanProjection({
+      threads: [value],
+      linkedPrs: [],
+      board: null,
+      cutoff,
+      ...(decisions && { decisions }),
+    });
+  expect(build(worker).page("pending").items).toMatchObject([
+    { pendingReason: "unknown_source_state", updatedAt },
+  ]);
+  const settled = { ...worker, settledAt: earlier };
+  const pending = {
+    environmentId,
+    threadId: worker.threadId,
+    projectId,
+    requestId: "choice",
+    kind: "user_input",
+    status: "pending",
+    runId: r1,
+    createdAt: updatedAt,
+    blocking: false,
+    destination: { kind: "thread", environmentId, threadId: worker.threadId },
+  } as const;
+  const evidence = { relayCoverageComplete: true, blockersByThread: new Map() };
+  expect(
+    build(settled, new Map([[environmentId, { ...evidence, pending: [pending] }]])).page("blocked")
+      .items,
+  ).toMatchObject([{ blockerCode: "failed_or_interrupted_run", updatedAt }]);
+  expect(
+    build(
+      settled,
+      new Map([
+        [
+          environmentId,
+          {
+            ...evidence,
+            blockersByThread: new Map([[worker.threadId, "pending_decision_blocking"]]),
+          },
+        ],
+      ]),
+    ).page("blocked").items,
+  ).toMatchObject([{ blockerCode: "pending_decision_blocking", updatedAt }]);
 });

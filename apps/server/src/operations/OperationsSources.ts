@@ -131,6 +131,8 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
     return result;
   });
 
+  const isClosed = () => scope.state._tag === "Closed";
+
   return Effect.fn("OperationsSources.readBoard")(function* (
     environmentId: EnvironmentId,
     projectId: ProjectId,
@@ -140,7 +142,7 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
-        if (scope.state._tag === "Closed") return yield* Effect.interrupt;
+        if (isClosed()) return yield* Effect.interrupt;
         const cached = cache.get(key);
         if (cached) {
           remember(key, cached);
@@ -151,6 +153,7 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
           yield* restore(Fiber.await(job.fiber));
           job = jobs.get(key);
         }
+        if (isClosed()) return yield* Effect.interrupt;
         if (!job) {
           const created: Job = {
             key,

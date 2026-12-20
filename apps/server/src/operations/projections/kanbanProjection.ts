@@ -40,6 +40,8 @@ type Thread = Pick<
   readonly archivedAt: string | null;
   readonly updatedAt: string;
   readonly isProjectLead?: boolean;
+  readonly settledAt?: string | null;
+  readonly settled?: boolean;
   readonly runs: readonly Run[];
   readonly runlessStatus?: "pending" | "running" | "waiting" | null;
 };
@@ -57,7 +59,8 @@ type Claim = Pick<Worker, "environmentId" | "model" | "effort" | "branch"> & {
   readonly runId: RunId | null;
   readonly paths?: readonly string[];
 };
-type DecisionEvidence = Pick<EffectResult, "blockersByThread" | "relayCoverageComplete">;
+type DecisionEvidence = Pick<EffectResult, "blockersByThread" | "relayCoverageComplete"> &
+  Partial<Pick<EffectResult, "pending">>;
 type EffectResult = Effect.Success<ReturnType<typeof pendingCardsProjection>>;
 // Only the linked snapshot and the observed watch head are needed by the projection.
 type Link = Pick<ThreadPullRequestLink, "host" | "repository" | "number" | "url" | "source"> & {
@@ -108,7 +111,7 @@ function currentThreadRun(runs: readonly Run[]) {
   return newest(runs, (run) => run.createdAt, activeRun) ?? newest(runs, (run) => run.createdAt);
 }
 
-function claimPullRequestKey(claim: Claim) {
+export function claimPullRequestKey(claim: Pick<Claim, "pr" | "repo">) {
   if (claim.pr === null) return undefined;
   const value = String(claim.pr).trim();
   if (/^#?[1-9]\d*$/.test(value)) {
@@ -146,6 +149,11 @@ export function kanbanProjection(input: {
   readonly decisions?: ReadonlyMap<EnvironmentId, DecisionEvidence>;
   readonly cutoff: number;
 }) {
+  const pendingThreads = new Set(
+    Array.from(input.decisions?.values() ?? []).flatMap(({ pending }) =>
+      (pending ?? []).map(({ environmentId, threadId }) => scoped(environmentId, threadId)),
+    ),
+  );
   const threadPrs = new Map<string, LinkedPr[]>();
   const allPrs = new Map<string, LinkedPr>();
   for (const { environmentId, threadId, link } of input.linkedPrs ?? []) {
@@ -256,7 +264,13 @@ export function kanbanProjection(input: {
         isRunlessNative: Boolean(runless),
       });
     }
-    if (bound.length === 0 && (run || runless || ownPrs?.length)) {
+    if (bound.length === 0 && (run || runless || ownPrs?.length || pendingBlocker)) {
+      const settledFailure =
+        run !== undefined &&
+        failedRun(run) &&
+        (thread.settled ?? thread.settledAt != null) &&
+        !pendingBlocker &&
+        !pendingThreads.has(key);
       const { environmentId, owningProjectId, projectId } = thread;
       items.push({
         card: {
@@ -269,12 +283,13 @@ export function kanbanProjection(input: {
           threadRef,
           provider: thread.provider,
           activeRunId,
-          updatedAt: thread.updatedAt,
+          updatedAt: (settledFailure ? thread.settledAt : null) ?? thread.updatedAt,
           source: run || runless ? "t3_projections" : "t3_linked_prs",
         },
         fallbackTitle: thread.threadId.slice(0, 12),
         claimStatus: null,
-        runStatus: run?.status ?? (runless || null),
+        runStatus: settledFailure ? "completed" : (run?.status ?? (runless || null)),
+        ...(settledFailure && { settledAt: thread.settledAt ?? null }),
         linkedPrs: ownPrs ?? (input.linkedPrs === null ? null : []),
         deleted: thread.deletedAt !== null,
         archived: thread.archivedAt !== null,
@@ -353,7 +368,10 @@ export function kanbanProjection(input: {
       superseded:
         finished &&
         newer(activeSuccessor) &&
-        !(ownsCurrentRun && (currentRun !== null || pendingBlocker !== undefined)),
+        !(
+          ownsCurrentRun &&
+          (currentRun !== null || work.runlessStatus !== null || pendingBlocker !== undefined)
+        ),
       ...(stale.has(pickKey(claim)) && {
         staleClaim:
           (activeCounts.get(task) ?? 0) > 1 ? "stale_claim_parallel_unreleased" : "stale_claim",
