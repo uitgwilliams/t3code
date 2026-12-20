@@ -1,0 +1,238 @@
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
+import * as DateTime from "effect/DateTime";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Scope from "effect/Scope";
+
+import { makeUitLeadSource, type UitLeadConfig } from "./uitLeadSource.ts";
+
+type Source = Effect.Success<ReturnType<typeof makeUitLeadSource>>;
+type ReadResult = Effect.Success<ReturnType<Source["read"]>>;
+type Board = Extract<ReadResult, { kind: "success" }>["board"];
+type FailureCode = Extract<ReadResult, { kind: "failure" }>["code"];
+type Freshness = {
+  readonly lastAttemptAt: string;
+  readonly consecutiveFailures: number;
+};
+type BoardResult =
+  | (Freshness & {
+      readonly kind: "current";
+      readonly board: Board;
+      readonly lastSuccessAt: string;
+    })
+  | (Freshness & {
+      readonly kind: "stale";
+      readonly board: Board;
+      readonly lastSuccessAt: string;
+      readonly code: FailureCode;
+    })
+  | (Freshness & {
+      readonly kind: "unavailable";
+      readonly lastSuccessAt: null;
+      readonly code: FailureCode;
+    })
+  | { readonly kind: "not_configured" };
+type Cached = {
+  readonly result: Exclude<BoardResult, { kind: "not_configured" }>;
+  readonly retryAt: number;
+};
+type Job = {
+  readonly key: string;
+  readonly gate: Deferred.Deferred<void>;
+  fiber?: Fiber.Fiber<BoardResult>;
+  waiters: number;
+  focusedWaiters: number;
+  running: boolean;
+  closing: boolean;
+};
+
+const backoffMs = [30_000, 60_000, 120_000, 300_000] as const;
+
+export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardScheduler")(function* (
+  read: (environmentId: EnvironmentId, projectId: ProjectId) => Effect.Effect<ReadResult>,
+  random: () => number,
+) {
+  const scope = yield* Scope.Scope;
+  const jobs = new Map<string, Job>();
+  const queue = new Set<Job>();
+  const cache = new Map<string, Cached>();
+  let running = 0;
+
+  const dispatch = () => {
+    while (running < 2 && queue.size > 0) {
+      let next: Job | undefined;
+      for (const job of queue) {
+        next ??= job;
+        if (job.focusedWaiters) {
+          next = job;
+          break;
+        }
+      }
+      if (!next) return;
+      queue.delete(next);
+      next.running = true;
+      running++;
+      Deferred.doneUnsafe(next.gate, Effect.void);
+    }
+  };
+
+  const remember = (key: string, entry: Cached) => {
+    cache.delete(key);
+    cache.set(key, entry);
+    if (cache.size > 16) {
+      const oldest = cache.keys().next();
+      if (!oldest.done) cache.delete(oldest.value);
+    }
+  };
+
+  const run = Effect.fn("OperationsSources.runBoardJob")(function* (
+    job: Job,
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+  ) {
+    yield* Deferred.await(job.gate);
+    const lastAttemptAt = DateTime.formatIso(yield* DateTime.now);
+    const observed = yield* read(environmentId, projectId);
+    const now = yield* Clock.currentTimeMillis;
+    const previous = cache.get(job.key)?.result;
+    if (observed.kind === "not_configured") {
+      cache.delete(job.key);
+      return observed;
+    }
+    if (observed.kind === "success") {
+      const result = {
+        kind: "current",
+        board: observed.board,
+        consecutiveFailures: 0,
+        lastSuccessAt: DateTime.formatIso(DateTime.makeUnsafe(now)),
+        lastAttemptAt,
+      } as const;
+      remember(job.key, { result, retryAt: 0 });
+      return result;
+    }
+    const consecutiveFailures = (previous?.consecutiveFailures ?? 0) + 1;
+    const delay = backoffMs[consecutiveFailures - 1] ?? 300_000;
+    const facts = { code: observed.code, lastAttemptAt, consecutiveFailures };
+    const result =
+      previous && "board" in previous
+        ? ({
+            kind: "stale",
+            board: previous.board,
+            lastSuccessAt: previous.lastSuccessAt,
+            ...facts,
+          } as const)
+        : ({ kind: "unavailable", lastSuccessAt: null, ...facts } as const);
+    remember(job.key, { result, retryAt: now + delay * (0.85 + 0.3 * random()) });
+    return result;
+  });
+
+  return Effect.fn("OperationsSources.readBoard")(function* (
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    focused: boolean,
+  ) {
+    const key = `${environmentId.length}:${environmentId}${projectId}`;
+    return yield* Effect.uninterruptibleMask((restore) =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        const cached = cache.get(key);
+        if (cached) {
+          remember(key, cached);
+          if (now < cached.retryAt) return cached.result;
+        }
+        let job = jobs.get(key);
+        while (job?.closing && job.fiber) {
+          yield* restore(Fiber.await(job.fiber));
+          job = jobs.get(key);
+        }
+        if (!job) {
+          const created: Job = {
+            key,
+            gate: Deferred.makeUnsafe(),
+            waiters: 0,
+            focusedWaiters: 0,
+            running: false,
+            closing: false,
+          };
+          job = created;
+          jobs.set(key, created);
+          queue.add(created);
+          created.fiber = yield* run(created, environmentId, projectId).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (jobs.get(key) === created) jobs.delete(key);
+                queue.delete(created);
+                if (created.running) running--;
+                dispatch();
+              }),
+            ),
+            restore,
+            Effect.forkIn(scope, { startImmediately: true }),
+          );
+        }
+        const waiting = job;
+        const fiber = waiting.fiber;
+        if (!fiber) return yield* Effect.die("Board job has no fiber");
+        waiting.waiters++;
+        if (focused) waiting.focusedWaiters++;
+        dispatch();
+        return yield* restore(Fiber.join(fiber)).pipe(
+          Effect.ensuring(
+            Effect.suspend(() => {
+              waiting.waiters--;
+              if (focused) waiting.focusedWaiters--;
+              if (waiting.waiters || jobs.get(key) !== waiting) return Effect.void;
+              waiting.closing = true;
+              queue.delete(waiting);
+              return Fiber.interrupt(fiber);
+            }),
+          ),
+        );
+      }),
+    );
+  });
+});
+
+export class OperationsSources extends Context.Service<
+  OperationsSources,
+  {
+    readonly projects: Source["projects"];
+    readonly readBoard: (
+      environmentId: EnvironmentId,
+      projectId: ProjectId,
+      focused: boolean,
+    ) => Effect.Effect<BoardResult>;
+  }
+>()("t3/operations/OperationsSources") {}
+
+export const layer = (config: Omit<UitLeadConfig, "enabled">) =>
+  Layer.effect(
+    OperationsSources,
+    Effect.gen(function* () {
+      const optIn = yield* Config.String("T3CODE_OPERATIONS_HOST_SOURCES").pipe(
+        Config.withDefault(""),
+      );
+      const source = yield* makeUitLeadSource({ ...config, enabled: optIn === "1" });
+      const schedule = yield* makeBoardScheduler(source.read, Math.random);
+      const readBoard = Effect.fn("OperationsSources.resolveAndRead")(function* (
+        environmentId: EnvironmentId,
+        projectId: ProjectId,
+        focused: boolean,
+      ) {
+        const registry = yield* source.projects();
+        if (registry.kind === "not_configured") return registry;
+        // Resolve members before scheduling so all views of a board share the coordinating key.
+        const project =
+          registry.kind === "registered"
+            ? (registry.projects.get(projectId) ?? registry.members.get(projectId))
+            : undefined;
+        return yield* schedule(environmentId, project?.projectId ?? projectId, focused);
+      });
+      return OperationsSources.of({ projects: source.projects, readBoard });
+    }),
+  );
