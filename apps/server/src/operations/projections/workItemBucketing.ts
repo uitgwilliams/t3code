@@ -249,10 +249,9 @@ export function bucketWorkItems(items: readonly WorkItem[], cutoff: number) {
     columns[placement.column].push({
       ...item.card,
       ...placement,
-      title: (item.card.title || primary?.title || item.fallbackTitle || item.card.cardKey).slice(
-        0,
-        160,
-      ),
+      title: (item.card.title || primary?.title || item.fallbackTitle || item.card.cardKey)
+        .slice(0, 160)
+        .toWellFormed(),
       linkedPrCount: item.linkedPrs == null || prs.claimPrUnobserved ? null : prs.count,
       ...(primary && { prRef: primary.ref }),
       ...(additional.length > 0 && {

@@ -117,7 +117,7 @@ it.effect(
     `;
       const input = {
         environmentId,
-        projectId: ProjectId.make("project"),
+        projectIds: [ProjectId.make("project")],
         cutoff,
         now,
         providerDrivers: new Map([
@@ -245,6 +245,7 @@ it.effect(
 );
 
 it.effect.each([
+  ["non-ASCII repo", "other", old, null, "open", "running", recent, "blocked"],
   ["archived failing", "project", old, null, "open", "running", recent, "blocked"],
   ["other project failing", "other", null, null, "open", "running", recent, "blocked"],
   [
@@ -268,7 +269,7 @@ it.effect.each([
       const sql = yield* SqlClient.SqlClient;
       const link = {
         host: "GitHub.COM",
-        repository: "Owner/Repo",
+        repository: name === "non-ASCII repo" ? "Owner/Kepo" : "Owner/Repo",
         number: 12,
         url: "https://github.com/owner/repo/pull/12",
         source: "manual",
@@ -296,7 +297,7 @@ it.effect.each([
         owningProjectId: projectId,
         taskId: "task",
         pickId: "pick",
-        repo: "owner/repo",
+        repo: name === "non-ASCII repo" ? "owner/kepo" : "owner/repo",
         pr: name === "other project failing" ? link.url : "#12",
         status,
         createdAt: updatedAt,
@@ -311,7 +312,13 @@ it.effect.each([
               { ...claim, pickId: "deleted", workerThreadId: ThreadId.make("linker"), pr: null },
             ]
           : [claim];
-      const data = yield* loadOperationsData({ environmentId, projectId, cutoff, now, claims });
+      const data = yield* loadOperationsData({
+        environmentId,
+        projectIds: [projectId],
+        cutoff,
+        now,
+        claims,
+      });
       const work = kanbanProjection({ ...data, cutoff, board: { claims, stale: [] } });
       if (column === null) {
         expect(columns.flatMap((key) => work.page(key).items)).toEqual([]);
@@ -534,5 +541,26 @@ it.effect("reports partial coverage when the request row cap is reached", () =>
     const data = yield* loadOperationsData({ environmentId, cutoff, now, claims: [] });
     expect(data).toMatchObject({ coverage: "partial", count: null });
     expect(data.requests).toHaveLength(32768);
+  }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect("marks coverage partial when linked PR rows exceed the cap", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const pullRequests = Array.from({ length: 32_769 }, (_, index) => ({
+      host: "github.com",
+      repository: "owner/repo",
+      number: index + 1,
+      url: `https://github.com/owner/repo/pull/${index + 1}`,
+      source: "manual",
+      snapshot: null,
+    }));
+    yield* sql`INSERT INTO orchestration_v2_projection_threads
+      (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+      VALUES ('linker', 'project', 'Linker', 'codex', 'local', 'default',
+        ${recent}, ${recent}, ${JSON.stringify({ pullRequests })})`;
+    const data = yield* loadOperationsData({ environmentId, cutoff, now, claims: [] });
+    expect(data).toMatchObject({ coverage: "partial", count: null });
+    expect(data.linkedPrs).toHaveLength(32_768);
   }).pipe(Effect.provide(Sqlite.layerMemory)),
 );

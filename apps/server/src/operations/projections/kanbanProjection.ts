@@ -148,6 +148,7 @@ export function kanbanProjection(input: {
   } | null;
   readonly decisions?: ReadonlyMap<EnvironmentId, DecisionEvidence>;
   readonly cutoff: number;
+  readonly projectId?: ProjectId | undefined;
 }) {
   const pendingThreads = new Set(
     Array.from(input.decisions?.values() ?? []).flatMap(({ pending }) =>
@@ -251,7 +252,7 @@ export function kanbanProjection(input: {
         ...threadRef,
         ...metadata,
         projectId: thread.owningProjectId,
-        title: (title || thread.threadId.slice(0, 12)).slice(0, 160),
+        title: (title || thread.threadId.slice(0, 12)).slice(0, 160).toWellFormed(),
         ...(thread.parentThreadId && { parentThreadId: thread.parentThreadId }),
         activeRunId,
         role: thread.isProjectLead ? "project_lead" : thread.parentThreadId ? "subagent" : "thread",
@@ -380,5 +381,16 @@ export function kanbanProjection(input: {
     });
   }
 
-  return { ...bucketWorkItems(items, input.cutoff), workers, decisions: input.decisions };
+  const { projectId } = input;
+  return {
+    ...bucketWorkItems(
+      projectId === undefined ? items : items.filter(({ card }) => card.projectId === projectId),
+      input.cutoff,
+    ),
+    workers:
+      projectId === undefined
+        ? workers
+        : workers.filter((worker) => worker.projectId === projectId),
+    decisions: input.decisions,
+  };
 }

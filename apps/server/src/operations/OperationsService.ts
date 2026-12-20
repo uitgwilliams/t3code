@@ -1,4 +1,6 @@
 import {
+  RoleRoutingScopeId,
+  ProjectId,
   type OperationsStreamEvent,
   type OperationsSubscribeInput,
   type OperationsSummary,
@@ -8,6 +10,7 @@ import {
   OperationsSourceId,
   type SourceFreshnessEntry,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -15,6 +18,16 @@ import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
+
+import { loadOperationsData } from "./OperationsLoader.ts";
+import * as OperationsSources from "./OperationsSources.ts";
+import { toKanbanBoard } from "./uitLeadSource.ts";
+import { blockersProjection } from "./projections/blockersProjection.ts";
+import { workersProjection } from "./projections/workersProjection.ts";
+import { pendingCardsProjection } from "./projections/pendingCardsProjection.ts";
+import { kanbanProjection } from "./projections/kanbanProjection.ts";
+import { overviewTotals, unknownTotals } from "./projections/overviewTotals.ts";
+import { encodedBytes, fitViewRows, summaryBudget, viewPage } from "./viewBudget.ts";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import {
@@ -32,97 +45,272 @@ export class OperationsService extends Context.Service<
   }
 >()("t3/operations/OperationsService") {}
 
-const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
-
-const unknownTotals = {
-  progress: null,
-  linkedOpenPrCount: null,
-  linkedPrChecksSummary: null,
-  openDecisionCount: null,
-  deliveryIssueCount: null,
+const revision = 0;
+const baseSources = OperationsSourceId.literals.map((sourceId): SourceFreshnessEntry => ({
+  sourceId,
+  state: "unavailable",
+  coverage: "not_covered",
+  lastSuccessAt: null,
+  lastAttemptAt: null,
+  consecutiveFailures: 0,
+  availability:
+    sourceId === "merge_gate" || sourceId === "router_feed"
+      ? "disabled_pending_contract"
+      : "not_configured_on_environment",
+}));
+const columns = ["pending", "running", "reviewing", "blocked", "completed"] as const;
+const isRoleScope = Schema.is(RoleRoutingScopeId);
+const roleScope = (id: ProjectId) => {
+  const scope = `project:${id}`;
+  return isRoleScope(scope) ? scope : "general";
 };
 
-function sources(attempt: string | null, succeeded: boolean): OperationsSummary["sources"] {
-  return OperationsSourceId.literals.map((sourceId): SourceFreshnessEntry => {
-    if (sourceId === "t3_projections") {
-      return {
-        sourceId,
-        availability: attempt === null || succeeded ? "available" : "error",
-        state: succeeded ? "fresh" : "unavailable",
-        coverage: succeeded ? "partial" : "unavailable",
-        lastSuccessAt: succeeded ? attempt : null,
-        lastAttemptAt: attempt,
-        consecutiveFailures: attempt !== null && !succeeded ? 1 : 0,
-        ...(attempt !== null && !succeeded ? { lastErrorCode: "projection_read_failed" } : {}),
-      };
-    }
-    return {
-      sourceId,
-      availability:
-        sourceId === "merge_gate" || sourceId === "router_feed"
-          ? "disabled_pending_contract"
-          : "not_configured_on_environment",
-      state: "unavailable",
-      coverage: "not_covered",
-      lastSuccessAt: null,
-      lastAttemptAt: null,
-      consecutiveFailures: 0,
-    };
-  });
+type BoardResult = Effect.Success<
+  ReturnType<OperationsSources.OperationsSources["Service"]["observeBoard"]>
+>;
+
+function boardFreshness(
+  registry: Effect.Success<ReturnType<OperationsSources.OperationsSources["Service"]["projects"]>>,
+  boards: ReadonlyMap<ProjectId, BoardResult>,
+): Partial<SourceFreshnessEntry> {
+  if (registry.kind === "not_configured") return {};
+  const results = [...boards.values()];
+  const observed = results.filter((entry) => entry !== null && entry.kind !== "not_configured");
+  const usable = observed.filter((entry) => "board" in entry);
+  const complete =
+    results.length === usable.length &&
+    usable.every(
+      ({ board, kind }) => kind === "current" && (!board.active || board.coverage === "covered"),
+    );
+  const latest = observed.toSorted((a, b) => b.lastAttemptAt.localeCompare(a.lastAttemptAt))[0];
+  const lastSuccessAt =
+    usable
+      .map((entry) => entry.lastSuccessAt)
+      .sort()
+      .at(-1) ?? null;
+  return {
+    availability:
+      registry.kind === "failure" || (latest?.kind === "unavailable" && !usable.length)
+        ? "error"
+        : "available",
+    state:
+      complete && results.length && registry.kind === "registered"
+        ? "fresh"
+        : usable.length
+          ? "stale"
+          : "unavailable",
+    coverage:
+      registry.kind === "failure"
+        ? "unavailable"
+        : !results.length
+          ? "not_covered"
+          : complete
+            ? "covered"
+            : usable.length
+              ? "partial"
+              : "unavailable",
+    lastAttemptAt: latest?.lastAttemptAt ?? null,
+    lastSuccessAt,
+    consecutiveFailures:
+      latest?.kind === "unavailable" && latest.code === "unregistered_project"
+        ? 0
+        : (latest?.consecutiveFailures ?? 0),
+    ...(registry.kind === "failure"
+      ? { lastErrorCode: registry.code }
+      : latest && "code" in latest
+        ? { lastErrorCode: latest.code }
+        : {}),
+  };
 }
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const environment = yield* ServerEnvironment.ServerEnvironment;
-  const revision = 0;
+  const host = yield* OperationsSources.OperationsSources;
   const selectProjects = selectOverviewProjects(sql);
 
-  const getSummary = Effect.fn("OperationsService.getSummary")(function* (
-    input: OperationsSummaryInput,
-  ) {
+  const read = Effect.fn("OperationsService.read")(function* (input: OperationsSummaryInput) {
     const environmentId = yield* environment.getEnvironmentId;
-    const attempt = DateTime.formatIso(yield* DateTime.now);
-    const rows = yield* selectProjects(input).pipe(Effect.orElseSucceed(() => null));
+    const now = yield* Clock.currentTimeMillis;
+    const attempt = DateTime.formatIso(DateTime.makeUnsafe(now));
+    const cutoff = now - (input.window === "7d" ? 7 : 1) * 86_400_000;
+    const registry = yield* host.projects();
+    const members = new Map<ProjectId, ProjectId[]>();
+    const owner = (id: ProjectId) =>
+      registry.kind === "registered" ? (registry.members.get(id)?.projectId ?? id) : id;
+
+    if (registry.kind === "registered") {
+      for (const [member, project] of registry.members) {
+        const id = project.projectId;
+        const ids = members.get(id) ?? [];
+        ids.push(ProjectId.make(member));
+        members.set(id, ids);
+      }
+    }
+    const focus = input.projectId === undefined ? undefined : owner(input.projectId);
+    const boards = new Map<ProjectId, BoardResult>();
+    if (registry.kind === "registered") {
+      for (const { projectId } of registry.projects.values()) {
+        boards.set(
+          projectId,
+          yield* host.observeBoard(environmentId, projectId, focus === projectId),
+        );
+      }
+    }
+    const boardResults = [...boards].flatMap(([id, result]) =>
+      result && "board" in result ? [{ id, board: result.board, at: result.lastSuccessAt }] : [],
+    );
+    const snapshots = boardResults.map(({ board }) => toKanbanBoard(board, environmentId));
+    const claims = snapshots.flatMap((board) => board.claims);
+    const data = yield* loadOperationsData({
+      environmentId,
+      now,
+      cutoff,
+      claims,
+      ...(focus !== undefined && { projectIds: [focus, ...(members.get(focus) ?? [])] }),
+    }).pipe(
+      Effect.provideService(SqlClient.SqlClient, sql),
+      Effect.orElseSucceed(() => null),
+    );
+    const threads = data?.threads.map((thread) => ({
+      ...thread,
+      owningProjectId: owner(thread.projectId),
+    }));
+    const decisions =
+      data && threads
+        ? yield* pendingCardsProjection({
+            ...data,
+            environmentId,
+            now,
+            threads: threads.map((thread) => ({ ...thread, projectId: thread.owningProjectId })),
+          }).pipe(Effect.provideService(SqlClient.SqlClient, sql))
+        : null;
+    const relayComplete = data?.relayCandidatesComplete && decisions?.relayCoverageComplete;
+    const complete = data?.coverage === "covered" && relayComplete;
+    const work =
+      data && decisions && threads
+        ? kanbanProjection({
+            ...data,
+            threads,
+            cutoff,
+            projectId: focus,
+            board: snapshots.length
+              ? { claims, stale: snapshots.flatMap((board) => board.stale) }
+              : null,
+            decisions: new Map([
+              [environmentId, { ...decisions, relayCoverageComplete: !!relayComplete }],
+            ]),
+          })
+        : null;
+    const sources = baseSources.map((entry): SourceFreshnessEntry => {
+      const { sourceId } = entry;
+      if (sourceId === "uit_lead_boards") return { ...entry, ...boardFreshness(registry, boards) };
+      if (sourceId !== "t3_projections" && sourceId !== "t3_linked_prs") return entry;
+      return {
+        ...entry,
+        availability: data ? "available" : "error",
+        state: data ? "fresh" : "unavailable",
+        coverage: !data
+          ? "unavailable"
+          : sourceId === "t3_projections"
+            ? complete
+              ? "covered"
+              : "partial"
+            : data.coverage === "covered"
+              ? "linked_only"
+              : "partial",
+        lastAttemptAt: attempt,
+        lastSuccessAt: data ? attempt : null,
+        consecutiveFailures: data ? 0 : 1,
+        ...(!data && { lastErrorCode: "projection_read_failed" }),
+      };
+    });
+    return {
+      data,
+      decisions,
+      work,
+      environmentId,
+      now,
+      focus,
+      registry,
+      members,
+      owner,
+      sources,
+      boardResults,
+      claims,
+      complete,
+      relayComplete,
+    };
+  });
+
+  type Read = Effect.Success<ReturnType<typeof read>>;
+  const summarize = Effect.fn("OperationsService.summarize")(function* (result: Read) {
+    const { data, decisions, work, environmentId, focus, registry, sources } = result;
+    const rows = yield* selectProjects(focus === undefined ? {} : { projectId: focus }).pipe(
+      Effect.orElseSucceed(() => null),
+    );
+    const facts =
+      data && decisions && work
+        ? overviewTotals(data, work, decisions, result.claims)
+        : () => unknownTotals;
+    const rollup = facts(focus);
     const projects: Array<OperationsSummary["projects"][number]> = [];
+    const boardCoverage = sources.find(({ sourceId }) => sourceId === "uit_lead_boards")!.coverage;
     const summary: OperationsSummary = {
       revision,
-      sources: sources(attempt, rows !== null),
+      sources,
       projects,
       truncated: true,
-      rollup: { projectCount: null, ...unknownTotals },
+      rollup: { projectCount: null, ...rollup },
       fieldCoverage: {
         projects: rows === null ? "unavailable" : "partial",
         leadThreadId: rows === null ? "unavailable" : "covered",
-        rolesAndMembers: "not_covered",
+        rolesAndMembers: registry.kind === "registered" ? "covered" : "not_covered",
         repos: "not_covered",
-        leadHealth: "not_covered",
-        progress: "not_covered",
-        linkedPrs: "not_covered",
-        decisions: "not_covered",
+        leadHealth: boardCoverage,
+        progress: !work
+          ? "unavailable"
+          : !result.complete ||
+              work.droppedUnresolvedWorkItems > 0 ||
+              (boardCoverage !== "covered" && boardCoverage !== "not_covered")
+            ? "partial"
+            : "covered",
+        linkedPrs: !data
+          ? "unavailable"
+          : rollup.linkedOpenPrCount === null
+            ? "partial"
+            : "linked_only",
+        decisions: !data
+          ? "unavailable"
+          : rollup.openDecisionCount === null
+            ? "partial"
+            : "covered",
         ci: "not_covered",
       },
     };
-
-    // Leave room for the RPC envelope and the Overview discriminator.
-    let bytes = Buffer.byteLength(encodeJson(summary)) + 1024;
+    let bytes = encodedBytes(summary) + 16;
     const eligible = (rows ?? [])
       .slice(0, candidateLimit)
-      .flatMap(({ shortName, ...row }) => (shortName === null ? [] : [{ ...row, shortName }]));
+      .filter((row) => row.shortName !== null && result.owner(row.projectId) === row.projectId);
+    const boardById = new Map(result.boardResults.map(({ id, board }) => [id, board]));
     for (const row of eligible.slice(0, projectLimit)) {
+      const board = boardById.get(row.projectId);
+      const registered =
+        registry.kind === "registered" ? registry.projects.get(row.projectId) : undefined;
       const project = {
         ...row,
-        shortName: row.shortName.slice(0, 160).toWellFormed(),
         environmentId,
-        roleScope: "general",
-        memberProjectIds: null,
+        shortName: (registered?.shortName ?? row.shortName ?? "").slice(0, 160).toWellFormed(),
+        roleScope: registered ? roleScope(row.projectId) : "general",
+        memberProjectIds: registered ? (result.members.get(row.projectId) ?? []) : null,
         repos: null,
-        leadStatus: null,
         leadDisagreement: null,
-        ...unknownTotals,
         ciState: "not_covered",
+        leadStatus: board ? (board.active ? "active" : "idle") : registered ? "unavailable" : null,
+        ...facts(row.projectId),
       } as const;
-      bytes += Buffer.byteLength(encodeJson(project)) + 1;
-      if (bytes > 32 * 1024) break;
+      bytes += encodedBytes(project) + 1;
+      if (bytes > summaryBudget) break;
       projects.push(project);
     }
     const complete =
@@ -138,28 +326,92 @@ const make = Effect.gen(function* () {
     };
   });
 
+  const getSummary = Effect.fn("OperationsService.getSummary")((input: OperationsSummaryInput) =>
+    Effect.flatMap(read(input), summarize),
+  );
+
   const getView = Effect.fn("OperationsService.getView")(function* (
     input: OperationsViewInput,
   ): Effect.fn.Return<OperationsViewResult> {
-    if (input.view !== "overview") {
+    const { view } = input;
+    if (!["overview", "kanban", "workers", "blockers"].includes(view)) {
       return {
         revision,
         _tag: "unavailable",
-        view: input.view,
+        view,
         reason: "not_implemented",
-        sources: sources(null, false),
+        sources: baseSources.map((entry): SourceFreshnessEntry =>
+          entry.sourceId === "t3_projections"
+            ? { ...entry, availability: "available", coverage: "unavailable" }
+            : entry,
+        ),
       };
     }
-    const summary = yield* getSummary(input);
-    return summary.fieldCoverage.projects === "unavailable"
-      ? {
-          revision,
-          _tag: "unavailable",
-          view: input.view,
-          reason: "source_unavailable",
-          sources: summary.sources,
-        }
-      : { _tag: "overview", ...summary };
+    const result = yield* read(input);
+    const { work, sources, data, now, environmentId } = result;
+    const unavailable = {
+      revision,
+      _tag: "unavailable",
+      view,
+      reason: "source_unavailable",
+      sources,
+    } as const;
+    if (!work || !data) return unavailable;
+    const observation = { revision, sources };
+    const count = (n: number) => (result.complete ? n : null);
+    if (view === "overview") {
+      const summary = yield* summarize(result);
+      return summary.fieldCoverage.projects === "unavailable"
+        ? unavailable
+        : { _tag: view, ...summary };
+    }
+    if (view === "kanban") {
+      type Card = ReturnType<typeof work.page>["items"][number];
+      const lists = columns.map((column) => {
+        const { items, totalCount } = work.page(column, 0, Number.POSITIVE_INFINITY);
+        return { column, candidates: items, limit: 25, page: viewPage<Card>(count(totalCount)) };
+      });
+      const pages = Object.fromEntries(lists.map(({ column, page }) => [column, page])) as Record<
+        (typeof columns)[number],
+        ReturnType<typeof viewPage<Card>>
+      >;
+      const output = { _tag: view, ...observation, columns: pages } as const;
+      fitViewRows(output, lists);
+      return output;
+    }
+    if (view === "workers") {
+      const candidates = workersProjection(work, now);
+      const page = viewPage<(typeof candidates)[number]>(count(candidates.length));
+      const output = { _tag: view, ...observation, ...page } as const;
+      fitViewRows(output, [{ candidates, page: output }]);
+      return output;
+    }
+    const candidates = blockersProjection(work);
+    for (const { id, board, at } of result.boardResults) {
+      if (
+        (result.focus !== undefined && id !== result.focus) ||
+        !board.active ||
+        !(board.leadDisagreement || board.scheduleHolderMissing || board.rotateLead.rotate)
+      )
+        continue;
+      candidates.push({
+        id: `lead_health:${id}`,
+        environmentId,
+        projectId: id,
+        severity: "high",
+        kind: "lead_health",
+        coverage: board.coverage,
+        title: "Lead health",
+        reasonCode: "lead_sync_drift",
+        remedyCode: "reconcile_claim",
+        observedAt: at,
+        target: { kind: "roles", environmentId, roleScope: roleScope(id) },
+      });
+    }
+    const page = viewPage<(typeof candidates)[number]>(count(candidates.length));
+    const output = { _tag: "blockers", ...observation, ...page } as const;
+    fitViewRows(output, [{ candidates, page: output }]);
+    return output;
   });
 
   const subscribe = (input: OperationsSubscribeInput) =>

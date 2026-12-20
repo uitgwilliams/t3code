@@ -1,3 +1,6 @@
+import * as NodeOS from "node:os";
+import * as Path from "effect/Path";
+import * as ServerConfig from "../config.ts";
 import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
@@ -29,7 +32,7 @@ type BoardResult =
       readonly kind: "stale";
       readonly board: Board;
       readonly lastSuccessAt: string;
-      readonly code: FailureCode;
+      readonly code: FailureCode | "refresh_pending";
     })
   | (Freshness & {
       readonly kind: "unavailable";
@@ -50,6 +53,9 @@ type Job = {
   running: boolean;
   closing: boolean;
 };
+
+const boardKey = (environmentId: EnvironmentId, projectId: ProjectId) =>
+  `${environmentId.length}:${environmentId}${projectId}`;
 
 const backoffMs = [30_000, 60_000, 120_000, 300_000] as const;
 
@@ -133,12 +139,12 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
 
   const isClosed = () => scope.state._tag === "Closed";
 
-  return Effect.fn("OperationsSources.readBoard")(function* (
+  const readBoard = Effect.fn("OperationsSources.readBoard")(function* (
     environmentId: EnvironmentId,
     projectId: ProjectId,
     focused: boolean,
   ) {
-    const key = `${environmentId.length}:${environmentId}${projectId}`;
+    const key = boardKey(environmentId, projectId);
     return yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
         const now = yield* Clock.currentTimeMillis;
@@ -200,6 +206,36 @@ export const makeBoardScheduler = Effect.fn("OperationsSources.makeBoardSchedule
       }),
     );
   });
+  const refreshing = new Set<string>();
+  const observeBoard = Effect.fn("OperationsSources.observeBoard")(function* (
+    environmentId: EnvironmentId,
+    projectId: ProjectId,
+    focused: boolean,
+  ) {
+    const now = yield* Clock.currentTimeMillis;
+    const key = boardKey(environmentId, projectId);
+    if (isClosed()) return yield* Effect.interrupt;
+    const cached = cache.get(key);
+    if (cached && now < cached.retryAt) return cached.result;
+    const previous = cached?.result;
+    if (
+      previous?.kind === "current" &&
+      now - Date.parse(previous.lastSuccessAt) < (focused ? 60_000 : 180_000)
+    )
+      return previous;
+
+    if (!refreshing.has(key)) {
+      refreshing.add(key);
+      yield* readBoard(environmentId, projectId, focused).pipe(
+        Effect.ensuring(Effect.sync(() => refreshing.delete(key))),
+        Effect.forkIn(scope, { startImmediately: true }),
+      );
+    }
+    return previous?.kind === "current"
+      ? ({ ...previous, kind: "stale", code: "refresh_pending" } as const)
+      : (previous ?? null);
+  });
+  return Object.assign(readBoard, { observeBoard });
 });
 
 export class OperationsSources extends Context.Service<
@@ -211,6 +247,11 @@ export class OperationsSources extends Context.Service<
       projectId: ProjectId,
       focused: boolean,
     ) => Effect.Effect<BoardResult>;
+    readonly observeBoard: (
+      environmentId: EnvironmentId,
+      projectId: ProjectId,
+      focused: boolean,
+    ) => Effect.Effect<BoardResult | null>;
   }
 >()("t3/operations/OperationsSources") {}
 
@@ -241,11 +282,44 @@ export const layer = (config: Omit<UitLeadConfig, "enabled">) =>
             code: "unregistered_project",
             lastAttemptAt: DateTime.formatIso(yield* DateTime.now),
             lastSuccessAt: null,
-            consecutiveFailures: 1,
+            consecutiveFailures: 0,
           } as const;
         }
         return yield* schedule(environmentId, project?.projectId ?? projectId, focused);
       });
-      return OperationsSources.of({ projects: source.projects, readBoard });
+      return OperationsSources.of({
+        projects: source.projects,
+        observeBoard: schedule.observeBoard,
+        readBoard,
+      });
     }),
   );
+
+export const layerDisabled = Layer.succeed(OperationsSources, {
+  projects: Effect.fn("OperationsSources.disabledProjects")(() =>
+    Effect.succeed({ kind: "not_configured" } as const),
+  ),
+  observeBoard: Effect.fn("OperationsSources.disabledObservation")(() => Effect.succeed(null)),
+  readBoard: Effect.fn("OperationsSources.disabledRead")(() =>
+    Effect.succeed({ kind: "not_configured" } as const),
+  ),
+});
+
+export const layerHost = Layer.unwrap(
+  Effect.gen(function* () {
+    const optIn = yield* Config.String("T3CODE_OPERATIONS_HOST_SOURCES").pipe(
+      Config.withDefault(""),
+    );
+    if (optIn !== "1") return layerDisabled;
+    const { stateDir } = yield* ServerConfig.ServerConfig;
+    const path = yield* Path.Path;
+    const { homedir: home, username: user } = NodeOS.userInfo();
+    return layer({
+      stateDir,
+      home,
+      user,
+      primaryUserdata: path.join(home, ".t3", "userdata"),
+      binary: path.join(home, ".local", "bin", "uit-lead"),
+    });
+  }),
+);

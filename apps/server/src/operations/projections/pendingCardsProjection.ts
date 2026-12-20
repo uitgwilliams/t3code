@@ -123,6 +123,7 @@ export const pendingCardsProjection = Effect.fn("Operations.pendingCardsProjecti
 ) {
   const sql = yield* SqlClient.SqlClient;
   const { environmentId } = input;
+  const limit = 32_768;
   const rows = yield* sql<Relay>`
     SELECT environment_id, handoff_key, project_id, item_id, pm_thread_id, consumer_thread_id,
            card_kind, origin_id, origin_revision, callback_request_id, native_item_id,
@@ -132,12 +133,13 @@ export const pendingCardsProjection = Effect.fn("Operations.pendingCardsProjecti
     WHERE environment_id = ${environmentId}
       AND state NOT IN ('acknowledged', 'declined', 'expired', 'cancelled', 'orphaned', 'cancelled_for_option_a')
     ORDER BY origin_revision DESC, updated_at DESC, handoff_key ASC
+    LIMIT ${limit + 1}
   `.pipe(
     NodeSqliteClient.readOnly,
     Effect.orElseSucceed(() => null),
   );
 
-  let relayCoverageComplete = rows !== null;
+  let relayCoverageComplete = rows !== null && rows.length <= limit;
   let nextExpiryAtMs: number | null = null;
   const threads = new Map(
     input.threads
@@ -151,7 +153,7 @@ export const pendingCardsProjection = Effect.fn("Operations.pendingCardsProjecti
   );
   const relays = new Map<string, Relay>();
   const seenRelayKeys = new Set<string>();
-  for (const row of rows ?? []) {
+  for (const row of rows?.slice(0, limit) ?? []) {
     const secretThreadId = row.consumer_thread_id ?? row.pm_thread_id;
     const matchesSecret =
       row.card_kind === "secret_request" &&
