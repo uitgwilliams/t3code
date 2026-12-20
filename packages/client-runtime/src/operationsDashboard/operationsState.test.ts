@@ -4,7 +4,12 @@ import {
   AuthSessionId,
   EnvironmentId,
   ProjectId,
+  ProviderDriverKind,
+  ThreadId,
   type AuthSessionState,
+  type OperationsStreamEvent,
+  type OperationsSummary,
+  type OperationsViewInput,
   type OperationsViewResult,
   type ServerConfig,
   WS_METHODS,
@@ -34,6 +39,7 @@ import type { RpcSession } from "../rpc/session.ts";
 import {
   createOperationsDashboardAtoms,
   makeOperationsQueries,
+  operationsHasMore,
   type OperationsAccess,
 } from "./operationsState.ts";
 
@@ -57,7 +63,8 @@ const ready = (session = auth(), connection = transport): OperationsAccess<objec
   transport: connection,
   session,
 });
-const workers = (totalCount: number, revision = 0): OperationsViewResult => ({
+type Workers = Extract<OperationsViewResult, { _tag: "workers" }>;
+const workers = (totalCount: number | null, revision = 0): Workers => ({
   _tag: "workers",
   revision,
   sources: [],
@@ -67,33 +74,79 @@ const workers = (totalCount: number, revision = 0): OperationsViewResult => ({
   nextCursor: "opaque",
 });
 
-const setup = (helloRevision: (transport: object) => number = () => 1) =>
+const summary = (revision: number): OperationsSummary => ({
+  revision,
+  sources: [],
+  truncated: false,
+  projects: [],
+  rollup: {
+    projectCount: 0,
+    progress: null,
+    linkedOpenPrCount: null,
+    linkedPrChecksSummary: null,
+    openDecisionCount: null,
+    deliveryIssueCount: null,
+  },
+  fieldCoverage: {
+    projects: "covered",
+    leadThreadId: "covered",
+    rolesAndMembers: "covered",
+    repos: "covered",
+    leadHealth: "covered",
+    progress: "covered",
+    linkedPrs: "covered",
+    decisions: "covered",
+    ci: "covered",
+  },
+});
+
+const helloEvent = (revision: number): OperationsStreamEvent => ({
+  _tag: "hello",
+  revision,
+  sources: [],
+  viewCounts: { overview: 4 },
+});
+
+const setup = (
+  helloRevision: (transport: object) => number = () => 1,
+  live?: {
+    readonly view?: (input: OperationsViewInput) => Effect.Effect<OperationsViewResult>;
+    readonly summary?: () => Effect.Effect<OperationsSummary>;
+    readonly subscribe?: (connection: object) => Stream.Stream<OperationsStreamEvent, string>;
+    readonly target?: typeof target | { environmentId: EnvironmentId; input: OperationsViewInput };
+  },
+) =>
   Effect.gen(function* () {
-    const reads = yield* Queue.unbounded<Deferred.Deferred<OperationsViewResult>>();
+    const reads = yield* Queue.unbounded<{
+      cursor: string | undefined;
+      reply: Deferred.Deferred<OperationsViewResult, string>;
+    }>();
+    const events = yield* Queue.unbounded<OperationsStreamEvent, string>();
     const access = Atom.family((_id: EnvironmentId) =>
       Atom.make<OperationsAccess<object>>(ready()),
     );
-    const read = vi.fn(() =>
-      Effect.gen(function* () {
-        const reply = yield* Deferred.make<OperationsViewResult>();
-        yield* Queue.offer(reads, reply);
-        return yield* Deferred.await(reply);
-      }),
+    const read = vi.fn(
+      ({ input }: { input: OperationsViewInput }) =>
+        live?.view?.(input) ??
+        Effect.gen(function* () {
+          const reply = yield* Deferred.make<OperationsViewResult, string>();
+          yield* Queue.offer(reads, { cursor: input.cursor, reply });
+          return yield* Deferred.await(reply);
+        }),
     );
     const hello = vi.fn((_target: unknown, connection: object) =>
-      Stream.make({
-        _tag: "hello" as const,
-        revision: helloRevision(connection),
-        sources: [],
-        viewCounts: { overview: 4 },
-      }),
+      Stream.make(helloEvent(helloRevision(connection))).pipe(
+        Stream.concat(
+          live?.subscribe?.(connection) ?? (live ? Stream.fromQueue(events) : Stream.empty),
+        ),
+      ),
     );
     const clock = yield* Clock.Clock;
     const queries = makeOperationsQueries(Atom.runtime(Layer.succeed(Clock.Clock, clock)), {
       access,
-      hello,
+      subscribe: hello,
       getView: read,
-      getSummary: () => Effect.die("unexpected summary"),
+      getSummary: live?.summary ?? (() => Effect.die("unexpected summary")),
     });
     const registry = AtomRegistry.make({
       scheduleTask: (task) => {
@@ -107,9 +160,10 @@ const setup = (helloRevision: (transport: object) => number = () => 1) =>
       },
     });
     yield* Effect.addFinalizer(() => Effect.sync(() => registry.dispose()));
-    const atom = queries.operationsView(target);
+    const atom = queries.operationsView(live?.target ?? target);
     const stopInitial = registry.mount(atom);
-    const replies = Queue.take(reads);
+    const request = Queue.take(reads);
+    const replies = request.pipe(Effect.map(({ reply }) => reply));
     const waitFor = (value: OperationsViewResult) =>
       AtomRegistry.getResult(
         registry,
@@ -118,7 +172,19 @@ const setup = (helloRevision: (transport: object) => number = () => 1) =>
           return state.data === value ? AsyncResult.success(state) : AsyncResult.initial();
         }),
       );
-    return { atom, access, registry, queries, read, hello, replies, waitFor, stopInitial };
+    return {
+      atom,
+      access,
+      registry,
+      queries,
+      read,
+      hello,
+      replies,
+      request,
+      events,
+      waitFor,
+      stopInitial,
+    };
   });
 
 describe("operations queries", () => {
@@ -238,9 +304,13 @@ describe("operations queries", () => {
         const signal = access(environmentId);
         registry.mount(atom);
         const first = yield* replies;
-        const initial = workers(1, 1);
+        const initial = workerPage(["a"], "start");
         yield* Deferred.succeed(first, initial);
         yield* waitFor(initial);
+        registry.set(atom, "workers");
+        yield* Deferred.succeed(yield* replies, workerPage(["b"], null));
+        yield* TestClock.adjust(0);
+        expect(pageIds(registry.get(atom).data)).toEqual(["a", "b"]);
         registry.refresh(atom);
         const late = yield* replies;
         if (change !== "logout") registry.set(signal, { status: "disconnected" });
@@ -255,19 +325,29 @@ describe("operations queries", () => {
         yield* Deferred.succeed(late, workers(3, 1));
         yield* TestClock.adjust("30 seconds");
         expect(registry.get(atom).data).toBeNull();
-        expect(read).toHaveBeenCalledTimes(change === "new_session" ? 3 : 2);
+        expect(read).toHaveBeenCalledTimes(change === "new_session" ? 4 : 3);
+        if (change === "new_session") {
+          const newFirst = workerPage(["c"], "new-session");
+          yield* Deferred.succeed(yield* replies, newFirst);
+          yield* waitFor(newFirst);
+          expect(read).toHaveBeenCalledTimes(4);
+        }
       }),
   );
 
   it.effect("isolates every request field and environment and releases unmounted reads", () =>
     Effect.gen(function* () {
-      const { access, hello, queries, registry, replies, waitFor, read, stopInitial } =
+      const { access, atom, hello, queries, registry, replies, waitFor, read, stopInitial } =
         yield* setup();
       const unmount = stopInitial;
       const reply = yield* replies;
-      const result = workers(4, 1);
+      const result = workerPage(["a"], "old-scope");
       yield* Deferred.succeed(reply, result);
       yield* waitFor(result);
+      registry.set(atom, "workers");
+      yield* Deferred.succeed(yield* replies, workerPage(["b"], null));
+      yield* TestClock.adjust(0);
+      expect(pageIds(registry.get(atom).data)).toEqual(["a", "b"]);
       for (const other of [
         { ...target, input: { ...target.input, window: "7d" as const } },
         { ...target, input: { ...target.input, projectId: ProjectId.make("project") } },
@@ -283,7 +363,7 @@ describe("operations queries", () => {
       yield* Effect.promise(() => Promise.resolve().then(() => Promise.resolve()));
       registry.set(access(environmentId), ready(auth(), {}));
       yield* TestClock.adjust("30 seconds");
-      expect(read).toHaveBeenCalledTimes(5);
+      expect(read).toHaveBeenCalledTimes(6);
       expect(hello).toHaveBeenCalledTimes(4);
     }),
   );
@@ -397,5 +477,501 @@ it.effect.each([
       expect(view).toHaveBeenCalledTimes(calls);
       expect(summary).toHaveBeenCalledTimes(calls);
       expect(subscribe).toHaveBeenCalledTimes(calls);
+      if (calls) expect(subscribe).toHaveBeenCalledWith({ updates: true });
     }),
+);
+
+const workerPage = (
+  ids: readonly string[],
+  nextCursor: string | null,
+  {
+    revision = 1,
+    totalCount = 2,
+    sources = [],
+  }: {
+    revision?: number;
+    totalCount?: number | null;
+    sources?: Workers["sources"];
+  } = {},
+): Workers => ({
+  ...workers(totalCount, revision),
+  items: ids.map((id) => ({
+    environmentId,
+    projectId: ProjectId.make("p"),
+    threadId: ThreadId.make(id),
+    title: id,
+    activeRunId: null,
+    provider: ProviderDriverKind.make("codex"),
+    role: "thread",
+    status: "unknown",
+    startedAt: null,
+    lastActivityAt: "2026-12-20T00:00:00Z",
+    pathsCount: null,
+    isRunlessNative: false,
+  })),
+  nextCursor,
+  sources,
+});
+
+const pageIds = (data: OperationsViewResult | null) =>
+  data?._tag === "workers" ? data.items.map(({ threadId }) => threadId) : undefined;
+
+it.effect(
+  "loads more immediately once per list and retains it on failed or disconnected requests",
+  () =>
+    Effect.gen(function* () {
+      const { access, atom, registry, request, replies, waitFor, read } = yield* setup();
+      const initial = workerPage(["a"], "first");
+      yield* Deferred.succeed(yield* replies, initial);
+      yield* waitFor(initial);
+      expect(operationsHasMore(registry.get(atom).data, "workers")).toBe(true);
+      expect(operationsHasMore(registry.get(atom).data, "blockers")).toBe(false);
+      registry.set(atom, "workers");
+      registry.set(atom, "workers");
+      registry.set(atom, "blockers");
+      expect(registry.get(atom).loadingMore).toEqual(["workers"]);
+      const load = yield* request;
+      expect(load.cursor).toBe("first");
+      yield* Deferred.fail(load.reply, "page failed");
+      yield* TestClock.adjust(0);
+      expect(registry.get(atom)).toMatchObject({
+        data: initial,
+        error: "page failed",
+        loadingMore: [],
+      });
+      expect(read).toHaveBeenCalledTimes(2);
+      registry.set(atom, "workers");
+      const lost = yield* request;
+      registry.set(access(environmentId), { status: "disconnected" });
+      yield* Deferred.succeed(lost.reply, workerPage(["b"], null));
+      yield* TestClock.adjust(0);
+      expect(registry.get(atom)).toMatchObject({
+        data: initial,
+        error: { reason: "disconnected" },
+        status: "disconnected",
+        loadingMore: [],
+      });
+      expect(read).toHaveBeenCalledTimes(3);
+    }),
+);
+
+it.effect.each([
+  [2, 3],
+  [3, 2],
+] as const)(
+  "refreshes loaded pages atomically and follows an update across revisions %i and %i",
+  ([firstRevision, secondRevision]) =>
+    Effect.gen(function* () {
+      const { atom, registry, events, request, replies, waitFor, read } = yield* setup(() => 1, {});
+      const initial = workerPage(["a"], "first");
+      yield* Deferred.succeed(yield* replies, initial);
+      yield* waitFor(initial);
+      registry.set(atom, "workers");
+      expect(
+        (yield* request.pipe(
+          Effect.tap(({ reply }) => Deferred.succeed(reply, workerPage(["b"], null))),
+        )).cursor,
+      ).toBe("first");
+      yield* TestClock.adjust(0);
+      expect(registry.get(atom).data).toMatchObject({ truncated: false });
+      expect(pageIds(registry.get(atom).data)).toEqual(["a", "b"]);
+      registry.refresh(atom);
+      const first = yield* request;
+      expect(first.cursor).toBeUndefined();
+      const sources: Workers["sources"] = [
+        {
+          sourceId: "router_feed",
+          availability: "available",
+          state: "live",
+          coverage: "covered",
+          lastSuccessAt: null,
+          lastAttemptAt: null,
+          consecutiveFailures: 0,
+        },
+      ];
+      yield* Deferred.succeed(
+        first.reply,
+        workerPage(["c"], "fresh", { revision: firstRevision, sources }),
+      );
+      yield* TestClock.adjust(0);
+      expect(read).toHaveBeenCalledTimes(4);
+      const second = yield* request;
+      expect(second.cursor).toBe("fresh");
+      expect(pageIds(registry.get(atom).data)).toEqual(["a", "b"]);
+      yield* Queue.offer(events, { _tag: "update", revision: 3 });
+      yield* Deferred.succeed(second.reply, workerPage(["d"], null, { revision: secondRevision }));
+      yield* TestClock.adjust(0);
+      expect(pageIds(registry.get(atom).data)).toEqual(["c", "d"]);
+      expect(registry.get(atom).data).toMatchObject({ revision: 2, sources, truncated: false });
+      yield* TestClock.adjust("10 seconds");
+      expect((yield* request).cursor).toBeUndefined();
+    }),
+);
+
+it.effect.each([null, 3])("deduplicates ids and handles terminal totals of %s", (totalCount) =>
+  Effect.gen(function* () {
+    const { atom, registry, request, replies, read, waitFor } = yield* setup();
+    const initial = workerPage(["a"], "first", { totalCount });
+    yield* Deferred.succeed(yield* replies, initial);
+    yield* waitFor(initial);
+    registry.set(atom, "workers");
+    yield* Deferred.succeed(yield* replies, workerPage(["a", "b"], null, { totalCount }));
+    if (totalCount !== null) {
+      yield* TestClock.adjust(0);
+      expect(read).toHaveBeenCalledTimes(3);
+      const restart = yield* request;
+      expect(restart.cursor).toBeUndefined();
+      yield* Deferred.succeed(restart.reply, workerPage(["a"], "retry", { totalCount }));
+      const next = yield* request;
+      expect(next.cursor).toBe("retry");
+      yield* Deferred.succeed(next.reply, workerPage(["b"], null, { totalCount }));
+    }
+    yield* TestClock.adjust(0);
+    expect(read).toHaveBeenCalledTimes(totalCount === null ? 2 : 4);
+    expect(pageIds(registry.get(atom).data)).toEqual(["a", "b"]);
+    expect(registry.get(atom).data).toMatchObject({
+      truncated: true,
+      totalCount,
+      nextCursor: null,
+    });
+  }),
+);
+
+it.effect.each([false, true])("restarts a cursor mismatch once (second mismatch: %s)", (again) =>
+  Effect.gen(function* () {
+    const { atom, registry, request, replies, waitFor, read } = yield* setup();
+    const initial = workerPage(["a"], "first");
+    const mismatch: OperationsViewResult = {
+      _tag: "cursorMismatch",
+      view: "workers",
+      revision: 50,
+      sources: [],
+    };
+    yield* Deferred.succeed(yield* replies, initial);
+    yield* waitFor(initial);
+    registry.set(atom, "workers");
+    yield* Deferred.succeed(yield* replies, mismatch);
+    yield* TestClock.adjust(0);
+    expect(read).toHaveBeenCalledTimes(3);
+    const restart = yield* request;
+    expect(restart.cursor).toBeUndefined();
+    yield* Deferred.succeed(restart.reply, workerPage(["c"], "fresh"));
+    const next = yield* request;
+    expect(next.cursor).toBe("fresh");
+    expect(registry.get(atom).data).toBe(initial);
+    yield* Deferred.succeed(next.reply, again ? mismatch : workerPage(["d"], null));
+    yield* TestClock.adjust(0);
+    expect(read).toHaveBeenCalledTimes(4);
+    expect(pageIds(registry.get(atom).data)).toEqual(again ? ["a"] : ["c", "d"]);
+    expect(registry.get(atom).error).toEqual(
+      again ? expect.objectContaining({ reason: "cursor_mismatch" }) : null,
+    );
+  }),
+);
+
+it.effect("retries a failed subscription at ten seconds and refreshes from the new hello", () =>
+  Effect.gen(function* () {
+    const failures = yield* Queue.unbounded<OperationsStreamEvent, string>();
+    let revision = 1;
+    const { hello, read, replies, waitFor, stopInitial, registry, queries } = yield* setup(
+      () => revision,
+      {
+        subscribe: () => Stream.fromQueue(failures),
+        summary: () => Effect.succeed(summary(revision)),
+      },
+    );
+    const stopSummary = registry.mount(queries.operationsSummary({ environmentId, input: {} }));
+    const initial = workers(1, 1);
+    yield* Deferred.succeed(yield* replies, initial);
+    yield* waitFor(initial);
+    expect(hello).toHaveBeenCalledTimes(1);
+    yield* Queue.fail(failures, "stream failed");
+    yield* TestClock.adjust(0);
+    revision = 2;
+    yield* TestClock.adjust("9 seconds");
+    expect(hello).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(1);
+    yield* TestClock.adjust("1 second");
+    expect(hello).toHaveBeenCalledTimes(2);
+    const fresh = workers(1, 2);
+    yield* Deferred.succeed(yield* replies, fresh);
+    yield* waitFor(fresh);
+    expect(hello).toHaveBeenCalledTimes(2);
+    stopInitial();
+    stopSummary();
+    yield* TestClock.adjust("30 seconds");
+    expect(hello).toHaveBeenCalledTimes(2);
+    expect(read).toHaveBeenCalledTimes(2);
+  }),
+);
+
+it.effect("uses stream updates, not revisions observed by sibling reads, to trigger queries", () =>
+  Effect.gen(function* () {
+    let rev = 1;
+    const readSummary = vi.fn(() => Effect.succeed(summary(rev)));
+    const { atom, events, hello, read, replies, waitFor, registry, queries } = yield* setup(
+      () => 1,
+      { summary: readSummary },
+    );
+    const summaryAtom = queries.operationsSummary({ environmentId, input: {} });
+    registry.mount(summaryAtom);
+    const initial = workers(1, 1);
+    yield* Deferred.succeed(yield* replies, initial);
+    yield* waitFor(initial);
+    rev = 2;
+    registry.refresh(summaryAtom);
+    yield* TestClock.adjust("10 seconds");
+    expect(read).toHaveBeenCalledTimes(1);
+    rev = 3;
+    yield* Queue.offer(events, { _tag: "update", revision: rev });
+    yield* TestClock.adjust(0);
+    expect(read).toHaveBeenCalledTimes(2);
+    const fresh = workers(1, 3);
+    yield* Deferred.succeed(yield* replies, fresh);
+    yield* waitFor(fresh);
+    yield* TestClock.adjust("30 seconds");
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(readSummary).toHaveBeenCalledTimes(3);
+    expect(hello).toHaveBeenCalledTimes(1);
+    expect(registry.get(atom).data).toBe(fresh);
+  }),
+);
+
+const encodedSize = (reply: unknown) => new TextEncoder().encode(JSON.stringify(reply)).byteLength;
+
+const sizedReply = <A extends OperationsSummary | OperationsViewResult>(
+  reply: A,
+  size: number,
+): A => {
+  const source = {
+    sourceId: "t3_projections",
+    availability: "available",
+    state: "live",
+    coverage: "covered",
+    lastSuccessAt: null,
+    lastAttemptAt: null,
+    consecutiveFailures: 0,
+    scopeKey: "",
+  } as const;
+  const remaining = size - encodedSize({ ...reply, sources: [source] });
+  return {
+    ...reply,
+    sources: [
+      { ...source, scopeKey: "é".repeat(Math.floor(remaining / 2)) + "x".repeat(remaining % 2) },
+    ],
+  };
+};
+
+const emptyPage = { items: [], totalCount: 0, nextCursor: null, truncated: false } as const;
+const trafficViews = {
+  overview: (revision: number) => ({ _tag: "overview", ...summary(revision) }) as const,
+  kanban: (revision: number) =>
+    ({
+      _tag: "kanban",
+      revision,
+      sources: [],
+      columns: {
+        pending: emptyPage,
+        running: emptyPage,
+        reviewing: emptyPage,
+        blocked: emptyPage,
+        completed: emptyPage,
+      },
+    }) as const,
+  workers: (revision: number) =>
+    ({ _tag: "workers", revision, sources: [], ...emptyPage }) as const,
+  blockers: (revision: number) =>
+    ({ _tag: "blockers", revision, sources: [], ...emptyPage }) as const,
+};
+
+it.effect.each([
+  ["overview", 4.4, 6, 6],
+  ["kanban", 49, 4, 4],
+  ["workers", 94, 3, 2],
+  ["blockers", 94, 3, 2],
+] as const)(
+  "keeps %s plus summary under 256 KiB/min averaged over ten busy minutes",
+  ([view, kib, firstMinute, laterMinutes]) =>
+    Effect.gen(function* () {
+      let revision = 1;
+      const viewCounts = Array.from({ length: 10 }, () => 0);
+      const summaryCounts = [...viewCounts];
+      const count = <A>(reply: A, counts: number[]) =>
+        Clock.currentTimeMillis.pipe(
+          Effect.map((now) => {
+            const minute = Math.floor(now / 60_000);
+            if (minute < counts.length) counts[minute]!++;
+            return reply;
+          }),
+        );
+      const viewBytes = Math.round(kib * 1024);
+      const summaryBytes = 4608;
+      const { events, registry, queries, hello } = yield* setup(() => revision, {
+        target: { environmentId, input: { view } },
+        view: () => count(sizedReply(trafficViews[view](revision), viewBytes), viewCounts),
+        summary: () => count(sizedReply(summary(revision), summaryBytes), summaryCounts),
+      });
+      registry.mount(queries.operationsSummary({ environmentId, input: {} }));
+      for (let i = 0; i < 120; i++) {
+        yield* TestClock.adjust("5 seconds");
+        yield* Queue.offer(events, { _tag: "update", revision: ++revision });
+      }
+      expect(hello).toHaveBeenCalledTimes(1);
+      const minutes = viewCounts.map(
+        (value, i) => value * viewBytes + summaryCounts[i]! * summaryBytes,
+      );
+      const average = minutes.reduce((sum, bytes) => sum + bytes, 0) / minutes.length;
+      expect(average).toBeLessThan(256 * 1024);
+      expect(viewCounts).toEqual([firstMinute, ...Array<number>(9).fill(laterMinutes)]);
+      expect(summaryCounts).toEqual(Array<number>(10).fill(6));
+    }),
+);
+
+it.effect("charges all replies in a failed refresh chain as UTF-8 before refreshing again", () =>
+  Effect.gen(function* () {
+    const { atom, events, registry, request, replies, read, waitFor } = yield* setup(() => 1, {});
+    const initial = workerPage(["a"], "initial");
+    yield* Deferred.succeed(yield* replies, initial);
+    yield* waitFor(initial);
+    registry.set(atom, "workers");
+    yield* Deferred.succeed(yield* replies, workerPage(["b"], null));
+    yield* TestClock.adjust(0);
+    registry.refresh(atom);
+    const large = 94 * 1024;
+    const first = sizedReply(workerPage(["c"], "fresh"), large);
+    const failure = sizedReply(
+      {
+        _tag: "unavailable",
+        view: "workers",
+        reason: "source_unavailable",
+        revision: 1,
+        sources: [],
+      } as const,
+      large,
+    );
+    expect([encodedSize(first), encodedSize(failure)]).toEqual([large, large]);
+    yield* Deferred.succeed(yield* replies, first);
+    yield* Deferred.succeed(yield* replies, failure);
+    yield* Queue.offer(events, { _tag: "update", revision: 2 });
+    yield* TestClock.adjust("58 seconds");
+    expect(read).toHaveBeenCalledTimes(4);
+    expect(pageIds(registry.get(atom).data)).toEqual(["a", "b"]);
+    yield* TestClock.adjust("1 second");
+    expect(read).toHaveBeenCalledTimes(5);
+    expect((yield* request).cursor).toBeUndefined();
+  }),
+);
+
+it.effect("pages a Kanban column independently and cancels a refresh partway through", () =>
+  Effect.gen(function* () {
+    const { atom, access, registry, request, replies, read } = yield* setup(() => 1, {
+      target: { environmentId, input: { view: "kanban" } },
+    });
+    const card = (cardKey: string) =>
+      ({
+        cardKey,
+        title: cardKey,
+        environmentId,
+        projectId: ProjectId.make("p"),
+        column: "pending",
+        source: "t3_projections",
+        linkedPrCount: null,
+        updatedAt: "2026-12-20T00:00:00Z",
+      }) as const;
+    const page = (id: string, cursor: string | null) => ({
+      ...trafficViews.kanban(1),
+      columns: {
+        ...trafficViews.kanban(1).columns,
+        pending: { items: [card(id)], totalCount: 2, nextCursor: cursor, truncated: true },
+        running: { ...emptyPage, totalCount: 3, nextCursor: "running", truncated: true },
+      },
+    });
+    yield* Deferred.succeed(yield* replies, page("p1", "pending"));
+    yield* TestClock.adjust(0);
+    registry.set(atom, "pending");
+    const load = yield* request;
+    expect(load.cursor).toBe("pending");
+    yield* Deferred.succeed(load.reply, {
+      _tag: "kanbanColumn",
+      column: "pending",
+      revision: 1,
+      sources: [],
+      items: [card("p2")],
+      totalCount: 2,
+      nextCursor: null,
+      truncated: true,
+    });
+    yield* TestClock.adjust(0);
+    const loaded = registry.get(atom).data;
+    expect(loaded).toMatchObject({
+      _tag: "kanban",
+      columns: {
+        pending: { items: [card("p1"), card("p2")], truncated: false },
+        running: { items: [], nextCursor: "running" },
+      },
+    });
+    registry.refresh(atom);
+    yield* Deferred.succeed(yield* replies, page("p3", "fresh-pending"));
+    const late = yield* request;
+    expect(late.cursor).toBe("fresh-pending");
+    registry.set(access(environmentId), { status: "disconnected" });
+    yield* Deferred.succeed(late.reply, {
+      _tag: "kanbanColumn",
+      column: "pending",
+      revision: 2,
+      sources: [],
+      items: [card("p4")],
+      totalCount: 2,
+      nextCursor: null,
+      truncated: true,
+    });
+    yield* TestClock.adjust(0);
+    expect(registry.get(atom).data).toBe(loaded);
+    expect(read).toHaveBeenCalledTimes(4);
+  }),
+);
+
+it.effect("merges Blockers by id even when two blockers point to the same thread", () =>
+  Effect.gen(function* () {
+    const { atom, registry, request, replies } = yield* setup(() => 1, {
+      target: { environmentId, input: { view: "blockers" } },
+    });
+    const blocker = (id: string) =>
+      ({
+        id,
+        environmentId,
+        projectId: ProjectId.make("p"),
+        title: id,
+        severity: "high",
+        kind: "stale_claim",
+        coverage: "covered",
+        reasonCode: "stale_claim",
+        remedyCode: "reconcile_claim",
+        observedAt: "2026-12-20T00:00:00Z",
+        target: { kind: "thread", environmentId, threadId: ThreadId.make("shared") },
+      }) as const;
+    const first = {
+      ...trafficViews.blockers(1),
+      items: [blocker("a")],
+      totalCount: 2,
+      truncated: true,
+      nextCursor: "blockers-next",
+    };
+    yield* Deferred.succeed(yield* replies, first);
+    yield* TestClock.adjust(0);
+    registry.set(atom, "blockers");
+    const load = yield* request;
+    expect(load.cursor).toBe("blockers-next");
+    yield* Deferred.succeed(load.reply, {
+      ...first,
+      items: [blocker("a"), blocker("b")],
+      nextCursor: null,
+    });
+    yield* TestClock.adjust(0);
+    expect(registry.get(atom).data).toMatchObject({
+      items: [blocker("a"), blocker("b")],
+      truncated: false,
+    });
+    expect(operationsHasMore(registry.get(atom).data, "blockers")).toBe(false);
+  }),
 );
