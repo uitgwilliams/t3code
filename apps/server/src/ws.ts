@@ -183,6 +183,7 @@ import * as Workflows from "./workflows/Workflows.ts";
 import * as WorkflowRuntime from "./workflows/WorkflowRuntime.ts";
 import * as SecretRequests from "./secrets/SecretRequests.ts";
 import * as OperationsService from "./operations/OperationsService.ts";
+import * as OperationsSources from "./operations/OperationsSources.ts";
 import * as DeskRelay from "./desk/DeskRelay.ts";
 import * as DeskFence from "./desk/DeskFence.ts";
 import * as DeskDispatchPolicy from "./desk/DeskDispatchPolicy.ts";
@@ -3623,6 +3624,7 @@ export const layerWsRpc = (
   /** Set for a socket from this machine or over Tailscale: its uploads may pass the usual cap. */
   directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"],
   directOwnerTransport?: EnvironmentAuth.AuthenticatedInputTransport | undefined,
+  operationsService?: OperationsService.OperationsService["Service"],
 ) =>
   Layer.mergeAll(
     layerServerConfigWsRpc({
@@ -5399,7 +5401,13 @@ export const layerWsRpc = (
         );
       }),
     ),
-  ).pipe(Layer.provide(OperationsService.layer));
+  ).pipe(
+    Layer.provide(
+      operationsService === undefined
+        ? OperationsService.layer.pipe(Layer.provide(OperationsSources.layerDisabled))
+        : Layer.succeed(OperationsService.OperationsService, operationsService),
+    ),
+  );
 
 // Default socket-level Defect frames end every pending client request.
 export const WS_RPC_SERVER_OPTIONS = {
@@ -5603,6 +5611,7 @@ export const layer = Layer.unwrap(
     const peerClientPairing = yield* PeerClientPairing.PeerClientPairing;
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
     const sql = yield* SqlClient.SqlClient;
+    const operations = yield* OperationsService.OperationsService;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
         Effect.provide(
@@ -5618,6 +5627,7 @@ export const layer = Layer.unwrap(
                   connection.settingsClient,
                   connection.directFileAttachments,
                   connection.directOwnerTransport,
+                  operations,
                 ),
               ),
             ).pipe(
@@ -5672,4 +5682,7 @@ export const layer = Layer.unwrap(
       ),
     );
   }),
-).pipe(Layer.provide(NpmRelease.layer));
+).pipe(
+  Layer.provide(NpmRelease.layer),
+  Layer.provide(OperationsService.layer.pipe(Layer.provide(OperationsSources.layerHost))),
+);

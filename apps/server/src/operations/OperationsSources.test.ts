@@ -238,3 +238,49 @@ it.effect("settles two replacement reads when the scheduler closes during job cl
     expect(starts).toBe(1);
   }),
 );
+
+it.effect(
+  "observes cold and stale boards without waiting and interrupts refresh on scope close",
+  () =>
+    Effect.gen(function* () {
+      const scope = yield* Scope.make();
+      const started = yield* Queue.unbounded<ProjectId>();
+      const stopped = yield* Queue.unbounded<ProjectId>();
+      const gate = yield* Deferred.make<void>();
+      const pendingRefresh = yield* Deferred.make<void>();
+      let calls = 0;
+      const projectId = ProjectId.make("project");
+      const scheduler = yield* makeBoardScheduler(
+        (_, id) =>
+          Queue.offer(started, id).pipe(
+            Effect.andThen(
+              Effect.suspend(() => Deferred.await(calls++ === 0 ? gate : pendingRefresh)),
+            ),
+            Effect.as(success),
+            Effect.ensuring(Queue.offer(stopped, id)),
+          ),
+        () => 0.5,
+      ).pipe(Scope.provide(scope));
+      expect(yield* scheduler.observeBoard(environmentId, projectId, true)).toBeNull();
+      expect(yield* Queue.take(started)).toBe(projectId);
+      const waiter = yield* scheduler(environmentId, projectId, true).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      );
+      yield* Deferred.succeed(gate, undefined);
+      yield* Fiber.join(waiter);
+      yield* Queue.take(stopped);
+      expect(yield* scheduler.observeBoard(environmentId, projectId, true)).toMatchObject({
+        kind: "current",
+      });
+
+      yield* TestClock.adjust("61 seconds");
+      expect(yield* scheduler.observeBoard(environmentId, projectId, true)).toMatchObject({
+        kind: "stale",
+        board: { active: false },
+        code: "refresh_pending",
+      });
+      expect(yield* Queue.take(started)).toBe(projectId);
+      yield* Scope.close(scope, Exit.void);
+      expect(yield* Queue.take(stopped)).toBe(projectId);
+    }),
+);

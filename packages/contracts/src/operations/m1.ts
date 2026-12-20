@@ -126,6 +126,7 @@ const KanbanCard = Schema.Struct({
       "idle_open_pr_approved",
       "idle_open_pr_unreviewed",
       "draft_pr_idle",
+      "unknown_source_state",
       "active_claim_awaiting_board_reconciliation",
     ]),
   ),
