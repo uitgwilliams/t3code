@@ -2505,3 +2505,157 @@ it.effect.each(
       }).pipe(Effect.provide(harness.ctx));
     }).pipe(Effect.scoped),
 );
+
+it.effect(
+  "raises revision on later join without extra board reads, delivers board changes across joins, and stops board work at last leave",
+  () =>
+    Effect.gen(function* () {
+      const startMs = Date.parse("2026-12-20T00:00:00.000Z");
+      yield* TestClock.setTime(startMs);
+      const reads: ProjectId[] = [];
+      let gateA = yield* Deferred.make<void>();
+      const gateB = yield* Deferred.make<void>();
+      let nextA = makeBoardJson(projectA, "running");
+      const boardB = makeBoardJson(projectB, "running");
+      let cancelledReads = 0;
+
+      const hostLayer = Layer.effect(
+        OperationsSources.OperationsSources,
+        Effect.gen(function* () {
+          const schedule = yield* OperationsSources.makeBoardScheduler(
+            (_envId, projectId) =>
+              Effect.gen(function* () {
+                reads.push(projectId);
+                const gate = projectId === projectA ? gateA : gateB;
+                yield* Deferred.await(gate).pipe(
+                  Effect.onInterrupt(() => Effect.sync(() => void cancelledReads++)),
+                );
+                return {
+                  kind: "success" as const,
+                  board: projectId === projectA ? nextA : boardB,
+                };
+              }),
+            () => 0.5,
+          );
+          return OperationsSources.OperationsSources.of({
+            projects: () =>
+              Effect.succeed({
+                kind: "registered" as const,
+                projects: new Map([
+                  [projectA, { projectId: projectA, shortName: "A" }],
+                  [projectB, { projectId: projectB, shortName: "B" }],
+                ]),
+                members: new Map(),
+              }),
+            readBoard: schedule,
+            observeBoard: schedule.observeBoard,
+            boardUpdates: schedule.boardUpdates,
+            cancelBackgroundRefreshes: schedule.cancelBackgroundRefreshes,
+            pruneBoards: schedule.pruneBoards,
+          });
+        }),
+      );
+
+      const harness = yield* makeHarness({ hostLayer });
+      yield* Effect.gen(function* () {
+        yield* setupDb();
+        const operations = yield* Operations.OperationsService;
+        const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
+
+        // Viewer 1 joins focused on projectA; initial boards settle at t=0..2s.
+        const scope1 = yield* Scope.make();
+        const sub1 = yield* operations
+          .subscribe({ projectId: projectA, updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scope1));
+        const hello1 = yield* Queue.take(sub1);
+        expect(reads.toSorted()).toEqual([projectA, projectB]);
+        yield* Deferred.succeed(gateA, undefined);
+        yield* Deferred.succeed(gateB, undefined);
+        yield* TestClock.adjust("2 seconds");
+        const firstArrival = yield* Queue.take(sub1);
+        expect(firstArrival.revision).toBeGreaterThan(hello1.revision);
+        reads.length = 0;
+
+        // Viewer 2 joins while boards are fresh: hello2 bumps revision without extra board reads, looping, or notifying Viewer 1.
+        yield* TestClock.adjust("10 seconds");
+        const scope2 = yield* Scope.make();
+        const sub2 = yield* operations
+          .subscribe({ projectId: projectA, updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scope2));
+        const hello2 = yield* Queue.take(sub2);
+        expect(hello2._tag).toBe("hello");
+        expect(hello2.revision).toBeGreaterThan(firstArrival.revision);
+        expect(reads).toEqual([]);
+        expect(yield* Queue.poll(sub1)).toEqual(Option.none());
+        yield* TestClock.adjust("20 seconds");
+        expect(reads).toEqual([]);
+        expect(yield* Queue.poll(sub1)).toEqual(Option.none());
+        expect(yield* Queue.poll(sub2)).toEqual(Option.none());
+
+        // At +60s since initial success, projectA's focused refresh starts; Viewer 3 joins during the in-flight board change.
+        gateA = yield* Deferred.make<void>();
+        nextA = makeBoardJson(projectA, "done");
+        yield* TestClock.adjust("28 seconds");
+        expect(reads).toEqual([projectA]);
+
+        const scope3 = yield* Scope.make();
+        const sub3 = yield* operations
+          .subscribe({ projectId: projectA, updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scope3));
+        const hello3 = yield* Queue.take(sub3);
+        expect(hello3._tag).toBe("hello");
+        expect(hello3.revision).toBeGreaterThan(hello2.revision);
+        expect(reads).toEqual([projectA]);
+        expect(yield* Queue.poll(sub1)).toEqual(Option.none());
+        expect(yield* Queue.poll(sub2)).toEqual(Option.none());
+
+        // Board change completes and marks dirty; Viewer 4 joins during the 2s coalesce window.
+        yield* Deferred.succeed(gateA, undefined);
+        yield* TestClock.adjust("500 millis");
+        const scope4 = yield* Scope.make();
+        const sub4 = yield* operations
+          .subscribe({ projectId: projectA, updates: true })
+          .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(scope4));
+        const hello4 = yield* Queue.take(sub4);
+        expect(hello4._tag).toBe("hello");
+        expect(hello4.revision).toBeGreaterThan(hello3.revision);
+        expect(reads).toEqual([projectA]);
+
+        // Coalesce completes -> every viewer receives the board-change update above hello4.revision.
+        yield* TestClock.adjust("1500 millis");
+        const u1 = Option.getOrThrow(yield* Queue.poll(sub1));
+        const u2 = Option.getOrThrow(yield* Queue.poll(sub2));
+        const u3 = Option.getOrThrow(yield* Queue.poll(sub3));
+        const u4 = Option.getOrThrow(yield* Queue.poll(sub4));
+        expect(u1.revision).toBeGreaterThan(hello4.revision);
+        expect(u2.revision).toBe(u1.revision);
+        expect(u3.revision).toBe(u1.revision);
+        expect(u4.revision).toBe(u1.revision);
+        const refreshed = yield* operations.getSummary({ projectId: projectA });
+        expect(refreshed.rollup.progress?.running).toBe(0);
+        expect(refreshed.sources.find((s) => s.sourceId === "uit_lead_boards")?.state).toBe(
+          "fresh",
+        );
+
+        // Next focused refresh at +60s stays alive while earlier viewers leave, and cancels completely on last leave.
+        gateA = yield* Deferred.make<void>();
+        nextA = makeBoardJson(projectA, "running");
+        reads.length = 0;
+        yield* TestClock.adjust("58 seconds");
+        expect(reads).toEqual([projectA]);
+
+        yield* Scope.close(scope4, Exit.void);
+        yield* Scope.close(scope3, Exit.void);
+        yield* Scope.close(scope2, Exit.void);
+        expect(cancelledReads).toBe(0);
+
+        yield* Scope.close(scope1, Exit.void);
+        expect(cancelledReads).toBe(1);
+        const revAfterLastLeave = hub.currentRevision();
+        reads.length = 0;
+        yield* TestClock.adjust("300 seconds");
+        expect(reads).toEqual([]);
+        expect(hub.currentRevision()).toBe(revAfterLastLeave);
+      }).pipe(Effect.provide(harness.ctx));
+    }).pipe(Effect.scoped),
+);
