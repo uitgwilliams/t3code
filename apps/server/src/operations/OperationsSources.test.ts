@@ -7,7 +7,6 @@ import * as Fiber from "effect/Fiber";
 import * as Scope from "effect/Scope";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
-import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { makeBoardScheduler } from "./OperationsSources.ts";
@@ -61,7 +60,7 @@ it.effect("shares reads, promotes focused work, and cancels queued and last runn
 );
 
 it.effect(
-  "backs off with stale results, resets on success and evicts the oldest of 64 projects",
+  "backs off with stale results, resets on success and evicts the oldest of 16 projects",
   () =>
     Effect.gen(function* () {
       let next: typeof success | typeof failure | { kind: "not_configured" } = success;
@@ -110,21 +109,21 @@ it.effect(
       next = failure;
       expect(yield* read("first")).toMatchObject({ kind: "stale", consecutiveFailures: 1 });
       next = success;
-      for (let index = 0; index < 63; index++) yield* read(`extra-${index}`);
+      for (let index = 0; index < 15; index++) yield* read(`extra-${index}`);
       expect((yield* read("first")).kind).toBe("stale");
-      yield* read("extra-63");
+      yield* read("extra-15");
       yield* TestClock.adjust("30 seconds");
       next = failure;
       expect(yield* read("first")).toMatchObject({ kind: "stale", consecutiveFailures: 2 });
       expect(yield* read("extra-0")).toMatchObject({ kind: "unavailable", consecutiveFailures: 1 });
 
-      const cached = yield* read("extra-63");
+      const cached = yield* read("extra-15");
       expect(cached).toMatchObject({ kind: "stale", consecutiveFailures: 1 });
       yield* TestClock.adjust("30 seconds");
       next = { kind: "not_configured" };
-      expect(yield* read("extra-63")).toEqual({ kind: "not_configured" });
+      expect(yield* read("extra-15")).toEqual({ kind: "not_configured" });
       next = failure;
-      expect(yield* read("extra-63")).toMatchObject({
+      expect(yield* read("extra-15")).toMatchObject({
         kind: "unavailable",
         consecutiveFailures: 1,
       });
@@ -287,215 +286,4 @@ it.effect(
       yield* Scope.close(scope, Exit.void);
       expect(yield* Queue.take(stopped)).toBe(projectId);
     }),
-);
-
-it.effect(
-  "fences pruned in-flight reads from cache/notify on success, failure and not_configured and allows re-added projects a fresh read without leaking concurrency",
-  () =>
-    Effect.gen(function* () {
-      const updates = yield* Queue.unbounded<{
-        readonly projectId: ProjectId;
-        readonly changed: boolean;
-        readonly retryAt: number;
-      }>();
-      const ids = Array.from({ length: 65 }, (_, i) =>
-        ProjectId.make(`b-${String(i + 1).padStart(2, "0")}`),
-      );
-      const b01 = ids[0]!;
-      const b64 = ids[63]!;
-      const b65 = ids[64]!;
-      const gateOld64 = yield* Deferred.make<void>();
-      const old64Entered = yield* Deferred.make<void>();
-      const gateFail = yield* Deferred.make<void>();
-      const failEntered = yield* Deferred.make<void>();
-      const gateNotCfg1 = yield* Deferred.make<void>();
-      const notCfg1Entered = yield* Deferred.make<void>();
-      const gateRe1 = yield* Deferred.make<void>();
-      const re1Entered = yield* Deferred.make<void>();
-      const gateRe2 = yield* Deferred.make<void>();
-      const re2Entered = yield* Deferred.make<void>();
-      const gateSlot1 = yield* Deferred.make<void>();
-      const slot1Entered = yield* Deferred.make<void>();
-      const gateSlot2 = yield* Deferred.make<void>();
-      const slot2Entered = yield* Deferred.make<void>();
-      const projFail = ProjectId.make("b-fail");
-      const projNotCfg = ProjectId.make("b-notcfg");
-      const projRe = ProjectId.make("b-re");
-      const pSlot1 = ProjectId.make("slot-1");
-      const pSlot2 = ProjectId.make("slot-2");
-      let reAttempts = 0;
-      let notCfgAttempts = 0;
-      let b01Reads = 0;
-
-      const scheduler = yield* makeBoardScheduler(
-        (_envId, projectId) =>
-          Effect.gen(function* () {
-            if (projectId === b01) b01Reads++;
-            if (projectId === b64) {
-              yield* Deferred.succeed(old64Entered, undefined);
-              yield* Deferred.await(gateOld64);
-              return success;
-            }
-            if (projectId === projFail) {
-              yield* Deferred.succeed(failEntered, undefined);
-              yield* Deferred.await(gateFail);
-              return failure;
-            }
-            if (projectId === projNotCfg) {
-              if (++notCfgAttempts === 1) {
-                yield* Deferred.succeed(notCfg1Entered, undefined);
-                yield* Deferred.await(gateNotCfg1);
-                return { kind: "not_configured" } as const;
-              }
-              return success;
-            }
-            if (projectId === projRe) {
-              const n = ++reAttempts;
-              if (n === 1) {
-                yield* Deferred.succeed(re1Entered, undefined);
-                yield* Effect.uninterruptible(Deferred.await(gateRe1));
-                return { kind: "success", board: { active: false } } as const;
-              }
-              yield* Deferred.succeed(re2Entered, undefined);
-              yield* Deferred.await(gateRe2);
-              return {
-                kind: "success",
-                board: {
-                  active: true,
-                  projectId: projRe,
-                  coverage: "covered",
-                  skippedTasks: 0,
-                  skippedStale: 0,
-                  claims: [],
-                  stale: [],
-                  leadDisagreement: null,
-                  scheduleHolderMissing: false,
-                  rotateLead: { rotate: false },
-                },
-              } as const;
-            }
-            if (projectId === pSlot1) {
-              yield* Deferred.succeed(slot1Entered, undefined);
-              yield* Deferred.await(gateSlot1);
-              return success;
-            }
-            if (projectId === pSlot2) {
-              yield* Deferred.succeed(slot2Entered, undefined);
-              yield* Deferred.await(gateSlot2);
-              return success;
-            }
-            return success;
-          }),
-        () => 0.5,
-      );
-      yield* Stream.runForEach(scheduler.boardUpdates, (u) => Queue.offer(updates, u)).pipe(
-        Effect.forkScoped({ startImmediately: true }),
-      );
-
-      // 1. Cache 63 fresh boards (b-01..b-63), hold b-64 in flight, prune b-64 & admit b-65, finish b-65, then finish old b-64.
-      yield* scheduler.pruneBoards(environmentId, new Set(ids.slice(0, 64)));
-      for (const id of ids.slice(0, 63)) yield* scheduler(environmentId, id, false);
-      expect(b01Reads).toBe(1);
-      const old64Fiber = yield* Effect.forkScoped(scheduler(environmentId, b64, false), {
-        startImmediately: true,
-      });
-      yield* Deferred.await(old64Entered);
-
-      const trackedWith65 = new Set([...ids.slice(0, 63), b65]);
-      yield* scheduler.pruneBoards(environmentId, trackedWith65);
-      yield* scheduler(environmentId, b65, false);
-      yield* TestClock.adjust("10 millis");
-      while (Option.isSome(yield* Queue.poll(updates))) {
-        /* drain */
-      }
-
-      // Release old b-64 -> must NOT cache, must NOT notify, and must NOT evict b-01!
-      yield* Deferred.succeed(gateOld64, undefined);
-      expect((yield* Fiber.join(old64Fiber)).kind).toBe("current");
-      yield* TestClock.adjust("10 millis");
-      expect(yield* Queue.poll(updates)).toEqual(Option.none());
-      expect(yield* scheduler.observeBoard(environmentId, b01, false)).toMatchObject({
-        kind: "current",
-      });
-      expect(b01Reads).toBe(1);
-
-      // 2. Old pruned read failing must write nothing and send no notification.
-      yield* scheduler.pruneBoards(environmentId, new Set([b01, projFail]));
-      const failFiber = yield* Effect.forkScoped(scheduler(environmentId, projFail, false), {
-        startImmediately: true,
-      });
-      yield* Deferred.await(failEntered);
-      yield* scheduler.pruneBoards(environmentId, new Set([b01]));
-      while (Option.isSome(yield* Queue.poll(updates))) {
-        /* drain */
-      }
-      yield* Deferred.succeed(gateFail, undefined);
-      expect((yield* Fiber.join(failFiber)).kind).toBe("unavailable");
-      yield* TestClock.adjust("10 millis");
-      expect(yield* Queue.poll(updates)).toEqual(Option.none());
-
-      // 3. Old pruned read returning not_configured must not delete a re-added project's fresh cache or notify.
-      yield* scheduler.pruneBoards(environmentId, new Set([b01, projNotCfg]));
-      const notCfgFiber = yield* Effect.forkScoped(scheduler(environmentId, projNotCfg, false), {
-        startImmediately: true,
-      });
-      yield* Deferred.await(notCfg1Entered);
-      yield* scheduler.pruneBoards(environmentId, new Set([b01]));
-      yield* scheduler.pruneBoards(environmentId, new Set([b01, projNotCfg]));
-      expect((yield* scheduler(environmentId, projNotCfg, false)).kind).toBe("current");
-      yield* TestClock.adjust("10 millis");
-      while (Option.isSome(yield* Queue.poll(updates))) {
-        /* drain */
-      }
-      yield* Deferred.succeed(gateNotCfg1, undefined);
-      expect((yield* Fiber.join(notCfgFiber)).kind).toBe("not_configured");
-      yield* TestClock.adjust("10 millis");
-      expect(yield* Queue.poll(updates)).toEqual(Option.none());
-      expect(yield* scheduler.observeBoard(environmentId, projNotCfg, false)).toMatchObject({
-        kind: "current",
-      });
-
-      // 4. Project removed and re-added mid-read (via observeBoard + uninterruptible old read) gets a fresh read whose result wins; old read does not overwrite or leak running slots.
-      yield* scheduler.pruneBoards(environmentId, new Set([b01, projRe]));
-      expect(yield* scheduler.observeBoard(environmentId, projRe, true)).toBeNull();
-      yield* Deferred.await(re1Entered);
-      yield* scheduler.pruneBoards(environmentId, new Set([b01]));
-      yield* scheduler.pruneBoards(environmentId, new Set([b01, projRe]));
-      expect(yield* scheduler.observeBoard(environmentId, projRe, true)).toBeNull();
-      yield* Deferred.await(re2Entered);
-      expect(reAttempts).toBe(2);
-      yield* Deferred.succeed(gateRe2, undefined);
-      yield* TestClock.adjust("10 millis");
-      expect(yield* scheduler.observeBoard(environmentId, projRe, true)).toMatchObject({
-        kind: "current",
-        board: { active: true },
-      });
-      while (Option.isSome(yield* Queue.poll(updates))) {
-        /* drain */
-      }
-
-      // Old read #1 finishes after #2 -> writes nothing, notifies nothing, and releases its running slot cleanly.
-      yield* Deferred.succeed(gateRe1, undefined);
-      yield* TestClock.adjust("10 millis");
-      expect(yield* Queue.poll(updates)).toEqual(Option.none());
-      expect(yield* scheduler.observeBoard(environmentId, projRe, true)).toMatchObject({
-        kind: "current",
-        board: { active: true },
-      });
-
-      // Verify both concurrency slots are free (both reads enter simultaneously before either completes).
-      yield* scheduler.pruneBoards(environmentId, new Set([pSlot1, pSlot2]));
-      const f1 = yield* Effect.forkScoped(scheduler(environmentId, pSlot1, false), {
-        startImmediately: true,
-      });
-      const f2 = yield* Effect.forkScoped(scheduler(environmentId, pSlot2, false), {
-        startImmediately: true,
-      });
-      yield* Deferred.await(slot1Entered);
-      yield* Deferred.await(slot2Entered);
-      yield* Deferred.succeed(gateSlot1, undefined);
-      yield* Deferred.succeed(gateSlot2, undefined);
-      expect((yield* Fiber.join(f1)).kind).toBe("current");
-      expect((yield* Fiber.join(f2)).kind).toBe("current");
-    }).pipe(Effect.scoped),
 );

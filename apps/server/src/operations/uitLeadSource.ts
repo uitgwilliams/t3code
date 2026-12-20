@@ -250,16 +250,17 @@ export const makeUitLeadSource = Effect.fn("OperationsSources.makeUitLeadSource"
 
   const projects = Effect.fn("OperationsSources.projects")(function* () {
     if (!config.enabled) return notConfigured;
-    const resolved = yield* Effect.all([
-      fs.realPath(config.stateDir),
-      fs.realPath(config.primaryUserdata),
-    ]).pipe(Effect.orElseSucceed(() => null));
-    if (!resolved) return invalidRegistry;
-    const [state, primary] = resolved;
-    const relative = path.relative(primary, state);
-    if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
-      return notConfigured;
-    }
+    const eligible = yield* Effect.gen(function* () {
+      const [state, primary] = yield* Effect.all([
+        fs.realPath(config.stateDir),
+        fs.realPath(config.primaryUserdata),
+      ]);
+      const relative = path.relative(primary, state);
+      return (
+        relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative)
+      );
+    }).pipe(Effect.orElseSucceed(() => false));
+    if (!eligible) return notConfigured;
     return yield* Effect.tryPromise({
       try: () => loadProjects(path, path.join(config.home, ".config", "uit-agent")),
       catch: () => invalidRegistry,
