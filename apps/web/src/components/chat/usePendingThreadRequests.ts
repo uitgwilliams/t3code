@@ -1,6 +1,6 @@
-import { msg } from "gt-react";
+import { useMessages, msg } from "gt-react";
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { m } from "~/i18n/messages";
+
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import {
   AuthOrchestrationOperateScope,
@@ -14,6 +14,7 @@ import {
 } from "@t3tools/contracts";
 import {
   derivePendingThreadRequests,
+  questionAnswerModel,
   seedUserInputDraftAnswers,
   userInputDraftKey,
 } from "@t3tools/client-runtime/state/thread-requests";
@@ -73,6 +74,7 @@ import { toastManager } from "../ui/toast";
 
 import type { ChatComposerHandle } from "./ChatComposer";
 import { returnPreparingComposerImagesFromThread } from "./preparingComposerImages";
+import { notifyIfDraftWorkPending } from "./pendingDraftWork";
 
 const EMPTY_PENDING_USER_INPUT_ANSWERS: Record<string, PendingUserInputDraftAnswer> = {};
 const NO_PENDING_REQUESTS = { approvals: [], userInputs: [] } as const;
@@ -290,6 +292,7 @@ export function usePendingThreadRequests(input: {
   readonly composerRef: RefObject<ChatComposerHandle | null>;
   readonly setThreadError: (threadId: ThreadId, error: string | null) => void;
 }) {
+  const m = useMessages();
   const {
     environmentId,
     activeThreadId,
@@ -421,6 +424,12 @@ export function usePendingThreadRequests(input: {
       const attachmentsByQuestionId = new Map<string, UserInputAttachments[string]>();
       const providerAnswers = { ...answers };
       const threadDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+      const pick =
+        typeof composerDraftTarget !== "string" &&
+        threadDraft?.modelSelectionExplicit &&
+        threadDraft.activeProvider
+          ? threadDraft.modelSelectionByProvider[threadDraft.activeProvider]
+          : undefined;
       const questionDrafts = pendingInput.questions.map((question) => {
         const target = questionAttachmentDraftId(
           environmentId,
@@ -486,6 +495,7 @@ export function usePendingThreadRequests(input: {
         );
         return;
       }
+      if (questionDrafts.some(({ target }) => notifyIfDraftWorkPending(target, m))) return;
       const result = await respondToThreadUserInput({
         environmentId,
         input: {
@@ -493,6 +503,7 @@ export function usePendingThreadRequests(input: {
           requestId,
           answers: providerAnswers,
           answerSources,
+          ...questionAnswerModel(pendingInput, serverProjection?.thread.modelSelection, pick),
           ...(attachmentsByQuestionId.size > 0
             ? { attachmentsByQuestionId: Object.fromEntries(attachmentsByQuestionId) }
             : {}),
@@ -695,6 +706,21 @@ export function usePendingThreadRequests(input: {
     const { activePendingProgress, activePendingResolvedAnswers, activePendingDraftAnswers } =
       readPendingUserInputDraft(draftScope);
     if (!activePendingProgress) return;
+    if (
+      activeThreadId &&
+      activePendingProgress.activeQuestion &&
+      notifyIfDraftWorkPending(
+        questionAttachmentDraftId(
+          environmentId,
+          activeThreadId,
+          activePendingUserInput.requestId,
+          activePendingProgress.activeQuestion.id,
+        ),
+        m,
+      )
+    ) {
+      return;
+    }
     if (activePendingProgress.isLastQuestion) {
       if (
         activeThreadId &&

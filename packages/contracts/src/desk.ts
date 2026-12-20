@@ -412,6 +412,7 @@ const DESK_RELAY_ERROR_MESSAGES = {
   invalid_answer: "That answer does not match the options offered for this Desk relay.",
   unsupported_card_kind: "This Desk relay card kind is not supported by this endpoint.",
   desk_fence_unavailable: "The Desk generation fence is not available.",
+  desk_intake_refused: "Desk intake refused this operation.",
   desk_generation_mismatch: "This Desk relay no longer matches the active Desk thread.",
   retired_desk_thread: "This Desk thread has been retired.",
   desk_surface_generation_mismatch: "This Desk card surface generation is out of date.",

@@ -133,6 +133,7 @@ function isLeadMemberFinished(
     case "waiting":
     case "approval":
     case "input":
+    case "action":
     case "request":
     case "connecting":
     case "reconnecting":
@@ -199,6 +200,7 @@ function leadMemberLiveState(thread: LeadThread): LeadMemberLiveState {
       return "working";
     case "approval":
     case "input":
+    case "action":
     case "request":
       return "needs_input";
     case "waiting":

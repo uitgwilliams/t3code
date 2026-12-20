@@ -1,11 +1,13 @@
 import {
   memo,
   useEffect,
+  useImperativeHandle,
   useRef,
   useState,
   type MouseEventHandler,
   type PointerEventHandler,
   type ReactNode,
+  type Ref,
 } from "react";
 import { msg, useGT, useMessages } from "gt-react";
 import {
@@ -71,6 +73,7 @@ interface ComposerPrimaryActionsProps {
   onResume?: () => void;
   onPreviousPendingQuestion: () => void;
   onInterrupt: () => void;
+  stopRef?: Ref<ComposerStopHandle | null>;
   compactBeforeSendTokens?: number | null;
   hideCompactToggle?: boolean;
   keepFullHistory?: boolean;
@@ -115,6 +118,11 @@ export type StopPhase = "pending" | "timedOut" | "landed" | null;
 
 export interface StopPhaseRequestOptions {
   readonly guardOnLand?: boolean;
+}
+
+/** Lets the stop shortcut go through the same pending Stop state as a click. */
+export interface ComposerStopHandle {
+  requestStop: () => void;
 }
 
 export function useComposerStopPhase(input: {
@@ -163,6 +171,11 @@ export function useComposerStopPhase(input: {
     setStopPhase("pending");
   };
   return [stopPhase, requestStop] as const;
+}
+
+// A shortcut leaves no pointer over the swapped-in action, so it requests no landed guard.
+function useStopHandle(stopRef: Ref<ComposerStopHandle | null> | undefined, stop: () => void) {
+  useImperativeHandle(stopRef, () => ({ requestStop: stop }));
 }
 
 function StopGenerationButton({
@@ -231,6 +244,7 @@ export function CollapsedComposerStopAction({
   hasSendableContent,
   isEditingQueuedMessage,
   onInterrupt,
+  stopRef,
 }: {
   children: ReactNode;
   stopShortcutLabel?: string | null;
@@ -243,6 +257,7 @@ export function CollapsedComposerStopAction({
   hasSendableContent: boolean;
   isEditingQueuedMessage: boolean;
   onInterrupt: () => void;
+  stopRef?: Ref<ComposerStopHandle | null>;
 }) {
   const [internalStopPhase, requestInternalStop] = useComposerStopPhase({
     threadKey: "",
@@ -252,6 +267,11 @@ export function CollapsedComposerStopAction({
   });
   const stopPhase = controlledStopPhase !== undefined ? controlledStopPhase : internalStopPhase;
   const requestStop = onRequestStop ?? requestInternalStop;
+  useStopHandle(stopRef, () => {
+    if (!canOperateThread || stopPhase === "pending") return;
+    requestStop();
+    onInterrupt();
+  });
   const showPrimaryAction = hasSendableContent || isEditingQueuedMessage;
   const showStop =
     !hideStop &&
@@ -308,6 +328,7 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   onResume,
   onPreviousPendingQuestion,
   onInterrupt,
+  stopRef,
   compactBeforeSendTokens = null,
   hideCompactToggle = false,
   keepFullHistory = false,
@@ -323,6 +344,11 @@ export const ComposerPrimaryActions = memo(function ComposerPrimaryActions({
   });
   const stopPhase = controlledStopPhase !== undefined ? controlledStopPhase : internalStopPhase;
   const requestStop = onRequestStop ?? requestInternalStop;
+  useStopHandle(stopRef, () => {
+    if (!canOperateThread || stopPhase === "pending") return;
+    requestStop();
+    onInterrupt();
+  });
   const activatedButtonRef = useRef<HTMLButtonElement | null>(null);
   const formattingLocale = useFormattingLocale();
   const pointerFocusProps = preserveComposerFocusOnPointerDown

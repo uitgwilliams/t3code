@@ -4,10 +4,10 @@ import { describe, expect, it } from "vite-plus/test";
 import { presentThreadShell } from "./models.ts";
 import { v2Project, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
 import {
-  buildThreadListV2LeadItems,
-  buildThreadListV2ListItems,
-  splitThreadListV2LeadThreads,
-} from "./threadListV2.ts";
+  buildThreadListLeadItems,
+  buildThreadListRowItems,
+  splitThreadListLeadThreads,
+} from "./threadList.ts";
 import { isInactivePm, PM_URGENCY, sortPmEntries, type PmUrgency } from "./pmSort.ts";
 
 const time = "2026-11-30T18:00:00.000Z";
@@ -103,9 +103,7 @@ it("orders mobile PMs by their unsettled subthreads' activity", () => {
     now: "2026-11-30T20:00:00.000Z",
   };
   const order = (member: typeof worker) =>
-    buildThreadListV2LeadItems({ ...input, relatedThreads: [member] }).map(
-      ({ thread }) => thread.id,
-    );
+    buildThreadListLeadItems({ ...input, relatedThreads: [member] }).map(({ thread }) => thread.id);
 
   expect(order(worker)).toEqual([older.id, newer.id]);
   expect(order({ ...worker, settledOverride: "settled" })).toEqual([newer.id, older.id]);
@@ -184,7 +182,7 @@ describe("inactive PM fold", () => {
       inactive: true,
     },
   ])("classifies $reason", ({ pm = lead, member, inactive }) => {
-    const [row] = buildThreadListV2LeadItems({
+    const [row] = buildThreadListLeadItems({
       projects: [{ ...v2Project, environmentId, leadThreadId: pm.id }],
       threads: member === undefined ? [pm] : [pm, member],
       snoozed: new Set(),
@@ -209,7 +207,7 @@ describe("inactive PM fold", () => {
       wokeAt: null,
       isLast: false,
     });
-    const split = splitThreadListV2LeadThreads({
+    const split = splitThreadListLeadThreads({
       projects: [{ ...v2Project, environmentId, leadThreadId: unread.id }],
       threads: [unread],
       now: time,
@@ -217,7 +215,7 @@ describe("inactive PM fold", () => {
     expect(split.idlePmSortKeys.has(`${environmentId}:${unread.id}`)).toBe(true);
     expect(split.inactivePmKeys.has(`${environmentId}:${unread.id}`)).toBe(false);
     const list = (expanded?: boolean, selectedThreadKey?: string) =>
-      buildThreadListV2ListItems({
+      buildThreadListRowItems({
         items: [
           { ...row(lead), leadKind: "desk" },
           {
@@ -241,27 +239,27 @@ describe("inactive PM fold", () => {
         snoozeLabelNow: time,
       });
     expect(list(false).map(({ key }) => key)).toEqual([
-      `v2-thread:local:${lead.id}`,
-      "v2-inactive-pms",
-      "v2-thread:local:ordinary",
+      `list-thread:local:${lead.id}`,
+      "list-inactive-pms",
+      "list-thread:local:ordinary",
     ]);
     expect(list(false, `local:${older.id}`).map(({ key }) => key)).toContain(
-      "v2-thread:local:older",
+      "list-thread:local:older",
     );
     expect(list(true)[1]).toMatchObject({ timeLabel: "" });
     expect(list(false)[1]).toMatchObject({ count: 2, timeLabel: "5m", expanded: false });
     expect(list().map(({ key }) => key)).toEqual([
-      `v2-thread:local:${lead.id}`,
-      "v2-thread:local:older",
-      "v2-thread:local:newer",
-      "v2-thread:local:ordinary",
+      `list-thread:local:${lead.id}`,
+      "list-thread:local:older",
+      "list-thread:local:newer",
+      "list-thread:local:ordinary",
     ]);
     expect(list(true).map(({ key }) => key)).toEqual([
-      `v2-thread:local:${lead.id}`,
-      "v2-inactive-pms",
-      "v2-thread:local:older",
-      "v2-thread:local:newer",
-      "v2-thread:local:ordinary",
+      `list-thread:local:${lead.id}`,
+      "list-inactive-pms",
+      "list-thread:local:older",
+      "list-thread:local:newer",
+      "list-thread:local:ordinary",
     ]);
   });
 });

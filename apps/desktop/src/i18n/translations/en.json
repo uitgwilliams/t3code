@@ -1,6 +1,20 @@
 {
-  "625154191ffec6cd": "G3 Code failed to start",
   "eb7a98801da6a8d7": "This T3 home is unavailable",
+  "a296e790f9a214aa": ["Switch to ", ["requestedApp"], "?"],
+  "0ce4afa127b42905": [
+    "Switching will close ",
+    ["runningApp"],
+    ". Commands in local terminals will stop, and running agents may be interrupted."
+  ],
+  "ca6445ddae9080f7": ["Switch to ", ["requestedApp"]],
+  "a1f25b9eb19f653d": ["Can't switch to ", ["requestedApp"]],
+  "e596d72661bcd5cc": "Check that the app is still installed and you have permission to open it.",
+  "bc6141a0927f0417": [
+    ["runningApp"],
+    " will close after this message. Open ",
+    ["requestedApp"],
+    " yourself to continue."
+  ],
   "64e0499bb84f2dbc": "Enter the root URL of a running T3 Code development server on this device, your LAN or your tailnet.",
   "be9c862bf6362cf6": "Enter the full path to a build folder containing index.html.",
   "2fcf62b16083c240": "Could not save the frontend preference",
@@ -8,57 +22,32 @@
   "0d4569fb5cff90e0": "Checking for a newer version…",
   "be924a534cb8ecc5": ["Version ", ["version"], " is available. It can contain a fix."],
   "72dea87608e4858d": ["Update to ", ["version"]],
-  "d937fe0617189e1e": [
-    "Downloading ",
-    ["version"],
-    ". G3 Code restarts when the download is done."
-  ],
-  "ed4453df211d9c90": [
-    "Downloading ",
-    ["version"],
-    " (",
-    ["percent"],
-    "%). G3 Code restarts when the download is done."
-  ],
-  "bf2b26aeee1552f1": [
-    "Version ",
-    ["version"],
-    " started correctly on this computer. Download it and install it to go back."
-  ],
-  "518893f91e445430": ["Download ", ["version"]],
-  "60372d4553a730fd": "Get a different version from the releases page.",
+  "6c20f0e321c37953": ["Downloading ", ["version"], "."],
+  "c94fd55a1205c79a": ["Downloading ", ["version"], " (", ["percent"], "%)."],
+  "542df728e6d87def": "Check the releases page for updates.",
   "c53bda742e62e95f": "Open releases",
   "87eefe606899f585": "Your organization's managed policy stopped G3 Code from starting. Send the details below to your IT administrator.",
   "23a8ca5518a28416": "G3 Code could not start",
   "2a1bb6d6e945a5e9": "Copy details",
   "36376190a4b2e0fa": "Quit",
   "8ac85f6f6b935f15": "The server wrote no output.",
+  "042642fdfb5230ac": "This version of G3 Code does not support the database’s migration history. Use the build that last wrote to the database or install a compatible update.",
   "93fc220e2f6ff776": [
     "Version ",
     ["version"],
     ". G3 Code tries again in the background. Logs: ",
     ["logDir"]
   ],
+  "4b99117c06a10209": ["Version ", ["version"], ". Logs: ", ["logDir"]],
   "4f12f349194f1c68": "WSL backend is still unavailable",
   "42de16d7b15807ce": "G3 Code will use the Windows backend for this launch and retry WSL the next time the app starts.",
   "1d2cdba7f33a334f": "WSL backend couldn't start",
   "2fb0e816c535337e": "Falling back to the Windows backend so G3 Code can open. Re-enable the WSL backend from Settings > Sharing & access once the WSL distro is fixed.",
   "e89a77a2f95629f4": "Another G3 Code server, such as the background service, is using this data directory, or an older background service is set up for it. Stop that server or try `t3 update`. If the older launcher cannot update, run `t3 service uninstall` and optionally reinstall with `t3 service install` from a current CLI. Use `npx t3@latest` if `t3` is missing or outdated, and pass `--base-dir` with the service's T3 home to each command. Then reopen G3 Code. You can also set a separate T3CODE_HOME and pair with the running server.",
-  "fc9cfdf69d8e477b": [
-    "The G3 Code background service is using this T3 home (PID ",
-    ["pid"],
-    ", port ",
-    ["port"],
-    ", version ",
-    ["version"],
-    "). Stop it with `t3 service uninstall`, passing `--base-dir` with this T3 home, and reopen G3 Code. You can also set a separate T3CODE_HOME and pair with the running server."
-  ],
-  "38adb49d70ac252e": [
-    "The G3 Code background service is using this T3 home (PID ",
-    ["pid"],
-    ", port ",
-    ["port"],
-    "). Stop it with `t3 service uninstall`, passing `--base-dir` with this T3 home, and reopen G3 Code. You can also set a separate T3CODE_HOME and pair with the running server."
+  "1a0a7abf5a196f0c": [
+    "Another G3 Code server, such as the background service, is using this data directory, or an older background service is set up for it. Stop that server or try `t3 update`. If the older launcher cannot update, run `t3 service uninstall` and optionally reinstall with `t3 service install` from a current CLI. Use `npx t3@latest` if `t3` is missing or outdated, and pass `",
+    ["flag"],
+    "` to each command. Then reopen G3 Code. You can also set a separate T3CODE_HOME and pair with the running server."
   ],
   "ae2147e2b19ff966": [
     "Another G3 Code server (for example `t3 serve`, or one started over SSH) is using this T3 home (PID ",
@@ -76,6 +65,31 @@
     ["port"],
     "). If a G3 Code app on another machine started it over SSH, that app restarts it: remove or disconnect that SSH environment there, or quit that app. Then stop the server, and reopen G3 Code. You can also set a separate T3CODE_HOME and pair with the running server."
   ],
+  "f74fe74da38ca750": [
+    "The G3 Code background service is using this T3 home (PID ",
+    ["pid"],
+    ", port ",
+    ["port"],
+    ", version ",
+    ["version"],
+    "). Stop it with `",
+    ["command"],
+    "` and reopen G3 Code. You can also set a separate T3CODE_HOME and pair with the running server."
+  ],
+  "a728beaaed3630b4": [
+    "The G3 Code background service is using this T3 home (PID ",
+    ["pid"],
+    ", port ",
+    ["port"],
+    "). Stop it with `",
+    ["command"],
+    "` and reopen G3 Code. You can also set a separate T3CODE_HOME and pair with the running server."
+  ],
+  "8d0e24a49eef1cd1": "Check the dev server, then try again.",
+  "84da4a267b180590": "Build the web app into this folder. The window reloads when index.html appears.",
+  "248cca9d2ff58753": "Custom frontend unavailable",
+  "54aa046892677e0e": "Try again",
+  "986a47a9a75b3176": "Use bundled frontend",
   "90ccaf218f2b1927": "Set up Screen Recording",
   "bec9cd92b8557fb9": "Set up Accessibility",
   "b4083a48aa3b4572": "Set up Full Disk Access",
@@ -117,6 +131,7 @@
   "5fc83e63e028cfed": "Browser preview",
   "9a977b37cce7d9ea": "Unnamed passkey",
   "8cfcc2b2943aae3e": "Choose a passkey",
+  "1cf3eda3c00343a1": "If you extracted an AppImage, point your shortcut to the original AppImage or install the .deb on Ubuntu or Debian. If you used a package manager, update through it.",
   "936b24e87270b744": "Nightly",
   "e0b83984bb26f730": "Stable",
   "401d077e95c45668": "You're up to date!",
@@ -203,19 +218,18 @@
   "5b9857a9cd0e7a6f": "Terms of Service",
   "da5fddb339325f89": "Custom frontend guide",
   "cb27bf7770f47446": "Trust and Use",
-  "248cca9d2ff58753": "Custom frontend unavailable",
-  "8d0e24a49eef1cd1": "Check the dev server, then try again.",
-  "84da4a267b180590": "Build the web app into this folder. The window reloads when index.html appears.",
-  "54aa046892677e0e": "Try again",
-  "986a47a9a75b3176": "Use bundled frontend",
-  "b98a6454af6f04d4": "Plain HTTP can expose your code and hot reload traffic. Use HTTPS or Tailscale on shared networks.",
-  "4a406815f8830c75": "Compare this fingerprint with the one printed in the server terminal. Only continue if they match and you trust the network.",
   "0b5b18ce5695dd0c": "The frontend server identity has changed",
   "15966797423d9820": "Trust this frontend server?",
+  "b98a6454af6f04d4": "Plain HTTP can expose your code and hot reload traffic. Use HTTPS or Tailscale on shared networks.",
+  "4a406815f8830c75": "Compare this fingerprint with the one printed in the server terminal. Only continue if they match and you trust the network.",
   "45e4a6de6b15817b": "No suggestions",
   "65f3b974446a77d7": "Copy Link",
   "699e785bd8e7ccee": "Copy Email Address",
   "7b82ecc522028dbb": "Copy Image",
   "a99041bf11de0677": "Desktop config",
-  "4188ef53a7b02ef1": "Images"
+  "4188ef53a7b02ef1": "Images",
+  "c38ec1ad5100c82e": "Manual update required",
+  "50423d47fe8e463f": "This copy can’t install updates. Run the AppImage directly or install the .deb on Ubuntu or Debian.",
+  "9836bb67559ddebc": "Open downloads",
+  "625154191ffec6cd": "G3 Code failed to start"
 }

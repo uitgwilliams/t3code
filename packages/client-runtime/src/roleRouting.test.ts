@@ -15,7 +15,7 @@ import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { Atom, AtomRegistry } from "effect/reactivity";
-import { mFallback } from "gt-i18n";
+import { mSource } from "gt-i18n";
 import {
   AVAILABLE_CONNECTION_STATE,
   PrimaryConnectionTarget,
@@ -26,6 +26,8 @@ import { EnvironmentSupervisor } from "./connection/supervisor.ts";
 import * as Persistence from "./platform/persistence.ts";
 import * as RpcHttp from "./rpc/http.ts";
 import type { RpcSession } from "./rpc/session.ts";
+import type { ConnectionCatalogEntry } from "./connection/catalog.ts";
+import * as EnvironmentServers from "./state/environmentServers.ts";
 import { createServerEnvironmentAtoms } from "./state/server.ts";
 import { createEnvironmentSessionAtoms } from "./state/session.ts";
 import {
@@ -47,7 +49,7 @@ import {
   shouldShowStaticRouterGaps,
 } from "./roleRouting.ts";
 
-const t = mFallback;
+const t = mSource;
 
 const baseScope: RoleRoutingScope = {
   id: "project",
@@ -739,6 +741,9 @@ describe("roleRouting presentation and draft helpers", () => {
         const envRuntime = Atom.runtime(
           Layer.mergeAll(
             Layer.succeed(EnvironmentRegistry, {
+              entries: yield* SubscriptionRef.make<
+                ReadonlyMap<EnvironmentId, ConnectionCatalogEntry>
+              >(new Map()),
               run: (id, effect) =>
                 Effect.provideService(effect, EnvironmentSupervisor, supervisors.get(id)!),
               followStream: (id, stream) =>
@@ -749,7 +754,7 @@ describe("roleRouting presentation and draft helpers", () => {
               Persistence.EnvironmentCacheStore,
               {} as unknown as Persistence.EnvironmentCacheStore["Service"],
             ),
-          ),
+          ).pipe((base) => Layer.provideMerge(EnvironmentServers.layer(), base)),
         );
 
         const sessionAtoms = createEnvironmentSessionAtoms(envRuntime);

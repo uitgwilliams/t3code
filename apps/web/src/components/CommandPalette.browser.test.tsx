@@ -1,5 +1,11 @@
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { DEFAULT_CLIENT_SETTINGS, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -63,7 +69,8 @@ vi.mock("../state/entities", async (original) => ({
     entities.projects.find(
       (project) => project.environmentId === ref.environmentId && project.id === ref.projectId,
     ) ?? null,
-  useVisibleThreadShells: () => entities.threads,
+  usePaletteThreadShells: () => entities.threads,
+  readVisibleThreadShells: () => entities.threads,
 }));
 
 function setup(state: Partial<typeof entities> = {}) {
@@ -273,7 +280,7 @@ describe("CommandPalette open intents", () => {
         serverConfig: {
           scratchWorkspaceRoot: "/Users/gwilliams/general",
           environment: { platform: { os: "darwin", machine: "laptop" }, capabilities: {} },
-          settings: {},
+          settings: DEFAULT_SERVER_SETTINGS,
         } as never,
         refusedRouteIds: [],
       },
@@ -291,7 +298,7 @@ describe("CommandPalette open intents", () => {
         serverConfig: {
           scratchWorkspaceRoot: "/home/gwilliams/general",
           environment: { platform: { os: "linux", machine: "server" }, capabilities: {} },
-          settings: {},
+          settings: DEFAULT_SERVER_SETTINGS,
         } as never,
         refusedRouteIds: [],
       },
@@ -395,7 +402,7 @@ describe("CommandPalette open intents", () => {
         serverConfig: {
           scratchWorkspaceRoot: "/Users/gwilliams/general",
           environment: { platform: { os: "darwin", machine: "laptop" }, capabilities: {} },
-          settings: {},
+          settings: DEFAULT_SERVER_SETTINGS,
         } as never,
         refusedRouteIds: [],
       },
@@ -413,7 +420,7 @@ describe("CommandPalette open intents", () => {
         serverConfig: {
           scratchWorkspaceRoot: "/home/gwilliams/general",
           environment: { platform: { os: "linux", machine: "server" }, capabilities: {} },
-          settings: {},
+          settings: DEFAULT_SERVER_SETTINGS,
         } as never,
         refusedRouteIds: [],
       },

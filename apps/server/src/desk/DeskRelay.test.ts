@@ -18,6 +18,7 @@ import {
   type DeskReservation,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -173,6 +174,56 @@ const issueAndCreateRelayedQuestion = (
     });
     return { reservation, grant, created };
   });
+
+it.effect("refuses armed answers before recording a digest or handing off input", () =>
+  Effect.gen(function* () {
+    yield* seedDeskAndPm;
+    const { created } = yield* issueAndCreateRelayedQuestion();
+    const relay = yield* DeskRelay.DeskRelay;
+    const sql = yield* SqlClient.SqlClient;
+    const error = yield* Effect.flip(
+      relay.answer(
+        {
+          handoffKey: created.handoffKey,
+          commandId: CommandId.make("armed-refusal"),
+          deskThreadId,
+          deskGeneration: 1,
+          originRevision: 1,
+          answer: { kind: "relayed_question", optionId: "yes", note: "test sentinel" },
+        },
+        humanOwnerCaller,
+      ),
+    );
+    assert.deepEqual(encodeRelayRpcError(DeskRelay.toRpcError(error)), {
+      _tag: "DeskRelayRpcError",
+      code: "desk_intake_refused",
+    });
+    const [row] = yield* sql`
+      SELECT answer_digest, answer_command_id, answer_request_id FROM g3_desk_card_relays
+      WHERE handoff_key = ${created.handoffKey}
+    `;
+    assert.deepEqual(row, {
+      answer_digest: null,
+      answer_command_id: null,
+      answer_request_id: null,
+    });
+  }).pipe(
+    Effect.provide(
+      makeLayer(defaultPolicy).pipe(
+        Layer.provide(
+          ConfigProvider.layer(
+            ConfigProvider.fromEnv({
+              env: {
+                T3CODE_DESK_INTAKE: "1",
+                T3CODE_DESK_INTAKE_PROJECT_ID: deskProjectId,
+              },
+            }),
+          ),
+        ),
+      ),
+    ),
+  ),
+);
 
 const seedAndReserveUserInput = (options?: {
   readonly handoffKey?: string;

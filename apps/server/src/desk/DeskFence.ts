@@ -1,15 +1,19 @@
-import type {
-  DeskAdvanceGeneration,
-  DeskBootstrapFence,
-  DeskFenceRow,
-  EnvironmentId,
+import {
+  type CommandId,
+  type DeskAdvanceGeneration,
+  type DeskBootstrapFence,
+  type DeskFenceRow,
+  type EnvironmentId,
   ProjectId,
-  ThreadId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 
@@ -17,10 +21,27 @@ import { DeskError } from "./DeskError.ts";
 
 type Fence = DeskFenceRow & { readonly lastKey: string | null };
 
+const projectIdFromConfig = Schema.is(ProjectId);
+
+export const DeskDispatchCommitGuard = Context.Reference<
+  { readonly commandId: CommandId; readonly check: Effect.Effect<void, DeskError> } | undefined
+>("t3/desk/DeskDispatchCommitGuard", { defaultValue: () => undefined });
+
 export class DeskFence extends Context.Service<
   DeskFence,
   {
+    readonly intakeArmed: boolean;
     readonly read: () => Effect.Effect<DeskFenceRow, DeskError>;
+    readonly resolveThread: (
+      threadId: ThreadId,
+      projectHint?: ProjectId,
+      newThread?: boolean,
+    ) => Effect.Effect<"dormant" | "unrelated" | "protected", DeskError>;
+    readonly requireIntakeBinding: (input: {
+      readonly threadId: ThreadId;
+      readonly projectId: ProjectId;
+      readonly generation: number | undefined;
+    }) => Effect.Effect<void, DeskError>;
     readonly isLiveRoot: (
       threadId: ThreadId,
       projectId: ProjectId,
@@ -35,6 +56,12 @@ export const layer = (environmentId: EnvironmentId) =>
     DeskFence,
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
+      const optIn = yield* Config.option(Config.String("T3CODE_DESK_INTAKE"));
+      const armed = Option.isSome(optIn);
+      const pin = armed
+        ? yield* Config.option(Config.String("T3CODE_DESK_INTAKE_PROJECT_ID"))
+        : Option.none();
+      const pinnedProject = Option.filter(pin, projectIdFromConfig);
       const read = Effect.fn("DeskFence.read")(function* () {
         const [row] = yield* sql<Fence>`
         SELECT environment_id AS environmentId, project_id AS projectId,
@@ -47,6 +74,82 @@ export const layer = (environmentId: EnvironmentId) =>
         return row;
       });
       const publicRow = ({ lastKey: _, ...row }: Fence): DeskFenceRow => row;
+      const resolveThread = Effect.fn("DeskFence.resolveThread")(function* (
+        threadId: ThreadId,
+        projectHint?: ProjectId,
+        newThread = false,
+      ) {
+        if (!armed) return "dormant" as const;
+        const refusal = new DeskError({ code: "desk_intake_refused" });
+        if (Option.isNone(pinnedProject)) return yield* refusal;
+        const fence = yield* read().pipe(Effect.mapError(() => refusal));
+        if (fence.environmentId !== null && fence.environmentId !== environmentId)
+          return yield* refusal;
+        const ancestry = yield* sql<{
+          readonly id: string;
+          readonly projectId: string | null;
+          readonly isRoot: number;
+          readonly isRetired: number;
+        }>`
+          WITH RECURSIVE ancestors(id) AS (
+            VALUES (${threadId})
+            UNION
+            SELECT json_extract(t.payload_json, '$.lineage.parentThreadId')
+            FROM ancestors a
+            JOIN orchestration_v2_projection_threads t ON t.thread_id = a.id
+            WHERE json_type(t.payload_json, '$.lineage.parentThreadId') = 'text'
+          )
+          SELECT a.id, t.project_id AS projectId,
+            CASE WHEN json_type(t.payload_json, '$.lineage.parentThreadId') = 'null'
+              THEN 1 ELSE 0 END AS isRoot,
+            EXISTS (
+              SELECT 1 FROM g3_desk_retired_threads r
+              WHERE r.environment_id = ${environmentId} AND r.thread_id = a.id
+            ) AS isRetired
+          FROM ancestors a
+          LEFT JOIN orchestration_v2_projection_threads t ON t.thread_id = a.id
+        `.pipe(Effect.mapError(() => refusal));
+        const thread = ancestry.find((row) => row.id === threadId);
+        if (
+          thread === undefined ||
+          (projectHint !== undefined &&
+            projectHint !== thread.projectId &&
+            !(newThread && thread.projectId === null))
+        ) {
+          return yield* refusal;
+        }
+        if (
+          projectHint === pinnedProject.value ||
+          (projectHint !== undefined && projectHint === fence.projectId) ||
+          ancestry.some(
+            (row) =>
+              row.projectId === pinnedProject.value ||
+              (row.projectId !== null && row.projectId === fence.projectId) ||
+              row.id === fence.activeThreadId ||
+              row.id === fence.previousThreadId ||
+              row.isRetired === 1,
+          )
+        ) {
+          return "protected" as const;
+        }
+        if (newThread && thread.projectId === null) {
+          if (projectHint !== undefined) {
+            const [project] = yield* sql`
+              SELECT 1 FROM projection_projects
+              WHERE project_id = ${projectHint} AND deleted_at IS NULL
+            `.pipe(Effect.mapError(() => refusal));
+            if (project === undefined) return yield* refusal;
+          }
+          return "unrelated" as const;
+        }
+        if (
+          ancestry.some((row) => row.projectId === null) ||
+          !ancestry.some((row) => row.isRoot === 1)
+        ) {
+          return yield* refusal;
+        }
+        return "unrelated" as const;
+      });
       const isLiveRoot = Effect.fn("DeskFence.isLiveRoot")(function* (
         threadId: ThreadId,
         projectId: ProjectId,
@@ -58,6 +161,39 @@ export const layer = (environmentId: EnvironmentId) =>
             AND json_extract(payload_json, '$.lineage.parentThreadId') IS NULL
         `;
         return row !== undefined;
+      });
+      const requireIntakeBinding = Effect.fn("DeskFence.requireIntakeBinding")(function* (input: {
+        readonly threadId: ThreadId;
+        readonly projectId: ProjectId;
+        readonly generation: number | undefined;
+      }) {
+        if (!armed) return;
+        const refusal = new DeskError({ code: "desk_intake_refused" });
+        const { threadId, projectId, generation } = input;
+        if (
+          Option.isNone(yield* Effect.serviceOption(sql.transactionService)) ||
+          Option.isNone(pinnedProject) ||
+          pinnedProject.value !== projectId ||
+          generation === undefined ||
+          !Number.isSafeInteger(generation) ||
+          generation <= 0
+        ) {
+          return yield* refusal;
+        }
+        const [binding] = yield* sql`
+          SELECT 1 FROM g3_desk_generation_fence f
+          JOIN orchestration_v2_projection_threads t ON t.thread_id = f.active_thread_id
+          WHERE f.id = 1 AND f.environment_id = ${environmentId}
+            AND f.project_id = ${projectId} AND f.active_thread_id = ${threadId}
+            AND f.desk_generation = ${generation} AND t.project_id = f.project_id
+            AND t.archived_at IS NULL AND t.deleted_at IS NULL
+            AND json_type(t.payload_json, '$.lineage.parentThreadId') = 'null'
+            AND NOT EXISTS (
+              SELECT 1 FROM g3_desk_retired_threads r
+              WHERE r.environment_id = f.environment_id AND r.thread_id = t.thread_id
+            )
+        `.pipe(Effect.mapError(() => refusal));
+        if (binding === undefined) return yield* refusal;
       });
       const update = Effect.fn("DeskFence.update")(function* (
         input: DeskBootstrapFence | DeskAdvanceGeneration,
@@ -99,6 +235,7 @@ export const layer = (environmentId: EnvironmentId) =>
         ) {
           return publicRow(current);
         }
+        if (armed) return yield* new DeskError({ code: "desk_intake_refused" });
         if (action === "rotate" && current.deskGeneration === 0) {
           return yield* new DeskError({
             code:
@@ -176,7 +313,10 @@ export const layer = (environmentId: EnvironmentId) =>
           ),
       );
       return DeskFence.of({
+        intakeArmed: armed,
         read: Effect.fn("DeskFence.readPublic")(() => Effect.map(read(), publicRow)),
+        resolveThread,
+        requireIntakeBinding,
         isLiveRoot,
         bootstrap: transition,
         advance: transition,

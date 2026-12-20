@@ -20,17 +20,22 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   RunId,
-  type ProviderOptionDescriptor,
   type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import {
+  decodeProviderReplayNdjson,
+  materializeReplayTranscriptWorkspace,
+} from "@t3tools/provider-testing/replayTranscript";
+import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
 import * as FileSystem from "effect/FileSystem";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
-import * as HandoffTestkit from "../peer/handoff/ThreadHandoff.testkit.ts";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
@@ -38,42 +43,31 @@ import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import { McpSchema, McpServer, Toolkit } from "effect/ai";
 
-import { CodexOrchestratorReplayHarness } from "../orchestration-v2/Adapters/CodexAdapterV2.testkit.ts";
+import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ServerConfig from "../config.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { CodexOrchestratorReplayHarness } from "../orchestration-v2/Adapters/CodexAdapter.testkit.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
-import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
-import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
-import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import * as ServerSettings from "../serverSettings.ts";
-import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
-import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
-import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
-import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
-import {
-  decodeProviderReplayNdjson,
-  materializeReplayTranscriptWorkspace,
-} from "@t3tools/provider-testing/replayTranscript";
-import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
-import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
-import * as ProjectService from "../project/ProjectService.ts";
-import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
-import * as SecretRequests from "../secrets/SecretRequests.ts";
-import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
-import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
-import * as McpHttpServer from "./McpHttpServer.ts";
-import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
-import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
-import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import {
   descriptorOf,
   layerLinkingEnvironment,
   linkTo,
   servePeer,
 } from "../peer/PeerLinks.testkit.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as McpHttpServer from "./McpHttpServer.ts";
+import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import {
   idleThreadProjection,
@@ -82,12 +76,6 @@ import {
 } from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { OrchestratorToolkit } from "./toolkits/orchestrator/tools.ts";
-
-const layerOrchestratorToolkit = McpHttpServer.layerOrchestratorToolkit.pipe(
-  Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
-  Layer.provide(SqlitePersistence.layerMemory),
-  Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
-);
 
 const legacySendToolkit = Toolkit.make(
   OrchestratorToolkit.tools.t3_thread_send.setParameters(
@@ -113,12 +101,7 @@ const layerLegacySend = McpHttpServer.toolkitRegistration(
         }),
     ),
   }),
-).pipe(
-  Layer.provide(OrchestratorMcpService.layer),
-  Layer.provide(Layer.mock(ThreadLaunchService.ThreadLaunchService)({})),
-  Layer.provide(SqlitePersistence.layerMemory),
-  Layer.provide(Layer.mock(GitVcsDriver.GitVcsDriver)({})),
-);
+).pipe(Layer.provide(OrchestratorMcpService.layer));
 
 const logicalSendSource = descriptorOf("environment-mcp-logical-source", "Laptop");
 const logicalSendDestination = descriptorOf("environment-mcp-logical-destination", "Peer");
@@ -157,34 +140,29 @@ it.effect.each(["current", "legacy"] as const)(
             linkOrigin: { sessionId, label: "T3 Code · Laptop" },
           })),
         );
-        const layerTools = (version === "legacy" ? layerLegacySend : layerOrchestratorToolkit).pipe(
-          Layer.provide(
-            Layer.mergeAll(
-              NodeCrypto.layer,
-              ServerSettings.layerTest(),
-              Layer.mock(ThreadManagementService.ThreadManagementService)({
-                getThreadShell: () => shell,
-                getProjectThreadRecords: () => shell.pipe(Effect.map(idleThreadProjection)),
-                sendToThread: ({ commandId }) =>
-                  Ref.update(sends, (ids) => [...ids, commandId]).pipe(
-                    Effect.as({
-                      run: { id: RunId.make("run:logical-send"), status: "running" },
-                      delivery: "started",
-                    } as never),
-                  ),
-              }),
-              Layer.mock(ProviderRegistry.ProviderRegistry)({}),
-              Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
-              Layer.mock(ProjectService.ProjectService)({}),
-              Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
-              Layer.mock(SecretRequests.SecretRequests)({}),
-              Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-              Layer.mock(PeerForwarding.PeerForwarding)({}),
-              Layer.mock(PeerLinkRequests.PeerLinkRequests)({}),
-              Layer.mock(PeerLinks.PeerLinks)({}),
-              HandoffTestkit.layerUnused,
-            ),
+        const layerBase = McpToolkitSupport.makeMcpTestBaseLayer({ name: "mcp-logical-send" });
+        const layerThreads = Layer.effect(
+          ThreadManagementService.ThreadManagementService,
+          Effect.map(ThreadManagementService.ThreadManagementService, (real) =>
+            ThreadManagementService.ThreadManagementService.of({
+              ...real,
+              getThreadShell: () => shell,
+              getProjectThreadRecords: () => shell.pipe(Effect.map(idleThreadProjection)),
+              sendToThread: ({ commandId }) =>
+                Ref.update(sends, (ids) => [...ids, commandId]).pipe(
+                  Effect.as({
+                    run: { id: RunId.make("run:logical-send"), status: "running" },
+                    delivery: "started",
+                  } as never),
+                ),
+            }),
           ),
+        ).pipe(Layer.provide(layerBase));
+        const layerTools = (
+          version === "legacy" ? layerLegacySend : McpHttpServer.layerOrchestratorToolkit
+        ).pipe(
+          Layer.provide(ProviderRegistryMock.layer([])),
+          Layer.provide(Layer.mergeAll(layerBase, layerThreads)),
         );
         const peer = yield* servePeer(logicalSendDestination, layerTools);
         const linking = yield* Layer.build(layerLinkingEnvironment(logicalSendSource));
@@ -303,7 +281,7 @@ const codexSelection = {
 } satisfies ModelSelection;
 
 const delegatedTaskStatusTranscriptFile = new URL(
-  "../orchestration-v2/testkit/fixtures/delegated_task_status/codex_transcript.ndjson",
+  "../../testkit/fixtures/delegated_task_status/codex_transcript.ndjson",
   import.meta.url,
 );
 
@@ -368,38 +346,34 @@ const readDelegatedTaskStatusTranscript = Effect.fn("readDelegatedTaskStatusTran
   Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 
-function makeProviderSnapshot(input: {
-  readonly instanceId: ProviderInstanceId;
-  readonly driver: ProviderDriverKind;
-  readonly model: string;
-  readonly optionDescriptors?: ReadonlyArray<ProviderOptionDescriptor>;
-  readonly usageLimits?: ServerProvider["usageLimits"];
-}): ServerProvider {
-  return {
-    instanceId: input.instanceId,
-    driver: input.driver,
-    enabled: true,
-    installed: true,
-    version: "test",
-    status: "ready",
-    auth: { status: "authenticated" },
-    checkedAt: "2026-06-17T00:00:00.000Z",
-    ...(input.usageLimits === undefined ? {} : { usageLimits: input.usageLimits }),
-    models: [
-      {
-        slug: input.model,
-        name: input.model,
-        isCustom: false,
-        capabilities:
-          input.optionDescriptors === undefined
-            ? null
-            : { optionDescriptors: input.optionDescriptors },
-      },
-    ],
-    slashCommands: [],
-    skills: [],
-  };
-}
+const cachedUsageLimits: NonNullable<ServerProvider["usageLimits"]> = {
+  checkedAt: "2026-06-17T00:00:00.000Z",
+  credentialFingerprint: "account-a",
+  windows: [
+    {
+      id: "session",
+      kind: "session",
+      label: "5h limit",
+      usedPercent: 42,
+      resetsAt: "2026-06-17T05:00:00.000Z",
+      windowDurationMins: 300,
+    },
+  ],
+};
+
+const codexProviderSnapshot: ServerProvider = {
+  instanceId: codexInstanceId,
+  driver: ProviderDriverKind.make("codex"),
+  enabled: true,
+  installed: true,
+  version: "test",
+  status: "ready",
+  auth: { status: "authenticated" },
+  checkedAt: "2026-06-17T00:00:00.000Z",
+  models: [{ slug: codexModel, name: codexModel, isCustom: false, capabilities: null }],
+  slashCommands: [],
+  skills: [],
+};
 
 const client = McpSchema.McpServerClient.of({
   clientId: 1,
@@ -414,61 +388,34 @@ const client = McpSchema.McpServerClient.of({
   getClient: Effect.die("unused"),
 });
 
-const layerMemorySecretStore = Layer.sync(ServerSecretStore.ServerSecretStore, () => {
-  const stored = new Map<string, Uint8Array>();
-  return ServerSecretStore.ServerSecretStore.of({
-    get: (name) => Effect.succeed(Option.fromNullishOr(stored.get(name))),
-    set: (name, value) => Effect.sync(() => void stored.set(name, value)),
-    create: (name, value) => Effect.sync(() => void stored.set(name, value)),
-    getOrCreateRandom: (name, bytes) =>
-      Effect.sync(() => {
-        const existing = stored.get(name);
-        if (existing) return existing;
-        const value = new Uint8Array(bytes).fill(7);
-        stored.set(name, value);
-        return value;
-      }),
-    remove: (name) => Effect.sync(() => void stored.delete(name)),
-  });
-});
-
-const layerUnusedScheduledTaskStub = Layer.succeed(
-  ScheduledTaskService.ScheduledTaskService,
-  ScheduledTaskService.ScheduledTaskService.of({
-    list: () => Effect.succeed({ tasks: [] }),
-    find: () => Effect.succeed(null),
-    findSettled: () => Effect.succeed(null),
-    subscribeList: () => Stream.succeed({ tasks: [] }),
-    upsert: () => Effect.die("ScheduledTaskService.upsert is unused in this test"),
-    setEnabled: () => Effect.die("ScheduledTaskService.setEnabled is unused in this test"),
-    delete: () => Effect.die("ScheduledTaskService.delete is unused in this test"),
-    deleteForThread: () => Effect.die("unused in this test"),
-    moveThreadTasks: () => Effect.die("unused in this test"),
-    runNow: () => Effect.die("ScheduledTaskService.runNow is unused in this test"),
-    listRuns: () => Effect.die("unused in this test"),
-    rotateWebhookToken: () => Effect.die("unused in this test"),
-    listWebhookDeliveries: () => Effect.die("unused in this test"),
-    getWebhookDelivery: () => Effect.die("unused in this test"),
-    triggerWebhook: () => Effect.die("unused in this test"),
-  }),
-);
-
 describe("orchestrator MCP toolkit", () => {
   it.live.each([
-    { label: "distinct", result: queuedFollowupResult, latestSummary: queuedFollowupResult },
-    { label: "long", result: longFollowupResult, latestSummary: longFollowupResult },
-    {
-      label: "tail-only",
-      result: longFollowupResult,
-      latestSummary: longFollowupResult,
-      tailOnly: true,
-    },
-  ])("reports $label child results", ({ result, latestSummary, tailOnly }) =>
+    { label: "distinct", result: queuedFollowupResult, tailOnly: false },
+    { label: "long", result: longFollowupResult, tailOnly: false },
+    { label: "tail-only", result: longFollowupResult, tailOnly: true },
+  ])("reports $label child results", ({ result, tailOnly }) =>
     Effect.gen(function* () {
       const cwd = yield* checkpointWorkspace("delegated-task-status");
       const rawTranscript = yield* readDelegatedTaskStatusTranscript(result);
       const transcript = yield* CodexOrchestratorReplayHarness.decodeTranscript(
         materializeReplayTranscriptWorkspace(rawTranscript, cwd),
+      );
+      const layerDatabase = SqlitePersistence.layerMemory.pipe(Layer.provide(NodeServices.layer));
+      const layerConfig = ServerConfig.layerTest(process.cwd(), {
+        prefix: "t3-orchestrator-mcp-toolkit-",
+      }).pipe(Layer.provide(NodeServices.layer));
+      const layerSettings = ServerSettings.layerTest();
+      const environmentId = EnvironmentId.make("environment:mcp-replay");
+      const layerEnvironment = Layer.succeed(
+        ServerEnvironment.ServerEnvironment,
+        ServerEnvironment.ServerEnvironment.of({
+          getEnvironmentId: Effect.succeed(environmentId),
+          getDescriptor: Effect.succeed(descriptorOf(environmentId, "MCP Replay")),
+        }),
+      );
+      const layerSecrets = ServerSecretStore.layer.pipe(
+        Layer.provideMerge(layerConfig),
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       );
       const layerOrchestrator = ProviderReplayHarness.layerProviderReplay(
         {
@@ -480,6 +427,7 @@ describe("orchestrator MCP toolkit", () => {
         CodexOrchestratorReplayHarness,
         // The transcript ends before the parent's wake, so wakes are dropped.
         {
+          databaseLayer: layerDatabase,
           continuationRequests: Layer.succeed(
             ProviderContinuationRequests.ProviderContinuationRequests,
             { offer: () => Effect.void, take: Effect.never },
@@ -491,46 +439,38 @@ describe("orchestrator MCP toolkit", () => {
         readonly threadId: ThreadId;
         readonly fields: ReadonlyArray<string>;
       }> = [];
-      const layerOrchestration = Layer.merge(
-        layerOrchestrator,
-        Layer.effect(
-          ThreadManagementService.ThreadManagementService,
-          Effect.gen(function* () {
-            const service = yield* ThreadManagementService.ThreadManagementService;
-            return ThreadManagementService.ThreadManagementService.of({
-              ...service,
-              getThreadRecords: (threadId, fields, filter) =>
-                Effect.sync(() => threadRecordReads.push({ threadId, fields })).pipe(
-                  Effect.andThen(service.getThreadRecords(threadId, fields, filter)),
-                ),
-            });
-          }),
-        ).pipe(
-          Layer.provide(
-            ThreadManagementService.layer.pipe(
-              Layer.provide(layerOrchestrator),
-              Layer.provide(ServerSettings.layerTest()),
-              Layer.provide(
-                CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+      const layerThreads = Layer.effect(
+        ThreadManagementService.ThreadManagementService,
+        Effect.map(ThreadManagementService.ThreadManagementService, (service) =>
+          ThreadManagementService.ThreadManagementService.of({
+            ...service,
+            getThreadRecords: (threadId, fields, filter) =>
+              Effect.sync(() => threadRecordReads.push({ threadId, fields })).pipe(
+                Effect.andThen(service.getThreadRecords(threadId, fields, filter)),
               ),
-            ),
-          ),
+          }),
         ),
+      ).pipe(
+        Layer.provide(ThreadManagementService.layer),
+        Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+        Layer.provideMerge(
+          ProjectionStore.layer.pipe(Layer.provide(layerDatabase), Layer.provide(NodeCrypto.layer)),
+        ),
+        Layer.provideMerge(Layer.merge(layerOrchestrator, layerSettings)),
+        Layer.provideMerge(layerDatabase),
       );
-      const cachedUsageLimits: NonNullable<ServerProvider["usageLimits"]> = {
-        checkedAt: "2026-06-17T00:00:00.000Z",
-        credentialFingerprint: "account-a",
-        windows: [
-          {
-            id: "session",
-            kind: "session",
-            label: "5h limit",
-            usedPercent: 42,
-            resetsAt: "2026-06-17T05:00:00.000Z",
-            windowDurationMins: 300,
-          },
-        ],
-      };
+      const layerPeers = PeerMcpClient.layer.pipe(
+        Layer.provideMerge(PeerLinks.layer),
+        Layer.provide(FetchHttpClient.layer),
+      );
+      const layerSupport = McpToolkitSupport.layerMcpToolkitSupport.pipe(
+        Layer.provideMerge(layerPeers),
+        Layer.provideMerge(layerEnvironment),
+        Layer.provideMerge(layerSecrets),
+        Layer.provideMerge(layerThreads),
+        Layer.provide(FetchHttpClient.layer),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
       let usageLimitsRefreshes = 0;
       let cachedAccount = "account-a";
       const layerProviderRegistry = Layer.effect(
@@ -561,46 +501,18 @@ describe("orchestrator MCP toolkit", () => {
       ).pipe(
         Layer.provide(
           ProviderRegistryMock.layer([
-            makeProviderSnapshot({
-              instanceId: codexInstanceId,
-              driver: ProviderDriverKind.make("codex"),
-              model: codexModel,
-              usageLimits: cachedUsageLimits,
-            }),
+            { ...codexProviderSnapshot, usageLimits: cachedUsageLimits },
           ]),
         ),
       );
-      const layerTest = layerOrchestratorToolkit.pipe(
+      const layerAdapterRegistry = CodexOrchestratorReplayHarness.makeProviderAdapterRegistryLayer(
+        transcript,
+      ).pipe(Layer.provide(McpProviderSessions.layer));
+      const layerTest = McpHttpServer.layerOrchestratorToolkit.pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-        Layer.provideMerge(layerOrchestration),
-        Layer.provide(
-          CodexOrchestratorReplayHarness.makeProviderAdapterRegistryLayer(transcript).pipe(
-            Layer.provide(McpProviderSessions.layer),
-          ),
-        ),
+        Layer.provide(layerAdapterRegistry),
         Layer.provide(layerProviderRegistry),
-        Layer.provide(ServerSettings.layerTest()),
-        Layer.provide(layerUnusedScheduledTaskStub),
-        Layer.provide(Layer.mock(PeerForwarding.PeerForwarding)({})),
-        Layer.provide(Layer.mock(PeerLinkRequests.PeerLinkRequests)({})),
-        Layer.provide(Layer.mock(PeerLinks.PeerLinks)({})),
-        Layer.provide(
-          Layer.mock(ProjectService.ProjectService)({ workspaceScanDirectory: Effect.succeed }),
-        ),
-        Layer.provideMerge(
-          SecretRequests.layer.pipe(
-            Layer.provide(layerMemorySecretStore),
-            Layer.provide(Layer.mock(SecretResolver.SecretResolver)({})),
-            Layer.provide(layerOrchestration),
-          ),
-        ),
-        Layer.provide(
-          Layer.merge(
-            Layer.mock(RemoteDelegation.RemoteDelegation)({}),
-            HandoffTestkit.layerUnused,
-          ),
-        ),
-        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        Layer.provideMerge(layerSupport),
       );
 
       yield* Effect.gen(function* () {
@@ -1002,7 +914,7 @@ describe("orchestrator MCP toolkit", () => {
           hasPendingChildRuns: false,
           latestTerminalRunId: queuedFollowup.runId,
           latestTerminalStatus: "completed",
-          latestTerminalSummary: latestSummary,
+          latestTerminalSummary: result,
           runs: finalProjection.runs.map((run) => ({
             runId: run.id,
             startedAt: DateTime.formatIso(run.startedAt!),
@@ -1139,7 +1051,7 @@ describe("orchestrator MCP toolkit", () => {
           {
             threadId: delegated.childThreadId,
             limit: 100,
-            maxCharsPerItem: result === "😀" ? 1 : 50_000,
+            maxCharsPerItem: 50_000,
           },
           { ...invocation, thread: undefined },
         ).pipe(Effect.withTracer(tracer));
@@ -1176,7 +1088,6 @@ describe("orchestrator MCP toolkit", () => {
         const read = yield* invoke("t3_thread_read", {
           threadId: delegated.childThreadId,
           limit: 100,
-          ...(result === "😀" ? { maxCharsPerItem: 1 } : {}),
         }).pipe(Effect.withTracer(tracer));
         expect(read.isError).not.toBe(true);
         expect(transferReads.length).toBeGreaterThan(0);
@@ -1253,7 +1164,7 @@ describe("orchestrator MCP toolkit", () => {
           status: "completed",
           summaryAlreadyRead: true,
           latestTerminalRunId: queuedFollowup.runId,
-          ...(latestSummary === null ? {} : { latestTerminalSummary: latestSummary }),
+          latestTerminalSummary: result,
           turnTokenUsage: expectedTurnTokenUsage,
         });
         expect(statusAgain.structuredContent).not.toHaveProperty("summary");

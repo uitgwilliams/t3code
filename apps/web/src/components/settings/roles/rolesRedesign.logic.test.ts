@@ -1,7 +1,6 @@
 import type { RoleRoutingScope, RoleRoutingView } from "@t3tools/contracts";
-import type { M } from "gt-react";
+import { mSource as m, type M } from "gt-react";
 import { describe, expect, it } from "vite-plus/test";
-import { m } from "~/i18n/messages";
 import {
   draftValidationSignature,
   formatDraftRuleSummary,

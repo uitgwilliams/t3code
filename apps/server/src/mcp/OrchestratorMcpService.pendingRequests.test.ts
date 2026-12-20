@@ -34,15 +34,16 @@ import { McpSchema, McpServer } from "effect/ai";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import { CodexProviderCapabilitiesV2 } from "../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
-import * as ProviderReplayHarness from "../orchestration-v2/testkit/ProviderReplayHarness.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import * as HandoffTestkit from "../peer/handoff/ThreadHandoff.testkit.ts";
+import * as HandoffImport from "../peer/handoff/HandoffImport.ts";
+import * as ThreadHandoff from "../peer/handoff/ThreadHandoff.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
@@ -70,10 +71,10 @@ const baseNow = DateTime.makeUnsafe("2026-12-01T10:00:00.000Z");
 const adapter = {
   instanceId,
   driver,
-  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
   openSession: () => Effect.die("openSession unused"),
-} as unknown as ProviderAdapter.ProviderAdapterV2["Service"];
+} as unknown as ProviderAdapter.ProviderAdapter["Service"];
 
 const clientScope: McpInvocationContext.McpInvocationScope = {
   environmentId: EnvironmentId.make("env:pending-requests"),
@@ -187,7 +188,8 @@ function makeLayer() {
       RemoteDelegation.RemoteDelegation,
       unusedService<RemoteDelegation.RemoteDelegation["Service"]>("RemoteDelegation"),
     ),
-    HandoffTestkit.layerUnused,
+    Layer.mock(ThreadHandoff.ThreadHandoff)({}),
+    Layer.mock(HandoffImport.HandoffImport)({}),
   );
   const mcpServiceLayer = OrchestratorMcpService.layer.pipe(Layer.provide(mcpDeps));
   const toolkitLayer = McpHttpServer.layerOrchestratorToolkit.pipe(
@@ -250,7 +252,7 @@ const seedThreadWithRun = Effect.fn("seedThreadWithRun")(function* (input: {
       status: "ready",
       cwd: "/projects/pending-requests",
       model: modelSelection.model,
-      capabilities: CodexProviderCapabilitiesV2,
+      capabilities: CodexProviderCapabilities,
       createdAt: baseNow,
       updatedAt: baseNow,
       lastError: null,

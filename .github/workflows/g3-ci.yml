@@ -368,6 +368,9 @@ jobs:
         env:
           # Oxc raw transfer fails to allocate its buffer on the bair-h1 VM.
           KNIP_DISABLE_RAW_TRANSFER: "1"
+          # A knip-schemas worker that checks apps/server and apps/web together needs about 2.8 GiB;
+          # Node's default on the 10 GiB guest is 2 GiB. NODE_OPTIONS reaches the workers.
+          NODE_OPTIONS: "--max-old-space-size=4096"
         run: bash scripts/ci/run-step.sh knip "Check unused code" vp run knip:check
 
       - name: Check generated GitHub GraphQL operations

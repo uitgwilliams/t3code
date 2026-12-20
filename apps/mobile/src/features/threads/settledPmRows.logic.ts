@@ -3,13 +3,13 @@ import {
   isSidebarOrderUrgent,
   type SidebarOrderRow,
 } from "@t3tools/client-runtime/state/pm-sort";
-import type { ThreadListV2Item } from "./threadListV2";
+import type { ThreadListItem } from "./threadList";
 import { scopedThreadKey } from "../../lib/scopedEntities";
 
-const leadItemKey = ({ thread }: ThreadListV2Item) =>
+const leadItemKey = ({ thread }: ThreadListItem) =>
   scopedThreadKey(thread.environmentId, thread.id);
 
-export function pmOrderRows(items: readonly ThreadListV2Item[]): SidebarOrderRow[] {
+export function pmOrderRows(items: readonly ThreadListItem[]): SidebarOrderRow[] {
   return items
     .filter((item) => item.leadKind !== undefined)
     .map((item) => ({
@@ -22,9 +22,9 @@ export function pmOrderRows(items: readonly ThreadListV2Item[]): SidebarOrderRow
 }
 
 export function applyPmOrder(
-  items: readonly ThreadListV2Item[],
+  items: readonly ThreadListItem[],
   displayed: readonly SidebarOrderRow[] | undefined,
-): readonly ThreadListV2Item[] {
+): readonly ThreadListItem[] {
   if (displayed === undefined || displayed.length === 0) return items;
   const leading = items.slice(0, displayed.length);
   return [
