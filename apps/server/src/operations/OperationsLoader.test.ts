@@ -634,9 +634,13 @@ const open7 = {
   watch: { headSha: "local-head" },
 };
 
-it.effect.each([[1], [32_769]] as const)(
-  "uses the newest PR snapshot across projects with %s older foreign copies",
-  ([copies]) =>
+it.effect.each([
+  { copies: 1, tied: false },
+  { copies: 1, tied: true },
+  { copies: 32_769, tied: false },
+])(
+  "uses one PR snapshot across projects ($copies older foreign copies, tied: $tied)",
+  ({ copies, tied }) =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       const merged = {
@@ -645,15 +649,23 @@ it.effect.each([[1], [32_769]] as const)(
         snapshot: { ...open7.snapshot, state: "merged", title: "Merged", syncedAt: recent },
         watch: { headSha: "foreign-head" },
       };
+      const local = tied ? { ...open7, snapshot: { ...open7.snapshot, syncedAt: recent } } : open7;
+      const newer = "2026-12-20T20:00:00.000Z";
       yield* sql`
       INSERT INTO orchestration_v2_projection_threads
         (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
       VALUES ('z-local', ${projectP}, '', 'codex', 'local', 'default', ${old}, ${recent},
-              ${JSON.stringify({ settledAt: recent, pullRequests: [open7] })}),
+              ${JSON.stringify({ settledAt: recent, pullRequests: [local] })}),
         ('x-live', ${projectX}, 'Live', 'codex', 'local', 'default', ${old}, ${recent},
               ${JSON.stringify({ pullRequests: [merged] })}),
         ('x-missing', ${projectX}, 'Missing', 'codex', 'local', 'default', ${old}, ${recent},
               ${JSON.stringify({ pullRequests: [{ ...pr7, snapshot: null }] })}),
+        ('x-incomplete', ${projectX}, 'Incomplete', 'codex', 'local', 'default', ${old}, ${old},
+              ${JSON.stringify({ pullRequests: [{ ...merged, snapshot: { ...merged.snapshot, title: undefined, syncedAt: newer } }] })}),
+        ('x-dismissed', ${projectX}, 'Dismissed', 'codex', 'local', 'default', ${old}, ${old},
+              ${JSON.stringify({ pullRequests: [{ ...merged, source: "stack-dismissed", snapshot: { ...merged.snapshot, syncedAt: newer } }] })}),
+        ('y-submillis', ${projectX}, 'Submillis', 'codex', 'local', 'default', ${old}, ${old},
+              ${JSON.stringify({ pullRequests: tied ? [{ ...local, snapshot: { ...local.snapshot, syncedAt: recent.replace(".000Z", ".0009Z") } }] : [] })}),
         ('x-unrelated', ${projectX}, 'Unrelated', 'codex', 'local', 'default', ${old}, ${recent},
               ${JSON.stringify({ pullRequests: [{ ...merged, repository: "other/repo", snapshot: { ...merged.snapshot, state: "open" } }] })})
     `;
@@ -723,7 +735,7 @@ it.effect.each([[1], [32_769]] as const)(
               syncedAt: recent,
               url: pr7.url,
               lastObservedHeadSha: "local-head",
-              headObservedAt: old,
+              headObservedAt: local.snapshot.syncedAt,
             },
           },
         ]);
@@ -753,6 +765,19 @@ it.effect.each([[1], [32_769]] as const)(
         expect(board.page("reviewing").items).toMatchObject([
           { threadRef: { threadId: "z-local" }, prRef: { state: "open", url: pr7.url } },
         ]);
+        yield* sql`
+          UPDATE orchestration_v2_projection_threads
+          SET payload_json = json_set(payload_json, '$.pullRequests[0].repository', 'é/' || thread_id)
+          WHERE thread_id LIKE 'a-old-%'
+        `;
+        const overflow = yield* loadOperationsData({
+          environmentId,
+          cutoff,
+          now,
+          claims: [],
+          projectIds: [projectP],
+        });
+        expect(overflow).toMatchObject({ coverage: "partial", count: null });
       }
     }).pipe(Effect.provide(Sqlite.layerMemory)),
 );

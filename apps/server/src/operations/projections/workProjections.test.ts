@@ -2,7 +2,8 @@ import { EnvironmentId, ProjectId, ProviderDriverKind, RunId, ThreadId } from "@
 import { expect, it } from "vite-plus/test";
 
 import { blockersProjection } from "./blockersProjection.ts";
-import { kanbanProjection } from "./kanbanProjection.ts";
+import { indexPullRequestEvidence, kanbanProjection } from "./kanbanProjection.ts";
+import { pullRequestKey } from "./workItemBucketing.ts";
 import { workersProjection } from "./workersProjection.ts";
 
 type Input = Parameters<typeof kanbanProjection>[0];
@@ -88,6 +89,7 @@ it("F1 F2 F10 rolls up member threads, preserves shared PR cards and ranks the f
           snapshot: {
             ...link("w1", 185, "open", "passing").link.snapshot,
             reviewDecision: "approved",
+            syncedAt: "2026-12-19T00:00:01Z",
           },
         },
       },
@@ -107,8 +109,8 @@ it("F1 F2 F10 rolls up member threads, preserves shared PR cards and ranks the f
     },
     {
       cardKey: "thread:env:owner:w2",
-      pendingReason: "idle_open_pr_unreviewed",
-      prRef: { checksState: null },
+      pendingReason: "idle_open_pr_approved",
+      prRef: { checksState: "passing" },
     },
   ]);
   expect(board.page("blocked").items).toMatchObject([
@@ -136,6 +138,33 @@ it("F1 F2 F10 rolls up member threads, preserves shared PR cards and ranks the f
       target: { kind: "pr", number: 184 },
     },
   ]);
+});
+
+it("selects PR evidence by snapshot presence, readable time, then thread ID in either order", () => {
+  const open = link("b", 185, "open");
+  const merged = link("a", 185, "merged");
+  const unreadable = {
+    ...open,
+    link: { ...open.link, snapshot: { ...open.link.snapshot, syncedAt: "invalid" } },
+  };
+  const missing = { ...merged, link: { ...merged.link, snapshot: null } };
+  const newest = {
+    ...open,
+    link: { ...open.link, snapshot: { ...open.link.snapshot, syncedAt: "2026-12-19T00:00:01Z" } },
+  };
+  for (const [winner, other] of [
+    [unreadable, missing],
+    [merged, unreadable],
+    [newest, merged],
+    [merged, open],
+  ] as const) {
+    for (const rows of [
+      [winner, other],
+      [other, winner],
+    ]) {
+      expect(indexPullRequestEvidence(rows)(environmentId, pullRequestKey(open.link))).toBe(winner);
+    }
+  }
 });
 
 it("F-2 resolves cross-thread claim PR URLs and bare numbers and counts past-window unknowns", () => {
@@ -287,7 +316,9 @@ it.each([false, true])(
     });
     expect(board.page("running").items).toMatchObject([{ activeRunId: r1 }]);
     expect(blockersProjection(board)).toEqual([]);
-    expect(workersProjection(board, now)).toMatchObject([{ activeRunId: r1, status: "running" }]);
+    expect(workersProjection(board, now + 2 * 60 * 60 * 1_000 + 1)).toMatchObject([
+      { activeRunId: r1, status: "running" },
+    ]);
   },
 );
 

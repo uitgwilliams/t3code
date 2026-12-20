@@ -144,7 +144,18 @@ export function indexPullRequestEvidence(links: readonly LinkedEvidence[]) {
     const previous = byKey.get(key);
     const observed = time(row.link.snapshot?.syncedAt ?? null);
     const prior = time(previous?.link.snapshot?.syncedAt ?? null);
-    if (!previous || observed > prior || (observed === prior && row.threadId < previous.threadId)) {
+    const snapshotRank =
+      Number(row.link.snapshot !== null) - Number(previous?.link.snapshot != null);
+    if (
+      !previous ||
+      snapshotRank > 0 ||
+      (snapshotRank === 0 &&
+        (observed > prior ||
+          (observed === prior &&
+            (row.threadId < previous.threadId ||
+              (row.threadId === previous.threadId &&
+                JSON.stringify(row.link) < JSON.stringify(previous.link))))))
+    ) {
       byKey.set(key, row);
     }
   }
@@ -193,11 +204,7 @@ export function kanbanProjection(input: {
   const evidence = indexPullRequestEvidence(input.linkedPrs ?? []);
   for (const { environmentId, threadId, link } of input.linkedPrs ?? []) {
     if (link.source === "stack-dismissed") continue;
-    const latest = evidence(environmentId, pullRequestKey(link))?.link.snapshot;
-    const snapshot =
-      time(latest?.syncedAt ?? null) > time(link.snapshot?.syncedAt ?? null)
-        ? latest
-        : link.snapshot;
+    const snapshot = evidence(environmentId, pullRequestKey(link))?.link.snapshot ?? null;
     const threadKey = scoped(environmentId, threadId);
     const links = threadPrs.get(threadKey) ?? [];
     links.push(projectPullRequest(link, snapshot));

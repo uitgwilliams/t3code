@@ -183,8 +183,17 @@ it.effect("shares four views after an update and expires an unconfigured host re
   }).pipe(Effect.provide(fixture(Sources.layerDisabled, hub)), Effect.withTracer(tracer));
 });
 
-it.effect("drops finished Workers after two hours for a viewer on another window", () =>
-  Effect.gen(function* () {
+it.effect("drops finished Workers after two hours for a viewer on another window", () => {
+  let hub: OperationsRefreshHub.OperationsRefreshHub["Service"];
+  const workerHub = Layer.effect(
+    OperationsRefreshHub.OperationsRefreshHub,
+    Effect.tap(OperationsRefreshHub.OperationsRefreshHub, (service) =>
+      Effect.sync(() => {
+        hub = service;
+      }),
+    ),
+  ).pipe(Layer.provide(OperationsRefreshHub.layerWithEvents(Stream.never)));
+  return Effect.gen(function* () {
     const sql = yield* setup();
     const last = "2026-12-19T12:00:00.000Z";
     yield* TestClock.setTime(Date.parse(last) + 2 * 60 * 60 * 1_000 - 3_000);
@@ -202,43 +211,65 @@ it.effect("drops finished Workers after two hours for a viewer on another window
       (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
       VALUES ('run', 'worker', 1, 'codex', 'completed', ${last}, ${last}, '{}')`;
     yield* operations.getView({ view: "workers", window: "24h" });
+    yield* hub.observeTimerHint({
+      focus: undefined,
+      window: "24h",
+      expiry: null,
+      drop: null,
+      workersDrop: Date.parse(last) + 2 * 60 * 60 * 1_000 + 5_001,
+    });
     yield* TestClock.adjust("1 second");
     expect(yield* operations.getView({ view: "workers", window: "24h" })).toMatchObject({
       totalCount: 1,
     });
     yield* TestClock.adjust("1 millis");
     expect(Queue.sizeUnsafe(frames)).toBe(1);
+    yield* TestClock.adjust("4 seconds");
+    expect(Queue.sizeUnsafe(frames)).toBe(1);
     expect(yield* operations.getView({ view: "workers", window: "24h" })).toMatchObject({
       totalCount: 0,
     });
-  }).pipe(Effect.scoped, Effect.provide(fixture())),
-);
+  }).pipe(Effect.scoped, Effect.provide(fixture(Sources.layerDisabled, workerHub)));
+});
 
-it.effect("expires a read at its own window boundary with a different focused subscriber", () =>
-  Effect.gen(function* () {
-    const sql = yield* setup();
-    const completed = "2026-12-19T12:00:00.000Z";
-    yield* TestClock.setTime(Date.parse(completed) + 86_400_000 - 5_000);
-    yield* sql`INSERT INTO orchestration_v2_projection_threads
+it.effect.each(["window", "Workers"] as const)(
+  "expires a read at its own %s boundary with a different focused subscriber",
+  (kind) =>
+    Effect.gen(function* () {
+      const sql = yield* setup();
+      const completed = "2026-12-19T12:00:00.000Z";
+      const age = kind === "window" ? 86_400_000 : 2 * 60 * 60 * 1_000;
+      yield* TestClock.setTime(Date.parse(completed) + age - 5_000);
+      yield* sql`INSERT INTO orchestration_v2_projection_threads
       (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
       VALUES ('done', 'outside', 'Done', 'codex', 'local', 'default', ${completed}, ${completed},
         ${JSON.stringify({ settledOverride: "settled", settledAt: completed })})`;
-    yield* sql`INSERT INTO orchestration_v2_projection_runs
+      yield* sql`INSERT INTO orchestration_v2_projection_runs
       (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
       VALUES ('done', 'done', 1, 'codex', 'completed', ${completed}, ${completed}, '{}')`;
-    const operations = yield* Operations.OperationsService;
-    const frames = yield* operations
-      .subscribe({ projectId: ProjectId.make("other"), updates: true })
-      .pipe(Stream.toQueue({ capacity: "unbounded" }));
-    yield* Queue.take(frames);
-    yield* TestClock.adjust("2 seconds");
-    yield* Queue.take(frames);
-    expect((yield* operations.getSummary({})).rollup.progress?.doneInWindow).toBe(1);
-    yield* TestClock.adjust("3001 millis");
-    expect(Queue.sizeUnsafe(frames)).toBe(0);
-    expect((yield* operations.getSummary({})).rollup.progress?.doneInWindow).toBe(0);
-    expect((yield* operations.getSummary({ window: "7d" })).rollup.progress?.doneInWindow).toBe(1);
-  }).pipe(Effect.scoped, Effect.provide(fixture())),
+      const operations = yield* Operations.OperationsService;
+      const frames = yield* operations
+        .subscribe({ projectId: ProjectId.make("other"), updates: true })
+        .pipe(Stream.toQueue({ capacity: "unbounded" }));
+      yield* Queue.take(frames);
+      yield* TestClock.adjust("2 seconds");
+      yield* Queue.take(frames);
+      const count =
+        kind === "window"
+          ? operations
+              .getSummary({})
+              .pipe(Effect.map(({ rollup }) => rollup.progress?.doneInWindow))
+          : operations
+              .getView({ view: "workers" })
+              .pipe(Effect.map((view) => (view._tag === "workers" ? view.totalCount : null)));
+      expect(yield* count).toBe(1);
+      yield* TestClock.adjust("3001 millis");
+      expect(Queue.sizeUnsafe(frames)).toBe(0);
+      expect(yield* count).toBe(0);
+      expect((yield* operations.getSummary({ window: "7d" })).rollup.progress?.doneInWindow).toBe(
+        1,
+      );
+    }).pipe(Effect.scoped, Effect.provide(fixture())),
 );
 
 it.effect("keeps secret text out of success, SQL failure, logs and stream output", () => {
@@ -284,8 +315,12 @@ it.effect("keeps secret text out of success, SQL failure, logs and stream output
     const hello = yield* operations.subscribe({}).pipe(Stream.runCollect);
 
     recording = false;
-    yield* sql`DROP TABLE orchestration_v2_projection_threads`;
+    yield* sql`ALTER TABLE orchestration_v2_projection_threads RENAME TO saved_threads`;
     yield* sql`CREATE VIEW orchestration_v2_projection_threads AS SELECT * FROM SENTINEL_SQL_CAUSE`;
+    const frames = yield* operations
+      .subscribe({ updates: true })
+      .pipe(Stream.toQueue({ capacity: "unbounded" }));
+    yield* Queue.take(frames);
     recording = true;
     const failedSummary = yield* operations.getSummary({});
     const errors = yield* Effect.forEach(capabilities.views, (view) =>
@@ -304,6 +339,9 @@ it.effect("keeps secret text out of success, SQL failure, logs and stream output
       expect(error).toMatchObject({ _tag: "unavailable", reason: "source_unavailable" }),
     );
     const failedHello = yield* operations.subscribe({}).pipe(Stream.runCollect);
+    yield* sql`DROP VIEW orchestration_v2_projection_threads`;
+    yield* sql`ALTER TABLE saved_threads RENAME TO orchestration_v2_projection_threads`;
+    expect((yield* operations.getSummary({})).rollup.openDecisionCount).toBe(1);
     expect(
       JSON.stringify({
         summary,
@@ -371,7 +409,16 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
       return span;
     },
   });
+  let boardAvailable = true;
+  const unavailable = {
+    kind: "unavailable",
+    code: "nonzero_exit",
+    lastSuccessAt: null,
+    lastAttemptAt: now,
+    consecutiveFailures: 1,
+  } as const;
   const boardObservation = () => {
+    if (!boardAvailable) return unavailable;
     if (observation.board !== board) observation = { ...observation, board };
     return observation;
   };
@@ -458,6 +505,13 @@ it.effect("joins owned threads, cross-project claim PRs, board health and relay 
     yield* operations.getSummary(input);
     expect(readCount()).toBe(beforeAlias + 1);
     board = decoded;
+    yield* operations.getSummary(input);
+    boardAvailable = false;
+    yield* operations.getSummary(input);
+    const beforeUncovered = readCount();
+    yield* operations.getSummary(input);
+    expect(readCount()).toBe(beforeUncovered + 1);
+    boardAvailable = true;
 
     yield* Scope.close(subScope, Exit.void);
 
@@ -820,7 +874,7 @@ it.effect("focused views match unfiltered work across board and thread owners", 
           scheduleHolderMissing: false,
           rotateLead: { rotate: false },
           tasks: Object.fromEntries(
-            ["failed", "running", "solo"].map((id) => [
+            ["failed", "running", "solo", "owner-bound"].map((id) => [
               id,
               {
                 id,
@@ -893,7 +947,13 @@ it.effect("focused views match unfiltered work across board and thread owners", 
       ["failed", outside, "failed", {}],
       ["running", outside, "running", { pullRequests: [link] }],
       ["solo", solo, "running", {}],
-      ["member", member, "running", {}],
+      ["member", member, "running", { pullRequests: [link] }],
+      [
+        "owner-bound",
+        owner,
+        "completed",
+        { pullRequests: [{ ...link, number: 13, url: "https://github.com/owner/repo/pull/13" }] },
+      ],
     ] as const) {
       yield* sql`INSERT INTO orchestration_v2_projection_threads
         (thread_id,project_id,title,default_provider,runtime_mode,interaction_mode,created_at,updated_at,payload_json)
@@ -902,6 +962,8 @@ it.effect("focused views match unfiltered work across board and thread owners", 
         (run_id,thread_id,ordinal,provider,status,requested_at,payload_json)
         VALUES (${id},${id},1,'codex',${status},${now},'{}')`;
     }
+    yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = ${now}, updated_at = '1969-12-29T00:00:00.000Z'
+      WHERE thread_id = 'owner-bound'`;
     yield* sql`INSERT INTO orchestration_v2_projection_turn_items
       (turn_item_id,thread_id,run_id,ordinal,type,status,updated_at,payload_json)
       VALUES ('member-card','member',NULL,1,'link_request','waiting',${now},'{}'),
@@ -924,6 +986,11 @@ it.effect("focused views match unfiltered work across board and thread owners", 
             linkedPrCount: 1,
           }),
         );
+      }
+      if (all._tag === "overview") {
+        const expectedPrs = { linkedOpenPrCount: 2, linkedPrChecksSummary: { passing: 2 } };
+        expect(all.rollup).toMatchObject(expectedPrs);
+        expect(all.projects.find((row) => row.projectId === owner)).toMatchObject(expectedPrs);
       }
       for (const [projectId, owningId] of [
         [owner, owner],
@@ -958,6 +1025,7 @@ it.effect("focused views match unfiltered work across board and thread owners", 
             projectCount: 1,
             progress: expected.progress,
             linkedOpenPrCount: expected.linkedOpenPrCount,
+            linkedPrChecksSummary: expected.linkedPrChecksSummary,
             openDecisionCount: owningId === solo ? 0 : 1,
           });
         }
