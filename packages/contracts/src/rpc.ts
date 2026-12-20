@@ -232,7 +232,9 @@ import {
   ProviderMcpSignInStartInput,
   ProviderMcpSignInStartResult,
   McpGatewayServerInput,
+  McpGatewaySignOutInput,
   McpGatewayServers,
+  McpGatewayServersInput,
   McpServerIcons,
   McpGatewaySignInCompleteInput,
   McpGatewaySignInStartResult,
@@ -258,6 +260,8 @@ import {
   IssueReactionInput,
   IssueScopeRef,
   IssueSetStateInput,
+  IssueSummariesInput,
+  IssueSummary,
   IssueTemplateList,
   IssueTrackerBindProjectInput,
   IssueTrackerConnectInput,
@@ -277,6 +281,8 @@ import { PullRequestReviewGuideResult } from "./pullRequestReviewGuide.ts";
 import {
   PullRequestActionInput,
   PullRequestActivity,
+  PullRequestArtifacts,
+  PullRequestArtifactsInput,
   PullRequestChangeBreakdown,
   PullRequestCommentInput,
   PullRequestCommentUpdateInput,
@@ -512,7 +518,6 @@ import {
   ScheduledTaskUpsertInput,
   ScheduledTaskMutationResult,
 } from "./scheduledTask.ts";
-import { SecretRequestAnswerInput, SecretRequestError } from "./secretRequest.ts";
 import {
   DeskRelayAckDisplayedInput,
   DeskRelayAckDisplayedResult,
@@ -532,6 +537,21 @@ import {
   OperationsViewInput,
   OperationsViewResult,
 } from "./operations/index.ts";
+import {
+  HomeWidgetApplyEditsInput,
+  HomeWidgetApplyEditsResult,
+  HomeWidgetDeleteInput,
+  HomeWidgetDeleteResult,
+  HomeWidgetError,
+  HomeWidgetListInput,
+  HomeWidgetListResult,
+} from "./homeWidget.ts";
+import {
+  SecretRequestAnswerInput,
+  SecretRequestError,
+  SecretStorePastedInput,
+  SecretStorePastedResult,
+} from "./secretRequest.ts";
 import { AgentFeedbackAnswerInput, AgentFeedbackRequestError } from "./agentFeedback.ts";
 import {
   ProjectCloneActionInput,
@@ -545,6 +565,8 @@ import {
   SourceControlCloneRepositoryInput,
   SourceControlCloneRepositoryResult,
   SourceControlDiscoveryResult,
+  SourceControlPublishHostInput,
+  SourceControlPublishHostResult,
   SourceControlPublishRepositoryInput,
   SourceControlPublishRepositoryResult,
   SourceControlRepositoryError,
@@ -744,6 +766,9 @@ export const WS_METHODS = {
   workflowsDeleteDefinition: "workflows.deleteDefinition",
 
   scheduledTasksSubscribe: "scheduledTasks.subscribe",
+  homeWidgetsSubscribe: "homeWidgets.subscribe",
+  homeWidgetsDelete: "homeWidgets.delete",
+  homeWidgetsApplyEdits: "homeWidgets.applyEdits",
   scheduledTasksUpsert: "scheduledTasks.upsert",
   scheduledTasksSetEnabled: "scheduledTasks.setEnabled",
   scheduledTasksDelete: "scheduledTasks.delete",
@@ -757,6 +782,7 @@ export const WS_METHODS = {
   deskRelayAckDisplayed: "deskRelay.ackDisplayed",
   deskRelayAnswer: "deskRelay.answer",
   deskRelaySubscribe: "deskRelay.subscribe",
+  secretsStorePasted: "secrets.storePasted",
   agentFeedbackAnswerRequest: "agentFeedback.answerRequest",
   guestShareCreate: "guestShare.create",
   scheduledTasksListWebhookDeliveries: "scheduledTasks.listWebhookDeliveries",
@@ -778,6 +804,7 @@ export const WS_METHODS = {
   pullRequestsChecks: "pullRequests.checks",
   pullRequestsRepoWorkflowRuns: "pullRequests.repoWorkflowRuns",
   pullRequestsActivity: "pullRequests.activity",
+  pullRequestsArtifacts: "pullRequests.artifacts",
   pullRequestsReviewGuide: "pullRequests.reviewGuide",
   pullRequestsGenerateReviewGuide: "pullRequests.generateReviewGuide",
   pullRequestsThreadComments: "pullRequests.threadComments",
@@ -805,6 +832,7 @@ export const WS_METHODS = {
   // Issue tracking methods
   issuesList: "issues.list",
   issuesDetail: "issues.detail",
+  issuesSummaries: "issues.summaries",
   issuesComments: "issues.comments",
   issuesTemplates: "issues.templates",
   issuesCandidates: "issues.candidates",
@@ -821,6 +849,7 @@ export const WS_METHODS = {
   sourceControlLookupRepository: "sourceControl.lookupRepository",
   sourceControlCloneRepository: "sourceControl.cloneRepository",
   sourceControlPublishRepository: "sourceControl.publishRepository",
+  sourceControlPublishHost: "sourceControl.publishHost",
   sourceControlSignInStart: "sourceControl.signInStart",
   sourceControlSignInWait: "sourceControl.signInWait",
   sourceControlSignInCancel: "sourceControl.signInCancel",
@@ -1104,7 +1133,10 @@ export type ThreadHandoffOption = typeof ThreadHandoffOption.Type;
 
 const WsThreadHandoffOptionsRpc = Rpc.make(WS_METHODS.threadHandoffOptions, {
   payload: Schema.Struct({ threadId: ThreadId }),
-  success: Schema.Struct({ options: Schema.Array(ThreadHandoffOption) }),
+  success: Schema.Struct({
+    options: Schema.Array(ThreadHandoffOption),
+    scratch: Schema.optionalKey(Schema.Boolean),
+  }),
   error: Schema.Union([ThreadHandoffError, EnvironmentAuthorizationError]),
 });
 
@@ -1543,6 +1575,12 @@ const WsPullRequestsActivityRpc = Rpc.make(WS_METHODS.pullRequestsActivity, {
   error: PullRequestRpcError,
 });
 
+const WsPullRequestsArtifactsRpc = Rpc.make(WS_METHODS.pullRequestsArtifacts, {
+  payload: PullRequestArtifactsInput,
+  success: PullRequestArtifacts,
+  error: PullRequestRpcError,
+});
+
 const WsPullRequestsReviewGuideRpc = Rpc.make(WS_METHODS.pullRequestsReviewGuide, {
   payload: PullRequestRef,
   success: PullRequestReviewGuideResult,
@@ -1698,6 +1736,12 @@ const IssueRpcError = Schema.Union([
 const WsIssuesListRpc = Rpc.make(WS_METHODS.issuesList, {
   payload: IssueListInput,
   success: IssueListResult,
+  error: IssueRpcError,
+});
+
+const WsIssuesSummariesRpc = Rpc.make(WS_METHODS.issuesSummaries, {
+  payload: IssueSummariesInput,
+  success: Schema.Array(IssueSummary),
   error: IssueRpcError,
 });
 
@@ -1877,6 +1921,12 @@ const WsSubscribeProjectClonesRpc = Rpc.make(WS_METHODS.subscribeProjectClones, 
 const WsSourceControlPublishRepositoryRpc = Rpc.make(WS_METHODS.sourceControlPublishRepository, {
   payload: SourceControlPublishRepositoryInput,
   success: SourceControlPublishRepositoryResult,
+  error: Schema.Union([SourceControlRepositoryError, EnvironmentAuthorizationError]),
+});
+
+const WsSourceControlPublishHostRpc = Rpc.make(WS_METHODS.sourceControlPublishHost, {
+  payload: SourceControlPublishHostInput,
+  success: SourceControlPublishHostResult,
   error: Schema.Union([SourceControlRepositoryError, EnvironmentAuthorizationError]),
 });
 
@@ -2095,7 +2145,7 @@ const WsProviderMcpSignInCompleteRpc = Rpc.make(WS_METHODS.providerMcpSignInComp
 });
 
 const WsMcpGatewayServersRpc = Rpc.make(WS_METHODS.mcpGatewayServers, {
-  payload: Schema.Struct({}),
+  payload: McpGatewayServersInput,
   success: McpGatewayServers,
   error: Schema.Union([ServerSettingsError, EnvironmentAuthorizationError]),
 });
@@ -2119,7 +2169,7 @@ const WsMcpGatewaySignInCompleteRpc = Rpc.make(WS_METHODS.mcpGatewaySignInComple
 });
 
 const WsMcpGatewaySignOutRpc = Rpc.make(WS_METHODS.mcpGatewaySignOut, {
-  payload: McpGatewayServerInput,
+  payload: McpGatewaySignOutInput,
   success: Schema.Void,
   error: Schema.Union([ProviderMcpSignInError, EnvironmentAuthorizationError]),
 });
@@ -2789,6 +2839,25 @@ const WsScheduledTasksRotateWebhookTokenRpc = Rpc.make(
   },
 );
 
+const WsHomeWidgetsSubscribeRpc = Rpc.make(WS_METHODS.homeWidgetsSubscribe, {
+  payload: HomeWidgetListInput,
+  success: HomeWidgetListResult,
+  error: Schema.Union([HomeWidgetError, EnvironmentAuthorizationError]),
+  stream: true,
+});
+
+const WsHomeWidgetsDeleteRpc = Rpc.make(WS_METHODS.homeWidgetsDelete, {
+  payload: HomeWidgetDeleteInput,
+  success: HomeWidgetDeleteResult,
+  error: Schema.Union([HomeWidgetError, EnvironmentAuthorizationError]),
+});
+
+const WsHomeWidgetsApplyEditsRpc = Rpc.make(WS_METHODS.homeWidgetsApplyEdits, {
+  payload: HomeWidgetApplyEditsInput,
+  success: HomeWidgetApplyEditsResult,
+  error: Schema.Union([HomeWidgetError, EnvironmentAuthorizationError]),
+});
+
 const WsGuestShareCreateRpc = Rpc.make(WS_METHODS.guestShareCreate, {
   payload: GuestShareCreateInput,
   success: GuestShareCreateResult,
@@ -2844,6 +2913,12 @@ const WsDeskRelaySubscribeRpc = Rpc.make(WS_METHODS.deskRelaySubscribe, {
   stream: true,
 });
 
+const WsSecretsStorePastedRpc = Rpc.make(WS_METHODS.secretsStorePasted, {
+  payload: SecretStorePastedInput,
+  success: SecretStorePastedResult,
+  error: Schema.Union([SecretRequestError, EnvironmentAuthorizationError]),
+});
+
 const WsAgentFeedbackAnswerRequestRpc = Rpc.make(WS_METHODS.agentFeedbackAnswerRequest, {
   payload: AgentFeedbackAnswerInput,
   error: Schema.Union([AgentFeedbackRequestError, EnvironmentAuthorizationError]),
@@ -2888,6 +2963,7 @@ export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthori
 
 export const WsRpcGroup = RpcGroup.make(
   WsIssuesListRpc,
+  WsIssuesSummariesRpc,
   WsIssuesDetailRpc,
   WsIssuesCommentsRpc,
   WsIssuesTemplatesRpc,
@@ -2992,6 +3068,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsWorkflowsSaveDefinitionRpc,
   WsWorkflowsDeleteDefinitionRpc,
   WsScheduledTasksSubscribeRpc,
+  WsHomeWidgetsSubscribeRpc,
+  WsHomeWidgetsDeleteRpc,
+  WsHomeWidgetsApplyEditsRpc,
   WsScheduledTasksUpsertRpc,
   WsScheduledTasksSetEnabledRpc,
   WsScheduledTasksDeleteRpc,
@@ -3005,6 +3084,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsDeskRelayAckDisplayedRpc,
   WsDeskRelayAnswerRpc,
   WsDeskRelaySubscribeRpc,
+  WsSecretsStorePastedRpc,
   WsAgentFeedbackAnswerRequestRpc,
   WsScheduledTasksListWebhookDeliveriesRpc,
   WsScheduledTasksGetWebhookDeliveryRpc,
@@ -3024,6 +3104,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsPullRequestsChecksRpc,
   WsPullRequestsRepoWorkflowRunsRpc,
   WsPullRequestsActivityRpc,
+  WsPullRequestsArtifactsRpc,
   WsPullRequestsReviewGuideRpc,
   WsPullRequestsGenerateReviewGuideRpc,
   WsPullRequestsThreadCommentsRpc,
@@ -3050,6 +3131,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsSourceControlLookupRepositoryRpc,
   WsSourceControlCloneRepositoryRpc,
   WsSourceControlPublishRepositoryRpc,
+  WsSourceControlPublishHostRpc,
   WsSourceControlSignInStartRpc,
   WsSourceControlSignInWaitRpc,
   WsSourceControlSignInCancelRpc,

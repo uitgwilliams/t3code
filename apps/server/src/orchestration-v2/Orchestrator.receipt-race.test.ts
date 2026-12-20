@@ -45,7 +45,6 @@ import * as OrchestrationCommandReceipts from "../persistence/OrchestrationComma
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as EventSink from "./EventSink.ts";
@@ -56,11 +55,12 @@ import * as SwitchFence from "./SwitchFence.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "gpt-5.1-codex" };
@@ -69,11 +69,10 @@ let capabilityGate: Effect.Effect<void> | undefined;
 const adapter = {
   instanceId,
   driver: ProviderDriverKind.make("codex"),
-  getCapabilities: () =>
-    (capabilityGate ?? Effect.void).pipe(Effect.as(CodexProviderCapabilitiesV2)),
+  getCapabilities: () => (capabilityGate ?? Effect.void).pipe(Effect.as(CodexProviderCapabilities)),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
   openSession: () => Effect.die("No provider process needed for metadata controls"),
-} as ProviderAdapter.ProviderAdapterV2["Service"];
+} as ProviderAdapter.ProviderAdapter["Service"];
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerProjectionStore = ProjectionStore.layer.pipe(
   Layer.provide(NodeCrypto.layerDigest),
@@ -735,7 +734,7 @@ const provenanceModelSelection = { instanceId: provenanceInstanceId, model: "gpt
 const provenanceAdapter = {
   instanceId: provenanceInstanceId,
   driver: ProviderDriverKind.make("codex"),
-  getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
   openSession: (input) =>
     Effect.succeed({
@@ -749,14 +748,14 @@ const provenanceAdapter = {
         status: "ready",
         cwd: input.runtimePolicy.cwd,
         model: provenanceModelSelection.model,
-        capabilities: CodexProviderCapabilitiesV2,
+        capabilities: CodexProviderCapabilities,
         createdAt: provenanceNow,
         updatedAt: provenanceNow,
         lastError: null,
       },
       events: Stream.never,
-    } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime),
-} as ProviderAdapter.ProviderAdapterV2["Service"];
+    } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime),
+} as ProviderAdapter.ProviderAdapter["Service"];
 const provenanceLayerDatabase = SqlitePersistence.layerMemory;
 const provenanceLayerTest = Layer.mergeAll(
   provenanceLayerDatabase,
@@ -822,7 +821,7 @@ const provenanceSeedRunningTurn = Effect.fn("provenanceSeedRunningTurn")(functio
       status: "ready",
       cwd: "/repo",
       model: provenanceModelSelection.model,
-      capabilities: CodexProviderCapabilitiesV2,
+      capabilities: CodexProviderCapabilities,
       createdAt: provenanceNow,
       updatedAt: provenanceNow,
       lastError: null,

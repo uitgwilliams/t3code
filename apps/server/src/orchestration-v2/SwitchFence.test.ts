@@ -27,14 +27,14 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import * as Sqlite from "../persistence/Sqlite.ts";
-import { CodexProviderCapabilitiesV2 } from "./Adapters/CodexAdapterV2.ts";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as SwitchFence from "./SwitchFence.ts";
-import * as ProviderReplayHarness from "./testkit/ProviderReplayHarness.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 
 const decodeAck = Schema.decodeUnknownSync(SwitchAckRecordInput);
 const writers = [
@@ -184,14 +184,14 @@ const neonMedium: ModelSelection = {
 function makeStubAdapter(
   providerInstanceId: ProviderInstanceId,
   driver: string,
-): ProviderAdapter.ProviderAdapterV2["Service"] {
+): ProviderAdapter.ProviderAdapter["Service"] {
   return {
     instanceId: providerInstanceId,
     driver: ProviderDriverKind.make(driver),
-    getCapabilities: () => Effect.succeed(CodexProviderCapabilitiesV2),
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
     planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
     openSession: () => Effect.die("No provider process needed for switch fence tests"),
-  } as ProviderAdapter.ProviderAdapterV2["Service"];
+  } as ProviderAdapter.ProviderAdapter["Service"];
 }
 
 function makeFullSwitchLayer() {

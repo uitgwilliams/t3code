@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vite-plus/test";
 import { PM_URGENCY, settleSidebarOrder } from "@t3tools/client-runtime/state/pm-sort";
-import type { ThreadListV2Item } from "./threadListV2";
+import type { ThreadListItem } from "./threadList";
 import { applyPmOrder, pmOrderRows } from "./settledPmRows.logic";
 
-function item(id: string, options: Partial<ThreadListV2Item> = {}): ThreadListV2Item {
+function item(id: string, options: Partial<ThreadListItem> = {}): ThreadListItem {
   return {
     thread: { environmentId: "env", id, pinOrderKey: null },
     variant: "default",
@@ -12,7 +12,7 @@ function item(id: string, options: Partial<ThreadListV2Item> = {}): ThreadListV2
     wokeAt: null,
     isLast: false,
     ...options,
-  } as ThreadListV2Item;
+  } as ThreadListItem;
 }
 
 describe("settled PM rows", () => {

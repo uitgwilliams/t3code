@@ -18,7 +18,7 @@ const APP_BUNDLE_ID = isDevelopment
   ? `com.uitgwilliams.g3code.dev.${devBundleIdSuffix || "local"}`
   : "com.uitgwilliams.g3code.source";
 const APP_PROTOCOL_SCHEMES = isDevelopment ? ["g3code-dev"] : ["g3code"];
-const LAUNCHER_VERSION = 20;
+const LAUNCHER_VERSION = 22;
 const developmentMacIconPngPath = NodePath.join(
   repoRoot,
   "assets",

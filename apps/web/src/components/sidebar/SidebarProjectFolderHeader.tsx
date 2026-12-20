@@ -1,10 +1,11 @@
 import { LeadMissingBadge } from "./SidebarLeadGroup";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { ContextMenuSource, EnvironmentMachineKind } from "@t3tools/contracts";
-import { ChevronDownIcon, PlusIcon } from "lucide-react";
+import { ChevronDownIcon, PinIcon, PlusIcon } from "lucide-react";
 import { T, useGT, Var } from "gt-react";
-import { memo } from "react";
+import { memo, useState } from "react";
 
+import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { contextMenuSourceOf } from "../../contextMenuSource";
@@ -19,6 +20,12 @@ import {
   hasAnyAggregateRingCounts,
   summarizeThreadStatusesForAggregate,
 } from "./sidebarAggregateRings.logic";
+
+const PROJECT_DRAG_TYPE = "application/x-t3-project-folder";
+
+function folderSection(group: SidebarProjectSnapshot) {
+  return group.archived ? "archived" : group.pinned ? "pinned" : "open";
+}
 
 /** The folder's sidebar tree row; its thread rows name it as their parent. */
 export function sidebarFolderRowId(projectKey: string) {
@@ -37,6 +44,9 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   newThreadDisabled?: boolean;
   hosts?: readonly { id: string; name: string; kind: EnvironmentMachineKind }[];
   allThreads: readonly EnvironmentThreadShell[];
+  onDragProject?: ((key: string | null) => void) | undefined;
+  draggedProject?: SidebarProjectSnapshot | undefined;
+  onDropProject?: ((group: SidebarProjectSnapshot) => void) | undefined;
   onToggle: (group: SidebarProjectSnapshot) => void;
   onNewThread: (group: SidebarProjectSnapshot) => void;
   onContextMenu: (
@@ -51,6 +61,14 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
   const currentLocalEnvironmentId = primaryEnvironmentId ?? localEnvironmentId;
   const { group, collapsed, allThreads } = props;
   const showRule = props.showRule ?? true;
+  const [dragOver, setDragOver] = useState(false);
+  const [cutOffName, setCutOffName] = useState<string | null>(null);
+  const canDrop =
+    props.onDragProject &&
+    props.draggedProject &&
+    props.draggedProject !== group &&
+    folderSection(props.draggedProject) === folderSection(group);
+  if (dragOver && !canDrop) setDragOver(false);
   const rowId = sidebarFolderRowId(group.projectKey);
   const localLastVisitedAtById = useUiStateStore((state) => state.threadLastVisitedAtById);
   const collapsedAggregate = collapsed
@@ -87,6 +105,34 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
         data-sidebar-row={rowId}
         data-project-folder={group.projectKey}
         aria-expanded={!collapsed}
+        draggable={!!props.onDragProject}
+        onDragStart={(event) => {
+          event.dataTransfer.setData(PROJECT_DRAG_TYPE, "");
+          event.dataTransfer.effectAllowed = "move";
+          props.onDragProject?.(group.projectKey);
+        }}
+        onDragEnd={() => props.onDragProject?.(null)}
+        onDragOver={(event) => {
+          if (!canDrop || !event.dataTransfer.types.includes(PROJECT_DRAG_TYPE)) return;
+          event.preventDefault();
+          event.dataTransfer.dropEffect = "move";
+          setDragOver(true);
+        }}
+        onDragLeave={(event) => {
+          if (
+            event.relatedTarget instanceof Node &&
+            event.currentTarget.contains(event.relatedTarget)
+          )
+            return;
+          setDragOver(false);
+        }}
+        onDrop={(event) => {
+          if (!canDrop || !event.dataTransfer.types.includes(PROJECT_DRAG_TYPE)) return;
+          event.preventDefault();
+          setDragOver(false);
+          props.onDropProject?.(group);
+        }}
+        data-thread-move-over={dragOver ? "" : undefined}
         onClick={() => props.onToggle(group)}
         onContextMenu={(event) => {
           event.preventDefault();
@@ -96,7 +142,7 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
             contextMenuSourceOf(event),
           );
         }}
-        className="flex h-7 w-full cursor-pointer items-center gap-1.5 rounded-(--control-radius) px-2 text-left text-xs font-medium text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-thread-move-over:bg-sidebar-row-hover data-thread-move-over:ring-1 data-thread-move-over:ring-inset data-thread-move-over:ring-primary/70 max-md:h-11 max-md:text-sm"
+        className="flex h-7 w-full cursor-pointer [&[draggable=true]]:cursor-grab items-center gap-1.5 rounded-(--control-radius) px-2 text-left text-xs font-medium text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-thread-move-over:bg-sidebar-row-hover data-thread-move-over:ring-1 data-thread-move-over:ring-inset data-thread-move-over:ring-primary/70 max-md:h-11 max-md:text-sm"
       >
         <ChevronDownIcon
           aria-hidden
@@ -104,13 +150,33 @@ export const SidebarProjectFolderHeader = memo(function SidebarProjectFolderHead
         />
         <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center gap-1.5">
           {hostIcons}
-          <span
-            data-aggregate-title
-            className="min-w-0 truncate"
-            dir={textDirection(group.displayName)}
+          <SharedTooltipTrigger
+            render={
+              <span
+                ref={(name) => {
+                  if (name === null) return;
+                  return observeResize(name, () =>
+                    setCutOffName(name.scrollWidth > name.clientWidth ? group.displayName : null),
+                  );
+                }}
+                data-aggregate-title
+                className="min-w-0 truncate"
+                dir={textDirection(group.displayName)}
+              />
+            }
+            label={group.displayName}
+            align="start"
+            disabled={cutOffName !== group.displayName}
           >
             {group.displayName}
-          </span>{" "}
+          </SharedTooltipTrigger>{" "}
+          {group.pinned ? (
+            <PinIcon
+              aria-label={gt`Pinned`}
+              role="img"
+              className="size-3 shrink-0 text-secondary-label"
+            />
+          ) : null}
           <span
             data-testid="sidebar-project-folder-count"
             className="shrink-0 font-normal text-secondary-label tabular-nums"

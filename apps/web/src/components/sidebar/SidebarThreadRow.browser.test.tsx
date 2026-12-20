@@ -51,6 +51,8 @@ vi.mock("../../lib/openPullRequestLink", { spy: true });
 vi.mock("../../state/environments", { spy: true });
 vi.mock("../../state/session", { spy: true });
 
+// The filled check has no lucide class; its cut-out glyph identifies it.
+const DONE_ICON = 'svg:has(> mask > path[d="m7.5 12 3 3 6-6"])';
 const NOW_MINUTE = "2026-11-30T19:12";
 const LOCAL_ENV = EnvironmentId.make("env-local");
 const REMOTE_ENV = EnvironmentId.make("env-remote");
@@ -106,6 +108,7 @@ function makeRowProps(thread: SidebarThreadSummary) {
     variant: "card" as const,
     layout: DEFAULT_SIDEBAR_ROW_LAYOUT,
     variantAction: "settle" as const,
+    snoozedUntil: null,
     settlementSupported: true,
     snoozeSupported: true,
     multiplePullRequestsSupported: true,
@@ -969,9 +972,7 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       ),
     ).not.toBeNull();
     expect(
-      screen.container.querySelector(
-        `[data-thread-item$=":${workerThread.id}"] svg.lucide-circle-check`,
-      ),
+      screen.container.querySelector(`[data-thread-item$=":${workerThread.id}"] ${DONE_ICON}`),
     ).not.toBeNull();
     expect(usePrimaryEnvironmentId).not.toHaveBeenCalled();
 
@@ -1099,8 +1100,8 @@ describe("SidebarThreadRow project folder rows", () => {
         .getBoundingClientRect().left;
 
       for (const [thread, expectedLabel, icon, color] of [
-        [doneThread, "Done", "circle-check", "text-success-foreground"],
-        [workingThread, "Working", "circle-dashed", "text-info-foreground"],
+        [doneThread, "Done", DONE_ICON, "text-success-foreground"],
+        [workingThread, "Working", "svg.lucide-circle-dashed", "text-info-foreground"],
       ] as const) {
         const li = screen.container.querySelector<HTMLElement>(
           `li[data-thread-item$=":${thread.id}"]`,
@@ -1113,8 +1114,8 @@ describe("SidebarThreadRow project folder rows", () => {
         expect(badges).toHaveLength(1);
         const badge = badges[0]!;
         expect(badge).toHaveClass(color);
-        expect(row.querySelectorAll(`svg.lucide-${icon}`)).toHaveLength(1);
-        expect(badge.querySelector(`svg.lucide-${icon}`)).not.toBeNull();
+        expect(row.querySelectorAll(icon)).toHaveLength(1);
+        expect(badge.querySelector(icon)).not.toBeNull();
         const title = screen.getByText(thread.title, { exact: true }).element();
         const badgeRect = badge.getBoundingClientRect();
         const titleRect = title.getBoundingClientRect();

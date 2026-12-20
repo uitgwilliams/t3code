@@ -1,6 +1,21 @@
 {
-  "625154191ffec6cd": "G3 Code kunde inte starta",
   "eb7a98801da6a8d7": "Den här T3-hemkatalogen är inte tillgänglig",
+  "a296e790f9a214aa": ["Byt till ", ["requestedApp"], "?"],
+  "0ce4afa127b42905": [
+    "Vid bytet stängs ",
+    ["runningApp"],
+    ". Kommandon i lokala terminaler stoppas, och agenter som körs kan avbrytas."
+  ],
+  "ca6445ddae9080f7": ["Byt till ", ["requestedApp"]],
+  "a1f25b9eb19f653d": ["Det går inte att byta till ", ["requestedApp"]],
+  "e596d72661bcd5cc": "Kontrollera att appen fortfarande är installerad och att du har behörighet att öppna den.",
+  "bc6141a0927f0417": [
+    "Efter det här meddelandet stängs ",
+    ["runningApp"],
+    ". Öppna ",
+    ["requestedApp"],
+    " själv för att fortsätta."
+  ],
   "64e0499bb84f2dbc": "Ange rotadressen till en aktiv T3 Code-utvecklingsserver på den här enheten, i ditt lokala nätverk eller i ditt tailnet.",
   "be9c862bf6362cf6": "Ange hela sökvägen till en byggmapp med index.html.",
   "2fcf62b16083c240": "Det gick inte att spara valet av gränssnitt",
@@ -12,57 +27,32 @@
     " är tillgänglig. Den kan innehålla en korrigering."
   ],
   "72dea87608e4858d": ["Uppdatera till ", ["version"]],
-  "d937fe0617189e1e": [
-    "Laddar ner ",
-    ["version"],
-    ". G3 Code startar om när nedladdningen är klar."
-  ],
-  "ed4453df211d9c90": [
-    "Laddar ner ",
-    ["version"],
-    " (",
-    ["percent"],
-    " %). G3 Code startar om när nedladdningen är klar."
-  ],
-  "bf2b26aeee1552f1": [
-    "Version ",
-    ["version"],
-    " startade korrekt på den här datorn. Ladda ner och installera den för att gå tillbaka."
-  ],
-  "518893f91e445430": ["Ladda ner ", ["version"]],
-  "60372d4553a730fd": "Hämta en annan version från versionssidan.",
+  "6c20f0e321c37953": ["Laddar ner ", ["version"], "."],
+  "c94fd55a1205c79a": ["Laddar ner ", ["version"], " (", ["percent"], " %)."],
+  "542df728e6d87def": "Sök efter uppdateringar på versionssidan.",
   "c53bda742e62e95f": "Öppna versioner",
   "87eefe606899f585": "Din organisations hanterade policy hindrade G3 Code från att starta. Skicka informationen nedan till din IT-administratör.",
   "23a8ca5518a28416": "G3 Code kunde inte starta",
   "2a1bb6d6e945a5e9": "Kopiera detaljer",
   "36376190a4b2e0fa": "Avsluta",
   "8ac85f6f6b935f15": "Servern skrev ingen utdata.",
+  "042642fdfb5230ac": "Den här versionen av G3 Code stöder inte databasens migreringshistorik. Använd den version som senast skrev till databasen eller installera en kompatibel uppdatering.",
   "93fc220e2f6ff776": [
     "Version ",
     ["version"],
     ". G3 Code försöker igen i bakgrunden. Loggar: ",
     ["logDir"]
   ],
+  "4b99117c06a10209": ["Version ", ["version"], ". Loggar: ", ["logDir"]],
   "4f12f349194f1c68": "WSL-backend är fortfarande inte tillgänglig",
   "42de16d7b15807ce": "G3 Code använder Windows-backend för den här starten och försöker med WSL igen nästa gång appen startar.",
   "1d2cdba7f33a334f": "WSL-backend kunde inte starta",
   "2fb0e816c535337e": "Faller tillbaka på Windows-backend så att G3 Code kan öppnas. Aktivera WSL-backend igen i Inställningar > Delning och åtkomst när WSL-distributionen är åtgärdad.",
   "e89a77a2f95629f4": "En annan G3 Code-server, till exempel bakgrundstjänsten, använder den här datakatalogen, eller så är en äldre bakgrundstjänst konfigurerad för den. Stoppa den servern eller prova `t3 update`. Om den äldre startaren inte kan uppdatera kör du `t3 service uninstall` och installerar eventuellt om med `t3 service install` från ett aktuellt CLI. Använd `npx t3@latest` om `t3` saknas eller är inaktuellt, och skicka med `--base-dir` med tjänstens G3-hemkatalog till varje kommando. Öppna sedan G3 Code igen. Du kan också ange en separat T3CODE_HOME och parkoppla med servern som körs.",
-  "fc9cfdf69d8e477b": [
-    "G3 Codes bakgrundstjänst använder den här G3-hemkatalogen (PID ",
-    ["pid"],
-    ", port ",
-    ["port"],
-    ", version ",
-    ["version"],
-    "). Stoppa den med `t3 service uninstall`, med `--base-dir` satt till den här G3-hemkatalogen, och öppna G3 Code igen. Du kan också ange en separat T3CODE_HOME och parkoppla med servern som körs."
-  ],
-  "38adb49d70ac252e": [
-    "G3 Codes bakgrundstjänst använder den här G3-hemkatalogen (PID ",
-    ["pid"],
-    ", port ",
-    ["port"],
-    "). Stoppa den med `t3 service uninstall`, med `--base-dir` satt till den här G3-hemkatalogen, och öppna G3 Code igen. Du kan också ange en separat T3CODE_HOME och parkoppla med servern som körs."
+  "1a0a7abf5a196f0c": [
+    "En annan G3 Code-server, till exempel bakgrundstjänsten, använder den här datakatalogen, eller så är en äldre bakgrundstjänst konfigurerad för den. Stoppa den servern eller prova `t3 update`. Om den äldre startaren inte kan uppdatera kör du `t3 service uninstall` och installerar eventuellt om med `t3 service install` från ett aktuellt CLI. Använd `npx t3@latest` om `t3` saknas eller är inaktuellt, och skicka med `",
+    ["flag"],
+    "` till varje kommando. Öppna sedan G3 Code igen. Du kan också ange en separat T3CODE_HOME och parkoppla med servern som körs."
   ],
   "ae2147e2b19ff966": [
     "En annan G3 Code-server (till exempel `t3 serve` eller en som startats över SSH) använder den här G3-hemkatalogen (PID ",
@@ -80,6 +70,31 @@
     ["port"],
     "). Om en G3 Code-app på en annan dator startade den över SSH startar den appen om den: ta bort eller koppla från SSH-miljön där, eller avsluta appen. Stoppa sedan servern och öppna G3 Code igen. Du kan också ange en separat T3CODE_HOME och parkoppla med servern som körs."
   ],
+  "f74fe74da38ca750": [
+    "G3 Codes bakgrundstjänst använder den här T3-hemkatalogen (PID ",
+    ["pid"],
+    ", port ",
+    ["port"],
+    ", version ",
+    ["version"],
+    "). Stoppa den med `",
+    ["command"],
+    "` och öppna G3 Code igen. Du kan också ange en separat T3CODE_HOME och parkoppla med servern som körs."
+  ],
+  "a728beaaed3630b4": [
+    "G3 Codes bakgrundstjänst använder den här T3-hemkatalogen (PID ",
+    ["pid"],
+    ", port ",
+    ["port"],
+    "). Stoppa den med `",
+    ["command"],
+    "` och öppna G3 Code igen. Du kan också ange en separat T3CODE_HOME och parkoppla med servern som körs."
+  ],
+  "8d0e24a49eef1cd1": "Kontrollera utvecklingsservern och försök igen.",
+  "84da4a267b180590": "Bygg webbappen till den här mappen. Fönstret laddas om när index.html dyker upp.",
+  "248cca9d2ff58753": "Eget gränssnitt är inte tillgängligt",
+  "54aa046892677e0e": "Försök igen",
+  "986a47a9a75b3176": "Använd det medföljande gränssnittet",
   "90ccaf218f2b1927": "Konfigurera skärminspelning",
   "bec9cd92b8557fb9": "Konfigurera hjälpmedel",
   "b4083a48aa3b4572": "Konfigurera Full skivåtkomst",
@@ -121,6 +136,7 @@
   "5fc83e63e028cfed": "Förhandsvisning i webbläsaren",
   "9a977b37cce7d9ea": "Namnlös lösenordsnyckel",
   "8cfcc2b2943aae3e": "Välj en lösenordsnyckel",
+  "1cf3eda3c00343a1": "Om du har packat upp en AppImage kan du ändra genvägen så att den öppnar den ursprungliga AppImage-filen eller installera .deb-paketet på Ubuntu eller Debian. Om du använde en pakethanterare ska du uppdatera via den.",
   "936b24e87270b744": "Nightly",
   "e0b83984bb26f730": "Stable",
   "401d077e95c45668": "Du har den senaste versionen!",
@@ -207,19 +223,18 @@
   "5b9857a9cd0e7a6f": "Användarvillkor",
   "da5fddb339325f89": "Guide till anpassade gränssnitt",
   "cb27bf7770f47446": "Lita på och använd",
-  "248cca9d2ff58753": "Eget gränssnitt är inte tillgängligt",
-  "8d0e24a49eef1cd1": "Kontrollera utvecklingsservern och försök igen.",
-  "84da4a267b180590": "Bygg webbappen till den här mappen. Fönstret laddas om när index.html dyker upp.",
-  "54aa046892677e0e": "Försök igen",
-  "986a47a9a75b3176": "Använd det medföljande gränssnittet",
-  "b98a6454af6f04d4": "Med okrypterad HTTP kan andra se din kod och trafiken vid direktuppdateringar. Använd HTTPS eller Tailscale i delade nätverk.",
-  "4a406815f8830c75": "Jämför fingeravtrycket med det som visas i serverns terminal. Fortsätt bara om de stämmer överens och du litar på nätverket.",
   "0b5b18ce5695dd0c": "Gränssnittsserverns identitet har ändrats",
   "15966797423d9820": "Litar du på den här gränssnittsservern?",
+  "b98a6454af6f04d4": "Med okrypterad HTTP kan andra se din kod och trafiken vid direktuppdateringar. Använd HTTPS eller Tailscale i delade nätverk.",
+  "4a406815f8830c75": "Jämför fingeravtrycket med det som visas i serverns terminal. Fortsätt bara om de stämmer överens och du litar på nätverket.",
   "45e4a6de6b15817b": "Inga förslag",
   "65f3b974446a77d7": "Kopiera länk",
   "699e785bd8e7ccee": "Kopiera e-postadress",
   "7b82ecc522028dbb": "Kopiera bild",
   "a99041bf11de0677": "Skrivbordskonfiguration",
-  "4188ef53a7b02ef1": "Bilder"
+  "4188ef53a7b02ef1": "Bilder",
+  "c38ec1ad5100c82e": "Manuell uppdatering krävs",
+  "50423d47fe8e463f": "Den här kopian kan inte installera uppdateringar. Kör AppImage-filen direkt eller installera .deb-paketet på Ubuntu eller Debian.",
+  "9836bb67559ddebc": "Öppna nedladdningssidan",
+  "625154191ffec6cd": "G3 Code kunde inte starta"
 }

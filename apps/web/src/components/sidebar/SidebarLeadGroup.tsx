@@ -111,7 +111,10 @@ export function SidebarLeadGroup(props: {
   const ownMemberState = aggregateMemberState(lead, ownStatus);
   const ownIsFailed = ownStatus === "failed" || ownStatus === "limited";
   const ownNeedsInput =
-    ownStatus === "input" || ownStatus === "approval" || ownStatus === "request";
+    ownStatus === "input" ||
+    ownStatus === "action" ||
+    ownStatus === "approval" ||
+    ownStatus === "request";
   const ownFailedLabel =
     ownStatus === "limited"
       ? gt({ context: "thread status: usage limited" })`Limited`
@@ -121,7 +124,12 @@ export function SidebarLeadGroup(props: {
       ? gt({ context: "thread status: needs approval" })`Approval`
       : ownStatus === "request"
         ? gt({ context: "thread status: guest request" })`Request`
-        : gt`Needs input`;
+        : ownStatus === "action"
+          ? gt({
+              context:
+                "thread status: the agent waits until the user does something outside the thread",
+            })`Needs you`
+          : gt`Needs input`;
   if (hasUnsettledSubthreads) {
     if (!expanded) {
       headerCounts = {
@@ -165,6 +173,7 @@ export function SidebarLeadGroup(props: {
         headerLabelOverrides = { waiting: gt({ context: "thread status" })`Waiting` };
         break;
       case "input":
+      case "action":
       case "approval":
       case "request":
         headerCounts = { needsInput: 1 };

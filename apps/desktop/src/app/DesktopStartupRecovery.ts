@@ -1,9 +1,7 @@
-import * as NodeSqlite from "node:sqlite";
-
 import type { DesktopUpdateState } from "@t3tools/contracts";
 import { CLI_RELEASES_PAGE_URL as RELEASES_URL } from "@t3tools/shared/cliRelease";
+import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as Effect from "effect/Effect";
-import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import type * as Scope from "effect/Scope";
@@ -19,12 +17,10 @@ import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { m } from "../i18n/messages.ts";
 import * as DesktopUpdates from "../updates/DesktopUpdates.ts";
 import type { BackendStartupFailure } from "../backend/DesktopBackendManager.ts";
-import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
 import * as DesktopObservability from "./DesktopObservability.ts";
 import * as DesktopState from "./DesktopState.ts";
 
-const LAST_STARTED_VERSION_FILE = "desktop-last-started-version";
 // Buttons are plain links to this host; will-navigate cancels them and runs the action.
 const ACTION_ORIGIN = "https://startup-recovery.invalid";
 
@@ -36,20 +32,29 @@ export type StartupRecoveryOffer =
   | { readonly _tag: "Checking" }
   | { readonly _tag: "Update"; readonly version: string }
   | { readonly _tag: "Downloading"; readonly version: string; readonly percent: number | null }
-  | { readonly _tag: "Reinstall"; readonly version: string }
   | { readonly _tag: "Releases" }
   | { readonly _tag: "ManagedPolicy" };
 
-const STARTUP_RECOVERY_ACTIONS = ["update", "reinstall", "releases", "copy", "quit"] as const;
+const STARTUP_RECOVERY_ACTIONS = ["update", "releases", "copy", "quit"] as const;
 type StartupRecoveryAction = (typeof STARTUP_RECOVERY_ACTIONS)[number];
 
-/** Prefer a newer build, then the last build that started on this machine, then the releases page. */
+// Even a build that failed before readiness may have migrated the database past the last good version.
+function isRecoveryUpdate(update: DesktopUpdateState, version: string) {
+  return (
+    version !== update.notAppliedVersion &&
+    compareSemverVersions(version, update.currentVersion) > 0
+  );
+}
+
 export function resolveStartupRecoveryOffer(
   update: DesktopUpdateState,
-  lastStartedVersion: string | null,
-  managedPolicy = false,
+  kind: BackendStartupFailure["kind"],
 ): StartupRecoveryOffer {
-  if (update.status === "downloading" && update.availableVersion !== null) {
+  if (
+    update.status === "downloading" &&
+    update.availableVersion !== null &&
+    isRecoveryUpdate(update, update.availableVersion)
+  ) {
     return {
       _tag: "Downloading",
       version: update.availableVersion,
@@ -58,57 +63,15 @@ export function resolveStartupRecoveryOffer(
   }
   const updateVersion =
     update.downloadedVersion ?? (update.status === "available" ? update.availableVersion : null);
-  // A version that already failed to apply here would loop through install and relaunch.
-  if (updateVersion !== null && updateVersion !== update.notAppliedVersion) {
+  if (updateVersion !== null && isRecoveryUpdate(update, updateVersion)) {
     return { _tag: "Update", version: updateVersion };
   }
   // A newer release can know a key this one refuses; an older one or the releases page cannot help.
-  if (managedPolicy) return { _tag: "ManagedPolicy" };
+  if (kind === "managed-policy") return { _tag: "ManagedPolicy" };
   if (update.enabled && (update.status === "idle" || update.status === "checking")) {
     return { _tag: "Checking" };
   }
-  if (lastStartedVersion !== null && lastStartedVersion !== update.currentVersion) {
-    return { _tag: "Reinstall", version: lastStartedVersion };
-  }
   return { _tag: "Releases" };
-}
-
-function readReinstallMigrationHistory(databasePath: string): string | null {
-  try {
-    using database = new NodeSqlite.DatabaseSync(databasePath, { readOnly: true });
-    database.exec("BEGIN");
-    const tables = database
-      .prepare(
-        "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('effect_sql_migrations', 'g3_sql_migrations')",
-      )
-      .all()
-      .map(({ name }) => name);
-    if (!tables.includes("effect_sql_migrations")) {
-      return tables.includes("g3_sql_migrations") ? null : "";
-    }
-    const upstream = database
-      .prepare(
-        "SELECT migration_id, name FROM effect_sql_migrations WHERE migration_id >= 121 ORDER BY migration_id",
-      )
-      .all();
-    const receipts = upstream.filter(
-      (row) => row.migration_id !== 121 || row.name !== "ProjectLeadThread",
-    );
-    if (tables.includes("g3_sql_migrations")) {
-      // An older G3 build skips its 121 only while the original upstream receipt is present.
-      const hasLegacyReceipt = receipts.length < upstream.length;
-      const g3 = database
-        .prepare("SELECT migration_id, name FROM g3_sql_migrations ORDER BY migration_id")
-        .all()
-        .filter(
-          (row) => !hasLegacyReceipt || row.migration_id !== 1 || row.name !== "ProjectLeadThread",
-        );
-      if (g3.length > 0) return JSON.stringify({ upstream: receipts, g3 });
-    }
-    return receipts.length === 0 ? "" : JSON.stringify(receipts);
-  } catch {
-    return null;
-  }
 }
 
 const escapeHtml = (value: string) =>
@@ -134,24 +97,15 @@ function describeOffer(offer: StartupRecoveryOffer): { text: string; action: str
       return {
         text:
           offer.percent === null
-            ? m(
-                msg`Downloading ${{ version: offer.version }}. G3 Code restarts when the download is done.`,
-              )
+            ? m(msg`Downloading ${{ version: offer.version }}.`)
             : m(
-                msg`Downloading ${{ version: offer.version }} (${{ percent: String(Math.floor(offer.percent / 10) * 10) }}%). G3 Code restarts when the download is done.`,
+                msg`Downloading ${{ version: offer.version }} (${{ percent: String(Math.floor(offer.percent / 10) * 10) }}%).`,
               ),
         action: "",
       };
-    case "Reinstall":
-      return {
-        text: m(
-          msg`Version ${{ version: offer.version }} started correctly on this computer. Download it and install it to go back.`,
-        ),
-        action: actionLink("reinstall", m(msg`Download ${{ version: offer.version }}`), true),
-      };
     case "Releases":
       return {
-        text: m(msg("Get a different version from the releases page.")),
+        text: m(msg("Check the releases page for updates.")),
         action: actionLink("releases", m(msg("Open releases")), true),
       };
     case "ManagedPolicy":
@@ -174,6 +128,12 @@ function buildStartupRecoveryHtml(input: {
 }): string {
   const offer = describeOffer(input.offer);
   const output = input.failure.output.trim();
+  const footer =
+    input.failure.kind === "incompatible-database"
+      ? m(msg`Version ${{ version: input.appVersion }}. Logs: ${{ logDir: input.logDir }}`)
+      : m(
+          msg`Version ${{ version: input.appVersion }}. G3 Code tries again in the background. Logs: ${{ logDir: input.logDir }}`,
+        );
   const title = escapeHtml(m(msg("G3 Code could not start")));
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'"><title>${title}</title><style>
 :root{color-scheme:light dark;--bg:#fff;--fg:#111;--muted:#666;--line:#ddd;--code:#f4f4f4}
@@ -191,7 +151,7 @@ pre{flex:1;min-height:60px;margin:0;overflow:auto;background:var(--code);border:
 <p>${escapeHtml(offer.text)}</p>
 <div class="actions">${offer.action}${actionLink("copy", m(msg("Copy details")))}${actionLink("quit", m(msg({ context: "button, quits the app" })`Quit`))}</div>
 <pre>${escapeHtml(output.length > 0 ? output : m(msg("The server wrote no output.")))}</pre>
-<p class="muted">${escapeHtml(m(msg`Version ${{ version: input.appVersion }}. G3 Code tries again in the background. Logs: ${{ logDir: input.logDir }}`))}</p>
+<p class="muted">${escapeHtml(footer)}</p>
 </body></html>`;
 }
 
@@ -202,12 +162,10 @@ export const listen: Effect.Effect<
   | DesktopState.DesktopState
   | DesktopUpdates.DesktopUpdates
   | DesktopEnvironment.DesktopEnvironment
-  | DesktopBackendPool.DesktopBackendPool
   | ElectronApp.ElectronApp
   | ElectronShell.ElectronShell
   | ElectronTheme.ElectronTheme
   | ElectronWindow.ElectronWindow
-  | FileSystem.FileSystem
   | Scope.Scope
 > = Effect.gen(function* () {
   const { primaryBackendStartup, quitting } = yield* DesktopState.DesktopState;
@@ -217,33 +175,9 @@ export const listen: Effect.Effect<
   const electronShell = yield* ElectronShell.ElectronShell;
   const electronTheme = yield* ElectronTheme.ElectronTheme;
   const electronWindow = yield* ElectronWindow.ElectronWindow;
-  const fileSystem = yield* FileSystem.FileSystem;
-  const backends = yield* DesktopBackendPool.DesktopBackendPool;
   const runFork = Effect.runForkWith(yield* Effect.context<never>());
 
-  const lastStartedVersionPath = environment.path.join(
-    environment.stateDir,
-    LAST_STARTED_VERSION_FILE,
-  );
-  const lastStarted = yield* fileSystem.readFileString(lastStartedVersionPath).pipe(
-    Effect.map((text) => text.trim()),
-    Effect.orElseSucceed(() => ""),
-  );
-  const [lastStartedVersion = "", lastStartedHistory = ""] = lastStarted.split("\n", 2);
-  const databasePath = environment.path.join(environment.stateDir, "statev2.sqlite");
-  const readMigrationHistory = Effect.gen(function* () {
-    if (environment.platform === "win32") {
-      const primary = yield* backends.primary;
-      const config = yield* primary.currentConfig;
-      // The Windows database cannot establish whether the WSL database can be downgraded.
-      if (Option.isNone(config) || config.value.executablePath === "wsl.exe") return null;
-    }
-    const exists = yield* fileSystem.exists(databasePath).pipe(Effect.orElseSucceed(() => true));
-    return exists ? yield* Effect.sync(() => readReinstallMigrationHistory(databasePath)) : "";
-  });
-
   const windowRef = yield* Ref.make(Option.none<Electron.BrowserWindow>());
-  // The failure that opened the window; later restarts do not reload its details.
   const failureRef = yield* Ref.make(Option.none<BackendStartupFailure>());
   const renderedHtmlRef = yield* Ref.make("");
   const checkedRef = yield* Ref.make(false);
@@ -251,21 +185,11 @@ export const listen: Effect.Effect<
   const { latest, changes: updateChanges } = yield* updates.subscribe;
   const updateStateRef = yield* Ref.make(latest);
 
-  const offer = Effect.gen(function* () {
-    const state = yield* Ref.get(updateStateRef);
-    const failure = yield* Ref.get(failureRef);
-    const candidate = resolveStartupRecoveryOffer(
-      state,
-      lastStartedVersion || null,
-      Option.exists(failure, ({ managedPolicy }) => managedPolicy),
-    );
-    if (candidate._tag !== "Reinstall") return candidate;
-
-    const history = yield* readMigrationHistory;
-    return history === "" || history === lastStartedHistory
-      ? candidate
-      : ({ _tag: "Releases" } as const);
-  });
+  const offer = Effect.all([Ref.get(updateStateRef), Ref.get(failureRef)]).pipe(
+    Effect.map(([state, failure]) =>
+      resolveStartupRecoveryOffer(state, Option.isSome(failure) ? failure.value.kind : "generic"),
+    ),
+  );
 
   const render = Effect.gen(function* () {
     const window = yield* Ref.get(windowRef);
@@ -289,22 +213,18 @@ export const listen: Effect.Effect<
     switch (action) {
       case "update": {
         if (current._tag !== "Update") return;
-        let { downloadedVersion } = yield* updates.getState;
-        if (downloadedVersion === null) {
+        let state = yield* updates.getState;
+        if (state.downloadedVersion === null) {
           // The download re-checks first, so it can fetch a newer build than the one offered.
           const download = yield* updates.download;
           if (!download.completed) return;
-          downloadedVersion = download.state.downloadedVersion;
+          state = download.state;
         }
-        if (downloadedVersion === null) return;
-        yield* updates.installPrepared(downloadedVersion);
+        if (state.downloadedVersion !== null && isRecoveryUpdate(state, state.downloadedVersion)) {
+          yield* updates.installPrepared(state.downloadedVersion);
+        }
         return;
       }
-      case "reinstall":
-        if (current._tag === "Reinstall") {
-          yield* electronShell.openExternal(`${RELEASES_URL}/tag/v${current.version}`);
-        }
-        return;
       case "releases":
         yield* electronShell.openExternal(RELEASES_URL);
         return;
@@ -329,6 +249,10 @@ export const listen: Effect.Effect<
       const main = yield* electronWindow.main;
       if (
         backendHasStarted &&
+        !Option.exists(
+          yield* Ref.get(failureRef),
+          (failure) => failure.kind === "incompatible-database",
+        ) &&
         Option.isSome(main) &&
         !main.value.isDestroyed() &&
         main.value.isVisible()
@@ -336,6 +260,7 @@ export const listen: Effect.Effect<
         return;
       const existing = yield* Ref.get(windowRef);
       if (Option.isSome(existing) && !existing.value.isDestroyed()) {
+        yield* render;
         yield* electronWindow.reveal(existing.value);
         return;
       }
@@ -400,17 +325,6 @@ export const listen: Effect.Effect<
     },
   );
 
-  const rememberStartedVersion = Effect.gen(function* () {
-    const history = yield* readMigrationHistory;
-    // Older builds read this file as a version string. Add history only past their schema boundary.
-    const started = history ? `${environment.appVersion}\n${history}` : environment.appVersion;
-    if (started !== lastStarted) yield* fileSystem.writeFileString(lastStartedVersionPath, started);
-  }).pipe(
-    Effect.catch((error) =>
-      logWarning("could not record the started version", { errorTag: error._tag }),
-    ),
-  );
-
   yield* updateChanges.pipe(
     Stream.runForEach((state) => Ref.set(updateStateRef, state).pipe(Effect.andThen(render))),
     Effect.forkScoped,
@@ -423,11 +337,16 @@ export const listen: Effect.Effect<
           backendHasStarted = true;
           yield* Ref.set(failureRef, Option.none());
           yield* closeWhenMainReady;
-          yield* rememberStartedVersion;
           return;
         }
         if (startup._tag !== "Failing") return;
-        if (Option.isSome(yield* Ref.get(failureRef))) return;
+        // Keep the first crash details, but replace them if a retry found a specific refusal.
+        const previous = yield* Ref.get(failureRef);
+        if (
+          Option.isSome(previous) &&
+          (startup.kind === "generic" || previous.value.kind === startup.kind)
+        )
+          return;
         const { _tag, ...failure } = startup;
         yield* Ref.set(failureRef, Option.some(failure));
         // The backend manager already logs each failure's reason.

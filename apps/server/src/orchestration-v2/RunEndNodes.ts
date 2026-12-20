@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type * as SqlClient from "effect/sql/SqlClient";
+import type * as Statement from "effect/sql/Statement";
 
 import * as ProjectionStore from "./ProjectionStore.ts";
 
@@ -29,21 +30,44 @@ const IdListJson = Schema.fromJsonString(Schema.Array(Schema.String));
 const encodeIdList = Schema.encodeSync(IdListJson);
 const decodeIdList = Schema.decodeEffect(IdListJson);
 
-/**
- * Drops provider or server updates that would make an ended node of an ended run live again.
- * Subagent nodes pass: a follow-up legitimately reopens a delegated or native subagent.
- */
+/** Subagent nodes pass: a follow-up legitimately reopens a delegated or native subagent. */
+const canReviveNode = (event: OrchestrationV2DomainEvent) =>
+  event.type === "node.updated" &&
+  event.payload.kind !== "subagent" &&
+  isLive(event.payload.status);
+
+/** Whether a turn item reports the end of work that can outlive its run. */
+export const endsOutlivingWork = (event: OrchestrationV2DomainEvent) =>
+  event.type === "turn-item.updated" &&
+  event.payload.nodeId !== null &&
+  (OUTLIVING_ITEM_TYPES as ReadonlyArray<string>).includes(event.payload.type) &&
+  isEnded(event.payload.status);
+
+/** The `withoutRevivedNodes` check as a condition for an event stored by one statement. */
+export const revivesEndedNode = (
+  sql: SqlClient.SqlClient,
+  event: OrchestrationV2DomainEvent,
+): Statement.Fragment | undefined =>
+  event.type === "node.updated" && canReviveNode(event)
+    ? sql`EXISTS (
+        SELECT 1
+        FROM orchestration_v2_projection_nodes node
+        JOIN orchestration_v2_projection_runs run
+          ON run.run_id = node.run_id AND run.thread_id = node.thread_id
+        WHERE node.node_id = ${event.payload.id}
+          AND node.status IN ${sql.in(ENDED_STATUSES)}
+          AND run.status IN ${sql.in(ENDED_STATUSES)}
+      )`
+    : undefined;
+
+/** Drops provider or server updates that would make an ended node of an ended run live again. */
 // Runs inside every event write, whose span already traces it.
 export const withoutRevivedNodes = Effect.fnUntraced(function* (
   sql: SqlClient.SqlClient,
   events: ReadonlyArray<OrchestrationV2DomainEvent>,
 ) {
   const liveNodeIds = events.flatMap((event) =>
-    event.type === "node.updated" &&
-    event.payload.kind !== "subagent" &&
-    isLive(event.payload.status)
-      ? [event.payload.id]
-      : [],
+    event.type === "node.updated" && canReviveNode(event) ? [event.payload.id] : [],
   );
   if (liveNodeIds.length === 0) return events;
   const stored = yield* sql<{
@@ -105,8 +129,7 @@ export const nodeEndings = Effect.fnUntraced(function* (
     } else if (
       event.type === "turn-item.updated" &&
       event.payload.nodeId !== null &&
-      (OUTLIVING_ITEM_TYPES as ReadonlyArray<string>).includes(event.payload.type) &&
-      isEnded(event.payload.status)
+      endsOutlivingWork(event)
     ) {
       byNode.set(event.payload.nodeId, event);
     }

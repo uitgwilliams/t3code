@@ -9,7 +9,7 @@ import {
   OpenCodeTrialSandboxMode,
   type ModelSelection,
 } from "@t3tools/contracts";
-import type { ProviderAdapterV2RuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderAdapterRuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
@@ -111,7 +111,7 @@ const protectedTrialGlobs = [
 
 export function permissionRules(
   mode: OpenCodeTrialSandboxMode,
-  policy: Pick<ProviderAdapterV2RuntimePolicy, "runtimeMode" | "interactionMode">,
+  policy: Pick<ProviderAdapterRuntimePolicy, "runtimeMode" | "interactionMode">,
 ): ReadonlyArray<Permission.Rule> {
   const writable = mode === "opencode-trial-rw-sandbox" && policy.interactionMode !== "plan";
   const shell = writable && policy.runtimeMode === "full-access";

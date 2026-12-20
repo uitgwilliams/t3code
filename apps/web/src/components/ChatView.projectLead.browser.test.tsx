@@ -1612,9 +1612,8 @@ it("keeps only the composer stop button on a running PM-run worker thread", asyn
   await vi.waitFor(() =>
     expect(dispatchedCommands()).toContainEqual(
       expect.objectContaining({
-        type: "run.interrupt",
+        type: "thread.stop",
         threadId: worker.id,
-        runId: worker.runs[0]!.id,
       }),
     ),
   );
@@ -1686,7 +1685,7 @@ it.each(["expanded", "collapsed"] as const)(
           }),
         ),
       );
-      expect(dispatchedCommands().some((command) => command.type === "run.interrupt")).toBe(false);
+      expect(dispatchedCommands().some((command) => command.type === "thread.stop")).toBe(false);
       expectedDispatchesBeforeStop = 1;
       expectedDraftAfterStop = "Keep draft across stop";
       await act(() =>
@@ -1704,9 +1703,8 @@ it.each(["expanded", "collapsed"] as const)(
     await vi.waitFor(() =>
       expect(dispatchedCommands()).toContainEqual(
         expect.objectContaining({
-          type: "run.interrupt",
+          type: "thread.stop",
           threadId: worker.id,
-          runId: worker.runs[0]!.id,
         }),
       ),
     );
@@ -1781,9 +1779,9 @@ it("keeps a pending collapsed stop disabled when dictation opens the footer befo
     await expect.element(collapsedStop).toBeVisible();
     await collapsedStop.click();
     await vi.waitFor(() =>
-      expect(
-        dispatchedCommands().filter((command) => command.type === "run.interrupt"),
-      ).toHaveLength(1),
+      expect(dispatchedCommands().filter((command) => command.type === "thread.stop")).toHaveLength(
+        1,
+      ),
     );
     await expect
       .element(page.getByRole("button", { name: "Stopping", exact: true }))
@@ -1799,7 +1797,7 @@ it("keeps a pending collapsed stop disabled when dictation opens the footer befo
     expect(page.getByRole("button", { name: "Stop generation" }).query()).toBeNull();
     expect(footerStopping.elements()).toHaveLength(1);
     expect(footerStopping.element().closest('[data-chat-composer-footer="true"]')).not.toBeNull();
-    expect(dispatchedCommands().filter((command) => command.type === "run.interrupt")).toHaveLength(
+    expect(dispatchedCommands().filter((command) => command.type === "thread.stop")).toHaveLength(
       1,
     );
 
@@ -1847,8 +1845,8 @@ it("can interrupt a locked worker from its narrow pending answer controls", asyn
   await expect.element(stop).toBeInViewport();
   await stop.click();
   await vi.waitFor(() =>
-    expect(dispatchedCommands().filter((command) => command.type === "run.interrupt")).toEqual([
-      expect.objectContaining({ threadId: worker.id, runId: worker.runs[0]!.id }),
+    expect(dispatchedCommands().filter((command) => command.type === "thread.stop")).toEqual([
+      expect.objectContaining({ threadId: worker.id }),
     ]),
   );
   const stopping = page.getByRole("button", { name: "Stopping" });
