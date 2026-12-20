@@ -1,6 +1,7 @@
 import {
   EnvironmentId,
   ProjectId,
+  RunId,
   ThreadId,
   OperationsStreamEvent,
   OperationsSummary,
@@ -836,4 +837,445 @@ it.effect("uses the newest PR snapshot across projects in focused and unfiltered
       }
     }
   }).pipe(Effect.provide(fixture())),
+);
+
+it.effect(
+  "returns null for claim-dependent totals whenever a needed board has no usable data while preserving rows, stale boards, not_configured and Workers counts",
+  () =>
+    Effect.gen(function* () {
+      const ids = Array.from({ length: 65 }, (_, i) =>
+        ProjectId.make(`proj-${String(i + 1).padStart(2, "0")}`),
+      );
+      const firstId = ids[0]!;
+      const lastId = ids[64]!;
+      const unregId = ProjectId.make("proj-unreg");
+      const now = "2026-12-19T12:00:00.000Z";
+      let mode: "registered" | "failure" | "not_configured" = "registered";
+      let registeredCount = 65;
+      let staleFirst = false;
+      let unavailableFirst = false;
+
+      const makeBoard = (projectId: ProjectId) => ({
+        active: true as const,
+        projectId,
+        coverage: "covered" as const,
+        skippedTasks: 0,
+        skippedStale: 0,
+        claims: [],
+        stale: [],
+        leadDisagreement: null,
+        scheduleHolderMissing: false,
+        rotateLead: { rotate: false },
+      });
+
+      const host: Sources.OperationsSources["Service"] = {
+        projects: () =>
+          Effect.sync(() =>
+            mode === "not_configured"
+              ? ({ kind: "not_configured" } as const)
+              : mode === "failure"
+                ? ({ kind: "failure", code: "invalid_registry" } as const)
+                : ({
+                    kind: "registered" as const,
+                    projects: new Map(
+                      ids
+                        .slice(0, registeredCount)
+                        .map((id) => [id, { projectId: id, shortName: id }]),
+                    ),
+                    members: new Map(),
+                  } as const),
+          ),
+        observeBoard: (_envId, projectId) =>
+          Effect.sync(() =>
+            unavailableFirst && projectId === firstId
+              ? ({
+                  kind: "unavailable",
+                  lastSuccessAt: null,
+                  lastAttemptAt: now,
+                  consecutiveFailures: 1,
+                  code: "timeout",
+                } as const)
+              : staleFirst && projectId === firstId
+                ? ({
+                    kind: "stale",
+                    board: makeBoard(projectId),
+                    lastSuccessAt: now,
+                    lastAttemptAt: now,
+                    consecutiveFailures: 1,
+                    code: "timeout",
+                  } as const)
+                : ({
+                    kind: "current",
+                    board: makeBoard(projectId),
+                    lastSuccessAt: now,
+                    lastAttemptAt: now,
+                    consecutiveFailures: 0,
+                  } as const),
+          ),
+        readBoard: () => Effect.succeed({ kind: "not_configured" } as const),
+      };
+
+      yield* Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(now));
+        const sql = yield* setup();
+        yield* sql`INSERT INTO projection_projects (project_id, title)
+          VALUES (${firstId}, 'P01'), (${lastId}, 'P65'), (${unregId}, 'Unreg')`;
+        for (const [tid, pid] of [
+          ["t-first", firstId],
+          ["t-last", lastId],
+          ["t-unreg", unregId],
+        ] as const) {
+          yield* sql`INSERT INTO orchestration_v2_projection_threads
+            (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+            VALUES (${tid}, ${pid}, ${tid}, 'codex', 'local', 'default', ${now}, ${now}, '{}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_runs
+            (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+            VALUES (${`r-${tid}`}, ${tid}, 1, 'codex', 'running', ${now}, NULL, '{}')`;
+          yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
+            (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
+            VALUES (${`q-${tid}`}, ${tid}, 'n-1', 'user_input', 'pending', ${now}, '{"responseCapability":{"type":"live"}}')`;
+        }
+        const operations = yield* Operations.OperationsService;
+
+        // 1. 65 boards focused on the 65th (past cap, unread): claim-dependent totals null, rows & Workers & decisions kept.
+        const s65 = yield* operations.getSummary({ projectId: lastId });
+        expect(s65.rollup).toMatchObject({
+          progress: null,
+          linkedOpenPrCount: null,
+          linkedPrChecksSummary: null,
+          openDecisionCount: 1,
+          deliveryIssueCount: 0,
+        });
+        expect(s65.fieldCoverage).toMatchObject({ progress: "partial", linkedPrs: "partial" });
+        const k65 = yield* operations.getView({ projectId: lastId, view: "kanban" });
+        expect(k65._tag).toBe("kanban");
+        if (k65._tag === "kanban") {
+          expect(k65.columns.blocked.totalCount).toBeNull();
+          expect(k65.columns.blocked.truncated).toBe(true);
+          expect(k65.columns.blocked.items.length).toBe(1);
+          expect(k65.columns.running.totalCount).toBeNull();
+          expect(k65.columns.running.truncated).toBe(true);
+        }
+        const b65 = yield* operations.getView({ projectId: lastId, view: "blockers" });
+        expect(b65).toMatchObject({ _tag: "blockers", totalCount: null, truncated: true });
+        if (b65._tag === "blockers") expect(b65.items.length).toBe(1);
+        const w65 = yield* operations.getView({ projectId: lastId, view: "workers" });
+        expect(w65).toMatchObject({ _tag: "workers", totalCount: 1, truncated: false });
+
+        // 2. 65 boards focused on a read board (1st): work totals are null because the 65th board is past the cap,
+        //    while own-board PR totals and decisions stay exact.
+        const s1 = yield* operations.getSummary({ projectId: firstId });
+        expect(s1.rollup).toMatchObject({
+          progress: null,
+          linkedOpenPrCount: 0,
+          linkedPrChecksSummary: { passing: 0, failing: 0, pending: 0, unknown: 0 },
+          openDecisionCount: 1,
+        });
+        expect(s1.fieldCoverage).toMatchObject({ progress: "partial", linkedPrs: "linked_only" });
+        const k1 = yield* operations.getView({ projectId: firstId, view: "kanban" });
+        expect(k1).toMatchObject({
+          _tag: "kanban",
+          columns: {
+            blocked: { totalCount: null, truncated: true },
+            running: { totalCount: null, truncated: true },
+          },
+        });
+        const b1 = yield* operations.getView({ projectId: firstId, view: "blockers" });
+        expect(b1).toMatchObject({ _tag: "blockers", totalCount: null, truncated: true });
+
+        // 3. 65 boards unfiltered: rollup, Kanban/Blockers, and all per-project progress are null;
+        //    per-project PR counts keep own-board coverage (row 1 & unreg exact, row 65 null).
+        const sAll = yield* operations.getSummary({});
+        expect(sAll.rollup).toMatchObject({
+          progress: null,
+          linkedOpenPrCount: null,
+          linkedPrChecksSummary: null,
+          openDecisionCount: 3,
+        });
+        expect(sAll.projects.find((p) => p.projectId === firstId)).toMatchObject({
+          progress: null,
+          linkedOpenPrCount: 0,
+        });
+        expect(sAll.projects.find((p) => p.projectId === lastId)).toMatchObject({
+          progress: null,
+          linkedOpenPrCount: null,
+          linkedPrChecksSummary: null,
+          openDecisionCount: 1,
+        });
+        expect(sAll.projects.find((p) => p.projectId === unregId)).toMatchObject({
+          progress: null,
+          linkedOpenPrCount: 0,
+        });
+        const kAll = yield* operations.getView({ view: "kanban" });
+        if (kAll._tag === "kanban") {
+          expect(kAll.columns.blocked.totalCount).toBeNull();
+          expect(kAll.columns.blocked.truncated).toBe(true);
+          expect(kAll.columns.blocked.items.length).toBe(3);
+        }
+        const bAll = yield* operations.getView({ view: "blockers" });
+        expect(bAll).toMatchObject({ _tag: "blockers", totalCount: null, truncated: true });
+
+        // 4. Within the 64-board cap, a stale board still counts (last-known numbers stay exact).
+        registeredCount = 64;
+        staleFirst = true;
+        const s1Stale = yield* operations.getSummary({ projectId: firstId });
+        expect(s1Stale.rollup).toMatchObject({
+          progress: { blocked: 1 },
+          linkedOpenPrCount: 0,
+        });
+        const k1Stale = yield* operations.getView({ projectId: firstId, view: "kanban" });
+        expect(k1Stale).toMatchObject({
+          _tag: "kanban",
+          columns: { blocked: { totalCount: 1, truncated: false } },
+        });
+        const b1Stale = yield* operations.getView({ projectId: firstId, view: "blockers" });
+        expect(b1Stale).toMatchObject({ _tag: "blockers", totalCount: 1, truncated: false });
+        staleFirst = false;
+
+        // 4b. Unavailable board without older copy: claim-dependent totals null.
+        unavailableFirst = true;
+        const s1Unavail = yield* operations.getSummary({ projectId: firstId });
+        expect(s1Unavail.rollup).toMatchObject({
+          progress: null,
+          linkedOpenPrCount: null,
+          linkedPrChecksSummary: null,
+          openDecisionCount: 1,
+        });
+        const k1Unavail = yield* operations.getView({ projectId: firstId, view: "kanban" });
+        expect(k1Unavail).toMatchObject({
+          _tag: "kanban",
+          columns: { blocked: { totalCount: null, truncated: true } },
+        });
+        unavailableFirst = false;
+
+        // 5. Registry failure: every claim-dependent number is null (focused & unfiltered), Workers & decisions stay.
+        mode = "failure";
+        const sFail = yield* operations.getSummary({ projectId: firstId });
+        expect(sFail.rollup).toMatchObject({
+          progress: null,
+          linkedOpenPrCount: null,
+          linkedPrChecksSummary: null,
+          openDecisionCount: 1,
+          deliveryIssueCount: 0,
+        });
+        expect(sFail.fieldCoverage).toMatchObject({
+          progress: "partial",
+          linkedPrs: "partial",
+          rolesAndMembers: "unavailable",
+        });
+        const kFail = yield* operations.getView({ projectId: firstId, view: "kanban" });
+        expect(kFail).toMatchObject({
+          _tag: "kanban",
+          columns: { blocked: { totalCount: null, truncated: true } },
+        });
+        const bFail = yield* operations.getView({ projectId: firstId, view: "blockers" });
+        expect(bFail).toMatchObject({ _tag: "blockers", totalCount: null, truncated: true });
+        const wFail = yield* operations.getView({ projectId: firstId, view: "workers" });
+        expect(wFail).toMatchObject({ _tag: "workers", totalCount: 1, truncated: false });
+
+        // 6. not_configured: no board needed, numbers stay.
+        mode = "not_configured";
+        const sOff = yield* operations.getSummary({});
+        expect(sOff.rollup).toMatchObject({
+          progress: { blocked: 3 },
+          linkedOpenPrCount: 0,
+          openDecisionCount: 3,
+        });
+        const kOff = yield* operations.getView({ view: "kanban" });
+        expect(kOff).toMatchObject({
+          _tag: "kanban",
+          columns: { blocked: { totalCount: 3, truncated: false } },
+        });
+      }).pipe(Effect.provide(fixture(Layer.succeed(Sources.OperationsSources, host))));
+    }),
+);
+
+it.effect(
+  "keeps focused work totals null while another registered project's board is unread and turns exact once a cross-project binding claim arrives",
+  () =>
+    Effect.gen(function* () {
+      const projA = ProjectId.make("proj-focus-a");
+      const projB = ProjectId.make("proj-foreign-b");
+      const now = "2026-12-19T12:00:00.000Z";
+      let foreignArrived = false;
+
+      const host: Sources.OperationsSources["Service"] = {
+        projects: () =>
+          Effect.succeed({
+            kind: "registered" as const,
+            projects: new Map([
+              [projA, { projectId: projA, shortName: "A" }],
+              [projB, { projectId: projB, shortName: "B" }],
+            ]),
+            members: new Map(),
+          }),
+        observeBoard: (envId, projectId) =>
+          Effect.sync(() => {
+            if (projectId === projA) {
+              return {
+                kind: "current" as const,
+                board: {
+                  active: true as const,
+                  coverage: "covered" as const,
+                  skippedTasks: 0,
+                  skippedStale: 0,
+                  claims: [],
+                  stale: [],
+                  leadDisagreement: null,
+                  scheduleHolderMissing: false,
+                  rotateLead: { rotate: false },
+                },
+                lastSuccessAt: now,
+                lastAttemptAt: now,
+                consecutiveFailures: 0,
+              };
+            }
+            if (!foreignArrived) return null;
+            return {
+              kind: "current" as const,
+              board: {
+                active: true as const,
+                coverage: "covered" as const,
+                skippedTasks: 0,
+                skippedStale: 0,
+                claims: [
+                  {
+                    environmentId: envId,
+                    owningProjectId: projB,
+                    taskId: "task-b",
+                    pickId: "pick-b",
+                    status: "running",
+                    repo: "uitgwilliams/t3code",
+                    branch: "fix/b",
+                    model: null,
+                    effort: null,
+                    pr: null,
+                    createdAt: now,
+                    updatedAt: now,
+                    workerThreadId: ThreadId.make("t-blocked-a"),
+                    runId: RunId.make("r-blocked-a"),
+                  },
+                ],
+                stale: [],
+                leadDisagreement: null,
+                scheduleHolderMissing: false,
+                rotateLead: { rotate: false },
+              },
+              lastSuccessAt: now,
+              lastAttemptAt: now,
+              consecutiveFailures: 0,
+            };
+          }),
+        readBoard: () => Effect.succeed({ kind: "not_configured" } as const),
+      };
+
+      yield* Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse(now));
+        const sql = yield* setup();
+        yield* sql`INSERT INTO projection_projects (project_id, title)
+          VALUES (${projA}, 'A'), (${projB}, 'B')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES ('t-blocked-a', ${projA}, 'Blocked A worker', 'codex', 'local', 'default', ${now}, ${now}, '{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES ('r-blocked-a', 't-blocked-a', 1, 'codex', 'running', ${now}, NULL, '{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
+          (runtime_request_id, thread_id, node_id, kind, status, created_at, payload_json)
+          VALUES ('q-blocked-a', 't-blocked-a', 'n-1', 'user_input', 'pending', ${now}, '{"responseCapability":{"type":"live"}}')`;
+        const operations = yield* Operations.OperationsService;
+
+        // Before projB's board arrives: focused work totals and per-project progress are null,
+        // while own-board PR totals and visible rows remain intact.
+        const beforeSummary = yield* operations.getSummary({ projectId: projA });
+        expect(beforeSummary.rollup).toMatchObject({
+          progress: null,
+          linkedOpenPrCount: 0,
+          linkedPrChecksSummary: { passing: 0, failing: 0, pending: 0, unknown: 0 },
+          openDecisionCount: 1,
+          deliveryIssueCount: 0,
+        });
+        expect(beforeSummary.fieldCoverage).toMatchObject({
+          progress: "partial",
+          linkedPrs: "linked_only",
+        });
+        expect(beforeSummary.projects.find((p) => p.projectId === projA)).toMatchObject({
+          progress: null,
+          linkedOpenPrCount: 0,
+        });
+
+        const beforeOverview = yield* operations.getSummary({});
+        expect(beforeOverview.projects.find((p) => p.projectId === projA)).toMatchObject({
+          progress: null,
+          linkedOpenPrCount: 0,
+        });
+        expect(beforeOverview.projects.find((p) => p.projectId === projB)).toMatchObject({
+          progress: null,
+          linkedOpenPrCount: null,
+        });
+
+        const beforeKanban = yield* operations.getView({ projectId: projA, view: "kanban" });
+        expect(beforeKanban._tag).toBe("kanban");
+        if (beforeKanban._tag === "kanban") {
+          expect(beforeKanban.columns.blocked.totalCount).toBeNull();
+          expect(beforeKanban.columns.blocked.truncated).toBe(true);
+          expect(beforeKanban.columns.blocked.items).toHaveLength(1);
+          expect(beforeKanban.columns.running.totalCount).toBeNull();
+          expect(beforeKanban.columns.running.truncated).toBe(true);
+        }
+
+        const beforeBlockers = yield* operations.getView({ projectId: projA, view: "blockers" });
+        expect(beforeBlockers).toMatchObject({
+          _tag: "blockers",
+          totalCount: null,
+          truncated: true,
+        });
+        if (beforeBlockers._tag === "blockers") expect(beforeBlockers.items).toHaveLength(1);
+
+        // Once projB's board arrives with a claim bound to projA's blocked worker thread,
+        // projA's blocked count drops to 0 and all focused/per-project totals become exact.
+        foreignArrived = true;
+        const afterSummary = yield* operations.getSummary({ projectId: projA });
+        expect(afterSummary.rollup).toMatchObject({
+          progress: { pending: 0, running: 0, reviewing: 0, blocked: 0, doneInWindow: 0 },
+          linkedOpenPrCount: 0,
+          linkedPrChecksSummary: { passing: 0, failing: 0, pending: 0, unknown: 0 },
+          openDecisionCount: 1,
+          deliveryIssueCount: 0,
+        });
+        expect(afterSummary.fieldCoverage).toMatchObject({
+          progress: "covered",
+          linkedPrs: "linked_only",
+        });
+        expect(afterSummary.projects.find((p) => p.projectId === projA)).toMatchObject({
+          progress: { pending: 0, running: 0, reviewing: 0, blocked: 0, doneInWindow: 0 },
+          linkedOpenPrCount: 0,
+        });
+
+        const afterOverview = yield* operations.getSummary({});
+        expect(afterOverview.projects.find((p) => p.projectId === projA)).toMatchObject({
+          progress: { pending: 0, running: 0, reviewing: 0, blocked: 0, doneInWindow: 0 },
+        });
+        expect(afterOverview.projects.find((p) => p.projectId === projB)).toMatchObject({
+          progress: { pending: 0, running: 0, reviewing: 0, blocked: 1, doneInWindow: 0 },
+        });
+
+        const afterKanban = yield* operations.getView({ projectId: projA, view: "kanban" });
+        expect(afterKanban).toMatchObject({
+          _tag: "kanban",
+          columns: {
+            blocked: { totalCount: 0, truncated: false, items: [] },
+            running: { totalCount: 0, truncated: false, items: [] },
+          },
+        });
+
+        const afterBlockers = yield* operations.getView({ projectId: projA, view: "blockers" });
+        expect(afterBlockers).toMatchObject({
+          _tag: "blockers",
+          totalCount: 0,
+          truncated: false,
+          items: [],
+        });
+      }).pipe(Effect.provide(fixture(Layer.succeed(Sources.OperationsSources, host))));
+    }),
 );
