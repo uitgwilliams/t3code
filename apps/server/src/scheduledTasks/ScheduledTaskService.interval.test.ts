@@ -503,6 +503,21 @@ it.effect.each([false, true])(
           .runNow({ id: task.id, consumeSchedule: true })
           .pipe(Effect.flip);
         expect(missing.message).toContain("expectedNextRunAt");
+        for (const consumeSchedule of [undefined, false]) {
+          const unexpected = yield* service
+            .runNow({ id: task.id, consumeSchedule, expectedNextRunAt })
+            .pipe(Effect.flip);
+          expect(unexpected).toMatchObject({
+            _tag: "ScheduledTaskError",
+            message: "Set consumeSchedule to true when passing expectedNextRunAt.",
+          });
+        }
+        expect(yield* Ref.get(launches)).toEqual([]);
+        expect(yield* service.find(task.id)).toMatchObject({
+          nextRunAt: expectedNextRunAt,
+          lastRunStatus: "never",
+          runCount: 0,
+        });
         yield* service.setEnabled({ id: task.id, enabled: false });
         const paused = yield* service.runNow(claim).pipe(Effect.flip);
         expect(paused.message).toContain("enabled one-time schedule");
@@ -659,7 +674,6 @@ it.effect("keeps the one-time slot when consumeSchedule is explicitly false", ()
     const early = yield* service.runNow({
       id: task.id,
       consumeSchedule: false,
-      expectedNextRunAt: "stale-and-ignored",
     });
     expect(early.task.nextRunAt).toBe(expectedNextRunAt);
   }).pipe(Effect.provide(slowLaunchLayer), Effect.provideService(ServerActivation, Effect.never)),

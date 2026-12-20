@@ -4791,8 +4791,12 @@ export const layer = Layer.effect(
     const runNow: ScheduledTaskService["Service"]["runNow"] = Effect.fn(
       "ScheduledTaskService.runNow",
     )(function* (input: ScheduledTaskRunNowInput) {
+      if (input.expectedNextRunAt !== undefined && input.consumeSchedule !== true)
+        return yield* taskError("Set consumeSchedule to true when passing expectedNextRunAt.", {
+          taskId: input.id,
+        });
       const task = yield* loadTask(input.id);
-      const consumeNextRunAt = input.consumeSchedule === true ? input.expectedNextRunAt : undefined;
+      const consumeNextRunAt = input.expectedNextRunAt;
       if (input.consumeSchedule === true && consumeNextRunAt === undefined)
         return yield* taskError("Pass expectedNextRunAt to consume a one-time schedule.", {
           taskId: input.id,
