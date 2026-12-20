@@ -74,6 +74,66 @@ const openCode2Runtime = {
 
 const noHttp = HttpClient.make(() => Effect.die("A local binary must not be probed over HTTP"));
 
+function isolateTrialProcessEnv(
+  updates: Readonly<Record<string, string | undefined>>,
+): ReadonlyMap<string, string | undefined> {
+  const keys = new Set<string>([
+    ...Object.keys(updates),
+    ...Object.keys(process.env).filter(
+      (key) => key.toUpperCase() === OPENCODE_TRIAL_GO_API_KEY || key.startsWith("OPENCODE_"),
+    ),
+  ]);
+  const saved = new Map<string, string | undefined>();
+  for (const key of keys) {
+    saved.set(key, process.env[key]);
+    const next = updates[key];
+    if (next === undefined) delete process.env[key];
+    else process.env[key] = next;
+  }
+  return saved;
+}
+
+function restoreTrialProcessEnv(saved: ReadonlyMap<string, string | undefined>): void {
+  for (const [key, value] of saved) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+}
+
+const withIsolatedTrialHostEnv = Effect.fn("driverTest.withIsolatedTrialHostEnv")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const home = yield* fs.makeTempDirectoryScoped({ prefix: "opencode-trial-refusal-" });
+  const xdgData = NodePath.join(home, ".local", "share");
+  const xdgConfig = NodePath.join(home, ".config");
+  const xdgState = NodePath.join(home, ".local", "state");
+  const xdgCache = NodePath.join(home, ".cache");
+  yield* fs.makeDirectory(NodePath.join(xdgData, "opencode"), { recursive: true });
+  yield* fs.writeFileString(
+    NodePath.join(xdgData, "opencode", "auth.json"),
+    JSON.stringify({ "opencode-go": { type: "api", key: "local-host-ordinary-fixture" } }),
+  );
+  yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      isolateTrialProcessEnv({
+        HOME: home,
+        USERPROFILE: home,
+        XDG_DATA_HOME: xdgData,
+        XDG_CONFIG_HOME: xdgConfig,
+        XDG_STATE_HOME: xdgState,
+        XDG_CACHE_HOME: xdgCache,
+        OPENCODE_AUTH_CONTENT: undefined,
+        OPENCODE_API_KEY: undefined,
+        OPENCODE_DB: ":memory:",
+        OPENCODE_CONFIG_DIR: undefined,
+        OPENCODE_CONFIG_CONTENT: undefined,
+        [OPENCODE_TRIAL_GO_API_KEY]: undefined,
+      }),
+    ),
+    (saved) => Effect.sync(() => restoreTrialProcessEnv(saved)),
+  );
+  return { home, xdgData, xdgConfig, xdgState };
+});
+
 it.effect.each([
   {
     name: "an external server is configured",
@@ -81,6 +141,7 @@ it.effect.each([
     reason: "require a locally owned OpenCode 2 server",
     data: null,
     loggedReason: null,
+    trialKeyEnv: " ",
   },
   {
     name: "the config is unavailable",
@@ -88,6 +149,7 @@ it.effect.each([
     reason: "Router config does not admit this OpenCode trial model",
     data: null,
     loggedReason: "config-unavailable",
+    trialKeyEnv: " ",
   },
   {
     name: "the config is invalid",
@@ -95,6 +157,7 @@ it.effect.each([
     reason: "Router config does not admit this OpenCode trial model",
     data: { unexpected: "private-fixture" },
     loggedReason: "invalid-config",
+    trialKeyEnv: " ",
   },
   {
     name: "only the ordinary OpenCode Go credential is available",
@@ -129,11 +192,13 @@ it.effect.each([
       },
     },
     loggedReason: null,
+    trialKeyEnv: undefined,
   },
 ])(
   "refuses an OpenCode trial before opening a server when $name",
-  ({ serverUrl, reason, data, loggedReason }) =>
+  ({ serverUrl, reason, data, loggedReason, trialKeyEnv }) =>
     Effect.gen(function* () {
+      const { home } = yield* withIsolatedTrialHostEnv();
       const host = yield* ProviderHost.ProviderHost;
       const instance = yield* create({ serverUrl }, noHttp, false, [
         {
@@ -141,12 +206,17 @@ it.effect.each([
           value: '{"opencode-go":{"type":"api","key":"ordinary-fixture"}}',
           sensitive: true,
         },
-        {
-          name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
-          value: " ",
-          sensitive: true,
-        },
+        ...(trialKeyEnv === undefined
+          ? []
+          : [
+              {
+                name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
+                value: trialKeyEnv,
+                sensitive: true,
+              },
+            ]),
       ]).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
         Effect.provideService(ProviderHost.ProviderHost, {
           ...host,
           readOpenCodeTrialConfig: Effect.succeed(data),
@@ -169,7 +239,11 @@ it.effect.each([
           },
           runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
         })
-        .pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })), Effect.flip);
+        .pipe(
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+          Effect.flip,
+        );
       assert(error._tag === "ProviderAdapterOpenSessionError");
       assert(OpenCodeRuntime.isOpenCodeRuntimeError(error.cause));
       assert.include(error.cause.detail, reason);

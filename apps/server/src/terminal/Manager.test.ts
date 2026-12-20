@@ -2447,6 +2447,53 @@ it.layer(
   );
 
   it.effect(
+    "omits the OpenCode trial credential from resolved provider instance terminal env",
+    () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const serverSettings = yield* ServerSettings.ServerSettingsService;
+        const environment = yield* TerminalManager.resolveProviderInstanceTerminalEnvironment({
+          deriveProviderInstanceConfigMap,
+          serverSettings,
+          path,
+          rawProviderInstanceId: "opencode_work",
+          env: {
+            CLIENT_KEEP: "1",
+            OPENCODE_TRIAL_GO_API_KEY: "request-trial-fixture",
+          },
+        });
+
+        expect(environment.env.CLIENT_KEEP).toBe("1");
+        expect(environment.env.PROVIDER_KEEP).toBe("keep-me");
+        expect(Object.hasOwn(environment.env, "OPENCODE_TRIAL_GO_API_KEY")).toBe(false);
+        expect(Object.hasOwn(environment.env, "opencode_trial_go_api_key")).toBe(false);
+      }).pipe(
+        Effect.provide(
+          ServerSettings.layerTest({
+            providerInstances: {
+              [ProviderInstanceId.make("opencode_work")]: {
+                driver: ProviderDriverKind.make("opencode"),
+                environment: [
+                  { name: "PROVIDER_KEEP", value: "keep-me", sensitive: false },
+                  {
+                    name: "OPENCODE_TRIAL_GO_API_KEY",
+                    value: "instance-trial-fixture",
+                    sensitive: true,
+                  },
+                  {
+                    name: "opencode_trial_go_api_key",
+                    value: "lower-trial-fixture",
+                    sensitive: true,
+                  },
+                ],
+              },
+            },
+          }),
+        ),
+      ),
+  );
+
+  it.effect(
     "keeps a running terminal when only the order of unset provider variables changes",
     () =>
       Effect.gen(function* () {

@@ -103,6 +103,22 @@ it.layer(NodeServices.layer)("replaceOutdatedService", (it) => {
             OPENCODE_TRIAL_GO_API_KEY: undefined,
           },
         });
+        const ensuredEnv = (
+          service.ensure.mock.calls[0]?.[0] as {
+            readonly env?: Record<string, string | undefined>;
+          }
+        )?.env;
+        expect(ensuredEnv).toStrictEqual({
+          ...environment,
+          PATH: "/nowhere",
+          ELECTRON_RUN_AS_NODE: undefined,
+          OPENCODE_TRIAL_GO_API_KEY: undefined,
+        });
+        expect(Object.hasOwn(ensuredEnv ?? {}, "ELECTRON_RUN_AS_NODE")).toBe(true);
+        expect(Object.hasOwn(ensuredEnv ?? {}, "OPENCODE_TRIAL_GO_API_KEY")).toBe(true);
+        expect(ensuredEnv?.ELECTRON_RUN_AS_NODE).toBeUndefined();
+        expect(ensuredEnv?.OPENCODE_TRIAL_GO_API_KEY).toBeUndefined();
+        expect(Object.hasOwn(ensuredEnv ?? {}, "opencode_trial_go_api_key")).toBe(false);
       }),
   );
 });

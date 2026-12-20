@@ -12,6 +12,14 @@ import * as Semaphore from "effect/Semaphore";
 type Entry =
   | { readonly kind: "directory"; readonly mode: number }
   | {
+      readonly kind: "omitted-directory";
+      readonly mode: number;
+      readonly dev: bigint;
+      readonly ino: bigint;
+      readonly ctimeNs: bigint;
+      readonly mtimeNs: bigint;
+    }
+  | {
       readonly kind: "file";
       readonly mode: number;
       readonly hash: string;
@@ -30,7 +38,7 @@ export class TrialWorkspaceError extends Schema.TaggedError<TrialWorkspaceError>
   "OpenCodeTrialWorkspaceError",
   {
     detail: Schema.String,
-    reason: Schema.optional(Schema.Literal("git-command-driver")),
+    reason: Schema.optional(Schema.Literals(["git-command-driver", "nested-git-dir"])),
   },
 ) {
   override get message() {
@@ -54,6 +62,7 @@ async function snapshot(
   options: {
     readonly destination?: string;
     readonly omit?: (relative: string) => boolean;
+    readonly omitDirectories?: (relative: string) => boolean;
     readonly reject?: (relative: string) => boolean;
     readonly omitLinks?: boolean;
     readonly omitGitPointers?: boolean;
@@ -63,11 +72,21 @@ async function snapshot(
 
   async function visit(source: string, relative: string, copy: boolean): Promise<void> {
     if (relative && options.reject?.(relative)) {
+      if (relative.split("/").some((part) => part.toLowerCase() === ".git")) {
+        throw new TrialWorkspaceError({
+          reason: "nested-git-dir",
+          detail: "OpenCode trial output contains a protected or omitted path.",
+        });
+      }
       throw new Error("OpenCode trial output contains a protected or omitted path.");
     }
     const expected = await NodeFSP.lstat(source, { bigint: true });
+    const omittedDir =
+      relative !== "" &&
+      expected.isDirectory() &&
+      Boolean(options.omit?.(relative) || options.omitDirectories?.(relative));
     const destination =
-      copy && options.destination !== undefined && !options.omit?.(relative)
+      copy && options.destination !== undefined && !options.omit?.(relative) && !omittedDir
         ? NodePath.join(options.destination, relative)
         : undefined;
     if (expected.isSymbolicLink()) {
@@ -96,15 +115,26 @@ async function snapshot(
     const opened = await handle.stat({ bigint: true });
     if (!stable(expected, opened)) throw new Error("The worktree changed during validation.");
     if (opened.isDirectory()) {
-      entries.set(relative, { kind: "directory", mode });
-      if (destination !== undefined) await NodeFSP.mkdir(destination, { mode: 0o700 });
-      const directory = fdPath(handle.fd);
-      for (const name of (await NodeFSP.readdir(directory)).sort()) {
-        await visit(
-          NodePath.join(directory, name),
-          NodePath.join(relative, name),
-          destination !== undefined,
-        );
+      if (omittedDir) {
+        entries.set(relative, {
+          kind: "omitted-directory",
+          mode,
+          dev: opened.dev,
+          ino: opened.ino,
+          ctimeNs: opened.ctimeNs,
+          mtimeNs: opened.mtimeNs,
+        });
+      } else {
+        entries.set(relative, { kind: "directory", mode });
+        if (destination !== undefined) await NodeFSP.mkdir(destination, { mode: 0o700 });
+        const directory = fdPath(handle.fd);
+        for (const name of (await NodeFSP.readdir(directory)).sort()) {
+          await visit(
+            NodePath.join(directory, name),
+            NodePath.join(relative, name),
+            destination !== undefined,
+          );
+        }
       }
     } else {
       const prefix = Buffer.alloc(7);
@@ -146,9 +176,18 @@ async function snapshot(
 function sameEntry(left: Entry | undefined, right: Entry | undefined): boolean {
   if (left === undefined || right === undefined) return left === right;
   if (left.kind === "link") return right.kind === "link" && left.target === right.target;
+  if (left.kind === "omitted-directory") {
+    return (
+      right.kind === "omitted-directory" &&
+      left.mode === right.mode &&
+      left.dev === right.dev &&
+      left.ino === right.ino &&
+      left.ctimeNs === right.ctimeNs &&
+      left.mtimeNs === right.mtimeNs
+    );
+  }
   return (
-    right.kind !== "link" &&
-    left.kind === right.kind &&
+    right.kind === left.kind &&
     left.mode === right.mode &&
     (left.kind === "directory" || (right.kind === "file" && left.hash === right.hash))
   );
@@ -163,8 +202,21 @@ function sameTree(left: Tree, right: Tree): boolean {
 
 async function setModes(root: string, entries: Tree): Promise<void> {
   for (const [path, entry] of Array.from(entries).reverse()) {
-    if (entry.kind !== "link") await NodeFSP.chmod(NodePath.join(root, path), entry.mode);
+    if (entry.kind !== "link" && entry.kind !== "omitted-directory") {
+      await NodeFSP.chmod(NodePath.join(root, path), entry.mode);
+    }
   }
+}
+
+async function cloneOmittedDirectory(source: string, destination: string): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    NodeChildProcess.execFile(
+      "/usr/bin/cp",
+      ["-a", "--link", "--no-target-directory", "--", source, destination],
+      { env: { PATH: "/usr/bin:/bin" } },
+      (error) => (error === null ? resolve() : reject(error)),
+    );
+  });
 }
 
 export function trialGit(
@@ -305,13 +357,14 @@ async function rejectGitCommandDrivers(cwd: string): Promise<void> {
     "--show-scope",
     "--includes",
     "--get-regexp",
-    "^(gpg\\.(program|.*\\.program)|core\\.(sshcommand|askpass)|credential\\.helper)$",
+    "^(gpg\\.(program|.*\\.program|ssh\\.defaultkeycommand)|core\\.(sshcommand|askpass)|credential\\.(.+\\.)?helper|remote\\..*\\.(receivepack|uploadpack))$",
   ]);
   const fields = localCommands.stdout.split("\0");
   const unsafeLocal = fields.some((scope, index) => {
     if (index % 2 !== 0 || (scope !== "local" && scope !== "worktree")) return false;
     const [name, ...value] = (fields[index + 1] ?? "").split("\n");
-    return name !== "credential.helper" || value.join("\n").trimStart().startsWith("!");
+    const trimmed = value.join("\n").trimStart();
+    return name !== "credential.helper" || trimmed.startsWith("!") || trimmed.startsWith("/");
   });
   if (result.found || unsafeLocal) {
     throw new TrialWorkspaceError({
@@ -319,6 +372,41 @@ async function rejectGitCommandDrivers(cwd: string): Promise<void> {
       detail:
         "OpenCode trials require a worktree without configured Git commands that can run during checkpointing or publication.",
     });
+  }
+}
+
+function rejectNestedGitDirs(
+  lookup: (path: string) => Entry | undefined,
+  changes: ReadonlyArray<string>,
+): void {
+  const candidates = new Set<string>();
+  for (const changed of changes) {
+    if (changed.split("/").some((part) => part.toLowerCase() === ".git")) {
+      throw new TrialWorkspaceError({
+        reason: "nested-git-dir",
+        detail: "OpenCode trial output contains a nested Git repository or Git directory.",
+      });
+    }
+    if (lookup(changed)?.kind === "directory") candidates.add(changed);
+    for (let dir = NodePath.dirname(changed); ; dir = NodePath.dirname(dir)) {
+      const normalized = dir === "." ? "" : dir;
+      candidates.add(normalized);
+      if (normalized === "") break;
+    }
+  }
+  for (const dir of candidates) {
+    const child = (name: string) => (dir === "" ? name : `${dir}/${name}`);
+    if (lookup(child("HEAD"))?.kind !== "file") continue;
+    const hasObjectsAndRefs =
+      lookup(child("objects"))?.kind === "directory" &&
+      (lookup(child("refs"))?.kind === "directory" ||
+        lookup(child("reftable"))?.kind === "directory");
+    if (hasObjectsAndRefs || lookup(child("commondir"))?.kind === "file") {
+      throw new TrialWorkspaceError({
+        reason: "nested-git-dir",
+        detail: "OpenCode trial output contains a nested Git repository or Git directory.",
+      });
+    }
   }
 }
 
@@ -408,12 +496,14 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
       const initialConfig = await gitConfigPaths(input.cwd);
       const protectedPath = (relative: string) =>
         input.protectedPath(relative) ||
+        relative.split("/").includes("node_modules") ||
         underPath(input.cwd, relative, initialHooks) ||
         initialMonitors.some((path) => underPath(input.cwd, relative, path)) ||
         initialConfig.some((file) => underPath(input.cwd, relative, file));
+      const omitDirectories = (path: string) => path !== "" && protectedPath(path);
       const source = await snapshot(input.cwd, {
         destination: directory,
-        omit: (path) => path !== "" && protectedPath(path),
+        omit: omitDirectories,
         omitLinks: true,
         omitGitPointers: true,
       });
@@ -471,6 +561,10 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
               const changes = Array.from(new Set([...visible.keys(), ...output.keys()])).filter(
                 (path) => !sameEntry(visible.get(path), output.get(path)),
               );
+              rejectNestedGitDirs(
+                (path) => output.get(path) ?? (isOmitted(path) ? baseline.get(path) : undefined),
+                changes,
+              );
               const currentHooks = await hooksPath(input.cwd);
               if (changes.some((path) => underPath(input.cwd, path, currentHooks)))
                 throw new Error("OpenCode trial output changes the configured Git hooks path.");
@@ -489,7 +583,7 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
               )
                 throw new Error("OpenCode trial output changes Git configuration.");
               await rejectIgnored(input.cwd, gitDirectory, changes);
-              const current = await snapshot(input.cwd, { destination: staged });
+              const current = await snapshot(input.cwd, { destination: staged, omitDirectories });
               if (!sameTree(baseline, current))
                 throw new Error("The task worktree changed while the trial ran.");
               for (const [path, entry] of Array.from(visible).reverse()) {
@@ -509,7 +603,8 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
                 ...Array.from(output, ([path, entry]): [string, Entry] => {
                   const previous = baseline.get(path);
                   if (previous && sameEntry(visible.get(path), entry)) return [path, previous];
-                  if (entry.kind === "link") return [path, entry];
+                  if (entry.kind === "link" || entry.kind === "omitted-directory")
+                    return [path, entry];
                   const mode =
                     entry.kind === "directory" || (entry.mode & 0o111) !== 0 ? 0o755 : 0o644;
                   return [path, { ...entry, mode }];
@@ -517,8 +612,29 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
                 ...Array.from(baseline).filter(([path]) => isOmitted(path)),
               ]);
               await rejectIgnored(staged, gitDirectory, changes);
+              for (const [path, entry] of baseline) {
+                if (entry.kind === "omitted-directory") {
+                  await cloneOmittedDirectory(
+                    NodePath.join(input.cwd, path),
+                    NodePath.join(staged, path),
+                  );
+                }
+              }
               await setModes(staged, next);
-              if (!sameTree(baseline, await snapshot(input.cwd))) {
+              for (const [path, entry] of next) {
+                if (entry.kind === "omitted-directory") {
+                  const cloned = await NodeFSP.lstat(NodePath.join(staged, path), { bigint: true });
+                  next.set(path, {
+                    kind: "omitted-directory",
+                    mode: Number(cloned.mode & 0o7777n),
+                    dev: cloned.dev,
+                    ino: cloned.ino,
+                    ctimeNs: cloned.ctimeNs,
+                    mtimeNs: cloned.mtimeNs,
+                  });
+                }
+              }
+              if (!sameTree(baseline, await snapshot(input.cwd, { omitDirectories }))) {
                 throw new Error("The task worktree changed while trial output was being staged.");
               }
               await rejectGitCommandDrivers(input.cwd);

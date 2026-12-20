@@ -21,6 +21,8 @@ import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
 import * as Sandbox from "./OpenCodeTrialSandbox.ts";
 import { openTrialNetwork, trialGoBaseUrl } from "./OpenCodeTrialNetwork.ts";
 import { prepareWorktree, trialGit } from "./OpenCodeTrialWorktree.ts";
+import type { Permission } from "@opencode/client/effect";
+import { OpenCodeTrialSandboxMode, ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
 
 const fakeCli = `#!/bin/sh
 case "$1" in
@@ -30,6 +32,7 @@ case "$1" in
   pointer) printf 'gitdir: /synthetic/git\\n' > "$2" ;;
   rename) mv -- "$2" "$3" ;;
   symlink) ln -s -- "$2" "$3" ;;
+  hardlink) ln -- "$2" "$3" ;;
   mode) chmod 0700 -- "$2" ;;
   delete) rm -r -- "$2" ;;
   absent) test ! -e "$2" ;;
@@ -73,7 +76,10 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stub:
     test ! -e "$HOME/.launch" && test ! -e "$HOME/.local/share/opencode/auth.json" || exit 1
     exec /usr/bin/python3 -IS -c '
 import http.server, json, os, sys
-assert json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])["mcp"] == {}
+config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+assert config["mcp"] == {}
+assert config["plugin"] == []
+assert config["instructions"] == []
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         self.send_response(200)
@@ -129,26 +135,91 @@ const runSandbox = (
     },
   );
 
-it("sets non-interactive OpenCode permissions for each trial mode", () => {
-  const policy = { runtimeMode: "full-access", interactionMode: "default" } as const;
-  const readOnly = Sandbox.permissionRules("opencode-trial-ro", policy);
-  const writable = Sandbox.permissionRules("opencode-trial-rw-sandbox", policy);
-  for (const action of ["shell", "bash", "edit"]) {
-    assert.deepInclude(readOnly, { action, resource: "*", effect: "deny" });
-    assert.deepInclude(writable, { action, resource: "*", effect: "allow" });
+const wildcardMatches = (value: string, pattern: string) =>
+  new RegExp(
+    `^${pattern
+      .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+      .replace(/\*/g, ".*")
+      .replace(/\?/g, ".")}$`,
+    "s",
+  ).test(value);
+
+const evaluatePermission = (
+  rules: ReadonlyArray<Permission.Rule>,
+  action: string,
+  resource = "*",
+): Permission.Rule["effect"] | undefined => {
+  let effect: Permission.Rule["effect"] | undefined;
+  for (const rule of rules) {
+    if (wildcardMatches(action, rule.action) && wildcardMatches(resource, rule.resource)) {
+      effect = rule.effect;
+    }
   }
-  for (const permissions of [readOnly, writable]) {
-    assert.deepInclude(permissions, {
-      action: "external_directory",
-      resource: "*",
-      effect: "deny",
-    });
-    assert.deepInclude(permissions, { action: "read", resource: "*.env*", effect: "deny" });
-    assert.deepInclude(permissions, { action: "read", resource: "*/policies/*", effect: "deny" });
-    assert.notInclude(
-      permissions.map((rule) => rule.effect),
-      "ask",
-    );
+  return effect;
+};
+
+const envValueFromArgv = (argv: ReadonlyArray<string>, name: string): string | undefined => {
+  for (let index = 0; index + 2 < argv.length; index++) {
+    if (argv[index] === "--setenv" && argv[index + 1] === name) return argv[index + 2];
+  }
+  return undefined;
+};
+
+it("evaluates non-interactive OpenCode permissions for every trial and runtime mode", () => {
+  for (const mode of OpenCodeTrialSandboxMode.literals) {
+    for (const runtimeMode of RuntimeMode.literals) {
+      for (const interactionMode of ProviderInteractionMode.literals) {
+        const permissions = Sandbox.permissionRules(mode, { runtimeMode, interactionMode });
+        const context = `${mode}/${runtimeMode}/${interactionMode}`;
+        const writable = mode === "opencode-trial-rw-sandbox" && interactionMode !== "plan";
+        const expectShell = writable && runtimeMode === "full-access" ? "allow" : "deny";
+        const expectEdit =
+          writable && (runtimeMode === "full-access" || runtimeMode === "auto-accept-edits")
+            ? "allow"
+            : "deny";
+
+        assert.strictEqual(evaluatePermission(permissions, "task"), "deny", context);
+        assert.strictEqual(evaluatePermission(permissions, "subagent"), "deny", context);
+        assert.strictEqual(
+          evaluatePermission(permissions, "webfetch", "https://example.invalid"),
+          "deny",
+          context,
+        );
+        assert.strictEqual(evaluatePermission(permissions, "external_directory"), "deny", context);
+        assert.strictEqual(
+          evaluatePermission(permissions, "read", "src/index.ts"),
+          "allow",
+          context,
+        );
+        assert.strictEqual(
+          evaluatePermission(permissions, "read", "nested/.env.prod"),
+          "deny",
+          context,
+        );
+        assert.strictEqual(
+          evaluatePermission(permissions, "read", "sub/policies/routing.md"),
+          "deny",
+          context,
+        );
+        assert.strictEqual(evaluatePermission(permissions, "shell"), expectShell, context);
+        assert.strictEqual(evaluatePermission(permissions, "bash"), expectShell, context);
+        assert.strictEqual(
+          evaluatePermission(permissions, "edit", "src/index.ts"),
+          expectEdit,
+          context,
+        );
+        assert.strictEqual(
+          evaluatePermission(permissions, "edit", "nested/.env.prod"),
+          "deny",
+          context,
+        );
+        assert.notInclude(
+          permissions.map((rule) => rule.effect),
+          "ask",
+          context,
+        );
+      }
+    }
   }
 });
 
@@ -231,6 +302,12 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
         runSandbox(sandbox, fixture.environment, ...args);
 
       for (const sandbox of [ro, rw]) {
+        const trialConfig = JSON.parse(
+          envValueFromArgv(sandbox.argv, "OPENCODE_CONFIG_CONTENT") ?? "null",
+        ) as { mcp?: unknown; plugin?: unknown; instructions?: unknown };
+        assert.deepStrictEqual(trialConfig.mcp, {});
+        assert.deepStrictEqual(trialConfig.plugin, []);
+        assert.deepStrictEqual(trialConfig.instructions, []);
         const goodRead = run(sandbox, "read", NodePath.join(fixture.cwd, "source.txt"));
         assert.strictEqual(goodRead.status, 0, goodRead.stderr);
         assert.strictEqual(goodRead.stdout, "workspace-fixture");
@@ -504,8 +581,80 @@ function setGitConfig(value: string | undefined) {
   return previous;
 }
 
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "refuses trial worktrees with Git command drivers without requiring mv --exchange",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      const worktree = {
+        cwd: fixture.cwd,
+        protectedPath: () => false,
+        writable: false,
+      };
+
+      git(fixture.cwd, "config", "filter.fixture.clean", "fixture-command");
+      const previousConfig = setGitConfig("/dev/null");
+      try {
+        const refusal = yield* prepareWorktree(worktree).pipe(Effect.scoped, Effect.flip);
+        assert.strictEqual(refusal.reason, "git-command-driver");
+      } finally {
+        setGitConfig(previousConfig);
+      }
+      git(fixture.cwd, "config", "--unset", "filter.fixture.clean");
+
+      const settings: ReadonlyArray<readonly [string, string]> = [
+        ["filter.fixture.clean", "fixture-command"],
+        ["filter.fixture.smudge", "fixture-command"],
+        ["filter.fixture.process", "fixture-command"],
+        ["diff.external", "fixture-command"],
+        ["diff.fixture.textconv", "fixture-command"],
+        ["diff.fixture.command", "fixture-command"],
+        ["merge.fixture.driver", "fixture-command"],
+        ["gpg.program", "fixture-command"],
+        ["gpg.ssh.program", "fixture-command"],
+        ["gpg.ssh.defaultKeyCommand", "fixture-command"],
+        ["core.sshCommand", "fixture-command"],
+        ["core.askPass", "fixture-command"],
+        ["credential.helper", "!fixture-command"],
+        ["credential.https://example.invalid.helper", "!fixture-command"],
+        ["credential.https://example.invalid/repo.git.helper", "/usr/bin/fixture-helper"],
+        ["credential.https://example.invalid/store.helper", "store"],
+        ["remote.origin.receivepack", "fixture-receivepack"],
+        ["remote.origin.uploadpack", "fixture-uploadpack"],
+      ];
+      for (const [setting, value] of settings) {
+        git(fixture.cwd, "config", setting, value);
+        for (const writable of [false, true]) {
+          const refusal = yield* prepareWorktree({ ...worktree, writable }).pipe(
+            Effect.scoped,
+            Effect.flip,
+          );
+          assert.strictEqual(
+            refusal.reason,
+            "git-command-driver",
+            `${setting} (writable=${writable})`,
+          );
+        }
+        git(fixture.cwd, "config", "--unset", setting);
+      }
+
+      git(fixture.cwd, "config", "extensions.worktreeConfig", "true");
+      for (const [setting, value] of [
+        ["credential.https://example.invalid.helper", "!fixture-command"],
+        ["gpg.ssh.defaultKeyCommand", "fixture-command"],
+        ["remote.origin.receivepack", "fixture-receivepack"],
+        ["remote.origin.uploadpack", "fixture-uploadpack"],
+      ] as const) {
+        git(fixture.cwd, "config", "--worktree", setting, value);
+        const refusal = yield* prepareWorktree(worktree).pipe(Effect.scoped, Effect.flip);
+        assert.strictEqual(refusal.reason, "git-command-driver", `worktree ${setting}`);
+        git(fixture.cwd, "config", "--worktree", "--unset", setting);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
-  "refuses trial worktrees with Git command drivers and rechecks config before write-back",
+  "rechecks Git command drivers before write-back",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -525,40 +674,86 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAva
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
       git(fixture.cwd, "config", "--unset", "include.path");
 
-      git(fixture.cwd, "config", "filter.fixture.clean", "fixture-command");
-      const previousConfig = setGitConfig("/dev/null");
-      try {
-        const refusal = yield* prepareWorktree(worktree).pipe(Effect.scoped, Effect.flip);
-        assert.strictEqual(refusal.reason, "git-command-driver");
-      } finally {
-        setGitConfig(previousConfig);
-      }
-      git(fixture.cwd, "config", "--unset", "filter.fixture.clean");
-
-      for (const setting of [
-        "filter.fixture.clean",
-        "filter.fixture.smudge",
-        "filter.fixture.process",
-        "diff.external",
-        "diff.fixture.textconv",
-        "diff.fixture.command",
-        "merge.fixture.driver",
-        "gpg.program",
-        "gpg.ssh.program",
-        "core.sshCommand",
-        "core.askPass",
-        "credential.helper",
-      ]) {
-        git(
-          fixture.cwd,
-          "config",
-          setting,
-          setting === "credential.helper" ? "!fixture-command" : "fixture-command",
-        );
-        const refusal = yield* prepareWorktree(worktree).pipe(Effect.scoped, Effect.flip);
-        assert.strictEqual(refusal.reason, "git-command-driver", setting);
+      for (const [setting, value] of [
+        ["credential.https://example.invalid.helper", "!fixture-command"],
+        ["gpg.ssh.defaultKeyCommand", "fixture-command"],
+        ["remote.origin.receivepack", "fixture-receivepack"],
+        ["remote.origin.uploadpack", "fixture-uploadpack"],
+      ] as const) {
+        git(fixture.cwd, "config", setting, value);
+        const refusal = yield* trial.writeBack.pipe(Effect.flip);
+        assert.strictEqual(refusal.reason, "git-command-driver", `write-back ${setting}`);
+        assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
         git(fixture.cwd, "config", "--unset", setting);
       }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+  "refuses nested bare repositories and nested Git dirs before write-back",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const worktree = {
+        cwd: fixture.cwd,
+        protectedPath: () => false,
+        writable: true,
+      };
+      const trial = yield* prepareWorktree(worktree);
+      yield* fs.writeFileString(NodePath.join(trial.directory, "edit.txt"), "trial edit");
+
+      // Nested bare repository created by the trial.
+      const bareRepo = NodePath.join(trial.directory, "nested", "bare-repo");
+      yield* fs.makeDirectory(NodePath.join(bareRepo, "objects"), { recursive: true });
+      yield* fs.makeDirectory(NodePath.join(bareRepo, "refs"), { recursive: true });
+      yield* fs.writeFileString(NodePath.join(bareRepo, "HEAD"), "ref: refs/heads/main\n");
+      const bareRefusal = yield* trial.writeBack.pipe(Effect.flip);
+      assert.strictEqual(bareRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", "bare-repo")));
+      yield* fs.remove(bareRepo, { recursive: true });
+
+      // Nested .git directory created by the trial even without extra protectedPath rules.
+      const nestedGit = NodePath.join(trial.directory, "nested", ".git");
+      yield* fs.makeDirectory(nestedGit, { recursive: true });
+      yield* fs.writeFileString(NodePath.join(nestedGit, "HEAD"), "ref: refs/heads/main\n");
+      const nestedGitRefusal = yield* trial.writeBack.pipe(Effect.flip);
+      assert.strictEqual(nestedGitRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", ".git")));
+      yield* fs.remove(nestedGit, { recursive: true });
+
+      // Completing an existing directory into a bare repo by adding HEAD.
+      const partial = NodePath.join(fixture.cwd, "nested", "partial-bare");
+      yield* fs.makeDirectory(NodePath.join(partial, "objects"), { recursive: true });
+      yield* fs.makeDirectory(NodePath.join(partial, "refs"), { recursive: true });
+      const trial2 = yield* prepareWorktree(worktree);
+      yield* fs.writeFileString(NodePath.join(trial2.directory, "edit2.txt"), "trial edit");
+      yield* fs.writeFileString(
+        NodePath.join(trial2.directory, "nested", "partial-bare", "HEAD"),
+        "ref: refs/heads/main\n",
+      );
+      const completedBareRefusal = yield* trial2.writeBack.pipe(Effect.flip);
+      assert.strictEqual(completedBareRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit2.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(partial, "HEAD")));
+
+      // Modifying an existing nested bare repository inside the worktree.
+      const existingBare = NodePath.join(fixture.cwd, "nested", "existing-bare");
+      yield* fs.makeDirectory(NodePath.join(existingBare, "objects"), { recursive: true });
+      yield* fs.makeDirectory(NodePath.join(existingBare, "refs"), { recursive: true });
+      yield* fs.writeFileString(NodePath.join(existingBare, "HEAD"), "ref: refs/heads/main\n");
+      const trial3 = yield* prepareWorktree(worktree);
+      yield* fs.writeFileString(NodePath.join(trial3.directory, "edit3.txt"), "trial edit");
+      yield* fs.writeFileString(
+        NodePath.join(trial3.directory, "nested", "existing-bare", "config"),
+        "[core]\n\tbare = true\n",
+      );
+      const modifiedBareRefusal = yield* trial3.writeBack.pipe(Effect.flip);
+      assert.strictEqual(modifiedBareRefusal.reason, "nested-git-dir");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit3.txt")));
+      assert.isFalse(yield* fs.exists(NodePath.join(existingBare, "config")));
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
@@ -727,6 +922,133 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
       assert.include(refused.detail, "task worktree changed");
       assert.strictEqual(yield* fs.readFileString(edited), "external change\n");
       assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+  "omits hard-linked node_modules and extra-protected dirs while still refusing copied or output hard links",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const storeFile = NodePath.join(NodePath.dirname(fixture.worktreesRoot), "pnpm-store-file");
+      yield* fs.writeFileString(storeFile, "store-fixture\n");
+
+      const nodeModulesFile = NodePath.join(
+        fixture.cwd,
+        "node_modules",
+        ".pnpm",
+        "pkg",
+        "index.js",
+      );
+      yield* fs.makeDirectory(NodePath.dirname(nodeModulesFile), { recursive: true });
+      NodeFS.linkSync(storeFile, nodeModulesFile);
+
+      const extraProtectedFile = NodePath.join(fixture.cwd, "extra-secret", "nested", "key.txt");
+      yield* fs.makeDirectory(NodePath.dirname(extraProtectedFile), { recursive: true });
+      NodeFS.linkSync(storeFile, extraProtectedFile);
+
+      const extraFixture = {
+        ...fixture,
+        extraProtectedPathGlobs: [...fixture.extraProtectedPathGlobs, "extra-secret"],
+      };
+
+      const ro = yield* Sandbox.prepare({ ...extraFixture, mode: "opencode-trial-ro" });
+      const rw = yield* Sandbox.prepare({ ...extraFixture, mode: "opencode-trial-rw-sandbox" });
+      for (const sandbox of [ro, rw]) {
+        assert.strictEqual(
+          runSandbox(sandbox, fixture.environment, "absent", nodeModulesFile).status,
+          0,
+        );
+        assert.strictEqual(
+          runSandbox(sandbox, fixture.environment, "absent", extraProtectedFile).status,
+          0,
+        );
+      }
+
+      // Write-back of a new file inside node_modules is refused without applying safe edits.
+      const injectedNodeModules = NodePath.join(fixture.cwd, "node_modules", "injected.js");
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const trial = yield* Sandbox.prepare({
+            ...extraFixture,
+            mode: "opencode-trial-rw-sandbox",
+          });
+          assert.strictEqual(
+            runSandbox(trial, fixture.environment, "write", fixture.workspaceWrite).status,
+            0,
+          );
+          const mkdirAndWrite = NodeChildProcess.spawnSync(
+            trial.command,
+            [
+              ...trial.argv,
+              "--remount-ro",
+              "/",
+              "--",
+              "/bin/sh",
+              "-ec",
+              'mkdir -p -- "$1" && printf injected > "$2"',
+              "sh",
+              NodePath.dirname(injectedNodeModules),
+              injectedNodeModules,
+            ],
+            { env: fixture.environment, input: "", encoding: "utf8" },
+          );
+          assert.strictEqual(mkdirAndWrite.status, 0, mkdirAndWrite.stderr);
+          const refused = yield* trial.writeBack.pipe(Effect.flip);
+          assert.include(refused.detail, "protected or omitted path");
+          assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
+          assert.isFalse(yield* fs.exists(injectedNodeModules));
+        }),
+      );
+
+      // Write-back of a hard link created in trial output is still refused.
+      const outputHardLink = NodePath.join(fixture.cwd, "hard-linked-output.txt");
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const trial = yield* Sandbox.prepare({
+            ...extraFixture,
+            mode: "opencode-trial-rw-sandbox",
+          });
+          assert.strictEqual(
+            runSandbox(
+              trial,
+              fixture.environment,
+              "hardlink",
+              NodePath.join(fixture.cwd, "source.txt"),
+              outputHardLink,
+            ).status,
+            0,
+          );
+          const refused = yield* trial.writeBack.pipe(Effect.flip);
+          assert.include(refused.detail, "hard link or special file");
+          assert.isFalse(yield* fs.exists(outputHardLink));
+        }),
+      );
+
+      // Normal rw write-back succeeds and preserves the hard-linked omitted directories.
+      assert.strictEqual(
+        runSandbox(rw, fixture.environment, "write", fixture.workspaceWrite).status,
+        0,
+      );
+      yield* rw.writeBack;
+      assert.strictEqual(yield* fs.readFileString(fixture.workspaceWrite), "written");
+      assert.strictEqual(yield* fs.readFileString(nodeModulesFile), "store-fixture\n");
+      assert.strictEqual(yield* fs.readFileString(extraProtectedFile), "store-fixture\n");
+      const secondWrite = NodePath.join(fixture.cwd, "workspace-write-2");
+      assert.strictEqual(runSandbox(rw, fixture.environment, "write", secondWrite).status, 0);
+      yield* rw.writeBack;
+      assert.strictEqual(yield* fs.readFileString(secondWrite), "written");
+      assert.strictEqual(yield* fs.readFileString(nodeModulesFile), "store-fixture\n");
+
+      // A hard link in a copied (non-omitted) path still aborts preparation.
+      const copiedHardLink = NodePath.join(fixture.cwd, "copied-hardlink.txt");
+      NodeFS.linkSync(storeFile, copiedHardLink);
+      const copiedFailure = yield* Sandbox.prepare({
+        ...extraFixture,
+        mode: "opencode-trial-ro",
+      }).pipe(Effect.flip);
+      assert.include(copiedFailure.detail, "hard link or special file");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
