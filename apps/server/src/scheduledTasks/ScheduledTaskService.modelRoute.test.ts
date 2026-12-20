@@ -3453,6 +3453,17 @@ it.effect("keeps a held once-task alive and runs it once after the hold clears",
         }),
       );
 
+      const early = yield* service.runNow({
+        id: task.id,
+        consumeSchedule: true,
+        expectedNextRunAt: task.nextRunAt ?? undefined,
+      });
+      expect(early).toMatchObject({
+        threadId: null,
+        task: { lastRunStatus: "held", nextRunAt: task.nextRunAt, runCount: 0 },
+      });
+      expect(harness.sends).toHaveLength(0);
+
       yield* TestClock.setTime(runAtMillis);
       yield* waitForTaskRunSpan(yield* Ref.get(tick));
 

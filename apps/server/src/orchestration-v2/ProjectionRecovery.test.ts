@@ -17,6 +17,7 @@ import {
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+  RunAttemptId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -41,22 +42,24 @@ const layerTest = Layer.mergeAll(
   ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
   EffectOutbox.layer,
 ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory));
-const layerRecoveryTest = ProviderRuntimeRecovery.layer.pipe(
-  Layer.provideMerge(
-    EventSink.layer.pipe(
-      Layer.provideMerge(
-        Layer.mergeAll(
-          EventStore.layer,
-          ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
-          EffectOutbox.layer,
-          IdAllocator.layer,
-        ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+const recoveryLayerWith = (settings: Parameters<typeof ServerSettings.layerTest>[0]) =>
+  ProviderRuntimeRecovery.layer.pipe(
+    Layer.provideMerge(
+      EventSink.layer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            EventStore.layer,
+            ProjectionStore.layer.pipe(Layer.provide(NodeCrypto.layerDigest)),
+            EffectOutbox.layer,
+            IdAllocator.layer,
+          ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
+        ),
       ),
     ),
-  ),
-  Layer.provide(ServerSettings.layerTest()),
-  Layer.provide(NodeCrypto.layerSecureRandom),
-);
+    Layer.provide(ServerSettings.layerTest(settings)),
+    Layer.provide(NodeCrypto.layerSecureRandom),
+  );
+const layerRecoveryTest = recoveryLayerWith({});
 const providerInstanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId: providerInstanceId, model: "gpt-5.4" };
 const driver = ProviderDriverKind.make("codex");
@@ -332,6 +335,14 @@ it.effect("selects unfinished recovery work without reading settled thread histo
       yield* createRun(threadId, "queued", threadId === queued ? { ordinal: 2 } : {});
     }
     yield* createRun(blocked, "waiting", { ordinal: 2 });
+    const answersRuntimeRequestId = RuntimeRequestId.make("request:recovery:answered");
+    const answered = yield* createThread("card-answer");
+    yield* createRun(answered, "queued", { answersRuntimeRequestId });
+    const heldAnswer = yield* createThread("card-answer-held");
+    yield* createRun(heldAnswer, "queued", { answersRuntimeRequestId, queueHeld: true });
+    const behindAnswer = yield* createThread("card-answer-behind");
+    yield* createRun(behindAnswer, "queued", { answersRuntimeRequestId });
+    yield* createRun(behindAnswer, "waiting", { ordinal: 2 });
     const background = yield* createThread("background");
     yield* createRun(background, "completed");
     yield* projections.apply({
@@ -407,13 +418,14 @@ it.effect("selects unfinished recovery work without reading settled thread histo
     for (const [kind, expected, ...indexes] of [
       [
         "runtime",
-        [archived, background, blocked, outboxOnly, queued, requestOnly],
+        [archived, background, blocked, answered, behindAnswer, outboxOnly, queued, requestOnly],
         "nodes_live_idx",
         "runs_recovery_idx",
         "provider_threads_pending_tasks_idx",
         "subagents_settled_idx",
       ],
-      ["queued-runs", [queued], "runs_recovery_idx"],
+      ["queued-runs", [answered, heldAnswer, queued], "runs_recovery_idx"],
+      ["card-answers", [answered], "runs_recovery_idx"],
       ["restart-continuations", [], "turn_items_recovery_idx", "runs_recovery_idx"],
       ["unread-steers", [], "turn_items_active_run_idx"],
       ["delegated-completions", [delivery], "runs_delegated_delivery_idx"],
@@ -1376,4 +1388,134 @@ it.effect("startup ends the provider turn of a native child root it cancels", ()
       "a root startup recovery cancelled left its provider turn running",
     );
   }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
+// A live card blocks the continuation when the restart finds it. A message card, which is what a
+// converted card is on any later restart, does not.
+it.effect.each([
+  ["no card", true],
+  ["live", false],
+  ["message", true],
+] as const)("decides a restart continuation with %s open", ([card, continues]) =>
+  Effect.gen(function* () {
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+    const sql = yield* SqlClient.SqlClient;
+    const now = yield* DateTime.now;
+    const threadId = yield* createThread(`continuation-card-${card.replace(" ", "-")}`);
+    const providerThreadId = ProviderThreadId.make(`provider-thread:${threadId}`);
+    const providerSessionId = ProviderSessionId.make(`session:${threadId}`);
+    const attemptId = RunAttemptId.make(`attempt:${threadId}`);
+    const nodeId = NodeId.make(`node:${threadId}`);
+    const base = { threadId, driver, providerInstanceId, occurredAt: now };
+    yield* projections.apply({
+      ...base,
+      id: EventId.make(`event:${threadId}:session`),
+      type: "provider-session.attached",
+      payload: {
+        id: providerSessionId,
+        driver,
+        providerInstanceId,
+        status: "ready",
+        cwd: "/workspace",
+        model: modelSelection.model,
+        capabilities: CodexProviderCapabilities,
+        createdAt: now,
+        updatedAt: now,
+        lastError: null,
+      },
+    });
+    const runId = yield* createRun(threadId, "running", {
+      providerThreadId,
+      activeAttemptId: attemptId,
+    });
+    yield* projections.apply({
+      ...base,
+      id: EventId.make(`event:${threadId}:provider-thread`),
+      type: "provider-thread.updated",
+      payload: {
+        id: providerThreadId,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        driver,
+        providerInstanceId,
+        providerSessionId,
+        nativeThreadRef: { driver, nativeId: "native-thread", strength: "strong" },
+        nativeConversationHeadRef: null,
+        status: "active",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+      },
+    });
+    yield* projections.apply({
+      ...base,
+      id: EventId.make(`event:${threadId}:attempt`),
+      type: "run-attempt.updated",
+      runId,
+      nodeId,
+      payload: {
+        id: attemptId,
+        runId,
+        attemptOrdinal: 1,
+        providerInstanceId,
+        providerThreadId,
+        providerTurnId: ProviderTurnId.make(`turn:${threadId}`),
+        rootNodeId: nodeId,
+        reason: "initial",
+        status: "running",
+        startedAt: now,
+        completedAt: null,
+      },
+    });
+    yield* projections.apply({
+      ...base,
+      id: EventId.make(`event:${threadId}:turn`),
+      type: "provider-turn.updated",
+      payload: {
+        id: ProviderTurnId.make(`turn:${threadId}`),
+        providerThreadId,
+        nodeId,
+        runAttemptId: attemptId,
+        nativeTurnRef: null,
+        ordinal: 1,
+        status: "running",
+        startedAt: now,
+        completedAt: null,
+      },
+    });
+    if (card !== "no card") {
+      yield* projections.apply({
+        ...base,
+        id: EventId.make(`event:${threadId}:request`),
+        type: "runtime-request.updated",
+        nodeId,
+        payload: {
+          id: RuntimeRequestId.make(`request:${threadId}`),
+          nodeId,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability:
+            card === "live" ? { type: "live", providerSessionId } : { type: "message" },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+    }
+
+    yield* recovery.reconcile("startup");
+
+    const effects = yield* sql<{ readonly effect_id: string }>`
+      SELECT effect_id FROM orchestration_v2_effect_outbox WHERE thread_id = ${threadId}
+    `;
+    assert.deepEqual(
+      effects,
+      continues ? [{ effect_id: `effect:restart-continuation:${runId}` }] : [],
+    );
+  }).pipe(Effect.provide(recoveryLayerWith({ continueThreadsAfterServerUpdate: true }))),
 );

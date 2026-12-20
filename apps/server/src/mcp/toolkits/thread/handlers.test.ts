@@ -1,7 +1,15 @@
 import { expect, it } from "@effect/vitest";
-import { MessageId, type OrchestrationV2ThreadProjection, RunId } from "@t3tools/contracts";
+import {
+  MessageId,
+  type OrchestrationV2ThreadProjection,
+  RunId,
+  WS_METHODS,
+  WsRpcGroup,
+} from "@t3tools/contracts";
+import * as Schema from "effect/Schema";
 
 import { normalizeAnswerKeys, queueEntry } from "./handlers.ts";
+import { ThreadToolkit } from "./tools.ts";
 
 it("queueEntry cuts queued text at a whole grapheme", () => {
   const runId = RunId.make("run-1");
@@ -39,4 +47,21 @@ it("normalizeAnswerKeys unwraps a quoted key only when it uniquely matches a que
   ] as const) {
     expect(normalizeAnswerKeys(answers, new Set(ids))).toBe(answers);
   }
+});
+
+it("preserves optional consume-schedule fields through the MCP and WebSocket input schemas", () => {
+  const rpc = WsRpcGroup.requests.get(WS_METHODS.scheduledTasksRunNow);
+  if (rpc === undefined) throw new Error("The run-now RPC is not registered.");
+  const expectedNextRunAt = "2026-11-01T08:00:00.000Z";
+  const options = { consumeSchedule: true, expectedNextRunAt };
+  const toolInput = { environmentId: "local", taskId: "task:test" };
+  const rpcInput = { id: toolInput.taskId };
+  const decodeMcp = Schema.decodeUnknownSync(
+    ThreadToolkit.tools.run_scheduled_task_now.parametersSchema,
+  );
+  const decodeRpc = Schema.decodeUnknownSync(rpc.payloadSchema);
+  expect(decodeMcp(toolInput)).toEqual(toolInput);
+  expect(decodeMcp({ ...toolInput, ...options })).toEqual({ ...toolInput, ...options });
+  expect(decodeRpc(rpcInput)).toEqual(rpcInput);
+  expect(decodeRpc({ ...rpcInput, ...options })).toEqual({ ...rpcInput, ...options });
 });

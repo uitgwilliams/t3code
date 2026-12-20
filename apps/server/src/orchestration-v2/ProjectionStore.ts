@@ -1174,7 +1174,8 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
   readonly getRecoveryThreadIds: (
-    kind: ProjectionRecoveryKind,
+    /** "card-answers" selects the "queued-runs" threads with an unheld card answer. */
+    kind: ProjectionRecoveryKind | "card-answers",
     projects?: {
       readonly include?: ReadonlyArray<string>;
       readonly exclude?: ReadonlyArray<string>;
@@ -1376,6 +1377,9 @@ function preserveRunRecordedFields(
       : {}),
     ...(next.explicitQueue === undefined && current.explicitQueue !== undefined
       ? { explicitQueue: current.explicitQueue }
+      : {}),
+    ...(next.answersRuntimeRequestId === undefined && current.answersRuntimeRequestId !== undefined
+      ? { answersRuntimeRequestId: current.answersRuntimeRequestId }
       : {}),
     // Only a submission sets the output; a lifecycle write carries it as it was when read.
     ...(current.output !== undefined ? { output: current.output } : {}),
@@ -3313,10 +3317,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 payload_json = ${keepRecordedRunOutput(
                   keepRecordedRunField(
                     keepRecordedRunField(
-                      keepRecordedRunField(sql`excluded.payload_json`, "$.delegatedCompletion"),
-                      "$.restartCancelledBackgroundWork",
+                      keepRecordedRunField(
+                        keepRecordedRunField(sql`excluded.payload_json`, "$.delegatedCompletion"),
+                        "$.restartCancelledBackgroundWork",
+                      ),
+                      "$.explicitQueue",
                     ),
-                    "$.explicitQueue",
+                    "$.answersRuntimeRequestId",
                   ),
                 )}
             `);
@@ -6937,7 +6944,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const getRecoveryThreadIds = Effect.fn("ProjectionStore.getRecoveryThreadIds")(
       function* (
-        kind: ProjectionRecoveryKind,
+        kind: ProjectionRecoveryKind | "card-answers",
         projects?: {
           readonly include?: ReadonlyArray<string>;
           readonly exclude?: ReadonlyArray<string>;
@@ -6950,6 +6957,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               return sql`
                 SELECT thread_id FROM (${recoveryRuns}) AS queued
                 WHERE status = 'queued'
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runs AS active
+                    WHERE active.thread_id = queued.thread_id
+                      AND active.status IN ('preparing', 'starting', 'running', 'waiting')
+                  )
+              `;
+            case "card-answers":
+              return sql`
+                SELECT thread_id FROM (${recoveryRuns}) AS queued
+                WHERE status = 'queued'
+                  AND CASE WHEN json_valid(payload_json)
+                    THEN json_extract(payload_json, '$.answersRuntimeRequestId') IS NOT NULL
+                      AND json_extract(payload_json, '$.queueHeld') IS NOT 1
+                    ELSE 0 END
                   AND NOT EXISTS (
                     SELECT 1 FROM orchestration_v2_projection_runs AS active
                     WHERE active.thread_id = queued.thread_id
@@ -7164,7 +7185,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ${kind === "subagent-results" ? sql`` : sql`AND deleted_at IS NULL`}
             ${projects?.include === undefined ? sql`` : sql`AND project_id IN (SELECT value FROM json_each(${encodeIdList(projects.include)}))`}
             ${projects?.exclude === undefined ? sql`` : sql`AND project_id NOT IN (SELECT value FROM json_each(${encodeIdList(projects.exclude)}))`}
-            ${kind === "queued-runs" ? sql`AND archived_at IS NULL` : sql``}
+            ${kind === "queued-runs" || kind === "card-answers" ? sql`AND archived_at IS NULL` : sql``}
           ORDER BY updated_at ASC, thread_id ASC
         `;
         return rows.map((row) => ThreadId.make(row.thread_id));

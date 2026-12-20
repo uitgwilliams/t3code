@@ -1,3 +1,4 @@
+import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
@@ -586,6 +587,43 @@ export const make = Effect.gen(function* () {
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
+      // A person's answer to a card stays due to start, unless the provider may have taken it
+      // already, a Stop was still ending a run, or the thread's worktree was never created.
+      const possiblySentRunIds = new Set(
+        nonterminalRuns(stored).flatMap((run) =>
+          run.status === "running" || run.startedAt !== null ? [run.id] : [],
+        ),
+      );
+      const unsentAnswers = heldRuns.filter(
+        (run) =>
+          run.answersRuntimeRequestId !== undefined &&
+          run.queueHeld !== true &&
+          !possiblySentRunIds.has(run.id),
+      );
+      const answersDue =
+        unsentAnswers.length > 0 &&
+        (yield* Effect.gen(function* () {
+          for (const run of nonterminalRuns(projection)) {
+            if (yield* restartStopRequested(projections.getThreadRecords, projection.thread, run))
+              return false;
+          }
+          if (projection.thread.worktreePath !== null) return true;
+          const all = yield* projections.getThreadRecords(projection.thread.id, ["runs"]);
+          return !orchestrationV2WorktreePending(
+            null,
+            all.runs.filter((run) => !unsentAnswers.some((answer) => answer.id === run.id)),
+          );
+        }).pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderRuntimeRecoveryError({
+                operation: "read-projections",
+                threadId: projection.thread.id,
+                cause,
+              }),
+          ),
+        ));
+      const answerRunIds = new Set(answersDue ? unsentAnswers.map((run) => run.id) : []);
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
@@ -602,7 +640,7 @@ export const make = Effect.gen(function* () {
           payload: {
             ...run,
             status: "queued",
-            queueHeld: true,
+            queueHeld: !answerRunIds.has(run.id),
             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
           },
         });
