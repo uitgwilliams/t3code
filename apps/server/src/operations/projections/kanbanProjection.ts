@@ -130,15 +130,49 @@ export function claimPullRequestKey(claim: Pick<Claim, "pr" | "repo">) {
   return link ? pullRequestKey(link) : null;
 }
 
+type LinkedEvidence = {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+  readonly link: Link;
+};
+
+export function indexPullRequestEvidence(links: readonly LinkedEvidence[]) {
+  const byKey = new Map<string, LinkedEvidence>();
+  for (const row of links) {
+    if (row.link.source === "stack-dismissed") continue;
+    const key = scoped(row.environmentId, pullRequestKey(row.link));
+    const previous = byKey.get(key);
+    const observed = time(row.link.snapshot?.syncedAt ?? null);
+    const prior = time(previous?.link.snapshot?.syncedAt ?? null);
+    if (!previous || observed > prior || (observed === prior && row.threadId < previous.threadId)) {
+      byKey.set(key, row);
+    }
+  }
+  return (environmentId: EnvironmentId, key: string) => byKey.get(scoped(environmentId, key));
+}
+
+function projectPullRequest(link: Link, snapshot = link.snapshot): LinkedPr {
+  const headSha = link.watch?.headSha ?? null;
+  return {
+    host: link.host,
+    repository: link.repository,
+    number: link.number,
+    url: link.url,
+    title: snapshot?.title ?? null,
+    state: snapshot?.state ?? null,
+    isDraft: snapshot?.isDraft ?? null,
+    syncedAt: snapshot?.syncedAt ?? null,
+    checksState: snapshot?.checksState ?? null,
+    reviewDecision: snapshot?.reviewDecision ?? null,
+    lastObservedHeadSha: headSha,
+    headVerification: headSha === null ? "unknown" : "last_observed",
+    headObservedAt: headSha === null ? null : (link.snapshot?.syncedAt ?? null),
+  };
+}
+
 export function kanbanProjection(input: {
   readonly threads: readonly Thread[];
-  readonly linkedPrs:
-    | readonly {
-        readonly environmentId: EnvironmentId;
-        readonly threadId: ThreadId;
-        readonly link: Link;
-      }[]
-    | null;
+  readonly linkedPrs: readonly LinkedEvidence[] | null;
   readonly board: {
     readonly claims: readonly Claim[];
     readonly stale: readonly Pick<
@@ -156,33 +190,18 @@ export function kanbanProjection(input: {
     ),
   );
   const threadPrs = new Map<string, LinkedPr[]>();
-  const allPrs = new Map<string, LinkedPr>();
+  const evidence = indexPullRequestEvidence(input.linkedPrs ?? []);
   for (const { environmentId, threadId, link } of input.linkedPrs ?? []) {
     if (link.source === "stack-dismissed") continue;
-    const snapshot = link.snapshot;
-    const headSha = link.watch?.headSha ?? null;
-    const pr: LinkedPr = {
-      host: link.host,
-      repository: link.repository,
-      number: link.number,
-      url: link.url,
-      title: snapshot?.title ?? null,
-      state: snapshot?.state ?? null,
-      isDraft: snapshot?.isDraft ?? null,
-      syncedAt: snapshot?.syncedAt ?? null,
-      checksState: snapshot?.checksState ?? null,
-      reviewDecision: snapshot?.reviewDecision ?? null,
-      lastObservedHeadSha: headSha,
-      headVerification: headSha === null ? "unknown" : "last_observed",
-      headObservedAt: headSha === null ? null : (snapshot?.syncedAt ?? null),
-    };
+    const latest = evidence(environmentId, pullRequestKey(link))?.link.snapshot;
+    const snapshot =
+      time(latest?.syncedAt ?? null) > time(link.snapshot?.syncedAt ?? null)
+        ? latest
+        : link.snapshot;
     const threadKey = scoped(environmentId, threadId);
     const links = threadPrs.get(threadKey) ?? [];
-    links.push(pr);
+    links.push(projectPullRequest(link, snapshot));
     threadPrs.set(threadKey, links);
-    const key = scoped(environmentId, pullRequestKey(pr));
-    const previous = allPrs.get(key);
-    if (!previous || time(pr.syncedAt) > time(previous.syncedAt)) allPrs.set(key, pr);
   }
 
   const threads = new Map(
@@ -322,7 +341,8 @@ export function kanbanProjection(input: {
         ? undefined
         : input.decisions?.get(environmentId)?.blockersByThread.get(workerThreadId);
     const prKey = claimPullRequestKey(claim);
-    const claimPr = prKey ? allPrs.get(scoped(environmentId, prKey)) : undefined;
+    const claimLink = prKey ? evidence(environmentId, prKey)?.link : undefined;
+    const claimPr = claimLink ? projectPullRequest(claimLink) : undefined;
     const ownPrs = key === null ? [] : (threadPrs.get(key) ?? []);
     const provider = thread?.provider ?? claim.provider;
     const model = thread?.model ?? claim.model;

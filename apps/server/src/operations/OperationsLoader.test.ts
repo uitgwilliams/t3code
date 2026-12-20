@@ -14,6 +14,7 @@ import * as Sqlite from "../persistence/Sqlite.ts";
 import { loadOperationsData } from "./OperationsLoader.ts";
 import { blockersProjection } from "./projections/blockersProjection.ts";
 import { kanbanProjection } from "./projections/kanbanProjection.ts";
+import { overviewTotals } from "./projections/overviewTotals.ts";
 import { pendingCardsProjection } from "./projections/pendingCardsProjection.ts";
 import { workersProjection } from "./projections/workersProjection.ts";
 
@@ -217,6 +218,38 @@ it.effect(
       );
       expect(workersProjection(full, now)).toEqual(workersProjection(work, now));
       expect(blockersProjection(full)).toEqual(blockersProjection(work));
+
+      for (const [reviewDecision, checksState, pendingReason] of [
+        ["approved", "passing", "idle_open_pr_approved"],
+        [null, null, "idle_open_pr_unreviewed"],
+      ] as const) {
+        yield* sql`
+          UPDATE orchestration_v2_projection_threads SET payload_json = ${JSON.stringify({
+            pullRequests: [
+              { ...openLink, snapshot: { ...openLink.snapshot, reviewDecision, checksState } },
+            ],
+          })} WHERE thread_id = 'open-pr'
+        `;
+        const idle = yield* loadOperationsData(input);
+        const pending = yield* pendingCardsProjection({ ...idle, environmentId, now });
+        const kanban = kanbanProjection({ ...idle, cutoff, board: null });
+        const totals = overviewTotals(
+          idle,
+          kanban,
+          pending,
+          [],
+          () => true,
+        )(ProjectId.make("project"));
+        expect(kanban.page("pending").items).toContainEqual(
+          expect.objectContaining({
+            threadRef: { threadId: "open-pr", environmentId },
+            pendingReason,
+            prRef: expect.objectContaining({ checksState, headVerification: "unknown" }),
+          }),
+        );
+        expect(totals.progress?.pending).toBe(work.page("pending").totalCount + 1);
+        expect(totals.progress?.pending).toBe(kanban.page("pending").totalCount);
+      }
 
       yield* sql`DELETE FROM orchestration_v2_projection_turn_items WHERE turn_item_id = 'secret'`;
       yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'interrupted' WHERE run_id = 'long-2473'`;
@@ -562,5 +595,208 @@ it.effect("marks coverage partial when linked PR rows exceed the cap", () =>
     const data = yield* loadOperationsData({ environmentId, cutoff, now, claims: [] });
     expect(data).toMatchObject({ coverage: "partial", count: null });
     expect(data.linkedPrs).toHaveLength(32_768);
+
+    const foreign = yield* loadOperationsData({
+      environmentId,
+      cutoff,
+      now,
+      projectIds: [ProjectId.make("outside")],
+      claims: pullRequests.map(({ number }) => ({
+        pr: number,
+        repo: "owner/repo",
+        workerThreadId: null,
+        runId: null,
+      })),
+    });
+    expect(foreign).toMatchObject({ coverage: "partial", count: null });
+    expect(foreign.linkedPrs).toHaveLength(32_768);
+  }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+const projectP = ProjectId.make("p");
+const projectX = ProjectId.make("x");
+const pr7 = {
+  host: "github.com",
+  repository: "owner/repo",
+  number: 7,
+  url: "https://github.com/Owner/Repo/pull/7",
+  source: "manual",
+};
+const open7 = {
+  ...pr7,
+  snapshot: {
+    state: "open",
+    title: "Open",
+    isDraft: false,
+    syncedAt: old,
+    reviewDecision: "review-required",
+  },
+  watch: { headSha: "local-head" },
+};
+
+it.effect.each([[1], [32_769]] as const)(
+  "uses the newest PR snapshot across projects with %s older foreign copies",
+  ([copies]) =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const merged = {
+        ...pr7,
+        url: "https://github.com/owner/repo/pull/7",
+        snapshot: { ...open7.snapshot, state: "merged", title: "Merged", syncedAt: recent },
+        watch: { headSha: "foreign-head" },
+      };
+      yield* sql`
+      INSERT INTO orchestration_v2_projection_threads
+        (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+      VALUES ('z-local', ${projectP}, '', 'codex', 'local', 'default', ${old}, ${recent},
+              ${JSON.stringify({ settledAt: recent, pullRequests: [open7] })}),
+        ('x-live', ${projectX}, 'Live', 'codex', 'local', 'default', ${old}, ${recent},
+              ${JSON.stringify({ pullRequests: [merged] })}),
+        ('x-missing', ${projectX}, 'Missing', 'codex', 'local', 'default', ${old}, ${recent},
+              ${JSON.stringify({ pullRequests: [{ ...pr7, snapshot: null }] })}),
+        ('x-unrelated', ${projectX}, 'Unrelated', 'codex', 'local', 'default', ${old}, ${recent},
+              ${JSON.stringify({ pullRequests: [{ ...merged, repository: "other/repo", snapshot: { ...merged.snapshot, state: "open" } }] })})
+    `;
+      yield* sql`
+      INSERT INTO orchestration_v2_projection_runs
+        (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+      VALUES ('done', 'z-local', 1, 'codex', 'completed', ${old}, ${recent}, '{}'),
+        ('live', 'x-live', 1, 'codex', 'running', ${recent}, NULL, '{}')
+    `;
+      yield* sql`
+      WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${copies})
+      INSERT INTO orchestration_v2_projection_threads
+        (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+      SELECT printf('a-old-%05d', i), ${projectX}, 'Old', 'codex', 'local', 'default', ${old}, ${old},
+        ${JSON.stringify({ pullRequests: [{ ...merged, snapshot: { ...merged.snapshot, syncedAt: old } }] })}
+      FROM n
+    `;
+      const claim = {
+        environmentId,
+        owningProjectId: projectX,
+        taskId: "task",
+        pickId: "pick",
+        repo: pr7.repository,
+        pr: 7,
+        status: "running",
+        updatedAt: recent,
+        createdAt: recent,
+        workerThreadId: null,
+        runId: null,
+      };
+      const results = [];
+      for (const projectIds of [[projectP], undefined]) {
+        const claims = copies === 1 ? [] : [claim];
+        const data = yield* loadOperationsData({
+          environmentId,
+          cutoff,
+          now,
+          claims,
+          ...(projectIds && { projectIds }),
+        });
+        expect(data.coverage).toBe("covered");
+        const decisions = yield* pendingCardsProjection({ ...data, environmentId, now });
+        const board = kanbanProjection({
+          ...data,
+          cutoff,
+          board: { claims, stale: [] },
+          projectId: projectIds?.[0],
+        });
+        const totals = overviewTotals(data, board, decisions, claims, () => true)(projectP);
+        const cards = columns
+          .flatMap((column) => board.page(column).items)
+          .filter((card) => card.projectId === projectP);
+        results.push({ totals, cards });
+      }
+      expect(results[1]).toEqual(results[0]);
+      for (const { totals, cards } of results) {
+        expect(totals).toMatchObject({
+          linkedOpenPrCount: 0,
+          linkedPrChecksSummary: { passing: 0, failing: 0, pending: 0, unknown: 0 },
+        });
+        expect(cards).toMatchObject([
+          {
+            column: "completed",
+            title: "Merged",
+            prRef: {
+              state: "merged",
+              syncedAt: recent,
+              url: pr7.url,
+              lastObservedHeadSha: "local-head",
+              headObservedAt: old,
+            },
+          },
+        ]);
+      }
+
+      if (copies > 1) {
+        yield* sql`DELETE FROM orchestration_v2_projection_threads WHERE thread_id = 'x-live'`;
+        yield* sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.pullRequests[0].snapshot.syncedAt', ${recent})
+        WHERE thread_id = 'z-local'
+      `;
+        const data = yield* loadOperationsData({
+          environmentId,
+          cutoff,
+          now,
+          claims: [claim],
+          projectIds: [projectP],
+        });
+        expect(data.coverage).toBe("covered");
+        const board = kanbanProjection({
+          ...data,
+          cutoff,
+          board: { claims: [claim], stale: [] },
+          projectId: projectP,
+        });
+        expect(board.page("reviewing").items).toMatchObject([
+          { threadRef: { threadId: "z-local" }, prRef: { state: "open", url: pr7.url } },
+        ]);
+      }
+    }).pipe(Effect.provide(Sqlite.layerMemory)),
+);
+
+it.effect("keeps a foreign board's archived PR out of its thread owner's totals", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const threadId = ThreadId.make("archive");
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_threads
+        (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, archived_at, payload_json)
+      VALUES (${threadId}, ${projectP}, 'Archive', 'codex', 'local', 'default', ${old}, ${old}, ${old},
+        ${JSON.stringify({ pullRequests: [open7] })})
+    `;
+    const claim = {
+      environmentId,
+      owningProjectId: projectX,
+      taskId: "task",
+      pickId: "pick",
+      repo: pr7.repository,
+      pr: null,
+      status: "running",
+      updatedAt: recent,
+      createdAt: recent,
+      workerThreadId: threadId,
+      runId: null,
+    };
+    for (const claims of [[], [claim], [{ ...claim, owningProjectId: projectP }]]) {
+      const data = yield* loadOperationsData({ environmentId, cutoff, now, claims });
+      const decisions = yield* pendingCardsProjection({ ...data, environmentId, now });
+      const board = kanbanProjection({ ...data, cutoff, board: { claims, stale: [] } });
+      const totals = overviewTotals(data, board, decisions, claims, () => true);
+      expect(totals(projectP).linkedOpenPrCount).toBe(
+        claims[0]?.owningProjectId === projectP ? 1 : 0,
+      );
+      expect(totals().linkedOpenPrCount).toBe(claims.length);
+    }
+    const claims = [{ ...claim, pr: 7 }];
+    const data = yield* loadOperationsData({ environmentId, cutoff, now, claims });
+    const decisions = yield* pendingCardsProjection({ ...data, environmentId, now });
+    const board = kanbanProjection({ ...data, cutoff, board: { claims, stale: [] } });
+    const totals = overviewTotals(data, board, decisions, claims, () => true);
+    expect(totals(projectP).linkedOpenPrCount).toBe(0);
+    expect(totals(projectX).linkedOpenPrCount).toBe(1);
+    expect(totals().linkedOpenPrCount).toBe(1);
   }).pipe(Effect.provide(Sqlite.layerMemory)),
 );
