@@ -11,14 +11,7 @@ import * as Semaphore from "effect/Semaphore";
 
 type Entry =
   | { readonly kind: "directory"; readonly mode: number }
-  | {
-      readonly kind: "omitted-directory";
-      readonly mode: number;
-      readonly dev: bigint;
-      readonly ino: bigint;
-      readonly ctimeNs: bigint;
-      readonly mtimeNs: bigint;
-    }
+  | { readonly kind: "omitted-directory" }
   | {
       readonly kind: "file";
       readonly mode: number;
@@ -62,7 +55,7 @@ async function snapshot(
   options: {
     readonly destination?: string;
     readonly omit?: (relative: string) => boolean;
-    readonly omitDirectories?: (relative: string) => boolean;
+    readonly omitNodeModules?: boolean;
     readonly reject?: (relative: string) => boolean;
     readonly omitLinks?: boolean;
     readonly omitGitPointers?: boolean;
@@ -81,12 +74,8 @@ async function snapshot(
       throw new Error("OpenCode trial output contains a protected or omitted path.");
     }
     const expected = await NodeFSP.lstat(source, { bigint: true });
-    const omittedDir =
-      relative !== "" &&
-      expected.isDirectory() &&
-      Boolean(options.omit?.(relative) || options.omitDirectories?.(relative));
     const destination =
-      copy && options.destination !== undefined && !options.omit?.(relative) && !omittedDir
+      copy && options.destination !== undefined && !options.omit?.(relative)
         ? NodePath.join(options.destination, relative)
         : undefined;
     if (expected.isSymbolicLink()) {
@@ -115,26 +104,19 @@ async function snapshot(
     const opened = await handle.stat({ bigint: true });
     if (!stable(expected, opened)) throw new Error("The worktree changed during validation.");
     if (opened.isDirectory()) {
-      if (omittedDir) {
-        entries.set(relative, {
-          kind: "omitted-directory",
-          mode,
-          dev: opened.dev,
-          ino: opened.ino,
-          ctimeNs: opened.ctimeNs,
-          mtimeNs: opened.mtimeNs,
-        });
-      } else {
-        entries.set(relative, { kind: "directory", mode });
-        if (destination !== undefined) await NodeFSP.mkdir(destination, { mode: 0o700 });
-        const directory = fdPath(handle.fd);
-        for (const name of (await NodeFSP.readdir(directory)).sort()) {
-          await visit(
-            NodePath.join(directory, name),
-            NodePath.join(relative, name),
-            destination !== undefined,
-          );
-        }
+      if (options.omitNodeModules && NodePath.basename(relative) === "node_modules") {
+        entries.set(relative, { kind: "omitted-directory" });
+        return;
+      }
+      entries.set(relative, { kind: "directory", mode });
+      if (destination !== undefined) await NodeFSP.mkdir(destination, { mode: 0o700 });
+      const directory = fdPath(handle.fd);
+      for (const name of (await NodeFSP.readdir(directory)).sort()) {
+        await visit(
+          NodePath.join(directory, name),
+          NodePath.join(relative, name),
+          destination !== undefined,
+        );
       }
     } else {
       const prefix = Buffer.alloc(7);
@@ -176,16 +158,7 @@ async function snapshot(
 function sameEntry(left: Entry | undefined, right: Entry | undefined): boolean {
   if (left === undefined || right === undefined) return left === right;
   if (left.kind === "link") return right.kind === "link" && left.target === right.target;
-  if (left.kind === "omitted-directory") {
-    return (
-      right.kind === "omitted-directory" &&
-      left.mode === right.mode &&
-      left.dev === right.dev &&
-      left.ino === right.ino &&
-      left.ctimeNs === right.ctimeNs &&
-      left.mtimeNs === right.mtimeNs
-    );
-  }
+  if (left.kind === "omitted-directory") return right.kind === "omitted-directory";
   return (
     right.kind === left.kind &&
     left.mode === right.mode &&
@@ -206,34 +179,6 @@ async function setModes(root: string, entries: Tree): Promise<void> {
       await NodeFSP.chmod(NodePath.join(root, path), entry.mode);
     }
   }
-}
-
-async function moveWithoutReplace(source: string, destination: string): Promise<void> {
-  await new Promise<void>((resolve, reject) => {
-    NodeChildProcess.execFile(
-      "/usr/bin/mv",
-      ["--update=none-fail", "--no-copy", "-T", "--", source, destination],
-      { env: { PATH: "/usr/bin:/bin" } },
-      (error) => (error === null ? resolve() : reject(error)),
-    );
-  });
-}
-
-async function pathExists(path: string): Promise<boolean> {
-  try {
-    await NodeFSP.lstat(path);
-    return true;
-  } catch (cause) {
-    if (cause instanceof Error && "code" in cause && cause.code === "ENOENT") return false;
-    return true;
-  }
-}
-
-async function hasAnyPath(root: string, paths: ReadonlyArray<string>): Promise<boolean> {
-  for (const path of paths) {
-    if (await pathExists(NodePath.join(root, path))) return true;
-  }
-  return false;
 }
 
 export function trialGit(
@@ -479,25 +424,15 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
   readonly protectedPath: (relative: string) => boolean;
   readonly writable: boolean;
 }) {
-  const preservedScratches = new Set<string>();
   const root = yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: () => NodeFSP.mkdtemp(NodePath.join(NodePath.dirname(input.cwd), ".opencode-trial-")),
       catch: workspaceError,
     }),
     (path) =>
-      Effect.promise(async () => {
-        if (preservedScratches.size === 0) {
-          await NodeFSP.rm(path, { recursive: true, force: true }).catch(() => undefined);
-          return;
-        }
-        for (const name of await NodeFSP.readdir(path).catch(() => [])) {
-          const entry = NodePath.join(path, name);
-          if (!preservedScratches.has(entry)) {
-            await NodeFSP.rm(entry, { recursive: true, force: true }).catch(() => undefined);
-          }
-        }
-      }),
+      Effect.promise(() =>
+        NodeFSP.rm(path, { recursive: true, force: true }).catch(() => undefined),
+      ),
   );
 
   const workspace = yield* Effect.tryPromise({
@@ -531,10 +466,10 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
         underPath(input.cwd, relative, initialHooks) ||
         initialMonitors.some((path) => underPath(input.cwd, relative, path)) ||
         initialConfig.some((file) => underPath(input.cwd, relative, file));
-      const omitDirectories = (path: string) => path !== "" && protectedPath(path);
       const source = await snapshot(input.cwd, {
         destination: directory,
-        omit: omitDirectories,
+        omit: (path) => path !== "" && protectedPath(path),
+        omitNodeModules: true,
         omitLinks: true,
         omitGitPointers: true,
       });
@@ -556,22 +491,26 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
         }
         return false;
       };
+      const hasOmittedDirectory = Array.from(source.values()).some(
+        (entry) => entry.kind === "omitted-directory",
+      );
       let baseline = source;
       let visible: Tree = new Map(Array.from(source).filter(([path]) => !isOmitted(path)));
       await setModes(directory, visible);
 
       const writeBack = Effect.fn("OpenCodeTrialWorktree.writeBack")(function* () {
+        if (hasOmittedDirectory) {
+          return yield* new TrialWorkspaceError({
+            detail:
+              "Read-write OpenCode trials are not supported yet for worktrees with node_modules.",
+          });
+        }
         yield* Effect.tryPromise({
           try: async () => {
             const scratch = await NodeFSP.mkdtemp(NodePath.join(root, "writeback-"));
-            const result = NodePath.join(scratch, "result");
-            const staged = NodePath.join(scratch, "staged");
-            const omittedDirs = Array.from(baseline).filter(
-              (item): item is [string, Extract<Entry, { readonly kind: "omitted-directory" }>] =>
-                item[1].kind === "omitted-directory",
-            );
-            const omittedPaths = omittedDirs.map(([path]) => path);
             try {
+              const result = NodePath.join(scratch, "result");
+              const staged = NodePath.join(scratch, "staged");
               const output = await snapshot(directory, {
                 destination: result,
                 reject: isOmitted,
@@ -619,7 +558,7 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
               )
                 throw new Error("OpenCode trial output changes Git configuration.");
               await rejectIgnored(input.cwd, gitDirectory, changes);
-              const current = await snapshot(input.cwd, { destination: staged, omitDirectories });
+              const current = await snapshot(input.cwd, { destination: staged });
               if (!sameTree(baseline, current))
                 throw new Error("The task worktree changed while the trial ran.");
               for (const [path, entry] of Array.from(visible).reverse()) {
@@ -649,77 +588,15 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
               ]);
               await rejectIgnored(staged, gitDirectory, changes);
               await setModes(staged, next);
-              if (!sameTree(baseline, await snapshot(input.cwd, { omitDirectories }))) {
+              if (!sameTree(baseline, await snapshot(input.cwd))) {
                 throw new Error("The task worktree changed while trial output was being staged.");
               }
               await rejectGitCommandDrivers(input.cwd);
-              const moved: Array<string> = [];
-              let exchanged = false;
-              try {
-                for (const [path, entry] of omittedDirs) {
-                  const livePath = NodePath.join(input.cwd, path);
-                  const stagedPath = NodePath.join(staged, path);
-                  const before = await NodeFSP.lstat(livePath, { bigint: true });
-                  if (
-                    !before.isDirectory() ||
-                    before.dev !== entry.dev ||
-                    before.ino !== entry.ino
-                  ) {
-                    throw new Error(
-                      "The task worktree changed while trial output was being staged.",
-                    );
-                  }
-                  await NodeFSP.rename(livePath, stagedPath);
-                  moved.push(path);
-                  const after = await NodeFSP.lstat(stagedPath, { bigint: true });
-                  if (!after.isDirectory() || after.dev !== entry.dev || after.ino !== entry.ino) {
-                    throw new Error(
-                      "The task worktree changed while trial output was being staged.",
-                    );
-                  }
-                  next.set(path, {
-                    kind: "omitted-directory",
-                    mode: Number(after.mode & 0o7777n),
-                    dev: after.dev,
-                    ino: after.ino,
-                    ctimeNs: after.ctimeNs,
-                    mtimeNs: after.mtimeNs,
-                  });
-                }
-                await exchange(staged, input.cwd);
-                exchanged = true;
-                if (await hasAnyPath(staged, omittedPaths)) {
-                  throw new Error(
-                    "An omitted path was recreated in the task worktree during write-back.",
-                  );
-                }
-              } catch (error) {
-                if (exchanged) {
-                  try {
-                    await exchange(staged, input.cwd);
-                    exchanged = false;
-                  } catch {
-                    // Preserved below if staged still holds an omitted path.
-                  }
-                }
-                if (!exchanged) {
-                  for (const path of moved.toReversed()) {
-                    await moveWithoutReplace(
-                      NodePath.join(staged, path),
-                      NodePath.join(input.cwd, path),
-                    ).catch(() => undefined);
-                  }
-                }
-                throw error;
-              }
+              await exchange(staged, input.cwd);
               baseline = next;
               visible = output;
             } finally {
-              if (await hasAnyPath(staged, omittedPaths)) {
-                preservedScratches.add(scratch);
-              } else {
-                await NodeFSP.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
-              }
+              await NodeFSP.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
             }
           },
           catch: workspaceError,

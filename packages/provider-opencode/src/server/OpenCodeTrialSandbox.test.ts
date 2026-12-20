@@ -32,7 +32,6 @@ case "$1" in
   pointer) printf 'gitdir: /synthetic/git\\n' > "$2" ;;
   rename) mv -- "$2" "$3" ;;
   symlink) ln -s -- "$2" "$3" ;;
-  hardlink) ln -- "$2" "$3" ;;
   mode) chmod 0700 -- "$2" ;;
   delete) rm -r -- "$2" ;;
   absent) test ! -e "$2" ;;
@@ -964,228 +963,131 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
-  "omits hard-linked node_modules and extra-protected dirs while still refusing copied or output hard links",
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+  "prepares hard-linked node_modules at any depth and refuses write-back before staging",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const fixture = yield* setup();
       const storeFile = NodePath.join(NodePath.dirname(fixture.worktreesRoot), "pnpm-store-file");
       yield* fs.writeFileString(storeFile, "store-fixture\n");
-
-      const nodeModulesFile = NodePath.join(
-        fixture.cwd,
-        "node_modules",
-        ".pnpm",
-        "pkg",
-        "index.js",
-      );
-      yield* fs.makeDirectory(NodePath.dirname(nodeModulesFile), { recursive: true });
-      NodeFS.linkSync(storeFile, nodeModulesFile);
-
-      const extraProtectedFile = NodePath.join(fixture.cwd, "extra-secret", "nested", "key.txt");
-      yield* fs.makeDirectory(NodePath.dirname(extraProtectedFile), { recursive: true });
-      NodeFS.linkSync(storeFile, extraProtectedFile);
-
-      const extraFixture = {
-        ...fixture,
-        extraProtectedPathGlobs: [...fixture.extraProtectedPathGlobs, "extra-secret"],
-      };
-
-      const ro = yield* Sandbox.prepare({ ...extraFixture, mode: "opencode-trial-ro" });
-      const rw = yield* Sandbox.prepare({ ...extraFixture, mode: "opencode-trial-rw-sandbox" });
-      for (const sandbox of [ro, rw]) {
-        assert.strictEqual(
-          runSandbox(sandbox, fixture.environment, "absent", nodeModulesFile).status,
-          0,
-        );
-        assert.strictEqual(
-          runSandbox(sandbox, fixture.environment, "absent", extraProtectedFile).status,
-          0,
-        );
+      const dependencyPaths = ["node_modules", "nested/node_modules"];
+      for (const path of dependencyPaths) {
+        const file = NodePath.join(fixture.cwd, path, ".pnpm/pkg/index.js");
+        yield* fs.makeDirectory(NodePath.dirname(file), { recursive: true });
+        NodeFS.linkSync(storeFile, file);
       }
 
-      // Write-back of a new file inside node_modules is refused without applying safe edits.
-      const injectedNodeModules = NodePath.join(fixture.cwd, "node_modules", "injected.js");
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const trial = yield* Sandbox.prepare({
-            ...extraFixture,
-            mode: "opencode-trial-rw-sandbox",
-          });
-          assert.strictEqual(
-            runSandbox(trial, fixture.environment, "write", fixture.workspaceWrite).status,
-            0,
-          );
-          const mkdirAndWrite = NodeChildProcess.spawnSync(
-            trial.command,
-            [
-              ...trial.argv,
-              "--remount-ro",
-              "/",
-              "--",
-              "/bin/sh",
-              "-ec",
-              'mkdir -p -- "$1" && printf injected > "$2"',
-              "sh",
-              NodePath.dirname(injectedNodeModules),
-              injectedNodeModules,
-            ],
-            { env: fixture.environment, input: "", encoding: "utf8" },
-          );
-          assert.strictEqual(mkdirAndWrite.status, 0, mkdirAndWrite.stderr);
-          const refused = yield* trial.writeBack.pipe(Effect.flip);
-          assert.include(refused.detail, "protected or omitted path");
-          assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
-          assert.isFalse(yield* fs.exists(injectedNodeModules));
-        }),
-      );
+      const readLiveTree = () =>
+        NodeFS.readdirSync(fixture.cwd, { recursive: true, withFileTypes: true })
+          .map((entry) => {
+            const path = NodePath.join(entry.parentPath, entry.name);
+            const relative = NodePath.relative(fixture.cwd, path);
+            if (entry.isDirectory()) return [relative];
+            return [
+              relative,
+              entry.isSymbolicLink() ? NodeFS.readlinkSync(path) : NodeFS.readFileSync(path),
+            ];
+          })
+          .sort(([left], [right]) => String(left).localeCompare(String(right)));
 
-      // Write-back of a hard link created in trial output is still refused.
-      const outputHardLink = NodePath.join(fixture.cwd, "hard-linked-output.txt");
-      yield* Effect.scoped(
-        Effect.gen(function* () {
-          const trial = yield* Sandbox.prepare({
-            ...extraFixture,
-            mode: "opencode-trial-rw-sandbox",
-          });
-          assert.strictEqual(
-            runSandbox(
-              trial,
-              fixture.environment,
-              "hardlink",
-              NodePath.join(fixture.cwd, "source.txt"),
-              outputHardLink,
-            ).status,
-            0,
-          );
-          const refused = yield* trial.writeBack.pipe(Effect.flip);
-          assert.include(refused.detail, "hard link or special file");
-          assert.isFalse(yield* fs.exists(outputHardLink));
-        }),
-      );
+      const ro = yield* prepareWorktree({
+        cwd: fixture.cwd,
+        protectedPath: () => false,
+        writable: false,
+      });
+      const rw = yield* prepareWorktree({
+        cwd: fixture.cwd,
+        protectedPath: () => false,
+        writable: true,
+      });
+      for (const trial of [ro, rw]) {
+        for (const path of dependencyPaths) {
+          assert.isFalse(yield* fs.exists(NodePath.join(trial.directory, path)));
+        }
+      }
 
-      // Normal rw write-back succeeds and preserves the hard-linked omitted directories.
-      assert.strictEqual(
-        runSandbox(rw, fixture.environment, "write", fixture.workspaceWrite).status,
-        0,
-      );
-      yield* rw.writeBack;
-      assert.strictEqual(yield* fs.readFileString(fixture.workspaceWrite), "written");
-      assert.strictEqual(yield* fs.readFileString(nodeModulesFile), "store-fixture\n");
-      assert.strictEqual(yield* fs.readFileString(extraProtectedFile), "store-fixture\n");
-      const secondWrite = NodePath.join(fixture.cwd, "workspace-write-2");
-      assert.strictEqual(runSandbox(rw, fixture.environment, "write", secondWrite).status, 0);
-      yield* rw.writeBack;
-      assert.strictEqual(yield* fs.readFileString(secondWrite), "written");
-      assert.strictEqual(yield* fs.readFileString(nodeModulesFile), "store-fixture\n");
-
-      // A hard link in a copied (non-omitted) path still aborts preparation.
-      const copiedHardLink = NodePath.join(fixture.cwd, "copied-hardlink.txt");
-      NodeFS.linkSync(storeFile, copiedHardLink);
-      const copiedFailure = yield* Sandbox.prepare({
-        ...extraFixture,
-        mode: "opencode-trial-ro",
-      }).pipe(Effect.flip);
-      assert.include(copiedFailure.detail, "hard link or special file");
+      const before = readLiveTree();
+      yield* fs.writeFileString(NodePath.join(rw.directory, "source.txt"), "trial edit");
+      yield* fs.writeFileString(NodePath.join(rw.directory, "new.txt"), "trial output");
+      const result = yield* Effect.result(rw.writeBack);
+      assert(result._tag === "Failure", "Write-back unexpectedly succeeded with node_modules");
+      const refused = result.failure;
+      assert.strictEqual(refused._tag, "OpenCodeTrialWorkspaceError");
+      assert.include(refused.detail, "worktrees with node_modules");
+      assert.deepEqual(readLiveTree(), before);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
-  "preserves or fails closed without data loss on concurrent atomic saves in omitted dirs",
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "refuses hard links outside node_modules, including inside a protected directory",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const fixture = yield* setup();
-      const storeFile = NodePath.join(NodePath.dirname(fixture.worktreesRoot), "concurrent-store");
-      yield* fs.writeFileString(storeFile, "initial-store\n");
-
-      const nodeModulesFile = NodePath.join(
-        fixture.cwd,
-        "node_modules",
-        ".pnpm",
-        "pkg",
-        "index.js",
-      );
-      yield* fs.makeDirectory(NodePath.dirname(nodeModulesFile), { recursive: true });
-      NodeFS.linkSync(storeFile, nodeModulesFile);
-
-      const extraProtectedFile = NodePath.join(fixture.cwd, "extra-secret", "nested", "key.txt");
-      const extraDirectFile = NodePath.join(fixture.cwd, "extra-secret", "direct.txt");
-      yield* fs.makeDirectory(NodePath.dirname(extraProtectedFile), { recursive: true });
-      NodeFS.linkSync(storeFile, extraProtectedFile);
-      yield* fs.writeFileString(extraDirectFile, "initial-direct\n");
-
-      const atomicSave = (target: string, content: string) => {
-        const temp = `${target}.tmp`;
-        NodeFS.writeFileSync(temp, content);
-        NodeFS.renameSync(temp, target);
-      };
-
-      let armStagingSave = false;
-      let stagingChecks = 0;
-      let stagingSaveRan = false;
-
-      const trial = yield* prepareWorktree({
-        cwd: fixture.cwd,
-        protectedPath: (relative) => {
-          const isExtra = relative === "extra-secret" || relative.startsWith("extra-secret/");
-          if (armStagingSave && relative === "extra-secret") {
-            stagingChecks++;
-            if (stagingChecks === 2) {
-              stagingSaveRan = true;
-              atomicSave(nodeModulesFile, "concurrent-staging-nm\n");
-              atomicSave(extraProtectedFile, "concurrent-staging-secret\n");
-            }
-          }
-          return isExtra;
-        },
-        writable: true,
+      const storeFile = NodePath.join(NodePath.dirname(fixture.worktreesRoot), "store-file");
+      yield* fs.writeFileString(storeFile, "store-fixture\n");
+      yield* fs.makeDirectory(NodePath.join(fixture.cwd, "extra-secret/nested"), {
+        recursive: true,
       });
 
-      // Concurrent atomic saves inside nested omitted subdirs during the trial.
-      yield* fs.writeFileString(NodePath.join(trial.directory, "edit1.txt"), "trial-edit-1");
-      atomicSave(nodeModulesFile, "concurrent-trial-nm\n");
-      atomicSave(extraProtectedFile, "concurrent-trial-secret\n");
-      const firstExit = yield* Effect.exit(trial.writeBack);
-      assert.strictEqual(yield* fs.readFileString(nodeModulesFile), "concurrent-trial-nm\n");
-      assert.strictEqual(yield* fs.readFileString(extraProtectedFile), "concurrent-trial-secret\n");
-      if (firstExit._tag === "Success") {
-        assert.strictEqual(
-          yield* fs.readFileString(NodePath.join(fixture.cwd, "edit1.txt")),
-          "trial-edit-1",
+      for (const relative of ["extra-secret/nested/key.txt", "copied-hardlink.txt"]) {
+        const file = NodePath.join(fixture.cwd, relative);
+        NodeFS.linkSync(storeFile, file);
+        const result = yield* Effect.result(
+          prepareWorktree({
+            cwd: fixture.cwd,
+            protectedPath: (path) => path === "extra-secret",
+            writable: false,
+          }),
         );
-      } else {
-        assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit1.txt")));
+        assert(result._tag === "Failure", `Preparation unexpectedly accepted ${relative}`);
+        assert.include(result.failure.detail, "hard link or special file");
+        yield* fs.remove(file);
       }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
 
-      // Concurrent atomic saves inside nested omitted subdirs during write-back staging.
-      yield* fs.writeFileString(NodePath.join(trial.directory, "edit2.txt"), "trial-edit-2");
-      armStagingSave = true;
-      const secondExit = yield* Effect.exit(trial.writeBack);
-      armStagingSave = false;
-      assert.isTrue(stagingSaveRan);
-      assert.strictEqual(yield* fs.readFileString(nodeModulesFile), "concurrent-staging-nm\n");
-      assert.strictEqual(
-        yield* fs.readFileString(extraProtectedFile),
-        "concurrent-staging-secret\n",
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+  "writes back without node_modules and refuses a concurrent nested save inside a protected directory",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const protectedFile = NodePath.join(fixture.cwd, "extra-secret/nested/key.txt");
+      yield* fs.makeDirectory(NodePath.dirname(protectedFile), { recursive: true });
+      yield* fs.writeFileString(protectedFile, "protected data");
+      const trial = yield* prepareWorktree({
+        cwd: fixture.cwd,
+        protectedPath: (path) => path === "extra-secret",
+        writable: true,
+      });
+      const output = NodePath.join(trial.directory, "edit.txt");
+      const live = NodePath.join(fixture.cwd, "edit.txt");
+      const hardLink = NodePath.join(trial.directory, "hard-linked-output.txt");
+      NodeFS.linkSync(NodePath.join(trial.directory, "source.txt"), hardLink);
+      const hardLinkRefusal = yield* trial.writeBack.pipe(Effect.flip);
+      assert.include(hardLinkRefusal.detail, "hard link or special file");
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "hard-linked-output.txt")));
+      yield* fs.remove(hardLink);
+
+      yield* fs.writeFileString(output, "first trial edit");
+      yield* trial.writeBack;
+      assert.strictEqual(yield* fs.readFileString(live), "first trial edit");
+      assert.strictEqual(yield* fs.readFileString(protectedFile), "protected data");
+
+      const save = `${protectedFile}.tmp`;
+      yield* fs.writeFileString(save, "concurrent save");
+      yield* fs.rename(save, protectedFile);
+      yield* fs.writeFileString(output, "second trial edit");
+      const result = yield* Effect.result(trial.writeBack);
+      assert(
+        result._tag === "Failure",
+        "Write-back unexpectedly accepted the concurrent protected save",
       );
-      if (secondExit._tag === "Success") {
-        assert.strictEqual(
-          yield* fs.readFileString(NodePath.join(fixture.cwd, "edit2.txt")),
-          "trial-edit-2",
-        );
-      } else {
-        assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit2.txt")));
-      }
-
-      // Concurrent atomic save directly in the root of an omitted dir fails closed without data loss.
-      yield* fs.writeFileString(NodePath.join(trial.directory, "edit3.txt"), "trial-edit-3");
-      atomicSave(extraDirectFile, "concurrent-direct-secret\n");
-      const directRefusal = yield* trial.writeBack.pipe(Effect.flip);
-      assert.include(directRefusal.detail, "task worktree changed");
-      assert.strictEqual(yield* fs.readFileString(extraDirectFile), "concurrent-direct-secret\n");
-      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit3.txt")));
+      assert.include(result.failure.detail, "task worktree changed");
+      assert.strictEqual(yield* fs.readFileString(live), "first trial edit");
+      assert.strictEqual(yield* fs.readFileString(protectedFile), "concurrent save");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
