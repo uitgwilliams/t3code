@@ -403,7 +403,8 @@ export const layer: Layer.Layer<
         stored === undefined ||
         (stored.status === terminal.status &&
           stored.completedAt !== null &&
-          promptDropped === (stored.promptDropped === true))
+          promptDropped === (stored.promptDropped === true) &&
+          stored.turnTokenUsage !== undefined)
       ) {
         return [];
       }

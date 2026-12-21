@@ -141,6 +141,35 @@ describe("ProviderEventIngestor terminal turns", () => {
   const providerSessionId = ProviderSessionId.make("provider-session:terminal-usage");
   const providerThreadId = ProviderThreadId.make("provider-thread:terminal-usage");
 
+  const ingestTerminal = (
+    providerTurnId: ProviderTurnId,
+    ordinal: number,
+    status: "cancelled" | "interrupted" = "cancelled",
+  ) =>
+    Effect.gen(function* () {
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const stored = yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: instanceId,
+        threadId,
+        event: {
+          type: "turn.terminal",
+          driver,
+          providerThreadId,
+          providerTurnId,
+          runOrdinal: ordinal,
+          status,
+          failure: null,
+          threadDisposition: "reusable",
+        },
+      });
+      const { providerTurns } = yield* projections.getThreadRecords(threadId, ["providerTurns"], {
+        providerTurnIds: [providerTurnId],
+      });
+      return { stored, providerTurn: providerTurns[0] };
+    });
+
   const runTerminal = (
     ordinal: number,
     storedUsage: TurnTokenUsage | undefined,
@@ -149,7 +178,6 @@ describe("ProviderEventIngestor terminal turns", () => {
     Effect.gen(function* () {
       const now = yield* DateTime.now;
       const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
-      const projections = yield* ProjectionStore.ProjectionStoreV2;
       const providerTurnId = ProviderTurnId.make(`provider-turn:terminal-usage:${ordinal}`);
       const runningTurn: OrchestrationV2ProviderTurn = {
         id: providerTurnId,
@@ -176,25 +204,8 @@ describe("ProviderEventIngestor terminal turns", () => {
         },
       });
 
-      const stored = yield* ingestor.ingestNormalized({
-        providerSessionId,
-        providerInstanceId: instanceId,
-        threadId,
-        event: {
-          type: "turn.terminal",
-          driver,
-          providerThreadId,
-          providerTurnId,
-          runOrdinal: ordinal,
-          status,
-          failure: null,
-          threadDisposition: "reusable",
-        },
-      });
-      const { providerTurns } = yield* projections.getThreadRecords(threadId, ["providerTurns"], {
-        providerTurnIds: [providerTurnId],
-      });
-      return { stored, runningTurn, startedAt: now, providerTurn: providerTurns[0] };
+      const { stored, providerTurn } = yield* ingestTerminal(providerTurnId, ordinal, status);
+      return { stored, runningTurn, startedAt: now, providerTurn };
     });
 
   const ingestTurnUpdate = (providerTurn: OrchestrationV2ProviderTurn) =>
@@ -267,6 +278,37 @@ describe("ProviderEventIngestor terminal turns", () => {
       });
       assert.lengthOf(updatedWithUsage.stored, 1);
       assert.deepEqual(updatedWithUsage.providerTurn?.turnTokenUsage, lateUsage);
+
+      // Cursor emits an ended provider_turn.updated without usage before turn.terminal.
+      const endedWithoutUsage: OrchestrationV2ProviderTurn = {
+        id: ProviderTurnId.make("provider-turn:terminal-usage:2"),
+        providerThreadId,
+        nodeId: NodeId.make("node:terminal-usage:2"),
+        runAttemptId: RunAttemptId.make("attempt:terminal-usage:2"),
+        nativeTurnRef: null,
+        ordinal: 2,
+        status: "cancelled",
+        startedAt,
+        completedAt: later,
+      };
+      const endedFirst = yield* ingestTurnUpdate(endedWithoutUsage);
+      assert.lengthOf(endedFirst.stored, 1);
+      assert.isUndefined(endedFirst.providerTurn?.turnTokenUsage);
+
+      const markedUnavailable = yield* ingestTerminal(endedWithoutUsage.id, 2, "cancelled");
+      assert.lengthOf(markedUnavailable.stored, 1);
+      assert.equal(markedUnavailable.stored[0]?.event.type, "provider-turn.updated");
+      assert.equal(markedUnavailable.providerTurn?.status, "cancelled");
+      assert.deepEqual(markedUnavailable.providerTurn?.completedAt, later);
+      assert.deepEqual(markedUnavailable.providerTurn?.turnTokenUsage, unavailableUsage);
+
+      const repeatedTerminal = yield* ingestTerminal(endedWithoutUsage.id, 2, "cancelled");
+      assert.isEmpty(repeatedTerminal.stored);
+      assert.deepEqual(repeatedTerminal.providerTurn?.turnTokenUsage, unavailableUsage);
+
+      const repeatedEndedUpdate = yield* ingestTurnUpdate(endedWithoutUsage);
+      assert.isEmpty(repeatedEndedUpdate.stored);
+      assert.deepEqual(repeatedEndedUpdate.providerTurn?.turnTokenUsage, unavailableUsage);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -304,6 +346,23 @@ describe("ProviderEventIngestor terminal turns", () => {
       });
       assert.isEmpty(repeatedComplete.stored);
       assert.deepEqual(repeatedComplete.providerTurn?.turnTokenUsage, completeUsage);
+
+      const endedWithUsage: OrchestrationV2ProviderTurn = {
+        id: ProviderTurnId.make("provider-turn:terminal-usage:3"),
+        providerThreadId,
+        nodeId: NodeId.make("node:terminal-usage:3"),
+        runAttemptId: RunAttemptId.make("attempt:terminal-usage:3"),
+        nativeTurnRef: null,
+        ordinal: 3,
+        status: "cancelled",
+        startedAt: complete.startedAt,
+        completedAt: DateTime.add(complete.startedAt, { seconds: 1 }),
+        turnTokenUsage: completeUsage,
+      };
+      yield* ingestTurnUpdate(endedWithUsage);
+      const terminalAfterEndedWithUsage = yield* ingestTerminal(endedWithUsage.id, 3, "cancelled");
+      assert.isEmpty(terminalAfterEndedWithUsage.stored);
+      assert.deepEqual(terminalAfterEndedWithUsage.providerTurn?.turnTokenUsage, completeUsage);
     }).pipe(Effect.provide(layer)),
   );
 });
