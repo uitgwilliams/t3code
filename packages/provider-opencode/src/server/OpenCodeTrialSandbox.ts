@@ -109,6 +109,19 @@ const protectedTrialGlobs = [
   "*auth*",
 ];
 
+export const trialSandboxInstructions =
+  "Dependencies are not installed in this sandbox; do not install packages or run tests, typecheck, or builds, and state what checks should be run instead.";
+
+const packageManagerDenyResources = [
+  "npm",
+  "npx",
+  "yarn",
+  "pnpm",
+  "corepack",
+  "vp i",
+  "vp install",
+].flatMap((command) => [command, `${command} *`]);
+
 export function permissionRules(
   mode: OpenCodeTrialSandboxMode,
   policy: Pick<ProviderAdapterRuntimePolicy, "runtimeMode" | "interactionMode">,
@@ -133,6 +146,13 @@ export function permissionRules(
     rule("subagent", "deny"),
     rule("webfetch", "deny"),
     rule("external_directory", "deny"),
+    // Last matching rule wins; package-manager denies must follow the shell/bash allows.
+    ...(shell
+      ? packageManagerDenyResources.flatMap((resource): Permission.Rule[] => [
+          { action: "shell", resource, effect: "deny" },
+          { action: "bash", resource, effect: "deny" },
+        ])
+      : []),
     ...protectedTrialGlobs.flatMap((resource): Permission.Rule[] => [
       { action: "read", resource, effect: "deny" },
       { action: "edit", resource, effect: "deny" },

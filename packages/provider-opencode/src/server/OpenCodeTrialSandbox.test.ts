@@ -202,6 +202,47 @@ it("evaluates non-interactive OpenCode permissions for every trial and runtime m
         );
         assert.strictEqual(evaluatePermission(permissions, "shell"), expectShell, context);
         assert.strictEqual(evaluatePermission(permissions, "bash"), expectShell, context);
+        for (const action of ["shell", "bash"] as const) {
+          for (const allowed of ["git status", "vp test run foo.test.ts", "vp info"]) {
+            assert.strictEqual(
+              evaluatePermission(permissions, action, allowed),
+              expectShell,
+              `${context} ${action} ${allowed}`,
+            );
+          }
+          for (const denied of [
+            "npm",
+            "npm install",
+            "npx",
+            "npx vitest",
+            "yarn",
+            "yarn add pkg",
+            "pnpm",
+            "pnpm install",
+            "corepack",
+            "corepack enable",
+            "vp i",
+            "vp i --frozen-lockfile",
+            "vp install",
+            "vp install pkg",
+          ]) {
+            assert.strictEqual(
+              evaluatePermission(permissions, action, denied),
+              "deny",
+              `${context} ${action} ${denied}`,
+            );
+          }
+        }
+        if (mode === "opencode-trial-ro") {
+          assert.deepStrictEqual(
+            permissions.filter((rule) => rule.action === "shell" || rule.action === "bash"),
+            [
+              { action: "shell", resource: "*", effect: "deny" },
+              { action: "bash", resource: "*", effect: "deny" },
+            ],
+            context,
+          );
+        }
         assert.strictEqual(
           evaluatePermission(permissions, "edit", "src/index.ts"),
           expectEdit,
@@ -1084,7 +1125,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
 );
 
 it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
-  "prepares hard-linked node_modules at any depth and refuses write-back before staging",
+  "prepares read-only trials with hard-linked node_modules and refuses writable trials at prepare",
   () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -1111,31 +1152,70 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAva
           })
           .sort(([left], [right]) => String(left).localeCompare(String(right)));
 
+      const before = readLiveTree();
       const ro = yield* prepareWorktree({
         cwd: fixture.cwd,
         protectedPath: () => false,
         writable: false,
       });
-      const rw = yield* prepareWorktree({
-        cwd: fixture.cwd,
-        protectedPath: () => false,
-        writable: true,
-      });
-      for (const trial of [ro, rw]) {
-        for (const path of dependencyPaths) {
-          assert.isFalse(yield* fs.exists(NodePath.join(trial.directory, path)));
-        }
+      for (const path of dependencyPaths) {
+        assert.isFalse(yield* fs.exists(NodePath.join(ro.directory, path)));
       }
 
-      const before = readLiveTree();
-      yield* fs.writeFileString(NodePath.join(rw.directory, "source.txt"), "trial edit");
-      yield* fs.writeFileString(NodePath.join(rw.directory, "new.txt"), "trial output");
-      const result = yield* Effect.result(rw.writeBack);
-      assert(result._tag === "Failure", "Write-back unexpectedly succeeded with node_modules");
-      const refused = result.failure;
-      assert.strictEqual(refused._tag, "OpenCodeTrialWorkspaceError");
-      assert.include(refused.detail, "worktrees with node_modules");
+      const rwResult = yield* Effect.result(
+        prepareWorktree({
+          cwd: fixture.cwd,
+          protectedPath: () => false,
+          writable: true,
+        }).pipe(Effect.scoped),
+      );
+      assert(
+        rwResult._tag === "Failure",
+        "Prepare unexpectedly succeeded for writable node_modules",
+      );
+      assert.strictEqual(rwResult.failure._tag, "OpenCodeTrialWorkspaceError");
+      assert.strictEqual(
+        rwResult.failure.detail,
+        "Read-write OpenCode trials are not supported yet for worktrees with node_modules.",
+      );
       assert.deepEqual(readLiveTree(), before);
+
+      // Defense in depth: writeBack still refuses if invoked on a worktree snapshot with node_modules.
+      const writeBackResult = yield* Effect.result(ro.writeBack);
+      assert(
+        writeBackResult._tag === "Failure",
+        "Write-back unexpectedly succeeded with node_modules",
+      );
+      assert.strictEqual(writeBackResult.failure._tag, "OpenCodeTrialWorkspaceError");
+      assert.strictEqual(
+        writeBackResult.failure.detail,
+        "Read-write OpenCode trials are not supported yet for worktrees with node_modules.",
+      );
+      assert.deepEqual(readLiveTree(), before);
+
+      yield* fs.remove(NodePath.join(fixture.cwd, "node_modules"), { recursive: true });
+      const nestedRo = yield* prepareWorktree({
+        cwd: fixture.cwd,
+        protectedPath: () => false,
+        writable: false,
+      });
+      assert.isFalse(yield* fs.exists(NodePath.join(nestedRo.directory, "nested/node_modules")));
+      const nestedRw = yield* Effect.result(
+        prepareWorktree({
+          cwd: fixture.cwd,
+          protectedPath: () => false,
+          writable: true,
+        }).pipe(Effect.scoped),
+      );
+      assert(
+        nestedRw._tag === "Failure",
+        "Prepare unexpectedly succeeded for writable nested node_modules",
+      );
+      assert.strictEqual(nestedRw.failure._tag, "OpenCodeTrialWorkspaceError");
+      assert.strictEqual(
+        nestedRw.failure.detail,
+        "Read-write OpenCode trials are not supported yet for worktrees with node_modules.",
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
