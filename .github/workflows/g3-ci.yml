@@ -345,40 +345,95 @@ jobs:
         timeout-minutes: 1
         run: |
           bash scripts/ci/run-step.sh trial-sandbox-caps "Verify OpenCode trial sandbox capabilities" bash -euo pipefail -s <<'EOF'
-            failed=0
-            if [[ ! -x /usr/bin/bwrap ]]; then
-              echo "::error::OpenCode trial sandbox tests require executable /usr/bin/bwrap (install bubblewrap)." >&2
-              failed=1
-            elif ! /usr/bin/bwrap \
-              --unshare-all \
-              --unshare-user \
-              --disable-userns \
-              --cap-drop ALL \
-              --new-session \
-              --die-with-parent \
-              --ro-bind /usr /usr \
-              --symlink usr/bin /bin \
-              --symlink usr/lib /lib \
-              --symlink usr/lib64 /lib64 \
-              -- /bin/true; then
-              echo "::error::/usr/bin/bwrap failed its unprivileged user-namespace sandbox check (ensure Bubblewrap >= 0.8 and an AppArmor userns profile for /usr/bin/bwrap)." >&2
-              failed=1
-            else
-              /usr/bin/bwrap --version
-            fi
+          trial_mv="/usr/local/libexec/uit-coreutils/mv"
+          if [[ ! -x "$trial_mv" ]]; then
+            echo "::error::OpenCode trial sandbox tests require executable ${trial_mv} to overlay /usr/bin/mv (GNU coreutils >= 9.5)." >&2
+            exit 1
+          fi
 
-            tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/g3-mv-exchange-XXXXXX")"
-            trap 'rm -rf -- "$tmp_dir"' EXIT
-            mkdir "$tmp_dir/left" "$tmp_dir/right"
-            if ! /usr/bin/mv --exchange --no-copy -T -- "$tmp_dir/left" "$tmp_dir/right"; then
-              mv_version="$({ /usr/bin/mv --version 2>/dev/null || true; } | sed -n '1p')"
-              echo "::error::OpenCode trial sandbox tests require /usr/bin/mv --exchange (GNU coreutils >= 9.5); found: ${mv_version:-unknown}." >&2
-              failed=1
-            else
-              /usr/bin/mv --version | sed -n '1p'
-            fi
+          uid="$(id -u)"
+          gid="$(id -g)"
+          groups="$(id -G | tr ' ' ',')"
+          env_file="$(umask 077 && mktemp "${RUNNER_TEMP:-/tmp}/g3-trial-mv-env-XXXXXX")"
+          trap 'rm -f -- "$env_file"' EXIT
+          env -0 > "$env_file"
 
-            exit "$failed"
+          exec_with_env='import os, sys
+          env_file = sys.argv[1]
+          cmd = sys.argv[2:]
+          with open(env_file, "rb") as fh:
+              raw = fh.read()
+          os.unlink(env_file)
+          env = {}
+          for entry in raw.split(b"\0"):
+              if b"=" in entry:
+                  key, value = entry.split(b"=", 1)
+                  env[os.fsdecode(key)] = os.fsdecode(value)
+          os.execvpe(cmd[0], cmd, env)'
+
+          read -r -d '' probe_script <<'PROBE' || true
+          trial_mv="$1"
+          expected_uid="$2"
+          failed=0
+          if [[ "$(id -u)" != "$expected_uid" ]]; then
+            echo "::error::Expected uid ${expected_uid} inside the /usr/bin/mv mount namespace, got $(id -u)." >&2
+            exit 1
+          fi
+          if [[ ! -x /usr/bin/bwrap ]]; then
+            echo "::error::OpenCode trial sandbox tests require executable /usr/bin/bwrap (install bubblewrap)." >&2
+            failed=1
+          elif ! /usr/bin/bwrap \
+            --unshare-all \
+            --unshare-user \
+            --disable-userns \
+            --cap-drop ALL \
+            --new-session \
+            --die-with-parent \
+            --ro-bind /usr /usr \
+            --tmpfs /usr/local \
+            --remount-ro /usr/local \
+            --symlink usr/bin /bin \
+            --symlink usr/lib /lib \
+            --symlink usr/lib64 /lib64 \
+            -- /bin/true; then
+            echo "::error::/usr/bin/bwrap failed its unprivileged user-namespace sandbox check inside the /usr/bin/mv mount namespace (ensure Bubblewrap >= 0.8 and an AppArmor userns profile for /usr/bin/bwrap)." >&2
+            failed=1
+          else
+            /usr/bin/bwrap --version
+          fi
+
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/g3-mv-exchange-XXXXXX")"
+          trap 'rm -rf -- "$tmp_dir"' EXIT
+          mkdir "$tmp_dir/left" "$tmp_dir/right"
+          if ! /usr/bin/mv --exchange --no-copy -T -- "$tmp_dir/left" "$tmp_dir/right"; then
+            mv_version="$({ /usr/bin/mv --version 2>/dev/null || true; } | sed -n '1p')"
+            echo "::error::OpenCode trial sandbox tests require /usr/bin/mv --exchange (GNU coreutils >= 9.5) via ${trial_mv}; found: ${mv_version:-unknown}." >&2
+            failed=1
+          else
+            /usr/bin/mv --version | sed -n '1p'
+          fi
+
+          exit "$failed"
+          PROBE
+
+          # Overlay /usr/bin/mv in a private mount namespace via sudo unshare rather than an
+          # outer bwrap: Ubuntu's bwrap AppArmor profile stacks unpriv_bwrap on children and
+          # denies capabilities, breaking the inner bwrap user-namespace sandbox.
+          sudo -n -- unshare --mount --propagation private -- \
+            bash -euo pipefail -c '
+              mv_bin="$1"
+              uid="$2"
+              gid="$3"
+              groups="$4"
+              env_file="$5"
+              exec_with_env="$6"
+              shift 6
+              mount --bind "$mv_bin" /usr/bin/mv
+              mount -o bind,remount,ro /usr/bin/mv
+              exec setpriv --reuid="$uid" --regid="$gid" --groups="$groups" --inh-caps=-all -- \
+                python3 -c "$exec_with_env" "$env_file" "$@"
+            ' _ "$trial_mv" "$uid" "$gid" "$groups" "$env_file" "$exec_with_env" \
+            bash -euo pipefail -c "$probe_script" _ "$trial_mv" "$uid"
           EOF
 
       - name: Setup Vite+
@@ -657,14 +712,75 @@ jobs:
           VITEST_MAX_WORKERS: "4"
         run: |
           set -euo pipefail
-          filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web')
-          if [[ -n "$TEST_PACKAGES" ]]; then
-            filters=()
-            for package in $TEST_PACKAGES; do filters+=(--filter "$package"); done
+          other_filters=()
+          run_opencode=false
+          if [[ -z "${TEST_PACKAGES//[[:space:]]/}" ]]; then
+            other_filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' --filter '!@t3tools/provider-opencode')
+            run_opencode=true
+          else
+            read -ra test_packages <<< "$TEST_PACKAGES"
+            for package in "${test_packages[@]}"; do
+              if [[ "$package" == "@t3tools/provider-opencode" ]]; then
+                run_opencode=true
+              else
+                other_filters+=(--filter "$package")
+              fi
+            done
           fi
-          # The runner's trace writer can crash on surrogate pairs in test output.
-          bash scripts/ci/run-step.sh --safe-output test-packages "Test" \
-            vp run --parallel --concurrency-limit 2 "${filters[@]}" test
+
+          if ((${#other_filters[@]} > 0)); then
+            # The runner's trace writer can crash on surrogate pairs in test output.
+            bash scripts/ci/run-step.sh --safe-output test-packages "Test" \
+              vp run --parallel --concurrency-limit 2 "${other_filters[@]}" test
+          fi
+
+          if [[ "$run_opencode" == true ]]; then
+            # Wrap only @t3tools/provider-opencode in the private /usr/bin/mv mount namespace.
+            bash scripts/ci/run-step.sh --safe-output test-provider-opencode "Test (@t3tools/provider-opencode)" \
+              bash -euo pipefail -s <<'EOF'
+          trial_mv="/usr/local/libexec/uit-coreutils/mv"
+          if [[ ! -x "$trial_mv" ]]; then
+            echo "::error::OpenCode trial sandbox tests require executable ${trial_mv} to overlay /usr/bin/mv (GNU coreutils >= 9.5)." >&2
+            exit 1
+          fi
+
+          uid="$(id -u)"
+          gid="$(id -g)"
+          groups="$(id -G | tr ' ' ',')"
+          env_file="$(umask 077 && mktemp "${RUNNER_TEMP:-/tmp}/g3-trial-mv-env-XXXXXX")"
+          trap 'rm -f -- "$env_file"' EXIT
+          env -0 > "$env_file"
+
+          exec_with_env='import os, sys
+          env_file = sys.argv[1]
+          cmd = sys.argv[2:]
+          with open(env_file, "rb") as fh:
+              raw = fh.read()
+          os.unlink(env_file)
+          env = {}
+          for entry in raw.split(b"\0"):
+              if b"=" in entry:
+                  key, value = entry.split(b"=", 1)
+                  env[os.fsdecode(key)] = os.fsdecode(value)
+          os.execvpe(cmd[0], cmd, env)'
+
+          sudo -n -- unshare --mount --propagation private -- \
+            bash -euo pipefail -c '
+              mv_bin="$1"
+              uid="$2"
+              gid="$3"
+              groups="$4"
+              env_file="$5"
+              exec_with_env="$6"
+              shift 6
+              mount --bind "$mv_bin" /usr/bin/mv
+              mount -o bind,remount,ro /usr/bin/mv
+              exec setpriv --reuid="$uid" --regid="$gid" --groups="$groups" --inh-caps=-all -- \
+                python3 -c "$exec_with_env" "$env_file" "$@"
+            ' _ "$trial_mv" "$uid" "$gid" "$groups" "$env_file" "$exec_with_env" \
+            vp run --filter '@t3tools/provider-opencode' test
+          EOF
+          fi
 
       - name: Test Web
         if: steps.changes.outputs.test_web != 'false'
