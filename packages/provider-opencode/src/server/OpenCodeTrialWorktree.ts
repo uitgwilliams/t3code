@@ -21,6 +21,8 @@ type Entry =
   | { readonly kind: "link"; readonly target: string };
 type Tree = ReadonlyMap<string, Entry>;
 
+const NODE_MODULES_RW_ERROR =
+  "Read-write OpenCode trials are not supported yet for worktrees with node_modules.";
 const flags = NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
 const fdPath = (fd: number) => `/proc/self/fd/${fd}`;
 const writeBackLock = Semaphore.makeUnsafe(1);
@@ -504,16 +506,16 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
       const hasOmittedDirectory = Array.from(source.values()).some(
         (entry) => entry.kind === "omitted-directory",
       );
+      if (input.writable && hasOmittedDirectory) {
+        throw new TrialWorkspaceError({ detail: NODE_MODULES_RW_ERROR });
+      }
       let baseline = source;
       let visible: Tree = new Map(Array.from(source).filter(([path]) => !isOmitted(path)));
       await setModes(directory, visible);
 
       const writeBack = Effect.fn("OpenCodeTrialWorktree.writeBack")(function* () {
         if (hasOmittedDirectory) {
-          return yield* new TrialWorkspaceError({
-            detail:
-              "Read-write OpenCode trials are not supported yet for worktrees with node_modules.",
-          });
+          return yield* new TrialWorkspaceError({ detail: NODE_MODULES_RW_ERROR });
         }
         yield* Effect.tryPromise({
           try: async () => {

@@ -768,10 +768,20 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
               model: { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "default" },
             }),
           ),
-          ...withInstructions([
-            ...promptSeq(),
-            ev("session.execution.succeeded", { sessionID: SESSION }, "trial-output"),
-          ]),
+          ...req("session.instructions.entry.put", {
+            sessionID: SESSION,
+            key: "t3-code",
+            value: [
+              buildRuntimeInstructions({
+                harness: "OpenCode",
+                model: modelSelection.model,
+                runtimePolicy: policy(),
+              }),
+              "Dependencies are not installed in this sandbox; do not install packages or run tests, typecheck, or builds, and state what checks should be run instead.",
+            ].join("\n\n"),
+          }),
+          ...promptSeq(),
+          ev("session.execution.succeeded", { sessionID: SESSION }, "trial-output"),
         ],
         {
           modelSelection,
