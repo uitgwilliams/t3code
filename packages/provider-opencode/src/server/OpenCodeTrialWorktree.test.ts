@@ -17,6 +17,32 @@ const git = (cwd: string, ...args: string[]) =>
     stdio: "pipe",
   });
 
+const makeTempGitWorktree = () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const base = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "opencode-trial-worktree-" }),
+    );
+    const repo = NodePath.join(base, "repo");
+    const cwd = NodePath.join(base, "worktree");
+    yield* fs.makeDirectory(repo);
+    git(repo, "init", "--quiet", "--initial-branch=main");
+    git(
+      repo,
+      "-c",
+      "user.name=Trial Test",
+      "-c",
+      "user.email=trial@example.invalid",
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "fixture",
+    );
+    git(repo, "worktree", "add", "--quiet", "--detach", cwd);
+    return { fs, repo, cwd, configPath: NodePath.join(repo, ".git", "config") };
+  });
+
 it("surfaces Node ERR_* and POSIX codes in trialSetupErrorDetail without leaking system messages", () => {
   const fallback = "Could not validate the OpenCode trial worktree";
   const maxBufferError = Object.assign(
@@ -56,33 +82,12 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
   "validates a read-only trial worktree when Git config listing exceeds multi-megabyte buffers",
   () =>
     Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const base = yield* fs.realPath(
-        yield* fs.makeTempDirectoryScoped({ prefix: "opencode-trial-worktree-" }),
-      );
-      const repo = NodePath.join(base, "repo");
-      const cwd = NodePath.join(base, "worktree");
-      yield* fs.makeDirectory(repo);
-      git(repo, "init", "--quiet", "--initial-branch=main");
-      git(
-        repo,
-        "-c",
-        "user.name=Trial Test",
-        "-c",
-        "user.email=trial@example.invalid",
-        "commit",
-        "--quiet",
-        "--allow-empty",
-        "-m",
-        "fixture",
-      );
-      git(repo, "worktree", "add", "--quiet", "--detach", cwd);
+      const { fs, cwd, configPath } = yield* makeTempGitWorktree();
       yield* fs.writeFileString(NodePath.join(cwd, "source.txt"), "workspace-fixture\n");
 
       const includedConfig = NodePath.join(cwd, "included.gitconfig");
       yield* fs.writeFileString(includedConfig, "[user]\n\tname = Included Fixture\n");
 
-      const configPath = NodePath.join(repo, ".git", "config");
       const existingConfig = yield* fs.readFileString(configPath);
       const branchSections = Array.from(
         { length: 35_000 },
@@ -116,5 +121,28 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
         writable: false,
       }).pipe(Effect.scoped, Effect.flip);
       assert.strictEqual(refusal.reason, "git-command-driver");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+  "rejects Git config fields that exceed 64 KiB in UTF-8 bytes even under 64 Ki characters",
+  () =>
+    Effect.gen(function* () {
+      const { fs, cwd, configPath } = yield* makeTempGitWorktree();
+      const existingConfig = yield* fs.readFileString(configPath);
+      yield* fs.writeFileString(
+        configPath,
+        `${existingConfig}\n[branch "${"é".repeat(40_000)}"]\n\tremote = origin\n`,
+      );
+
+      const failure = yield* prepareWorktree({
+        cwd,
+        protectedPath: () => false,
+        writable: false,
+      }).pipe(Effect.scoped, Effect.flip);
+      assert.strictEqual(
+        failure.detail,
+        "Could not validate the OpenCode trial worktree (ERR_CHILD_PROCESS_STDIO_MAXBUFFER)",
+      );
     }).pipe(Effect.provide(NodeServices.layer)),
 );

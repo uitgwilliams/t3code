@@ -244,34 +244,47 @@ function streamTrialGitNullPairs(
       timeout: TRIAL_GIT_TIMEOUT_MS,
     });
     let settled = false;
-    let pending = "";
+    let pendingChunks: Array<Buffer> = [];
+    let pendingBytes = 0;
     let firstField: string | null = null;
     const fail = (error: unknown) => {
       if (settled) return;
       settled = true;
-      child.stdout.destroy();
+      child.stdout?.destroy();
       child.kill("SIGTERM");
       reject(error);
     };
 
-    child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk: string) => {
+    child.on("error", fail);
+    const stdout = child.stdout;
+    if (stdout === null) {
+      fail(new Error("Git process did not expose stdout."));
+      return;
+    }
+
+    stdout.on("error", fail);
+    stdout.on("data", (chunk: Buffer) => {
       if (settled) return;
       let start = 0;
       for (;;) {
-        const delimiter = chunk.indexOf("\0", start);
+        const delimiter = chunk.indexOf(0, start);
         if (delimiter === -1) {
-          pending += chunk.slice(start);
-          if (pending.length > TRIAL_GIT_MAX_BUFFER) {
+          const remaining = chunk.subarray(start);
+          if (remaining.length === 0) return;
+          if (pendingBytes + remaining.length > TRIAL_GIT_MAX_BUFFER) {
             fail(
               Object.assign(new Error("Git output field exceeded maximum size."), {
                 code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
               }),
             );
+            return;
           }
+          pendingChunks.push(Buffer.from(remaining));
+          pendingBytes += remaining.length;
           return;
         }
-        if (pending.length + (delimiter - start) > TRIAL_GIT_MAX_BUFFER) {
+        const segmentLength = delimiter - start;
+        if (pendingBytes + segmentLength > TRIAL_GIT_MAX_BUFFER) {
           fail(
             Object.assign(new Error("Git output field exceeded maximum size."), {
               code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
@@ -279,11 +292,15 @@ function streamTrialGitNullPairs(
           );
           return;
         }
-        const field =
-          pending.length === 0
-            ? chunk.slice(start, delimiter)
-            : pending + chunk.slice(start, delimiter);
-        pending = "";
+        let field: string;
+        if (pendingBytes === 0) {
+          field = chunk.toString("utf8", start, delimiter);
+        } else {
+          if (segmentLength > 0) pendingChunks.push(chunk.subarray(start, delimiter));
+          field = Buffer.concat(pendingChunks, pendingBytes + segmentLength).toString("utf8");
+          pendingChunks = [];
+          pendingBytes = 0;
+        }
         if (firstField === null) {
           firstField = field;
         } else {
@@ -299,8 +316,6 @@ function streamTrialGitNullPairs(
         start = delimiter + 1;
       }
     });
-    child.stdout.once("error", fail);
-    child.once("error", fail);
     child.once("close", (code, signal) => {
       if (settled) return;
       settled = true;
@@ -321,7 +336,7 @@ function streamTrialGitNullPairs(
         );
         return;
       }
-      if (pending.length > 0 || firstField !== null) {
+      if (pendingBytes > 0 || firstField !== null) {
         reject(new Error("Git config output ended mid-record."));
         return;
       }
