@@ -123,7 +123,11 @@ export class OpenCodeRuntimeError extends Schema.TaggedError<OpenCodeRuntimeErro
     detail: Schema.String,
     reason: Schema.optional(OpenCodeStartupFailureReason),
   },
-) {}
+) {
+  override get message() {
+    return this.detail;
+  }
+}
 
 // Classify stderr database locks at exit so callers need not parse diagnostics.
 function classifyStartupExit(stderr: string): OpenCodeStartupFailureReason | undefined {

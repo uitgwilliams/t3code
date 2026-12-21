@@ -509,10 +509,14 @@ export const OpenCodeDriver: ProviderDriver<
           environment: processEnv,
           extraProtectedPathGlobs: config.extraProtectedPathGlobs,
         }).pipe(
-          Effect.tapError((failure) =>
-            failure._tag === "OpenCodeTrialWorkspaceError" && failure.reason !== undefined
-              ? Effect.logWarning("OpenCode trial admission refused.", { reason: failure.reason })
-              : Effect.void,
+          Effect.tapError((cause) =>
+            Effect.logWarning("OpenCode trial setup failed.", {
+              stage: cause._tag,
+              reason: cause.detail ?? cause.message,
+              ...(cause._tag === "OpenCodeTrialWorkspaceError" && cause.reason !== undefined
+                ? { refusalReason: cause.reason }
+                : {}),
+            }),
           ),
         );
         const server = yield* OpenCode2Server.make({
@@ -559,7 +563,8 @@ export const OpenCodeDriver: ProviderDriver<
               ? cause
               : new OpenCodeRuntime.OpenCodeRuntimeError({
                   operation: "trialSandbox",
-                  detail: cause.message,
+                  detail: cause.detail ?? cause.message,
+                  cause,
                 }),
           ),
         ),

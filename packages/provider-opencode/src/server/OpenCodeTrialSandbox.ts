@@ -21,7 +21,12 @@ import {
   trialNetworkDirectory,
   trialNetworkPython,
 } from "./OpenCodeTrialNetwork.ts";
-import { prepareWorktree, trialGit, TrialWorkspaceError } from "./OpenCodeTrialWorktree.ts";
+import {
+  prepareWorktree,
+  trialGit,
+  trialSetupErrorDetail,
+  TrialWorkspaceError,
+} from "./OpenCodeTrialWorktree.ts";
 
 const BWRAP = "/usr/bin/bwrap";
 const SANDBOX_HOME = "/trial-home";
@@ -403,7 +408,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
     },
     catch: (cause) =>
       new TrialSandboxError({
-        detail: `OpenCode trial sandbox setup refused: ${cause instanceof Error ? cause.message : String(cause)}`,
+        detail: trialSetupErrorDetail(cause, "Could not prepare the OpenCode trial sandbox"),
       }),
   });
   const workspace = yield* prepareWorktree({

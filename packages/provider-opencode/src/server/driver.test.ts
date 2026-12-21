@@ -134,6 +134,35 @@ const withIsolatedTrialHostEnv = Effect.fn("driverTest.withIsolatedTrialHostEnv"
   return { home, xdgData, xdgConfig, xdgState };
 });
 
+const admittedTrialConfig = {
+  schema: 1,
+  enabled: true,
+  killSwitch: false,
+  trialEpoch: "2026-12-w1",
+  enrolledProjects: [],
+  allowGeneral: true,
+  monthlyHeadroomStopPct: 85,
+  peakWindowsEt: [],
+  extraProtectedPathGlobs: [],
+  arms: {
+    flash: {
+      model: "opencode-go/deepseek-v4.1-flash",
+      enabled: true,
+      categories: {
+        mechanical: {
+          enabled: true,
+          variant: "low",
+          retryVariant: null,
+          assignmentMode: "live",
+          sampleRate: 0.1,
+          maxSameArmRetries: 0,
+          dailyCap: 1,
+        },
+      },
+    },
+  },
+};
+
 it.effect.each([
   {
     name: "an external server is configured",
@@ -163,40 +192,22 @@ it.effect.each([
     name: "only the ordinary OpenCode Go credential is available",
     serverUrl: "",
     reason: "require a dedicated OpenCode Go API credential",
-    data: {
-      schema: 1,
-      enabled: true,
-      killSwitch: false,
-      trialEpoch: "2026-12-w1",
-      enrolledProjects: [],
-      allowGeneral: true,
-      monthlyHeadroomStopPct: 85,
-      peakWindowsEt: [],
-      extraProtectedPathGlobs: [],
-      arms: {
-        flash: {
-          model: "opencode-go/deepseek-v4.1-flash",
-          enabled: true,
-          categories: {
-            mechanical: {
-              enabled: true,
-              variant: "low",
-              retryVariant: null,
-              assignmentMode: "live",
-              sampleRate: 0.1,
-              maxSameArmRetries: 0,
-              dailyCap: 1,
-            },
-          },
-        },
-      },
-    },
+    data: admittedTrialConfig,
     loggedReason: null,
     trialKeyEnv: undefined,
   },
+  {
+    name: "sandbox preparation requires a task worktree",
+    serverUrl: "",
+    reason: "OpenCode trials require a Linux task worktree.",
+    data: admittedTrialConfig,
+    loggedReason: null,
+    trialKeyEnv: "trial-credential-fixture",
+    setupStage: "OpenCodeTrialSandboxError",
+  },
 ])(
   "refuses an OpenCode trial before opening a server when $name",
-  ({ serverUrl, reason, data, loggedReason, trialKeyEnv }) =>
+  ({ serverUrl, reason, data, loggedReason, trialKeyEnv, setupStage }) =>
     Effect.gen(function* () {
       const { home } = yield* withIsolatedTrialHostEnv();
       const host = yield* ProviderHost.ProviderHost;
@@ -223,7 +234,15 @@ it.effect.each([
         }),
       );
       const refusalLogs: Array<unknown> = [];
-      const logger = Logger.make(({ message }) => {
+      const setupWarnings: Array<unknown> = [];
+      const logger = Logger.make(({ message, logLevel }) => {
+        if (
+          logLevel === "Warn" &&
+          Array.isArray(message) &&
+          message[0] === "OpenCode trial setup failed."
+        ) {
+          setupWarnings.push(message[1]);
+        }
         if (Array.isArray(message) && message[0] === "OpenCode trial admission refused.") {
           refusalLogs.push(message[1]);
         }
@@ -246,7 +265,24 @@ it.effect.each([
         );
       assert(error._tag === "ProviderAdapterOpenSessionError");
       assert(OpenCodeRuntime.isOpenCodeRuntimeError(error.cause));
-      assert.include(error.cause.detail, reason);
+      if (setupStage !== undefined) {
+        assert.deepStrictEqual(
+          {
+            detail: error.cause.detail,
+            message: error.cause.message,
+            causeTag: (error.cause.cause as { _tag?: string } | undefined)?._tag,
+            warnings: setupWarnings,
+          },
+          {
+            detail: reason,
+            message: reason,
+            causeTag: setupStage,
+            warnings: [{ stage: setupStage, reason }],
+          },
+        );
+      } else {
+        assert.include(error.cause.detail, reason);
+      }
       assert.deepStrictEqual(refusalLogs, loggedReason === null ? [] : [{ reason: loggedReason }]);
     }).pipe(Effect.provide(layer)),
 );
