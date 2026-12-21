@@ -256,6 +256,11 @@ function compactUndefined<T extends Record<string, unknown>>(record: T): T {
 
 const decodeDomainEvent = Schema.decodeUnknownEffect(OrchestrationV2DomainEvent);
 const sameProviderTurn = Schema.toEquivalence(OrchestrationV2ProviderTurn);
+const UNAVAILABLE_TURN_TOKEN_USAGE = {
+  usageScope: "main_agent",
+  usageStatus: "unavailable",
+  hasSubagents: false,
+} as const satisfies NonNullable<OrchestrationV2ProviderTurn["turnTokenUsage"]>;
 
 const isEndedProviderTurn = (status: OrchestrationV2ProviderTurn["status"]) =>
   status === "completed" ||
@@ -411,6 +416,7 @@ export const layer: Layer.Layer<
             status: terminal.status,
             completedAt: stored.completedAt ?? (yield* DateTime.now),
             ...(promptDropped ? { promptDropped: true } : {}),
+            turnTokenUsage: stored.turnTokenUsage ?? UNAVAILABLE_TURN_TOKEN_USAGE,
           },
         }),
       ];

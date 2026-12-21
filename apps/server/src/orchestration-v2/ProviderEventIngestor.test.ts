@@ -8,9 +8,14 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderSessionId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
   RunId,
   ThreadId,
   type OrchestrationV2PlanArtifact,
+  type OrchestrationV2ProviderTurn,
+  type TurnTokenUsage,
 } from "@t3tools/contracts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
@@ -127,6 +132,112 @@ describe("ProviderEventIngestor plan updates", () => {
       yield* createThread;
       assert.equal(yield* reportedBy(laterRunId), laterRunId);
       assert.equal(yield* reportedBy(originRunId), originRunId);
+    }).pipe(Effect.provide(layer)),
+  );
+});
+
+describe("ProviderEventIngestor terminal turns", () => {
+  const driver = ProviderDriverKind.make("acp");
+  const providerSessionId = ProviderSessionId.make("provider-session:terminal-usage");
+  const providerThreadId = ProviderThreadId.make("provider-thread:terminal-usage");
+
+  const runTerminal = (
+    ordinal: number,
+    storedUsage: TurnTokenUsage | undefined,
+    status: "cancelled" | "interrupted" = "cancelled",
+  ) =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const providerTurnId = ProviderTurnId.make(`provider-turn:terminal-usage:${ordinal}`);
+      const runningTurn: OrchestrationV2ProviderTurn = {
+        id: providerTurnId,
+        providerThreadId,
+        nodeId: NodeId.make(`node:terminal-usage:${ordinal}`),
+        runAttemptId: RunAttemptId.make(`attempt:terminal-usage:${ordinal}`),
+        nativeTurnRef: null,
+        ordinal,
+        status: "running",
+        startedAt: now,
+        completedAt: null,
+        ...(storedUsage === undefined ? {} : { turnTokenUsage: storedUsage }),
+      };
+
+      yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: instanceId,
+        threadId,
+        event: {
+          type: "provider_turn.updated",
+          driver,
+          threadId,
+          providerTurn: runningTurn,
+        },
+      });
+
+      const stored = yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: instanceId,
+        threadId,
+        event: {
+          type: "turn.terminal",
+          driver,
+          providerThreadId,
+          providerTurnId,
+          runOrdinal: ordinal,
+          status,
+          failure: null,
+          threadDisposition: "reusable",
+        },
+      });
+      const { providerTurns } = yield* projections.getThreadRecords(threadId, ["providerTurns"], {
+        providerTurnIds: [providerTurnId],
+      });
+      return { stored, providerTurn: providerTurns[0] };
+    });
+
+  it.effect("records unavailable turnTokenUsage when turn.terminal ends a turn without usage", () =>
+    Effect.gen(function* () {
+      yield* createThread;
+      const { stored, providerTurn } = yield* runTerminal(1, undefined);
+      assert.lengthOf(stored, 1);
+      assert.equal(stored[0]?.event.type, "provider-turn.updated");
+      assert.equal(providerTurn?.status, "cancelled");
+      assert.isNotNull(providerTurn?.completedAt);
+      assert.deepEqual(providerTurn?.turnTokenUsage, {
+        usageScope: "main_agent",
+        usageStatus: "unavailable",
+        hasSubagents: false,
+      });
+    }).pipe(Effect.provide(layer)),
+  );
+
+  it.effect("preserves existing partial or complete turnTokenUsage on turn.terminal", () =>
+    Effect.gen(function* () {
+      yield* createThread;
+      const partialUsage: TurnTokenUsage = {
+        usageScope: "main_agent",
+        usageStatus: "partial",
+        hasSubagents: false,
+        inputTokens: 12,
+        outputTokens: 4,
+      };
+      const completeUsage: TurnTokenUsage = {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: true,
+        inputTokens: 40,
+        outputTokens: 15,
+      };
+
+      const partial = yield* runTerminal(1, partialUsage, "interrupted");
+      assert.equal(partial.providerTurn?.status, "interrupted");
+      assert.deepEqual(partial.providerTurn?.turnTokenUsage, partialUsage);
+
+      const complete = yield* runTerminal(2, completeUsage, "cancelled");
+      assert.equal(complete.providerTurn?.status, "cancelled");
+      assert.deepEqual(complete.providerTurn?.turnTokenUsage, completeUsage);
     }).pipe(Effect.provide(layer)),
   );
 });
