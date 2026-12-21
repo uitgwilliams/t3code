@@ -344,36 +344,9 @@ jobs:
         if: ${{ steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode ')) }}
         timeout-minutes: 1
         run: |
-          bash scripts/ci/run-step.sh trial-sandbox-caps "Verify OpenCode trial sandbox capabilities" bash -euo pipefail -s <<'EOF'
-          trial_mv="/usr/local/libexec/uit-coreutils/mv"
-          if [[ ! -x "$trial_mv" ]]; then
-            echo "::error::OpenCode trial sandbox tests require executable ${trial_mv} to overlay /usr/bin/mv (GNU coreutils >= 9.5)." >&2
-            exit 1
-          fi
-
-          uid="$(id -u)"
-          gid="$(id -g)"
-          groups="$(id -G | tr ' ' ',')"
-          env_file="$(umask 077 && mktemp "${RUNNER_TEMP:-/tmp}/g3-trial-mv-env-XXXXXX")"
-          trap 'rm -f -- "$env_file"' EXIT
-          env -0 > "$env_file"
-
-          exec_with_env='import os, sys
-          env_file = sys.argv[1]
-          cmd = sys.argv[2:]
-          with open(env_file, "rb") as fh:
-              raw = fh.read()
-          os.unlink(env_file)
-          env = {}
-          for entry in raw.split(b"\0"):
-              if b"=" in entry:
-                  key, value = entry.split(b"=", 1)
-                  env[os.fsdecode(key)] = os.fsdecode(value)
-          os.execvpe(cmd[0], cmd, env)'
-
-          read -r -d '' probe_script <<'PROBE' || true
-          trial_mv="$1"
-          expected_uid="$2"
+          expected_uid="$(id -u)"
+          read -r -d '' probe_script <<'EOF' || true
+          expected_uid="$1"
           failed=0
           if [[ "$(id -u)" != "$expected_uid" ]]; then
             echo "::error::Expected uid ${expected_uid} inside the /usr/bin/mv mount namespace, got $(id -u)." >&2
@@ -407,34 +380,17 @@ jobs:
           mkdir "$tmp_dir/left" "$tmp_dir/right"
           if ! /usr/bin/mv --exchange --no-copy -T -- "$tmp_dir/left" "$tmp_dir/right"; then
             mv_version="$({ /usr/bin/mv --version 2>/dev/null || true; } | sed -n '1p')"
-            echo "::error::OpenCode trial sandbox tests require /usr/bin/mv --exchange (GNU coreutils >= 9.5) via ${trial_mv}; found: ${mv_version:-unknown}." >&2
+            echo "::error::OpenCode trial sandbox tests require /usr/bin/mv --exchange (GNU coreutils >= 9.5) via /usr/local/libexec/uit-coreutils/mv; found: ${mv_version:-unknown}." >&2
             failed=1
           else
             /usr/bin/mv --version | sed -n '1p'
           fi
 
           exit "$failed"
-          PROBE
-
-          # Overlay /usr/bin/mv in a private mount namespace via sudo unshare rather than an
-          # outer bwrap: Ubuntu's bwrap AppArmor profile stacks unpriv_bwrap on children and
-          # denies capabilities, breaking the inner bwrap user-namespace sandbox.
-          sudo -n -- unshare --mount --propagation private -- \
-            bash -euo pipefail -c '
-              mv_bin="$1"
-              uid="$2"
-              gid="$3"
-              groups="$4"
-              env_file="$5"
-              exec_with_env="$6"
-              shift 6
-              mount --bind "$mv_bin" /usr/bin/mv
-              mount -o bind,remount,ro /usr/bin/mv
-              exec setpriv --reuid="$uid" --regid="$gid" --groups="$groups" --inh-caps=-all -- \
-                python3 -c "$exec_with_env" "$env_file" "$@"
-            ' _ "$trial_mv" "$uid" "$gid" "$groups" "$env_file" "$exec_with_env" \
-            bash -euo pipefail -c "$probe_script" _ "$trial_mv" "$uid"
           EOF
+
+          bash scripts/ci/run-step.sh trial-sandbox-caps "Verify OpenCode trial sandbox capabilities" \
+            bash scripts/ci/with-trial-mv.sh bash -euo pipefail -c "$probe_script" _ "$expected_uid"
 
       - name: Setup Vite+
         id: setup_deps
@@ -735,51 +691,8 @@ jobs:
           fi
 
           if [[ "$run_opencode" == true ]]; then
-            # Wrap only @t3tools/provider-opencode in the private /usr/bin/mv mount namespace.
             bash scripts/ci/run-step.sh --safe-output test-provider-opencode "Test (@t3tools/provider-opencode)" \
-              bash -euo pipefail -s <<'EOF'
-          trial_mv="/usr/local/libexec/uit-coreutils/mv"
-          if [[ ! -x "$trial_mv" ]]; then
-            echo "::error::OpenCode trial sandbox tests require executable ${trial_mv} to overlay /usr/bin/mv (GNU coreutils >= 9.5)." >&2
-            exit 1
-          fi
-
-          uid="$(id -u)"
-          gid="$(id -g)"
-          groups="$(id -G | tr ' ' ',')"
-          env_file="$(umask 077 && mktemp "${RUNNER_TEMP:-/tmp}/g3-trial-mv-env-XXXXXX")"
-          trap 'rm -f -- "$env_file"' EXIT
-          env -0 > "$env_file"
-
-          exec_with_env='import os, sys
-          env_file = sys.argv[1]
-          cmd = sys.argv[2:]
-          with open(env_file, "rb") as fh:
-              raw = fh.read()
-          os.unlink(env_file)
-          env = {}
-          for entry in raw.split(b"\0"):
-              if b"=" in entry:
-                  key, value = entry.split(b"=", 1)
-                  env[os.fsdecode(key)] = os.fsdecode(value)
-          os.execvpe(cmd[0], cmd, env)'
-
-          sudo -n -- unshare --mount --propagation private -- \
-            bash -euo pipefail -c '
-              mv_bin="$1"
-              uid="$2"
-              gid="$3"
-              groups="$4"
-              env_file="$5"
-              exec_with_env="$6"
-              shift 6
-              mount --bind "$mv_bin" /usr/bin/mv
-              mount -o bind,remount,ro /usr/bin/mv
-              exec setpriv --reuid="$uid" --regid="$gid" --groups="$groups" --inh-caps=-all -- \
-                python3 -c "$exec_with_env" "$env_file" "$@"
-            ' _ "$trial_mv" "$uid" "$gid" "$groups" "$env_file" "$exec_with_env" \
-            vp run --filter '@t3tools/provider-opencode' test
-          EOF
+              bash scripts/ci/with-trial-mv.sh vp run --filter '@t3tools/provider-opencode' test
           fi
 
       - name: Test Web
