@@ -42,14 +42,21 @@ export class TrialWorkspaceError extends Schema.TaggedError<TrialWorkspaceError>
 }
 
 const isTrialWorkspaceError = Schema.is(TrialWorkspaceError);
+export function trialSetupErrorDetail(cause: unknown, fallback: string): string {
+  if (!(cause instanceof Error)) return fallback;
+  // System errors can include absolute paths or raw Git stderr.
+  if (!("code" in cause)) return cause.message;
+  return typeof cause.code === "number" ||
+    (typeof cause.code === "string" && /^E[A-Z0-9]+$/.test(cause.code))
+    ? `${fallback} (${cause.code})`
+    : fallback;
+}
+
 const workspaceError = (cause: unknown) =>
   isTrialWorkspaceError(cause)
     ? cause
     : new TrialWorkspaceError({
-        detail:
-          cause instanceof Error
-            ? cause.message
-            : "Could not validate the OpenCode trial worktree.",
+        detail: trialSetupErrorDetail(cause, "Could not validate the OpenCode trial worktree"),
       });
 
 async function snapshot(
