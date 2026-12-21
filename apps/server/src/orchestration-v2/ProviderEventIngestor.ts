@@ -423,27 +423,42 @@ export const layer: Layer.Layer<
     });
 
     /**
-     * A root turn's terminal `provider_turn.updated` that repeats what its `turn.terminal`
-     * already stored. Only `completedAt` may differ, since the ingestor stamped it.
+     * Reconcile a root turn's terminal `provider_turn.updated` against what `turn.terminal` or an
+     * earlier update stored. Carries over stored `turnTokenUsage` when the update omits it so the
+     * projection does not clear it, and returns `null` when only `completedAt` differs.
      */
-    const repeatsEndedRootTurn = Effect.fn("ProviderEventIngestor.repeatsEndedRootTurn")(function* (
-      input: ProviderEventIngestInput,
-      event: Extract<ProviderAdapter.ProviderAdapterEvent, { type: "provider_turn.updated" }>,
-    ) {
-      const incoming = event.providerTurn;
-      // Child turns have no turn.terminal; their provider_turn.updated is their only end.
-      if (incoming.runAttemptId === null || !isEndedProviderTurn(incoming.status)) return false;
-      const stored = yield* storedProviderTurn(event.threadId ?? input.threadId, incoming.id);
-      if (stored === undefined || stored.status !== incoming.status) return false;
-      return sameProviderTurn(stored, {
-        ...incoming,
-        completedAt: stored.completedAt,
-        // The projection keeps stored usage when an update omits it.
-        ...(incoming.tokenUsage === undefined && stored.tokenUsage !== undefined
-          ? { tokenUsage: stored.tokenUsage }
-          : {}),
-      });
-    });
+    const normalizeEndedRootTurn = Effect.fn("ProviderEventIngestor.normalizeEndedRootTurn")(
+      function* (
+        input: ProviderEventIngestInput,
+        event: Extract<ProviderAdapter.ProviderAdapterEvent, { type: "provider_turn.updated" }>,
+      ) {
+        const incoming = event.providerTurn;
+        // Child turns have no turn.terminal; their provider_turn.updated is their only end.
+        if (incoming.runAttemptId === null || !isEndedProviderTurn(incoming.status)) {
+          return incoming;
+        }
+        const stored = yield* storedProviderTurn(event.threadId ?? input.threadId, incoming.id);
+        if (stored === undefined) return incoming;
+        const providerTurn =
+          incoming.turnTokenUsage === undefined && stored.turnTokenUsage !== undefined
+            ? { ...incoming, turnTokenUsage: stored.turnTokenUsage }
+            : incoming;
+        if (
+          stored.status === providerTurn.status &&
+          sameProviderTurn(stored, {
+            ...providerTurn,
+            completedAt: stored.completedAt,
+            // The projection keeps stored context usage when an update omits it.
+            ...(providerTurn.tokenUsage === undefined && stored.tokenUsage !== undefined
+              ? { tokenUsage: stored.tokenUsage }
+              : {}),
+          })
+        ) {
+          return null;
+        }
+        return providerTurn;
+      },
+    );
 
     /** Providers may reveal native subagent models late; lock full-row updates against concurrent thread commands. */
     const syncSubagentThreadModel = Effect.fn("ProviderEventIngestor.syncSubagentThreadModel")(
@@ -706,13 +721,14 @@ export const layer: Layer.Layer<
                     })),
                   ];
             }
-            case "provider_turn.updated":
-              if (yield* repeatsEndedRootTurn(input, input.event)) return [];
+            case "provider_turn.updated": {
+              const providerTurn = yield* normalizeEndedRootTurn(input, input.event);
+              if (providerTurn === null) return [];
               return [
-                ...(isEndedProviderTurn(input.event.providerTurn.status)
+                ...(isEndedProviderTurn(providerTurn.status)
                   ? yield* dismissNativeRequests(
                       input,
-                      input.event.providerTurn.id,
+                      providerTurn.id,
                       input.event.threadId,
                       input.event.retainedRuntimeRequestIds,
                     )
@@ -720,10 +736,11 @@ export const layer: Layer.Layer<
                 yield* makeDomainEvent(input, {
                   type: "provider-turn.updated",
                   ...(input.event.threadId === undefined ? {} : { threadId: input.event.threadId }),
-                  payload: input.event.providerTurn,
-                  nodeId: input.event.providerTurn.nodeId,
+                  payload: providerTurn,
+                  nodeId: providerTurn.nodeId,
                 }),
               ];
+            }
             case "node.updated":
               // Adapters send an unchanged node again with each text delta. Compare with the
               // stored node, not the last one sent, because the server also writes nodes.

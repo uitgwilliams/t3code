@@ -194,22 +194,79 @@ describe("ProviderEventIngestor terminal turns", () => {
       const { providerTurns } = yield* projections.getThreadRecords(threadId, ["providerTurns"], {
         providerTurnIds: [providerTurnId],
       });
+      return { stored, runningTurn, startedAt: now, providerTurn: providerTurns[0] };
+    });
+
+  const ingestTurnUpdate = (providerTurn: OrchestrationV2ProviderTurn) =>
+    Effect.gen(function* () {
+      const ingestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const stored = yield* ingestor.ingestNormalized({
+        providerSessionId,
+        providerInstanceId: instanceId,
+        threadId,
+        event: {
+          type: "provider_turn.updated",
+          driver,
+          threadId,
+          providerTurn,
+        },
+      });
+      const { providerTurns } = yield* projections.getThreadRecords(threadId, ["providerTurns"], {
+        providerTurnIds: [providerTurn.id],
+      });
       return { stored, providerTurn: providerTurns[0] };
     });
 
   it.effect("records unavailable turnTokenUsage when turn.terminal ends a turn without usage", () =>
     Effect.gen(function* () {
       yield* createThread;
-      const { stored, providerTurn } = yield* runTerminal(1, undefined);
+      const unavailableUsage: TurnTokenUsage = {
+        usageScope: "main_agent",
+        usageStatus: "unavailable",
+        hasSubagents: false,
+      };
+      const { stored, runningTurn, startedAt, providerTurn } = yield* runTerminal(1, undefined);
       assert.lengthOf(stored, 1);
       assert.equal(stored[0]?.event.type, "provider-turn.updated");
       assert.equal(providerTurn?.status, "cancelled");
       assert.isNotNull(providerTurn?.completedAt);
-      assert.deepEqual(providerTurn?.turnTokenUsage, {
-        usageScope: "main_agent",
-        usageStatus: "unavailable",
-        hasSubagents: false,
+      assert.deepEqual(providerTurn?.turnTokenUsage, unavailableUsage);
+
+      const later = DateTime.add(startedAt, { seconds: 1 });
+      const repeated = yield* ingestTurnUpdate({
+        ...runningTurn,
+        status: "cancelled",
+        completedAt: later,
       });
+      assert.isEmpty(repeated.stored);
+      assert.deepEqual(repeated.providerTurn?.turnTokenUsage, unavailableUsage);
+
+      const metadataUpdated = yield* ingestTurnUpdate({
+        ...runningTurn,
+        nativeTurnRef: { driver, nativeId: "native-turn:1", strength: "strong" },
+        status: "cancelled",
+        completedAt: later,
+      });
+      assert.lengthOf(metadataUpdated.stored, 1);
+      assert.deepEqual(metadataUpdated.providerTurn?.turnTokenUsage, unavailableUsage);
+
+      const lateUsage: TurnTokenUsage = {
+        usageScope: "main_agent",
+        usageStatus: "complete",
+        hasSubagents: false,
+        inputTokens: 20,
+        outputTokens: 8,
+      };
+      const updatedWithUsage = yield* ingestTurnUpdate({
+        ...runningTurn,
+        nativeTurnRef: { driver, nativeId: "native-turn:1", strength: "strong" },
+        status: "cancelled",
+        completedAt: later,
+        turnTokenUsage: lateUsage,
+      });
+      assert.lengthOf(updatedWithUsage.stored, 1);
+      assert.deepEqual(updatedWithUsage.providerTurn?.turnTokenUsage, lateUsage);
     }).pipe(Effect.provide(layer)),
   );
 
@@ -238,6 +295,15 @@ describe("ProviderEventIngestor terminal turns", () => {
       const complete = yield* runTerminal(2, completeUsage, "cancelled");
       assert.equal(complete.providerTurn?.status, "cancelled");
       assert.deepEqual(complete.providerTurn?.turnTokenUsage, completeUsage);
+
+      const { turnTokenUsage: _omitted, ...completeWithoutUsage } = complete.runningTurn;
+      const repeatedComplete = yield* ingestTurnUpdate({
+        ...completeWithoutUsage,
+        status: "cancelled",
+        completedAt: DateTime.add(complete.startedAt, { seconds: 1 }),
+      });
+      assert.isEmpty(repeatedComplete.stored);
+      assert.deepEqual(repeatedComplete.providerTurn?.turnTokenUsage, completeUsage);
     }).pipe(Effect.provide(layer)),
   );
 });
