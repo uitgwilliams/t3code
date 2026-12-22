@@ -372,6 +372,8 @@ const cleanupFixture = (
     let snapshotReads = 0;
     let procReads = 0;
     let cursorReads = 0;
+    const existsCalls: Array<string> = [];
+    const readDirectoryCalls: Array<string> = [];
     let procMeminfo: Effect.Effect<string, PlatformError.PlatformError> = Effect.succeed(
       "MemTotal:       16777216 kB\nMemAvailable:    8388608 kB\n",
     );
@@ -387,6 +389,16 @@ const cleanupFixture = (
     const activated = yield* Deferred.make<void>();
     const cleanupFs: FileSystem.FileSystem = {
       ...fs,
+      exists: (target) =>
+        Effect.suspend(() => {
+          existsCalls.push(target);
+          return fs.exists(target);
+        }),
+      readDirectory: (target, options) =>
+        Effect.suspend(() => {
+          readDirectoryCalls.push(target);
+          return fs.readDirectory(target, options);
+        }),
       readFileString: (target, encoding) =>
         Effect.suspend(() => {
           if (target === "/proc/meminfo") {
@@ -673,6 +685,8 @@ const cleanupFixture = (
       commitPullRequestCalls: () => commitPullRequestCalls,
       procReads: () => procReads,
       cursorReads: () => cursorReads,
+      existsCalls: () => [...existsCalls],
+      readDirectoryCalls: () => [...readDirectoryCalls],
       threadBranches: () => threads.map((thread) => thread.branch),
       setOnLiveCheck: (hook: Effect.Effect<void>) => {
         onLiveCheck = hook;
@@ -2056,25 +2070,35 @@ describe("subagent worktree ownership", () => {
       });
       fixture.setThreads([child, middle, root]);
       const report = yield* fixture.service.runNow;
-      const removed = ["child", "grandchild", "immediate"].includes(scenario);
+      const removed = ["child", "grandchild"].includes(scenario);
       expect(yield* fixture.fs.exists(fixture.worktree)).toBe(!removed);
       expect(report.entries[0]).toMatchObject({
         threadId: child.id,
         outcome: removed ? "removed" : "kept",
         reason: removed
-          ? scenario === "immediate"
-            ? "Settled for 0 days"
-            : "Settled for 20 days"
-          : scenario === "settle-grace"
-            ? "Settled moments ago"
-            : scenario === "recent-settle"
-              ? "Settled for 0 of 8 days"
-              : scenario === "recent-child-activity"
-                ? "Settled for 2 of 8 days"
-                : scenario === "running-child" || scenario === "pending-child"
-                  ? "Thread is running or has pending work"
-                  : "Not settled",
+          ? "Settled for 20 days"
+          : scenario === "immediate"
+            ? "Settled within the last 48 hours"
+            : scenario === "settle-grace"
+              ? "Settled moments ago"
+              : scenario === "recent-settle"
+                ? "Settled for 0 of 8 days"
+                : scenario === "recent-child-activity"
+                  ? "Settled for 2 of 8 days"
+                  : scenario === "running-child" || scenario === "pending-child"
+                    ? "Thread is running or has pending work"
+                    : "Not settled",
       });
+      if (scenario === "immediate") {
+        yield* TestClock.adjust("48 hours");
+        const afterQuiet = yield* fixture.service.runNow;
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+        expect(afterQuiet.entries[0]).toMatchObject({
+          threadId: child.id,
+          outcome: "removed",
+          reason: "Settled for 2 days",
+        });
+      }
     }).pipe(Effect.provide(cleanupTestLayer)),
   );
 
@@ -2131,9 +2155,9 @@ describe("subagent worktree ownership", () => {
         const parent = shell({
           branch: "parent-branch",
           status: "completed",
-          settledAt: at(-DAY_MS),
+          settledAt: at(-2 * DAY_MS),
           createdAt: at(-3 * DAY_MS),
-          updatedAt: at(-DAY_MS),
+          updatedAt: at(-2 * DAY_MS),
         });
         const child = shell({
           id: ThreadId.make("child"),
@@ -2215,9 +2239,9 @@ describe("subagent worktree ownership", () => {
             branch: "t3/review-pr-branch",
             worktreePath: worktree,
             status: "completed",
-            settledAt: at(-DAY_MS),
+            settledAt: at(-2 * DAY_MS),
             createdAt: at(-3 * DAY_MS),
-            updatedAt: at(-DAY_MS),
+            updatedAt: at(-2 * DAY_MS),
           }),
         ]);
 
@@ -3761,14 +3785,14 @@ describe("storage cleanup reports and local file policies", () => {
           const parent = shell({
             branch: "parent-branch",
             status: "completed",
-            settledAt: at(-DAY_MS),
+            settledAt: at(-2 * DAY_MS),
           });
           const thread = shell({
             id: ThreadId.make("landed"),
             branch: "feature",
             worktreePath: worktree,
             status: "completed",
-            settledAt: at(-DAY_MS),
+            settledAt: at(-2 * DAY_MS),
             ...(kind === "subagent"
               ? {
                   lineage: {
@@ -4179,7 +4203,7 @@ describe("settled worktree rechecks", () => {
           const thread = shell({
             branch: "feature",
             worktreePath: fixture.worktree,
-            settledAt: at(0),
+            settledAt: at(-2 * DAY_MS),
           });
           fixture.setSettings({
             storageCleanup: {
@@ -4312,64 +4336,69 @@ describe("bounded storage cleanup sweeps", () => {
     ),
   );
 
-  it.effect("stops at the candidate cap inside a task folder and finishes on the next sweep", () =>
-    runCleanupTest(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(NOW_MS);
-        const fixture = yield* cleanupFixture({
-          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
-          worktreeAfterDays: 8,
-        }).pipe(Effect.provideService(StorageCleanup.SweepLimits, { maxCandidates: 2 }));
-        const trackedRepository = Effect.fnUntraced(function* (name: string) {
-          const folder = `${fixture.repo}/dist/${name}`;
-          yield* fixture.fs.makeDirectory(folder, { recursive: true });
-          yield* fixture.command(folder, ["init", "-b", "main"]);
-          yield* fixture.command(folder, ["config", "user.email", "cleanup@example.test"]);
-          yield* fixture.command(folder, ["config", "user.name", "Cleanup test"]);
-          yield* fixture.fs.writeFileString(`${folder}/tracked.txt`, "original\n");
-          yield* fixture.command(folder, ["add", "."]);
-          yield* fixture.command(folder, ["commit", "-m", "initial"]);
-          yield* fixture.command(folder, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
-          return { name, path: folder };
-        });
-        const api = yield* trackedRepository("api");
-        const web = yield* trackedRepository("web");
-        const context = yield* Layer.build(
-          layerTaskFoldersWithGit({
-            workspaceRoot: fixture.repo,
-            trackedFolders: [api, web],
-            thread: null,
-          }).pipe(Layer.provide(NodeCrypto.layer)),
-        );
-        const taskFolders = Context.get(context, TaskFolders.TaskFolders);
-        const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
-        const { taskFolder } = yield* taskFolders.create({
-          plan: plan!,
-          branch: "task",
-          projectStart: { refName: "main", baseRefName: "main" },
-          startFromOrigin: false,
-          projectCommands: "permitted",
-        });
-        fixture.setTaskFolders(taskFolders);
-        fixture.setThreads([makeThread("t-task", "task", taskFolder.root)]);
-        fixture.setStoredWorktreePaths([fixture.worktree, taskFolder.root]);
+  it.effect(
+    "defers a task folder that does not fit the remaining candidate budget and removes it on the next sweep",
+    () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture({
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: 8,
+          }).pipe(Effect.provideService(StorageCleanup.SweepLimits, { maxCandidates: 2 }));
+          const trackedRepository = Effect.fnUntraced(function* (name: string) {
+            const folder = `${fixture.repo}/dist/${name}`;
+            yield* fixture.fs.makeDirectory(folder, { recursive: true });
+            yield* fixture.command(folder, ["init", "-b", "main"]);
+            yield* fixture.command(folder, ["config", "user.email", "cleanup@example.test"]);
+            yield* fixture.command(folder, ["config", "user.name", "Cleanup test"]);
+            yield* fixture.fs.writeFileString(`${folder}/tracked.txt`, "original\n");
+            yield* fixture.command(folder, ["add", "."]);
+            yield* fixture.command(folder, ["commit", "-m", "initial"]);
+            yield* fixture.command(folder, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+            return { name, path: folder };
+          });
+          const api = yield* trackedRepository("api");
+          const context = yield* Layer.build(
+            layerTaskFoldersWithGit({
+              workspaceRoot: fixture.repo,
+              trackedFolders: [api],
+              thread: null,
+            }).pipe(Layer.provide(NodeCrypto.layer)),
+          );
+          const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+          const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+          const { taskFolder } = yield* taskFolders.create({
+            plan: plan!,
+            branch: "task",
+            projectStart: { refName: "main", baseRefName: "main" },
+            startFromOrigin: false,
+            projectCommands: "permitted",
+          });
+          const wtBefore = yield* addWorktree(fixture, "aaa-before-task");
+          fixture.setTaskFolders(taskFolders);
+          fixture.setThreads([
+            makeThread("t-before", "aaa-before-task", wtBefore),
+            makeThread("t-task", "task", taskFolder.root),
+          ]);
+          fixture.setStoredWorktreePaths([fixture.worktree, wtBefore, taskFolder.root]);
 
-        const first = yield* fixture.service.runNow;
-        expect(first.entries.filter((entry) => entry.outcome === "removed")).toHaveLength(2);
-        expect(yield* fixture.fs.exists(taskFolder.root)).toBe(true);
-        expect(first.deferred).toEqual({
-          count: 1,
-          reasons: [{ reason: "candidate-cap", count: 1 }],
-        });
+          const first = yield* fixture.service.runNow;
+          expect(yield* fixture.fs.exists(wtBefore)).toBe(false);
+          expect(yield* fixture.fs.exists(taskFolder.root)).toBe(true);
+          expect(first.deferred).toEqual({
+            count: 1,
+            reasons: [{ reason: "candidate-cap", count: 1 }],
+          });
 
-        const second = yield* fixture.service.runNow;
-        expect(second.entries.find((entry) => entry.path === taskFolder.root)).toMatchObject({
-          outcome: "removed",
-        });
-        expect(yield* fixture.fs.exists(taskFolder.root)).toBe(false);
-        expect(second.deferred).toBeUndefined();
-      }),
-    ),
+          const second = yield* fixture.service.runNow;
+          expect(second.entries.find((entry) => entry.path === taskFolder.root)).toMatchObject({
+            outcome: "removed",
+          });
+          expect(yield* fixture.fs.exists(taskFolder.root)).toBe(false);
+          expect(second.deferred).toBeUndefined();
+        }),
+      ),
   );
 
   it.effect(
@@ -4853,4 +4882,695 @@ describe("bounded storage cleanup sweeps", () => {
         }),
       ),
   );
+
+  describe("bounded sweep edge cases", () => {
+    const createTrackedRepo = Effect.fnUntraced(function* (
+      fixture: Effect.Success<ReturnType<typeof cleanupFixture>>,
+      name: string,
+      options?: { readonly remote?: string },
+    ) {
+      const folder = `${fixture.repo}/dist/${name}`;
+      yield* fixture.fs.makeDirectory(folder, { recursive: true });
+      yield* fixture.command(folder, ["init", "-b", "main"]);
+      yield* fixture.command(folder, ["config", "user.email", "cleanup@example.test"]);
+      yield* fixture.command(folder, ["config", "user.name", "Cleanup test"]);
+      yield* fixture.fs.writeFileString(`${folder}/tracked.txt`, "original\n");
+      yield* fixture.command(folder, ["add", "."]);
+      yield* fixture.command(folder, ["commit", "-m", "initial"]);
+      if (options?.remote !== undefined) {
+        yield* fixture.command(folder, ["remote", "add", "origin", options.remote]);
+        yield* fixture.command(folder, ["push", "origin", "main"]);
+      } else {
+        yield* fixture.command(folder, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+      }
+      return { name, path: folder };
+    });
+
+    it.effect("charges link-only task folder removals against the candidate cap", () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture({
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: 8,
+          }).pipe(Effect.provideService(StorageCleanup.SweepLimits, { maxCandidates: 1 }));
+          const plainProject = yield* fixture.fs.realPath(
+            yield* fixture.fs.makeTempDirectoryScoped({ prefix: "cleanup-plain-project-" }),
+          );
+          const api = yield* createTrackedRepo(fixture, "api");
+          yield* fixture.fs.symlink(api.path, `${plainProject}/api-link`);
+          const context = yield* Layer.build(
+            layerTaskFoldersWithGit({
+              workspaceRoot: plainProject,
+              trackedFolders: [api],
+              thread: null,
+            }).pipe(Layer.provide(NodeCrypto.layer)),
+          );
+          const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+          const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-2") });
+          const { taskFolder } = yield* taskFolders.create({
+            plan: plan!,
+            branch: "task-link-only",
+            projectStart: { refName: "main", baseRefName: "main" },
+            startFromOrigin: false,
+            projectCommands: "permitted",
+          });
+          // Remove the sole nested checkout on disk so only links and task-folder metadata remain.
+          yield* fixture.command(api.path, [
+            "worktree",
+            "remove",
+            "--force",
+            taskFolder.repositories[0]!.worktreePath,
+          ]);
+          const wtAfter = yield* addWorktree(fixture, "zzz-after-link-only");
+          fixture.setProjectRoots([fixture.repo, plainProject]);
+          fixture.setTaskFolders(taskFolders);
+          fixture.setThreads([
+            makeThread("t-link-only", "task-link-only", taskFolder.projectPath, {
+              projectId: ProjectId.make("project-2"),
+            }),
+            makeThread("t-after", "zzz-after-link-only", wtAfter),
+          ]);
+          fixture.setStoredWorktreePaths([fixture.worktree, taskFolder.root, wtAfter]);
+
+          const first = yield* fixture.service.runNow;
+          expect(yield* fixture.fs.exists(taskFolder.root)).toBe(false);
+          expect(yield* fixture.fs.exists(wtAfter)).toBe(true);
+          expect(first.deferred).toEqual({
+            count: 1,
+            reasons: [{ reason: "candidate-cap", count: 1 }],
+          });
+        }),
+      ),
+    );
+
+    it.effect.each(["time-budget", "memory-pressure"] as const)(
+      "stops existence checks and orphan discovery/measurement after %s stops the sweep",
+      (reason) =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeAfterDays: 8,
+            }).pipe(Effect.provideService(HostProcess.Platform, "linux"));
+            const wtA = yield* addWorktree(fixture, "wt-a");
+            const wtMissing = `${fixture.config.worktreesDir}/wt-z-missing`;
+            const orphan = `${fixture.config.worktreesDir}/repository/orphan`;
+            yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "orphan", orphan]);
+            yield* fixture.fs.utimes(orphan, 1, 1);
+            fixture.setThreads([
+              makeThread("t-a", "wt-a", wtA),
+              makeThread("t-missing", "wt-z-missing", wtMissing),
+            ]);
+            fixture.setStoredWorktreePaths([fixture.worktree, wtA, wtMissing]);
+            let triggered = false;
+            fixture.setOnGitExecute((input) =>
+              !triggered && input.operation === "StorageCleanup.cleanupGit"
+                ? Effect.gen(function* () {
+                    triggered = true;
+                    if (reason === "time-budget") yield* TestClock.adjust("5 minutes");
+                    else
+                      fixture.setProcMeminfo(
+                        "MemTotal:       16777216 kB\nMemAvailable:     262144 kB\n",
+                      );
+                  })
+                : Effect.void,
+            );
+
+            const report = yield* fixture.service.runNow;
+            expect(triggered).toBe(true);
+            expect(yield* fixture.fs.exists(wtA)).toBe(false);
+            expect(fixture.existsCalls().filter((target) => target === wtMissing)).toEqual([]);
+            expect(report.entries.find((entry) => entry.path === orphan)).toBeUndefined();
+            expect(fixture.readDirectoryCalls().filter((dir) => dir.startsWith(orphan))).toEqual(
+              [],
+            );
+          }),
+        ),
+    );
+
+    it.effect(
+      "skips the first orphan measurement walk when the sweep stops before measurement",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            let expiredBeforeMeasurement = false;
+            const fsService = yield* FileSystem.FileSystem;
+            const fixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeAfterDays: 8,
+            }).pipe(
+              Effect.provideService(HostProcess.Platform, "linux"),
+              Effect.provideService(FileSystem.FileSystem, {
+                ...fsService,
+                stat: (target) =>
+                  Effect.gen(function* () {
+                    const info = yield* fsService.stat(target);
+                    if (!expiredBeforeMeasurement && target.endsWith("/orphan-probe/.git")) {
+                      expiredBeforeMeasurement = true;
+                      yield* TestClock.adjust("5 minutes");
+                    }
+                    return info;
+                  }),
+              }),
+            );
+            const probeOrphan = `${fixture.config.worktreesDir}/repository/orphan-probe`;
+            yield* fixture.command(fixture.repo, [
+              "worktree",
+              "add",
+              "-b",
+              "orphan-probe",
+              probeOrphan,
+            ]);
+            yield* fixture.fs.utimes(probeOrphan, 1, 1);
+            fixture.setThreads([]);
+            fixture.setStoredWorktreePaths([fixture.worktree]);
+
+            const report = yield* fixture.service.runNow;
+            expect(expiredBeforeMeasurement).toBe(true);
+            expect(
+              fixture.readDirectoryCalls().filter((dir) => dir.startsWith(probeOrphan)),
+            ).toEqual([]);
+            const orphanEntry = report.entries.find((entry) => entry.path === probeOrphan);
+            expect(orphanEntry?.bytes ?? null).toBeNull();
+          }),
+        ),
+    );
+
+    it.effect(
+      "continues after a vanished cursor key without restarting at kept earlier candidates",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeAfterDays: 8,
+            }).pipe(Effect.provideService(StorageCleanup.SweepLimits, { maxCandidates: 1 }));
+            const wt1 = yield* addWorktree(fixture, "wt-1-dirty");
+            const wt3 = yield* addWorktree(fixture, "wt-3-clean");
+            yield* fixture.fs.writeFileString(`${wt1}/tracked.txt`, "keep\n");
+            const vanishedKey = `${yield* fixture.fs.realPath(fixture.config.worktreesDir)}/wt-2-gone\0t-2-gone`;
+            yield* fixture.fs.writeFileString(
+              `${fixture.config.stateDir}/storage-cleanup-cursor.json`,
+              JSON.stringify({ version: 1, lastKey: vanishedKey }),
+            );
+            fixture.setThreads([
+              makeThread("t-1", "wt-1-dirty", wt1),
+              makeThread("t-3", "wt-3-clean", wt3),
+            ]);
+            fixture.setStoredWorktreePaths([fixture.worktree, wt1, wt3]);
+
+            const report = yield* fixture.service.runNow;
+            expect(report.entries.find((entry) => entry.path === wt3)).toMatchObject({
+              outcome: "removed",
+            });
+            expect(yield* fixture.fs.exists(wt3)).toBe(false);
+            expect(yield* fixture.fs.exists(wt1)).toBe(true);
+
+            // Unknown cursor version starts over cleanly.
+            const wt4 = yield* addWorktree(fixture, "wt-4-clean");
+            yield* fixture.fs.writeFileString(
+              `${fixture.config.stateDir}/storage-cleanup-cursor.json`,
+              JSON.stringify({ version: 2, lastKey: vanishedKey }),
+            );
+            fixture.setThreads([
+              makeThread("t-1", "wt-1-dirty", wt1),
+              makeThread("t-4", "wt-4-clean", wt4),
+            ]);
+            fixture.setStoredWorktreePaths([fixture.worktree, wt1, wt4]);
+            const reset = yield* fixture.service.runNow;
+            expect(reset.entries.find((entry) => entry.path === wt1)).toMatchObject({
+              outcome: "kept",
+            });
+            expect(yield* fixture.fs.exists(wt4)).toBe(true);
+          }),
+        ),
+    );
+
+    it.effect(
+      "keeps a task folder exceeding the fresh candidate limit and advances past it, while deferring one that fits a fresh sweep",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeAfterDays: 8,
+            }).pipe(Effect.provideService(StorageCleanup.SweepLimits, { maxCandidates: 2 }));
+            const api = yield* createTrackedRepo(fixture, "api");
+            const web = yield* createTrackedRepo(fixture, "web");
+            const context = yield* Layer.build(
+              layerTaskFoldersWithGit({
+                workspaceRoot: fixture.repo,
+                trackedFolders: [api, web],
+                thread: null,
+              }).pipe(Layer.provide(NodeCrypto.layer)),
+            );
+            const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+            const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+            const { taskFolder } = yield* taskFolders.create({
+              plan: plan!,
+              branch: "task-oversized",
+              projectStart: { refName: "main", baseRefName: "main" },
+              startFromOrigin: false,
+              projectCommands: "permitted",
+            });
+            // Oversized: 3 checkouts > maxCandidates (2). Must be kept with a plain reason and not starve wtAfter.
+            const wtAfter = yield* addWorktree(fixture, "zzz-after-oversized");
+            fixture.setTaskFolders(taskFolders);
+            fixture.setThreads([
+              makeThread("t-oversized", "task-oversized", taskFolder.root),
+              makeThread("t-after", "zzz-after-oversized", wtAfter),
+            ]);
+            fixture.setStoredWorktreePaths([fixture.worktree, taskFolder.root, wtAfter]);
+
+            const first = yield* fixture.service.runNow;
+            expect(first.entries.find((entry) => entry.path === taskFolder.root)).toMatchObject({
+              outcome: "kept",
+              reason: expect.stringMatching(/exceeding the sweep limit/i),
+            });
+            expect(yield* fixture.fs.exists(taskFolder.root)).toBe(true);
+            expect(yield* fixture.fs.exists(wtAfter)).toBe(false);
+            expect(first.deferred).toBeUndefined();
+
+            // Fits a fresh sweep (maxCandidates=3), does not fit remaining (after 1 standalone worktree).
+            const fitService = yield* fixture
+              .rebuildService()
+              .pipe(Effect.provideService(StorageCleanup.SweepLimits, { maxCandidates: 3 }));
+            const wtBefore = yield* addWorktree(fixture, "aaa-before-task");
+            fixture.setThreads([
+              makeThread("t-before", "aaa-before-task", wtBefore),
+              makeThread("t-oversized", "task-oversized", taskFolder.root),
+            ]);
+            fixture.setStoredWorktreePaths([fixture.worktree, wtBefore, taskFolder.root]);
+
+            const sweepA = yield* fitService.runNow;
+            expect(yield* fixture.fs.exists(wtBefore)).toBe(false);
+            expect(yield* fixture.fs.exists(taskFolder.root)).toBe(true);
+            expect(sweepA.deferred).toEqual({
+              count: 1,
+              reasons: [{ reason: "candidate-cap", count: 1 }],
+            });
+
+            const sweepB = yield* fitService.runNow;
+            expect(yield* fixture.fs.exists(taskFolder.root)).toBe(false);
+            expect(sweepB.deferred).toBeUndefined();
+          }),
+        ),
+    );
+
+    it.effect(
+      "keeps a task folder needing more pull request refreshes than a fresh sweep allows and advances past it",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnMerge: true,
+              worktreeAfterDays: null,
+              worktreeSettledAfterDays: null,
+              worktreeOnDelete: false,
+              worktreeUnchanged: false,
+            }).pipe(
+              Effect.provideService(StorageCleanup.SweepLimits, { maxPullRequestRefreshes: 2 }),
+            );
+            const makeBareRemote = (prefix: string) =>
+              Effect.gen(function* () {
+                const dir = yield* fixture.fs.makeTempDirectoryScoped({ prefix });
+                yield* fixture.command(dir, ["init", "--bare", "-b", "main"]);
+                return dir;
+              });
+            const mainRemote = yield* makeBareRemote("cleanup-remote-");
+            yield* fixture.command(fixture.repo, ["remote", "add", "origin", mainRemote]);
+            yield* fixture.command(fixture.repo, ["push", "origin", "main"]);
+            const apiRemote = yield* makeBareRemote("cleanup-api-remote-");
+            const webRemote = yield* makeBareRemote("cleanup-web-remote-");
+            const api = yield* createTrackedRepo(fixture, "api", { remote: apiRemote });
+            const web = yield* createTrackedRepo(fixture, "web", { remote: webRemote });
+            const context = yield* Layer.build(
+              layerTaskFoldersWithGit({
+                workspaceRoot: fixture.repo,
+                trackedFolders: [api, web],
+                thread: null,
+              }).pipe(Layer.provide(NodeCrypto.layer)),
+            );
+            const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+            const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+            const { taskFolder } = yield* taskFolders.create({
+              plan: plan!,
+              branch: "task-many-prs",
+              projectStart: { refName: "main", baseRefName: "main" },
+              startFromOrigin: false,
+              projectCommands: "permitted",
+            });
+            // Needs 3 PR refreshes: project (null) + api (merged) + web (merged) > cap of 2.
+            const apiCheckout = taskFolder.repositories.find((r) => r.name === "api")!.worktreePath;
+            const webCheckout = taskFolder.repositories.find((r) => r.name === "web")!.worktreePath;
+            for (const [checkout, source] of [
+              [apiCheckout, api.path],
+              [webCheckout, web.path],
+            ] as const) {
+              yield* fixture.fs.writeFileString(`${checkout}/tracked.txt`, "shipped\n");
+              yield* fixture.command(checkout, ["commit", "-am", "ship"]);
+              yield* fixture.command(checkout, ["push", "origin", "task-many-prs"]);
+              yield* fixture.command(source, ["fetch", "origin"]);
+              yield* fixture.command(source, [
+                "merge",
+                "--no-ff",
+                "-m",
+                "merge",
+                "origin/task-many-prs",
+              ]);
+              yield* fixture.command(source, ["push", "origin", "main"]);
+            }
+            const wtAfter = yield* addWorktree(fixture, "zzz-after-pr", {
+              commitMessage: "ship after",
+              pushToRemote: true,
+            });
+            yield* fixture.command(fixture.repo, [
+              "merge",
+              "--no-ff",
+              "-m",
+              "merge zzz",
+              "zzz-after-pr",
+            ]);
+            yield* fixture.command(fixture.repo, ["push", "origin", "main"]);
+            const mergedPr = (
+              branch: string,
+              headSha: string,
+            ): GitManager.GitBranchPullRequest => ({
+              number: 9,
+              title: branch,
+              url: `https://github.com/example/repo/pull/${branch}`,
+              baseRef: "main",
+              headRef: branch,
+              headSha,
+              state: "merged",
+              repositoryKey: null,
+              updatedAt: "2026-06-08T12:00:00.000Z",
+            });
+            fixture.setBranchPullRequests({
+              [`${apiCheckout}#task-many-prs`]: mergedPr(
+                "task-many-prs",
+                (yield* fixture.command(apiCheckout, ["rev-parse", "HEAD"])).stdout.trim(),
+              ),
+              [`${webCheckout}#task-many-prs`]: mergedPr(
+                "task-many-prs",
+                (yield* fixture.command(webCheckout, ["rev-parse", "HEAD"])).stdout.trim(),
+              ),
+              "zzz-after-pr": mergedPr(
+                "zzz-after-pr",
+                (yield* fixture.command(wtAfter, ["rev-parse", "HEAD"])).stdout.trim(),
+              ),
+            });
+            fixture.setTaskFolders(taskFolders);
+            fixture.setThreads([
+              makeThread("t-many-prs", "task-many-prs", taskFolder.projectPath, {
+                latestRunCompletedAt: at(-3 * DAY_MS),
+              }),
+              makeThread("t-after", "zzz-after-pr", wtAfter, {
+                latestRunCompletedAt: at(-3 * DAY_MS),
+              }),
+            ]);
+            fixture.setStoredWorktreePaths([fixture.worktree, taskFolder.root, wtAfter]);
+
+            const first = yield* fixture.service.runNow;
+            expect(fixture.pullRequestRefreshCalls()).toBeLessThanOrEqual(2);
+            expect(
+              first.entries.find((entry) => entry.path === taskFolder.projectPath),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: expect.stringMatching(/pull request refresh limit/i),
+            });
+            expect(yield* fixture.fs.exists(taskFolder.root)).toBe(true);
+
+            // Second sweep must advance past the oversized task folder and remove wtAfter.
+            const second = yield* fixture.service.runNow;
+            expect(second.entries.find((entry) => entry.path === wtAfter)).toMatchObject({
+              outcome: "removed",
+            });
+            expect(yield* fixture.fs.exists(wtAfter)).toBe(false);
+          }),
+        ),
+    );
+
+    it.effect(
+      "caps leftover retries at half the candidate limit when worktrees exist and rotates kept leftovers",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeAfterDays: 8,
+            }).pipe(Effect.provideService(StorageCleanup.SweepLimits, { maxCandidates: 4 }));
+            const makeLeftover = (name: string, locked: boolean) =>
+              Effect.gen(function* () {
+                const wtPath = yield* addWorktree(fixture, name);
+                const adminDir = (yield* fixture.command(wtPath, [
+                  "rev-parse",
+                  "--absolute-git-dir",
+                ])).stdout.trim();
+                if (locked) yield* fixture.command(fixture.repo, ["worktree", "lock", wtPath]);
+                yield* fixture.fs.remove(wtPath, { recursive: true });
+                return {
+                  adminDir,
+                  entry: {
+                    kind: "worktree" as const,
+                    outcome: "kept" as const,
+                    reason: "Leftover",
+                    path: wtPath,
+                    projectPath: fixture.repo,
+                    threadId: ThreadId.make(`thread-${name}`),
+                    threadTitle: name,
+                    bytes: null,
+                    files: null,
+                  },
+                };
+              });
+            const l1 = yield* makeLeftover("leftover-1", true);
+            const l2 = yield* makeLeftover("leftover-2", true);
+            const l3 = yield* makeLeftover("leftover-3", true);
+            const l4 = yield* makeLeftover("leftover-4", false);
+            yield* fixture.fs.writeFileString(
+              `${fixture.config.stateDir}/storage-cleanup-leftovers.json`,
+              JSON.stringify([l1, l2, l3, l4]),
+            );
+            const wtA = yield* addWorktree(fixture, "wt-a");
+            const wtB = yield* addWorktree(fixture, "wt-b");
+            fixture.setThreads([makeThread("t-a", "wt-a", wtA), makeThread("t-b", "wt-b", wtB)]);
+            fixture.setStoredWorktreePaths([fixture.worktree, wtA, wtB]);
+
+            // Sweep 1: leftovers get at most floor(4/2)=2 slots, so wtA and wtB are NOT starved.
+            const first = yield* fixture.service.runNow;
+            expect(yield* fixture.fs.exists(wtA)).toBe(false);
+            expect(yield* fixture.fs.exists(wtB)).toBe(false);
+            expect(yield* fixture.fs.exists(l4.adminDir)).toBe(true);
+            expect(first.deferred).toEqual({
+              count: 2,
+              reasons: [{ reason: "candidate-cap", count: 2 }],
+            });
+
+            // Sweep 2: rotated leftovers start at l3 and l4, so kept l1/l2 do not starve l4.
+            yield* fixture.service.runNow;
+            expect(yield* fixture.fs.exists(l4.adminDir)).toBe(false);
+            expect(yield* fixture.fs.exists(l1.adminDir)).toBe(true);
+          }),
+        ),
+    );
+
+    it.effect.each([
+      "recent-settle",
+      "recent-parent-settle",
+      "deleted-with-surviving-thread",
+    ] as const)("enforces the 48-hour quiet period for %s", (scenario) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture({
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeSettledAfterDays: scenario === "deleted-with-surviving-thread" ? null : 0,
+            worktreeOnDelete: scenario === "deleted-with-surviving-thread",
+            worktreeAfterDays: null,
+          });
+          if (scenario === "recent-settle") {
+            fixture.setThreads([
+              shell({
+                branch: "feature",
+                worktreePath: fixture.worktree,
+                latestRunCompletedAt: at(-5 * DAY_MS),
+                settledAt: at(-2 * 60 * 1_000),
+                updatedAt: at(-2 * 60 * 1_000),
+              }),
+            ]);
+          } else if (scenario === "recent-parent-settle") {
+            const parentId = ThreadId.make("parent");
+            const parent = shell({
+              id: parentId,
+              lineage: {
+                rootThreadId: parentId,
+                parentThreadId: null,
+                relationshipToParent: null,
+              },
+              settledAt: at(-2 * 60 * 1_000),
+              updatedAt: at(-2 * 60 * 1_000),
+              latestRunCompletedAt: at(-5 * DAY_MS),
+            });
+            const child = shell({
+              id: ThreadId.make("child"),
+              branch: "feature",
+              worktreePath: fixture.worktree,
+              latestRunCompletedAt: at(-5 * DAY_MS),
+              lineage: {
+                rootThreadId: parent.id,
+                parentThreadId: parent.id,
+                relationshipToParent: "subagent",
+              },
+            });
+            fixture.setThreads([child, parent]);
+          } else {
+            const owner = shell({
+              branch: "feature",
+              worktreePath: fixture.worktree,
+              deletedAt: at(-5 * 60 * 1_000),
+            });
+            const survivingSubagent = shell({
+              id: ThreadId.make("child"),
+              branch: "feature",
+              worktreePath: fixture.worktree,
+              status: "completed",
+              latestRunCompletedAt: at(-60 * 60 * 1_000),
+              lineage: {
+                rootThreadId: owner.id,
+                parentThreadId: owner.id,
+                relationshipToParent: "subagent",
+              },
+            });
+            fixture.setDeletedThreads([owner]);
+            fixture.setThreads([survivingSubagent]);
+          }
+
+          const kept = yield* fixture.service.runNow;
+          expect(kept.entries[0]).toMatchObject({
+            outcome: "kept",
+            reason: expect.stringMatching(/48 hours/i),
+          });
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+
+          yield* TestClock.adjust("48 hours");
+          const removed = yield* fixture.service.runNow;
+          expect(removed.entries[0]).toMatchObject({ outcome: "removed" });
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+        }),
+      ),
+    );
+
+    it.effect("counts a deferred task folder as one candidate when interrupted mid-folder", () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture({
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: 8,
+          }).pipe(Effect.provideService(StorageCleanup.SweepLimits, { maxCandidates: 3 }));
+          const api = yield* createTrackedRepo(fixture, "api");
+          const web = yield* createTrackedRepo(fixture, "web");
+          const context = yield* Layer.build(
+            layerTaskFoldersWithGit({
+              workspaceRoot: fixture.repo,
+              trackedFolders: [api, web],
+              thread: null,
+            }).pipe(Layer.provide(NodeCrypto.layer)),
+          );
+          const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+          const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+          const { taskFolder } = yield* taskFolders.create({
+            plan: plan!,
+            branch: "task-mid-budget",
+            projectStart: { refName: "main", baseRefName: "main" },
+            startFromOrigin: false,
+            projectCommands: "permitted",
+          });
+          fixture.setTaskFolders(taskFolders);
+          fixture.setThreads([makeThread("t-task", "task-mid-budget", taskFolder.root)]);
+          fixture.setStoredWorktreePaths([fixture.worktree, taskFolder.root]);
+          // Expire time budget right after the first checkout inside the task folder is inspected,
+          // leaving 2 checkouts (second tracked repo + root) unremoved.
+          let expired = false;
+          fixture.setOnGitExecute((input) =>
+            !expired && input.operation === "StorageCleanup.localChanges"
+              ? Effect.gen(function* () {
+                  expired = true;
+                  yield* TestClock.adjust("5 minutes");
+                })
+              : Effect.void,
+          );
+
+          const report = yield* fixture.service.runNow;
+          expect(expired).toBe(true);
+          expect(report.entries.filter((entry) => entry.outcome === "removed")).toHaveLength(1);
+          expect(yield* fixture.fs.exists(taskFolder.root)).toBe(true);
+          expect(report.deferred).toEqual({
+            count: 1,
+            reasons: [{ reason: "time-budget", count: 1 }],
+          });
+        }),
+      ),
+    );
+
+    it.effect(
+      "retries leftovers without memory reads or limits when no worktree rule is enabled",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* cleanupFixture(DEFAULT_SERVER_SETTINGS.storageCleanup).pipe(
+              Effect.provideService(HostProcess.Platform, "linux"),
+              Effect.provideService(StorageCleanup.SweepLimits, { maxCandidates: 1 }),
+            );
+            fixture.setProcMeminfo("MemTotal:       16777216 kB\nMemAvailable:     262144 kB\n");
+            const makeLeftover = (name: string) =>
+              Effect.gen(function* () {
+                const wtPath = yield* addWorktree(fixture, name);
+                const adminDir = (yield* fixture.command(wtPath, [
+                  "rev-parse",
+                  "--absolute-git-dir",
+                ])).stdout.trim();
+                yield* fixture.fs.remove(wtPath, { recursive: true });
+                return {
+                  adminDir,
+                  entry: {
+                    kind: "worktree" as const,
+                    outcome: "kept" as const,
+                    reason: "Leftover",
+                    path: wtPath,
+                    projectPath: fixture.repo,
+                    threadId: ThreadId.make(`thread-${name}`),
+                    threadTitle: name,
+                    bytes: null,
+                    files: null,
+                  },
+                };
+              });
+            const l1 = yield* makeLeftover("leftover-norule-1");
+            const l2 = yield* makeLeftover("leftover-norule-2");
+            yield* fixture.fs.writeFileString(
+              `${fixture.config.stateDir}/storage-cleanup-leftovers.json`,
+              JSON.stringify([l1, l2]),
+            );
+
+            const report = yield* fixture.service.runNow;
+            expect(yield* fixture.fs.exists(l1.adminDir)).toBe(false);
+            expect(yield* fixture.fs.exists(l2.adminDir)).toBe(false);
+            expect(fixture.procReads()).toBe(0);
+            expect(fixture.cursorReads()).toBe(0);
+            expect(report.deferred).toBeUndefined();
+          }),
+        ),
+    );
+  });
 });

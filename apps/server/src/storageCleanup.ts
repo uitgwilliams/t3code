@@ -214,11 +214,12 @@ interface SweepBudget {
   readonly startedAtMs: number;
   readonly limits: StorageCleanupSweepLimits;
   readonly stopReason: () => SweepStopReason | null;
+  readonly remainingCandidates: () => number;
+  readonly stop: (reason: SweepStopReason) => void;
   readonly checkTimeAndMemory: () => Effect.Effect<Exclude<
     SweepStopReason,
     "candidate-cap"
   > | null>;
-  readonly checkStartCandidate: () => Effect.Effect<SweepStopReason | null>;
   readonly acquireCandidate: () => Effect.Effect<SweepStopReason | null>;
   readonly hasPullRequestRefreshesRemaining: () => boolean;
   readonly consumePullRequestRefresh: () => boolean;
@@ -812,6 +813,7 @@ const make = Effect.gen(function* () {
     `.pipe(NodeSqliteClient.readOnly);
     const referenced = new Set<string>();
     for (const row of rows) {
+      if ((yield* budget.checkTimeAndMemory()) !== null) return;
       const resolved = path.resolve(row.worktreePath);
       referenced.add(pathKey(resolved));
       if (isWslSharePath(row.worktreePath)) continue;
@@ -826,34 +828,40 @@ const make = Effect.gen(function* () {
         referencedAncestors.add(ancestor);
       }
     }
-    const resolvedProjects = yield* Effect.forEach(
-      yield* Effect.filter(
-        projects.filter((project) => !isWslSharePath(project.workspaceRoot)),
-        (project) =>
-          fs.exists(path.resolve(project.workspaceRoot)).pipe(Effect.orElseSucceed(() => true)),
-      ),
-      (project) => {
-        const resolved = path.resolve(project.workspaceRoot);
-        return fs.realPath(resolved).pipe(
-          Effect.orElseSucceed(() => resolved),
-          Effect.map((realPath) => ({ resolved, realPath })),
-        );
-      },
-    );
+    const resolvedProjects: Array<{ readonly resolved: string; readonly realPath: string }> = [];
+    for (const project of projects) {
+      if (isWslSharePath(project.workspaceRoot)) continue;
+      if ((yield* budget.checkTimeAndMemory()) !== null) return;
+      const resolved = path.resolve(project.workspaceRoot);
+      const exists = yield* fs.exists(resolved).pipe(Effect.orElseSucceed(() => true));
+      if (!exists) continue;
+      const realPath = yield* fs.realPath(resolved).pipe(Effect.orElseSucceed(() => resolved));
+      resolvedProjects.push({ resolved, realPath });
+    }
     const projectRoots = resolvedProjects.flatMap(({ resolved, realPath }) => [resolved, realPath]);
     const inProject = (target: string, managedRoot: string) =>
       projectRoots.some(
         (root) =>
           !inside(root, managedRoot) && (pathKey(root) === pathKey(target) || inside(root, target)),
       );
+    let discoveryStopped = false;
+    const isDiscoveryStopped = Effect.fnUntraced(function* () {
+      if (discoveryStopped) return true;
+      if ((yield* budget.checkTimeAndMemory()) !== null) {
+        discoveryStopped = true;
+        return true;
+      }
+      return false;
+    });
     // The scratch root is itself a project, so its folders skip the project check.
     const directories = Effect.fnUntraced(function* (parent: string, managedRoot: string | null) {
       const skipped = (target: string) => managedRoot !== null && inProject(target, managedRoot);
-      if (skipped(parent)) return [];
+      if (skipped(parent) || (yield* isDiscoveryStopped())) return [];
       const result: string[] = [];
       for (const { name, type } of yield* fs
         .readDirectoryEntries(parent)
         .pipe(Effect.orElseSucceed(() => []))) {
+        if (yield* isDiscoveryStopped()) break;
         if (type !== "Directory" && type !== "Unknown") continue;
         const target = path.join(parent, name);
         if (!inside(parent, target) || skipped(target)) continue;
@@ -869,6 +877,7 @@ const make = Effect.gen(function* () {
     const reported = new Map<string, { path: string; reason: string }>();
     const report = Effect.fnUntraced(
       function* (worktreePath: string, scratch = false) {
+        if (yield* isDiscoveryStopped()) return;
         const key = pathKey(worktreePath);
         if (
           reported.has(key) ||
@@ -897,6 +906,7 @@ const make = Effect.gen(function* () {
     const gitRepositoryRoot = Effect.fnUntraced(function* (root: string) {
       let current = path.resolve(root);
       while (true) {
+        if (yield* isDiscoveryStopped()) return null;
         if (yield* fs.exists(path.join(current, ".git")).pipe(Effect.orElseSucceed(() => false))) {
           return current;
         }
@@ -909,34 +919,44 @@ const make = Effect.gen(function* () {
     // the projects' Git for them rather than walking folders that may hold large non-git trees.
     let registered: ReadonlyArray<string> | undefined;
     const nestedWorktrees = Effect.fnUntraced(function* (folder: string, managedRoot: string) {
+      if (yield* isDiscoveryStopped()) return [];
       if (yield* fs.exists(path.join(folder, ".git"))) return [];
       if (registered === undefined) {
         const gitRoots = new Map<string, string>();
         for (const { realPath } of resolvedProjects) {
+          if (yield* isDiscoveryStopped()) return [];
           const gitRoot = yield* gitRepositoryRoot(realPath);
           if (gitRoot === null) continue;
           const key = pathKey(gitRoot);
           if (!gitRoots.has(key)) gitRoots.set(key, realPath);
         }
-        registered = (yield* Effect.forEach(gitRoots.values(), (root) =>
-          git.listWorktreePaths(root).pipe(Effect.orElseSucceed((): string[] => [])),
-        )).flat();
+        const listed: string[] = [];
+        for (const root of gitRoots.values()) {
+          if (yield* isDiscoveryStopped()) return [];
+          listed.push(
+            ...(yield* git.listWorktreePaths(root).pipe(Effect.orElseSucceed((): string[] => []))),
+          );
+        }
+        registered = listed;
       }
       // Locked registrations outlive their directory, whose path may since hold something else.
-      return yield* Effect.filter(
-        registered.filter(
-          (worktree) => inside(folder, worktree) && !inProject(worktree, managedRoot),
-        ),
-        (worktree) =>
-          Effect.gen(function* () {
-            if (pathKey(yield* fs.realPath(worktree)) !== pathKey(worktree)) return false;
-            return yield* isLinkedWorktree(worktree);
-          }).pipe(Effect.orElseSucceed(() => false)),
-      );
+      const matched: string[] = [];
+      for (const worktree of registered) {
+        if (!inside(folder, worktree) || inProject(worktree, managedRoot)) continue;
+        if (yield* isDiscoveryStopped()) return [];
+        const valid = yield* Effect.gen(function* () {
+          if (pathKey(yield* fs.realPath(worktree)) !== pathKey(worktree)) return false;
+          return yield* isLinkedWorktree(worktree);
+        }).pipe(Effect.orElseSucceed(() => false));
+        if (valid) matched.push(worktree);
+      }
+      return matched;
     });
     for (const root of roots) {
+      if (yield* isDiscoveryStopped()) break;
       // Worktrees can be <root>/<repository>/<branch> or explicitly <root>/<name>.
       for (const projectDirectory of yield* directories(root, root)) {
+        if (yield* isDiscoveryStopped()) break;
         yield* Effect.gen(function* () {
           if (referenced.has(pathKey(projectDirectory))) return;
           const gitPath = path.join(projectDirectory, ".git");
@@ -945,42 +965,56 @@ const make = Effect.gen(function* () {
             return;
           }
           for (const worktreePath of yield* directories(projectDirectory, root)) {
+            if (yield* isDiscoveryStopped()) break;
             const nested = yield* nestedWorktrees(worktreePath, root);
-            for (const target of nested.length > 0 ? nested : [worktreePath]) yield* report(target);
+            if (discoveryStopped) break;
+            for (const target of nested.length > 0 ? nested : [worktreePath]) {
+              if (yield* isDiscoveryStopped()) break;
+              yield* report(target);
+            }
           }
         }).pipe(Effect.orElseSucceed(() => undefined));
       }
     }
-    if (scratchRoot !== null)
-      for (const folder of yield* directories(scratchRoot, null)) yield* report(folder, true);
+    if (scratchRoot !== null && !(yield* isDiscoveryStopped())) {
+      for (const folder of yield* directories(scratchRoot, null)) {
+        if (yield* isDiscoveryStopped()) break;
+        yield* report(folder, true);
+      }
+    }
 
     // Discovery runs git probes, so the measurement budget starts after it.
-    const measurementDeadline = Math.min(
-      (yield* Clock.currentTimeMillis) + 30_000,
-      budget.startedAtMs + budget.limits.maxDurationMs,
-    );
-    // Give the first new folder a full walk so every sweep can make progress.
-    let firstMeasurement = true;
-    const refresh = trigger === "manual" ? [...orphanSizes] : [];
-    for (const [key, { path }] of reported) {
-      if (orphanSizes.has(key)) continue;
-      const remaining = measurementDeadline - (yield* Clock.currentTimeMillis);
-      if (!firstMeasurement && remaining <= 0) break;
-      const measured = yield* firstMeasurement
-        ? measureWorktreeBounded(path).pipe(Effect.asSome)
-        : measureWorktree(path).pipe(Effect.timeoutOption(remaining));
-      firstMeasurement = false;
-      if (Option.isSome(measured)) orphanSizes.set(key, measured.value.bytes);
-    }
-    for (const [key, bytes] of refresh) {
-      const orphan = reported.get(key);
-      if (orphan === undefined || bytes === null) continue;
-      const remaining = measurementDeadline - (yield* Clock.currentTimeMillis);
-      if (remaining <= 0) break;
-      const measured = yield* measureWorktree(orphan.path).pipe(Effect.timeoutOption(remaining));
-      // A slow or failed refresh moves to the end too, so it cannot starve the next orphan.
-      orphanSizes.delete(key);
-      orphanSizes.set(key, Option.getOrUndefined(measured)?.bytes ?? bytes);
+    if (!discoveryStopped && (yield* budget.checkTimeAndMemory()) === null) {
+      const measurementDeadline = Math.min(
+        (yield* Clock.currentTimeMillis) + 30_000,
+        budget.startedAtMs + budget.limits.maxDurationMs,
+      );
+      // Give the first new folder a full walk so every sweep can make progress,
+      // only while the sweep is not stopped by time or memory.
+      let firstMeasurement = true;
+      const refresh = trigger === "manual" ? [...orphanSizes] : [];
+      for (const [key, { path }] of reported) {
+        if (orphanSizes.has(key)) continue;
+        if ((yield* budget.checkTimeAndMemory()) !== null) break;
+        const remaining = measurementDeadline - (yield* Clock.currentTimeMillis);
+        if (!firstMeasurement && remaining <= 0) break;
+        const measured = yield* firstMeasurement
+          ? measureWorktreeBounded(path).pipe(Effect.asSome)
+          : measureWorktree(path).pipe(Effect.timeoutOption(remaining));
+        firstMeasurement = false;
+        if (Option.isSome(measured)) orphanSizes.set(key, measured.value.bytes);
+      }
+      for (const [key, bytes] of refresh) {
+        const orphan = reported.get(key);
+        if (orphan === undefined || bytes === null) continue;
+        if ((yield* budget.checkTimeAndMemory()) !== null) break;
+        const remaining = measurementDeadline - (yield* Clock.currentTimeMillis);
+        if (remaining <= 0) break;
+        const measured = yield* measureWorktree(orphan.path).pipe(Effect.timeoutOption(remaining));
+        // A slow or failed refresh moves to the end too, so it cannot starve the next orphan.
+        orphanSizes.delete(key);
+        orphanSizes.set(key, Option.getOrUndefined(measured)?.bytes ?? bytes);
+      }
     }
     for (const [key, orphan] of reported) {
       entries.push({
@@ -994,8 +1028,10 @@ const make = Effect.gen(function* () {
         files: null,
       });
     }
-    for (const key of orphanSizes.keys()) {
-      if (!reported.has(key)) orphanSizes.delete(key);
+    if (!discoveryStopped) {
+      for (const key of orphanSizes.keys()) {
+        if (!reported.has(key)) orphanSizes.delete(key);
+      }
     }
   });
 
@@ -1608,8 +1644,11 @@ const make = Effect.gen(function* () {
       startedAtMs,
       limits,
       stopReason: () => stopReason,
+      remainingCandidates: () => Math.max(0, limits.maxCandidates - evaluatedCandidates),
+      stop: (reason) => {
+        stopReason ??= reason;
+      },
       checkTimeAndMemory,
-      checkStartCandidate,
       acquireCandidate,
       hasPullRequestRefreshesRemaining: () => pullRequestRefreshes < limits.maxPullRequestRefreshes,
       consumePullRequestRefresh: () => {
@@ -1672,9 +1711,10 @@ const make = Effect.gen(function* () {
     cwd: string,
     branch: string,
     commit: string,
-    budget: SweepBudget,
+    consumeRefresh: () => "ok" | "deferred" | "exceeds-sweep-limit",
   ) {
-    if (!budget.consumePullRequestRefresh()) return "deferred" as const;
+    const refresh = consumeRefresh();
+    if (refresh !== "ok") return refresh;
     const pullRequest = yield* gitManager.commitPullRequest({ cwd, commit });
     return storageCleanupPullRequestMerged(pullRequest, {
       branch: pullRequest?.headRef ?? "",
@@ -1796,22 +1836,74 @@ const make = Effect.gen(function* () {
     }
     return null;
   });
+  const hasEnabledWorktreeCandidates = Effect.fn("StorageCleanup.hasEnabledWorktreeCandidates")(
+    function* (serverSettings: ServerSettings) {
+      const snapshot = yield* readThreads();
+      if (
+        snapshot.threads.some(
+          (thread) =>
+            thread.worktreePath !== null &&
+            !isWslSharePath(thread.worktreePath) &&
+            worktreeCleanupEnabled(resolveWorktreeCleanup(serverSettings, thread.projectId)),
+        )
+      )
+        return true;
+      const deletedRows = yield* sql<{ payload_json: string; workspaceRoot: string }>`
+        SELECT t.payload_json, p.workspace_root AS "workspaceRoot"
+        FROM orchestration_v2_projection_threads t
+        JOIN projection_projects p ON p.project_id = t.project_id
+        WHERE t.deleted_at IS NOT NULL
+      `.pipe(NodeSqliteClient.readOnly);
+      for (const row of deletedRows) {
+        const thread = yield* decodeCleanupThread(row.payload_json);
+        if (
+          thread.worktreePath !== null &&
+          !isWslSharePath(thread.worktreePath) &&
+          resolveWorktreeCleanup(serverSettings, thread.projectId).worktreeOnDelete
+        )
+          return true;
+      }
+      return false;
+    },
+  );
   const retryLeftovers = Effect.fn("StorageCleanup.retryLeftovers")(function* (
     serverSettings: ServerSettings,
     entries: StorageCleanupReportEntry[],
-    budget: SweepBudget,
+    budget: SweepBudget | null,
   ) {
     const leftovers = yield* readLeftovers;
-    if (leftovers.length === 0) return;
+    if (leftovers.length === 0) return 0;
+    if (budget !== null) {
+      const preStopped = yield* budget.checkTimeAndMemory();
+      if (preStopped !== null) {
+        budget.recordDeferred(preStopped, leftovers.length);
+        return leftovers.length;
+      }
+    }
+    const leftoverCap =
+      budget === null
+        ? Number.POSITIVE_INFINITY
+        : (yield* hasEnabledWorktreeCandidates(serverSettings))
+          ? Math.floor(budget.limits.maxCandidates / 2)
+          : budget.limits.maxCandidates;
     const roots = yield* worktreeRoots(serverSettings);
     const keptLeftovers: Array<(typeof leftovers)[number]> = [];
     const deferredLeftovers: Array<(typeof leftovers)[number]> = [];
-    for (const leftover of leftovers) {
-      const alreadyStopped = budget.stopReason();
-      if (alreadyStopped !== null) {
-        deferredLeftovers.push(leftover);
-        budget.recordDeferred(alreadyStopped);
-        continue;
+    let leftoversEvaluated = 0;
+    for (let index = 0; index < leftovers.length; index++) {
+      const leftover = leftovers[index]!;
+      if (budget !== null) {
+        const stoppedByTimeOrMemory = yield* budget.checkTimeAndMemory();
+        if (stoppedByTimeOrMemory !== null) {
+          deferredLeftovers.push(...leftovers.slice(index));
+          budget.recordDeferred(stoppedByTimeOrMemory, leftovers.length - index);
+          break;
+        }
+        if (leftoversEvaluated >= leftoverCap) {
+          deferredLeftovers.push(...leftovers.slice(index));
+          budget.recordDeferred("candidate-cap", leftovers.length - index);
+          break;
+        }
       }
       const { adminDir, entry } = leftover;
       if (!(yield* fs.exists(adminDir))) continue;
@@ -1821,11 +1913,14 @@ const make = Effect.gen(function* () {
         keptLeftovers.push(leftover);
         continue;
       }
-      const stopped = yield* budget.acquireCandidate();
-      if (stopped !== null) {
-        deferredLeftovers.push(leftover);
-        budget.recordDeferred(stopped);
-        continue;
+      if (budget !== null) {
+        const stopped = yield* budget.acquireCandidate();
+        if (stopped !== null) {
+          deferredLeftovers.push(...leftovers.slice(index));
+          budget.recordDeferred(stopped, leftovers.length - index);
+          break;
+        }
+        leftoversEvaluated++;
       }
       const inspect = Effect.gen(function* () {
         if (yield* fs.exists(worktree)) return "worktree path is in use";
@@ -1878,6 +1973,7 @@ const make = Effect.gen(function* () {
           Effect.logWarning("storage cleanup could not update leftover git metadata", { error }),
         ),
       );
+    return remaining.length;
   });
 
   const worktreeRoots = Effect.fn("StorageCleanup.worktreeRoots")(function* (
@@ -1910,10 +2006,53 @@ const make = Effect.gen(function* () {
     now: number,
     entries: StorageCleanupReportEntry[],
     trigger: StorageCleanupReport["trigger"],
-    budget: SweepBudget,
+    budget: SweepBudget | null,
+    remainingLeftoversCount: number,
   ) {
-    if (!anyWorktreePolicy(serverSettings, worktreeCleanupEnabled))
+    if (budget === null || !anyWorktreePolicy(serverSettings, worktreeCleanupEnabled))
       return { waiting: false, kept: [] };
+    const preStopped = yield* budget.checkTimeAndMemory();
+    if (preStopped !== null) {
+      const snapshot = yield* readThreads();
+      const deletedRows = yield* sql<{ payload_json: string; workspaceRoot: string }>`
+        SELECT t.payload_json, p.workspace_root AS "workspaceRoot"
+        FROM orchestration_v2_projection_threads t
+        JOIN projection_projects p ON p.project_id = t.project_id
+        WHERE t.deleted_at IS NOT NULL
+      `.pipe(NodeSqliteClient.readOnly);
+      const pendingPaths = new Set<string>();
+      for (const thread of snapshot.threads) {
+        if (
+          thread.worktreePath !== null &&
+          !isWslSharePath(thread.worktreePath) &&
+          worktreeCleanupEnabled(resolveWorktreeCleanup(serverSettings, thread.projectId))
+        )
+          pendingPaths.add(pathKey(path.resolve(thread.worktreePath)));
+      }
+      const scratchRootKey = pathKey(scratchFolderRoot(config.baseDir, path));
+      for (const row of deletedRows) {
+        const thread = yield* decodeCleanupThread(row.payload_json);
+        if (
+          thread.worktreePath === null ||
+          isWslSharePath(thread.worktreePath) ||
+          !worktreeCleanupEnabled(resolveWorktreeCleanup(serverSettings, thread.projectId))
+        )
+          continue;
+        const resolved = path.resolve(thread.worktreePath);
+        if (thread.branch === null && pathKey(path.dirname(resolved)) !== scratchRootKey) continue;
+        pendingPaths.add(pathKey(resolved));
+      }
+      if (pendingPaths.size > 0) budget.recordDeferred(preStopped, pendingPaths.size);
+      return { waiting: false, kept: [] };
+    }
+    const freshWorktreeCandidateLimit =
+      remainingLeftoversCount > 0
+        ? Math.max(
+            1,
+            budget.limits.maxCandidates -
+              Math.min(remainingLeftoversCount, Math.floor(budget.limits.maxCandidates / 2)),
+          )
+        : budget.limits.maxCandidates;
     let waiting = false;
     const kept: string[] = [];
     const roots = yield* worktreeRoots(serverSettings);
@@ -2137,6 +2276,7 @@ const make = Effect.gen(function* () {
         repository: string,
         mergedCommits: Map<string, Set<string>>,
         priorProof: readonly string[],
+        consumeRefresh: () => "ok" | "deferred" | "exceeds-sweep-limit",
         checkedHead?: string,
       ) {
         const { commitSha: head } = yield* git.resolveCommit({ cwd, revision: "HEAD" });
@@ -2160,8 +2300,10 @@ const make = Effect.gen(function* () {
         if (merged.size > 0) unpublished = yield* commitsOutsideRemotes(cwd, unpublished, merged);
         while (unpublished !== null && unpublished.length > 0) {
           const commit = unpublished[0]!;
-          const mergedResult = yield* exactMergedPullRequest(cwd, branch, commit, budget);
+          const mergedResult = yield* exactMergedPullRequest(cwd, branch, commit, consumeRefresh);
           if (mergedResult === "deferred") return PR_REFRESH_DEFERRED_SENTINEL;
+          if (mergedResult === "exceeds-sweep-limit")
+            return `exceeds the sweep pull request refresh limit of ${budget.limits.maxPullRequestRefreshes}`;
           if (mergedResult !== "merged") return "unpublished commits";
           merged.add(commit);
           unpublished = yield* commitsOutsideRemotes(cwd, unpublished, [commit]);
@@ -2284,7 +2426,19 @@ const make = Effect.gen(function* () {
     };
     // Deleted threads can share a checkout. Reuse only reasons to keep it, never permission to remove it.
     const dirtyWorktrees = new Map<string, string>();
-    for (const { thread, worktreePath, worktreeKey, cursorKey } of candidates) {
+    for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
+      const currentStop = budget.stopReason();
+      const stoppedByTimeOrMemory =
+        currentStop === "time-budget" || currentStop === "memory-pressure"
+          ? currentStop
+          : currentStop === null
+            ? yield* budget.checkTimeAndMemory()
+            : null;
+      if (stoppedByTimeOrMemory !== null) {
+        markCandidateDeferred(stoppedByTimeOrMemory, candidates.length - candidateIndex);
+        break;
+      }
+      const { thread, worktreePath, worktreeKey, cursorKey } = candidates[candidateIndex]!;
       const settings = resolveWorktreeCleanup(serverSettings, thread.projectId);
       if (!worktreeCleanupEnabled(settings) || isWslSharePath(thread.worktreePath!)) continue;
       const worktreePaths = [worktreePath, worktreeKey];
@@ -2324,18 +2478,35 @@ const make = Effect.gen(function* () {
       const unchangedApplies =
         settings.worktreeUnchanged && (settledThread !== undefined || thread.archivedAt !== null);
       const initialEligible = deleted || old || settled;
-      const settleGraceActive = [...group, ...settlementChain.slice(1)].some(
+      const quietMembers = [...group, ...settlementChain.slice(1)];
+      const settleGraceActive = quietMembers.some(
         (member) =>
           member.settledAt !== null &&
           now - Math.max(DateTime.toEpochMillis(member.updatedAt), activityAt) <
             SETTLE_SCRIPT_GRACE_MS,
       );
-      // Automatic triggers need a minimum quiet time since the last activity of any bound thread;
-      // explicit thread deletion keeps upstream's prompt removal once safety checks pass.
+      const latestMemberActivityAt =
+        quietMembers.length === 0
+          ? Number.NEGATIVE_INFINITY
+          : Math.max(...quietMembers.map(storageCleanupActivityAt));
+      const latestMemberSettledAt =
+        quietMembers.length === 0
+          ? Number.NEGATIVE_INFINITY
+          : Math.max(
+              ...quietMembers.map((member) =>
+                member.settledAt === null
+                  ? Number.NEGATIVE_INFINITY
+                  : DateTime.toEpochMillis(member.settledAt),
+              ),
+            );
+      const quietSinceAt = Math.max(latestMemberActivityAt, latestMemberSettledAt);
+      // Quiet time counts from the latest run activity or settlement across every bound thread
+      // and settlement ancestor; explicit delete bypasses it only when no live thread remains.
+      const explicitDeleteOnly = deleted && group.length === 0;
       const quietPeriodActive =
-        !deleted &&
+        !explicitDeleteOnly &&
         budget.limits.quietPeriodMs > 0 &&
-        now - activityAt < budget.limits.quietPeriodMs;
+        now - quietSinceAt < budget.limits.quietPeriodMs;
       const alreadyStopped = budget.stopReason();
       if (alreadyStopped !== null) {
         if (
@@ -2353,6 +2524,11 @@ const make = Effect.gen(function* () {
         )
           continue;
         if (missingPaths.has(worktreePath)) {
+          const stoppedNow = yield* budget.checkTimeAndMemory();
+          if (stoppedNow !== null) {
+            markCandidateDeferred(stoppedNow, candidates.length - candidateIndex);
+            break;
+          }
           const found = yield* taskFolders.find(worktreePath);
           if (
             found === null ||
@@ -2457,7 +2633,21 @@ const make = Effect.gen(function* () {
         // Only Git-based rules can make a not-yet-due worktree eligible, so skip Git otherwise.
         if (!eligible && !unchangedApplies && !settings.worktreeOnMerge) return keep(notDueReason);
         if (quietPeriodActive)
-          return keep(`active within the last ${formatQuietPeriod(budget.limits.quietPeriodMs)}`);
+          return keep(
+            `${now - latestMemberActivityAt < budget.limits.quietPeriodMs ? "active" : "settled"} within the last ${formatQuietPeriod(budget.limits.quietPeriodMs)}`,
+          );
+        let candidatePrRefreshes = 0;
+        const consumeCandidatePrRefresh = (): "ok" | "deferred" | "exceeds-sweep-limit" => {
+          if (budget.consumePullRequestRefresh()) {
+            candidatePrRefreshes++;
+            return "ok";
+          }
+          return candidatePrRefreshes >= budget.limits.maxPullRequestRefreshes
+            ? "exceeds-sweep-limit"
+            : "deferred";
+        };
+        const prRefreshExceededReason = () =>
+          `exceeds the sweep pull request refresh limit of ${budget.limits.maxPullRequestRefreshes}`;
         if (
           !eligible &&
           !unchangedApplies &&
@@ -2465,7 +2655,9 @@ const make = Effect.gen(function* () {
           thread.lineage.relationshipToParent !== "subagent" &&
           !budget.hasPullRequestRefreshesRemaining()
         )
-          return deferCandidate("pr-refresh-cap");
+          return budget.limits.maxPullRequestRefreshes <= 0
+            ? keep(prRefreshExceededReason())
+            : deferCandidate("pr-refresh-cap");
         // Re-read this path's threads and sessions so new activity cancels removal. Screening before
         // the lease reuses the sweep's snapshot; the check under the lease reads everything again.
         const blockedSinceCheck = Effect.fnUntraced(function* (fresh: boolean) {
@@ -2558,7 +2750,15 @@ const make = Effect.gen(function* () {
               if (
                 latestSettlement?.id !== settledThread?.id ||
                 !Equal.equals(latestSettlement?.settledAt, settledThread?.settledAt) ||
-                !Equal.equals(latestSettlement?.updatedAt, settledThread?.updatedAt)
+                !Equal.equals(latestSettlement?.updatedAt, settledThread?.updatedAt) ||
+                ancestors.some((latestAncestor, index) => {
+                  const previous = settlementChain[index + 1]!;
+                  return (
+                    latestAncestor === null ||
+                    !Equal.equals(latestAncestor.settledAt, previous.settledAt) ||
+                    storageCleanupActivityAt(latestAncestor) !== storageCleanupActivityAt(previous)
+                  );
+                })
               )
                 return "parent settlement changed since check";
             }
@@ -2631,6 +2831,7 @@ const make = Effect.gen(function* () {
           mergedHead?: string,
           trackedHeads: ReadonlyMap<string, string> | null = null,
           chargedCheckouts: Set<string> = new Set(),
+          upfrontSlot = false,
         ) {
           const blockedTaskFolder = yield* blockedSinceCheck(false);
           if (blockedTaskFolder !== null) return keep(blockedTaskFolder);
@@ -2645,6 +2846,7 @@ const make = Effect.gen(function* () {
               const checkoutBytes = new Map<string, number | null>();
               const adminDirs = new Map<string, string>();
               let folderDeferredReason: StorageCleanupDeferralReason | null = null;
+              let upfrontSlotAvailable = upfrontSlot;
               // Each checkout passes the checks a single worktree does, or it stays.
               const result = yield* taskFolders.remove({
                 root: taskFolder.root,
@@ -2661,7 +2863,9 @@ const make = Effect.gen(function* () {
                       };
                     }
                     if (!chargedCheckouts.has(checkout.worktreePath)) {
-                      const stopped = yield* budget.acquireCandidate();
+                      const stopped = upfrontSlotAvailable
+                        ? yield* budget.checkTimeAndMemory()
+                        : yield* budget.acquireCandidate();
                       if (stopped !== null) {
                         folderDeferredReason = stopped;
                         return {
@@ -2670,6 +2874,7 @@ const make = Effect.gen(function* () {
                           allowUntracked: false,
                         };
                       }
+                      upfrontSlotAvailable = false;
                       chargedCheckouts.add(checkout.worktreePath);
                     } else if (phase === "remove") {
                       const stopped = yield* budget.checkTimeAndMemory();
@@ -2703,6 +2908,7 @@ const make = Effect.gen(function* () {
                           checkout.repositoryPath,
                           mergedCommits,
                           isProject ? provenMergedHeads : trackedHead ? [trackedHead] : [],
+                          consumeCandidatePrRefresh,
                           isProject ? (projectHead ?? undefined) : trackedHead,
                         );
                       }),
@@ -2779,7 +2985,7 @@ const make = Effect.gen(function* () {
                   yield* noteLeftover(adminDir, { ...entry, path: keptCheckout.path });
               }
               if (folderDeferredReason !== null) {
-                deferCandidate(folderDeferredReason, Math.max(1, deferredInFolder));
+                deferCandidate(folderDeferredReason, 1);
               }
               if (realKeptCount > 0 && deleted && settings.worktreeOnDelete)
                 kept.push(worktreePath);
@@ -2793,15 +2999,37 @@ const make = Effect.gen(function* () {
             }),
           );
         });
-        if (taskFolder !== null && eligible) {
-          const stopped = yield* budget.checkStartCandidate();
-          if (stopped !== null) return deferCandidate(stopped);
-          return yield* removeTaskFolder(taskFolder, null);
+        if (taskFolder !== null) {
+          if (!eligible && !taskFolder.projectIsWorktree) return keep(notDueReason);
+          if (!eligible && !(yield* fs.exists(worktreePath))) return;
+          const checkoutTargets = [
+            ...(taskFolder.projectIsWorktree ? [taskFolder.projectPath] : []),
+            ...taskFolder.repositories.map((repository) => repository.worktreePath),
+          ];
+          let existingCheckouts = 0;
+          for (const target of checkoutTargets) {
+            const stopped = yield* budget.checkTimeAndMemory();
+            if (stopped !== null) return deferCandidate(stopped);
+            if (yield* fs.exists(target).pipe(Effect.orElseSucceed(() => false)))
+              existingCheckouts++;
+          }
+          const slotsNeeded = Math.max(1, existingCheckouts);
+          if (slotsNeeded > freshWorktreeCandidateLimit)
+            return keep(
+              `task folder has ${existingCheckouts} checkouts, exceeding the sweep limit of ${freshWorktreeCandidateLimit}`,
+            );
+          const stoppedByTimeOrMemory = yield* budget.checkTimeAndMemory();
+          if (stoppedByTimeOrMemory !== null) return deferCandidate(stoppedByTimeOrMemory);
+          if (slotsNeeded > budget.remainingCandidates()) {
+            budget.stop("candidate-cap");
+            return deferCandidate("candidate-cap");
+          }
         }
-        // The merge and unchanged rules read the thread's branch in the project checkout.
-        if (taskFolder !== null && !taskFolder.projectIsWorktree) return keep(notDueReason);
-        // Only the task folder's root was checked above; its checkout may already be gone.
-        if (taskFolder !== null && !(yield* fs.exists(worktreePath))) return;
+        if (taskFolder !== null && eligible) {
+          const stopped = yield* budget.acquireCandidate();
+          if (stopped !== null) return deferCandidate(stopped);
+          return yield* removeTaskFolder(taskFolder, null, undefined, null, new Set(), true);
+        }
         const checkoutKey = `${thread.projectId}\0${thread.branch}\0${worktreeKey}`;
         const dirtyReason = dirtyWorktrees.get(checkoutKey);
         if (dirtyReason !== undefined) return keep(dirtyReason);
@@ -2946,9 +3174,10 @@ const make = Effect.gen(function* () {
               worktreePath,
               branch,
               head.commitSha,
-              budget,
+              consumeCandidatePrRefresh,
             );
             if (mergedResult === "deferred") return deferCandidate("pr-refresh-cap");
+            if (mergedResult === "exceeds-sweep-limit") return keep(prRefreshExceededReason());
             eligible = mergedResult === "merged";
             if (eligible) {
               removalReason = "pull request was merged";
@@ -2960,7 +3189,9 @@ const make = Effect.gen(function* () {
             settings.worktreeOnMerge &&
             thread.branch !== null
           ) {
-            if (!budget.consumePullRequestRefresh()) return deferCandidate("pr-refresh-cap");
+            const refresh = consumeCandidatePrRefresh();
+            if (refresh === "deferred") return deferCandidate("pr-refresh-cap");
+            if (refresh === "exceeds-sweep-limit") return keep(prRefreshExceededReason());
             const pullRequest = yield* gitManager.branchPullRequest(
               { cwd: worktreePath, branch: thread.branch },
               { refresh: true, retryFailure: trigger === "manual", includeHeadRepository: true },
@@ -3010,7 +3241,9 @@ const make = Effect.gen(function* () {
                 cwd: checkout.worktreePath,
                 revision: "HEAD",
               })).commitSha;
-              if (!budget.consumePullRequestRefresh()) return deferCandidate("pr-refresh-cap");
+              const refresh = consumeCandidatePrRefresh();
+              if (refresh === "deferred") return deferCandidate("pr-refresh-cap");
+              if (refresh === "exceeds-sweep-limit") return keep(prRefreshExceededReason());
               const pullRequest = yield* gitManager.branchPullRequest(
                 { cwd: checkout.worktreePath, branch: thread.branch },
                 { refresh: true, retryFailure: trigger === "manual", includeHeadRepository: true },
@@ -3058,7 +3291,9 @@ const make = Effect.gen(function* () {
               seen.add(parent.id);
               child = parent;
               if (parent.branch === null || parent.branch === thread.branch) continue;
-              if (!budget.consumePullRequestRefresh()) return deferCandidate("pr-refresh-cap");
+              const refresh = consumeCandidatePrRefresh();
+              if (refresh === "deferred") return deferCandidate("pr-refresh-cap");
+              if (refresh === "exceeds-sweep-limit") return keep(prRefreshExceededReason());
               const pullRequest = yield* gitManager.branchPullRequest(
                 { cwd: worktreePath, branch: parent.branch },
                 { refresh: true, retryFailure: trigger === "manual", includeHeadRepository: true },
@@ -3116,6 +3351,7 @@ const make = Effect.gen(function* () {
           project.workspaceRoot,
           mergedCommits,
           provenMergedHeads,
+          consumeCandidatePrRefresh,
           head.commitSha,
         );
         const publication = yield* publicationCheck;
@@ -3210,7 +3446,7 @@ const make = Effect.gen(function* () {
     } else if (savedCursor.invalid) {
       yield* writeCursor(null);
     }
-    if (budget.stopReason() === null) {
+    if (budget.stopReason() === null && (yield* budget.checkTimeAndMemory()) === null) {
       yield* reportOrphanWorktrees(
         roots,
         yield* projectStore.list({ includeDeleted: true }),
@@ -3502,14 +3738,16 @@ const make = Effect.gen(function* () {
   ) {
     const deletionsAtStart = deletions;
     const now = yield* Clock.currentTimeMillis;
-    const budget = makeSweepBudget(now);
     const serverSettings = yield* settingsService.getSettings;
     const settings = serverSettings.storageCleanup;
+    const budget = anyWorktreePolicy(serverSettings, worktreeCleanupEnabled)
+      ? makeSweepBudget(now)
+      : null;
     const entries: StorageCleanupReportEntry[] = [];
     yield* cleanCheckpointRefs().pipe(
       Effect.catch((cause) => Effect.logWarning("checkpoint ref cleanup failed", { cause })),
     );
-    yield* retryLeftovers(serverSettings, entries, budget).pipe(
+    const remainingLeftoversCount = yield* retryLeftovers(serverSettings, entries, budget).pipe(
       Effect.catch((error) =>
         Effect.gen(function* () {
           entries.push({
@@ -3526,6 +3764,7 @@ const make = Effect.gen(function* () {
           yield* Effect.logWarning("storage cleanup could not read leftover git metadata", {
             error,
           });
+          return 0;
         }),
       ),
     );
@@ -3535,6 +3774,7 @@ const make = Effect.gen(function* () {
       entries,
       trigger,
       budget,
+      remainingLeftoversCount,
     ).pipe(
       Effect.catch((error) =>
         Effect.gen(function* () {
@@ -3610,7 +3850,7 @@ const make = Effect.gen(function* () {
         ),
       );
     }
-    const deferred = budget.summary();
+    const deferred = budget?.summary();
     if (deferred !== undefined) {
       entries.push({
         kind: "worktree",
