@@ -329,6 +329,69 @@ jobs:
         with:
           packages: ${{ (steps.changes.outputs.build != 'false' || steps.changes.outputs.test != 'false') && 'libatomic1 build-essential pkg-config libsecret-1-dev' || 'libatomic1 build-essential' }}
 
+      - name: Ensure OpenCode trial sandbox dependencies
+        id: trial_sandbox_deps
+        if: ${{ steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode ')) }}
+        uses: ./.github/actions/g3-ensure-apt
+        timeout-minutes: 5
+        with:
+          packages: bubblewrap
+
+      # OpenCode trial sandbox tests skip missing Linux capabilities in local dev; fail fast in CI
+      # instead of silently dropping coverage when Bubblewrap user namespaces or mv --exchange break.
+      - name: Verify OpenCode trial sandbox capabilities
+        id: trial_sandbox_caps
+        if: ${{ steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode ')) }}
+        timeout-minutes: 1
+        run: |
+          expected_uid="$(id -u)"
+          read -r -d '' probe_script <<'EOF' || true
+          expected_uid="$1"
+          failed=0
+          if [[ "$(id -u)" != "$expected_uid" ]]; then
+            echo "::error::Expected uid ${expected_uid} inside the /usr/bin/mv mount namespace, got $(id -u)." >&2
+            exit 1
+          fi
+          if [[ ! -x /usr/bin/bwrap ]]; then
+            echo "::error::OpenCode trial sandbox tests require executable /usr/bin/bwrap (install bubblewrap)." >&2
+            failed=1
+          elif ! /usr/bin/bwrap \
+            --unshare-all \
+            --unshare-user \
+            --disable-userns \
+            --cap-drop ALL \
+            --new-session \
+            --die-with-parent \
+            --ro-bind /usr /usr \
+            --tmpfs /usr/local \
+            --remount-ro /usr/local \
+            --symlink usr/bin /bin \
+            --symlink usr/lib /lib \
+            --symlink usr/lib64 /lib64 \
+            -- /bin/true; then
+            echo "::error::/usr/bin/bwrap failed its unprivileged user-namespace sandbox check inside the /usr/bin/mv mount namespace (ensure Bubblewrap >= 0.8 and an AppArmor userns profile for /usr/bin/bwrap)." >&2
+            failed=1
+          else
+            /usr/bin/bwrap --version
+          fi
+
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/g3-mv-exchange-XXXXXX")"
+          trap 'rm -rf -- "$tmp_dir"' EXIT
+          mkdir "$tmp_dir/left" "$tmp_dir/right"
+          if ! /usr/bin/mv --exchange --no-copy -T -- "$tmp_dir/left" "$tmp_dir/right"; then
+            mv_version="$({ /usr/bin/mv --version 2>/dev/null || true; } | sed -n '1p')"
+            echo "::error::OpenCode trial sandbox tests require /usr/bin/mv --exchange (GNU coreutils >= 9.5) via /usr/local/libexec/uit-coreutils/mv; found: ${mv_version:-unknown}." >&2
+            failed=1
+          else
+            /usr/bin/mv --version | sed -n '1p'
+          fi
+
+          exit "$failed"
+          EOF
+
+          bash scripts/ci/run-step.sh trial-sandbox-caps "Verify OpenCode trial sandbox capabilities" \
+            bash scripts/ci/with-trial-mv.sh bash -euo pipefail -c "$probe_script" _ "$expected_uid"
+
       - name: Setup Vite+
         id: setup_deps
         uses: ./.github/actions/setup-ci-deps
@@ -605,14 +668,39 @@ jobs:
           VITEST_MAX_WORKERS: "4"
         run: |
           set -euo pipefail
-          filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web')
-          if [[ -n "$TEST_PACKAGES" ]]; then
-            filters=()
-            for package in $TEST_PACKAGES; do filters+=(--filter "$package"); done
+          other_filters=()
+          run_opencode=false
+          if [[ -z "${TEST_PACKAGES//[[:space:]]/}" ]]; then
+            other_filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' --filter '!@t3tools/provider-opencode')
+            run_opencode=true
+          else
+            read -ra test_packages <<< "$TEST_PACKAGES"
+            for package in "${test_packages[@]}"; do
+              if [[ "$package" == "@t3tools/provider-opencode" ]]; then
+                run_opencode=true
+              else
+                other_filters+=(--filter "$package")
+              fi
+            done
           fi
-          # The runner's trace writer can crash on surrogate pairs in test output.
-          bash scripts/ci/run-step.sh --safe-output test-packages "Test" \
-            vp run --parallel --concurrency-limit 2 "${filters[@]}" test
+
+          status=0
+          if ((${#other_filters[@]} > 0)); then
+            # The runner's trace writer can crash on surrogate pairs in test output.
+            bash scripts/ci/run-step.sh --safe-output test-packages "Test" \
+              vp run --parallel --concurrency-limit 2 "${other_filters[@]}" test || status=$?
+          fi
+
+          if [[ "$run_opencode" == true ]]; then
+            opencode_status=0
+            bash scripts/ci/run-step.sh --safe-output test-provider-opencode "Test (@t3tools/provider-opencode)" \
+              bash scripts/ci/with-trial-mv.sh vp run --filter '@t3tools/provider-opencode' test || opencode_status=$?
+            if ((status == 0)); then
+              status=$opencode_status
+            fi
+          fi
+
+          exit "$status"
 
       - name: Test Web
         if: steps.changes.outputs.test_web != 'false'
