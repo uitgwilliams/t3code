@@ -3,18 +3,69 @@ import {
   ChatAttachmentId,
   ChatFileAttachment,
   NodeId,
+  type OrchestrationV2DomainEvent,
   type OrchestrationV2ThreadProjection,
   ProviderInstanceId,
+  type ThreadId,
+  type TurnTokenUsage,
 } from "@t3tools/contracts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 import * as Quiescence from "@t3tools/shared/Quiescence";
 import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
+import type { ProviderEventBuilder } from "../testkit/story/ProviderEvents.ts";
 import { CodexAppServerRequestError } from "effect-codex-app-server/errors";
 import { vi } from "vite-plus/test";
 import * as McpAppModelContext from "../src/mcpApps/McpAppModelContext.ts";
 
 const messageText = (projection: OrchestrationV2ThreadProjection, id: string) =>
   projection.messages.find((message) => message.id === id)?.text;
+
+const reportedUsage = {
+  usageScope: "main_agent",
+  usageStatus: "complete",
+  hasSubagents: false,
+  inputTokens: 100,
+  outputTokens: 20,
+} as const;
+
+function interruptedTurnUpdate(
+  threadId: ThreadId,
+  turnTokenUsage?: TurnTokenUsage,
+): ProviderEventBuilder {
+  const running = Provider.turnRunning(threadId);
+  return {
+    ...running,
+    label: "interrupted turn snapshot",
+    build: Effect.fn("Story.Provider.interruptedTurnUpdate")(function* (turn, context) {
+      const { events } = yield* running.build(turn, context);
+      const completedAt = yield* DateTime.now;
+      return {
+        events: events.map((event) =>
+          event.type === "provider_turn.updated"
+            ? {
+                ...event,
+                providerTurn: {
+                  ...event.providerTurn,
+                  status: "interrupted" as const,
+                  completedAt,
+                  ...(turnTokenUsage === undefined ? {} : { turnTokenUsage }),
+                },
+              }
+            : event,
+        ),
+        ...(turnTokenUsage === undefined
+          ? {}
+          : {
+              ingested: (event: OrchestrationV2DomainEvent) =>
+                event.type === "provider-turn.updated" &&
+                event.payload.id === turn.providerTurnId &&
+                event.payload.turnTokenUsage?.usageStatus === turnTokenUsage.usageStatus,
+            }),
+      };
+    }),
+  };
+}
 
 describe("Spec: Run Execution", () => {
   const story = Story.make({ name: "run-execution" });
@@ -570,6 +621,47 @@ describe("Regressions: Run Execution", () => {
       );
     },
   );
+
+  it.effect("preserves usage reported during abandoned-turn repair", () => {
+    const thread = Thread.ref("repair-with-late-usage");
+    return story(
+      Story.runningTurn(thread, "first"),
+      Story.emit(Provider.turnRunning(thread, 100)),
+      Story.when(Thread.restart(thread, "replacement")),
+      Story.call(Provider.interruptTurn, { threadId: thread }),
+      Story.fail(Provider.interruptTurn, Provider.interruptError("did not confirm")),
+      Story.when(Thread.stop(thread)),
+      Story.call(Provider.interruptTurn, { threadId: thread }),
+      Story.succeed(Provider.interruptTurn),
+      Story.advance("3 seconds"),
+      Story.runs(thread, ["interrupted"]),
+      Story.when(Thread.send(thread, "next")),
+      Story.call(Provider.interruptTurn, { threadId: thread }),
+      Story.emit(interruptedTurnUpdate(thread, reportedUsage)),
+      Story.succeed(Provider.interruptTurn),
+      Story.turnStarts(thread, /next/),
+      Story.projection(thread, ({ providerTurns: [repaired] }) => {
+        assert.equal(repaired?.status, "interrupted");
+        assert.deepEqual(repaired?.turnTokenUsage, reportedUsage);
+      }),
+    );
+  });
+
+  it.effect("keeps stored usage when stream failure replays an incomplete snapshot", () => {
+    const thread = Thread.ref("stream-end-stored-usage");
+    return story(
+      Story.runningTurn(thread, "work"),
+      Story.emit(interruptedTurnUpdate(thread, reportedUsage)),
+      Story.emit(interruptedTurnUpdate(thread)),
+      Story.emit(Provider.streamEnded(thread)),
+      Story.call(Provider.interruptTurn, { threadId: thread }),
+      Story.succeed(Provider.interruptTurn),
+      Story.runs(thread, ["failed"]),
+      Story.projection(thread, ({ providerTurns: [ended] }) =>
+        assert.deepEqual(ended?.turnTokenUsage, reportedUsage),
+      ),
+    );
+  });
 
   it.effect("[#19127] fails the run when its event stream ends without a terminal", () => {
     const t1 = Thread.ref("stream-eof");

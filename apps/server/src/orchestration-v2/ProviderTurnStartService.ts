@@ -1644,25 +1644,31 @@ export const layer: Layer.Layer<
             return;
           }
         }
+        const { providerTurns: storedTurns } = yield* projectionStore.getThreadRecords(
+          threadId,
+          ["providerTurns"],
+          { providerTurnIds: abandonedTurns.map(({ turn }) => turn.id) },
+        );
+        const currentTurns = new Map(storedTurns.map((turn) => [turn.id, turn]));
         const completedAt = yield* DateTime.now;
         const repairEvents = yield* Effect.forEach(abandonedTurns, ({ turn, run: abandonedRun }) =>
           Effect.gen(function* () {
-            return {
-              id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
-              type: "provider-turn.updated" as const,
-              threadId: projection.thread.id,
-              runId: abandonedRun.id,
-              nodeId: turn.nodeId,
-              providerInstanceId: abandonedRun.providerInstanceId,
-              occurredAt: completedAt,
-              payload: withTerminalTurnUsage({
-                ...turn,
-                status: "interrupted" as const,
-                completedAt,
-              }),
-            };
+            const current = currentTurns.get(turn.id);
+            if (current?.status !== "running") return [];
+            return [
+              {
+                id: yield* idAllocator.allocate.event({ threadId }),
+                type: "provider-turn.updated" as const,
+                threadId,
+                runId: abandonedRun.id,
+                nodeId: current.nodeId,
+                providerInstanceId: abandonedRun.providerInstanceId,
+                occurredAt: completedAt,
+                payload: withTerminalTurnUsage({ ...current, status: "interrupted", completedAt }),
+              },
+            ];
           }),
-        );
+        ).pipe(Effect.map((events) => events.flat()));
         const repaired = yield* eventSink.writeIfRunCurrent({
           threadId: projection.thread.id,
           runId: run.id,
@@ -1671,10 +1677,8 @@ export const layer: Layer.Layer<
           events: repairEvents,
         });
         if (!repaired.committed) return;
-        const repairedTurns = new Map(
-          repairEvents.map((event) => [event.payload.id, event.payload]),
-        );
-        providerTurns = providerTurns.map((turn) => repairedTurns.get(turn.id) ?? turn);
+        for (const event of repairEvents) currentTurns.set(event.payload.id, event.payload);
+        providerTurns = providerTurns.map((turn) => currentTurns.get(turn.id) ?? turn);
       }
       if (admissionValid && !(yield* admissionValid)) return RETRY_ADMISSION;
       const sourceOrdinalWithinScope = yield* findBaselineSourceOrdinal(
@@ -1828,6 +1832,11 @@ export const layer: Layer.Layer<
           projection.attempts.find(
             (candidate) => candidate.id === earliestCutTurn.run.activeAttemptId,
           )?.startedAt ?? earliestCutTurn.run.startedAt;
+        const { providerTurns: storedTurns } = yield* projectionStore.getThreadRecords(
+          threadId,
+          ["providerTurns"],
+          { providerTurnIds: droppedCutTurns.map(({ turn }) => turn.id) },
+        );
         const settled = yield* eventSink.writeIfRunCurrent({
           threadId: projection.thread.id,
           runId: run.id,
@@ -1835,17 +1844,23 @@ export const layer: Layer.Layer<
           expectedStatus: "starting",
           events: [
             ...(yield* Effect.forEach(droppedCutTurns, (dropped) =>
-              Effect.map(allocateEventId(), (id) => ({
-                id,
-                type: "provider-turn.updated" as const,
-                threadId: projection.thread.id,
-                runId: dropped.run.id,
-                nodeId: dropped.turn.nodeId,
-                providerInstanceId: dropped.run.providerInstanceId,
-                occurredAt,
-                payload: { ...dropped.turn, promptDropped: true as const },
-              })),
-            )),
+              Effect.gen(function* () {
+                const turn = storedTurns.find((stored) => stored.id === dropped.turn.id);
+                if (turn === undefined) return [];
+                return [
+                  {
+                    id: yield* allocateEventId(),
+                    type: "provider-turn.updated" as const,
+                    threadId,
+                    runId: dropped.run.id,
+                    nodeId: turn.nodeId,
+                    providerInstanceId: dropped.run.providerInstanceId,
+                    occurredAt,
+                    payload: { ...turn, promptDropped: true as const },
+                  },
+                ];
+              }),
+            )).flat(),
             ...(yield* Effect.forEach(
               projection.contextHandoffs.filter(
                 (handoff) =>
