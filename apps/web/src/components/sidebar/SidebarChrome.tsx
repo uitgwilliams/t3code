@@ -281,7 +281,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
           onClick={() => handleUsageClick(true)}
           fallback={
             <SidebarUtilityItem
-              className="mr-auto"
+              className="me-auto"
               icon={<ChartNoAxesColumnIcon />}
               label={gt`Usage`}
               onClick={() => handleUsageClick(false)}

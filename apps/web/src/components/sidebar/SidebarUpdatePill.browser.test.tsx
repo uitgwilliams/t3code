@@ -1,16 +1,28 @@
-import { EnvironmentId, type DesktopUpdateState } from "@t3tools/contracts";
+import { CALM_HOST_PRESSURE, EnvironmentId, type DesktopUpdateState } from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { act, render, stubGlobal } from "../../../test/render";
+import { SidebarChromeFooter } from "./SidebarChrome";
+import { SidebarMenuItem, SidebarProvider } from "../ui/sidebar";
+import { useThreadUndoNotice } from "../../hooks/showThreadUndoNotice";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";
-import type { UpdateEverythingMachine, UpdateEverythingRow } from "./updateEverything.logic";
+import type {
+  UpdateEverythingMachine,
+  UpdateEverythingRow,
+  UpdateEverythingRun,
+} from "./updateEverything.logic";
 
 const mocks = vi.hoisted(() => {
   const listeners = new Set<() => void>();
   return {
     version: 0,
+    run: null as UpdateEverythingRun | null,
+    environmentId: "fixture",
+    pressure: false,
+    counters: false,
+    undo: vi.fn(() => true),
     isElectron: true,
     update: null as DesktopUpdateState | null,
     updateServer: vi.fn(),
@@ -62,6 +74,75 @@ vi.mock("./useUpdateEverything", async () => {
     },
   };
 });
+
+vi.mock("./updateEverythingRun", async (original) => ({
+  ...(await original<typeof import("./updateEverythingRun")>()),
+  useUpdateEverythingRun: () => mocks.run,
+}));
+vi.mock("../../state/environments", async (original) => ({
+  ...(await original<typeof import("../../state/environments")>()),
+  useEnvironments: () => ({
+    environments: [
+      {
+        connection: { phase: "connected" },
+        serverConfig: {
+          environment: { capabilities: { operations: { read: true, views: ["overview"] } } },
+        },
+      },
+    ],
+  }),
+}));
+
+vi.mock("./SidebarUsageCounters", () => ({
+  SidebarUsageCounters: ({ fallback }: { fallback: React.ReactNode }) =>
+    mocks.counters ? (
+      <SidebarMenuItem className="me-auto min-w-0 flex-initial overflow-x-auto">
+        <button aria-label="Usage counter" className="h-8 min-w-13 text-xs">
+          68%
+        </button>
+      </SidebarMenuItem>
+    ) : (
+      fallback
+    ),
+}));
+vi.mock("../../state/entities", async (original) => ({
+  ...(await original<typeof import("../../state/entities")>()),
+  useServerConfigs: () =>
+    new Map(
+      mocks.pressure
+        ? [[mocks.environmentId, { environment: { label: "Fixture", capabilities: {} } }]]
+        : [],
+    ),
+}));
+vi.mock("../../state/presentation", async (original) => {
+  const actual = await original<typeof import("../../state/presentation")>();
+  const { Atom } = await import("effect/reactivity");
+  return {
+    ...actual,
+    environmentPresentations: {
+      ...actual.environmentPresentations,
+      presentationsAtom: Atom.make(
+        new Map([[mocks.environmentId, { connection: { phase: "connected" } }]]),
+      ),
+    },
+    environmentHostPressureAtom: Atom.make(
+      new Map([
+        [
+          mocks.environmentId,
+          {
+            ...CALM_HOST_PRESSURE,
+            memory: "severe",
+          },
+        ],
+      ]),
+    ),
+  };
+});
+
+vi.mock("../../hooks/showThreadUndoNotice", async (original) => ({
+  ...(await original<typeof import("../../hooks/showThreadUndoNotice")>()),
+  undoLatestThreadAction: mocks.undo,
+}));
 
 function nightlyUpdate(releaseNotes: DesktopUpdateState["releaseNotes"]): DesktopUpdateState {
   return {
@@ -213,7 +294,7 @@ describe("SidebarUpdatePill update everything", () => {
   });
 });
 
-it("offers a desktop update check and retries the rejected server version while waiting for the mirror", async () => {
+function setupWaitingForMirror() {
   setup({ ...nightlyUpdate([]), status: "idle", availableVersion: null });
   const environmentId = EnvironmentId.make("mirror");
   const updateMirror = { organization: "Example Corp", newestVersion: "0.0.40" };
@@ -248,6 +329,11 @@ it("offers a desktop update check and retries the rejected server version while 
       },
     },
   ];
+}
+
+it("offers a desktop update check and retries the rejected server version while waiting for the mirror", async () => {
+  setupWaitingForMirror();
+  const environmentId = EnvironmentId.make("mirror");
   await using screen = await render(<SidebarUpdatePill />);
   await userEvent.click(screen.getByRole("button", { name: "Waiting for mirror" }));
   await expect.element(page.getByText("Waiting for Example Corp’s update mirror")).toBeVisible();
@@ -403,5 +489,185 @@ describe("Sidebar background download", () => {
     await expect.element(page.getByText("HTTP 503", { exact: true })).toBeVisible();
     await expect.element(page.getByRole("button", { name: "Retry now" })).toBeVisible();
     await expect.element(page.getByRole("button", { name: "Update…", exact: true })).toBeVisible();
+  });
+});
+
+function footerFixture(width: number, direction: "ltr" | "rtl" = "ltr") {
+  return (
+    <SidebarProvider key={String(mocks.counters)}>
+      <div className="bg-sidebar" dir={direction} style={{ width }}>
+        <SidebarChromeFooter isElectron />
+      </div>
+    </SidebarProvider>
+  );
+}
+
+function inlineGap(first: Element, second: Element) {
+  const a = first.getBoundingClientRect();
+  const b = second.getBoundingClientRect();
+  return getComputedStyle(first).direction === "rtl" ? a.left - b.right : b.left - a.right;
+}
+
+function footerGap(button: Element) {
+  return parseFloat(getComputedStyle(button.closest("ul")!).columnGap);
+}
+
+function setupFooter({ counters = false, pressure = false } = {}) {
+  mocks.counters = counters;
+  mocks.pressure = pressure;
+  mocks.undo.mockClear();
+  if (pressure) {
+    useThreadUndoNotice.setState({
+      notice: { action: "Archived", count: 1, undo: async () => {} },
+    });
+  }
+  return {
+    [Symbol.dispose]() {
+      mocks.run = null;
+      mocks.counters = false;
+      mocks.pressure = false;
+      useThreadUndoNotice.setState({ notice: null });
+    },
+  };
+}
+
+it.each([208, 256])("groups the update states and Settings at %i px", async (width) => {
+  setup(nightlyUpdate([]));
+  using _fixture = setupFooter({ counters: width === 256 });
+  await using screen = await render(footerFixture(width));
+  const operations = screen.getByRole("button", { name: "Operations" });
+  const icon = screen.getByRole("button", { name: /ready to download/i });
+  const running = screen.getByRole("button", { name: "Downloading 40%" });
+
+  await vi.waitFor(() => {
+    const button = operations.element();
+    expect(inlineGap(button, icon.element())).toBeCloseTo(footerGap(button), 1);
+    expect(icon.element().getBoundingClientRect().width).toBeCloseTo(32, 1);
+  });
+
+  mocks.run = { phase: "updating", localVersion: "0.1.15", restartAt: null, machines: [] };
+  await publish({ ...nightlyUpdate([]), status: "downloading", downloadPercent: 40 });
+  await vi.waitFor(() => {
+    const button = operations.element();
+    expect(inlineGap(button, running.element())).toBeCloseTo(footerGap(button), 1);
+    expect(running.element().getBoundingClientRect().width).toBeGreaterThanOrEqual(80);
+  });
+  await running.click();
+  await expect.element(page.getByText("This app", { exact: true })).toBeVisible();
+  await userEvent.keyboard("{Escape}");
+
+  if (width === 256) {
+    await screen.rerender(footerFixture(208));
+    await vi.waitFor(() => {
+      const button = operations.element();
+      expect(running.element().getBoundingClientRect().width).toBeCloseTo(32, 1);
+      expect(inlineGap(button, running.element())).toBeCloseTo(footerGap(button), 1);
+    });
+    await screen.rerender(footerFixture(width));
+  }
+
+  mocks.run = null;
+  await publish(null);
+  await expect.element(running).not.toBeInTheDocument();
+  const button = operations.element();
+  const settings = screen.getByRole("button", { name: "Settings" }).element();
+  expect(inlineGap(button, settings)).toBeCloseTo(footerGap(button), 1);
+});
+
+it.each([
+  { width: 208, direction: "ltr" },
+  { width: 256, direction: "ltr" },
+  { width: 208, direction: "rtl" },
+  { width: 256, direction: "rtl" },
+] as const)("keeps Undo clickable at $width px in $direction", async ({ width, direction }) => {
+  setupWaitingForMirror();
+  using _fixture = setupFooter({ counters: true, pressure: true });
+  await using screen = await render(footerFixture(width, direction));
+  const operations = screen.getByRole("button", { name: "Operations" });
+  const undo = screen.getByRole("button", { name: /undo/i });
+  const control = screen.getByRole("button", { name: "Waiting for mirror" });
+  const warning = screen.getByRole("button", { name: "Fixture is low on memory" });
+
+  await vi.waitFor(() => {
+    const button = operations.element();
+    const undoItem = undo.element().closest("li")!;
+    expect(inlineGap(button, undoItem)).toBeCloseTo(footerGap(button), 1);
+    expect(control.element().getBoundingClientRect().width).toBeCloseTo(32, 1);
+    expect(inlineGap(undoItem, control.element())).toBeCloseTo(footerGap(button), 1);
+    expect(inlineGap(control.element(), warning.element())).toBeGreaterThanOrEqual(0);
+    expect(inlineGap(undo.element(), control.element())).toBeGreaterThanOrEqual(0);
+    expect(inlineGap(undo.element(), warning.element())).toBeGreaterThanOrEqual(0);
+  });
+  await undo.click();
+  expect(mocks.undo).toHaveBeenCalledOnce();
+});
+
+it.each([208, 256])(
+  "groups the mirror control and clears its spacing in RTL at %i px",
+  async (width) => {
+    setupWaitingForMirror();
+    using _fixture = setupFooter({ counters: true });
+    await using screen = await render(footerFixture(width, "rtl"));
+    const operations = screen.getByRole("button", { name: "Operations" });
+    const mirror = screen.getByRole("button", { name: "Waiting for mirror" });
+    await vi.waitFor(() => {
+      const button = operations.element();
+      expect(inlineGap(button, mirror.element())).toBeCloseTo(footerGap(button), 1);
+      expect(mirror.element().getBoundingClientRect().width).toBeCloseTo(32, 1);
+    });
+    mocks.machines = [];
+    await publish(null);
+    await expect.element(mirror).not.toBeInTheDocument();
+    const button = operations.element();
+    const settings = screen.getByRole("button", { name: "Settings" }).element();
+    expect(inlineGap(button, settings)).toBeCloseTo(footerGap(button), 1);
+  },
+);
+
+it("shows the staged count when it fits at the minimum width", async () => {
+  setup(null, {
+    hasUpdates: true,
+    rows: [
+      {
+        environmentId: null,
+        label: "This app",
+        app: "this-app",
+        skipped: null,
+        providers: [],
+        readiness: { version: "0.1.15", status: "ready" },
+      },
+      {
+        environmentId: EnvironmentId.make("fixture-mirror"),
+        label: "Mirror",
+        app: null,
+        skipped: "Waiting for mirror",
+        providers: [],
+        readiness: "mirror",
+      },
+    ],
+  });
+  using _fixture = setupFooter();
+  await using screen = await render(footerFixture(208));
+  const operations = screen.getByRole("button", { name: "Operations" });
+  const staged = screen.getByRole("button", { name: "1 of 2 ready" });
+  await expect.element(staged).toBeVisible();
+  await vi.waitFor(() => {
+    const button = operations.element();
+    expect(inlineGap(button, staged.element())).toBeCloseTo(footerGap(button), 1);
+  });
+  const count = screen.getByText("1 of 2", { exact: true });
+  await expect.element(count).toBeVisible();
+  const requiredWidth = staged.element().getBoundingClientRect().width;
+  expect(count.element().scrollWidth).toBeLessThanOrEqual(count.element().clientWidth);
+  expect(staged.element().scrollWidth).toBe(staged.element().clientWidth);
+
+  mocks.counters = true;
+  await screen.rerender(footerFixture(208));
+  await expect.element(count).not.toBeVisible();
+  const slotWidth = staged.element().closest("li")!.getBoundingClientRect().width;
+  expect(slotWidth).toBeLessThan(requiredWidth);
+  await vi.waitFor(() => {
+    const button = operations.element();
+    expect(inlineGap(button, staged.element())).toBeCloseTo(footerGap(button), 1);
   });
 });

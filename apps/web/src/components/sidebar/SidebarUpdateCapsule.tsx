@@ -35,7 +35,7 @@ import {
 
 function alignUpdateNeighbors(slot: HTMLLIElement | null) {
   const row = slot?.parentElement;
-  const control = slot?.firstElementChild;
+  const control = slot?.querySelector(":scope > [data-sidebar-update-control]");
   if (!slot || !row || !control) return;
 
   // Keep the slot's width available to its container query while its control is compact.
@@ -159,6 +159,7 @@ export function SidebarUpdateCapsule({
   return (
     <Popover>
       <div
+        data-sidebar-update-control=""
         className={cn(
           "relative flex h-8 w-8 max-w-full shrink-0 items-center justify-end rounded-full bg-sidebar-control-surface text-sidebar-foreground transition-[width] duration-200 ease-out motion-reduce:transition-none @min-[5rem]/sidebar-update:w-full",
           view.tone === "slow" && "ring-1 ring-warning/40 ring-inset",
@@ -321,6 +322,7 @@ export function SidebarStagedUpdateCapsule({
             <button
               type="button"
               aria-label={label}
+              data-sidebar-update-control=""
               className={cn(
                 "flex h-8 min-w-8 max-w-full items-center justify-end rounded-full text-sidebar-foreground hover:bg-sidebar-row-hover",
                 showReady && "bg-sidebar-control-surface",
@@ -335,7 +337,7 @@ export function SidebarStagedUpdateCapsule({
                   </span>
                 ) : (
                   <>
-                    <span className="hidden min-w-0 truncate ps-3 pe-2 text-xs @min-[5rem]/sidebar-update:inline @min-[10rem]/sidebar-update:hidden">{gt`${{ ready }} of ${{ total }}`}</span>
+                    <span className="hidden min-w-0 truncate ps-2 pe-1 text-xs @min-[5rem]/sidebar-update:inline @min-[10rem]/sidebar-update:hidden">{gt`${{ ready }} of ${{ total }}`}</span>
                     <span className="hidden min-w-0 truncate ps-3 pe-2 text-xs @min-[10rem]/sidebar-update:inline">
                       {label}
                     </span>

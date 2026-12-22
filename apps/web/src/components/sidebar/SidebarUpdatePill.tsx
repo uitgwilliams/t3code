@@ -798,6 +798,7 @@ function SidebarUpdateControl() {
                 type="button"
                 className="flex h-8 w-8 items-center justify-center gap-2 rounded-full bg-sidebar-control-surface px-2 text-xs text-sidebar-foreground hover:bg-sidebar-row-hover @min-[8rem]/sidebar-update:w-full"
                 aria-label={gt`Waiting for mirror`}
+                data-sidebar-update-control=""
               >
                 <span className="hidden min-w-0 flex-1 truncate @min-[8rem]/sidebar-update:block">
                   <T>Waiting for mirror</T>
