@@ -1590,9 +1590,11 @@ const mergedTaskFolderWithNestedCheckout = (
   unregisteredGitlinkFiles: boolean,
   withTeardown?: "gitlink" | "ignored checkout",
   deleteWhileEdited = false,
+  expireAfterTeardown = false,
 ) =>
   runCleanupTest(
     Effect.gen(function* () {
+      if (expireAfterTeardown) yield* TestClock.setTime(NOW_MS);
       const ignoredNestedCheckout = withTeardown === "ignored checkout";
       const {
         service,
@@ -1603,6 +1605,7 @@ const mergedTaskFolderWithNestedCheckout = (
         setThreads,
         setDeletedThreads,
         setBranchPullRequests,
+        setOnGitExecute,
       } = yield* cleanupFixture({
         ...DEFAULT_SERVER_SETTINGS.storageCleanup,
         ...(ignoredNestedCheckout ? { worktreeKeepWhen: "tracked-changes" } : {}),
@@ -1737,9 +1740,25 @@ if (operation === "create") {
         }),
       ]);
 
+      let expired = false;
+      if (expireAfterTeardown) {
+        setOnGitExecute((input) =>
+          Effect.gen(function* () {
+            if (
+              !expired &&
+              input.operation === "StorageCleanup.localChanges" &&
+              !(yield* fs.exists(`${repo}/task-cache`))
+            ) {
+              expired = true;
+              yield* TestClock.adjust("5 minutes");
+            }
+          }).pipe(Effect.orDie),
+        );
+      }
       const report = yield* service.runNow;
 
       if (withTeardown) expect(yield* fs.exists(`${repo}/task-cache`)).toBe(false);
+      if (expireAfterTeardown) expect(expired).toBe(true);
       const rootEntry = report.entries.find((entry) => entry.path === root);
       if (unregisteredGitlinkFiles) {
         expect(rootEntry).toMatchObject({
@@ -1777,6 +1796,11 @@ it.live(
 it.live.each(["gitlink", "ignored checkout"] as const)(
   "runs the approved layout teardown before removing a merged nested checkout (%s)",
   (layout) => mergedTaskFolderWithNestedCheckout(false, layout),
+);
+
+it.effect(
+  "finishes removing a task folder when the time budget expires after layout teardown",
+  () => mergedTaskFolderWithNestedCheckout(false, "gitlink", false, true),
 );
 
 it.live("finishes deleting a task folder after edits in the outer checkout are reverted", () =>
@@ -5245,20 +5269,21 @@ describe("bounded storage cleanup sweeps", () => {
         ),
     );
 
-    it.effect("counts a deferred task folder as one candidate when interrupted mid-folder", () =>
+    it.effect("reaches the next worktree after a slow kept task folder", () =>
       runCleanupTest(
         Effect.gen(function* () {
           yield* TestClock.setTime(NOW_MS);
           const fixture = yield* cleanupFixture({
             ...DEFAULT_SERVER_SETTINGS.storageCleanup,
             worktreeAfterDays: 8,
-          }).pipe(Effect.provideService(StorageCleanup.SweepLimits, { maxCandidates: 3 }));
+          }).pipe(Effect.provideService(StorageCleanup.SweepLimits, { maxCandidates: 4 }));
           const api = yield* createTrackedRepo(fixture, "api");
           const web = yield* createTrackedRepo(fixture, "web");
+          const worker = yield* createTrackedRepo(fixture, "worker");
           const context = yield* Layer.build(
             layerTaskFoldersWithGit({
               workspaceRoot: fixture.repo,
-              trackedFolders: [api, web],
+              trackedFolders: [api, web, worker],
               thread: null,
             }).pipe(Layer.provide(NodeCrypto.layer)),
           );
@@ -5271,26 +5296,39 @@ describe("bounded storage cleanup sweeps", () => {
             startFromOrigin: false,
             projectCommands: "permitted",
           });
+          const wtAfter = yield* addWorktree(fixture, "zzz-after-slow-task");
+          const taskCheckouts = taskFolder.repositories.map(({ worktreePath }) => worktreePath);
+          for (const checkout of taskCheckouts)
+            yield* fixture.fs.writeFileString(`${checkout}/tracked.txt`, "unsaved edit\n");
           fixture.setTaskFolders(taskFolders);
-          fixture.setThreads([makeThread("t-task", "task-mid-budget", taskFolder.root)]);
-          fixture.setStoredWorktreePaths([fixture.worktree, taskFolder.root]);
-          // Expire time budget right after the first checkout inside the task folder is inspected,
-          // leaving 2 checkouts (second tracked repo + root) unremoved.
-          let expired = false;
+          fixture.setThreads([
+            makeThread("t-task", "task-mid-budget", taskFolder.root),
+            makeThread("t-after", "zzz-after-slow-task", wtAfter),
+          ]);
+          fixture.setStoredWorktreePaths([fixture.worktree, taskFolder.root, wtAfter]);
+          const inspected = new Set<string>();
           fixture.setOnGitExecute((input) =>
-            !expired && input.operation === "StorageCleanup.localChanges"
+            input.operation === "StorageCleanup.localChanges" && taskCheckouts.includes(input.cwd)
               ? Effect.gen(function* () {
-                  expired = true;
-                  yield* TestClock.adjust("5 minutes");
+                  inspected.add(input.cwd);
+                  yield* TestClock.adjust("3 minutes");
                 })
               : Effect.void,
           );
 
-          const report = yield* fixture.service.runNow;
-          expect(expired).toBe(true);
-          expect(report.entries.filter((entry) => entry.outcome === "removed")).toHaveLength(1);
-          expect(yield* fixture.fs.exists(taskFolder.root)).toBe(true);
-          expect(report.deferred).toEqual({
+          const first = yield* fixture.service.runNow;
+          expect(yield* fixture.fs.exists(wtAfter)).toBe(true);
+          const second = yield* fixture.service.runNow;
+          expect(second.entries.find((entry) => entry.path === wtAfter)).toMatchObject({
+            outcome: "removed",
+          });
+          expect(yield* fixture.fs.exists(wtAfter)).toBe(false);
+          expect(inspected).toEqual(new Set(taskCheckouts));
+          for (const checkout of taskCheckouts)
+            expect(yield* fixture.fs.readFileString(`${checkout}/tracked.txt`)).toBe(
+              "unsaved edit\n",
+            );
+          expect(first.deferred).toEqual({
             count: 1,
             reasons: [{ reason: "time-budget", count: 1 }],
           });
