@@ -245,7 +245,124 @@ class TrialSandboxError extends Schema.TaggedError<TrialSandboxError>()(
 }
 
 const inside = (root: string, candidate: string) => candidate.startsWith(`${root}/`);
+const isAtOrInside = (root: string, candidate: string) =>
+  root === "/" ? candidate.startsWith("/") : candidate === root || inside(root, candidate);
 const isInsideNodeModules = (filePath: string) => filePath.split("/").includes("node_modules");
+
+export interface MountInfoEntry {
+  readonly mountId: string;
+  readonly device: string;
+  readonly mountRoot: string;
+  readonly mountPoint: string;
+}
+
+export interface FilesystemLocation {
+  readonly device: string;
+  readonly path: string;
+}
+
+function decodeMountInfoPath(raw: string): string {
+  return raw.replace(/\\([0-7]{3})/g, (_, octal: string) =>
+    String.fromCharCode(Number.parseInt(octal, 8)),
+  );
+}
+
+export function parseMountInfo(content: string): ReadonlyMap<string, MountInfoEntry> {
+  const trimmed = content.trimEnd();
+  if (trimmed === "") {
+    throw new Error("Could not verify filesystem mount information.");
+  }
+  const entries = new Map<string, MountInfoEntry>();
+  for (const line of trimmed.split("\n")) {
+    const fields = line.split(" ");
+    const mountId = fields[0];
+    const device = fields[2];
+    const rawMountRoot = fields[3];
+    const rawMountPoint = fields[4];
+    if (
+      mountId === undefined ||
+      !/^\d+$/.test(mountId) ||
+      device === undefined ||
+      !/^\d+:\d+$/.test(device) ||
+      rawMountRoot === undefined ||
+      rawMountRoot === "" ||
+      rawMountPoint === undefined
+    ) {
+      throw new Error("Could not verify filesystem mount information.");
+    }
+    const mountRoot = decodeMountInfoPath(rawMountRoot);
+    const mountPoint = decodeMountInfoPath(rawMountPoint);
+    if (!mountPoint.startsWith("/")) {
+      throw new Error("Could not verify filesystem mount information.");
+    }
+    entries.set(mountId, { mountId, device, mountRoot, mountPoint });
+  }
+  return entries;
+}
+
+export function parseMountIdFromFdInfo(fdInfo: string): string {
+  const match = /^mnt_id:\s*(\d+)\s*$/m.exec(fdInfo);
+  if (match?.[1] === undefined) {
+    throw new Error("Could not verify the pinned OpenCode binary mount identity.");
+  }
+  return match[1];
+}
+
+function joinSuperblockPath(mountRoot: string, relative: string): string {
+  const base = mountRoot === "/" ? "" : mountRoot.replace(/\/+$/, "");
+  if (relative === "") return base === "" ? "/" : base;
+  return `${base}/${relative}`;
+}
+
+export function resolveMountLocation(input: {
+  readonly mountId: string;
+  readonly fdPath: string;
+  readonly mounts: ReadonlyMap<string, MountInfoEntry>;
+}): FilesystemLocation {
+  const entry = input.mounts.get(input.mountId);
+  if (entry === undefined) {
+    throw new Error("Could not verify the pinned OpenCode binary mount identity.");
+  }
+  if (!entry.mountRoot.startsWith("/") || !input.fdPath.startsWith("/")) {
+    throw new Error("Could not verify the pinned OpenCode binary filesystem location.");
+  }
+  if (input.fdPath === entry.mountPoint) {
+    return { device: entry.device, path: joinSuperblockPath(entry.mountRoot, "") };
+  }
+  if (entry.mountPoint === "/") {
+    return {
+      device: entry.device,
+      path: joinSuperblockPath(entry.mountRoot, input.fdPath.slice(1)),
+    };
+  }
+  if (inside(entry.mountPoint, input.fdPath)) {
+    return {
+      device: entry.device,
+      path: joinSuperblockPath(entry.mountRoot, input.fdPath.slice(entry.mountPoint.length + 1)),
+    };
+  }
+  throw new Error("Could not verify the pinned OpenCode binary filesystem location.");
+}
+
+const isSameOrInsideLocation = (
+  container: FilesystemLocation,
+  candidate: FilesystemLocation,
+): boolean => container.device === candidate.device && isAtOrInside(container.path, candidate.path);
+
+async function filesystemLocationForHandle(
+  handle: NodeFSP.FileHandle,
+  mounts: ReadonlyMap<string, MountInfoEntry>,
+): Promise<FilesystemLocation> {
+  const fdInfo = await NodeFSP.readFile(`/proc/self/fdinfo/${handle.fd}`, "utf8");
+  const mountId = parseMountIdFromFdInfo(fdInfo);
+  // realpath fails closed if the open handle was unlinked; readlink gives the mount-namespace path.
+  const openedRealPath = await NodeFSP.realpath(`/proc/self/fd/${handle.fd}`);
+  const fdPath = await NodeFSP.readlink(`/proc/self/fd/${handle.fd}`);
+  if (fdPath !== openedRealPath) {
+    throw new Error("Could not verify the pinned OpenCode binary filesystem location.");
+  }
+  return resolveMountLocation({ mountId, fdPath, mounts });
+}
 
 async function writeAll(handle: NodeFSP.FileHandle, chunk: Uint8Array): Promise<void> {
   let offset = 0;
@@ -264,13 +381,23 @@ async function stagePinnedBinary(
   pinned: OpenCodeTrialBinary,
   stagingParent: string,
   worktreesRoot: string,
+  suppliedWorktreesRoot: string,
 ): Promise<{ readonly directory: string; readonly path: string }> {
   const isInManagedWorktrees = (candidate: string) =>
-    candidate === worktreesRoot || inside(worktreesRoot, candidate);
+    isAtOrInside(worktreesRoot, candidate) || isAtOrInside(suppliedWorktreesRoot, candidate);
   if (isInsideNodeModules(pinned.path)) {
     throw new Error("The pinned OpenCode binary must not be inside node_modules.");
   }
   if (isInManagedWorktrees(pinned.path)) {
+    throw new Error(
+      "The pinned OpenCode binary must not reside inside the managed worktrees directory.",
+    );
+  }
+  const resolvedParent = await NodeFSP.realpath(NodePath.dirname(pinned.path));
+  if (isInsideNodeModules(resolvedParent)) {
+    throw new Error("The pinned OpenCode binary must not resolve inside node_modules.");
+  }
+  if (isInManagedWorktrees(resolvedParent)) {
     throw new Error(
       "The pinned OpenCode binary must not reside inside the managed worktrees directory.",
     );
@@ -297,6 +424,35 @@ async function stagePinnedBinary(
   const info = await source.stat({ bigint: true });
   if (!info.isFile()) {
     throw new Error("The pinned OpenCode binary must be a regular file.");
+  }
+  const directoryOpenFlags = PINNED_BINARY_OPEN_FLAGS | NodeFS.constants.O_DIRECTORY;
+  await using sourceParent = await NodeFSP.open(resolvedParent, directoryOpenFlags);
+  await using rootHandle = await NodeFSP.open(worktreesRoot, directoryOpenFlags);
+  await using projectHandle = await NodeFSP.open(stagingParent, directoryOpenFlags);
+  const mounts = parseMountInfo(await NodeFSP.readFile("/proc/self/mountinfo", "utf8"));
+  const pinLocation = await filesystemLocationForHandle(source, mounts);
+  const pinParentLocation = await filesystemLocationForHandle(sourceParent, mounts);
+  const rootLocation = await filesystemLocationForHandle(rootHandle, mounts);
+  const projectLocation = await filesystemLocationForHandle(projectHandle, mounts);
+  const protectedLocations: Array<FilesystemLocation> = [rootLocation, projectLocation];
+  for (const entry of mounts.values()) {
+    if (isAtOrInside(worktreesRoot, entry.mountPoint)) {
+      if (!entry.mountRoot.startsWith("/")) {
+        throw new Error("Could not verify the pinned OpenCode binary filesystem location.");
+      }
+      protectedLocations.push({ device: entry.device, path: entry.mountRoot });
+    }
+  }
+  if (
+    protectedLocations.some(
+      (location) =>
+        isSameOrInsideLocation(location, pinLocation) ||
+        isSameOrInsideLocation(location, pinParentLocation),
+    )
+  ) {
+    throw new Error(
+      "The pinned OpenCode binary must not reside inside the managed worktrees directory.",
+    );
   }
 
   const directory = await NodeFSP.mkdtemp(NodePath.join(stagingParent, ".opencode-trial-bin-"));
@@ -333,14 +489,9 @@ async function stagePinnedBinary(
 }
 
 async function rejectNestedMounts(cwd: string): Promise<void> {
-  const mountInfo = await NodeFSP.readFile("/proc/self/mountinfo", "utf8");
-  for (const line of mountInfo.trimEnd().split("\n")) {
-    const mountPoint = line
-      .split(" ")[4]
-      ?.replace(/\\([0-7]{3})/g, (_, octal: string) =>
-        String.fromCharCode(Number.parseInt(octal, 8)),
-      );
-    if (mountPoint === undefined || inside(cwd, mountPoint) || mountPoint === cwd) {
+  const mounts = parseMountInfo(await NodeFSP.readFile("/proc/self/mountinfo", "utf8"));
+  for (const entry of mounts.values()) {
+    if (isAtOrInside(cwd, entry.mountPoint)) {
       throw new Error("The trial worktree must contain no mount points.");
     }
   }
@@ -508,6 +659,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
         detail: trialSetupErrorDetail(cause, "Could not prepare the OpenCode trial sandbox"),
       }),
   });
+  const suppliedWorktreesRoot = NodePath.resolve(input.worktreesRoot);
   const stagedBinary =
     input.pinnedBinary === undefined
       ? undefined
@@ -518,6 +670,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
                 input.pinnedBinary!,
                 NodePath.dirname(cwd),
                 validated.worktreesRoot,
+                suppliedWorktreesRoot,
               ),
             catch: (cause) =>
               new TrialSandboxError({
