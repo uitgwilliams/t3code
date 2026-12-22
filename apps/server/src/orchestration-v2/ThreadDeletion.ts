@@ -1,3 +1,4 @@
+import { withTerminalTurnUsage } from "./turnTokenUsage.ts";
 import type {
   OrchestrationV2Command,
   OrchestrationV2DomainEvent,
@@ -153,7 +154,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
       nodeId: providerTurn.nodeId,
       providerInstanceId: run.providerInstanceId,
       occurredAt: now,
-      payload: { ...providerTurn, status: "cancelled", completedAt: now },
+      payload: withTerminalTurnUsage({ ...providerTurn, status: "cancelled", completedAt: now }),
     });
   }
   for (const request of projection.runtimeRequests.filter(

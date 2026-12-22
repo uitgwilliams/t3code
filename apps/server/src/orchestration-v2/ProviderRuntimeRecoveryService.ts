@@ -1,3 +1,4 @@
+import { withTerminalTurnUsage } from "./turnTokenUsage.ts";
 import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -793,7 +794,7 @@ export const make = Effect.gen(function* () {
             nodeId: providerTurn.nodeId,
             providerInstanceId: run.providerInstanceId,
             occurredAt: now,
-            payload: { ...providerTurn, status: "cancelled", completedAt: now },
+            payload: withTerminalTurnUsage({ ...providerTurn, status: "cancelled", completedAt: now }),
           });
         }
         for (const message of projection.messages.filter(

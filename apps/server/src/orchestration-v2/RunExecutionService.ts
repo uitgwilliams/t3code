@@ -1,3 +1,4 @@
+import { withTerminalTurnUsage } from "./turnTokenUsage.ts";
 import { makeAssistantStreamingFilter } from "./assistantStreaming.ts";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
@@ -1027,7 +1028,7 @@ export const layer: Layer.Layer<
                     nodeId: input.rootNode.id,
                     providerInstanceId: input.run.providerInstanceId,
                     occurredAt: completedAt,
-                    payload: input.abandonedProviderTurn,
+                    payload: withTerminalTurnUsage(input.abandonedProviderTurn),
                   },
                 ]),
             {

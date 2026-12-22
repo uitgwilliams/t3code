@@ -1,3 +1,4 @@
+import { withTerminalTurnUsage } from "./turnTokenUsage.ts";
 import { graphemeSegmenter } from "../utils/graphemePrefix.ts";
 
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- The message digest is computed in the pure decider.
@@ -15965,11 +15966,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* emitEvent({
         ...base,
         type: "provider-turn.updated",
-        payload: {
+        payload: withTerminalTurnUsage({
           ...input.providerTurn,
           status: "interrupted",
           completedAt: input.now,
-        },
+        }),
       });
     }
     // An attempt that already ended keeps its status; only its run was left running.
