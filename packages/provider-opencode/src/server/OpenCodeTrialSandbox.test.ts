@@ -98,6 +98,10 @@ server.serve_forever()
 esac
 `;
 
+const isLinux = HostProcess.Platform.defaultValue() === "linux";
+const requireLinuxTrialCapabilities =
+  isLinux && (process.env.CI === "true" || process.env.CI === "1");
+
 const bwrapAvailable = (() => {
   try {
     NodeFS.accessSync("/usr/bin/bwrap", NodeFS.constants.X_OK);
@@ -111,6 +115,11 @@ const mvExchangeAvailable = (() => {
   const result = NodeChildProcess.spawnSync("/usr/bin/mv", ["--help"], { encoding: "utf8" });
   return !result.error && result.status === 0 && result.stdout.includes("--exchange");
 })();
+
+const skipWithoutBwrap = !isLinux || (!requireLinuxTrialCapabilities && !bwrapAvailable);
+const skipWithoutMvExchange = !isLinux || (!requireLinuxTrialCapabilities && !mvExchangeAvailable);
+const skipWithoutRwSandbox =
+  !isLinux || (!requireLinuxTrialCapabilities && (!bwrapAvailable || !mvExchangeAvailable));
 
 const goCredential = Redacted.make("go-fixture");
 const git = (cwd: string, ...args: string[]) =>
@@ -163,6 +172,19 @@ const envValueFromArgv = (argv: ReadonlyArray<string>, name: string): string | u
   }
   return undefined;
 };
+
+if (requireLinuxTrialCapabilities) {
+  it("requires Bubblewrap and mv --exchange on Linux CI", () => {
+    assert.isTrue(
+      bwrapAvailable,
+      "OpenCode trial sandbox tests require executable /usr/bin/bwrap on Linux CI.",
+    );
+    assert.isTrue(
+      mvExchangeAvailable,
+      "OpenCode trial sandbox tests require /usr/bin/mv --exchange (GNU coreutils >= 9.5) on Linux CI.",
+    );
+  });
+}
 
 it("evaluates non-interactive OpenCode permissions for every trial and runtime mode", () => {
   for (const mode of OpenCodeTrialSandboxMode.literals) {
@@ -326,7 +348,7 @@ const setup = Effect.fn("OpenCodeTrialSandboxTest.setup")(function* () {
   };
 });
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+it.live.skipIf(skipWithoutRwSandbox)(
   "contains mock OpenCode reads, bash, and writes in both trial modes",
   () =>
     Effect.gen(function* () {
@@ -417,7 +439,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
     ),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+it.live.skipIf(skipWithoutRwSandbox)(
   "isolates host and external TCP while carrying only the admitted Go request",
   () =>
     Effect.gen(function* () {
@@ -538,7 +560,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+it.live.skipIf(skipWithoutRwSandbox)(
   "blocks IPv4 and IPv6 service ports with a mapped-network positive control",
   () =>
     Effect.gen(function* () {
@@ -621,7 +643,7 @@ function setGitConfig(value: string | undefined) {
   return previous;
 }
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+it.live.skipIf(!isLinux)(
   "refuses trial worktrees with Git command drivers without requiring mv --exchange",
   () =>
     Effect.gen(function* () {
@@ -694,43 +716,41 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
-  "rechecks Git command drivers before write-back",
-  () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const fixture = yield* setup();
-      const worktree = {
-        cwd: fixture.cwd,
-        protectedPath: () => false,
-        writable: true,
-      };
-      const trial = yield* prepareWorktree(worktree);
-      yield* fs.writeFileString(NodePath.join(trial.directory, "edit.txt"), "trial edit");
-      const included = NodePath.join(fixture.worktreesRoot, "settings");
-      git(fixture.cwd, "config", "include.path", included);
-      yield* fs.writeFileString(included, '[filter "fixture"]\n\tclean = fixture-command\n');
-      const lateRefusal = yield* trial.writeBack.pipe(Effect.flip);
-      assert.strictEqual(lateRefusal.reason, "git-command-driver");
-      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
-      git(fixture.cwd, "config", "--unset", "include.path");
+it.live.skipIf(skipWithoutMvExchange)("rechecks Git command drivers before write-back", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const fixture = yield* setup();
+    const worktree = {
+      cwd: fixture.cwd,
+      protectedPath: () => false,
+      writable: true,
+    };
+    const trial = yield* prepareWorktree(worktree);
+    yield* fs.writeFileString(NodePath.join(trial.directory, "edit.txt"), "trial edit");
+    const included = NodePath.join(fixture.worktreesRoot, "settings");
+    git(fixture.cwd, "config", "include.path", included);
+    yield* fs.writeFileString(included, '[filter "fixture"]\n\tclean = fixture-command\n');
+    const lateRefusal = yield* trial.writeBack.pipe(Effect.flip);
+    assert.strictEqual(lateRefusal.reason, "git-command-driver");
+    assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
+    git(fixture.cwd, "config", "--unset", "include.path");
 
-      for (const [setting, value] of [
-        ["credential.https://example.invalid.helper", "!fixture-command"],
-        ["gpg.ssh.defaultKeyCommand", "fixture-command"],
-        ["remote.origin.receivepack", "fixture-receivepack"],
-        ["remote.origin.uploadpack", "fixture-uploadpack"],
-      ] as const) {
-        git(fixture.cwd, "config", setting, value);
-        const refusal = yield* trial.writeBack.pipe(Effect.flip);
-        assert.strictEqual(refusal.reason, "git-command-driver", `write-back ${setting}`);
-        assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
-        git(fixture.cwd, "config", "--unset", setting);
-      }
-    }).pipe(Effect.provide(NodeServices.layer)),
+    for (const [setting, value] of [
+      ["credential.https://example.invalid.helper", "!fixture-command"],
+      ["gpg.ssh.defaultKeyCommand", "fixture-command"],
+      ["remote.origin.receivepack", "fixture-receivepack"],
+      ["remote.origin.uploadpack", "fixture-uploadpack"],
+    ] as const) {
+      git(fixture.cwd, "config", setting, value);
+      const refusal = yield* trial.writeBack.pipe(Effect.flip);
+      assert.strictEqual(refusal.reason, "git-command-driver", `write-back ${setting}`);
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
+      git(fixture.cwd, "config", "--unset", setting);
+    }
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+it.live.skipIf(skipWithoutMvExchange)(
   "refuses nested bare repositories and nested Git dirs before write-back",
   () =>
     Effect.gen(function* () {
@@ -868,7 +888,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAva
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+it.live.skipIf(skipWithoutMvExchange)(
   "refuses mixed-case nested Git directory entries before write-back",
   () =>
     Effect.gen(function* () {
@@ -891,7 +911,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAva
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+it.live.skipIf(skipWithoutMvExchange)(
   "refuses write-back when an unchanged nested Git dir shares a commondir sibling",
   () =>
     Effect.gen(function* () {
@@ -924,7 +944,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAva
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+it.live.skipIf(skipWithoutMvExchange)(
   "accepts plain non-executable HEAD, objects, and refs files on write-back",
   () =>
     Effect.gen(function* () {
@@ -956,7 +976,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAva
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+it.live.skipIf(skipWithoutRwSandbox)(
   "rejects Git hooks, fsmonitor, attributes, ignored output, pointers, and config before applying edits",
   () =>
     Effect.gen(function* () {
@@ -1018,7 +1038,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+it.live.skipIf(skipWithoutRwSandbox)(
   "refuses protected writes, renames, links, mode changes, and deletions without applying safe edits",
   () =>
     Effect.gen(function* () {
@@ -1050,7 +1070,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+it.effect.skipIf(skipWithoutBwrap)(
   "admits a task with unrelated protected files and rejects references in its own inputs",
   () =>
     Effect.gen(function* () {
@@ -1070,7 +1090,7 @@ it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvaila
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+it.live.skipIf(skipWithoutRwSandbox)(
   "rejects an allowed-path output symlink to a protected file or outside the worktree",
   () =>
     Effect.gen(function* () {
@@ -1104,7 +1124,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+it.live.skipIf(skipWithoutRwSandbox)(
   "refuses write-back when the real worktree changed during the trial",
   () =>
     Effect.gen(function* () {
@@ -1124,7 +1144,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailabl
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+it.live.skipIf(skipWithoutMvExchange)(
   "prepares read-only trials with hard-linked node_modules and refuses writable trials at prepare",
   () =>
     Effect.gen(function* () {
@@ -1219,7 +1239,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAva
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+it.live.skipIf(!isLinux)(
   "refuses hard links outside node_modules, including inside a protected directory",
   () =>
     Effect.gen(function* () {
@@ -1248,7 +1268,7 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAvailable)(
+it.live.skipIf(skipWithoutMvExchange)(
   "writes back without node_modules and refuses a concurrent nested save inside a protected directory",
   () =>
     Effect.gen(function* () {
@@ -1291,21 +1311,19 @@ it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !mvExchangeAva
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
-  "refuses a shared project root before spawning",
-  () =>
-    Effect.gen(function* () {
-      const fixture = yield* setup();
-      const refused = yield* Sandbox.prepare({
-        ...fixture,
-        cwd: NodePath.dirname(fixture.cwd),
-        mode: "opencode-trial-rw-sandbox",
-      }).pipe(Effect.flip);
-      assert.include(refused.message, "delegate task's own worktree");
-    }).pipe(Effect.provide(NodeServices.layer)),
+it.effect.skipIf(!isLinux)("refuses a shared project root before spawning", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    const refused = yield* Sandbox.prepare({
+      ...fixture,
+      cwd: NodePath.dirname(fixture.cwd),
+      mode: "opencode-trial-rw-sandbox",
+    }).pipe(Effect.flip);
+    assert.include(refused.message, "delegate task's own worktree");
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
-it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux" || !bwrapAvailable)(
+it.effect.skipIf(skipWithoutBwrap)(
   "refuses a protected repository cloned under an ordinary worktree name",
   () =>
     Effect.gen(function* () {
