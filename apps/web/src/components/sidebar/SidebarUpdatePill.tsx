@@ -63,7 +63,11 @@ import {
   shouldShowDesktopUpdateCheckIcon,
 } from "./DesktopUpdateStatusIcon";
 import { SidebarUpdateReleaseNotes } from "./SidebarUpdateReleaseNotes";
-import { SidebarStagedUpdateCapsule, SidebarUpdateCapsule } from "./SidebarUpdateCapsule";
+import {
+  SidebarResponsiveUpdateItem,
+  SidebarStagedUpdateCapsule,
+  SidebarUpdateCapsule,
+} from "./SidebarUpdateCapsule";
 import { UpdateEverythingDialog } from "./UpdateEverythingDialog";
 import type { UpdateEverythingRun, UpdateRunLocalState } from "./updateEverything.logic";
 import {
@@ -255,7 +259,7 @@ function ManualUpdateNotice({
   if (dismissed === version) return null;
   const title = gt`Update ${{ version }} available`;
   return (
-    <SidebarMenuItem data-sidebar-update="" className="ms-auto shrink-0">
+    <SidebarMenuItem data-sidebar-update="" className="shrink-0">
       <Popover>
         <PopoverTrigger
           render={
@@ -627,10 +631,7 @@ function SidebarUpdateControl() {
             ? { status: "downloading", percent: state.downloadPercent }
             : { status: "waiting" };
       control = (
-        <SidebarMenuItem
-          data-sidebar-update=""
-          className="@container/sidebar-update ms-auto flex min-w-8 flex-1"
-        >
+        <SidebarResponsiveUpdateItem>
           <SidebarUpdateCapsule
             run={run}
             current={everything.machines}
@@ -656,7 +657,7 @@ function SidebarUpdateControl() {
                 }
               : {})}
           />
-        </SidebarMenuItem>
+        </SidebarResponsiveUpdateItem>
       );
     } else {
       const updateButton = (
@@ -710,10 +711,7 @@ function SidebarUpdateControl() {
       );
 
       control = (
-        <SidebarMenuItem
-          data-sidebar-update=""
-          className="ms-auto shrink-0 [[data-sidebar-update]+&]:ms-0"
-        >
+        <SidebarMenuItem data-sidebar-update="" className="shrink-0">
           <Popover
             handle={releaseNotesPopoverHandle}
             open={releaseNotesOpen && showReleaseNotesPopover}
@@ -792,13 +790,13 @@ function SidebarUpdateControl() {
 
   if (waitingForMirror.length > 0 && !runsEverything && !showUpdateDetails && !showCheckIcon) {
     return (
-      <SidebarMenuItem className="@container/sidebar-update ml-auto flex min-w-8 flex-1">
+      <SidebarResponsiveUpdateItem>
         <Popover>
           <PopoverTrigger
             render={
               <button
                 type="button"
-                className="ml-auto flex h-8 w-8 items-center justify-center gap-2 rounded-full bg-sidebar-control-surface px-2 text-xs text-sidebar-foreground hover:bg-sidebar-row-hover @min-[8rem]/sidebar-update:w-full"
+                className="flex h-8 w-8 items-center justify-center gap-2 rounded-full bg-sidebar-control-surface px-2 text-xs text-sidebar-foreground hover:bg-sidebar-row-hover @min-[8rem]/sidebar-update:w-full"
                 aria-label={gt`Waiting for mirror`}
               >
                 <span className="hidden min-w-0 flex-1 truncate @min-[8rem]/sidebar-update:block">
@@ -850,7 +848,7 @@ function SidebarUpdateControl() {
             </div>
           </PopoverPopup>
         </Popover>
-      </SidebarMenuItem>
+      </SidebarResponsiveUpdateItem>
     );
   }
 
