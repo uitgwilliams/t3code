@@ -21,6 +21,8 @@ type Entry =
   | { readonly kind: "link"; readonly target: string };
 type Tree = ReadonlyMap<string, Entry>;
 
+const TRIAL_GIT_TIMEOUT_MS = 5_000;
+const TRIAL_GIT_MAX_BUFFER = 64 * 1024;
 const NODE_MODULES_RW_ERROR =
   "Read-write OpenCode trials are not supported yet for worktrees with node_modules.";
 const flags = NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
@@ -47,7 +49,7 @@ export function trialSetupErrorDetail(cause: unknown, fallback: string): string 
   // System errors can include absolute paths or raw Git stderr.
   if (!("code" in cause)) return cause.message;
   return typeof cause.code === "number" ||
-    (typeof cause.code === "string" && /^E[A-Z0-9]+$/.test(cause.code))
+    (typeof cause.code === "string" && /^(?:E[A-Z0-9]+|ERR_[A-Z0-9_]+)$/.test(cause.code))
     ? `${fallback} (${cause.code})`
     : fallback;
 }
@@ -190,29 +192,33 @@ async function setModes(root: string, entries: Tree): Promise<void> {
   }
 }
 
+function trialGitEnv(env?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  if (env !== undefined) return env;
+  const cleaned = { ...process.env };
+  for (const name of [
+    "GIT_CONFIG",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  ])
+    delete cleaned[name];
+  return cleaned;
+}
+
 export function trialGit(
   cwd: string,
   args: ReadonlyArray<string>,
   options?: { readonly env?: NodeJS.ProcessEnv; readonly stdin?: string },
 ): Promise<{ stdout: string; found: boolean }> {
-  const env = options?.env ?? { ...process.env };
-  if (options?.env === undefined) {
-    for (const name of [
-      "GIT_CONFIG",
-      "GIT_DIR",
-      "GIT_WORK_TREE",
-      "GIT_COMMON_DIR",
-      "GIT_INDEX_FILE",
-      "GIT_OBJECT_DIRECTORY",
-      "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    ])
-      delete env[name];
-  }
+  const env = trialGitEnv(options?.env);
   return new Promise((resolve, reject) => {
     const child = NodeChildProcess.execFile(
       "/usr/bin/git",
       ["-c", "core.fsmonitor=false", ...args],
-      { cwd, env, timeout: 5_000, maxBuffer: 64 * 1024 },
+      { cwd, env, timeout: TRIAL_GIT_TIMEOUT_MS, maxBuffer: TRIAL_GIT_MAX_BUFFER },
       (error, stdout) => {
         if (error === null || error.code === 1) resolve({ stdout, found: error === null });
         else reject(error);
@@ -220,6 +226,122 @@ export function trialGit(
     );
     child.stdin?.on("error", reject);
     child.stdin?.end(options?.stdin);
+  });
+}
+
+function streamTrialGitNullPairs(
+  cwd: string,
+  args: ReadonlyArray<string>,
+  onPair: (first: string, second: string) => void,
+  options?: { readonly env?: NodeJS.ProcessEnv },
+): Promise<{ found: boolean }> {
+  const env = trialGitEnv(options?.env);
+  return new Promise((resolve, reject) => {
+    const child = NodeChildProcess.spawn("/usr/bin/git", ["-c", "core.fsmonitor=false", ...args], {
+      cwd,
+      env,
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: TRIAL_GIT_TIMEOUT_MS,
+    });
+    let settled = false;
+    let pendingChunks: Array<Buffer> = [];
+    let pendingBytes = 0;
+    let firstField: string | null = null;
+    const fail = (error: unknown) => {
+      if (settled) return;
+      settled = true;
+      child.stdout?.destroy();
+      child.kill("SIGTERM");
+      reject(error);
+    };
+
+    child.on("error", fail);
+    const stdout = child.stdout;
+    if (stdout === null) {
+      fail(new Error("Git process did not expose stdout."));
+      return;
+    }
+
+    stdout.on("error", fail);
+    stdout.on("data", (chunk: Buffer) => {
+      if (settled) return;
+      let start = 0;
+      for (;;) {
+        const delimiter = chunk.indexOf(0, start);
+        if (delimiter === -1) {
+          const remaining = chunk.subarray(start);
+          if (remaining.length === 0) return;
+          if (pendingBytes + remaining.length > TRIAL_GIT_MAX_BUFFER) {
+            fail(
+              Object.assign(new Error("Git output field exceeded maximum size."), {
+                code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+              }),
+            );
+            return;
+          }
+          pendingChunks.push(Buffer.from(remaining));
+          pendingBytes += remaining.length;
+          return;
+        }
+        const segmentLength = delimiter - start;
+        if (pendingBytes + segmentLength > TRIAL_GIT_MAX_BUFFER) {
+          fail(
+            Object.assign(new Error("Git output field exceeded maximum size."), {
+              code: "ERR_CHILD_PROCESS_STDIO_MAXBUFFER",
+            }),
+          );
+          return;
+        }
+        let field: string;
+        if (pendingBytes === 0) {
+          field = chunk.toString("utf8", start, delimiter);
+        } else {
+          if (segmentLength > 0) pendingChunks.push(chunk.subarray(start, delimiter));
+          field = Buffer.concat(pendingChunks, pendingBytes + segmentLength).toString("utf8");
+          pendingChunks = [];
+          pendingBytes = 0;
+        }
+        if (firstField === null) {
+          firstField = field;
+        } else {
+          const first = firstField;
+          firstField = null;
+          try {
+            onPair(first, field);
+          } catch (error) {
+            fail(error);
+            return;
+          }
+        }
+        start = delimiter + 1;
+      }
+    });
+    child.once("close", (code, signal) => {
+      if (settled) return;
+      settled = true;
+      if (signal !== null) {
+        reject(
+          Object.assign(new Error(`Git exited with signal ${signal}.`), {
+            code: null,
+            signal,
+          }),
+        );
+        return;
+      }
+      if (code !== 0 && code !== 1) {
+        reject(
+          Object.assign(new Error(`Git exited with code ${code ?? "unknown"}.`), {
+            code: code ?? undefined,
+          }),
+        );
+        return;
+      }
+      if (pendingBytes > 0 || firstField !== null) {
+        reject(new Error("Git config output ended mid-record."));
+        return;
+      }
+      resolve({ found: code === 0 });
+    });
   });
 }
 
@@ -280,63 +402,76 @@ function underPath(cwd: string, relative: string, protectedPath: string | null):
 }
 
 async function gitConfigPaths(cwd: string): Promise<ReadonlyArray<string>> {
-  const [effective, includes] = await Promise.all([
-    trialGit(cwd, ["config", "--null", "--show-origin", "--includes", "--name-only", "--list"]),
-    trialGit(cwd, [
-      "config",
-      "--null",
-      "--show-origin",
-      "--includes",
-      "--type=path",
-      "--get-regexp",
-      "^include(if\\..*)?\\.path$",
-    ]),
-  ]);
   const paths = new Set<string>();
-  for (const [entries, includeOnly] of [
-    [effective.stdout, false],
-    [includes.stdout, true],
-  ] as const) {
-    const fields = entries.split("\0");
-    for (let index = 0; index + 1 < fields.length; index += 2) {
-      const origin = fields[index]!;
-      const entry = fields[index + 1]!;
-      if (!origin.startsWith("file:")) continue;
-      const source = NodePath.resolve(cwd, origin.slice(5));
-      paths.add(
-        includeOnly
-          ? NodePath.resolve(NodePath.dirname(source), entry.slice(entry.indexOf("\n") + 1))
-          : source,
-      );
-    }
-  }
+  const seenOrigins = new Set<string>();
+  await Promise.all([
+    streamTrialGitNullPairs(
+      cwd,
+      ["config", "--null", "--show-origin", "--includes", "--name-only", "--list"],
+      (origin) => {
+        if (!origin.startsWith("file:") || seenOrigins.has(origin)) return;
+        seenOrigins.add(origin);
+        paths.add(NodePath.resolve(cwd, origin.slice(5)));
+      },
+    ),
+    streamTrialGitNullPairs(
+      cwd,
+      [
+        "config",
+        "--null",
+        "--show-origin",
+        "--includes",
+        "--type=path",
+        "--get-regexp",
+        "^include(if\\..*)?\\.path$",
+      ],
+      (origin, entry) => {
+        if (!origin.startsWith("file:")) return;
+        const source = NodePath.resolve(cwd, origin.slice(5));
+        paths.add(NodePath.resolve(NodePath.dirname(source), entry.slice(entry.indexOf("\n") + 1)));
+      },
+    ),
+  ]);
   return Promise.all(Array.from(paths, (file) => canonicalPath(file)));
 }
 
 async function rejectGitCommandDrivers(cwd: string): Promise<void> {
   // Git driver values can invoke a shell, so checking only an executable path is insufficient.
-  const result = await trialGit(cwd, [
-    "config",
-    "--includes",
-    "--name-only",
-    "--get-regexp",
-    "^(filter\\..*\\.(clean|smudge|process)|diff\\.(external|.*\\.(textconv|command))|merge\\..*\\.driver)$",
+  let unsafeLocal = false;
+  const [result] = await Promise.all([
+    streamTrialGitNullPairs(
+      cwd,
+      [
+        "config",
+        "--null",
+        "--show-scope",
+        "--includes",
+        "--name-only",
+        "--get-regexp",
+        "^(filter\\..*\\.(clean|smudge|process)|diff\\.(external|.*\\.(textconv|command))|merge\\..*\\.driver)$",
+      ],
+      () => undefined,
+    ),
+    streamTrialGitNullPairs(
+      cwd,
+      [
+        "config",
+        "--null",
+        "--show-scope",
+        "--includes",
+        "--get-regexp",
+        "^(gpg\\.(program|.*\\.program|ssh\\.defaultkeycommand)|core\\.(sshcommand|askpass|gitproxy)|credential\\.(.+\\.)?helper|remote\\..*\\.(receivepack|uploadpack))$",
+      ],
+      (scope, entry) => {
+        if (unsafeLocal || (scope !== "local" && scope !== "worktree")) return;
+        const [name, ...value] = entry.split("\n");
+        const trimmed = value.join("\n").trimStart();
+        if (name !== "credential.helper" || trimmed.startsWith("!") || trimmed.startsWith("/")) {
+          unsafeLocal = true;
+        }
+      },
+    ),
   ]);
-  const localCommands = await trialGit(cwd, [
-    "config",
-    "--null",
-    "--show-scope",
-    "--includes",
-    "--get-regexp",
-    "^(gpg\\.(program|.*\\.program|ssh\\.defaultkeycommand)|core\\.(sshcommand|askpass|gitproxy)|credential\\.(.+\\.)?helper|remote\\..*\\.(receivepack|uploadpack))$",
-  ]);
-  const fields = localCommands.stdout.split("\0");
-  const unsafeLocal = fields.some((scope, index) => {
-    if (index % 2 !== 0 || (scope !== "local" && scope !== "worktree")) return false;
-    const [name, ...value] = (fields[index + 1] ?? "").split("\n");
-    const trimmed = value.join("\n").trimStart();
-    return name !== "credential.helper" || trimmed.startsWith("!") || trimmed.startsWith("/");
-  });
   if (result.found || unsafeLocal) {
     throw new TrialWorkspaceError({
       reason: "git-command-driver",
