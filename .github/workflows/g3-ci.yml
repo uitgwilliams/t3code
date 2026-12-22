@@ -684,16 +684,23 @@ jobs:
             done
           fi
 
+          status=0
           if ((${#other_filters[@]} > 0)); then
             # The runner's trace writer can crash on surrogate pairs in test output.
             bash scripts/ci/run-step.sh --safe-output test-packages "Test" \
-              vp run --parallel --concurrency-limit 2 "${other_filters[@]}" test
+              vp run --parallel --concurrency-limit 2 "${other_filters[@]}" test || status=$?
           fi
 
           if [[ "$run_opencode" == true ]]; then
+            opencode_status=0
             bash scripts/ci/run-step.sh --safe-output test-provider-opencode "Test (@t3tools/provider-opencode)" \
-              bash scripts/ci/with-trial-mv.sh vp run --filter '@t3tools/provider-opencode' test
+              bash scripts/ci/with-trial-mv.sh vp run --filter '@t3tools/provider-opencode' test || opencode_status=$?
+            if ((status == 0)); then
+              status=$opencode_status
+            fi
           fi
+
+          exit "$status"
 
       - name: Test Web
         if: steps.changes.outputs.test_web != 'false'

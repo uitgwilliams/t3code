@@ -26,7 +26,7 @@ env_file="$(umask 077 && mktemp "${RUNNER_TEMP:-/tmp}/g3-trial-mv-env-XXXXXX")"
 trap 'rm -f -- "$env_file"' EXIT
 env -0 > "$env_file"
 
-exec_with_env='import os, sys
+exec_with_env='import os, signal, sys
 env_file, cmd = sys.argv[1], sys.argv[2:]
 with open(env_file, "rb") as fh:
     raw = fh.read()
@@ -37,6 +37,8 @@ env = dict(
     if b"=" in entry
     for k, v in (entry.split(b"=", 1),)
 )
+for sig in (signal.SIGPIPE, signal.SIGXFSZ):
+    signal.signal(sig, signal.SIG_DFL)
 os.execvpe(cmd[0], cmd, env)'
 
 sudo -n -- unshare --mount --propagation private -- \
