@@ -7,6 +7,7 @@ import { type ReactNode, useSyncExternalStore } from "react";
 
 import type { MessageResolver } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
+import { observeResize } from "~/lib/observeResize";
 import { environmentIdsKey } from "~/state/environmentAtomList";
 import { environmentUpdateStatesAtom } from "~/state/server";
 import { useServerUpdate } from "../ServerUpdateAction";
@@ -31,6 +32,34 @@ import {
   postponeUpdateRestart,
   retryFailedUpdateRunServers,
 } from "./updateEverythingRun";
+
+function alignUpdateNeighbors(slot: HTMLLIElement | null) {
+  const row = slot?.parentElement;
+  const control = slot?.querySelector(":scope > [data-sidebar-update-control]");
+  if (!slot || !row || !control) return;
+
+  // Keep the slot's width available to its container query while its control is compact.
+  const stop = observeResize([slot, control], () => {
+    const unusedWidth = slot.getBoundingClientRect().width - control.getBoundingClientRect().width;
+    row.style.setProperty("--sidebar-update-unused-width", `${Math.max(0, unusedWidth)}px`);
+  });
+  return () => {
+    stop();
+    row.style.removeProperty("--sidebar-update-unused-width");
+  };
+}
+
+export function SidebarResponsiveUpdateItem({ children }: { children: ReactNode }) {
+  return (
+    <SidebarMenuItem
+      ref={alignUpdateNeighbors}
+      data-sidebar-update=""
+      className="@container/sidebar-update pointer-events-none flex min-w-8 flex-1 justify-end *:pointer-events-auto"
+    >
+      {children}
+    </SidebarMenuItem>
+  );
+}
 
 function useNow(intervalMs: number | null): number {
   const step = intervalMs ?? 60_000;
@@ -130,8 +159,9 @@ export function SidebarUpdateCapsule({
   return (
     <Popover>
       <div
+        data-sidebar-update-control=""
         className={cn(
-          "relative ml-auto flex h-8 w-8 shrink-0 items-center justify-end rounded-full bg-sidebar-control-surface text-sidebar-foreground transition-[width] duration-200 ease-out motion-reduce:transition-none @min-[5rem]/sidebar-update:w-full",
+          "relative flex h-8 w-8 max-w-full shrink-0 items-center justify-end rounded-full bg-sidebar-control-surface text-sidebar-foreground transition-[width] duration-200 ease-out motion-reduce:transition-none @min-[5rem]/sidebar-update:w-full",
           view.tone === "slow" && "ring-1 ring-warning/40 ring-inset",
           view.tone === "failed" && "ring-1 ring-destructive/40 ring-inset",
         )}
@@ -279,7 +309,7 @@ export function SidebarStagedUpdateCapsule({
         ? gt`${{ ready }} of ${{ total }} ready`
         : gt`Check for updates`;
   return (
-    <SidebarMenuItem className="@container/sidebar-update ml-auto flex min-w-8 flex-1">
+    <SidebarResponsiveUpdateItem>
       <Popover
         onOpenChange={(open, details) => {
           if (open && showReady && details.reason === "trigger-press") details.cancel();
@@ -292,22 +322,23 @@ export function SidebarStagedUpdateCapsule({
             <button
               type="button"
               aria-label={label}
+              data-sidebar-update-control=""
               className={cn(
-                "ml-auto flex h-8 min-w-8 items-center justify-end rounded-full text-sidebar-foreground hover:bg-sidebar-row-hover",
-                showReady && "gap-2 bg-sidebar-control-surface",
+                "flex h-8 min-w-8 max-w-full items-center justify-end rounded-full text-sidebar-foreground hover:bg-sidebar-row-hover",
+                showReady && "bg-sidebar-control-surface",
                 showReady && waiting > 0 && "ring-1 ring-inset ring-warning/45",
               )}
               onClick={showReady && canUpdate ? onUpdate : undefined}
             >
               {showReady ? (
                 complete ? (
-                  <span className="hidden pl-3 text-xs @min-[10rem]/sidebar-update:inline">
+                  <span className="hidden min-w-0 truncate ps-3 pe-2 text-xs @min-[10rem]/sidebar-update:inline">
                     {label}
                   </span>
                 ) : (
                   <>
-                    <span className="pl-3 text-xs @min-[10rem]/sidebar-update:hidden">{gt`${{ ready }} of ${{ total }}`}</span>
-                    <span className="hidden pl-3 text-xs @min-[10rem]/sidebar-update:inline">
+                    <span className="hidden min-w-0 truncate ps-2 pe-1 text-xs @min-[5rem]/sidebar-update:inline @min-[10rem]/sidebar-update:hidden">{gt`${{ ready }} of ${{ total }}`}</span>
+                    <span className="hidden min-w-0 truncate ps-3 pe-2 text-xs @min-[10rem]/sidebar-update:inline">
                       {label}
                     </span>
                   </>
@@ -374,6 +405,6 @@ export function SidebarStagedUpdateCapsule({
           </div>
         </PopoverPopup>
       </Popover>
-    </SidebarMenuItem>
+    </SidebarResponsiveUpdateItem>
   );
 }
