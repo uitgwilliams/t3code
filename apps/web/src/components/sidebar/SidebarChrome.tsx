@@ -281,7 +281,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
           onClick={() => handleUsageClick(true)}
           fallback={
             <SidebarUtilityItem
-              className="mr-auto"
+              className="me-auto"
               icon={<ChartNoAxesColumnIcon />}
               label={gt`Usage`}
               onClick={() => handleUsageClick(false)}
@@ -291,6 +291,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
       )}
       {!isOnUtilityPage && hasOperations && (
         <SidebarUtilityItem
+          className="[inset-inline-start:var(--sidebar-update-unused-width,0px)]"
           icon={<ActivityIcon />}
           label={gt`Operations`}
           onClick={() => {
