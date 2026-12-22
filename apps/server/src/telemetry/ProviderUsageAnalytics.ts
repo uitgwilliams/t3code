@@ -184,7 +184,7 @@ export function providerTurnProperties(
     terminalStatus: providerTurn.status,
     usageStatus: usage?.usageStatus ?? "unavailable",
     usageScope: usage?.usageScope ?? "main_agent",
-    usageReported: usage !== undefined,
+    usageReported: usage !== undefined && usage.usageStatus !== "unavailable",
     hasSubagents: usage?.hasSubagents,
     ...counters(usage),
     localCommand: usage?.localCommand === true ? true : undefined,

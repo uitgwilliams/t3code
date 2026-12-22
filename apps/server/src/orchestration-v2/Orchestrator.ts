@@ -293,6 +293,7 @@ import {
 } from "./ThreadForkService.ts";
 import { canShareGroup, newGroupFor } from "./threadGroups.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
+import { withTerminalTurnUsage } from "./turnTokenUsage.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
@@ -15965,11 +15966,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* emitEvent({
         ...base,
         type: "provider-turn.updated",
-        payload: {
+        payload: withTerminalTurnUsage({
           ...input.providerTurn,
           status: "interrupted",
           completedAt: input.now,
-        },
+        }),
       });
     }
     // An attempt that already ended keeps its status; only its run was left running.

@@ -17,6 +17,7 @@ import {
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
+  type TurnTokenUsage,
   RunAttemptId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
@@ -1383,11 +1384,94 @@ it.effect("startup ends the provider turn of a native child root it cancels", ()
       {
         root: projection.nodes.find((node) => node.id === rootNodeId)?.status,
         providerTurn: projection.providerTurns.find((turn) => turn.id === providerTurnId)?.status,
+        usage: projection.providerTurns.find((turn) => turn.id === providerTurnId)?.turnTokenUsage,
       },
-      { root: "cancelled", providerTurn: "cancelled" },
+      { root: "cancelled", providerTurn: "cancelled", usage: undefined },
       "a root startup recovery cancelled left its provider turn running",
     );
   }).pipe(Effect.provide(layerRecoveryTest)),
+);
+
+const usageScope = { usageScope: "main_agent", hasSubagents: false } as const;
+const unavailableUsage = { ...usageScope, usageStatus: "unavailable" } as const;
+const partialUsage = { ...usageScope, usageStatus: "partial", inputTokens: 12 } as const;
+const completeUsage = {
+  ...usageScope,
+  usageStatus: "complete",
+  inputTokens: 12,
+  outputTokens: 4,
+} as const;
+const recoveryUsageCases: ReadonlyArray<{
+  trigger: "startup" | "shutdown";
+  usage: TurnTokenUsage | undefined;
+}> = [
+  { trigger: "startup", usage: undefined },
+  { trigger: "shutdown", usage: undefined },
+  { trigger: "startup", usage: partialUsage },
+  { trigger: "shutdown", usage: completeUsage },
+];
+
+it.effect.each(recoveryUsageCases)(
+  "$trigger closes root turn with stored usage $usage",
+  ({ trigger, usage }) =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      const now = yield* DateTime.now;
+      const threadId = yield* createThread("root-turn-usage");
+      const attemptId = RunAttemptId.make(`attempt:${threadId}`);
+      const providerThreadId = ProviderThreadId.make(`provider-thread:${threadId}`);
+      const nodeId = NodeId.make(`node:${threadId}`);
+      const providerTurnId = ProviderTurnId.make(`turn:${threadId}`);
+      const runId = yield* createRun(threadId, "running", {
+        activeAttemptId: attemptId,
+        providerThreadId,
+        rootNodeId: nodeId,
+      });
+      const base = { threadId, runId, nodeId, driver, providerInstanceId, occurredAt: now };
+      yield* projections.apply({
+        ...base,
+        id: EventId.make(`event:${threadId}:attempt`),
+        type: "run-attempt.created",
+        payload: {
+          id: attemptId,
+          runId,
+          attemptOrdinal: 1,
+          providerInstanceId,
+          providerThreadId,
+          providerTurnId,
+          rootNodeId: nodeId,
+          reason: "initial",
+          status: "running",
+          startedAt: now,
+          completedAt: null,
+        },
+      });
+      yield* projections.apply({
+        ...base,
+        id: EventId.make(`event:${threadId}:turn`),
+        type: "provider-turn.updated",
+        payload: {
+          id: providerTurnId,
+          providerThreadId,
+          nodeId,
+          runAttemptId: attemptId,
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: "running",
+          startedAt: now,
+          completedAt: null,
+          ...(usage === undefined ? {} : { turnTokenUsage: usage }),
+        },
+      });
+
+      yield* recovery.reconcile(trigger);
+
+      const projection = yield* projections.getThreadProjection(threadId);
+      const turn = projection.providerTurns.find((candidate) => candidate.id === providerTurnId);
+      assert.equal(turn?.status, "cancelled");
+      assert.deepEqual(turn?.turnTokenUsage, usage ?? unavailableUsage);
+    }).pipe(Effect.provide(layerRecoveryTest)),
 );
 
 // A live card blocks the continuation when the restart finds it. A message card, which is what a

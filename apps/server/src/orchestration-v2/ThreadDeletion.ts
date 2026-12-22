@@ -6,6 +6,7 @@ import type {
 import { pullRequestWatchHoldsCompletion } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import { withTerminalTurnUsage } from "./turnTokenUsage.ts";
 
 import type { PendingOrchestrationEffectV2 } from "./EffectOutbox.ts";
 import type * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
@@ -153,7 +154,7 @@ export const planThreadDeletion = Effect.fn("ThreadDeletion.planThreadDeletion")
       nodeId: providerTurn.nodeId,
       providerInstanceId: run.providerInstanceId,
       occurredAt: now,
-      payload: { ...providerTurn, status: "cancelled", completedAt: now },
+      payload: withTerminalTurnUsage({ ...providerTurn, status: "cancelled", completedAt: now }),
     });
   }
   for (const request of projection.runtimeRequests.filter(

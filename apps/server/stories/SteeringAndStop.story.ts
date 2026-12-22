@@ -453,6 +453,10 @@ describe("Spec: Thread Stop & Held Queues", () => {
       ),
 
       Story.runs(t1, ["interrupted"]),
+      Story.projection(t1, ({ providerTurns: [turn] }) => {
+        assert.equal(turn?.status, "interrupted");
+        assert.equal(turn?.turnTokenUsage?.usageStatus, "unavailable");
+      }),
     );
   });
 
