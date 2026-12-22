@@ -1,4 +1,3 @@
-import { withTerminalTurnUsage } from "./turnTokenUsage.ts";
 import { WORKSPACE_MISSING_ERROR_CODE, missingWorkspaceMessage } from "@t3tools/contracts";
 import {
   classifyCodexManagedError,
@@ -111,6 +110,7 @@ import {
 import * as RunExecutionService from "./RunExecutionService.ts";
 import * as RuntimePolicy from "./RuntimePolicy.ts";
 import * as TurnItemPositionStore from "./TurnItemPositionStore.ts";
+import { withTerminalTurnUsage } from "./turnTokenUsage.ts";
 import {
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
@@ -1655,7 +1655,11 @@ export const layer: Layer.Layer<
               nodeId: turn.nodeId,
               providerInstanceId: abandonedRun.providerInstanceId,
               occurredAt: completedAt,
-              payload: withTerminalTurnUsage({ ...turn, status: "interrupted" as const, completedAt }),
+              payload: withTerminalTurnUsage({
+                ...turn,
+                status: "interrupted" as const,
+                completedAt,
+              }),
             };
           }),
         );

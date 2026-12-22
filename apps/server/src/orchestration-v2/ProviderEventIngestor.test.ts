@@ -293,14 +293,7 @@ describe("ProviderEventIngestor terminal turns", () => {
       };
       const endedFirst = yield* ingestTurnUpdate(endedWithoutUsage);
       assert.lengthOf(endedFirst.stored, 1);
-      assert.isUndefined(endedFirst.providerTurn?.turnTokenUsage);
-
-      const markedUnavailable = yield* ingestTerminal(endedWithoutUsage.id, 2, "cancelled");
-      assert.lengthOf(markedUnavailable.stored, 1);
-      assert.equal(markedUnavailable.stored[0]?.event.type, "provider-turn.updated");
-      assert.equal(markedUnavailable.providerTurn?.status, "cancelled");
-      assert.deepEqual(markedUnavailable.providerTurn?.completedAt, later);
-      assert.deepEqual(markedUnavailable.providerTurn?.turnTokenUsage, unavailableUsage);
+      assert.deepEqual(endedFirst.providerTurn?.turnTokenUsage, unavailableUsage);
 
       const repeatedTerminal = yield* ingestTerminal(endedWithoutUsage.id, 2, "cancelled");
       assert.isEmpty(repeatedTerminal.stored);

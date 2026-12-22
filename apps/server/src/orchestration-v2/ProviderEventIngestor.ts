@@ -1,4 +1,3 @@
-import { UNAVAILABLE_TURN_TOKEN_USAGE } from "./turnTokenUsage.ts";
 import {
   NodeId,
   CommandId,
@@ -44,6 +43,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import { makeProviderFailureTurnItem } from "@t3tools/provider-core/server/failure";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import { stripUnservedToolOutputImageBytes } from "./toolOutputImageBytes.ts";
+import { isEndedProviderTurn, withTerminalTurnUsage } from "./turnTokenUsage.ts";
 import { boundFileChangeForStorage } from "./WireProjection.ts";
 
 export class ProviderEventNormalizeError extends Schema.TaggedError<ProviderEventNormalizeError>()(
@@ -257,12 +257,6 @@ function compactUndefined<T extends Record<string, unknown>>(record: T): T {
 
 const decodeDomainEvent = Schema.decodeUnknownEffect(OrchestrationV2DomainEvent);
 const sameProviderTurn = Schema.toEquivalence(OrchestrationV2ProviderTurn);
-const isEndedProviderTurn = (status: OrchestrationV2ProviderTurn["status"]) =>
-  status === "completed" ||
-  status === "interrupted" ||
-  status === "failed" ||
-  status === "cancelled";
-
 /**
  * A live question a running turn starts to wait on. Session-scoped requests (no turn) arrive
  * under the session's request permit and never block a steer, so they stay unlocked.
@@ -399,7 +393,7 @@ export const layer: Layer.Layer<
         (stored.status === terminal.status &&
           stored.completedAt !== null &&
           promptDropped === (stored.promptDropped === true) &&
-          stored.turnTokenUsage !== undefined)
+          (stored.runAttemptId === null || stored.turnTokenUsage !== undefined))
       ) {
         return [];
       }
@@ -407,13 +401,12 @@ export const layer: Layer.Layer<
         yield* makeDomainEvent(input, {
           type: "provider-turn.updated",
           nodeId: stored.nodeId,
-          payload: {
+          payload: withTerminalTurnUsage({
             ...stored,
             status: terminal.status,
             completedAt: stored.completedAt ?? (yield* DateTime.now),
             ...(promptDropped ? { promptDropped: true } : {}),
-            turnTokenUsage: stored.turnTokenUsage ?? UNAVAILABLE_TURN_TOKEN_USAGE,
-          },
+          }),
         }),
       ];
     });
@@ -434,11 +427,12 @@ export const layer: Layer.Layer<
           return incoming;
         }
         const stored = yield* storedProviderTurn(event.threadId ?? input.threadId, incoming.id);
-        if (stored === undefined) return incoming;
-        const providerTurn =
+        if (stored === undefined) return withTerminalTurnUsage(incoming);
+        const providerTurn = withTerminalTurnUsage(
           incoming.turnTokenUsage === undefined && stored.turnTokenUsage !== undefined
             ? { ...incoming, turnTokenUsage: stored.turnTokenUsage }
-            : incoming;
+            : incoming,
+        );
         if (
           stored.status === providerTurn.status &&
           sameProviderTurn(stored, {

@@ -559,6 +559,13 @@ describe("Regressions: Run Execution", () => {
           assert.notEqual(p.turnItems.find((item) => item.id === "cmd:tests")?.status, "running");
           assert.equal(p.providerTurns[0]?.tokenUsage?.usedTokens, 125);
           assert.equal(p.providerTurns[0]?.status, "running");
+          assert.isUndefined(p.providerTurns[0]?.turnTokenUsage);
+        }),
+        Story.when(Thread.send(t1, "retry after recovery")),
+        Story.turnStarts(t1, /retry after recovery/),
+        Story.projection(t1, ({ providerTurns: [abandoned] }) => {
+          assert.equal(abandoned?.status, "interrupted");
+          assert.equal(abandoned?.turnTokenUsage?.usageStatus, "unavailable");
         }),
       );
     },
@@ -577,6 +584,7 @@ describe("Regressions: Run Execution", () => {
       Story.projection(t1, (p) => {
         assert.equal(p.providerTurns[0]?.tokenUsage?.usedTokens, 125);
         assert.equal(p.providerTurns[0]?.status, "interrupted");
+        assert.equal(p.providerTurns[0]?.turnTokenUsage?.usageStatus, "unavailable");
         assert.isTrue(
           p.providerThreads.every((providerThread) => providerThread.status === "idle"),
         );
