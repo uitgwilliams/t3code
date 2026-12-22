@@ -48,6 +48,7 @@ import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import { ThreadViewers } from "./ThreadViewers.ts";
+import { isEndedProviderTurn, withTerminalTurnUsage } from "./turnTokenUsage.ts";
 import { makeTurnUsageCheckpoints } from "./turnUsageCheckpoints.ts";
 import { shouldPrepareBackgroundCompaction } from "./BackgroundCompaction.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
@@ -62,7 +63,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
-import type { ProjectionStoreV2Error } from "./ProjectionStore.ts";
+import { ProjectionStoreV2, type ProjectionStoreV2Error } from "./ProjectionStore.ts";
 import {
   knownProviderFailureMessage,
   makeProviderFailure,
@@ -101,15 +102,6 @@ type ProviderTerminalEvent = Extract<
   ProviderAdapter.ProviderAdapterEvent,
   { readonly type: "turn.terminal" }
 >;
-
-function isTerminalProviderTurnStatus(status: OrchestrationV2ProviderTurn["status"]): boolean {
-  return (
-    status === "completed" ||
-    status === "interrupted" ||
-    status === "failed" ||
-    status === "cancelled"
-  );
-}
 
 function isSettledSubagentStatus(status: OrchestrationV2Subagent["status"]): boolean {
   return !isOrchestrationV2WorkActive(status);
@@ -785,6 +777,7 @@ export const layer: Layer.Layer<
   | CheckpointService.CheckpointServiceV2
   | ThreadViewers
   | EventSink.EventSinkV2
+  | ProjectionStoreV2
   | IdAllocator.IdAllocatorV2
   | ProviderEventIngestor.ProviderEventIngestorV2
   | ServerSettings.ServerSettingsService
@@ -803,6 +796,7 @@ export const layer: Layer.Layer<
     const checkpointService = yield* CheckpointService.CheckpointServiceV2;
     const viewers = yield* ThreadViewers;
     const eventSink = yield* EventSink.EventSinkV2;
+    const projections = yield* ProjectionStoreV2;
     const idAllocator = yield* IdAllocator.IdAllocatorV2;
     const providerEventIngestor = yield* ProviderEventIngestor.ProviderEventIngestorV2;
     const serverSettings = yield* ServerSettings.ServerSettingsService;
@@ -991,6 +985,20 @@ export const layer: Layer.Layer<
         const checkpointCaptureCommandId = CommandId.make(
           `command:effect:checkpoint.capture:${input.run.id}`,
         );
+        const abandonedTurn = input.abandonedProviderTurn;
+        const storedTurnUsage =
+          abandonedTurn !== undefined &&
+          abandonedTurn.runAttemptId !== null &&
+          abandonedTurn.turnTokenUsage === undefined &&
+          isEndedProviderTurn(abandonedTurn.status)
+            ? (yield* projections.getThreadRecords(input.run.threadId, ["providerTurns"], {
+                providerTurnIds: [abandonedTurn.id],
+              })).providerTurns[0]?.turnTokenUsage
+            : undefined;
+        const terminalTurn =
+          abandonedTurn === undefined || storedTurnUsage === undefined
+            ? abandonedTurn
+            : { ...abandonedTurn, turnTokenUsage: storedTurnUsage };
         // Every settled run, failed or stopped included, captures a rollback point for the next message; enqueue before later starts on this effect lane.
         const finalization = {
           // Stored usage is never older than this run's snapshot, and a report that arrived
@@ -1016,7 +1024,7 @@ export const layer: Layer.Layer<
               completedAt,
               allocateEventId,
             })),
-            ...(input.abandonedProviderTurn === undefined
+            ...(terminalTurn === undefined
               ? []
               : [
                   {
@@ -1027,7 +1035,7 @@ export const layer: Layer.Layer<
                     nodeId: input.rootNode.id,
                     providerInstanceId: input.run.providerInstanceId,
                     occurredAt: completedAt,
-                    payload: input.abandonedProviderTurn,
+                    payload: withTerminalTurnUsage(terminalTurn),
                   },
                 ]),
             {
@@ -1648,7 +1656,7 @@ export const layer: Layer.Layer<
             if (!isRoot) {
               yield* Ref.update(activeChildProviderTurns, (current) => {
                 const next = new Set(current);
-                if (isTerminalProviderTurnStatus(event.providerTurn.status)) {
+                if (isEndedProviderTurn(event.providerTurn.status)) {
                   next.delete(event.providerTurn.id);
                 } else {
                   next.add(event.providerTurn.id);
@@ -2212,7 +2220,7 @@ export const layer: Layer.Layer<
             event.type === "provider_turn.updated" &&
             event.providerTurn.runAttemptId === input.attempt.id &&
             event.providerTurn.providerThreadId === input.providerThread.id &&
-            !isTerminalProviderTurnStatus(event.providerTurn.status) &&
+            !isEndedProviderTurn(event.providerTurn.status) &&
             !rootTurnOwnershipChecked
               ? event.providerTurn
               : undefined;
@@ -2416,8 +2424,7 @@ export const layer: Layer.Layer<
                         failure: null,
                         threadDisposition: "reusable",
                       },
-                      rootProviderTurn === null ||
-                        isTerminalProviderTurnStatus(rootProviderTurn.status)
+                      rootProviderTurn === null || isEndedProviderTurn(rootProviderTurn.status)
                         ? undefined
                         : { ...rootProviderTurn, status: "interrupted", completedAt },
                     ).pipe(
@@ -2479,7 +2486,7 @@ export const layer: Layer.Layer<
                               if (
                                 !interrupted ||
                                 rootProviderTurn === null ||
-                                isTerminalProviderTurnStatus(rootProviderTurn.status)
+                                isEndedProviderTurn(rootProviderTurn.status)
                               ) {
                                 return rootProviderTurn;
                               }

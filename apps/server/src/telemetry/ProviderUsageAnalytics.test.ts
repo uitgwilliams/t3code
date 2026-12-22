@@ -200,6 +200,23 @@ describe("provider usage reporting", () => {
     },
   );
 
+  it("counts only complete or partial token usage as reported", () => {
+    for (const usageStatus of ["unavailable", "partial", "complete"] as const) {
+      const usage: TurnTokenUsage =
+        usageStatus === "complete"
+          ? complete(0, 0)
+          : {
+              usageStatus,
+              usageScope: "main_agent",
+              hasSubagents: false,
+              ...(usageStatus === "partial" ? { inputTokens: 0 } : {}),
+            };
+      expect(
+        providerTurnProperties({ driver: "codex", providerTurn: turn("t", usage) }, label),
+      ).toMatchObject({ usageStatus, usageReported: usageStatus !== "unavailable" });
+    }
+  });
+
   it("reports catalog models by slug, custom models by driver, and closed efforts only", () => {
     const routed = (model: string, variant: string) =>
       providerTurnProperties(
