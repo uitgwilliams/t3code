@@ -1601,3 +1601,82 @@ it.live.skipIf(skipWithoutBwrap)(
       assert.deepStrictEqual(listStagedBinaryDirs(fixture.cwd), []);
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live.skipIf(skipWithoutBwrap)(
+  "refuses a pinned binary inside the task worktree, a sibling worktree, or via symlink into a worktree in all modes",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const base = NodePath.dirname(fixture.binaryPath);
+      const pinScript = "#!/bin/sh\nprintf 'outside-pin-ok'\n";
+      const pinSha = sha256Hex(pinScript);
+
+      const outsidePin = NodePath.join(base, "outside-pinned-opencode");
+      const worktreePin = NodePath.join(fixture.cwd, "worktree-opencode");
+      const siblingPin = NodePath.join(
+        fixture.worktreesRoot,
+        "project",
+        "sibling",
+        "sibling-opencode",
+      );
+      for (const file of [outsidePin, worktreePin, siblingPin]) {
+        yield* fs.makeDirectory(NodePath.dirname(file), { recursive: true });
+        yield* fs.writeFileString(file, pinScript);
+        yield* fs.chmod(file, 0o755);
+      }
+      const linkIntoWorktree = NodePath.join(base, "link-into-worktree");
+      const linkIntoSibling = NodePath.join(base, "link-into-sibling");
+      const linkFromWorktree = NodePath.join(fixture.cwd, "link-from-worktree");
+      yield* fs.symlink(worktreePin, linkIntoWorktree);
+      yield* fs.symlink(siblingPin, linkIntoSibling);
+      yield* fs.symlink(outsidePin, linkFromWorktree);
+
+      const modes = skipWithoutRwSandbox
+        ? (["opencode-trial-ro"] as const)
+        : (["opencode-trial-ro", "opencode-trial-rw-sandbox"] as const);
+      const refusedCandidates = [
+        ["task worktree", worktreePin],
+        ["sibling worktree", siblingPin],
+        ["outside symlink into task worktree", linkIntoWorktree],
+        ["outside symlink into sibling worktree", linkIntoSibling],
+        ["configured path inside task worktree pointing outside", linkFromWorktree],
+      ] as const;
+
+      for (const mode of modes) {
+        for (const [label, candidatePath] of refusedCandidates) {
+          const result = yield* Effect.result(
+            Sandbox.prepare({
+              ...fixture,
+              mode,
+              pinnedBinary: { path: candidatePath, sha256: pinSha },
+            }).pipe(Effect.scoped),
+          );
+          assert(
+            result._tag === "Failure",
+            `${mode} unexpectedly accepted pinned binary (${label})`,
+          );
+          assert.include(result.failure.detail, "managed worktrees directory");
+          assert.notInclude(result.failure.detail, fixture.worktreesRoot);
+          assert.notInclude(result.failure.detail, candidatePath);
+          assert.deepStrictEqual(listStagedBinaryDirs(fixture.cwd), []);
+        }
+
+        // A normal pin outside worktreesRoot still works in every mode.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const trial = yield* Sandbox.prepare({
+              ...fixture,
+              mode,
+              binaryPath: "/nonexistent/shared-opencode",
+              pinnedBinary: { path: outsidePin, sha256: pinSha },
+            });
+            const output = runSandbox(trial, fixture.environment);
+            assert.strictEqual(output.status, 0, output.stderr);
+            assert.strictEqual(output.stdout, "outside-pin-ok");
+          }),
+        );
+        assert.deepStrictEqual(listStagedBinaryDirs(fixture.cwd), []);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

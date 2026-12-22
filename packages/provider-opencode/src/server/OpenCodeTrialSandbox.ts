@@ -263,18 +263,36 @@ async function writeAll(handle: NodeFSP.FileHandle, chunk: Uint8Array): Promise<
 async function stagePinnedBinary(
   pinned: OpenCodeTrialBinary,
   stagingParent: string,
+  worktreesRoot: string,
 ): Promise<{ readonly directory: string; readonly path: string }> {
+  const isInManagedWorktrees = (candidate: string) =>
+    candidate === worktreesRoot || inside(worktreesRoot, candidate);
   if (isInsideNodeModules(pinned.path)) {
     throw new Error("The pinned OpenCode binary must not be inside node_modules.");
+  }
+  if (isInManagedWorktrees(pinned.path)) {
+    throw new Error(
+      "The pinned OpenCode binary must not reside inside the managed worktrees directory.",
+    );
   }
   const resolved = await NodeFSP.realpath(pinned.path);
   if (isInsideNodeModules(resolved)) {
     throw new Error("The pinned OpenCode binary must not resolve inside node_modules.");
   }
+  if (isInManagedWorktrees(resolved)) {
+    throw new Error(
+      "The pinned OpenCode binary must not reside inside the managed worktrees directory.",
+    );
+  }
   await using source = await NodeFSP.open(resolved, PINNED_BINARY_OPEN_FLAGS);
   const openedPath = await NodeFSP.realpath(`/proc/self/fd/${source.fd}`);
   if (isInsideNodeModules(openedPath)) {
     throw new Error("The pinned OpenCode binary must not resolve inside node_modules.");
+  }
+  if (isInManagedWorktrees(openedPath)) {
+    throw new Error(
+      "The pinned OpenCode binary must not reside inside the managed worktrees directory.",
+    );
   }
   const info = await source.stat({ bigint: true });
   if (!info.isFile()) {
@@ -442,7 +460,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
       ? yield* resolveCommandPath(input.binaryPath, { env: input.environment })
       : null;
   const cwd = input.cwd;
-  const unpinnedBinary = yield* Effect.tryPromise({
+  const validated = yield* Effect.tryPromise({
     try: async () => {
       await NodeFSP.access(BWRAP, NodeFS.constants.X_OK);
       await NodeFSP.access(trialNetworkPython, NodeFS.constants.X_OK);
@@ -479,9 +497,11 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
       }
       await checkRepository(cwd);
       await rejectNestedMounts(cwd);
-      if (input.pinnedBinary !== undefined) return undefined;
+      if (input.pinnedBinary !== undefined) {
+        return { worktreesRoot: root, unpinnedBinary: undefined };
+      }
       if (executable === null) throw new Error("The OpenCode executable could not be resolved.");
-      return await NodeFSP.realpath(executable);
+      return { worktreesRoot: root, unpinnedBinary: await NodeFSP.realpath(executable) };
     },
     catch: (cause) =>
       new TrialSandboxError({
@@ -493,7 +513,12 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
       ? undefined
       : yield* Effect.acquireRelease(
           Effect.tryPromise({
-            try: () => stagePinnedBinary(input.pinnedBinary!, NodePath.dirname(cwd)),
+            try: () =>
+              stagePinnedBinary(
+                input.pinnedBinary!,
+                NodePath.dirname(cwd),
+                validated.worktreesRoot,
+              ),
             catch: (cause) =>
               new TrialSandboxError({
                 detail: trialSetupErrorDetail(
@@ -507,7 +532,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
               NodeFSP.rm(staged.directory, { recursive: true, force: true }).catch(() => undefined),
             ),
         );
-  const binary = stagedBinary?.path ?? unpinnedBinary!;
+  const binary = stagedBinary?.path ?? validated.unpinnedBinary!;
   const workspace = yield* prepareWorktree({
     cwd,
     protectedPath: (path) => protectedPath(path, input.extraProtectedPathGlobs),

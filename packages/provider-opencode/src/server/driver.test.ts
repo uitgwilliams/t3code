@@ -352,9 +352,17 @@ const makeStubOpenCode2Runtime = (
   onStart?: (
     input: Parameters<OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]>[0],
   ) => void,
+  onRunCommand?: (
+    input: Parameters<OpenCodeRuntime.OpenCodeRuntime["Service"]["runOpenCodeCommand"]>[0],
+  ) => void,
 ) =>
   ({
-    runOpenCodeCommand: () => Effect.succeed({ stdout: "opencode v2.3.1\n", stderr: "", code: 0 }),
+    runOpenCodeCommand: (
+      input: Parameters<OpenCodeRuntime.OpenCodeRuntime["Service"]["runOpenCodeCommand"]>[0],
+    ) => {
+      onRunCommand?.(input);
+      return Effect.succeed({ stdout: "opencode v2.3.1\n", stderr: "", code: 0 });
+    },
     startOpenCodeServerProcess: (
       input: Parameters<
         OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]
@@ -772,6 +780,136 @@ it.live.skipIf(!bwrapAvailableForDriverTests)(
           assert.deepStrictEqual(admissionRefusals, [{ reason: "policy-changed" }]);
         }),
       );
+    }).pipe(Effect.provide(layer)),
+);
+
+it.live.skipIf(!bwrapAvailableForDriverTests)(
+  "never probes or executes the configured pinned binary directly on the trial path",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { home } = yield* withIsolatedTrialHostEnv();
+      const host = yield* ProviderHost.ProviderHost;
+      const fixture = yield* setupDriverTrialWorktree();
+      const markerPath = NodePath.join(fixture.base, "pinned-executed-marker");
+      const markerScript = `#!/bin/sh\nprintf 'executed' > "${markerPath}"\nexit 0\n`;
+      yield* fs.writeFileString(fixture.pinnedPath, markerScript);
+      yield* fs.chmod(fixture.pinnedPath, 0o755);
+      const pinnedSha256 = NodeCrypto.createHash("sha256").update(markerScript).digest("hex");
+
+      const probedCommands: Array<{
+        readonly binaryPath: string;
+        readonly args: ReadonlyArray<string>;
+      }> = [];
+      const trialLaunches: Array<{
+        readonly command: string;
+        readonly mountedBinary: string | undefined;
+      }> = [];
+      const runtime = makeStubOpenCode2Runtime(
+        (input) => {
+          if (input.trialSandbox === undefined) return;
+          let mountedBinary: string | undefined;
+          for (let index = 0; index + 2 < input.trialSandbox.argv.length; index++) {
+            if (
+              input.trialSandbox.argv[index] === "--ro-bind" &&
+              input.trialSandbox.argv[index + 2] === "/opt/opencode"
+            ) {
+              mountedBinary = input.trialSandbox.argv[index + 1];
+              break;
+            }
+          }
+          trialLaunches.push({
+            command: input.trialSandbox.command,
+            mountedBinary,
+          });
+        },
+        (input) => {
+          probedCommands.push({ binaryPath: input.binaryPath, args: input.args });
+        },
+      );
+
+      let currentConfig: Record<string, unknown> = {
+        ...admittedTrialConfig,
+        binary: { path: fixture.pinnedPath, sha256: pinnedSha256 },
+      };
+      const instance = yield* create(
+        { binaryPath: "/nonexistent/shared-opencode" },
+        makeFakeOpenCode2Http(),
+        false,
+        [
+          ...defaultEnvironment,
+          {
+            name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
+            value: "trial-credential-fixture",
+            sensitive: true,
+          },
+        ],
+      ).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          paths: { ...host.paths, baseDir: fixture.base },
+          readOpenCodeTrialConfig: Effect.sync(() => currentConfig),
+        }),
+      );
+
+      const selection = {
+        instanceId: instance.instanceId,
+        model: "opencode-go/deepseek-v4.1-flash",
+        options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+      } as const;
+      const runtimePolicy = {
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        cwd: fixture.cwd,
+        openCodeTrialWorktree: fixture.cwd,
+      };
+
+      // Opening a pinned trial session launches only Bubblewrap with a staged copy and never probes the pinned path.
+      yield* instance.orchestrationAdapter
+        .openSession({
+          threadId: ThreadId.make("trial-no-probe-valid"),
+          providerSessionId: ProviderSessionId.make("trial-no-probe-valid-session"),
+          modelSelection: selection,
+          runtimePolicy,
+        })
+        .pipe(Effect.scoped, Effect.provideService(HostProcess.HomeDirectory, home));
+
+      assert.deepStrictEqual(
+        probedCommands,
+        [],
+        "driver must never probe the configured pinned binary path",
+      );
+      assert.strictEqual(trialLaunches.length, 1);
+      assert.strictEqual(trialLaunches[0]?.command, "/usr/bin/bwrap");
+      assert.isDefined(trialLaunches[0]?.mountedBinary);
+      assert.notStrictEqual(trialLaunches[0]?.mountedBinary, fixture.pinnedPath);
+      assert.isFalse(NodeFS.existsSync(markerPath));
+
+      // A failing pinned verification also never probes or executes the pinned path.
+      currentConfig = {
+        ...admittedTrialConfig,
+        binary: { path: fixture.pinnedPath, sha256: "0".repeat(64) },
+      };
+      const refused = yield* instance.orchestrationAdapter
+        .openSession({
+          threadId: ThreadId.make("trial-no-probe-mismatch"),
+          providerSessionId: ProviderSessionId.make("trial-no-probe-mismatch-session"),
+          modelSelection: selection,
+          runtimePolicy,
+        })
+        .pipe(Effect.scoped, Effect.provideService(HostProcess.HomeDirectory, home), Effect.flip);
+      assert(refused._tag === "ProviderAdapterOpenSessionError");
+      assert(OpenCodeRuntime.isOpenCodeRuntimeError(refused.cause));
+      assert.include(refused.cause.detail, "SHA-256 does not match");
+      assert.deepStrictEqual(
+        probedCommands,
+        [],
+        "driver must never probe a mismatched pinned binary path",
+      );
+      assert.strictEqual(trialLaunches.length, 1);
+      assert.isFalse(NodeFS.existsSync(markerPath));
     }).pipe(Effect.provide(layer)),
 );
 
