@@ -1,17 +1,26 @@
 // oxlint-disable effecttsgo/node-builtin-import -- lays out fake opencode binaries with chmod and symlinks synchronously
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
+  MessageId,
+  NodeId,
   OPENCODE_TRIAL_SANDBOX_OPTION,
+  ProjectId,
+  ProviderDriverKind,
   ProviderInstanceEnvironmentVariableName,
   ProviderInstanceId,
   ProviderSessionId,
+  ProviderThreadId,
+  RunAttemptId,
+  RunId,
   type ServerProvider,
   ThreadId,
 } from "@t3tools/contracts";
@@ -53,6 +62,7 @@ import {
   replayOpenCodeServer,
 } from "./probeResponses.fixture.ts";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import { appThread } from "@t3tools/provider-testing/adapterHarness";
 
 const serverStarts: Array<string> = [];
 const reachedServer = (operation: string) =>
@@ -287,6 +297,484 @@ it.effect.each([
     }).pipe(Effect.provide(layer)),
 );
 
+const bwrapAvailableForDriverTests = (() => {
+  if (HostProcess.Platform.defaultValue() !== "linux") return false;
+  try {
+    NodeFS.accessSync("/usr/bin/bwrap", NodeFS.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+const makeFakeOpenCode2Http = () =>
+  HttpClient.make((request) => {
+    const pathname = new URL(request.url).pathname;
+    if (pathname === "/api/info") {
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(OPENCODE_2_RESPONSES["/api/info"].body, {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        ),
+      );
+    }
+    if (pathname === "/api/event") {
+      const sseStream = new ReadableStream<Uint8Array>({
+        start() {
+          // Keep each SSE connection open until cancelled when its scope closes.
+        },
+      });
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(sseStream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          }),
+        ),
+      );
+    }
+    return Effect.succeed(
+      HttpClientResponse.fromWeb(
+        request,
+        new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+  });
+
+const makeStubOpenCode2Runtime = (
+  onStart?: (
+    input: Parameters<OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]>[0],
+  ) => void,
+) =>
+  ({
+    runOpenCodeCommand: () => Effect.succeed({ stdout: "opencode v2.3.1\n", stderr: "", code: 0 }),
+    startOpenCodeServerProcess: (
+      input: Parameters<
+        OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]
+      >[0],
+    ) =>
+      Effect.gen(function* () {
+        onStart?.(input);
+        const url = "http://127.0.0.1:4096";
+        const version = input.verify ? yield* input.verify(url) : "2.3.1";
+        return {
+          url,
+          version,
+          isRunning: Effect.succeed(true),
+          exitCode: Effect.never,
+        };
+      }),
+    connectToOpenCodeServer: () => reachedServer("connect"),
+  }) as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
+
+it.effect(
+  "refuses trials on bad or partial binary config while ordinary OpenCode sessions keep working",
+  () =>
+    Effect.gen(function* () {
+      const { home } = yield* withIsolatedTrialHostEnv();
+      const host = yield* ProviderHost.ProviderHost;
+      const starts: Array<{ readonly isTrial: boolean }> = [];
+      const runtime = makeStubOpenCode2Runtime((input) => {
+        starts.push({ isTrial: input.trialSandbox !== undefined });
+      });
+      const instance = yield* create({}, makeFakeOpenCode2Http(), true, [
+        ...defaultEnvironment,
+        {
+          name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
+          value: "trial-credential-fixture",
+          sensitive: true,
+        },
+      ]).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          readOpenCodeTrialConfig: Effect.succeed({
+            ...admittedTrialConfig,
+            binary: { path: "/opt/opencode" },
+          }),
+        }),
+      );
+
+      const refusalLogs: Array<unknown> = [];
+      const logger = Logger.make(({ message }) => {
+        if (Array.isArray(message) && message[0] === "OpenCode trial admission refused.") {
+          refusalLogs.push(message[1]);
+        }
+      });
+
+      const trialError = yield* instance.orchestrationAdapter
+        .openSession({
+          threadId: ThreadId.make("trial-bad-binary"),
+          providerSessionId: ProviderSessionId.make("trial-bad-binary-session"),
+          modelSelection: {
+            instanceId: instance.instanceId,
+            model: "opencode-go/deepseek-v4.1-flash",
+            options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+          },
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+        })
+        .pipe(
+          Effect.scoped,
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+          Effect.flip,
+        );
+      assert(trialError._tag === "ProviderAdapterOpenSessionError");
+      assert(OpenCodeRuntime.isOpenCodeRuntimeError(trialError.cause));
+      assert.include(trialError.cause.detail, "Router config does not admit");
+      assert.deepStrictEqual(refusalLogs, [{ reason: "invalid-config" }]);
+      assert.deepStrictEqual(starts, []);
+
+      // Ordinary (non-trial) OpenCode session on the same driver instance succeeds unaffected.
+      yield* instance.orchestrationAdapter
+        .openSession({
+          threadId: ThreadId.make("ordinary-thread"),
+          providerSessionId: ProviderSessionId.make("ordinary-session"),
+          modelSelection: {
+            instanceId: instance.instanceId,
+            model: "opencode/big-pickle",
+          },
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+        })
+        .pipe(Effect.scoped, Effect.provideService(HostProcess.HomeDirectory, home));
+      assert.deepStrictEqual(starts, [{ isTrial: false }]);
+    }).pipe(Effect.provide(layer)),
+);
+
+const setupDriverTrialWorktree = Effect.fn("driverTest.setupDriverTrialWorktree")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const base = yield* fs.realPath(
+    yield* fs.makeTempDirectoryScoped({ prefix: "opencode-driver-trial-" }),
+  );
+  const worktreesRoot = NodePath.join(base, "worktrees");
+  const cwd = NodePath.join(worktreesRoot, "project", "current");
+  const repo = NodePath.join(base, "repo");
+  yield* fs.makeDirectory(repo, { recursive: true });
+  yield* fs.makeDirectory(NodePath.dirname(cwd), { recursive: true });
+  const gitEnv = {
+    PATH: "/usr/bin:/bin",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+  };
+  NodeChildProcess.execFileSync("/usr/bin/git", ["init", "--quiet", "--initial-branch=main"], {
+    cwd: repo,
+    env: gitEnv,
+    stdio: "pipe",
+  });
+  NodeChildProcess.execFileSync(
+    "/usr/bin/git",
+    [
+      "-c",
+      "user.name=Trial Test",
+      "-c",
+      "user.email=trial@example.invalid",
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "fixture",
+    ],
+    { cwd: repo, env: gitEnv, stdio: "pipe" },
+  );
+  NodeChildProcess.execFileSync("/usr/bin/git", ["worktree", "add", "--quiet", "--detach", cwd], {
+    cwd: repo,
+    env: gitEnv,
+    stdio: "pipe",
+  });
+  yield* fs.writeFileString(NodePath.join(cwd, "source.txt"), "hello\n");
+  const pinnedPath = NodePath.join(base, "pinned-opencode");
+  const pinnedContent = "#!/bin/sh\nexit 0\n";
+  yield* fs.writeFileString(pinnedPath, pinnedContent);
+  yield* fs.chmod(pinnedPath, 0o755);
+  const pinnedSha256 = NodeCrypto.createHash("sha256").update(pinnedContent).digest("hex");
+  return { base, cwd, pinnedPath, pinnedSha256 };
+});
+
+it.live.skipIf(!bwrapAvailableForDriverTests)(
+  "refuses a trial when pinned binary verification fails and refuses mid-session binary policy changes",
+  () =>
+    Effect.gen(function* () {
+      const { home } = yield* withIsolatedTrialHostEnv();
+      const host = yield* ProviderHost.ProviderHost;
+      const fixture = yield* setupDriverTrialWorktree();
+      const secretCredential = "super-secret-trial-go-credential-value";
+      const validBinary = { path: fixture.pinnedPath, sha256: fixture.pinnedSha256 };
+
+      let currentConfig: Record<string, unknown> = {
+        ...admittedTrialConfig,
+        binary: { path: fixture.pinnedPath, sha256: "f".repeat(64) },
+      };
+      const trialStarts: Array<string> = [];
+      const runtime = makeStubOpenCode2Runtime((input) => {
+        if (input.trialSandbox !== undefined) {
+          trialStarts.push(input.binaryPath);
+        }
+      });
+      const instance = yield* create(
+        { binaryPath: "/nonexistent/shared-opencode" },
+        makeFakeOpenCode2Http(),
+        false,
+        [
+          ...defaultEnvironment,
+          {
+            name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
+            value: secretCredential,
+            sensitive: true,
+          },
+        ],
+      ).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          paths: { ...host.paths, baseDir: fixture.base },
+          readOpenCodeTrialConfig: Effect.sync(() => currentConfig),
+        }),
+      );
+
+      const setupWarnings: Array<unknown> = [];
+      const admissionRefusals: Array<unknown> = [];
+      const logger = Logger.make(({ message, logLevel }) => {
+        if (
+          logLevel === "Warn" &&
+          Array.isArray(message) &&
+          message[0] === "OpenCode trial setup failed."
+        ) {
+          setupWarnings.push(message[1]);
+        }
+        if (Array.isArray(message) && message[0] === "OpenCode trial admission refused.") {
+          admissionRefusals.push(message[1]);
+        }
+      });
+
+      const threadId = ThreadId.make("trial-pinned-thread");
+      const selection = {
+        instanceId: instance.instanceId,
+        model: "opencode-go/deepseek-v4.1-flash",
+        options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+      } as const;
+      const runtimePolicy = {
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        cwd: fixture.cwd,
+        openCodeTrialWorktree: fixture.cwd,
+      };
+
+      // Hash mismatch refuses before server start and logs a clear reason without secrets.
+      const mismatchError = yield* instance.orchestrationAdapter
+        .openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("trial-mismatch"),
+          modelSelection: selection,
+          runtimePolicy,
+        })
+        .pipe(
+          Effect.scoped,
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+          Effect.flip,
+        );
+      assert(mismatchError._tag === "ProviderAdapterOpenSessionError");
+      assert(OpenCodeRuntime.isOpenCodeRuntimeError(mismatchError.cause));
+      assert.include(mismatchError.cause.detail, "SHA-256 does not match");
+      assert.notInclude(mismatchError.cause.detail, secretCredential);
+      assert.notInclude(JSON.stringify(setupWarnings), secretCredential);
+      assert.strictEqual(setupWarnings.length, 1);
+      assert.deepStrictEqual(trialStarts, []);
+
+      // Valid pinned binary opens the trial session, then mid-session binary changes fail checkAdmission.
+      currentConfig = { ...admittedTrialConfig, binary: validBinary };
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const session = yield* instance.orchestrationAdapter
+            .openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make("trial-mid-session"),
+              modelSelection: selection,
+              runtimePolicy,
+            })
+            .pipe(
+              Effect.provideService(HostProcess.HomeDirectory, home),
+              Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+            );
+          assert.deepStrictEqual(trialStarts, [fixture.pinnedPath]);
+
+          const now = DateTime.makeUnsafe("2026-12-22T00:00:00.000Z");
+          const makeTurnInput = (idSuffix: string, providerInstanceId: ProviderInstanceId) => ({
+            appThread: appThread({
+              threadId,
+              modelSelection: selection,
+              now,
+              projectId: ProjectId.make("project"),
+              title: "trial",
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              worktreePath: fixture.cwd,
+            }),
+            threadId,
+            providerThread: {
+              id: ProviderThreadId.make(`provider-thread-${idSuffix}`),
+              driver: ProviderDriverKind.make("opencode"),
+              providerInstanceId,
+              providerSessionId: ProviderSessionId.make(`trial-mid-session-${idSuffix}`),
+              appThreadId: threadId,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              status: "idle" as const,
+              firstRunOrdinal: null,
+              lastRunOrdinal: null,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+            runId: RunId.make(`run-${idSuffix}`),
+            runOrdinal: 1,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make(`attempt-${idSuffix}`),
+            rootNodeId: NodeId.make(`node-${idSuffix}`),
+            modelSelection: selection,
+            runtimePolicy,
+            message: {
+              messageId: MessageId.make(`msg-${idSuffix}`),
+              text: 'Lead claim: {"repo":"owner/project","paths":["source.txt"]}',
+              attachments: [],
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+            },
+          });
+          const turnInput = makeTurnInput("pinned", instance.instanceId);
+
+          for (const mutated of [
+            { ...admittedTrialConfig, binary: { ...validBinary, sha256: "0".repeat(64) } },
+            { ...admittedTrialConfig, binary: { ...validBinary, path: "/opt/other/opencode" } },
+            admittedTrialConfig,
+          ]) {
+            admissionRefusals.length = 0;
+            currentConfig = mutated;
+            const turnError = yield* session
+              .startTurn(turnInput)
+              .pipe(
+                Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+                Effect.flip,
+              );
+            assert(turnError._tag === "ProviderAdapterTurnStartError");
+            assert(OpenCodeRuntime.isOpenCodeRuntimeError(turnError.cause));
+            assert.include(
+              turnError.cause.detail,
+              "The OpenCode trial policy changed during the session.",
+            );
+            assert.deepStrictEqual(admissionRefusals, [{ reason: "policy-changed" }]);
+          }
+        }),
+      );
+
+      // Adding `binary` mid-session when the session started without one is also refused.
+      currentConfig = admittedTrialConfig;
+      const unpinnedInstance = yield* create(
+        { binaryPath: fixture.pinnedPath },
+        makeFakeOpenCode2Http(),
+        false,
+        [
+          ...defaultEnvironment,
+          {
+            name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
+            value: secretCredential,
+            sensitive: true,
+          },
+        ],
+      ).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          paths: { ...host.paths, baseDir: fixture.base },
+          readOpenCodeTrialConfig: Effect.sync(() => currentConfig),
+        }),
+      );
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const session = yield* unpinnedInstance.orchestrationAdapter
+            .openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make("trial-mid-session-unpinned"),
+              modelSelection: selection,
+              runtimePolicy,
+            })
+            .pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+          admissionRefusals.length = 0;
+          currentConfig = { ...admittedTrialConfig, binary: validBinary };
+          const now = DateTime.makeUnsafe("2026-12-22T00:00:00.000Z");
+          const turnError = yield* session
+            .startTurn({
+              appThread: appThread({
+                threadId,
+                modelSelection: selection,
+                now,
+                projectId: ProjectId.make("project"),
+                title: "trial",
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                worktreePath: fixture.cwd,
+              }),
+              threadId,
+              providerThread: {
+                id: ProviderThreadId.make("provider-thread-unpinned"),
+                driver: ProviderDriverKind.make("opencode"),
+                providerInstanceId: unpinnedInstance.instanceId,
+                providerSessionId: ProviderSessionId.make("trial-mid-session-unpinned"),
+                appThreadId: threadId,
+                ownerNodeId: null,
+                nativeThreadRef: null,
+                nativeConversationHeadRef: null,
+                status: "idle" as const,
+                firstRunOrdinal: null,
+                lastRunOrdinal: null,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+              },
+              runId: RunId.make("run-unpinned"),
+              runOrdinal: 1,
+              providerTurnOrdinal: 1,
+              attemptId: RunAttemptId.make("attempt-unpinned"),
+              rootNodeId: NodeId.make("node-unpinned"),
+              modelSelection: selection,
+              runtimePolicy,
+              message: {
+                messageId: MessageId.make("msg-unpinned"),
+                text: 'Lead claim: {"repo":"owner/project","paths":["source.txt"]}',
+                attachments: [],
+                createdBy: "user" as const,
+                creationSource: "web" as const,
+              },
+            })
+            .pipe(
+              Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+              Effect.flip,
+            );
+          assert(turnError._tag === "ProviderAdapterTurnStartError");
+          assert(OpenCodeRuntime.isOpenCodeRuntimeError(turnError.cause));
+          assert.include(
+            turnError.cause.detail,
+            "The OpenCode trial policy changed during the session.",
+          );
+          assert.deepStrictEqual(admissionRefusals, [{ reason: "policy-changed" }]);
+        }),
+      );
+    }).pipe(Effect.provide(layer)),
+);
+
 const layer = Layer.mergeAll(
   IdAllocator.layer,
   McpProviderSessions.layer,
@@ -306,7 +794,7 @@ const layer = Layer.mergeAll(
       Effect.provideService(HttpClient.HttpClient, noHttp),
     ),
   ),
-).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer)));
 
 const defaultEnvironment: Parameters<typeof OpenCodeDriver.create>[0]["environment"] = [
   {
@@ -1760,7 +2248,7 @@ const resolveUpdate = (generation: "v1" | "v2", binaryPath: string) =>
       ChildProcessSpawner.ChildProcessSpawner,
       ChildProcessSpawner.make(() => Effect.die("resolving an update must not spawn")),
     ),
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Effect.provide(Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer)),
   );
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
@@ -1842,7 +2330,7 @@ const layerUpdate = Layer.mergeAll(
     ProviderEventLoggers.NoOpProviderEventLoggers,
   ),
   Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, changingRuntime),
-).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer)));
 
 const openCode1Provider = (id: string, models: ReadonlyArray<string>) => ({
   id,

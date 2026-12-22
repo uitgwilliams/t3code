@@ -38,6 +38,23 @@ const advanced = [
   "advisory-review",
   "result-verification",
 ];
+const isNormalizedAbsolutePath = (value: string): boolean =>
+  value.startsWith("/") &&
+  !value.endsWith("/") &&
+  value.trim() === value &&
+  !/\p{Cc}/u.test(value) &&
+  value
+    .slice(1)
+    .split("/")
+    .every((part) => part !== "" && part !== "." && part !== "..");
+
+const OpenCodeTrialBinary = Schema.Struct({
+  path: Schema.String.check(Schema.makeFilter(isNormalizedAbsolutePath)),
+  sha256: Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/)),
+});
+
+export type OpenCodeTrialBinary = typeof OpenCodeTrialBinary.Type;
+
 const OpenCodeTrialConfig = Schema.Struct({
   schema: Schema.Literal(1),
   enabled: Schema.Boolean,
@@ -58,6 +75,7 @@ const OpenCodeTrialConfig = Schema.Struct({
     }),
   ),
   extraProtectedPathGlobs: Schema.Array(Schema.String),
+  binary: Schema.optionalKey(OpenCodeTrialBinary),
   arms: Schema.Struct({
     flash: Schema.optionalKey(
       trialArm("opencode-go/deepseek-v4.1-flash", [

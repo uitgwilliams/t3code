@@ -1,4 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Drives the real OpenCode binary inside Bubblewrap against a local fake model upstream.
+// Launches Bubblewrap directly rather than through `startOpenCodeServerProcess` so the
+// test can inject a local fake Go upstream without adding a test hook to production launch code.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";

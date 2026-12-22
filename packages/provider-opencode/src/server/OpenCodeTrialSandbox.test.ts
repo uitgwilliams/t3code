@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Drives the actual Linux mount profile with a mock OpenCode binary.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeDgram from "node:dgram";
 import * as NodeFS from "node:fs";
 import * as NodeHttp from "node:http";
@@ -7,7 +8,7 @@ import * as NodeNet from "node:net";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -433,7 +434,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
       Effect.provide(
         OpenCodeRuntime.layer.pipe(
           Layer.provide(OpenCodeServerLedger.layerTest),
-          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer)),
         ),
       ),
     ),
@@ -1333,5 +1334,270 @@ it.effect.skipIf(skipWithoutBwrap)(
         Effect.flip,
       );
       assert.include(refused.message, "exclude protected repositories");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+const sha256Hex = (content: string | Uint8Array): string =>
+  NodeCrypto.createHash("sha256").update(content).digest("hex");
+
+const mountedBinarySourceFromArgv = (argv: ReadonlyArray<string>): string | undefined => {
+  for (let index = 0; index + 2 < argv.length; index++) {
+    if (argv[index] === "--ro-bind" && argv[index + 2] === "/opt/opencode") {
+      return argv[index + 1];
+    }
+  }
+  return undefined;
+};
+
+const listStagedBinaryDirs = (cwd: string): ReadonlyArray<string> =>
+  NodeFS.readdirSync(NodePath.dirname(cwd)).filter((name) =>
+    name.startsWith(".opencode-trial-bin-"),
+  );
+
+it.live.skipIf(skipWithoutBwrap)(
+  "uses only the pinned binary without fallback, disables autoupdate, prevents writes, and cleans up the staged copy",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const pinnedDir = NodePath.dirname(fixture.binaryPath);
+      const pinnedPath = NodePath.join(pinnedDir, "pinned-opencode");
+      const script = [
+        "#!/bin/sh",
+        'case "$1" in',
+        "  id) printf 'pinned-ok' ;;",
+        '  env) printf \'%s\\n%s\' "$OPENCODE_DISABLE_AUTOUPDATE" "$OPENCODE_CONFIG_CONTENT" ;;',
+        "  write-self) printf 'tampered' > /opt/opencode ;;",
+        "  chmod-self) chmod 0777 /opt/opencode ;;",
+        "  rm-self) rm /opt/opencode ;;",
+        "esac",
+        "",
+      ].join("\n");
+      yield* fs.writeFileString(pinnedPath, script);
+      yield* fs.chmod(pinnedPath, 0o755);
+      const pinnedBinary = { path: pinnedPath, sha256: sha256Hex(script) };
+
+      const modes = skipWithoutRwSandbox
+        ? (["opencode-trial-ro"] as const)
+        : (["opencode-trial-ro", "opencode-trial-rw-sandbox"] as const);
+      for (const mode of modes) {
+        let stagedCopyPath = "";
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const trial = yield* Sandbox.prepare({
+              ...fixture,
+              mode,
+              binaryPath: "/nonexistent/shared-opencode",
+              pinnedBinary,
+            });
+            stagedCopyPath = mountedBinarySourceFromArgv(trial.argv) ?? "";
+            assert.isNotEmpty(stagedCopyPath);
+            assert.notStrictEqual(stagedCopyPath, pinnedPath);
+            assert.isTrue(NodeFS.existsSync(stagedCopyPath));
+            assert.strictEqual(NodeFS.statSync(stagedCopyPath).mode & 0o777, 0o500);
+
+            const idResult = runSandbox(trial, fixture.environment, "id");
+            assert.strictEqual(idResult.status, 0, idResult.stderr);
+            assert.strictEqual(idResult.stdout, "pinned-ok");
+
+            const envResult = runSandbox(trial, fixture.environment, "env");
+            assert.strictEqual(envResult.status, 0, envResult.stderr);
+            const [disableAutoUpdate, configJson] = envResult.stdout.split("\n");
+            assert.strictEqual(disableAutoUpdate, "1");
+            assert.strictEqual(
+              (JSON.parse(configJson ?? "{}") as { update?: unknown }).update,
+              "disable",
+            );
+
+            for (const mutation of ["write-self", "chmod-self", "rm-self"]) {
+              const attempt = runSandbox(trial, fixture.environment, mutation);
+              assert.notStrictEqual(
+                attempt.status,
+                0,
+                `${mode} allowed ${mutation} on /opt/opencode`,
+              );
+            }
+            assert.strictEqual(NodeFS.readFileSync(stagedCopyPath, "utf8"), script);
+            assert.strictEqual(NodeFS.readFileSync(pinnedPath, "utf8"), script);
+          }),
+        );
+        assert.isFalse(NodeFS.existsSync(stagedCopyPath));
+        assert.isFalse(NodeFS.existsSync(NodePath.dirname(stagedCopyPath)));
+        assert.deepStrictEqual(listStagedBinaryDirs(fixture.cwd), []);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutBwrap)(
+  "refuses pinned binary hash mismatch, missing, unreadable, non-regular, and node_modules paths without fallback or leaked copies",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const base = NodePath.dirname(fixture.binaryPath);
+      const validContent = "#!/bin/sh\nprintf 'pinned'\n";
+      const validSha = sha256Hex(validContent);
+
+      // Hash mismatch
+      const mismatchedPath = NodePath.join(base, "mismatched-opencode");
+      yield* fs.writeFileString(mismatchedPath, validContent);
+      const mismatchErr = yield* Sandbox.prepare({
+        ...fixture,
+        mode: "opencode-trial-ro",
+        pinnedBinary: { path: mismatchedPath, sha256: "0".repeat(64) },
+      }).pipe(Effect.flip);
+      assert.include(mismatchErr.detail, "SHA-256 does not match");
+      assert.deepStrictEqual(listStagedBinaryDirs(fixture.cwd), []);
+
+      // Missing file
+      const missingErr = yield* Sandbox.prepare({
+        ...fixture,
+        mode: "opencode-trial-ro",
+        pinnedBinary: { path: NodePath.join(base, "does-not-exist"), sha256: validSha },
+      }).pipe(Effect.flip);
+      assert.include(missingErr.detail, "ENOENT");
+      assert.deepStrictEqual(listStagedBinaryDirs(fixture.cwd), []);
+
+      // Unreadable file (skip when running as uid 0, which bypasses DAC read bits)
+      if (process.getuid?.() !== 0) {
+        const unreadablePath = NodePath.join(base, "unreadable-opencode");
+        yield* fs.writeFileString(unreadablePath, validContent);
+        yield* fs.chmod(unreadablePath, 0o000);
+        try {
+          const unreadableErr = yield* Sandbox.prepare({
+            ...fixture,
+            mode: "opencode-trial-ro",
+            pinnedBinary: { path: unreadablePath, sha256: validSha },
+          }).pipe(Effect.flip);
+          assert.include(unreadableErr.detail, "EACCES");
+          assert.deepStrictEqual(listStagedBinaryDirs(fixture.cwd), []);
+        } finally {
+          yield* fs.chmod(unreadablePath, 0o600);
+        }
+      }
+
+      // Non-regular files: directory and FIFO
+      const dirPath = NodePath.join(base, "dir-not-binary");
+      yield* fs.makeDirectory(dirPath);
+      const dirErr = yield* Sandbox.prepare({
+        ...fixture,
+        mode: "opencode-trial-ro",
+        pinnedBinary: { path: dirPath, sha256: validSha },
+      }).pipe(Effect.flip);
+      assert.include(dirErr.detail, "regular file");
+
+      const fifoPath = NodePath.join(base, "fifo-not-binary");
+      NodeChildProcess.execFileSync("/usr/bin/mkfifo", [fifoPath]);
+      const fifoErr = yield* Sandbox.prepare({
+        ...fixture,
+        mode: "opencode-trial-ro",
+        pinnedBinary: { path: fifoPath, sha256: validSha },
+      }).pipe(Effect.flip);
+      assert.include(fifoErr.detail, "regular file");
+
+      // Direct node_modules path
+      const nmBinary = NodePath.join(base, "node_modules", "@opencode", "cli", "bin", "opencode");
+      yield* fs.makeDirectory(NodePath.dirname(nmBinary), { recursive: true });
+      yield* fs.writeFileString(nmBinary, validContent);
+      const directNmErr = yield* Sandbox.prepare({
+        ...fixture,
+        mode: "opencode-trial-ro",
+        pinnedBinary: { path: nmBinary, sha256: validSha },
+      }).pipe(Effect.flip);
+      assert.include(directNmErr.detail, "node_modules");
+
+      // Symlink outside node_modules resolving into node_modules
+      const linkToNm = NodePath.join(base, "symlink-to-nm-opencode");
+      yield* fs.symlink(nmBinary, linkToNm);
+      const linkNmErr = yield* Sandbox.prepare({
+        ...fixture,
+        mode: "opencode-trial-ro",
+        pinnedBinary: { path: linkToNm, sha256: validSha },
+      }).pipe(Effect.flip);
+      assert.include(linkNmErr.detail, "node_modules");
+
+      // Downstream worktree failure also cleans up staged binary immediately before outer scope ends
+      const goodPinned = NodePath.join(base, "good-pinned");
+      yield* fs.writeFileString(goodPinned, validContent);
+      const worktreeNmFile = NodePath.join(fixture.cwd, "node_modules", "pkg", "index.js");
+      yield* fs.makeDirectory(NodePath.dirname(worktreeNmFile), { recursive: true });
+      yield* fs.writeFileString(worktreeNmFile, "export {};\n");
+      if (!skipWithoutRwSandbox) {
+        const downstreamErr = yield* Sandbox.prepare({
+          ...fixture,
+          mode: "opencode-trial-rw-sandbox",
+          pinnedBinary: { path: goodPinned, sha256: validSha },
+        }).pipe(Effect.flip);
+        assert.include(downstreamErr.detail, "node_modules");
+        assert.deepStrictEqual(listStagedBinaryDirs(fixture.cwd), []);
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutBwrap)(
+  "executes the verified bytes even after rename-over or in-place overwrite between prepare and run",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const base = NodePath.dirname(fixture.binaryPath);
+      const pinnedPath = NodePath.join(base, "swappable-opencode");
+      const verifiedScript = "#!/bin/sh\nprintf 'verified-v1'\n";
+      const swappedRenameScript = "#!/bin/sh\nprintf 'swapped-rename-v2'\n";
+      const swappedInPlaceScript = "#!/bin/sh\nprintf 'swapped-inplace-v2'\n";
+      const verifiedSha = sha256Hex(verifiedScript);
+
+      // Case 1: atomic rename-over after prepare and before Bubblewrap runs
+      yield* fs.writeFileString(pinnedPath, verifiedScript);
+      yield* fs.chmod(pinnedPath, 0o755);
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const trial = yield* Sandbox.prepare({
+            ...fixture,
+            mode: "opencode-trial-ro",
+            binaryPath: "/nonexistent/shared-opencode",
+            pinnedBinary: { path: pinnedPath, sha256: verifiedSha },
+          });
+          const replacement = NodePath.join(base, "replacement-opencode");
+          yield* fs.writeFileString(replacement, swappedRenameScript);
+          yield* fs.chmod(replacement, 0o755);
+          NodeFS.renameSync(replacement, pinnedPath);
+
+          const result = runSandbox(trial, fixture.environment);
+          assert.strictEqual(result.status, 0, result.stderr);
+          assert.strictEqual(result.stdout, "verified-v1");
+        }),
+      );
+      assert.deepStrictEqual(listStagedBinaryDirs(fixture.cwd), []);
+
+      // Case 2: in-place overwrite of the exact same inode after prepare and before Bubblewrap runs
+      yield* fs.writeFileString(pinnedPath, verifiedScript);
+      yield* fs.chmod(pinnedPath, 0o755);
+      const originalInode = NodeFS.statSync(pinnedPath, { bigint: true }).ino;
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const trial = yield* Sandbox.prepare({
+            ...fixture,
+            mode: "opencode-trial-ro",
+            binaryPath: "/nonexistent/shared-opencode",
+            pinnedBinary: { path: pinnedPath, sha256: verifiedSha },
+          });
+          const fd = NodeFS.openSync(
+            pinnedPath,
+            NodeFS.constants.O_WRONLY | NodeFS.constants.O_TRUNC,
+          );
+          try {
+            NodeFS.writeSync(fd, swappedInPlaceScript);
+          } finally {
+            NodeFS.closeSync(fd);
+          }
+          assert.strictEqual(NodeFS.statSync(pinnedPath, { bigint: true }).ino, originalInode);
+
+          const result = runSandbox(trial, fixture.environment);
+          assert.strictEqual(result.status, 0, result.stderr);
+          assert.strictEqual(result.stdout, "verified-v1");
+        }),
+      );
+      assert.deepStrictEqual(listStagedBinaryDirs(fixture.cwd), []);
     }).pipe(Effect.provide(NodeServices.layer)),
 );

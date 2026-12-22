@@ -505,6 +505,7 @@ export const OpenCodeDriver: ProviderDriver<
           ownedWorktree: policy.openCodeTrialWorktree,
           worktreesRoot: pathService.join(host.paths.baseDir, "worktrees"),
           binaryPath: effectiveConfig.binaryPath,
+          ...(config.binary === undefined ? {} : { pinnedBinary: config.binary }),
           model,
           environment: processEnv,
           extraProtectedPathGlobs: config.extraProtectedPathGlobs,
@@ -520,7 +521,7 @@ export const OpenCodeDriver: ProviderDriver<
           ),
         );
         const server = yield* OpenCode2Server.make({
-          binaryPath: effectiveConfig.binaryPath,
+          binaryPath: config.binary?.path ?? effectiveConfig.binaryPath,
           serverUrl: "",
           serverPassword: "",
           directory: sandbox.cwd,
@@ -537,12 +538,22 @@ export const OpenCodeDriver: ProviderDriver<
               JSON.stringify(current.enrolledProjects) ===
                 JSON.stringify(config.enrolledProjects) &&
               JSON.stringify(current.extraProtectedPathGlobs) ===
-                JSON.stringify(config.extraProtectedPathGlobs)
+                JSON.stringify(config.extraProtectedPathGlobs) &&
+              current.binary?.path === config.binary?.path &&
+              current.binary?.sha256 === config.binary?.sha256
                 ? Effect.void
-                : new OpenCodeRuntime.OpenCodeRuntimeError({
-                    operation: "trialSandbox",
-                    detail: "The OpenCode trial policy changed during the session.",
-                  }),
+                : Effect.logWarning("OpenCode trial admission refused.", {
+                    reason: "policy-changed",
+                  }).pipe(
+                    Effect.andThen(
+                      Effect.fail(
+                        new OpenCodeRuntime.OpenCodeRuntimeError({
+                          operation: "trialSandbox",
+                          detail: "The OpenCode trial policy changed during the session.",
+                        }),
+                      ),
+                    ),
+                  ),
             ),
           ),
           enrolledProjects: config.enrolledProjects,

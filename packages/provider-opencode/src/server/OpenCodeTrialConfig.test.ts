@@ -106,3 +106,54 @@ it.each([
   assert.deepStrictEqual(checkTrialConfig(configured, flash), Result.fail("invalid-config"));
   assert.deepStrictEqual(checkTrialConfig(configured, model), Result.fail("invalid-config"));
 });
+
+it("validates optional binary pinning and keeps absent binary behavior unchanged", () => {
+  const validSha256 = "0123456789abcdef".repeat(4);
+  const validBinary = { path: "/opt/opencode/bin/opencode", sha256: validSha256 };
+
+  assert.strictEqual(Result.getOrThrow(checkTrialConfig(config, flash)).binary, undefined);
+  assert.deepStrictEqual(
+    Result.getOrThrow(checkTrialConfig({ ...config, binary: validBinary }, flash)).binary,
+    validBinary,
+  );
+
+  for (const invalidBinary of [
+    null,
+    undefined,
+    {},
+    { path: validBinary.path },
+    { sha256: validSha256 },
+    { ...validBinary, extra: true },
+    // Bad paths (empty, root, relative, trailing slash, unnormalized, control chars, whitespace)
+    { path: "", sha256: validSha256 },
+    { path: "/", sha256: validSha256 },
+    { path: "opencode", sha256: validSha256 },
+    { path: "./opencode", sha256: validSha256 },
+    { path: "../opencode", sha256: validSha256 },
+    { path: "~/bin/opencode", sha256: validSha256 },
+    { path: "/opt/opencode/", sha256: validSha256 },
+    { path: "//opt/opencode", sha256: validSha256 },
+    { path: "/opt//opencode", sha256: validSha256 },
+    { path: "/opt/./opencode", sha256: validSha256 },
+    { path: "/opt/../opencode", sha256: validSha256 },
+    { path: "/opt/opencode/.", sha256: validSha256 },
+    { path: "/opt/opencode/..", sha256: validSha256 },
+    { path: "/opt/opencode\0", sha256: validSha256 },
+    { path: "/opt/opencode\n", sha256: validSha256 },
+    { path: " /opt/opencode", sha256: validSha256 },
+    { path: "/opt/opencode ", sha256: validSha256 },
+    // Bad hashes (empty, wrong length, uppercase, non-hex, prefixed)
+    { path: validBinary.path, sha256: "" },
+    { path: validBinary.path, sha256: "a".repeat(63) },
+    { path: validBinary.path, sha256: "a".repeat(65) },
+    { path: validBinary.path, sha256: "A".repeat(64) },
+    { path: validBinary.path, sha256: `${"a".repeat(63)}g` },
+    { path: validBinary.path, sha256: `sha256:${validSha256}` },
+  ]) {
+    assert.deepStrictEqual(
+      checkTrialConfig({ ...config, binary: invalidBinary }, flash),
+      Result.fail("invalid-config"),
+      `Expected invalid-config for binary=${JSON.stringify(invalidBinary)}`,
+    );
+  }
+});

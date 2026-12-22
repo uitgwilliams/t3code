@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Validate the Linux mount sources and the linked worktree before assembling Bubblewrap arguments.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -15,6 +16,7 @@ import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import type { OpenCodeTrialBinary } from "./OpenCodeTrialConfig.ts";
 import {
   trialGoBaseUrl,
   trialNetworkBootstrap,
@@ -32,6 +34,9 @@ const BWRAP = "/usr/bin/bwrap";
 const SANDBOX_HOME = "/trial-home";
 const SANDBOX_BINARY = "/opt/opencode";
 const LAUNCH_FILE = `${SANDBOX_HOME}/.launch`;
+const PINNED_BINARY_COPY_CHUNK_BYTES = 1024 * 1024;
+const PINNED_BINARY_OPEN_FLAGS =
+  NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
 const isTrialMode = Schema.is(OpenCodeTrialSandboxMode);
 
 const bootstrap = [
@@ -240,6 +245,74 @@ class TrialSandboxError extends Schema.TaggedError<TrialSandboxError>()(
 }
 
 const inside = (root: string, candidate: string) => candidate.startsWith(`${root}/`);
+const isInsideNodeModules = (filePath: string) => filePath.split("/").includes("node_modules");
+
+async function writeAll(handle: NodeFSP.FileHandle, chunk: Uint8Array): Promise<void> {
+  let offset = 0;
+  while (offset < chunk.byteLength) {
+    const { bytesWritten } = await handle.write(chunk, offset, chunk.byteLength - offset);
+    if (bytesWritten <= 0) {
+      throw new Error("Short write while staging the pinned OpenCode binary.");
+    }
+    offset += bytesWritten;
+  }
+}
+
+// Hash while copying into a private per-launch file so neither rename-over nor in-place
+// writes to the configured path can alter the bytes Bubblewrap mounts and executes.
+async function stagePinnedBinary(
+  pinned: OpenCodeTrialBinary,
+  stagingParent: string,
+): Promise<{ readonly directory: string; readonly path: string }> {
+  if (isInsideNodeModules(pinned.path)) {
+    throw new Error("The pinned OpenCode binary must not be inside node_modules.");
+  }
+  const resolved = await NodeFSP.realpath(pinned.path);
+  if (isInsideNodeModules(resolved)) {
+    throw new Error("The pinned OpenCode binary must not resolve inside node_modules.");
+  }
+  await using source = await NodeFSP.open(resolved, PINNED_BINARY_OPEN_FLAGS);
+  const openedPath = await NodeFSP.realpath(`/proc/self/fd/${source.fd}`);
+  if (isInsideNodeModules(openedPath)) {
+    throw new Error("The pinned OpenCode binary must not resolve inside node_modules.");
+  }
+  const info = await source.stat({ bigint: true });
+  if (!info.isFile()) {
+    throw new Error("The pinned OpenCode binary must be a regular file.");
+  }
+
+  const directory = await NodeFSP.mkdtemp(NodePath.join(stagingParent, ".opencode-trial-bin-"));
+  const stagedPath = NodePath.join(directory, "opencode");
+  try {
+    {
+      await using destination = await NodeFSP.open(
+        stagedPath,
+        NodeFS.constants.O_WRONLY |
+          NodeFS.constants.O_CREAT |
+          NodeFS.constants.O_EXCL |
+          NodeFS.constants.O_NOFOLLOW,
+        0o600,
+      );
+      const hash = NodeCrypto.createHash("sha256");
+      const buffer = Buffer.allocUnsafe(PINNED_BINARY_COPY_CHUNK_BYTES);
+      for (;;) {
+        const { bytesRead } = await source.read(buffer, 0, buffer.length);
+        if (bytesRead === 0) break;
+        const chunk = buffer.subarray(0, bytesRead);
+        hash.update(chunk);
+        await writeAll(destination, chunk);
+      }
+      if (hash.digest("hex") !== pinned.sha256) {
+        throw new Error("The pinned OpenCode binary SHA-256 does not match the configured hash.");
+      }
+      await destination.chmod(0o500);
+    }
+    return { directory, path: stagedPath };
+  } catch (cause) {
+    await NodeFSP.rm(directory, { recursive: true, force: true }).catch(() => undefined);
+    throw cause;
+  }
+}
 
 async function rejectNestedMounts(cwd: string): Promise<void> {
   const mountInfo = await NodeFSP.readFile("/proc/self/mountinfo", "utf8");
@@ -349,6 +422,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
   readonly ownedWorktree: string | undefined;
   readonly worktreesRoot: string;
   readonly binaryPath: string;
+  readonly pinnedBinary?: OpenCodeTrialBinary;
   readonly model: string;
   readonly environment: NodeJS.ProcessEnv;
   readonly extraProtectedPathGlobs: ReadonlyArray<string>;
@@ -363,14 +437,15 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
       detail: "OpenCode trials require the delegate task's own worktree.",
     });
   }
-  const executable = yield* resolveCommandPath(input.binaryPath, { env: input.environment });
+  const executable =
+    input.pinnedBinary === undefined
+      ? yield* resolveCommandPath(input.binaryPath, { env: input.environment })
+      : null;
   const cwd = input.cwd;
-  const binary = yield* Effect.tryPromise({
+  const unpinnedBinary = yield* Effect.tryPromise({
     try: async () => {
       await NodeFSP.access(BWRAP, NodeFS.constants.X_OK);
       await NodeFSP.access(trialNetworkPython, NodeFS.constants.X_OK);
-      if (executable === null) throw new Error("The OpenCode executable could not be resolved.");
-      const binary = await NodeFSP.realpath(executable);
       const root = await NodeFSP.realpath(input.worktreesRoot);
       const realCwd = await NodeFSP.realpath(cwd);
       const top = `/${realCwd.split("/")[1]}`;
@@ -404,18 +479,50 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
       }
       await checkRepository(cwd);
       await rejectNestedMounts(cwd);
-      return binary;
+      if (input.pinnedBinary !== undefined) return undefined;
+      if (executable === null) throw new Error("The OpenCode executable could not be resolved.");
+      return await NodeFSP.realpath(executable);
     },
     catch: (cause) =>
       new TrialSandboxError({
         detail: trialSetupErrorDetail(cause, "Could not prepare the OpenCode trial sandbox"),
       }),
   });
+  const stagedBinary =
+    input.pinnedBinary === undefined
+      ? undefined
+      : yield* Effect.acquireRelease(
+          Effect.tryPromise({
+            try: () => stagePinnedBinary(input.pinnedBinary!, NodePath.dirname(cwd)),
+            catch: (cause) =>
+              new TrialSandboxError({
+                detail: trialSetupErrorDetail(
+                  cause,
+                  "Could not prepare the pinned OpenCode binary",
+                ),
+              }),
+          }),
+          (staged) =>
+            Effect.promise(() =>
+              NodeFSP.rm(staged.directory, { recursive: true, force: true }).catch(() => undefined),
+            ),
+        );
+  const binary = stagedBinary?.path ?? unpinnedBinary!;
   const workspace = yield* prepareWorktree({
     cwd,
     protectedPath: (path) => protectedPath(path, input.extraProtectedPathGlobs),
     writable: input.mode === "opencode-trial-rw-sandbox",
-  });
+  }).pipe(
+    Effect.onError(() =>
+      stagedBinary === undefined
+        ? Effect.void
+        : Effect.promise(() =>
+            NodeFSP.rm(stagedBinary.directory, { recursive: true, force: true }).catch(
+              () => undefined,
+            ),
+          ),
+    ),
+  );
   return {
     mode: input.mode,
     cwd,
@@ -496,6 +603,7 @@ function trialEnvironment(model: string): Record<string, string> {
       instructions: [],
       plugin: [],
       mcp: {},
+      update: "disable",
       enabled_providers: ["opencode-go"],
       providers: {
         "opencode-go": {
