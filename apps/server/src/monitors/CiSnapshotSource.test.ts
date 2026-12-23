@@ -216,10 +216,10 @@ describe("CiSnapshotSource", () => {
             apiRequestsTotal: 42,
             limits: null,
             history: null,
-            pools: null,
-            jobs: null,
+            pools: { linux: null, win: null, g3: null, bair: { items: [], total: 0 } },
+            jobs: { items: [], total: 0 },
             recent: null,
-            droppedRows: null,
+            droppedRows: 0,
           },
         });
         const serialized = JSON.stringify(state);
@@ -282,6 +282,33 @@ describe("CiSnapshotSource", () => {
         yield* TestClock.adjust("2 seconds");
         const aged = yield* Queue.take(viewer.events);
         expect(aged).toMatchObject({ state: "stale", staleCause: "age" });
+
+        // Host slot_holds turns stale when its own updated_at ages past 180 s while snapshot stays ok.
+        yield* Effect.promise(() =>
+          writeAtomic(
+            file,
+            validPayload({
+              updated_at: 1271,
+              poll_failed: false,
+              pools: {
+                bair: [
+                  {
+                    host: "host-a",
+                    slot_holds: { version: 1, updated_at: 1092, holds: [{ code: "cooldown" }] },
+                  },
+                ],
+              },
+            }),
+          ),
+        );
+        yield* TestClock.adjust("30 seconds");
+        const freshHold = yield* Queue.take(viewer.events);
+        expect(freshHold.state).toBe("ok");
+        expect(freshHold.snapshot?.pools?.bair?.items[0]?.slotHolds.status).toBe("reported");
+        yield* TestClock.adjust("2 seconds");
+        const staleHold = yield* Queue.take(viewer.events);
+        expect(staleHold.state).toBe("ok");
+        expect(staleHold.snapshot?.pools?.bair?.items[0]?.slotHolds.status).toBe("stale");
       }).pipe(Effect.provide(envLayer(file)));
     }).pipe(Effect.provide(NodeServices.layer)),
   );

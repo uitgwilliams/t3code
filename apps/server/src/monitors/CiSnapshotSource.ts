@@ -15,14 +15,13 @@ import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
-import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { DirectoryWatchBackend } from "../watchDirectoryReplacements.ts";
+import { parseCiSnapshot } from "./ciSnapshotParser.ts";
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const CHUNK_BYTES = 64 * 1024;
@@ -88,63 +87,33 @@ export const CiSnapshotReader = Context.Reference<(filePath: string) => Promise<
   { defaultValue: () => (filePath) => readBoundedSnapshotFile(filePath) },
 );
 
-const decodeVersion = Schema.decodeUnknownOption(Schema.Struct({ version: Schema.Int }));
-const decodeHeader = Schema.decodeUnknownOption(
-  Schema.Struct({
-    updated_at: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)),
-    poll_failed: Schema.optionalKey(Schema.Unknown),
-    errors: Schema.optionalKey(Schema.Unknown),
-    api_requests: Schema.optionalKey(Schema.Unknown),
-  }),
-);
+const isStaleTs = (tsMs: number, nowMs: number) =>
+  tsMs - nowMs > STALE_FUTURE_MS || nowMs - tsMs > STALE_AGE_MS;
 
-function parseCiSnapshotHeader(bytes: Uint8Array) {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-  } catch {
-    return { kind: "parse_error" } as const;
-  }
-  const ver = decodeVersion(raw);
-  if (Option.isNone(ver)) return { kind: "parse_error" } as const;
-  if (ver.value.version !== MONITORS_CI_EXPECTED_VERSION) {
-    return { kind: "unsupported_version", received: ver.value.version } as const;
-  }
-  const hdr = decodeHeader(raw);
-  if (Option.isNone(hdr)) return { kind: "parse_error" } as const;
-  const apiRaw = hdr.value.api_requests;
-  let apiRequestsTotal: number | null = null;
-  if (typeof apiRaw === "object" && apiRaw !== null && !Array.isArray(apiRaw)) {
-    const entries = Object.values(apiRaw);
-    apiRequestsTotal = entries.every(
-      (v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0,
-    )
-      ? entries.reduce((a, b) => a + b, 0)
-      : null;
-  }
-  return {
-    kind: "ok",
-    snapshot: {
-      version: MONITORS_CI_EXPECTED_VERSION,
-      updatedAtMs: Math.round(hdr.value.updated_at * 1000),
-      pollFailed: typeof hdr.value.poll_failed === "boolean" ? hdr.value.poll_failed : null,
-      errorCount: Array.isArray(hdr.value.errors) ? hdr.value.errors.length : null,
-      apiRequestsTotal,
-      limits: null,
-      history: null,
-      pools: null,
-      jobs: null,
-      recent: null,
-      droppedRows: null,
-    } satisfies MonitorsCiSnapshot,
-  } as const;
-}
+const isActiveHold = (status: string, updatedAtMs: number | null): updatedAtMs is number =>
+  (status === "reported" || status === "no_reason") && updatedAtMs !== null;
 
 const evaluateFreshness = (
   snapshot: MonitorsCiSnapshot,
   nowMs: number,
   lastGoodAtMs: number,
 ): MonitorsCiState => {
+  const bair = snapshot.pools?.bair;
+  const pools =
+    snapshot.pools && bair
+      ? {
+          ...snapshot.pools,
+          bair: {
+            ...bair,
+            items: bair.items.map((h) =>
+              isActiveHold(h.slotHolds.status, h.slotHolds.updatedAtMs) &&
+              isStaleTs(h.slotHolds.updatedAtMs, nowMs)
+                ? { ...h, slotHolds: { ...h.slotHolds, status: "stale" as const } }
+                : h,
+            ),
+          },
+        }
+      : snapshot.pools;
   const staleCause =
     snapshot.updatedAtMs - nowMs > STALE_FUTURE_MS
       ? ("future" as const)
@@ -153,19 +122,26 @@ const evaluateFreshness = (
         : snapshot.pollFailed === true
           ? ("poll_failed" as const)
           : null;
-  return emptyState(staleCause === null ? "ok" : "stale", { staleCause, snapshot, lastGoodAtMs });
+  return emptyState(staleCause === null ? "ok" : "stale", {
+    staleCause,
+    snapshot: pools === snapshot.pools ? snapshot : { ...snapshot, pools },
+    lastGoodAtMs,
+  });
 };
 
 const nextCheckDelayMs = (snapshot: MonitorsCiSnapshot | null, nowMs: number) => {
   if (snapshot === null) return FALLBACK_MS;
-  const ts = snapshot.updatedAtMs;
-  const until =
-    ts - nowMs > STALE_FUTURE_MS
-      ? ts - STALE_FUTURE_MS - nowMs + 1
-      : nowMs - ts <= STALE_AGE_MS
-        ? ts + STALE_AGE_MS - nowMs + 1
-        : FALLBACK_MS;
-  return Math.max(100, Math.min(FALLBACK_MS, until));
+  let wait = FALLBACK_MS;
+  const consider = (ts: number) => {
+    if (ts - nowMs > STALE_FUTURE_MS) wait = Math.min(wait, ts - STALE_FUTURE_MS - nowMs + 1);
+    else if (nowMs - ts <= STALE_AGE_MS) wait = Math.min(wait, ts + STALE_AGE_MS - nowMs + 1);
+  };
+  consider(snapshot.updatedAtMs);
+  for (const h of snapshot.pools?.bair?.items ?? []) {
+    if (isActiveHold(h.slotHolds.status, h.slotHolds.updatedAtMs))
+      consider(h.slotHolds.updatedAtMs);
+  }
+  return Math.max(100, Math.min(FALLBACK_MS, wait));
 };
 
 export class CiSnapshotSource extends Context.Service<
@@ -225,7 +201,7 @@ const make = Effect.gen(function* () {
       }
       return;
     }
-    const parsed = parseCiSnapshotHeader(result.bytes);
+    const parsed = parseCiSnapshot(result.bytes);
     lastRaw = result.bytes;
     lastParseOk = parsed.kind === "ok";
     if (parsed.kind === "ok") {
