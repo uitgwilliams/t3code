@@ -54,6 +54,7 @@ const SIDE_CHAT_OWN_COMMANDS: ReadonlySet<KeybindingCommand> = new Set([
   "thread.previousTurn",
   "thread.nextTurn",
 ]);
+const MONITORS_DOCK = "[data-monitors-inline], [data-monitors-overlay]";
 // The narrow right panel renders as a sheet-popup, so it must not block closing itself.
 const OPEN_LAYER = `:is(${TYPE_TO_FOCUS_FLOATING_LAYER_SELECTOR}):not([data-slot="sheet-popup"])`;
 
@@ -265,6 +266,15 @@ export function useChatShortcuts(input: ChatShortcutsInput) {
     });
     if (!command || (inSideChatPane && !SIDE_CHAT_PANE_COMMANDS.has(command))) return;
     if (isRightPanelShortcutBlockedByContextMenu(command)) return;
+    if (
+      command === "rightPanel.close" &&
+      getShortcutContext().rightPanelOpen &&
+      doc.querySelector(MONITORS_DOCK) !== null
+    ) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
     const isBlockedByOpenLayer =
       command === "rightPanel.close" ||
       command === "rightPanel.toggle" ||

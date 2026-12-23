@@ -478,7 +478,7 @@ export function AppSidebarLayout({
   return (
     <PanelAnimationSuppressionProvider value={panelAnimationsSuppressed}>
       <SidebarProvider
-        className="h-dvh! min-h-0! [&:has([data-monitors-inline])_[data-workspace-titlebar-controls]]:absolute [&:has([data-monitors-inline])_[data-thread-panel-header-control]]:hidden [&:has([data-monitors-overlay])_[data-workspace-titlebar-controls]]:invisible"
+        className="h-dvh! min-h-0! [&:has([data-monitors-inline])_[data-workspace-floating-titlebar-controls]]:absolute [&:has([data-monitors-inline])_[data-thread-panel-header-control]]:hidden [&:has([data-monitors-overlay])_[data-workspace-titlebar-controls]]:invisible"
         data-panel-animations={routePanelAnimationsActive ? "true" : "false"}
         data-window-fullscreen={isWindowFullscreen ? "" : undefined}
         storageKey="chat_thread_sidebar_open"

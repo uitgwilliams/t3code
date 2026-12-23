@@ -6,12 +6,9 @@ import { useResizeDrag } from "../../hooks/useResizeDrag";
 import { requestWorkspaceContentFocus } from "../../lib/workspaceFocus";
 import { observeResize } from "../../lib/observeResize";
 import { toggleMonitorsDock, useMonitorsUiStore } from "../../monitorsUiStore";
-import {
-  isRightPanelOpen,
-  selectThreadRightPanelState,
-  useRightPanelStore,
-} from "../../rightPanelStore";
+import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
 import { registerCommands } from "../../shortcuts/dispatcher";
+import { isThreadPoppedOut, useThreadPopout } from "../../threadPopoutStore";
 import { resolveThreadRouteRef } from "../../threadRoutes";
 import { RightPanelResizeHandle } from "../preview/RightPanelResizeHandle";
 import { Sheet, SheetPopup, SheetTitle } from "../ui/sheet";
@@ -26,7 +23,9 @@ export function MonitorsDock({ viewport }: { viewport: number }) {
   const ref = resolveThreadRouteRef(
     useMatches({ select: (matches) => matches.at(-1)?.params }) ?? {},
   );
+  const popout = useThreadPopout(ref);
   const maximized = useRightPanelStore((state) => {
+    if (popout) return false;
     const panel = selectThreadRightPanelState(state.byThreadKey, ref);
     return panel.isOpen && panel.maximized === true;
   });
@@ -88,21 +87,10 @@ export function MonitorsDock({ viewport }: { viewport: number }) {
         toggleMonitorsDock();
       },
     });
-    const unregisterRightToggle = registerCommands(
-      {
-        "rightPanel.toggle": (event) => {
-          if (useMonitorsUiStore.getState().mode !== "docked" || !isRightPanelOpen(currentThread()))
-            return false;
-          event.preventDefault();
-          useMonitorsUiStore.setState({ mode: "off" });
-        },
-      },
-      { capture: true },
-    );
     const unsubscribe = useRightPanelStore.subscribe((next, previous) => {
       if (useMonitorsUiStore.getState().mode !== "docked") return;
       const ref = currentThread();
-      if (!ref) return;
+      if (!ref || isThreadPoppedOut(ref)) return;
       const key = scopedThreadKey(ref);
       const before = selectThreadRightPanelState(previous.byThreadKey, ref);
       const after = selectThreadRightPanelState(next.byThreadKey, ref);
@@ -113,7 +101,6 @@ export function MonitorsDock({ viewport }: { viewport: number }) {
     });
     return () => {
       unregister();
-      unregisterRightToggle();
       unsubscribe();
     };
   }, [enabled, expanded, router]);

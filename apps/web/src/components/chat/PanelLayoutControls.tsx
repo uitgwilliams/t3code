@@ -16,7 +16,7 @@ import { requestWorkspaceContentFocus } from "~/lib/workspaceFocus";
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
 import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
 import { useMobileSidebarSheetMounted } from "../ui/sidebar";
-import { useMonitorsAccess } from "../monitors/monitors.logic";
+import { useMainWindowMonitorsAvailable } from "../monitors/monitors.logic";
 import { toggleMonitorsDock, useMonitorsUiStore } from "../../monitorsUiStore";
 import { Toggle } from "../ui/toggle";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -41,7 +41,7 @@ export interface PanelLayoutControlsProps {
   rightPanelShortcutLabel: string | null;
   rightPanelUnavailableLabel?: string;
   onToggleTerminal: () => void;
-  onToggleThreadPanel: () => void;
+  onToggleThreadPanel?: () => void;
   onToggleRightPanel: () => void;
 }
 
@@ -65,10 +65,9 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
   onToggleRightPanel,
 }: PanelLayoutControlsProps) {
   const gt = useGT();
-  const monitors = useMonitorsAccess();
+  const monitorsAvailable = useMainWindowMonitorsAvailable();
   const mode = useMonitorsUiStore((state) => state.mode);
   const ownerDocument = useOwnerWindow().document;
-  const monitorsAvailable = monitors.environmentId !== null && ownerDocument === document;
   const monitorsDocked = monitorsAvailable && mode === "docked";
   const closeFromPanelByPointer = useRef(false);
   const threadPanelToggle = (
@@ -106,7 +105,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       className="flex h-full shrink-0 items-center gap-1 [-webkit-app-region:no-drag]"
       data-panel-layout-controls
     >
-      {showThreadPanelControl || (monitorsDocked && showRightPanelControl)
+      {onToggleThreadPanel && (showThreadPanelControl || (monitorsDocked && showRightPanelControl))
         ? threadPanelControl
         : null}
       {showTerminalControl ? (
@@ -266,6 +265,8 @@ export function WorkspaceTitlebarControls(props: {
   readonly children: ReactNode;
 }) {
   const { rightPanelOpen, maximized } = props;
+  const monitorsAvailable = useMainWindowMonitorsAvailable();
+  const monitorsDocked = useMonitorsUiStore((state) => state.mode === "docked");
   const controlsRef = useRef<HTMLDivElement | null>(null);
   const previous = useRef({ rightPanelOpen, maximized });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- starts the toggle's slide before the commit that swapped it in paints; the animation is cancelled on change or unmount.
@@ -296,8 +297,9 @@ export function WorkspaceTitlebarControls(props: {
         mobileSidebarSheetMounted && "hidden",
       )}
       data-workspace-titlebar-controls
+      data-workspace-floating-titlebar-controls
     >
-      {props.showMaximizeControl ? (
+      {props.showMaximizeControl && !(monitorsAvailable && monitorsDocked) ? (
         <span
           aria-hidden={!props.rightPanelOpen}
           // Fading out on close would show it beside the thread details toggle that replaces it.

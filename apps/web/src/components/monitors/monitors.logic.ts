@@ -1,4 +1,5 @@
 import { AuthDiagnosticsReadScope, type MonitorMachine } from "@t3tools/contracts";
+import { useOwnerWindow } from "../../lib/ownerWindow";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useEnvironmentPresentation } from "../../state/presentation";
 import { useEnvironmentScope } from "../../state/session";
@@ -20,6 +21,11 @@ export function useMonitorsAccess() {
       : null,
     connected: presentation?.connection.phase === "connected",
   };
+}
+
+export function useMainWindowMonitorsAvailable() {
+  const { environmentId } = useMonitorsAccess();
+  return useOwnerWindow() === window && environmentId !== null;
 }
 
 export function threadPanelTakesEdge(

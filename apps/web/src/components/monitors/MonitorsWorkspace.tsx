@@ -35,7 +35,7 @@ function MachineCard({ machine, connected }: { machine: MonitorMachine; connecte
     "sample-timeout": gt`The resource monitor did not send a reading in time.`,
   };
   const rate = (value: number | null | undefined) =>
-    value == null ? gt`Not available` : gt`${{ rate: formatBytes(value) }}/s`;
+    value == null ? null : gt`${{ rate: formatBytes(value) }}/s`;
   const used = (value: { usedBytes: number; totalBytes: number } | undefined) =>
     value && value.totalBytes > 0
       ? `${formatBytes(value.usedBytes)} / ${formatBytes(value.totalBytes)}`
