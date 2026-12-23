@@ -14,6 +14,7 @@ import {
 import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import { computeDpopAccessTokenHash } from "@t3tools/shared/dpop";
 import * as Fiber from "effect/Fiber";
 import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
@@ -57,6 +58,8 @@ export interface McpClientCaller {
   readonly narrowedTo?: ClientModes | undefined;
   /** A linked environment's thread this request is made for (`T3-Sender-Thread`). */
   readonly senderThread?: OrchestrationV2LinkedSender | undefined;
+  /** Remote child thread id attested by a linked environment's recorded task (`T3-Delegated-Child`). */
+  readonly delegatedChildThreadId?: ThreadId | undefined;
   /** An outside client's thread links go through this hosted app, as Copy thread's do. */
   readonly hostedAppUrl?: string | undefined;
 }
@@ -81,6 +84,19 @@ export const LINK_EXPIRES_AT_HEADER = "t3-link-expires-at";
  * it. Read only from a linked client.
  */
 export const SENDER_THREAD_HEADER = "t3-sender-thread";
+
+/**
+ * `T3-Delegated-Child: <URI-encoded threadId>`: set by a linked environment only when
+ * forwarding a card answer for a target with a reserved delegated launch in the calling
+ * thread's task records. Read only from a linked client; never stored, logged or shown.
+ */
+export const DELEGATED_CHILD_HEADER = "t3-delegated-child";
+
+/** Only RemoteDelegation requests this launch namespace over a peer link. */
+export const DELEGATED_LAUNCH_HEADER = "t3-delegated-launch";
+
+export const delegatedLaunchNamespace = (accessToken: string) =>
+  `linked-delegation:${computeDpopAccessTokenHash(accessToken)}`;
 
 /** A header because older peers reject unknown tool arguments. */
 export const QUESTION_CURSOR_HEADER = "t3-question-cursor";
@@ -386,6 +402,16 @@ export const mcpAnsweringClient = (scope: McpInvocationScope): AnsweringClientCo
     sessionId: client.sessionId,
     sessionMethod: "bearer-access-token",
     agentOriginated: true,
-    ...(client.linked === true ? { linked: true } : {}),
+    ...(client.linked === true
+      ? {
+          linked: {
+            sessionId: client.sessionId,
+            ...(client.senderThread === undefined ? {} : { senderThread: client.senderThread }),
+            ...(client.delegatedChildThreadId === undefined
+              ? {}
+              : { delegatedChildThreadId: client.delegatedChildThreadId }),
+          },
+        }
+      : {}),
   };
 };

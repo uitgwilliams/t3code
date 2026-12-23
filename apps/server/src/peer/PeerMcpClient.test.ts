@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { NodeHttpServer } from "@effect/platform-node";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
@@ -15,6 +16,7 @@ import { Tool, Toolkit } from "effect/ai";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 
+import { ThreadId } from "@t3tools/contracts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -89,6 +91,7 @@ const probeThrough = Effect.fn(function* (
   const box = descriptorOf("environment-box", "Box");
   const context = yield* Layer.build(
     PeerMcpClient.layer.pipe(
+      Layer.provide(NodeCrypto.layer),
       Layer.provide(
         Layer.mergeAll(
           Layer.succeed(HttpClient.HttpClient, http),
@@ -382,4 +385,102 @@ it.effect.each([
     // A lost transport says nothing lasting about the link, so the listing stays clean.
     expect(outcomes).toEqual([]);
   }),
+);
+
+it.effect("P2-4: sends card proof only on tool calls and rejects ordinary launch identities", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const launchResult = JSON.stringify({
+        result: {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({ threadId: "ordinary-child", delegatedLaunch: true }),
+            },
+          ],
+        },
+      });
+      const seenHeaders: Array<{
+        readonly delegatedChild: string | undefined;
+        readonly isToolsCall: boolean;
+        readonly delegatedLaunch: string | undefined;
+      }> = [];
+      const http = HttpClient.make((request) => {
+        const text =
+          request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
+        seenHeaders.push({
+          delegatedChild: request.headers[McpInvocationContext.DELEGATED_CHILD_HEADER],
+          isToolsCall: text.includes('"method":"tools/call"'),
+          delegatedLaunch: request.headers[McpInvocationContext.DELEGATED_LAUNCH_HEADER],
+        });
+        const body = text.includes('"name":"t3_thread_launch"')
+          ? launchResult
+          : text.includes('"method":"tools/call"')
+            ? probeResult
+            : "";
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            new Response(body, {
+              status: text.includes('"notifications/initialized"') ? 202 : 200,
+              headers: { "mcp-session-id": "session-f2" },
+            }),
+          ),
+        );
+      });
+      const box = descriptorOf("environment-box", "Box");
+      const context = yield* Layer.build(
+        PeerMcpClient.layer.pipe(
+          Layer.provide(NodeCrypto.layer),
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(HttpClient.HttpClient, http),
+              layerHere,
+              layerFixedPeerLink(box),
+            ),
+          ),
+        ),
+      );
+      const client = Context.get(context, PeerMcpClient.PeerMcpClient);
+      const childId = ThreadId.make("thread:remote/child:1");
+
+      yield* client.call({
+        environmentId: box.environmentId,
+        tool: "probe",
+        arguments: {},
+        limits: { runtimeMode: "auto", interactionMode: "default" },
+        delegatedChildThreadId: childId,
+        success: Result,
+      });
+      yield* client.call({
+        environmentId: box.environmentId,
+        tool: "probe",
+        arguments: {},
+        limits: { runtimeMode: "auto", interactionMode: "default" },
+        success: Result,
+      });
+
+      const delegatedLaunch = yield* Ref.make(true);
+      yield* client.call({
+        environmentId: box.environmentId,
+        tool: "t3_thread_launch",
+        arguments: { clientRequestId: "retry" },
+        limits: { runtimeMode: "auto", interactionMode: "default" },
+        delegatedLaunch,
+        success: Schema.Struct({ threadId: ThreadId }),
+      });
+      expect(yield* Ref.get(delegatedLaunch)).toBe(false);
+      expect(seenHeaders).toEqual([
+        { delegatedChild: undefined, delegatedLaunch: undefined, isToolsCall: false },
+        { delegatedChild: undefined, delegatedLaunch: undefined, isToolsCall: false },
+        {
+          delegatedChild: encodeURIComponent(childId),
+          delegatedLaunch: undefined,
+          isToolsCall: true,
+        },
+        { delegatedChild: undefined, delegatedLaunch: undefined, isToolsCall: true },
+        { delegatedChild: undefined, delegatedLaunch: "1", isToolsCall: true },
+      ]);
+    }),
+  ),
 );

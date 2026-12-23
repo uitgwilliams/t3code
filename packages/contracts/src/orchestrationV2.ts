@@ -1167,6 +1167,8 @@ export const OrchestrationV2RemoteTaskChild = Schema.Struct({
   environmentId: EnvironmentId,
   threadId: ThreadId,
   label: Schema.String,
+  /** The source used a peer launch namespace reserved for RemoteDelegation. */
+  delegatedLaunch: Schema.optional(Schema.Literal(true)),
   /** The title it launched with there; absent on tasks recorded before it was kept. */
   title: Schema.optional(Schema.String),
   /** The run there that carries the task; absent on tasks recorded before it was kept. */

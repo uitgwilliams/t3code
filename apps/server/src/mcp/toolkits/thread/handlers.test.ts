@@ -79,5 +79,7 @@ it("A15: question-blocking guidance and t3_pending_request description restrict 
 
   const description = ThreadToolkit.tools.t3_pending_request.description ?? "";
   expect(description).toMatch(/direct delegated child/i);
-  expect(description).toContain("For linked or other threads, ask the user to answer.");
+  expect(description).toContain(
+    "Linked children must have a recognized delegated launch. Otherwise ask the user to answer.",
+  );
 });

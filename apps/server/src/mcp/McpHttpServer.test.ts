@@ -9,6 +9,7 @@ import {
   EventId,
   NodeId,
   OrchestratorMcpFailure,
+  orchestratorMcpQuestionAnswerRefused,
   PreviewTabId,
   ProjectId,
   ProviderDriverKind,
@@ -2156,7 +2157,7 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("P1-1: linked parent cannot answer its child even with the old attestation header", () =>
+it.effect("P2-4: linked child header is required, matched and never stored", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const linkedToken = "linked-payload.linked-sig";
@@ -2164,6 +2165,7 @@ it.effect("P1-1: linked parent cannot answer its child even with the old attesta
       const remoteEnv = EnvironmentId.make("environment:remote-source");
       const remoteParentId = ThreadId.make("thread:remote-parent");
       const childId = ThreadId.make("thread:receiver-child");
+      const otherChildId = ThreadId.make("thread:receiver-other");
       const projectId = ProjectId.make("project:mcp-http-f2");
       const instanceId = ProviderInstanceId.make("codex");
       const linkSessionId = "session:linked-f2";
@@ -2409,17 +2411,40 @@ it.effect("P1-1: linked parent cannot answer its child even with the old attesta
           ).result;
         });
 
-      const expectedRefusal = `Refused: the question card in thread "Receiver Child F2" (${childId}) is still open. Ask the user to answer it in G3 Code. Do not retry.`;
-      for (const header of [encodeURIComponent(childId), undefined]) {
-        const res = yield* respondViaHttp(linkedToken, header);
-        expect(res.isError).toBe(true);
-        expect((JSON.parse(res.content[0]!.text) as { message: string }).message).toBe(
-          expectedRefusal,
+      const child = { id: childId, title: "Receiver Child F2" };
+
+      for (const [label, token, header] of [
+        ["missing header (older source)", linkedToken, undefined],
+        ["empty header", linkedToken, ""],
+        ["blank header", linkedToken, "   "],
+        ["malformed percent escape", linkedToken, "%ZZ"],
+        ["header with slash", linkedToken, `${childId}/extra`],
+        ["header naming another thread", linkedToken, encodeURIComponent(otherChildId)],
+        ["unlinked client with valid header", unlinkedToken, encodeURIComponent(childId)],
+      ] as const) {
+        const res = yield* respondViaHttp(token, header);
+        expect(res.isError, label).toBe(true);
+        expect((JSON.parse(res.content[0]!.text) as { message: string }).message, label).toBe(
+          orchestratorMcpQuestionAnswerRefused(child, token === linkedToken),
         );
-        expect((yield* projections.getRuntimeRequest(childId, requestId))?.status).toBe("pending");
+        expect((yield* projections.getRuntimeRequest(childId, requestId))?.status, label).toBe(
+          "pending",
+        );
         const proj = yield* projections.getThreadProjection(childId);
-        expect(proj.messages.find((m) => m.id === `async-answer:${requestId}`)).toBeUndefined();
+        expect(
+          proj.messages.find((m) => m.id === `async-answer:${requestId}`),
+          label,
+        ).toBeUndefined();
       }
+
+      // Valid linked client with matching T3-Delegated-Child header succeeds
+      const ok = yield* respondViaHttp(linkedToken, encodeURIComponent(childId));
+      expect(ok.isError ?? false, JSON.stringify(ok.content)).toBe(false);
+      const resolved = yield* projections.getRuntimeRequest(childId, requestId);
+      expect(resolved?.status).toBe("resolved");
+      expect(resolved?.answerProvenance?.responder?.agentOriginated).toBe(true);
+      expect(resolved?.answerProvenance?.responder).not.toHaveProperty("linked");
+      expect(resolved?.answerProvenance?.responder).not.toHaveProperty("delegatedChildThreadId");
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

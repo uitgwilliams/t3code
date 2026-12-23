@@ -30,6 +30,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -56,6 +57,7 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 import { forkParked } from "../serverActivation.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
+import { remoteQuestionNotice } from "./remoteQuestion.ts";
 
 /** How long one follow of a remote task waits on its thread there before checking again. */
 const FOLLOW_WAIT_MS = 10 * 60 * 1_000;
@@ -372,30 +374,37 @@ const make = Effect.gen(function* () {
       const task = taskPrompt(input);
       const title = input.title ?? parent.thread.title;
       yield* beforePeerLaunch ?? Effect.void;
+      const delegatedLaunch = yield* Ref.make(false);
       const launched = yield* forwarding
-        .call(scope, ProjectToolkit.tools.t3_thread_launch, target.environmentId, {
-          projectId,
-          title,
-          modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
-          ...(runtimeMode === undefined ? {} : { runtimeMode }),
-          ...(interactionMode === undefined ? {} : { interactionMode }),
-          // A remote worktree branches from the peer project's default branch, fetching only its configured remote.
-          ...(input.isolation === "worktree"
-            ? { workspaceStrategy: { type: "worktree" as const, startFromOrigin: true } }
-            : {}),
-          message: task,
-          clientRequestId:
-            logicalKey === undefined
-              ? `delegate:${scope.thread.threadId}:${key}`
-              : `delegate:logical:${logicalKey}`,
-          // The thread there shows it is this thread's subagent, with a way back.
-          delegatedFrom: {
-            environmentId: hereId,
-            threadId: parent.thread.id,
-            title: parent.thread.title,
-            taskOwnedPullRequestWatches: true,
+        .call(
+          scope,
+          ProjectToolkit.tools.t3_thread_launch,
+          target.environmentId,
+          {
+            projectId,
+            title,
+            modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
+            ...(runtimeMode === undefined ? {} : { runtimeMode }),
+            ...(interactionMode === undefined ? {} : { interactionMode }),
+            // A remote worktree branches from the peer project's default branch, fetching only its configured remote.
+            ...(input.isolation === "worktree"
+              ? { workspaceStrategy: { type: "worktree" as const, startFromOrigin: true } }
+              : {}),
+            message: task,
+            clientRequestId:
+              logicalKey === undefined
+                ? `delegate:${scope.thread.threadId}:${key}`
+                : `delegate:logical:${logicalKey}`,
+            // The thread there shows it is this thread's subagent, with a way back.
+            delegatedFrom: {
+              environmentId: hereId,
+              threadId: parent.thread.id,
+              title: parent.thread.title,
+              taskOwnedPullRequestWatches: true,
+            },
           },
-        })
+          delegatedLaunch,
+        )
         .pipe(
           Effect.catchIf(
             (error) =>
@@ -422,6 +431,7 @@ const make = Effect.gen(function* () {
         threadId: launched.threadId,
         label: link?.label ?? target.environmentId,
         title,
+        ...((yield* Ref.get(delegatedLaunch)) ? { delegatedLaunch: true } : {}),
         ...(launched.runId === null ? {} : { runId: launched.runId }),
       };
       const recorded = yield* threads
@@ -529,6 +539,11 @@ const make = Effect.gen(function* () {
             environmentId,
             threadId: sent.threadId,
             label: finished.remoteChild.label,
+            ...(parent?.subagents.some(
+              (task) => isThere(task) && task.remoteChild?.delegatedLaunch === true,
+            )
+              ? { delegatedLaunch: true }
+              : {}),
             runId: sent.runId,
           },
           completionWake: "always",
@@ -850,7 +865,10 @@ const make = Effect.gen(function* () {
         commandId: CommandId.make(`server:${prefix}${id}`),
         threadId: parentThreadId,
         messageId: MessageId.make(`message:${prefix}${id}`),
-        text: `Delegated task ${taskId} is blocked on a question. Read it with t3_pending_request action read with environmentId ${remote.environmentId}, threadId ${remote.threadId}, and requestId ${id}. Ask the user to answer it in G3 Code.`,
+        text:
+          remote.delegatedLaunch === true
+            ? remoteQuestionNotice(taskId, remote.environmentId, remote.threadId, id)
+            : `Delegated task ${taskId} is blocked on a question. Read it with t3_pending_request action read with environmentId ${remote.environmentId}, threadId ${remote.threadId}, and requestId ${id}. Ask the user to answer it in G3 Code.`,
         notification: {
           source: { kind: "delegated_task", taskIds: [taskId] },
           ...(task.runId === null ? {} : { sourceRunId: task.runId }),

@@ -301,6 +301,28 @@ const withSenderThread = (
     : { ...invocation, client: { ...invocation.client, senderThread: decoded.value } };
 };
 
+const decodeDelegatedChildThreadId = Schema.decodeUnknownOption(ThreadId);
+
+/** Reads the remote child thread id a linked environment attested for a card answer; malformed values are ignored. */
+const withDelegatedChild = (
+  invocation: McpInvocationContext.McpInvocationScope,
+  request: HttpServerRequest.HttpServerRequest,
+): McpInvocationContext.McpInvocationScope => {
+  const header = request.headers[McpInvocationContext.DELEGATED_CHILD_HEADER];
+  if (header === undefined || invocation.client?.linked !== true) return invocation;
+  const trimmed = header.trim();
+  if (trimmed.length === 0 || trimmed.includes("/") || /\s/.test(trimmed)) return invocation;
+  let decoded: Option.Option<ThreadId>;
+  try {
+    decoded = decodeDelegatedChildThreadId(decodeURIComponent(trimmed));
+  } catch {
+    return invocation;
+  }
+  return Option.isNone(decoded)
+    ? invocation
+    : { ...invocation, client: { ...invocation.client, delegatedChildThreadId: decoded.value } };
+};
+
 /** Same bound as a client name at registration (`McpOAuth`). */
 const LINK_LABEL_MAX_LENGTH = 100;
 
@@ -466,7 +488,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       });
     }
     const asked = withModeLimit(
-      withLinkLabel(withSenderThread(invocation, request), request),
+      withLinkLabel(withDelegatedChild(withSenderThread(invocation, request), request), request),
       request,
     );
     if (asked === undefined) return invalidModeLimit;
@@ -475,12 +497,20 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
     if (limited.client?.linked === true && linksDisabled !== undefined) {
       return linkedEnvironmentsOff;
     }
+    const client = limited.client;
+    const delegatedLaunch =
+      client?.linked === true &&
+      client.senderThread !== undefined &&
+      request.headers[McpInvocationContext.DELEGATED_LAUNCH_HEADER] === "1";
     const origin = Option.getOrUndefined(Option.map(requestUrl(request), (url) => url.origin));
     const forge =
       limited.thread === undefined ? undefined : yield* lookupForge(limited.thread.threadId);
     const toolExposure = parseMcpToolExposureMode(request.headers[MCP_TOOL_EXPOSURE_HEADER]);
     return {
       ...limited,
+      requestNamespace: delegatedLaunch
+        ? McpInvocationContext.delegatedLaunchNamespace(token)
+        : limited.requestNamespace,
       questionCursor:
         limited.client?.linked === true
           ? request.headers[McpInvocationContext.QUESTION_CURSOR_HEADER]

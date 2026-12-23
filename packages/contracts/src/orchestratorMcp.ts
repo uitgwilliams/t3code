@@ -362,7 +362,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   resultContextTransferId: Schema.NullOr(ContextTransferId),
   hasPendingQuestion: Schema.Boolean.annotate({
     description:
-      "A question blocks the child and ends a wait. Answer via `t3_pending_request` for a local direct child. For a linked child, ask the user to answer.",
+      "A question blocks the child and ends a wait. Answer via `t3_pending_request` if this is your direct child and the server recognizes the delegation. Otherwise ask the user to answer.",
   }),
   pendingApproval: Schema.NullOr(
     Schema.Struct({ requestId: RuntimeRequestId, kind: ProviderRequestKind, runId: RunId }),
