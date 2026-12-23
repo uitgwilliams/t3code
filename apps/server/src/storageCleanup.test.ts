@@ -5652,6 +5652,93 @@ describe("bounded storage cleanup sweeps", () => {
       return { name, path: folder };
     });
 
+    const nestedTaskFolder = Effect.fnUntraced(function* (
+      fixture: Effect.Success<ReturnType<typeof cleanupFixture>>,
+    ) {
+      const repo = yield* createTrackedRepo(fixture, "nested");
+      const context = yield* Layer.build(
+        layerTaskFoldersWithGit({
+          workspaceRoot: fixture.repo,
+          trackedFolders: [repo],
+          thread: null,
+        }).pipe(Layer.provide(NodeCrypto.layer)),
+      );
+      const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+      const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+      const { taskFolder } = yield* taskFolders.create({
+        plan: plan!,
+        branch: "task",
+        projectStart: { refName: "main", baseRefName: "main" },
+        startFromOrigin: false,
+        projectCommands: "permitted",
+      });
+      const nested = taskFolder.repositories[0]!.worktreePath;
+      fixture.setTaskFolders(taskFolders);
+      return { repo, taskFolder, nested };
+    });
+
+    it.effect.each(["live", "deleted", "loop", "dangling link"] as const)(
+      "rechecks the project after removing the only thread's nested checkout (%s)",
+      (scenario) =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* cleanupFixture();
+            const { taskFolder, nested } = yield* nestedTaskFolder(fixture);
+            const project = taskFolder.projectPath;
+            const deleted = scenario === "deleted";
+            const thread = makeThread("nested", "task", nested, {
+              deletedAt: deleted ? at(-3 * DAY_MS) : null,
+            });
+            fixture.setThreads(deleted ? [] : [thread]);
+            fixture.setDeletedThreads(deleted ? [thread] : []);
+            const replaced = scenario === "loop" || scenario === "dangling link";
+            if (replaced) {
+              fixture.setOnGitExecute((input) => {
+                if (input.cwd !== project || input.operation !== "StorageCleanup.worktreeAdminDir")
+                  return Effect.void;
+                fixture.setOnGitExecute(() => Effect.void);
+                return fixture.fs
+                  .symlink(scenario === "loop" ? nested : `${nested}-absent`, nested)
+                  .pipe(Effect.orDie);
+              });
+            }
+
+            const report = yield* fixture.service.runNow;
+            expect(report.entries.find((entry) => entry.path === nested)).toMatchObject({
+              outcome: "removed",
+            });
+            const projectEntry = report.entries.find((entry) => entry.path === project);
+            expect(projectEntry, projectEntry?.reason).toMatchObject(
+              replaced
+                ? { outcome: "kept", reason: "Worktree or task folder path could not be resolved" }
+                : { outcome: "removed" },
+            );
+            expect(yield* fixture.fs.exists(project)).toBe(replaced);
+            if (!replaced) expect(yield* fixture.fs.exists(nested)).toBe(false);
+          }),
+        ),
+    );
+
+    it.effect("keeps the project when the only bound checkout was missing before cleanup", () =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture();
+          const { repo, taskFolder, nested } = yield* nestedTaskFolder(fixture);
+          fixture.setThreads([makeThread("nested", "task", nested)]);
+          yield* fixture.command(repo.path, ["worktree", "remove", nested]);
+
+          const report = yield* fixture.service.runNow;
+          expect(report.entries.find((entry) => entry.path === nested)).toMatchObject({
+            outcome: "kept",
+            reason: "Worktree or task folder path could not be resolved",
+          });
+          expect(yield* fixture.fs.exists(taskFolder.projectPath)).toBe(true);
+        }),
+      ),
+    );
+
     it.effect(
       "removes a task folder with an already removed checkout bound to a deleted thread",
       () =>
@@ -5659,26 +5746,8 @@ describe("bounded storage cleanup sweeps", () => {
           Effect.gen(function* () {
             yield* TestClock.setTime(NOW_MS);
             const fixture = yield* cleanupFixture();
-            const repo = yield* createTrackedRepo(fixture, "nested");
-            const context = yield* Layer.build(
-              layerTaskFoldersWithGit({
-                workspaceRoot: fixture.repo,
-                trackedFolders: [repo],
-                thread: null,
-              }).pipe(Layer.provide(NodeCrypto.layer)),
-            );
-            const taskFolders = Context.get(context, TaskFolders.TaskFolders);
-            const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
-            const { taskFolder } = yield* taskFolders.create({
-              plan: plan!,
-              branch: "task",
-              projectStart: { refName: "main", baseRefName: "main" },
-              startFromOrigin: false,
-              projectCommands: "permitted",
-            });
-            const nested = taskFolder.repositories[0]!.worktreePath;
+            const { repo, taskFolder, nested } = yield* nestedTaskFolder(fixture);
             yield* fixture.command(repo.path, ["worktree", "remove", nested]);
-            fixture.setTaskFolders(taskFolders);
             fixture.setThreads([]);
             fixture.setDeletedThreads([
               makeThread("task", "task", taskFolder.root, { deletedAt: at(-DAY_MS) }),

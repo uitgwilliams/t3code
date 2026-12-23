@@ -2825,11 +2825,33 @@ const make = Effect.gen(function* () {
           return budget.limits.maxPullRequestRefreshes <= 0
             ? keep(prRefreshExceededReason())
             : deferCandidate("pr-refresh-cap");
+        // TaskFolders inspects children before their holders. Only accept an absent checkout
+        // after approving its removal and seeing both it and its Git registration disappear.
+        let approvedAdminDir: string | undefined;
+        const recheckCheckoutKey = Effect.fnUntraced(function* (target: string) {
+          if (approvedAdminDir === undefined || path.resolve(target) !== worktreePath)
+            return yield* freshPathKey(target);
+          const absent = (result: Effect.Effect<unknown, PlatformError>) =>
+            result.pipe(
+              Effect.match({
+                onFailure: (error) => errorCode(error) === "ENOENT",
+                onSuccess: () => false,
+              }),
+            );
+          if (
+            !(yield* absent(readFreshPathKey(target))) ||
+            !(yield* absent(fs.lstat(worktreePath))) ||
+            !(yield* absent(fs.lstat(approvedAdminDir)))
+          )
+            return null;
+          const parent = yield* freshPathKey(path.dirname(worktreePath));
+          return parent === null ? null : pathKey(path.join(parent, path.basename(worktreePath)));
+        });
         // Re-read this path's threads and sessions so new activity cancels removal. Screening before
         // the lease reuses the sweep's snapshot; the check under the lease reads everything again.
         const blockedSinceCheck = Effect.fnUntraced(function* (fresh: boolean) {
           if (fresh) {
-            const checkoutKey = yield* freshPathKey(worktreePath);
+            const checkoutKey = yield* recheckCheckoutKey(worktreePath);
             const folderKey =
               guardedPath === worktreePath ? checkoutKey : yield* freshPathKey(guardedPath);
             if (checkoutKey === null || folderKey === null) return unresolvedCheckoutReason;
@@ -2888,7 +2910,9 @@ const make = Effect.gen(function* () {
             );
             const latestGroup = latestShells.filter((shell) => shell !== null);
             const latestKeys = yield* Effect.forEach(latestGroup, (shell) =>
-              shell.worktreePath === null ? Effect.succeed(null) : freshPathKey(shell.worktreePath),
+              shell.worktreePath === null
+                ? Effect.succeed(null)
+                : recheckCheckoutKey(shell.worktreePath),
             );
             const latestOwner = worktreeOwner(deleted ? [thread, ...latestGroup] : latestGroup);
             if (
@@ -3116,10 +3140,10 @@ const make = Effect.gen(function* () {
                         allowUntracked: false,
                       };
                     }
-                    yield* worktreeAdminDir(checkout.worktreePath).pipe(
-                      Effect.map((adminDir) => adminDirs.set(checkout.worktreePath, adminDir)),
-                      Effect.ignore,
+                    const adminDir = yield* worktreeAdminDir(checkout.worktreePath).pipe(
+                      Effect.orElseSucceed(() => undefined),
                     );
+                    if (adminDir !== undefined) adminDirs.set(checkout.worktreePath, adminDir);
                     const inspected = yield* inspectCheckout(
                       checkout.worktreePath,
                       phase,
@@ -3164,7 +3188,14 @@ const make = Effect.gen(function* () {
                     const changed = yield* blockedSinceCheck(true).pipe(
                       Effect.catch((error) => Effect.succeed(cleanupFailureReason(error))),
                     );
-                    return changed === null ? inspected : { ...inspected, keep: changed };
+                    if (changed !== null) return { ...inspected, keep: changed };
+                    if (
+                      phase === "remove" &&
+                      checkout.worktreePath === worktreePath &&
+                      worktreePath !== guardedPath
+                    )
+                      approvedAdminDir = adminDir;
+                    return inspected;
                   },
                   Effect.provideService(FileSystem.FileSystem, fs),
                   Effect.provideService(Path.Path, path),
