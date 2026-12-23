@@ -1,0 +1,512 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Tests create symlinks, FIFOs, and atomic renames directly.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import type { MonitorsCiState } from "@t3tools/contracts";
+import { describe, expect, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
+
+import { DirectoryWatchBackend } from "../watchDirectoryReplacements.ts";
+import * as CiSnapshot from "./CiSnapshotSource.ts";
+
+const SNAPSHOT_ENV = "T3CODE_MONITORS_CI_SNAPSHOT_PATH";
+
+let tmpSeq = 0;
+const writeAtomic = async (filePath: string, content: string | Buffer) => {
+  const tmp = `${filePath}.tmp-${++tmpSeq}`;
+  await NodeFSP.writeFile(tmp, content);
+  await NodeFSP.rename(tmp, filePath);
+};
+
+const validPayload = (overrides: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    version: 3,
+    updated_at: 1000,
+    poll_failed: false,
+    errors: [],
+    api_requests: { acct_a: 12, acct_b: 8 },
+    unknown_top_key: "ignored",
+    ...overrides,
+  });
+
+const envLayer = (value?: string) =>
+  CiSnapshot.layer.pipe(
+    Layer.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromEnv({ env: value === undefined ? {} : { [SNAPSHOT_ENV]: value } }),
+      ),
+    ),
+  );
+
+const openViewer = Effect.fn("Fixture.openCiViewer")(function* (
+  source: CiSnapshot.CiSnapshotSource["Service"],
+) {
+  const events = yield* Queue.unbounded<MonitorsCiState>();
+  const fiber = yield* source.subscribe().pipe(
+    Stream.runForEach((state) => Queue.offer(events, state)),
+    Effect.forkScoped,
+  );
+  return { events, fiber };
+});
+
+describe("readBoundedSnapshotFile", () => {
+  it.effect("rejects relative paths, missing files, symlinks, directories, FIFOs, and >2 MiB", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-read-" });
+      const target = NodePath.join(dir, "snapshot.json");
+      yield* Effect.promise(() => NodeFSP.writeFile(target, validPayload()));
+
+      expect(
+        yield* Effect.promise(() => CiSnapshot.readBoundedSnapshotFile("relative.json")),
+      ).toEqual({ kind: "read_error" });
+      expect(
+        yield* Effect.promise(() =>
+          CiSnapshot.readBoundedSnapshotFile(NodePath.join(dir, "missing.json")),
+        ),
+      ).toEqual({ kind: "missing" });
+      expect(yield* Effect.promise(() => CiSnapshot.readBoundedSnapshotFile(dir))).toEqual({
+        kind: "read_error",
+      });
+
+      const link = NodePath.join(dir, "link.json");
+      yield* Effect.promise(() => NodeFSP.symlink(target, link));
+      expect(yield* Effect.promise(() => CiSnapshot.readBoundedSnapshotFile(link))).toEqual({
+        kind: "read_error",
+      });
+
+      const dangling = NodePath.join(dir, "dangling.json");
+      yield* Effect.promise(() => NodeFSP.symlink(NodePath.join(dir, "nope.json"), dangling));
+      expect(yield* Effect.promise(() => CiSnapshot.readBoundedSnapshotFile(dangling))).toEqual({
+        kind: "read_error",
+      });
+
+      const big = NodePath.join(dir, "big.json");
+      yield* Effect.promise(() => NodeFSP.writeFile(big, Buffer.alloc(2 * 1024 * 1024 + 1, 0x20)));
+      expect(yield* Effect.promise(() => CiSnapshot.readBoundedSnapshotFile(big))).toEqual({
+        kind: "read_error",
+      });
+
+      if ((yield* HostProcess.Platform) !== "win32") {
+        const fifo = NodePath.join(dir, "pipe.json");
+        NodeChildProcess.execFileSync("mkfifo", [fifo]);
+        expect(yield* Effect.promise(() => CiSnapshot.readBoundedSnapshotFile(fifo))).toEqual({
+          kind: "read_error",
+        });
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("enforces 2 MiB on bytes read even when stat.size lies and always closes the fd", () =>
+    Effect.gen(function* () {
+      let closed = false;
+      let reads = 0;
+      const fakeOpen = (async () =>
+        ({
+          stat: async () => ({ isFile: () => true, size: 16 }),
+          read: async (buf: Buffer) => {
+            reads += 1;
+            const n = Math.min(buf.length, 64);
+            buf.fill(0x61, 0, n);
+            return { bytesRead: reads <= 20 ? n : 0, buffer: buf };
+          },
+          close: async () => {
+            closed = true;
+          },
+        }) as unknown as NodeFSP.FileHandle) as typeof NodeFSP.open;
+
+      const result = yield* Effect.promise(() =>
+        CiSnapshot.readBoundedSnapshotFile("/synthetic/snapshot.json", 512, fakeOpen),
+      );
+      expect(result).toEqual({ kind: "read_error" });
+      expect(closed).toBe(true);
+    }),
+  );
+});
+
+describe("CiSnapshotSource", () => {
+  it.effect("returns unconfigured when unset or relative, logging once without the path", () =>
+    Effect.gen(function* () {
+      const logs: string[] = [];
+      const capture = Logger.layer(
+        [Logger.make(({ message }) => void logs.push(JSON.stringify(message)))],
+        { mergeWithExisting: false },
+      );
+      let reads = 0;
+      const reader = Layer.succeed(CiSnapshot.CiSnapshotReader, async () => {
+        reads += 1;
+        return { kind: "missing" };
+      });
+
+      const unsetState = yield* Effect.gen(function* () {
+        const source = yield* CiSnapshot.CiSnapshotSource;
+        const viewer = yield* openViewer(source);
+        return yield* Queue.take(viewer.events);
+      }).pipe(Effect.provide(envLayer().pipe(Layer.provide(Layer.merge(reader, capture)))));
+      expect(unsetState).toMatchObject({
+        state: "unconfigured",
+        snapshot: null,
+        lastGoodAtMs: null,
+      });
+      expect(logs).toHaveLength(0);
+      expect(reads).toBe(0);
+
+      const relPath = "secret-relative-dir/snapshot.json";
+      const relState = yield* Effect.gen(function* () {
+        const source = yield* CiSnapshot.CiSnapshotSource;
+        const viewer = yield* openViewer(source);
+        return yield* Queue.take(viewer.events);
+      }).pipe(Effect.provide(envLayer(relPath).pipe(Layer.provide(Layer.merge(reader, capture)))));
+      expect(relState).toMatchObject({ state: "unconfigured", snapshot: null });
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).not.toContain(relPath);
+      expect(reads).toBe(0);
+    }),
+  );
+
+  it.effect(
+    "decodes v3 header, ignores unknown keys, drops account/error details, keeps Part 2 null",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-header-" });
+        const file = NodePath.join(dir, "snapshot.json");
+        yield* Effect.promise(() =>
+          writeAtomic(
+            file,
+            validPayload({
+              updated_at: 1000,
+              errors: ["raw secret error text"],
+              api_requests: { acct_one: 15, acct_two: 27, bad: "nope" },
+              pools: { bair: [] },
+              jobs: [],
+            }),
+          ),
+        );
+        const state = yield* Effect.gen(function* () {
+          const source = yield* CiSnapshot.CiSnapshotSource;
+          const viewer = yield* openViewer(source);
+          return yield* Queue.take(viewer.events);
+        }).pipe(Effect.provide(envLayer(file)));
+
+        expect(state).toEqual({
+          state: "ok",
+          staleCause: null,
+          receivedVersion: null,
+          expectedVersion: null,
+          lastGoodAtMs: 1_000_000,
+          snapshot: {
+            version: 3,
+            updatedAtMs: 1_000_000,
+            pollFailed: false,
+            errorCount: 1,
+            apiRequestsTotal: 42,
+            limits: null,
+            history: null,
+            pools: null,
+            jobs: null,
+            recent: null,
+            droppedRows: null,
+          },
+        });
+        const serialized = JSON.stringify(state);
+        expect(serialized).not.toContain("raw secret error text");
+        expect(serialized).not.toContain("acct_one");
+        expect(serialized).not.toContain(file);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("reports stale by age, poll_failed, and future time, and turns stale quietly", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1_000_000);
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-stale-" });
+      const file = NodePath.join(dir, "snapshot.json");
+
+      // Poll failed while fresh.
+      yield* Effect.promise(() =>
+        writeAtomic(file, validPayload({ updated_at: 1000, poll_failed: true })),
+      );
+      yield* Effect.gen(function* () {
+        const source = yield* CiSnapshot.CiSnapshotSource;
+        const viewer = yield* openViewer(source);
+        const first = yield* Queue.take(viewer.events);
+        expect(first).toMatchObject({ state: "stale", staleCause: "poll_failed" });
+
+        // Future timestamp (> 60 s ahead at t=1030s).
+        yield* Effect.promise(() =>
+          writeAtomic(file, validPayload({ updated_at: 1091, poll_failed: false })),
+        );
+        yield* TestClock.adjust("30 seconds");
+        const future = yield* Queue.take(viewer.events);
+        expect(future).toMatchObject({ state: "stale", staleCause: "future" });
+
+        // Fresh snapshot at t=1060s that sits quiet past 180 s turns stale by itself.
+        yield* Effect.promise(() =>
+          writeAtomic(file, validPayload({ updated_at: 1060, poll_failed: false })),
+        );
+        yield* TestClock.adjust("30 seconds");
+        const fresh = yield* Queue.take(viewer.events);
+        expect(fresh).toMatchObject({ state: "ok", staleCause: null });
+
+        yield* TestClock.adjust("179 seconds");
+        expect(yield* Queue.size(viewer.events)).toBe(0);
+        yield* TestClock.adjust("2 seconds");
+        const aged = yield* Queue.take(viewer.events);
+        expect(aged).toMatchObject({ state: "stale", staleCause: "age" });
+      }).pipe(Effect.provide(envLayer(file)));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("retains last good snapshot across parse_error, unsupported_version, and missing", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1_000_000);
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-lastgood-" });
+      const file = NodePath.join(dir, "snapshot.json");
+      yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1000 })));
+
+      yield* Effect.gen(function* () {
+        const source = yield* CiSnapshot.CiSnapshotSource;
+        const viewer = yield* openViewer(source);
+        const ok = yield* Queue.take(viewer.events);
+        expect(ok.state).toBe("ok");
+        const goodSnap = ok.snapshot;
+
+        // Corrupt JSON keeps last good data and stays parse_error on unchanged fallback.
+        yield* Effect.promise(() => writeAtomic(file, "{corrupt"));
+        yield* TestClock.adjust("30 seconds");
+        const bad = yield* Queue.take(viewer.events);
+        expect(bad).toMatchObject({
+          state: "parse_error",
+          snapshot: goodSnap,
+          lastGoodAtMs: 1_000_000,
+        });
+        yield* TestClock.adjust("30 seconds");
+        expect(yield* Queue.size(viewer.events)).toBe(0);
+
+        // Version 4 reports received/expected and keeps last good data.
+        yield* Effect.promise(() =>
+          writeAtomic(file, JSON.stringify({ version: 4, updated_at: 1060 })),
+        );
+        yield* TestClock.adjust("30 seconds");
+        const v4 = yield* Queue.take(viewer.events);
+        expect(v4).toMatchObject({
+          state: "unsupported_version",
+          receivedVersion: 4,
+          expectedVersion: 3,
+          snapshot: goodSnap,
+          lastGoodAtMs: 1_000_000,
+        });
+
+        // Deleted file reports missing and keeps last good data.
+        yield* Effect.promise(() => NodeFSP.unlink(file));
+        yield* TestClock.adjust("30 seconds");
+        const missing = yield* Queue.take(viewer.events);
+        expect(missing).toMatchObject({
+          state: "missing",
+          snapshot: goodSnap,
+          lastGoodAtMs: 1_000_000,
+        });
+      }).pipe(Effect.provide(envLayer(file)));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "updates on atomic rename with 200 ms debounce, ignores unchanged content, recovers missing/replaced dir",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        const fs = yield* FileSystem.FileSystem;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "ci-watch-" });
+        const subDir = NodePath.join(root, "sub");
+        const file = NodePath.join(subDir, "snapshot.json");
+        let listener: ((event: string, filename: string | null) => void) | null = null;
+        let watchOpens = 0;
+        const fakeWatch = Layer.succeed(DirectoryWatchBackend, {
+          watch: (dir, cb) => {
+            watchOpens += 1;
+            listener = cb;
+            const real = NodeFS.watch(dir, () => {});
+            return {
+              on: (e, h) => real.on(e, h),
+              close: () => {
+                listener = null;
+                real.close();
+              },
+            };
+          },
+          statIdentity: (dir) => {
+            try {
+              const s = NodeFS.statSync(dir, { bigint: true });
+              return `${s.dev}:${s.ino}`;
+            } catch {
+              return null;
+            }
+          },
+          realPath: (p) => Effect.succeed(p),
+        });
+
+        yield* Effect.gen(function* () {
+          const source = yield* CiSnapshot.CiSnapshotSource;
+          const viewer = yield* openViewer(source);
+          // Directory does not exist yet -> missing, 0 watches opened.
+          expect((yield* Queue.take(viewer.events)).state).toBe("missing");
+          expect(watchOpens).toBe(0);
+
+          // Create directory and file -> recovers on 30 s fallback and opens watcher.
+          yield* Effect.promise(() => NodeFSP.mkdir(subDir));
+          yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1030 })));
+          yield* TestClock.adjust("30 seconds");
+          const recovered = yield* Queue.take(viewer.events);
+          expect(recovered).toMatchObject({ state: "ok", snapshot: { updatedAtMs: 1_030_000 } });
+          expect(watchOpens).toBe(1);
+
+          // Atomic rename fires watcher -> waits 200 ms debounce, coalescing rapid bursts.
+          yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1031 })));
+          listener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("100 millis");
+          expect(yield* Queue.size(viewer.events)).toBe(0);
+          yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1032 })));
+          listener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("199 millis");
+          expect(yield* Queue.size(viewer.events)).toBe(0);
+          yield* TestClock.adjust("1 millis");
+          const renamed = yield* Queue.take(viewer.events);
+          expect(renamed.snapshot?.updatedAtMs).toBe(1_032_000);
+
+          // Unchanged content sends nothing.
+          listener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("200 millis");
+          expect(yield* Queue.size(viewer.events)).toBe(0);
+
+          // Replaced parent directory recovers on 30 s fallback with a fresh watcher.
+          const altDir = NodePath.join(root, "sub-new");
+          yield* Effect.promise(() => NodeFSP.mkdir(altDir));
+          yield* Effect.promise(() =>
+            writeAtomic(NodePath.join(altDir, "snapshot.json"), validPayload({ updated_at: 1062 })),
+          );
+          yield* Effect.promise(() => NodeFSP.rm(subDir, { recursive: true, force: true }));
+          yield* Effect.promise(() => NodeFSP.rename(altDir, subDir));
+          yield* TestClock.adjust("30 seconds");
+          const afterDirSwap = yield* Queue.take(viewer.events);
+          expect(afterDirSwap.snapshot?.updatedAtMs).toBe(1_062_000);
+          expect(watchOpens).toBe(2);
+        }).pipe(Effect.provide(envLayer(file).pipe(Layer.provide(fakeWatch))));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "does zero work with zero viewers, shares one watch/read across viewers, stops 5 s after last leaves",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        let reads = 0;
+        let watches = 0;
+        let closes = 0;
+        const payload = Buffer.from(validPayload({ updated_at: 1000 }), "utf8");
+        const testLayer = envLayer("/synthetic/dir/snapshot.json").pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(CiSnapshot.CiSnapshotReader, async () => {
+                reads += 1;
+                return { kind: "ok", bytes: payload };
+              }),
+              Layer.succeed(DirectoryWatchBackend, {
+                watch: () => {
+                  watches += 1;
+                  return {
+                    on: () => {},
+                    close: () => {
+                      closes += 1;
+                    },
+                  };
+                },
+                statIdentity: () => "1:1",
+                realPath: (p) => Effect.succeed(p),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const source = yield* CiSnapshot.CiSnapshotSource;
+          // 0 viewers: zero reads, zero watches even after 60 s.
+          yield* TestClock.adjust("60 seconds");
+          expect(reads).toBe(0);
+          expect(watches).toBe(0);
+
+          // 0 -> 1: one read, one watch.
+          const v1 = yield* openViewer(source);
+          expect((yield* Queue.take(v1.events)).state).toBe("ok");
+          expect(reads).toBe(1);
+          expect(watches).toBe(1);
+
+          // 1 -> 2: second viewer gets cached state promptly, no extra read or watch.
+          const v2 = yield* openViewer(source);
+          expect((yield* Queue.take(v2.events)).state).toBe("ok");
+          expect(reads).toBe(1);
+          expect(watches).toBe(1);
+
+          // 2 -> 1 -> 0: watcher lingers for 5 s, remount at 4 s reuses it.
+          yield* Fiber.interrupt(v1.fiber);
+          yield* Fiber.interrupt(v2.fiber);
+          yield* TestClock.adjust("4 seconds");
+          expect(closes).toBe(0);
+          const v3 = yield* openViewer(source);
+          expect((yield* Queue.take(v3.events)).state).toBe("ok");
+          expect(watches).toBe(1);
+          expect(closes).toBe(0);
+
+          // Interrupt last viewer and pass 5 s: watcher closes and no more reads happen.
+          yield* Fiber.interrupt(v3.fiber);
+          yield* TestClock.adjust("5 seconds");
+          expect(closes).toBe(1);
+          const readsAtStop = reads;
+          yield* TestClock.adjust("60 seconds");
+          expect(reads).toBe(readsAtStop);
+        }).pipe(Effect.provide(testLayer));
+      }),
+  );
+
+  it.effect("does not block subscribe while initial file read is pending", () =>
+    Effect.gen(function* () {
+      const gate = Promise.withResolvers<void>();
+      const testLayer = envLayer("/synthetic/dir/snapshot.json").pipe(
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeed(CiSnapshot.CiSnapshotReader, async () => {
+              await gate.promise;
+              return { kind: "missing" };
+            }),
+            Layer.succeed(DirectoryWatchBackend, {
+              watch: () => ({ on: () => {}, close: () => {} }),
+              statIdentity: () => "1:1",
+              realPath: (p) => Effect.succeed(p),
+            }),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const source = yield* CiSnapshot.CiSnapshotSource;
+        const viewer = yield* openViewer(source);
+        expect(yield* Queue.size(viewer.events)).toBe(0);
+        gate.resolve();
+        expect((yield* Queue.take(viewer.events)).state).toBe("missing");
+      }).pipe(Effect.provide(testLayer));
+    }),
+  );
+});

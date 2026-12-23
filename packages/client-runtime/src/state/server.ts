@@ -8,7 +8,7 @@ import {
 } from "../errors/translatable.ts";
 import {
   appendMonitorHistory,
-  type MonitorsSnapshot,
+  type MonitorsFeedState,
   type DesktopUpdateChannel,
   type DesktopUpdateState,
   type StagedUpdate,
@@ -1155,9 +1155,14 @@ export function createMonitorsFeedAtomFamily<R, E>(
     transform: (events) =>
       events.pipe(
         Stream.scan(
-          (): MonitorsSnapshot | null => null,
-          (previous, event): MonitorsSnapshot | null => {
-            if (event.type === "snapshot") return event;
+          (): MonitorsFeedState | null => null,
+          (previous, event): MonitorsFeedState | null => {
+            if (event.type === "snapshot") {
+              return { type: "snapshot", machines: event.machines, ci: previous?.ci ?? null };
+            }
+            if (event.type === "ci") {
+              return { type: "snapshot", machines: previous?.machines ?? [], ci: event.ci };
+            }
             if (previous === null) return null;
             return {
               type: "snapshot",
@@ -1174,6 +1179,7 @@ export function createMonitorsFeedAtomFamily<R, E>(
                       : appendMonitorHistory(history, machine.latest),
                 };
               }),
+              ci: previous.ci,
             };
           },
         ),

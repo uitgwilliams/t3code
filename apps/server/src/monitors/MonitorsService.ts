@@ -19,6 +19,7 @@ import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ResourceMonitorBinary from "../resourceTelemetry/ResourceMonitorBinary.ts";
 import { subscribeBeforeSnapshotWithoutMutex } from "../utils/subscribeBeforeSnapshot.ts";
+import * as CiSnapshotSource from "./CiSnapshotSource.ts";
 import { hostMonitorSamples } from "./HostMonitorStream.ts";
 
 type FailureReason = NonNullable<MonitorMachine["reason"]>;
@@ -62,6 +63,7 @@ const make = Effect.gen(function* () {
   const binary = yield* ResourceMonitorBinary.ResourceMonitorBinary;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const environment = yield* ServerEnvironment.ServerEnvironment;
+  const ci = yield* CiSnapshotSource.CiSnapshotSource;
   const changes = yield* PubSub.sliding<Omit<MonitorMachine, "label">>(1);
   const mutex = yield* Semaphore.make(1);
   const viewers = yield* SubscriptionRef.make(0);
@@ -279,11 +281,14 @@ const make = Effect.gen(function* () {
         type: "snapshot",
         machines: [{ ...subscription.latest, label, history: subscription.history }],
       }),
-      subscription.changes.pipe(
-        Stream.map((machine): MonitorsFeedEvent => ({
-          type: "update",
-          machines: [{ ...machine, label }],
-        })),
+      Stream.merge(
+        subscription.changes.pipe(
+          Stream.map((machine): MonitorsFeedEvent => ({
+            type: "update",
+            machines: [{ ...machine, label }],
+          })),
+        ),
+        ci.subscribe().pipe(Stream.map((state): MonitorsFeedEvent => ({ type: "ci", ci: state }))),
       ),
     );
   }, Stream.unwrap);
