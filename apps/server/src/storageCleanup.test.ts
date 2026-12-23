@@ -5720,23 +5720,93 @@ describe("bounded storage cleanup sweeps", () => {
         ),
     );
 
-    it.effect("keeps the project when the only bound checkout was missing before cleanup", () =>
-      runCleanupTest(
-        Effect.gen(function* () {
-          yield* TestClock.setTime(NOW_MS);
-          const fixture = yield* cleanupFixture();
-          const { repo, taskFolder, nested } = yield* nestedTaskFolder(fixture);
-          fixture.setThreads([makeThread("nested", "task", nested)]);
-          yield* fixture.command(repo.path, ["worktree", "remove", nested]);
+    it.effect.each(["live", "deleted", "retry after edits"] as const)(
+      "removes the project when the only bound checkout was removed earlier (%s)",
+      (scenario) =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* cleanupFixture();
+            const { repo, taskFolder, nested } = yield* nestedTaskFolder(fixture);
+            const project = taskFolder.projectPath;
+            const deleted = scenario === "deleted";
+            const thread = makeThread("nested", "task", nested, {
+              deletedAt: deleted ? at(-3 * DAY_MS) : null,
+            });
+            fixture.setThreads(deleted ? [] : [thread]);
+            fixture.setDeletedThreads(deleted ? [thread] : []);
+            if (scenario === "retry after edits") {
+              yield* fixture.command(repo.path, [
+                "worktree",
+                "add",
+                "--detach",
+                `${fixture.config.stateDir}/other`,
+              ]);
+              yield* fixture.fs.writeFileString(`${project}/tracked.txt`, "unsaved\n");
+              const first = yield* fixture.service.runNow;
+              expect(first.entries.find((entry) => entry.path === project)).toMatchObject({
+                outcome: "kept",
+                reason: "Has uncommitted changes (1 file)",
+              });
+              expect(yield* fixture.fs.exists(nested)).toBe(false);
+              yield* fixture.command(project, ["restore", "tracked.txt"]);
+            } else {
+              yield* fixture.command(repo.path, ["worktree", "remove", nested]);
+            }
 
-          const report = yield* fixture.service.runNow;
-          expect(report.entries.find((entry) => entry.path === nested)).toMatchObject({
-            outcome: "kept",
-            reason: "Worktree or task folder path could not be resolved",
-          });
-          expect(yield* fixture.fs.exists(taskFolder.projectPath)).toBe(true);
-        }),
-      ),
+            const report = yield* fixture.service.runNow;
+            expect(report.entries.find((entry) => entry.path === project)).toMatchObject({
+              outcome: "removed",
+              reason: deleted ? "Thread was deleted" : "Inactive for 30 days",
+            });
+            expect(yield* fixture.fs.exists(project)).toBe(false);
+          }),
+        ),
+    );
+
+    it.effect.each([
+      "registered",
+      "broken registration",
+      "dangling link",
+      "loop",
+      "redirected parent",
+    ] as const)(
+      "keeps the project when a missing nested checkout cannot be verified (%s)",
+      (scenario) =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* cleanupFixture();
+            const { repo, taskFolder, nested } = yield* nestedTaskFolder(fixture);
+            fixture.setThreads([makeThread("nested", "task", nested)]);
+            if (scenario === "registered") {
+              yield* fixture.fs.remove(nested, { recursive: true });
+            } else {
+              yield* fixture.command(repo.path, ["worktree", "remove", nested]);
+              if (scenario === "broken registration") {
+                const admin = `${repo.path}/.git/worktrees/other`;
+                yield* fixture.fs.makeDirectory(admin, { recursive: true });
+                yield* fixture.fs.symlink(`${admin}/gitdir`, `${admin}/gitdir`);
+              } else if (scenario === "redirected parent") {
+                const parent = `${taskFolder.projectPath}/dist`;
+                yield* fixture.fs.rename(parent, `${parent}-moved`);
+                yield* fixture.fs.symlink(`${parent}-moved`, parent);
+              } else {
+                yield* fixture.fs.symlink(
+                  scenario === "loop" ? nested : `${nested}-absent`,
+                  nested,
+                );
+              }
+            }
+
+            const report = yield* fixture.service.runNow;
+            expect(report.entries.find((entry) => entry.path === nested)).toMatchObject({
+              outcome: "kept",
+              reason: "Worktree or task folder path could not be resolved",
+            });
+            expect(yield* fixture.fs.exists(taskFolder.projectPath)).toBe(true);
+          }),
+        ),
     );
 
     it.effect(

@@ -1739,6 +1739,57 @@ const make = Effect.gen(function* () {
     });
     return gitDir.stdout.replace(/\n$/, "");
   });
+  // listWorktreePaths omits prunable and damaged worktrees. After a restart the admin
+  // directory name is unknown, so account for every registration in the recorded repository.
+  const registrationGone = Effect.fn("StorageCleanup.registrationGone")(
+    function* (repository: string, checkout: string) {
+      const result = yield* git.execute({
+        operation: "StorageCleanup.registrationGone",
+        cwd: repository,
+        args: ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"],
+      });
+      const [root, common, ...extra] = result.stdout.replace(/\n$/, "").split("\n");
+      if (
+        result.stdoutTruncated ||
+        !root ||
+        !common ||
+        extra.length !== 0 ||
+        !path.isAbsolute(common) ||
+        pathKey(root) !== pathKey(repository) ||
+        pathKey(yield* fs.realPath(repository)) !== pathKey(repository) ||
+        pathKey(yield* fs.realPath(common)) !== pathKey(common)
+      )
+        return false;
+      const registrations = path.join(common, "worktrees");
+      const stat = yield* fs.lstat(registrations).pipe(
+        Effect.catchIf(
+          (error) => errorCode(error) === "ENOENT",
+          () => Effect.succeed(null),
+        ),
+      );
+      if (stat === null) return true;
+      if (stat.type !== "Directory") return false;
+      for (const name of yield* fs.readDirectory(registrations)) {
+        const admin = path.join(registrations, name);
+        const backlink = path.join(admin, "gitdir");
+        if (
+          (yield* fs.lstat(admin)).type !== "Directory" ||
+          (yield* fs.lstat(backlink)).type !== "File"
+        )
+          return false;
+        const target = (yield* fs.readFileString(backlink)).replace(/\n$/, "");
+        const registered = path.resolve(admin, target);
+        if (
+          path.basename(registered) !== ".git" ||
+          pathKey(registered) === pathKey(path.join(checkout, ".git")) ||
+          (yield* fs.lstat(registered)).type !== "File"
+        )
+          return false;
+      }
+      return true;
+    },
+    Effect.orElseSucceed(() => false),
+  );
   const exactMergedPullRequest = Effect.fn("StorageCleanup.exactMergedPullRequest")(function* (
     cwd: string,
     branch: string,
@@ -2825,11 +2876,20 @@ const make = Effect.gen(function* () {
           return budget.limits.maxPullRequestRefreshes <= 0
             ? keep(prRefreshExceededReason())
             : deferCandidate("pr-refresh-cap");
-        // TaskFolders inspects children before their holders. Only accept an absent checkout
-        // after approving its removal and seeing both it and its Git registration disappear.
+        // A task folder keeps its nested checkout record until the holder is removed, even
+        // when a previous sweep removed the child and then stopped.
+        const missingRepository =
+          missingPaths.has(worktreePath) &&
+          taskFolder?.projectIsWorktree &&
+          inside(taskFolder.projectPath, worktreePath)
+            ? taskFolder.repositories.find((repo) => repo.worktreePath === worktreePath)
+            : undefined;
         let approvedAdminDir: string | undefined;
         const recheckCheckoutKey = Effect.fnUntraced(function* (target: string) {
-          if (approvedAdminDir === undefined || path.resolve(target) !== worktreePath)
+          if (
+            (approvedAdminDir === undefined && missingRepository === undefined) ||
+            path.resolve(target) !== worktreePath
+          )
             return yield* freshPathKey(target);
           const absent = (result: Effect.Effect<unknown, PlatformError>) =>
             result.pipe(
@@ -2841,11 +2901,16 @@ const make = Effect.gen(function* () {
           if (
             !(yield* absent(readFreshPathKey(target))) ||
             !(yield* absent(fs.lstat(worktreePath))) ||
-            !(yield* absent(fs.lstat(approvedAdminDir)))
+            (approvedAdminDir !== undefined && !(yield* absent(fs.lstat(approvedAdminDir))))
           )
             return null;
           const parent = yield* freshPathKey(path.dirname(worktreePath));
-          return parent === null ? null : pathKey(path.join(parent, path.basename(worktreePath)));
+          if (
+            parent === null ||
+            (missingRepository && parent !== pathKey(path.dirname(worktreePath)))
+          )
+            return null;
+          return pathKey(path.join(parent, path.basename(worktreePath)));
         });
         // Re-read this path's threads and sessions so new activity cancels removal. Screening before
         // the lease reuses the sweep's snapshot; the check under the lease reads everything again.
@@ -2857,6 +2922,11 @@ const make = Effect.gen(function* () {
             if (checkoutKey === null || folderKey === null) return unresolvedCheckoutReason;
             if (checkoutKey !== worktreeKey || folderKey !== guardedPaths[1])
               return "worktree or task folder path changed since check";
+            if (
+              missingRepository &&
+              !(yield* registrationGone(missingRepository.repositoryPath, worktreePath))
+            )
+              return unresolvedCheckoutReason;
           }
           const latestProjects = fresh ? yield* projectStore.listShells() : snapshot.projects;
           if (
