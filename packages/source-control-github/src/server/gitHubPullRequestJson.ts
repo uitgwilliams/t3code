@@ -751,9 +751,7 @@ function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): Rea
           status,
           description: trimmed(check.description),
           url: trimmed(check.detailsUrl) ?? trimmed(check.targetUrl),
-          ...(status === "pending" && run != null && run.runAttempt > 1
-            ? { runAttempt: run.runAttempt }
-            : {}),
+          ...(run != null && run.runAttempt > 1 ? { runAttempt: run.runAttempt } : {}),
           ...(["QUEUED", "WAITING", "PENDING", "REQUESTED"].includes(check.status ?? "")
             ? { queued: true }
             : {}),

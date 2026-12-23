@@ -100,11 +100,21 @@ const ThreadPullRequestWatchFastWake = Schema.Struct({
   ),
 });
 
+const CheckOutcome = Schema.Literals(["passed", "failed"]);
+
 export const ThreadPullRequestWatch = Schema.Struct({
   startedAt: IsoDateTime,
   headSha: Schema.NullOr(TrimmedNonEmptyString),
   failedChecks: Schema.Array(TrimmedNonEmptyString),
-  reportedCheckOutcomes: Schema.optional(Schema.Array(Schema.Literals(["passed", "failed"]))),
+  reportedCheckOutcomes: Schema.optional(
+    Schema.Union([
+      Schema.Array(CheckOutcome),
+      Schema.Struct({
+        outcome: CheckOutcome,
+        runs: Schema.Array(TrimmedNonEmptyString),
+      }),
+    ]),
+  ),
   passed: Schema.Boolean,
   passedChecks: Schema.Array(TrimmedNonEmptyString).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),

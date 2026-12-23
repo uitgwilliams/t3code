@@ -1009,7 +1009,7 @@ describe("evaluatePullRequestWatchFastWake", () => {
       headSha: "aaaaaaaaaa",
       passed: true,
       passedChecks: ["A"],
-      reportedCheckOutcomes: ["passed"],
+      reportedCheckOutcomes: { outcome: "passed", runs: [`${run(1)}/attempts/1`] },
       checksPending: false,
       checksAwaitedSince: null,
       ...overrides,
@@ -1323,5 +1323,105 @@ describe("evaluatePullRequestWatchFastWake", () => {
     assert.include(text, "cannot tell whether its check results");
     assert.equal(notification.summary, "#3: ready for review, checks not proven new");
     assert.equal(notification.outcome, "updated");
+  });
+});
+
+describe("real PR check results", () => {
+  const job = (
+    status: PullRequestCheck["status"],
+    runId: number,
+    jobId = 1,
+    runAttempt = 1,
+  ): PullRequestCheck => ({
+    ...check(`job-${jobId}`, status),
+    url: `${run(runId)}/job/${jobId}`,
+    runAttempt,
+  });
+
+  it.each(["success", "failure"] as const)("wakes once for %s after a skipped run", (status) => {
+    const skipped = evaluatePullRequestWatch(
+      watch(),
+      detail({ checks: [job("skipped", 1)] }),
+      noRemarks,
+    );
+    assert.deepEqual(skipped.changes, []);
+    const result = detail({ checks: [job(status, 2), job("skipped", 2, 2)] });
+    const completed = evaluatePullRequestWatch(skipped.next, result, noRemarks);
+    assert.deepEqual(
+      completed.changes.map((change) => change.kind),
+      [status === "success" ? "checks-passed" : "checks-finished"],
+    );
+    assert.deepEqual(evaluatePullRequestWatch(completed.next, result, noRemarks).changes, []);
+  });
+
+  it.each([false, true])(
+    "a skipped baseline leaves the first real pass actionable (fast wake: %s)",
+    (fastWake) => {
+      const read = (current: ThreadPullRequestWatch, checks: PullRequestCheck[]) =>
+        fastWake
+          ? evaluatePullRequestWatchFastWake(
+              current,
+              { ...detail({ checks }), isDraft: false, readyForReviewAt: STARTED },
+              noRemarks,
+              0,
+            )
+          : evaluatePullRequestWatch(current, detail({ checks }), noRemarks);
+
+      const baseline = read(watch({ awaitingBaseline: "all" }), [job("skipped", 1)]);
+      assert.deepEqual(baseline.changes, []);
+      const completed = read(baseline.next, [job("success", 2)]);
+      assert.equal(completed.changes[0]?.kind, "checks-passed");
+      assert.deepEqual(read(completed.next, [job("success", 2)]).changes, []);
+    },
+  );
+
+  it("keeps a neutral-only result quiet", () => {
+    const neutral = evaluatePullRequestWatch(
+      watch(),
+      detail({ checks: [job("neutral", 1)] }),
+      noRemarks,
+    );
+    assert.deepEqual(neutral.changes, []);
+    assert.isFalse(neutral.next.passed);
+  });
+
+  it.each(["success", "failure"] as const)(
+    "wakes once for a rerun that ends in %s again",
+    (status) => {
+      const read = (current: ThreadPullRequestWatch, checks: PullRequestCheck[]) =>
+        evaluatePullRequestWatch(current, detail({ checks }), noRemarks);
+      const first = read(watch(), [job(status, 1)]);
+      const rerun = read(first.next, [job(status, 1, 1, 2)]);
+      assert.equal(rerun.changes[0]?.kind, first.changes[0]?.kind);
+      const restored = decodeWatch(encodeWatch(rerun.next));
+      const running = read(restored, [job(status, 1, 1, 2), job("pending", 1, 2, 2)]);
+      assert.deepEqual(running.changes, []);
+      const laterJob = read(running.next, [job(status, 1, 1, 2), job(status, 1, 2, 2)]);
+      assert.deepEqual(laterJob.changes, []);
+      const newRun = read(laterJob.next, [job(status, 2)]);
+      assert.equal(newRun.changes[0]?.kind, first.changes[0]?.kind);
+      assert.deepEqual(read(newRun.next, [job(status, 2)]).changes, []);
+      assert.deepEqual(
+        evaluatePullRequestWatch(
+          newRun.next,
+          detail({ headSha: "bbbbbbbbbb", checks: [job(status, 2)] }),
+          noRemarks,
+        ).changes,
+        newRun.changes,
+      );
+    },
+  );
+
+  it("recovers a stored watch that already counted skipped jobs as passed", () => {
+    const stored = decodeWatch({
+      ...watch({ headSha: "aaaaaaaaaa" }),
+      passed: true,
+      passedChecks: ["job-1"],
+      reportedCheckOutcomes: ["passed"],
+    });
+    const green = detail({ checks: [job("success", 2)] });
+    const recovered = evaluatePullRequestWatch(stored, green, noRemarks);
+    assert.equal(recovered.changes[0]?.kind, "checks-passed");
+    assert.deepEqual(evaluatePullRequestWatch(recovered.next, green, noRemarks).changes, []);
   });
 });
