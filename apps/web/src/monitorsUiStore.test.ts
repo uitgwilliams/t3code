@@ -60,6 +60,8 @@ it("restores the dock preference when leaving the route-owned expanded view", as
   expect(store.getState()).toEqual({ mode: "docked", width: 480, tab: "host:local" });
   rememberMonitorsTab("overview");
   expect(store.getState()).toEqual({ mode: "docked", width: 480, tab: "overview" });
+  rememberMonitorsTab("ci");
+  expect(store.getState()).toEqual({ mode: "docked", width: 480, tab: "ci" });
 });
 
 it("retains width and tab from an older persisted expanded view", async () => {

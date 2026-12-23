@@ -1,0 +1,339 @@
+import type { MonitorsCiJob, MonitorsCiSnapshot, MonitorsCiState } from "@t3tools/contracts";
+import { describe, expect, it } from "vite-plus/test";
+import {
+  buildCiHistoryChart,
+  CI_NEUTRAL_BAR,
+  CI_OTHER_COLOR,
+  CI_SERIES_PALETTE,
+  ciJobBarColor,
+  ciJobConclusion,
+  ciJobEstimate,
+  ciJobUrl,
+  ciOldestWaitSec,
+  ciPrUrl,
+  classifyCiJobs,
+  formatCiDuration,
+  resolveCiFeedView,
+} from "./ciTab.logic";
+
+const NOW = 1_700_000_000_000;
+
+function makeSnapshot(overrides: Partial<MonitorsCiSnapshot> = {}): MonitorsCiSnapshot {
+  return {
+    version: 3,
+    updatedAtMs: NOW - 8_000,
+    pollFailed: false,
+    errorCount: 0,
+    apiRequestsTotal: 155,
+    limits: null,
+    history: null,
+    pools: null,
+    jobs: null,
+    recent: null,
+    droppedRows: 0,
+    ...overrides,
+  };
+}
+
+function makeCiState(overrides: Partial<MonitorsCiState> = {}): MonitorsCiState {
+  return {
+    state: "ok",
+    staleCause: null,
+    receivedVersion: null,
+    expectedVersion: 3,
+    snapshot: makeSnapshot(),
+    lastGoodAtMs: NOW - 8_000,
+    ...overrides,
+  };
+}
+
+function makeJob(overrides: Partial<MonitorsCiJob> = {}): MonitorsCiJob {
+  return {
+    jobId: "123456",
+    repo: "example/app",
+    workflow: "Checks",
+    name: "unit tests",
+    pool: "pool-a",
+    pr: 12,
+    branch: "main",
+    runner: "runner-1",
+    status: "in_progress",
+    sinceMs: NOW - 60_000,
+    estimateSec: 120,
+    bairHost: "host-a",
+    ...overrides,
+  };
+}
+
+describe("resolveCiFeedView", () => {
+  it("resolves loading, unavailable, and disconnected states with and without last-good snapshot", () => {
+    expect(resolveCiFeedView(null, true, false, NOW)).toMatchObject({
+      kind: "loading",
+      snapshot: null,
+      muted: false,
+      ageSec: null,
+    });
+    expect(resolveCiFeedView(null, true, true, NOW)).toMatchObject({
+      kind: "unavailable",
+      snapshot: null,
+      muted: false,
+    });
+    expect(resolveCiFeedView(null, false, false, NOW)).toMatchObject({
+      kind: "disconnected",
+      snapshot: null,
+      muted: false,
+      ageSec: null,
+    });
+    const lastGood = makeSnapshot({ updatedAtMs: NOW - 90_000 });
+    expect(
+      resolveCiFeedView(
+        makeCiState({ state: "ok", snapshot: lastGood, lastGoodAtMs: NOW - 90_000 }),
+        false,
+        false,
+        NOW,
+      ),
+    ).toMatchObject({
+      kind: "disconnected",
+      snapshot: lastGood,
+      muted: true,
+      ageSec: 90,
+    });
+  });
+
+  it("resolves ok and all three stale causes without negative age", () => {
+    expect(resolveCiFeedView(makeCiState(), true, false, NOW)).toMatchObject({
+      kind: "ok",
+      muted: false,
+      ageSec: 8,
+      aheadSec: null,
+    });
+    expect(
+      resolveCiFeedView(
+        makeCiState({
+          state: "stale",
+          staleCause: "age",
+          lastGoodAtMs: NOW - 240_000,
+          snapshot: makeSnapshot({ updatedAtMs: NOW - 240_000 }),
+        }),
+        true,
+        false,
+        NOW,
+      ),
+    ).toMatchObject({ kind: "stale", staleCause: "age", muted: true, ageSec: 240, aheadSec: null });
+    expect(
+      resolveCiFeedView(
+        makeCiState({ state: "stale", staleCause: "poll_failed", lastGoodAtMs: NOW - 45_000 }),
+        true,
+        false,
+        NOW,
+      ),
+    ).toMatchObject({ kind: "stale", staleCause: "poll_failed", muted: true, ageSec: 45 });
+    expect(
+      resolveCiFeedView(
+        makeCiState({
+          state: "stale",
+          staleCause: "future",
+          lastGoodAtMs: NOW + 95_000,
+          snapshot: makeSnapshot({ updatedAtMs: NOW + 95_000 }),
+        }),
+        true,
+        false,
+        NOW,
+      ),
+    ).toMatchObject({
+      kind: "stale",
+      staleCause: "future",
+      muted: true,
+      ageSec: 0,
+      aheadSec: 95,
+    });
+  });
+
+  it.each(["missing", "read_error", "parse_error", "unsupported_version"] as const)(
+    "handles %s with and without a last-good snapshot",
+    (state) => {
+      const withoutSnap = resolveCiFeedView(
+        makeCiState({
+          state,
+          snapshot: null,
+          lastGoodAtMs: null,
+          receivedVersion: state === "unsupported_version" ? 4 : null,
+        }),
+        true,
+        false,
+        NOW,
+      );
+      expect(withoutSnap).toMatchObject({ kind: state, snapshot: null, muted: false });
+      if (state === "unsupported_version") {
+        expect(withoutSnap.receivedVersion).toBe(4);
+        expect(withoutSnap.expectedVersion).toBe(3);
+      }
+
+      const snap = makeSnapshot({ updatedAtMs: NOW - 300_000 });
+      const withSnap = resolveCiFeedView(
+        makeCiState({ state, snapshot: snap, lastGoodAtMs: NOW - 300_000 }),
+        true,
+        false,
+        NOW,
+      );
+      expect(withSnap).toMatchObject({ kind: state, snapshot: snap, muted: true, ageSec: 300 });
+    },
+  );
+
+  it("drops any snapshot for unconfigured", () => {
+    expect(
+      resolveCiFeedView(makeCiState({ state: "unconfigured" }), true, false, NOW),
+    ).toMatchObject({ kind: "unconfigured", snapshot: null, muted: false });
+  });
+});
+
+describe("durations, estimates, jobs, conclusions, and links", () => {
+  it("formats durations cleanly", () => {
+    expect(formatCiDuration(0)).toBe("0s");
+    expect(formatCiDuration(45)).toBe("45s");
+    expect(formatCiDuration(96)).toBe("1m 36s");
+    expect(formatCiDuration(364)).toBe("6m 04s");
+    expect(formatCiDuration(3660)).toBe("1h 01m");
+  });
+
+  it("computes percent, over, and none estimates", () => {
+    expect(ciJobEstimate(null, 100)).toEqual({ kind: "none" });
+    expect(ciJobEstimate(50, null)).toEqual({ kind: "none" });
+    expect(ciJobEstimate(50, 0)).toEqual({ kind: "none" });
+    expect(ciJobEstimate(71, 100)).toEqual({ kind: "percent", percent: 71 });
+    expect(ciJobEstimate(196, 100)).toEqual({ kind: "over", overSec: 96 });
+  });
+
+  it("classifies running, waiting, and unknown job statuses and tracks capping", () => {
+    expect(classifyCiJobs(null)).toBeNull();
+    const res = classifyCiJobs({
+      items: [
+        makeJob({ jobId: "1", status: "in_progress" }),
+        makeJob({ jobId: "2", status: "queued" }),
+        makeJob({ jobId: "3", status: "custom_status" }),
+      ],
+      total: 250,
+    });
+    expect(res).toMatchObject({ shown: 3, total: 250, capped: true });
+    expect(res?.running).toHaveLength(1);
+    expect(res?.waiting).toHaveLength(1);
+    expect(res?.other.map((j) => j.status)).toEqual(["custom_status"]);
+  });
+
+  it("computes oldest wait and returns null when all sinceMs are null", () => {
+    expect(ciOldestWaitSec([], NOW)).toBeNull();
+    expect(ciOldestWaitSec([makeJob({ sinceMs: null })], NOW)).toBeNull();
+    expect(
+      ciOldestWaitSec(
+        [makeJob({ sinceMs: NOW - 60_000 }), makeJob({ sinceMs: NOW - 250_000 })],
+        NOW,
+      ),
+    ).toBe(250);
+  });
+
+  it("maps known conclusions and preserves unknown conclusion text verbatim", () => {
+    expect(ciJobConclusion("success")).toEqual({ kind: "passed", raw: "success" });
+    expect(ciJobConclusion("failure")).toEqual({ kind: "failed", raw: "failure" });
+    expect(ciJobConclusion("timed_out")).toEqual({ kind: "timed_out", raw: "timed_out" });
+    expect(ciJobConclusion("cancelled")).toEqual({ kind: "cancelled", raw: "cancelled" });
+    expect(ciJobConclusion("skipped")).toEqual({ kind: "skipped", raw: "skipped" });
+    expect(ciJobConclusion("stale_custom")).toEqual({ kind: "unknown", raw: "stale_custom" });
+  });
+
+  it("builds strict PR and job links only when repo and number are valid", () => {
+    expect(ciPrUrl("example/app", 12)).toBe("https://github.com/example/app/pull/12");
+    expect(ciPrUrl(null, 12)).toBeNull();
+    expect(ciPrUrl("example/app", null)).toBeNull();
+    expect(ciPrUrl("example/..", 12)).toBeNull();
+    expect(ciPrUrl("example/app", 0)).toBeNull();
+    expect(ciJobUrl("example/app", "712345678901")).toBe(
+      "https://github.com/example/app/runs/712345678901",
+    );
+    expect(ciJobUrl(null, "712345678901")).toBeNull();
+    expect(ciJobUrl("example/app", null)).toBeNull();
+    expect(ciJobUrl("example/app", "abc")).toBeNull();
+  });
+});
+
+describe("buildCiHistoryChart and ciJobBarColor", () => {
+  it("returns null for null or empty history", () => {
+    expect(buildCiHistoryChart(null, NOW)).toBeNull();
+    expect(buildCiHistoryChart({ "pool-a": { points: [], total: 0 } }, NOW)).toBeNull();
+  });
+
+  it("preserves gaps, marks partial multi-pool minutes, uses host breakdown or pool name, and groups overflow into Other", () => {
+    const baseMin = Math.floor(NOW / 60_000) * 60_000;
+    const chart = buildCiHistoryChart(
+      {
+        "pool-bair": {
+          total: 2,
+          points: [
+            {
+              atMs: baseMin - 2 * 60_000,
+              running: 5,
+              queued: 2,
+              hosts: {
+                "host-a": { running: 1, queued: 0 },
+                "host-b": { running: 1, queued: 1 },
+                "host-c": { running: 1, queued: 0 },
+                "host-d": { running: 1, queued: 0 },
+                "host-e": { running: 1, queued: 1 },
+              },
+            },
+            {
+              atMs: baseMin,
+              running: 2,
+              queued: 1,
+              hosts: { "host-a": { running: 2, queued: 1 } },
+            },
+          ],
+        },
+        "pool-extra": {
+          total: 1,
+          points: [{ atMs: baseMin, running: 1, queued: 1, hosts: null }],
+        },
+      },
+      baseMin,
+    );
+    expect(chart).not.toBeNull();
+    // 6 distinct series total: first 4 named + Other in chart, all 6 named in table
+    expect(chart!.tableSeries).toEqual([
+      "host-a",
+      "host-b",
+      "host-c",
+      "host-d",
+      "host-e",
+      "pool-extra",
+    ]);
+    expect(chart!.chartSeries.map((s) => (s.isOther ? "OTHER" : s.name))).toEqual([
+      "host-a",
+      "host-b",
+      "host-c",
+      "host-d",
+      "OTHER",
+    ]);
+    // Every legend color is unique and never reuses the neutral/waiting color
+    const legendColors = chart!.chartSeries.map((s) => s.colorClass);
+    expect(new Set(legendColors).size).toBe(legendColors.length);
+    expect(legendColors).not.toContain(CI_NEUTRAL_BAR);
+    expect(chart!.otherNames).toEqual(["host-e", "pool-extra"]);
+
+    // Minute -2 only had pool-bair (partial); minute -1 is a gap; minute 0 had both pools (complete)
+    const slotMinus2 = chart!.slots[57]!;
+    const slotMinus1 = chart!.slots[58]!;
+    const slotNow = chart!.slots[59]!;
+    expect(slotMinus2).toMatchObject({ gap: false, partial: true, waiting: 2 });
+    expect(slotMinus1).toMatchObject({ gap: true, partial: false, waiting: null });
+    expect(slotNow).toMatchObject({ gap: false, partial: false, waiting: 2 });
+    expect(slotNow.bySeries["pool-extra"]).toBe(1);
+    expect(slotNow.bySeries["host-a"]).toBe(2);
+    expect(chart!.lastPointAtMs).toBe(baseMin);
+
+    // C5: running job bar color matches legend, matches Other for grouped machine, and falls back to neutral for jobs-only machine
+    expect(ciJobBarColor("host-a", chart)).toBe(CI_SERIES_PALETTE[0]);
+    expect(ciJobBarColor("host-e", chart)).toBe(CI_OTHER_COLOR);
+    expect(ciJobBarColor("host-only-in-jobs", chart)).toBe(CI_NEUTRAL_BAR);
+    expect(ciJobBarColor(null, chart)).toBe(CI_NEUTRAL_BAR);
+    expect(ciJobBarColor("host-a", null)).toBe(CI_NEUTRAL_BAR);
+  });
+});

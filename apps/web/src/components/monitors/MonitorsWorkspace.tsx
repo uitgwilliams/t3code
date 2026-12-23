@@ -14,6 +14,7 @@ import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 import { useMonitorUptime } from "./machineDetail.logic";
+import { MonitorCiTab } from "./MonitorCiTab";
 import { MonitorMachineDetail } from "./MonitorMachineDetail";
 import { monitorStatus, resolveMonitorTab } from "./monitors.logic";
 
@@ -141,7 +142,8 @@ function MonitorReadings({
 }) {
   const gt = useGT();
   const feed = useAtomValue(serverEnvironment.monitorsFeed({ environmentId, input: {} }));
-  const machines = AsyncResult.getOrElse(feed, () => null)?.machines ?? EMPTY_MACHINES;
+  const snapshot = AsyncResult.getOrElse(feed, () => null);
+  const machines = snapshot?.machines ?? EMPTY_MACHINES;
   const selected = resolveMonitorTab(tab, machines);
   const machine = machines.find(({ id }) => selected === `host:${id}`);
   return (
@@ -161,11 +163,20 @@ function MonitorReadings({
               {label}
             </ToggleGroupItem>
           ))}
+          <ToggleGroupItem value="ci">
+            <T>CI</T>
+          </ToggleGroupItem>
         </ToggleGroup>
       </nav>
       <div className="@container min-h-0 flex-1 overflow-auto">
         <div className="p-3">
-          {machine ? (
+          {selected === "ci" ? (
+            <MonitorCiTab
+              ci={snapshot?.ci ?? null}
+              connected={connected}
+              failed={feed._tag === "Failure"}
+            />
+          ) : machine ? (
             <MonitorMachineDetail
               key={machine.id}
               machine={machine}
