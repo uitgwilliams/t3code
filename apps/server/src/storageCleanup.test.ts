@@ -5049,12 +5049,19 @@ describe("bounded storage cleanup sweeps", () => {
               unreadable = alias;
               break;
           }
+          const missingSubfolder =
+            scenario === "dangling alias" || scenario === "missing suffix under aliased parent";
           const other = makeThread(
             "other",
             scenario === "retargeted then deleted" ? "feature" : "other",
             binding,
             {
-              deletedAt: scenario === "retargeted then deleted" ? null : deletion,
+              deletedAt:
+                deleted && missingSubfolder
+                  ? at(-60_000)
+                  : scenario === "retargeted then deleted"
+                    ? null
+                    : deletion,
               latestRunCompletedAt: at(-60_000),
             },
           );
@@ -5085,7 +5092,9 @@ describe("bounded storage cleanup sweeps", () => {
           if (keep) {
             yield* TestClock.adjust(3 * DAY_MS);
             yield* fixture.service.runNow;
-            expect(yield* fs.exists(target)).toBe(scenario !== "retargeted then deleted");
+            expect(yield* fs.exists(target)).toBe(
+              scenario !== "retargeted then deleted" && !(deleted && missingSubfolder),
+            );
           }
         }),
       ),
@@ -5905,6 +5914,8 @@ describe("bounded storage cleanup sweeps", () => {
         "leaf link to a sibling checkout",
         "leaf link to a subfolder",
         "linked parent and subfolder",
+        "leaf link to a missing subfolder",
+        "linked parent and missing subfolder",
       ] as const)("expires a %s exactly 48 hours after deletion", (shape) =>
         runCleanupTest(
           Effect.gen(function* () {
@@ -5943,7 +5954,7 @@ describe("bounded storage cleanup sweeps", () => {
             yield* fs.symlink(config.worktreesDir, parent);
             if (shape.endsWith("subfolder")) {
               destination = `${checkout}/dist`;
-              yield* fs.makeDirectory(destination);
+              if (!shape.includes("missing")) yield* fs.makeDirectory(destination);
             }
             yield* fs.symlink(destination, leaf);
             const linkedParentPath = destination.replace(config.worktreesDir, parent);

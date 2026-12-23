@@ -2927,14 +2927,13 @@ const make = Effect.gen(function* () {
               const target = member.worktreePath!;
               const { key, protect, missing } = yield* recheckBinding(target, member.id);
               const storedInFolder = isGuarded(pathKey(target));
-              const mayTouchFolder = key === null || isGuarded(key);
               const recentlyDeleted =
                 member.deletedAt === null ||
                 DateTime.toEpochMillis(member.deletedAt) > deletionCutoff;
-              if (
-                key === null ||
-                (mayTouchFolder && !storedInFolder && protect && (missing || recentlyDeleted))
-              )
+              // An expired link with a missing target was outside the sweep's binding set.
+              if (key !== null && missing && !storedInFolder && !recentlyDeleted) continue;
+              const mayTouchFolder = key === null || isGuarded(key);
+              if (key === null || (mayTouchFolder && !storedInFolder && protect && recentlyDeleted))
                 unsafeDeletedBinding = true;
               if (mayTouchFolder || storedInFolder) freshDeleted.push(member);
             }
