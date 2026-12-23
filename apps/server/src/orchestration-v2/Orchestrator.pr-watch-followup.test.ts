@@ -7,6 +7,7 @@ import {
   type OrchestrationV2ServerCommand,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Queue from "effect/Queue";
 import { AgentUnwatchRun, agentUnwatchItemPrefix } from "./delegatedTaskWatch.ts";
@@ -641,3 +642,135 @@ it.effect.each(["Stop", "explicit", "unwatch"] as const)(
     );
   },
 );
+
+const activateGoal = (threadId: ThreadId): ProviderEventBuilder => ({
+  _tag: "ProviderEventBuilder",
+  label: "provider activates a goal",
+  threadId,
+  build: Effect.fn("Story.activateGoal")(function* (turn, ctx) {
+    const { providerThreads } = yield* projectionOf(ctx.orchestrator, turn.threadId);
+    const providerThread = providerThreads.find((row) => row.id === turn.providerThreadId);
+    assert.isDefined(providerThread);
+    return {
+      events: [
+        {
+          type: "provider_thread.updated",
+          driver: turn.driver,
+          providerThread: {
+            ...providerThread!,
+            goal: { objective: "Finish the release", status: "active" },
+            updatedAt: yield* DateTime.now,
+          },
+        },
+      ],
+      ingested: (event) =>
+        event.type === "provider-thread.updated" && event.payload.goal?.status === "active",
+    };
+  }),
+});
+
+it.effect(
+  "queues a PR wake on an active goal without passive steering and delivers it once after the turn",
+  () => {
+    const t = Thread.ref("goal-no-passive-pr-wake");
+    return Story.make({
+      name: "goal-no-passive-pr-wake",
+      providers: {
+        codex: {
+          capabilities: {
+            turns: { supportsActiveSteering: true, supportsPassiveSteering: false },
+          },
+        },
+      },
+    })(
+      Story.runningTurn(t, "first"),
+      Story.emit(activateGoal(t)),
+      Story.when(watch(t, true), read(t, "head-1", false)),
+      Story.runs(t, ["running", "queued"]),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "head-1 passed"),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.runs(t, ["completed", "completed"]),
+      Story.projection(t, ({ messages }) => {
+        const wakes = messages.filter((message) => message.text === "head-1 passed");
+        assert.lengthOf(wakes, 1);
+      }),
+    );
+  },
+);
+
+it.effect.each([false, true])(
+  "steers a PR wake once when passive steering is supported (activeGoal: %s)",
+  (activeGoal) => {
+    const t = Thread.ref(`passive-pr-wake-${String(activeGoal)}`);
+    return story(
+      Story.runningTurn(t, "first"),
+      ...(activeGoal ? [Story.emit(activateGoal(t))] : []),
+      Story.when(watch(t, true), read(t, "head-1", false)),
+      Story.runs(t, ["running"]),
+      Story.call(Provider.steerTurn, { threadId: t, text: "head-1 passed" }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit({
+        _tag: "ProviderEventBuilder",
+        label: "provider reads the head-1 notice",
+        threadId: t,
+        build: (turn) =>
+          Effect.succeed({
+            events: [
+              {
+                type: "steer.updated",
+                driver: turn.driver,
+                threadId: turn.threadId,
+                runId: turn.runId,
+                messageId: MessageId.make("message:pr-watch:head-1"),
+                status: "completed",
+              },
+            ],
+            ingested: (event) =>
+              event.type === "turn-item.updated" &&
+              event.payload.type === "notification" &&
+              event.payload.status === "completed",
+          }),
+      }),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.runs(t, ["completed"]),
+      Story.projection(t, ({ messages }) => {
+        const wakes = messages.filter((message) => message.text === "head-1 passed");
+        assert.lengthOf(wakes, 1);
+      }),
+    );
+  },
+);
+
+it.effect("still steers a goal notice on an active goal without passive steering", () => {
+  const t = Thread.ref("goal-notice-no-passive");
+  return Story.make({
+    name: "goal-notice-no-passive",
+    providers: {
+      codex: {
+        capabilities: {
+          turns: { supportsActiveSteering: true, supportsPassiveSteering: false },
+        },
+      },
+    },
+  })(
+    Story.runningTurn(t, "first"),
+    Story.emit(activateGoal(t)),
+    Story.when(
+      Thread.queue(t, "Goal progress notice", {
+        createdBy: "agent",
+        creationSource: "server",
+        notification: {
+          source: { kind: "command" },
+          summary: "Goal progress",
+          outcome: "updated",
+        },
+      }),
+    ),
+    Story.runs(t, ["running"]),
+    Story.call(Provider.steerTurn, { threadId: t, text: "Goal progress notice" }),
+    Story.succeed(Provider.steerTurn),
+    Story.emit(Provider.turnCompleted(t)),
+    Story.runs(t, ["completed"]),
+  );
+});

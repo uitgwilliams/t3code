@@ -9903,7 +9903,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           session.value.providerSession.capabilities.turns.supportsActiveSteering &&
           session.value.providerSession.capabilities.turns.activeSteeringInterruptsTools !== true &&
           (!prWake ||
-            providerThread.goal?.status === "active" ||
             session.value.providerSession.capabilities.turns.supportsPassiveSteering === true) &&
           !(yield* stopReachedRun(command, command.threadId, active.id))
         ) {

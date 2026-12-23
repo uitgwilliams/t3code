@@ -467,8 +467,7 @@ export const layer: Layer.Layer<
             if (
               !turns.supportsActiveSteering ||
               turns.activeSteeringInterruptsTools === true ||
-              (loaded.providerThread.goal?.status !== "active" &&
-                turns.supportsPassiveSteering !== true) ||
+              turns.supportsPassiveSteering !== true ||
               hasPassiveSteerBlockers(state) ||
               pullRequestWatchSteerMustQueue(state.thread, storedMessage) ||
               (yield* projections.hasRunInterruptRequest(input.threadId, run.id))
