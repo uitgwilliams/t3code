@@ -6893,5 +6893,635 @@ describe("bounded storage cleanup sweeps", () => {
           ),
       );
     });
+
+    describe("deferred candidate counts", () => {
+      const readSavedCursor = (
+        fixture: Effect.Success<ReturnType<typeof cleanupFixture>>,
+      ): Effect.Effect<string | null> =>
+        fixture.fs.readFileString(`${fixture.config.stateDir}/storage-cleanup-cursor.json`).pipe(
+          Effect.map((raw) => (JSON.parse(raw) as { readonly lastKey: string }).lastKey),
+          Effect.orElseSucceed(() => null),
+        );
+
+      it.effect.each(["time-budget", "memory-pressure"] as const)(
+        "excludes missing checkouts after a %s stop without extra reads and preserves sweep rotation",
+        (reason) =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              yield* TestClock.setTime(NOW_MS);
+              const sql = yield* SqlClient.SqlClient;
+              const fixture = yield* cleanupFixture(
+                {
+                  ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+                  worktreeOnDelete: true,
+                },
+                sql,
+              ).pipe(Effect.provideService(HostProcess.Platform, "linux"));
+              yield* insertCleanupProject(sql, fixture.repo);
+              const first = yield* addWorktree(fixture, "a-first");
+              const missing = `${fixture.config.worktreesDir}/m-missing`;
+              const remaining = yield* addWorktree(fixture, "z-remaining");
+              const deleted = at(-3 * DAY_MS);
+              yield* insertCleanupThread(
+                sql,
+                makeThread("a-first", "a-first", first, { deletedAt: deleted }),
+              );
+              yield* insertCleanupThread(
+                sql,
+                makeThread("m-missing", "m-missing", missing, { deletedAt: deleted }),
+              );
+              yield* insertCleanupThread(
+                sql,
+                makeThread("z-remaining", "z-remaining", remaining, { deletedAt: deleted }),
+              );
+              fixture.setThreads([]);
+              const realFirst = yield* fixture.fs.realPath(first);
+              let stopped = false;
+              let gitAtStop = 0;
+              let existsAtStop = 0;
+              fixture.setOnGitExecute((input) =>
+                input.operation !== "StorageCleanup.cleanupGit"
+                  ? Effect.void
+                  : Effect.gen(function* () {
+                      if (!stopped) {
+                        stopped = true;
+                        if (reason === "time-budget") yield* TestClock.adjust("5 minutes");
+                        else
+                          fixture.setProcMeminfo(
+                            "MemTotal: 16777216 kB\nMemAvailable: 262144 kB\n",
+                          );
+                      }
+                      gitAtStop = fixture.gitInspections();
+                      existsAtStop = fixture.existsCalls().length;
+                    }),
+              );
+
+              const firstSweep = yield* fixture.service.runNow;
+              expect(yield* fixture.fs.exists(first)).toBe(false);
+              expect(yield* fixture.fs.exists(remaining)).toBe(true);
+              expect(yield* readSavedCursor(fixture)).toBe(`${realFirst}\0a-first`);
+              expect(fixture.gitInspections()).toBe(gitAtStop);
+              expect(
+                fixture
+                  .existsCalls()
+                  .slice(existsAtStop)
+                  .filter((target) => target === missing || target === remaining),
+              ).toEqual([]);
+              expect(firstSweep.deferred).toEqual({
+                count: 1,
+                reasons: [{ reason, count: 1 }],
+              });
+
+              if (reason === "memory-pressure") {
+                fixture.setProcMeminfo("MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n");
+              }
+              const secondSweep = yield* fixture.service.runNow;
+              expect(yield* fixture.fs.exists(remaining)).toBe(false);
+              expect(secondSweep.deferred).toBeUndefined();
+              expect(yield* readSavedCursor(fixture)).toBeNull();
+            }).pipe(Effect.provide(Sqlite.layerMemory)),
+          ),
+      );
+
+      it.effect.each([
+        { reason: "time-budget" as const, firstOutcome: "removed" as const },
+        { reason: "memory-pressure" as const, firstOutcome: "removed" as const },
+        { reason: "time-budget" as const, firstOutcome: "kept" as const },
+        { reason: "memory-pressure" as const, firstOutcome: "kept" as const },
+        { reason: "candidate-cap" as const, firstOutcome: "removed" as const },
+      ])(
+        "excludes already-$firstOutcome duplicate deleted threads after $reason while preserving rotation",
+        ({ reason, firstOutcome }) =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              yield* TestClock.setTime(NOW_MS);
+              const sql = yield* SqlClient.SqlClient;
+              const fixture = yield* cleanupFixture(
+                {
+                  ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+                  worktreeOnDelete: true,
+                },
+                sql,
+              ).pipe(
+                Effect.provideService(HostProcess.Platform, "linux"),
+                Effect.provideService(
+                  StorageCleanup.SweepLimits,
+                  reason === "candidate-cap" ? { maxCandidates: 1 } : {},
+                ),
+              );
+              yield* insertCleanupProject(sql, fixture.repo);
+              const first = yield* addWorktree(fixture, "a-first");
+              const remaining = yield* addWorktree(fixture, "z-remaining");
+              if (firstOutcome === "kept") {
+                yield* fixture.fs.writeFileString(`${first}/tracked.txt`, "unsaved edit\n");
+              }
+              const deleted = at(-3 * DAY_MS);
+              const realFirst = yield* fixture.fs.realPath(first);
+              if (reason === "candidate-cap") {
+                // Start cursor right after a-dup so the sweep processes b-first, hits the cap on
+                // z-remaining, and then visits wrapped-around a-dup after b-first removed the path.
+                yield* fixture.fs.writeFileString(
+                  `${fixture.config.stateDir}/storage-cleanup-cursor.json`,
+                  `${JSON.stringify({ version: 1, lastKey: `${realFirst}\0a-dup` })}\n`,
+                );
+                yield* insertCleanupThread(
+                  sql,
+                  makeThread("a-dup", "a-first", first, { deletedAt: deleted }),
+                );
+                yield* insertCleanupThread(
+                  sql,
+                  makeThread("b-first", "a-first", first, { deletedAt: deleted }),
+                );
+              } else {
+                yield* insertCleanupThread(
+                  sql,
+                  makeThread("a-first", "a-first", first, { deletedAt: deleted }),
+                );
+                yield* insertCleanupThread(
+                  sql,
+                  makeThread("z-dup", "a-first", first, { deletedAt: deleted }),
+                );
+              }
+              yield* insertCleanupThread(
+                sql,
+                makeThread("z-remaining", "z-remaining", remaining, { deletedAt: deleted }),
+              );
+              fixture.setThreads([]);
+              let gitAtStop = 0;
+              let existsAtStop = 0;
+              let stopped = false;
+              const triggerOp =
+                firstOutcome === "removed"
+                  ? "StorageCleanup.cleanupGit"
+                  : "StorageCleanup.localChanges";
+              if (reason !== "candidate-cap") {
+                fixture.setOnGitExecute((input) =>
+                  input.operation !== triggerOp
+                    ? Effect.void
+                    : Effect.gen(function* () {
+                        if (!stopped) {
+                          stopped = true;
+                          if (reason === "time-budget") yield* TestClock.adjust("5 minutes");
+                          else
+                            fixture.setProcMeminfo(
+                              "MemTotal: 16777216 kB\nMemAvailable: 262144 kB\n",
+                            );
+                        }
+                        gitAtStop = fixture.gitInspections();
+                        existsAtStop = fixture.existsCalls().length;
+                      }),
+                );
+              }
+
+              const firstSweep = yield* fixture.service.runNow;
+              expect(yield* fixture.fs.exists(first)).toBe(firstOutcome === "kept");
+              expect(yield* fixture.fs.exists(remaining)).toBe(true);
+              const expectedCursor =
+                reason === "candidate-cap" ? `${realFirst}\0b-first` : `${realFirst}\0a-first`;
+              expect(yield* readSavedCursor(fixture)).toBe(expectedCursor);
+              if (reason !== "candidate-cap") {
+                expect(fixture.gitInspections()).toBe(gitAtStop);
+                expect(
+                  fixture
+                    .existsCalls()
+                    .slice(existsAtStop)
+                    .filter((target) => target === first || target === remaining),
+                ).toEqual([]);
+              }
+              expect(firstSweep.deferred).toEqual({
+                count: 1,
+                reasons: [{ reason, count: 1 }],
+              });
+
+              if (reason === "memory-pressure") {
+                fixture.setProcMeminfo("MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n");
+              }
+              const secondSweep = yield* fixture.service.runNow;
+              expect(yield* fixture.fs.exists(remaining)).toBe(false);
+              expect(yield* fixture.fs.exists(first)).toBe(firstOutcome === "kept");
+              if (reason === "candidate-cap") {
+                expect(secondSweep.deferred).toBeUndefined();
+                expect(yield* readSavedCursor(fixture)).toBeNull();
+              } else {
+                expect(secondSweep.deferred).toBeUndefined();
+                expect(yield* readSavedCursor(fixture)).toBeNull();
+              }
+            }).pipe(Effect.provide(Sqlite.layerMemory)),
+          ),
+      );
+
+      it.effect.each([
+        "time-budget",
+        "memory-pressure",
+        "candidate-cap",
+        "pr-refresh-cap",
+        "startup-memory-pressure",
+      ] as const)(
+        "counts two deleted threads on different checkouts of one task folder once (%s)",
+        (mode) =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              yield* TestClock.setTime(NOW_MS);
+              const sql = yield* SqlClient.SqlClient;
+              const isPrRefresh = mode === "pr-refresh-cap";
+              const fixture = yield* cleanupFixture(
+                {
+                  ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+                  worktreeOnDelete: true,
+                  worktreeOnMerge: isPrRefresh,
+                },
+                sql,
+              ).pipe(
+                Effect.provideService(HostProcess.Platform, "linux"),
+                Effect.provideService(
+                  StorageCleanup.SweepLimits,
+                  mode === "candidate-cap"
+                    ? { maxCandidates: 2 }
+                    : isPrRefresh
+                      ? { maxPullRequestRefreshes: 1 }
+                      : {},
+                ),
+              );
+              yield* insertCleanupProject(sql, fixture.repo);
+              let remote: string | undefined;
+              if (isPrRefresh) {
+                remote = yield* fixture.fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+                yield* fixture.command(remote, ["init", "--bare", "-b", "main"]);
+                yield* fixture.command(fixture.repo, ["remote", "add", "origin", remote]);
+                yield* fixture.command(fixture.repo, ["push", "origin", "main"]);
+              }
+              const trackedRemote = isPrRefresh
+                ? yield* fixture.fs.makeTempDirectoryScoped({ prefix: "cleanup-api-remote-" })
+                : undefined;
+              if (trackedRemote !== undefined) {
+                yield* fixture.command(trackedRemote, ["init", "--bare", "-b", "main"]);
+              }
+              const api = yield* createTrackedRepo(
+                fixture,
+                "api",
+                trackedRemote !== undefined ? { remote: trackedRemote } : undefined,
+              );
+              const taskFolder = yield* createCleanupTaskFolder(fixture, fixture.repo, [api]);
+              const nested = taskFolder.repositories[0]!.worktreePath;
+              const deleted = at(-3 * DAY_MS);
+              yield* insertCleanupThread(
+                sql,
+                makeThread("task-project", "task", taskFolder.projectPath, { deletedAt: deleted }),
+              );
+              yield* insertCleanupThread(
+                sql,
+                makeThread("task-nested", "task", nested, { deletedAt: deleted }),
+              );
+
+              if (mode === "startup-memory-pressure") {
+                fixture.setThreads([]);
+                let existsAtStop = 0;
+                let gitAtStop = 0;
+                fixture.setProcMeminfo(
+                  Effect.sync(() => {
+                    existsAtStop = fixture.existsCalls().length;
+                    gitAtStop = fixture.gitInspections();
+                    return "MemTotal: 16777216 kB\nMemAvailable: 262144 kB\n";
+                  }),
+                );
+
+                const firstSweep = yield* fixture.service.runNow;
+                expect(yield* fixture.fs.exists(taskFolder.root)).toBe(true);
+                expect(fixture.existsCalls().length).toBe(existsAtStop);
+                expect(fixture.gitInspections()).toBe(gitAtStop);
+                expect(firstSweep.deferred).toEqual({
+                  count: 1,
+                  reasons: [{ reason: "memory-pressure", count: 1 }],
+                });
+
+                fixture.setProcMeminfo("MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n");
+                const secondSweep = yield* fixture.service.runNow;
+                expect(yield* fixture.fs.exists(taskFolder.root)).toBe(false);
+                expect(secondSweep.deferred).toBeUndefined();
+                expect(yield* readSavedCursor(fixture)).toBeNull();
+                return;
+              }
+
+              const first = yield* addWorktree(
+                fixture,
+                "aaa-first",
+                isPrRefresh ? { commitMessage: "a", pushToRemote: true } : {},
+              );
+              const realFirst = yield* fixture.fs.realPath(first);
+              if (isPrRefresh) {
+                const headA = (yield* fixture.command(first, ["rev-parse", "HEAD"])).stdout.trim();
+                yield* fixture.fs.writeFileString(`${nested}/tracked.txt`, "ship\n");
+                yield* fixture.command(nested, ["commit", "-am", "ship"]);
+                const nestedHead = (yield* fixture.command(nested, [
+                  "rev-parse",
+                  "HEAD",
+                ])).stdout.trim();
+                fixture.setBranchPullRequests({
+                  "aaa-first": {
+                    number: 1,
+                    title: "aaa-first",
+                    url: "https://github.com/example/repo/pull/1",
+                    baseRef: "main",
+                    headRef: "aaa-first",
+                    headSha: headA,
+                    state: "open",
+                    repositoryKey: null,
+                    updatedAt: "2026-06-08T12:00:00.000Z",
+                  },
+                  [`${nested}#task`]: {
+                    number: 2,
+                    title: "task",
+                    url: "https://github.com/example/repo/pull/2",
+                    baseRef: "main",
+                    headRef: "task",
+                    headSha: nestedHead,
+                    state: "merged",
+                    repositoryKey: null,
+                    updatedAt: "2026-06-08T12:00:00.000Z",
+                  },
+                });
+                fixture.setThreads([
+                  makeThread("aaa-first", "aaa-first", first, {
+                    latestRunCompletedAt: at(-3 * DAY_MS),
+                  }),
+                ]);
+              } else {
+                yield* insertCleanupThread(
+                  sql,
+                  makeThread("aaa-first", "aaa-first", first, { deletedAt: deleted }),
+                );
+                fixture.setThreads([]);
+              }
+
+              let gitAtStop = 0;
+              let existsAtStop = 0;
+              if (mode === "time-budget" || mode === "memory-pressure") {
+                fixture.setOnGitExecute((input) =>
+                  input.operation !== "StorageCleanup.cleanupGit"
+                    ? Effect.void
+                    : Effect.gen(function* () {
+                        if (mode === "time-budget") yield* TestClock.adjust("5 minutes");
+                        else
+                          fixture.setProcMeminfo(
+                            "MemTotal: 16777216 kB\nMemAvailable: 262144 kB\n",
+                          );
+                        gitAtStop = fixture.gitInspections();
+                        existsAtStop = fixture.existsCalls().length;
+                      }),
+                );
+              }
+
+              const firstSweep = yield* fixture.service.runNow;
+              expect(yield* fixture.fs.exists(first)).toBe(isPrRefresh);
+              expect(yield* fixture.fs.exists(taskFolder.root)).toBe(true);
+              expect(yield* readSavedCursor(fixture)).toBe(`${realFirst}\0aaa-first`);
+              if (mode === "time-budget" || mode === "memory-pressure") {
+                expect(fixture.gitInspections()).toBe(gitAtStop);
+                expect(
+                  fixture
+                    .existsCalls()
+                    .slice(existsAtStop)
+                    .filter(
+                      (target) =>
+                        target === taskFolder.root ||
+                        target === taskFolder.projectPath ||
+                        target === nested,
+                    ),
+                ).toEqual([]);
+              }
+              expect(firstSweep.deferred).toEqual({
+                count: 1,
+                reasons: [{ reason: mode, count: 1 }],
+              });
+
+              if (mode === "memory-pressure") {
+                fixture.setProcMeminfo("MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n");
+              }
+              const secondSweep = yield* fixture.service.runNow;
+              expect(yield* fixture.fs.exists(taskFolder.root)).toBe(false);
+              if (isPrRefresh) {
+                expect(yield* fixture.fs.exists(first)).toBe(true);
+                expect(secondSweep.deferred).toEqual({
+                  count: 1,
+                  reasons: [{ reason: "pr-refresh-cap", count: 1 }],
+                });
+              } else {
+                expect(secondSweep.deferred).toBeUndefined();
+                expect(yield* readSavedCursor(fixture)).toBeNull();
+              }
+            }).pipe(Effect.provide(Sqlite.layerMemory)),
+          ),
+      );
+
+      it.effect.each([
+        "candidate-cap",
+        "pr-refresh-cap",
+        "time-budget",
+        "memory-pressure",
+      ] as const)(
+        "reports and rotates to a second deleted thread on a kept shared checkout after %s",
+        (reason) =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              yield* TestClock.setTime(NOW_MS);
+              const sql = yield* SqlClient.SqlClient;
+              const isRefresh = reason === "pr-refresh-cap";
+              const fixture = yield* cleanupFixture(
+                {
+                  ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+                  worktreeOnDelete: true,
+                  worktreeOnMerge: isRefresh,
+                },
+                sql,
+              ).pipe(
+                Effect.provideService(HostProcess.Platform, "linux"),
+                Effect.provideService(
+                  StorageCleanup.SweepLimits,
+                  reason === "candidate-cap"
+                    ? { maxCandidates: 2 }
+                    : isRefresh
+                      ? { maxPullRequestRefreshes: 1 }
+                      : {},
+                ),
+              );
+              yield* insertCleanupProject(sql, fixture.repo);
+              const remote = yield* fixture.fs.makeTempDirectoryScoped({
+                prefix: "cleanup-remote-",
+              });
+              yield* fixture.command(remote, ["init", "--bare", "-b", "main"]);
+              yield* fixture.command(fixture.repo, ["remote", "add", "origin", remote]);
+              yield* fixture.command(fixture.repo, ["push", "origin", "main"]);
+              const first = yield* addWorktree(fixture, "aaa", {
+                commitMessage: "a",
+                pushToRemote: true,
+              });
+              const shared = yield* addWorktree(
+                fixture,
+                "bbb",
+                isRefresh ? { commitMessage: "b" } : {},
+              );
+              const deleted = at(-3 * DAY_MS);
+              const realShared = yield* fixture.fs.realPath(shared);
+              const headA = (yield* fixture.command(first, ["rev-parse", "HEAD"])).stdout.trim();
+              const headB = (yield* fixture.command(shared, ["rev-parse", "HEAD"])).stdout.trim();
+              const pullRequest = (branch: string, headSha: string, state: "open" | "merged") => ({
+                number: 1,
+                title: branch,
+                url: `https://github.com/example/repo/pull/${branch}`,
+                baseRef: "main",
+                headRef: branch,
+                headSha,
+                state,
+                repositoryKey: null,
+                updatedAt: "2026-06-08T12:00:00.000Z",
+              });
+              fixture.setBranchPullRequests({
+                aaa: pullRequest("aaa", headA, "open"),
+                bbb: pullRequest("bbb", headB, "merged"),
+              });
+              if (reason === "candidate-cap") {
+                yield* fixture.fs.writeFileString(`${first}/tracked.txt`, "dirty\n");
+              }
+              const wrongBranch = makeThread("x1", "older-branch", shared, {
+                deletedAt: deleted,
+                latestRunCompletedAt: deleted,
+              });
+              const matchingBranch = makeThread("x2", "bbb", shared, {
+                deletedAt: deleted,
+                latestRunCompletedAt: deleted,
+              });
+              if (isRefresh) {
+                fixture.setThreads([
+                  makeThread("a", "aaa", first, { latestRunCompletedAt: deleted }),
+                ]);
+              } else {
+                fixture.setThreads([]);
+                if (reason === "candidate-cap") {
+                  yield* insertCleanupThread(
+                    sql,
+                    makeThread("a", "aaa", first, {
+                      deletedAt: deleted,
+                      latestRunCompletedAt: deleted,
+                    }),
+                  );
+                }
+              }
+              yield* insertCleanupThread(sql, wrongBranch);
+              yield* insertCleanupThread(sql, matchingBranch);
+
+              let stopped = false;
+              let gitAtStop = 0;
+              let existsAtStop = 0;
+              if (reason === "time-budget" || reason === "memory-pressure") {
+                fixture.setOnGitExecute((input) =>
+                  input.operation !== "StorageCleanup.branchChanged" || input.cwd !== shared
+                    ? Effect.void
+                    : Effect.gen(function* () {
+                        if (!stopped) {
+                          stopped = true;
+                          if (reason === "time-budget") yield* TestClock.adjust("5 minutes");
+                          else
+                            fixture.setProcMeminfo(
+                              "MemTotal: 16777216 kB\nMemAvailable: 262144 kB\n",
+                            );
+                        }
+                        gitAtStop = fixture.gitInspections();
+                        existsAtStop = fixture.existsCalls().length;
+                      }),
+                );
+              }
+
+              const firstSweep = yield* fixture.service.runNow;
+              expect(yield* fixture.fs.exists(shared)).toBe(true);
+              expect(yield* readSavedCursor(fixture)).toBe(`${realShared}\0x1`);
+              if (reason === "time-budget" || reason === "memory-pressure") {
+                expect(fixture.gitInspections()).toBe(gitAtStop);
+                expect(fixture.existsCalls().length).toBe(existsAtStop);
+              }
+              expect(firstSweep.deferred).toEqual({
+                count: 1,
+                reasons: [{ reason, count: 1 }],
+              });
+
+              if (reason === "memory-pressure") {
+                fixture.setProcMeminfo("MemTotal: 16777216 kB\nMemAvailable: 8388608 kB\n");
+              }
+              const secondSweep = yield* fixture.service.runNow;
+              expect(secondSweep.entries.find((entry) => entry.path === shared)).toMatchObject({
+                outcome: "removed",
+                reason: "Thread was deleted",
+              });
+              expect(yield* fixture.fs.exists(shared)).toBe(false);
+            }).pipe(Effect.provide(Sqlite.layerMemory)),
+          ),
+      );
+
+      it.effect(
+        "still counts a deferred task folder whose named nested checkout is missing after a time stop",
+        () =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              yield* TestClock.setTime(NOW_MS);
+              const sql = yield* SqlClient.SqlClient;
+              const fixture = yield* cleanupFixture(
+                {
+                  ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+                  worktreeOnDelete: true,
+                },
+                sql,
+              );
+              yield* insertCleanupProject(sql, fixture.repo);
+              const api = yield* createTrackedRepo(fixture, "api");
+              const taskFolder = yield* createCleanupTaskFolder(fixture, fixture.repo, [api]);
+              const nested = taskFolder.repositories[0]!.worktreePath;
+              yield* fixture.command(api.path, ["worktree", "remove", nested]);
+              const first = yield* addWorktree(fixture, "aaa-first");
+              const realFirst = yield* fixture.fs.realPath(first);
+              const deleted = at(-3 * DAY_MS);
+              yield* insertCleanupThread(
+                sql,
+                makeThread("aaa-first", "aaa-first", first, { deletedAt: deleted }),
+              );
+              yield* insertCleanupThread(
+                sql,
+                makeThread("task-nested", "task", nested, { deletedAt: deleted }),
+              );
+              fixture.setThreads([]);
+              let gitAtStop = 0;
+              let existsAtStop = 0;
+              fixture.setOnGitExecute((input) =>
+                input.operation !== "StorageCleanup.cleanupGit"
+                  ? Effect.void
+                  : Effect.gen(function* () {
+                      yield* TestClock.adjust("5 minutes");
+                      gitAtStop = fixture.gitInspections();
+                      existsAtStop = fixture.existsCalls().length;
+                    }),
+              );
+
+              const firstSweep = yield* fixture.service.runNow;
+              expect(yield* fixture.fs.exists(first)).toBe(false);
+              expect(yield* fixture.fs.exists(taskFolder.root)).toBe(true);
+              expect(yield* readSavedCursor(fixture)).toBe(`${realFirst}\0aaa-first`);
+              expect(fixture.gitInspections()).toBe(gitAtStop);
+              expect(
+                fixture
+                  .existsCalls()
+                  .slice(existsAtStop)
+                  .filter((target) => target === taskFolder.root || target === nested),
+              ).toEqual([]);
+              expect(firstSweep.deferred).toEqual({
+                count: 1,
+                reasons: [{ reason: "time-budget", count: 1 }],
+              });
+
+              const secondSweep = yield* fixture.service.runNow;
+              expect(yield* fixture.fs.exists(taskFolder.root)).toBe(false);
+              expect(secondSweep.deferred).toBeUndefined();
+              expect(yield* readSavedCursor(fixture)).toBeNull();
+            }).pipe(Effect.provide(Sqlite.layerMemory)),
+          ),
+      );
+    });
   });
 });

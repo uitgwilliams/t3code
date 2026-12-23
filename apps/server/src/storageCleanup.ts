@@ -2029,6 +2029,33 @@ const make = Effect.gen(function* () {
     };
   };
 
+  // A stopped sweep uses stored folder roots without resolving paths or opening folders.
+  const readTaskFolderCandidateKeys = Effect.fn("StorageCleanup.readTaskFolderCandidateKeys")(
+    function* () {
+      const rows = yield* sql<{ root: string; realRoot: string }>`
+        SELECT root, real_root AS "realRoot" FROM task_folders
+      `.pipe(NodeSqliteClient.readOnly);
+      const roots = new Map<string, { key: string; roots: readonly [string, string] }>();
+      for (const row of rows) {
+        const key = pathKey(row.realRoot);
+        const entry = { key, roots: [path.resolve(row.root), path.resolve(row.realRoot)] as const };
+        roots.set(pathKey(row.root), entry);
+        roots.set(key, entry);
+      }
+      return (worktreeKey: string, named = worktreeKey) => {
+        if (roots.size === 0) return { key: worktreeKey, roots: null };
+        for (let current of [worktreeKey, pathKey(named)]) {
+          for (; ; current = pathKey(path.dirname(current))) {
+            const entry = roots.get(current);
+            if (entry !== undefined) return entry;
+            if (pathKey(path.dirname(current)) === current) break;
+          }
+        }
+        return { key: worktreeKey, roots: null };
+      };
+    },
+  );
+
   // Database-only count of distinct checkouts an enabled rule could act on (zero fs or Git calls).
   const countDatabaseEligibleWorktrees = Effect.fn("StorageCleanup.countDatabaseEligibleWorktrees")(
     function* (serverSettings: ServerSettings, now: number) {
@@ -2056,6 +2083,7 @@ const make = Effect.gen(function* () {
         deletedKeys,
         serverSettings,
       );
+      const candidateTaskFolder = yield* readTaskFolderCandidateKeys();
       const eligiblePaths = new Set<string>();
       for (const thread of rawCandidates) {
         const worktreeKey = keyOf(thread.worktreePath!);
@@ -2069,7 +2097,8 @@ const make = Effect.gen(function* () {
           serverSettings,
           now,
         });
-        if (evaluated.dbEligible) eligiblePaths.add(worktreeKey);
+        if (evaluated.dbEligible)
+          eligiblePaths.add(candidateTaskFolder(worktreeKey, thread.worktreePath!).key);
       }
       return eligiblePaths.size;
     },
@@ -2559,29 +2588,58 @@ const make = Effect.gen(function* () {
           ];
     let sawDeferral = false;
     let nextCursorKey: string | null = null;
+    const candidateTaskFolder = yield* readTaskFolderCandidateKeys();
     const deferredPaths = new Set<string>();
-    const markCandidateDeferred = (worktreeKey: string, reason: StorageCleanupDeferralReason) => {
+    const handledKeys = new Set<string>();
+    const handledKey = (
+      { thread, worktreePath }: (typeof candidates)[number],
+      info: ReturnType<typeof candidateTaskFolder>,
+    ) =>
+      !("workspaceRoot" in thread)
+        ? null
+        : info.roots !== null
+          ? `tf\0${thread.projectId}\0${thread.linkOrigin ?? ""}\0${info.key}`
+          : `wt\0${thread.projectId}\0${thread.branch ?? ""}\0${worktreePath}`;
+    const alreadyHandled = (
+      candidate: (typeof candidates)[number],
+      info: ReturnType<typeof candidateTaskFolder>,
+      group: ReadonlyArray<OrchestrationV2ThreadShell>,
+    ) => {
+      const key = group.length === 0 ? handledKey(candidate, info) : null;
+      return (
+        handledKeys.has(info.key) ||
+        handledKeys.has(candidate.worktreeKey) ||
+        (key !== null && handledKeys.has(key))
+      );
+    };
+    const markCandidateDeferred = (key: string, reason: StorageCleanupDeferralReason) => {
       sawDeferral = true;
-      if (deferredPaths.has(worktreeKey)) return;
-      deferredPaths.add(worktreeKey);
+      if (deferredPaths.has(key)) return;
+      deferredPaths.add(key);
       budget.recordDeferred(reason);
     };
     const deferRemainingEligible = (startIndex: number, reason: SweepStopReason) => {
       sawDeferral = true;
       for (let index = startIndex; index < candidates.length; index++) {
         const candidate = candidates[index]!;
-        if (deferredPaths.has(candidate.worktreeKey)) continue;
+        const info = candidateTaskFolder(candidate.worktreeKey, candidate.worktreePath);
+        const group = groups.get(candidate.worktreeKey) ?? [];
+        const missing = info.roots
+          ? info.roots.some((root) => missingPaths.has(root))
+          : missingPaths.has(candidate.worktreePath);
+        if (deferredPaths.has(info.key) || missing || alreadyHandled(candidate, info, group))
+          continue;
         const evaluated = evaluateWorktreeCandidate({
           thread: candidate.thread,
           worktreeKey: candidate.worktreeKey,
-          group: groups.get(candidate.worktreeKey) ?? [],
+          group,
           scratchRootKey,
           threadsById,
           projectsById,
           serverSettings,
           now,
         });
-        if (evaluated.dbEligible) markCandidateDeferred(candidate.worktreeKey, reason);
+        if (evaluated.dbEligible) markCandidateDeferred(info.key, reason);
       }
     };
     // Deleted threads can share a checkout. Reuse only reasons to keep it, never permission to remove it.
@@ -2598,8 +2656,10 @@ const make = Effect.gen(function* () {
         deferRemainingEligible(candidateIndex, stoppedByTimeOrMemory);
         break;
       }
-      const { thread, worktreePath, worktreeKey, cursorKey } = candidates[candidateIndex]!;
+      const candidate = candidates[candidateIndex]!;
+      const { thread, worktreePath, worktreeKey, cursorKey } = candidate;
       const group = groups.get(worktreeKey) ?? [];
+      const info = candidateTaskFolder(worktreeKey, worktreePath);
       const evaluated = evaluateWorktreeCandidate({
         thread,
         worktreeKey,
@@ -2630,7 +2690,8 @@ const make = Effect.gen(function* () {
       const worktreePaths = [worktreePath, worktreeKey];
       const alreadyStopped = budget.stopReason();
       if (alreadyStopped !== null) {
-        if (!dbEligible || deferredPaths.has(worktreeKey)) continue;
+        if (!dbEligible || deferredPaths.has(info.key) || alreadyHandled(candidate, info, group))
+          continue;
         if (missingPaths.has(worktreePath)) {
           const stoppedNow = yield* budget.checkTimeAndMemory();
           if (stoppedNow !== null) {
@@ -2644,7 +2705,7 @@ const make = Effect.gen(function* () {
           )
             continue;
         }
-        markCandidateDeferred(worktreeKey, alreadyStopped);
+        markCandidateDeferred(info.key, alreadyStopped);
         continue;
       }
       const entry: StorageCleanupReportEntry = {
@@ -2658,8 +2719,14 @@ const make = Effect.gen(function* () {
         bytes: null,
         files: null,
       };
+      let inTaskFolder = false;
+      const keepKey =
+        dbEligible && group.length === 0 && !scratch && info.roots === null
+          ? handledKey(candidate, info)
+          : null;
       const keep = (reason: string) => {
         if (deleted && settings.worktreeOnDelete) kept.push(worktreePath);
+        if (!inTaskFolder && keepKey !== null) handledKeys.add(keepKey);
         entries.push({ ...entry, reason: sentence(reason) });
       };
       // Reasons a provider session stop or finished deletion work can clear.
@@ -2667,10 +2734,13 @@ const make = Effect.gen(function* () {
         if (deleted && settings.worktreeOnDelete) waiting = true;
         return reason;
       };
-      const deferCandidate = (reason: StorageCleanupDeferralReason) =>
-        markCandidateDeferred(worktreeKey, reason);
+      const deferCandidate = (reason: StorageCleanupDeferralReason) => {
+        sawDeferral = true;
+        if (!alreadyHandled(candidate, info, group)) markCandidateDeferred(info.key, reason);
+      };
       yield* Effect.gen(function* () {
         const taskFolder = yield* taskFolders.find(worktreePath);
+        inTaskFolder = taskFolder !== null;
         // Terminals, sessions and project folders anywhere in a task folder protect all of it.
         const guardedPath = taskFolder?.root ?? worktreePath;
         const guardedKey = yield* canonical(guardedPath);
@@ -2690,7 +2760,10 @@ const make = Effect.gen(function* () {
           Effect.filter(keys, (key) =>
             key === worktreeKey ? Effect.succeed(false) : occupies(guardedPaths, key),
           ).pipe(Effect.map((nested) => nested.length));
-        if (!exists) return;
+        if (!exists) {
+          handledKeys.add(taskFolder === null ? worktreeKey : info.key);
+          return;
+        }
         if (deleted && !settings.worktreeOnDelete) return keep("no rules apply");
         const elsewhere = yield* threadsElsewhereInFolder(liveKeys);
         if (elsewhere > 0 || (members.length > 1 && worktreeOwner(members) === undefined))
@@ -3055,6 +3128,7 @@ const make = Effect.gen(function* () {
               if (blockedWhileMeasuring !== null) return keep(blockedWhileMeasuring);
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
               yield* fs.remove(worktreePath, { recursive: true });
+              handledKeys.add(worktreeKey);
               entries.push({
                 ...entry,
                 outcome: "removed",
@@ -3197,6 +3271,11 @@ const make = Effect.gen(function* () {
                   yield* noteLeftover(adminDir, { ...entry, path: keptCheckout.path });
               }
               if (refreshDeferred) deferCandidate("pr-refresh-cap");
+              else if (realKeptCount === 0) handledKeys.add(info.key);
+              else if (projectHead === null && group.length === 0) {
+                const key = handledKey(candidate, info);
+                if (key !== null) handledKeys.add(key);
+              }
               if (realKeptCount > 0 && deleted && settings.worktreeOnDelete)
                 kept.push(worktreePath);
               yield* gitManager.invalidateStatus(project.workspaceRoot);
@@ -3603,6 +3682,7 @@ const make = Effect.gen(function* () {
               execute: git.execute,
               run: cleanupGit,
             }).pipe(Effect.tapError(() => noteLeftover(adminDir, entry)));
+            handledKeys.add(worktreeKey);
             entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });
             yield* gitManager.invalidateStatus(project.workspaceRoot);
             // Preserve branch/path so ProviderTurnStartService can recreate the checkout on resume.
