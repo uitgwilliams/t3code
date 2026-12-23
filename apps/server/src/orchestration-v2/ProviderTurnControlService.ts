@@ -459,9 +459,12 @@ export const layer: Layer.Layer<
                 runtimeRequestStatuses: ["pending"],
               },
             );
+            const turns = loaded.session.value.providerSession.capabilities.turns;
             if (
-              loaded.session.value.providerSession.capabilities.turns.supportsPassiveSteering !==
-                true ||
+              !turns.supportsActiveSteering ||
+              turns.activeSteeringInterruptsTools === true ||
+              (loaded.providerThread.goal?.status !== "active" &&
+                turns.supportsPassiveSteering !== true) ||
               hasPassiveSteerBlockers(state) ||
               pullRequestWatchSteerMustQueue(
                 { thread: state.thread, messages: [storedMessage] },

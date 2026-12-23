@@ -16,6 +16,7 @@ import {
   type CommandBuilder,
   type CommandContext,
 } from "../testkit/story/ThreadCommands.ts";
+import { StepFailed } from "../testkit/story/Report.ts";
 import type { ProviderEventBuilder } from "../testkit/story/ProviderEvents.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
@@ -1112,18 +1113,26 @@ describe("PR watch wakes during a turn", () => {
     const t = Thread.ref("recover-pr-wake");
     return story(
       Story.runningTurn(t, "first"),
-      Story.when(watch(t, 1), wake(t, 1)),
-      Story.runs(t, ["running"]),
+      Story.when(Thread.queue(t, "an older follow-up"), watch(t, 1), wake(t, 1)),
+      Story.runs(t, ["running", "queued"]),
       Story.call(Provider.steerTurn, { threadId: t }),
       Story.reconcile("startup", { abortInFlightCalls: true }),
       Story.turnStarts(t, "PR 1 checks passed"),
+      Story.when(watch(t, 2), wake(t, 2)),
+      Story.call(Provider.steerTurn, { threadId: t, text: "PR 2 checks passed" }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "PR 2 checks passed"),
       Story.emit(Provider.turnCompleted(t)),
       Story.reconcile("startup"),
-      Story.projection(t, ({ runs }) => assert.lengthOf(runs, 2)),
+      Story.projection(t, ({ runs }) => {
+        assert.lengthOf(runs, 4);
+        assert.isTrue(runs.some((run) => run.status === "queued" && run.queueHeld === true));
+      }),
     );
   });
 
-  it.effect("retries an unread PR wake when Stop ends the turn", () => {
+  it.effect("holds an unread PR wake when Stop ends the turn", () => {
     const t = Thread.ref("stopped-pr-wake");
     return story(
       Story.runningTurn(t, "first"),
@@ -1133,8 +1142,12 @@ describe("PR watch wakes during a turn", () => {
       Story.succeed(Provider.steerTurn),
       Story.when(Thread.stop(t)),
       ...Story.turnInterrupts(t),
-      Story.turnStarts(t, /PR 1 checks passed$/),
-      Story.runs(t, ["interrupted", "running"]),
+      Story.runs(t, ["interrupted", "queued:held"]),
+      Story.projection(t, ({ thread }) =>
+        assert.isUndefined(threadPullRequestsOf(thread).find((link) => link.number === 1)?.watch),
+      ),
+      Story.reconcile("startup"),
+      Story.runs(t, ["interrupted", "queued:held"]),
     );
   });
 
@@ -1170,6 +1183,50 @@ describe("PR watch wakes during a turn", () => {
     );
   });
 
+  it.effect("joins an active goal even when the provider has no passive steering opt-in", () => {
+    const t = Thread.ref("goal-pr-wake");
+    const activateGoal: ProviderEventBuilder = {
+      _tag: "ProviderEventBuilder",
+      label: "provider activates a goal",
+      threadId: t,
+      build: Effect.fn("Story.activateGoal")(function* (turn, ctx) {
+        const { providerThreads } = yield* projectionOf(ctx.orchestrator, turn.threadId);
+        const providerThread = providerThreads.find((row) => row.id === turn.providerThreadId);
+        if (providerThread === undefined)
+          return yield* new StepFailed({ message: "Missing provider thread" });
+        return {
+          events: [
+            {
+              type: "provider_thread.updated",
+              driver: turn.driver,
+              providerThread: {
+                ...providerThread,
+                goal: { objective: "Finish the release", status: "active" },
+                updatedAt: yield* DateTime.now,
+              },
+            },
+          ],
+          ingested: (event) =>
+            event.type === "provider-thread.updated" && event.payload.goal?.status === "active",
+        };
+      }),
+    };
+    return Story.make({
+      name: "goal-pr-wake",
+      providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+    })(
+      Story.runningTurn(t, "first"),
+      Story.emit(activateGoal),
+      Story.when(watch(t, 1), wake(t, 1)),
+      Story.runs(t, ["running"]),
+      Story.call(Provider.steerTurn, { threadId: t, text: "PR 1 checks passed" }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit(confirmWake(t, 1)),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.runs(t, ["completed"]),
+    );
+  });
+
   it.effect("queues a PR wake behind an open question or a pending Stop", () => {
     const t = Thread.ref("blocked-pr-wake");
     return story(
@@ -1200,7 +1257,7 @@ describe("PR watch wakes during a turn", () => {
     );
   });
 
-  it.effect("retries an unread PR wake after a failed turn", () => {
+  it.effect("holds an unread PR wake after a provider failure like an already queued wake", () => {
     const t = Thread.ref("failed-pr-wake");
     return story(
       Story.runningTurn(t, "first"),
@@ -1209,8 +1266,7 @@ describe("PR watch wakes during a turn", () => {
       Story.call(Provider.steerTurn, { threadId: t }),
       Story.succeed(Provider.steerTurn),
       Story.emit(Provider.turnFailed(t, { message: "Provider disconnected" })),
-      Story.turnStarts(t, "PR 1 checks passed"),
-      Story.runs(t, ["failed", "running"]),
+      Story.runs(t, ["failed", "queued:held"]),
     );
   });
 
