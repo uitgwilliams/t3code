@@ -112,21 +112,24 @@ function parseCiSnapshotHeader(bytes: Uint8Array) {
   }
   const hdr = decodeHeader(raw);
   if (Option.isNone(hdr)) return { kind: "parse_error" } as const;
+  const updatedAtMs = Math.round(hdr.value.updated_at * 1000);
+  if (!Number.isSafeInteger(updatedAtMs)) return { kind: "parse_error" } as const;
   const apiRaw = hdr.value.api_requests;
   let apiRequestsTotal: number | null = null;
   if (typeof apiRaw === "object" && apiRaw !== null && !Array.isArray(apiRaw)) {
     const entries = Object.values(apiRaw);
-    apiRequestsTotal = entries.every(
-      (v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0,
-    )
-      ? entries.reduce((a, b) => a + b, 0)
-      : null;
+    if (
+      entries.every((v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0)
+    ) {
+      const sum = entries.reduce((a, b) => a + b, 0);
+      apiRequestsTotal = Number.isSafeInteger(sum) ? sum : null;
+    }
   }
   return {
     kind: "ok",
     snapshot: {
       version: MONITORS_CI_EXPECTED_VERSION,
-      updatedAtMs: Math.round(hdr.value.updated_at * 1000),
+      updatedAtMs,
       pollFailed: typeof hdr.value.poll_failed === "boolean" ? hdr.value.poll_failed : null,
       errorCount: Array.isArray(hdr.value.errors) ? hdr.value.errors.length : null,
       apiRequestsTotal,
@@ -211,7 +214,7 @@ const make = Effect.gen(function* () {
   };
 
   const refresh = Effect.fn("CiSnapshotSource.refresh")(function* () {
-    const result = yield* Effect.promise(() => readFile(rawPath));
+    const result = yield* Effect.uninterruptible(Effect.promise(() => readFile(rawPath)));
     const nowMs = yield* Clock.currentTimeMillis;
     const kept = lastGood ? { snapshot: lastGood.snapshot, lastGoodAtMs: lastGood.atMs } : {};
     if (result.kind !== "ok") {
@@ -268,7 +271,7 @@ const make = Effect.gen(function* () {
       mutex.withPermits(1)(
         Effect.sync(() => {
           closeWatcher();
-          published = publishedJson = lastRaw = lastGood = null;
+          published = publishedJson = lastRaw = null;
           lastParseOk = false;
         }),
       ),
@@ -297,7 +300,14 @@ const make = Effect.gen(function* () {
         on || !active ? Effect.succeed(on) : Effect.delay(Effect.succeed(false), "5 seconds"),
       ),
     ),
-    Stream.tap((on) => Effect.sync(() => void (active = on))),
+    Stream.tap((on) =>
+      mutex.withPermits(1)(
+        Effect.sync(() => {
+          active = on;
+          if (!on) published = publishedJson = null;
+        }),
+      ),
+    ),
     Stream.changes,
     Stream.switchMap((on) => (on ? Stream.fromEffect(watchLoop()) : Stream.empty)),
     Stream.runDrain,

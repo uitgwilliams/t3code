@@ -6,7 +6,7 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import type { MonitorsCiState } from "@t3tools/contracts";
+import { MonitorsFeedEvent, type MonitorsCiState } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -15,6 +15,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -22,6 +23,7 @@ import { DirectoryWatchBackend } from "../watchDirectoryReplacements.ts";
 import * as CiSnapshot from "./CiSnapshotSource.ts";
 
 const SNAPSHOT_ENV = "T3CODE_MONITORS_CI_SNAPSHOT_PATH";
+const encodeFeed = Schema.encodeUnknownEffect(MonitorsFeedEvent);
 
 let tmpSeq = 0;
 const writeAtomic = async (filePath: string, content: string | Buffer) => {
@@ -49,6 +51,28 @@ const envLayer = (value?: string) =>
       ),
     ),
   );
+
+/** Real bounded file reads with a deterministic watch backend and a read-completion barrier for TestClock tests. */
+const deterministicEnvLayer = Effect.fn("Fixture.deterministicCiEnv")(function* (filePath: string) {
+  const readsDone = yield* Queue.unbounded<void>();
+  const layer = envLayer(filePath).pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.succeed(CiSnapshot.CiSnapshotReader, async (p) => {
+          const result = await CiSnapshot.readBoundedSnapshotFile(p);
+          Queue.offerUnsafe(readsDone, undefined);
+          return result;
+        }),
+        Layer.succeed(DirectoryWatchBackend, {
+          watch: () => ({ on: () => {}, close: () => {} }),
+          statIdentity: () => "1:1",
+          realPath: (p) => Effect.succeed(p),
+        }),
+      ),
+    ),
+  );
+  return { layer, readsDone };
+});
 
 const openViewer = Effect.fn("Fixture.openCiViewer")(function* (
   source: CiSnapshot.CiSnapshotSource["Service"],
@@ -250,6 +274,7 @@ describe("CiSnapshotSource", () => {
       const fs = yield* FileSystem.FileSystem;
       const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-stale-" });
       const file = NodePath.join(dir, "snapshot.json");
+      const { layer, readsDone } = yield* deterministicEnvLayer(file);
 
       // Poll failed while fresh.
       yield* Effect.promise(() =>
@@ -258,6 +283,7 @@ describe("CiSnapshotSource", () => {
       yield* Effect.gen(function* () {
         const source = yield* CiSnapshot.CiSnapshotSource;
         const viewer = yield* openViewer(source);
+        yield* Queue.take(readsDone);
         const first = yield* Queue.take(viewer.events);
         expect(first).toMatchObject({ state: "stale", staleCause: "poll_failed" });
 
@@ -266,23 +292,52 @@ describe("CiSnapshotSource", () => {
           writeAtomic(file, validPayload({ updated_at: 1091, poll_failed: false })),
         );
         yield* TestClock.adjust("30 seconds");
+        yield* Queue.take(readsDone);
         const future = yield* Queue.take(viewer.events);
-        expect(future).toMatchObject({ state: "stale", staleCause: "future" });
+        expect(future).toMatchObject({
+          state: "stale",
+          staleCause: "future",
+          snapshot: { updatedAtMs: 1_091_000 },
+        });
 
         // Fresh snapshot at t=1060s that sits quiet past 180 s turns stale by itself.
+        // At t=1030s, nextCheckDelayMs for 1091 is 1001 ms (t=1031.001s), so 2 s wakes one refresh.
         yield* Effect.promise(() =>
           writeAtomic(file, validPayload({ updated_at: 1060, poll_failed: false })),
         );
-        yield* TestClock.adjust("30 seconds");
-        const fresh = yield* Queue.take(viewer.events);
-        expect(fresh).toMatchObject({ state: "ok", staleCause: null });
-
-        yield* TestClock.adjust("179 seconds");
-        expect(yield* Queue.size(viewer.events)).toBe(0);
         yield* TestClock.adjust("2 seconds");
+        yield* Queue.take(readsDone);
+        const fresh = yield* Queue.take(viewer.events);
+        expect(fresh).toMatchObject({
+          state: "ok",
+          staleCause: null,
+          snapshot: { updatedAtMs: 1_060_000 },
+        });
+
+        // Advance to t=1239s (179 s after updated_at=1060) in 30 s fallback steps, awaiting each read.
+        for (const step of [
+          "30 seconds",
+          "30 seconds",
+          "30 seconds",
+          "30 seconds",
+          "30 seconds",
+          "30 seconds",
+          "27 seconds",
+        ] as const) {
+          yield* TestClock.adjust(step);
+          if (step !== "27 seconds") yield* Queue.take(readsDone);
+        }
+        expect(yield* Queue.size(viewer.events)).toBe(0);
+
+        yield* TestClock.adjust("2 seconds");
+        yield* Queue.take(readsDone);
         const aged = yield* Queue.take(viewer.events);
-        expect(aged).toMatchObject({ state: "stale", staleCause: "age" });
-      }).pipe(Effect.provide(envLayer(file)));
+        expect(aged).toMatchObject({
+          state: "stale",
+          staleCause: "age",
+          snapshot: { updatedAtMs: 1_060_000 },
+        });
+      }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -292,11 +347,13 @@ describe("CiSnapshotSource", () => {
       const fs = yield* FileSystem.FileSystem;
       const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-lastgood-" });
       const file = NodePath.join(dir, "snapshot.json");
+      const { layer, readsDone } = yield* deterministicEnvLayer(file);
       yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1000 })));
 
       yield* Effect.gen(function* () {
         const source = yield* CiSnapshot.CiSnapshotSource;
         const viewer = yield* openViewer(source);
+        yield* Queue.take(readsDone);
         const ok = yield* Queue.take(viewer.events);
         expect(ok.state).toBe("ok");
         const goodSnap = ok.snapshot;
@@ -304,6 +361,7 @@ describe("CiSnapshotSource", () => {
         // Corrupt JSON keeps last good data and stays parse_error on unchanged fallback.
         yield* Effect.promise(() => writeAtomic(file, "{corrupt"));
         yield* TestClock.adjust("30 seconds");
+        yield* Queue.take(readsDone);
         const bad = yield* Queue.take(viewer.events);
         expect(bad).toMatchObject({
           state: "parse_error",
@@ -311,6 +369,7 @@ describe("CiSnapshotSource", () => {
           lastGoodAtMs: 1_000_000,
         });
         yield* TestClock.adjust("30 seconds");
+        yield* Queue.take(readsDone);
         expect(yield* Queue.size(viewer.events)).toBe(0);
 
         // Version 4 reports received/expected and keeps last good data.
@@ -318,6 +377,7 @@ describe("CiSnapshotSource", () => {
           writeAtomic(file, JSON.stringify({ version: 4, updated_at: 1060 })),
         );
         yield* TestClock.adjust("30 seconds");
+        yield* Queue.take(readsDone);
         const v4 = yield* Queue.take(viewer.events);
         expect(v4).toMatchObject({
           state: "unsupported_version",
@@ -330,13 +390,14 @@ describe("CiSnapshotSource", () => {
         // Deleted file reports missing and keeps last good data.
         yield* Effect.promise(() => NodeFSP.unlink(file));
         yield* TestClock.adjust("30 seconds");
+        yield* Queue.take(readsDone);
         const missing = yield* Queue.take(viewer.events);
         expect(missing).toMatchObject({
           state: "missing",
           snapshot: goodSnap,
           lastGoodAtMs: 1_000_000,
         });
-      }).pipe(Effect.provide(envLayer(file)));
+      }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
@@ -523,5 +584,309 @@ describe("CiSnapshotSource", () => {
         expect((yield* Queue.take(viewer.events)).state).toBe("missing");
       }).pipe(Effect.provide(testLayer));
     }),
+  );
+
+  it.effect(
+    "F-1: waits for an in-progress read (loop and change trigger) to close before stopping or starting another",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-f1-" });
+        const file = NodePath.join(dir, "snapshot.json");
+        yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1000 })));
+
+        let openFds = 0;
+        let maxOpenFds = 0;
+        let totalOpens = 0;
+        let totalCloses = 0;
+        let watchCloses = 0;
+        let activeGate: PromiseWithResolvers<void> | null = null;
+        let gateEntered: PromiseWithResolvers<void> | null = null;
+        let watchListener: ((event: string, filename: string | null) => void) | null = null;
+
+        const gatedOpen = (async (
+          p: NodeFS.PathLike,
+          flags?: number | string,
+          mode?: NodeFS.Mode,
+        ) => {
+          const real = await NodeFSP.open(p, flags, mode);
+          openFds += 1;
+          totalOpens += 1;
+          maxOpenFds = Math.max(maxOpenFds, openFds);
+          const gate = activeGate;
+          const entered = gateEntered;
+          activeGate = null;
+          gateEntered = null;
+          let closed = false;
+          return {
+            stat: () => real.stat(),
+            read: async (buf: Buffer, offset: number, length: number, position: number | null) => {
+              if (gate) {
+                entered?.resolve();
+                await gate.promise;
+              }
+              return real.read(buf, offset, length, position);
+            },
+            close: async () => {
+              if (!closed) {
+                closed = true;
+                openFds -= 1;
+                totalCloses += 1;
+              }
+              return real.close();
+            },
+          } as unknown as NodeFSP.FileHandle;
+        }) as typeof NodeFSP.open;
+
+        const testLayer = envLayer(file).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(CiSnapshot.CiSnapshotReader, (p) =>
+                CiSnapshot.readBoundedSnapshotFile(p, undefined, gatedOpen),
+              ),
+              Layer.succeed(DirectoryWatchBackend, {
+                watch: (_, cb) => {
+                  watchListener = cb;
+                  return {
+                    on: () => {},
+                    close: () => {
+                      watchCloses += 1;
+                      watchListener = null;
+                    },
+                  };
+                },
+                statIdentity: () => "1:1",
+                realPath: (p) => Effect.succeed(p),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const source = yield* CiSnapshot.CiSnapshotSource;
+
+          // Case 1: initial/loop refresh gated while viewer leaves, idle passes, and viewer returns.
+          const gate1 = Promise.withResolvers<void>();
+          const entered1 = Promise.withResolvers<void>();
+          activeGate = gate1;
+          gateEntered = entered1;
+          const v1 = yield* openViewer(source);
+          yield* Effect.promise(() => entered1.promise);
+          expect(openFds).toBe(1);
+
+          // Leaving viewer must not block on the in-progress read.
+          yield* Fiber.interrupt(v1.fiber);
+          yield* TestClock.adjust("6 seconds");
+          // Watch must NOT count as stopped while the first descriptor is still open.
+          expect(watchCloses).toBe(0);
+
+          // Returning viewer must not open a second read beside the first.
+          const v2 = yield* openViewer(source);
+          yield* TestClock.adjust("100 millis");
+          expect(openFds).toBe(1);
+          expect(maxOpenFds).toBe(1);
+          expect(totalOpens).toBe(1);
+          expect(yield* Queue.size(v2.events)).toBe(0);
+
+          gate1.resolve();
+          const state2 = yield* Queue.take(v2.events);
+          expect(state2.state).toBe("ok");
+          expect(watchCloses).toBe(1);
+          expect(openFds).toBe(0);
+          expect(maxOpenFds).toBe(1);
+          expect(totalCloses).toBe(totalOpens);
+
+          // Case 2: change-trigger refresh gated while viewer leaves, idle passes, and viewer returns.
+          const gate2 = Promise.withResolvers<void>();
+          const entered2 = Promise.withResolvers<void>();
+          activeGate = gate2;
+          gateEntered = entered2;
+          yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1006 })));
+          watchListener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("200 millis");
+          yield* Effect.promise(() => entered2.promise);
+          expect(openFds).toBe(1);
+
+          const opensBeforeLeave = totalOpens;
+          yield* Fiber.interrupt(v2.fiber);
+          yield* TestClock.adjust("6 seconds");
+          expect(watchCloses).toBe(1);
+
+          const v3 = yield* openViewer(source);
+          yield* TestClock.adjust("100 millis");
+          expect(openFds).toBe(1);
+          expect(maxOpenFds).toBe(1);
+          expect(totalOpens).toBe(opensBeforeLeave);
+
+          gate2.resolve();
+          const state3 = yield* Queue.take(v3.events);
+          expect(state3).toMatchObject({ state: "ok", snapshot: { updatedAtMs: 1_006_000 } });
+          expect(watchCloses).toBe(2);
+          expect(openFds).toBe(0);
+          expect(maxOpenFds).toBe(1);
+          expect(totalCloses).toBe(totalOpens);
+        }).pipe(Effect.provide(testLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "F-2: keeps lastGood across idle stop for missing, read_error, parse_error, and unsupported_version",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-f2-" });
+        const file = NodePath.join(dir, "snapshot.json");
+        const { layer, readsDone } = yield* deterministicEnvLayer(file);
+        yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1000 })));
+
+        yield* Effect.gen(function* () {
+          const source = yield* CiSnapshot.CiSnapshotSource;
+          const v1 = yield* openViewer(source);
+          yield* Queue.take(readsDone);
+          const first = yield* Queue.take(v1.events);
+          expect(first.state).toBe("ok");
+          const goodSnap = first.snapshot;
+          yield* Fiber.interrupt(v1.fiber);
+          yield* TestClock.adjust("6 seconds");
+
+          const cases: ReadonlyArray<{
+            readonly expected: MonitorsCiState["state"];
+            readonly setup: () => Promise<void>;
+            readonly extra?: Partial<MonitorsCiState>;
+          }> = [
+            { expected: "missing", setup: () => NodeFSP.rm(file, { force: true }) },
+            {
+              expected: "read_error",
+              setup: async () => {
+                await NodeFSP.rm(file, { force: true });
+                await NodeFSP.symlink(NodePath.join(dir, "other.json"), file);
+              },
+            },
+            {
+              expected: "parse_error",
+              setup: async () => {
+                await NodeFSP.rm(file, { force: true });
+                await writeAtomic(file, "{corrupt");
+              },
+            },
+            {
+              expected: "unsupported_version",
+              setup: () => writeAtomic(file, JSON.stringify({ version: 4, updated_at: 1000 })),
+              extra: { receivedVersion: 4, expectedVersion: 3 },
+            },
+          ];
+
+          for (const testCase of cases) {
+            yield* Effect.promise(testCase.setup);
+            const viewer = yield* openViewer(source);
+            yield* Queue.take(readsDone);
+            const state = yield* Queue.take(viewer.events);
+            expect(state).toMatchObject({
+              state: testCase.expected,
+              snapshot: goodSnap,
+              lastGoodAtMs: 1_000_000,
+              ...testCase.extra,
+            });
+            yield* encodeFeed({ type: "ci", ci: state });
+            yield* Fiber.interrupt(viewer.fiber);
+            yield* TestClock.adjust("6 seconds");
+          }
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "F-3: rejects non-finite or unsafe numbers after conversion and every emitted event encodes with MonitorsFeedEvent",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-f3-" });
+        const file = NodePath.join(dir, "snapshot.json");
+        const { layer, readsDone } = yield* deterministicEnvLayer(file);
+        yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1000 })));
+
+        yield* Effect.gen(function* () {
+          const source = yield* CiSnapshot.CiSnapshotSource;
+          const viewer = yield* openViewer(source);
+          yield* Queue.take(readsDone);
+          const ok = yield* Queue.take(viewer.events);
+          expect(ok.state).toBe("ok");
+          const goodSnap = ok.snapshot;
+          yield* encodeFeed({ type: "ci", ci: ok });
+
+          // updated_at = 1e308 overflows to Infinity on * 1000 -> parse_error with last good kept.
+          yield* Effect.promise(() => writeAtomic(file, '{"version":3,"updated_at":1e308}'));
+          yield* TestClock.adjust("30 seconds");
+          yield* Queue.take(readsDone);
+          const overflowTs = yield* Queue.take(viewer.events);
+          expect(overflowTs).toMatchObject({
+            state: "parse_error",
+            snapshot: goodSnap,
+            lastGoodAtMs: 1_000_000,
+          });
+          yield* encodeFeed({ type: "ci", ci: overflowTs });
+
+          // Boundary: floor(MAX_SAFE_INTEGER / 1000) is valid; +1 overflows safe ms -> parse_error.
+          const maxSafeSec = Math.floor(Number.MAX_SAFE_INTEGER / 1000);
+          yield* Effect.promise(() =>
+            writeAtomic(file, JSON.stringify({ version: 3, updated_at: maxSafeSec })),
+          );
+          yield* TestClock.adjust("30 seconds");
+          yield* Queue.take(readsDone);
+          const boundaryOk = yield* Queue.take(viewer.events);
+          expect(boundaryOk).toMatchObject({
+            state: "stale",
+            staleCause: "future",
+            snapshot: { updatedAtMs: maxSafeSec * 1000 },
+          });
+          yield* encodeFeed({ type: "ci", ci: boundaryOk });
+
+          yield* Effect.promise(() =>
+            writeAtomic(file, JSON.stringify({ version: 3, updated_at: maxSafeSec + 1 })),
+          );
+          yield* TestClock.adjust("30 seconds");
+          yield* Queue.take(readsDone);
+          const boundaryOver = yield* Queue.take(viewer.events);
+          expect(boundaryOver).toMatchObject({
+            state: "parse_error",
+            snapshot: boundaryOk.snapshot,
+          });
+          yield* encodeFeed({ type: "ci", ci: boundaryOver });
+
+          // Unsafe / infinite version numbers become parse_error (not unsupported_version).
+          for (const raw of [
+            '{"version":1e308,"updated_at":1000}',
+            '{"version":1e309,"updated_at":1000}',
+          ]) {
+            yield* Effect.promise(() => writeAtomic(file, raw));
+            yield* TestClock.adjust("30 seconds");
+            yield* Queue.take(readsDone);
+            expect(yield* Queue.size(viewer.events)).toBe(0);
+          }
+
+          // api_requests sum exceeding MAX_SAFE_INTEGER becomes null and encodes cleanly.
+          yield* Effect.promise(() =>
+            writeAtomic(
+              file,
+              JSON.stringify({
+                version: 3,
+                updated_at: 1120,
+                api_requests: { a: Number.MAX_SAFE_INTEGER, b: 1 },
+              }),
+            ),
+          );
+          yield* TestClock.adjust("30 seconds");
+          yield* Queue.take(readsDone);
+          const apiOverflow = yield* Queue.take(viewer.events);
+          expect(apiOverflow).toMatchObject({
+            state: "ok",
+            snapshot: { apiRequestsTotal: null },
+          });
+          yield* encodeFeed({ type: "ci", ci: apiOverflow });
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
