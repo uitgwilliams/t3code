@@ -773,14 +773,12 @@ export function IssuesPage() {
             >
               <PanelLayoutControls
                 showTerminalControl={false}
-                showThreadPanelControl={false}
                 terminalAvailable={false}
                 terminalOpen={false}
                 terminalShortcutLabel={null}
                 threadPanelOpen={false}
                 threadPanelPresentation="inline"
                 threadPanelShortcutLabel={null}
-                onToggleThreadPanel={() => undefined}
                 rightPanelAvailable={panelSurface !== null}
                 rightPanelOpen={rightPanelState.isOpen}
                 rightPanelShortcutLabel={shortcutLabelForCommand(keybindings, "rightPanel.toggle")}

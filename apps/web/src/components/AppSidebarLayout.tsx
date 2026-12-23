@@ -67,6 +67,7 @@ import {
 import { appAtomRegistry } from "../rpc/atomRegistry";
 import { registerCommands, registerMenuAction } from "../shortcuts/dispatcher";
 import { resolveThreadRouteRef } from "../threadRoutes";
+import { MonitorsDock } from "./monitors/MonitorsDock";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
 
 const MACOS_TRAFFIC_LIGHTS_LEFT_INSET = "var(--desktop-window-controls-inset, 90px)";
@@ -477,7 +478,7 @@ export function AppSidebarLayout({
   return (
     <PanelAnimationSuppressionProvider value={panelAnimationsSuppressed}>
       <SidebarProvider
-        className="h-dvh! min-h-0!"
+        className="h-dvh! min-h-0! [&:has([data-monitors-inline])_[data-workspace-floating-titlebar-controls]]:absolute [&:has([data-monitors-inline])_[data-thread-panel-header-control]]:hidden [&:has([data-monitors-overlay])_[data-workspace-titlebar-controls]]:invisible"
         data-panel-animations={routePanelAnimationsActive ? "true" : "false"}
         data-window-fullscreen={isWindowFullscreen ? "" : undefined}
         storageKey="chat_thread_sidebar_open"
@@ -511,6 +512,7 @@ export function AppSidebarLayout({
           </>
         ) : null}
         {children}
+        <MonitorsDock viewport={viewportWidth} />
         <BackgroundThreadAnnouncer />
         <RecentThreadSwitcher />
         <SidebarControl showSidebar={showSidebar} />

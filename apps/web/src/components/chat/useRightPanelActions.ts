@@ -39,6 +39,8 @@ import { isBrowserSettingsReadError } from "../../browser/openFileInPreview";
 import { addBrowserSurface } from "../preview/addBrowserSurface";
 import { focusActivePanelTerminal, focusTerminal } from "../../lib/terminalFocus";
 import { useOwnerWindow } from "../../lib/ownerWindow";
+import { useMonitorsUiStore } from "../../monitorsUiStore";
+import { useMainWindowMonitorsAvailable } from "../monitors/monitors.logic";
 import { subscribePreviewAction } from "../preview/previewActionBus";
 import {
   dockFloatingPreviewInPanel,
@@ -123,6 +125,13 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
 
   // The window that shows this chat, whose panel and focus these actions move.
   const view = useOwnerWindow();
+  const monitorsAvailable = useMainWindowMonitorsAvailable();
+  const restoreCoveredRightPanel = () => {
+    if (embedded || !monitorsAvailable || useMonitorsUiStore.getState().mode !== "docked")
+      return false;
+    useMonitorsUiStore.setState({ mode: "off" });
+    return true;
+  };
   const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
   const onToggleDiff = () => {
     if (!activeThreadRef) return false;
@@ -134,7 +143,10 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
       useDiffPanelStore.getState().byThreadKey[scopedThreadKey(activeThreadRef)]?.kind ===
         "tool-call";
     if (!diffAvailable && !diffOpen && !retainsToolCallDiff) return false;
-    if (diffOpen) return close(activeThreadRef);
+    if (diffOpen) {
+      if (!restoreCoveredRightPanel()) close(activeThreadRef);
+      return;
+    }
     onDiffPanelOpen?.();
     open(activeThreadRef, "diff");
   };
@@ -231,7 +243,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   const togglePreviewPanel = () => {
     if (!activeThreadRef || !browserAvailable) return;
     if (previewPanelOpen) {
-      closePreviewPanel();
+      if (!restoreCoveredRightPanel()) closePreviewPanel();
       return;
     }
     if (!canOperatePreview) return;
@@ -283,7 +295,7 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
   const toggleRightPanel = () => {
     if (!activeThreadRef) return;
     if (rightPanelOpen) {
-      closePreviewPanel();
+      if (!restoreCoveredRightPanel()) closePreviewPanel();
       return;
     }
     useRightPanelStore.getState().toggleVisibility(activeThreadRef, view !== window);
@@ -317,8 +329,9 @@ export function useRightPanelActions(input: RightPanelActionsInput) {
       return;
     }
     if (!canMaximizeRightPanel) return;
-    if (!rightPanelMaximized) requestWorkspaceFocus({ area: "panel" }, view.document);
-    useRightPanelStore.getState().setMaximized(activeThreadRef, !rightPanelMaximized);
+    const maximized = restoreCoveredRightPanel() || !rightPanelMaximized;
+    if (maximized) requestWorkspaceFocus({ area: "panel" }, view.document);
+    useRightPanelStore.getState().setMaximized(activeThreadRef, maximized);
   };
   const toggleRightPanelMaximizedStable = useStableCallback(toggleRightPanelMaximized);
   const moveRightPanelSurfaces = (surfaceIds: readonly string[], targetId: string) => {
