@@ -7073,7 +7073,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 JOIN orchestration_v2_projection_runs AS run
                   ON run.run_id = action.run_id AND run.thread_id = action.thread_id
                 WHERE action.turn_item_id GLOB ${agentUnwatchItemPrefix + "*"}
-                  AND run.status IN ('completed', 'failed', 'interrupted')
+                  AND run.status IN ('completed', 'failed', 'interrupted', 'cancelled')
                   AND CASE WHEN json_valid(run.payload_json)
                     THEN json_extract(run.payload_json, '$.delegatedTaskId') IS NULL
                     ELSE 0 END

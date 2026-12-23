@@ -5559,6 +5559,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return decided.success;
   });
 
+  const restartRunSources = Effect.fn("Orchestrator.restartRunSources")(function* (
+    threadId: ThreadId,
+    run: OrchestrationV2Run,
+  ) {
+    const sources = [run.id];
+    let previousId = run.restartContinuationOfRunId;
+    while (previousId !== undefined) {
+      const previous = yield* projectionStore.getRun(threadId, previousId);
+      if (previous === undefined || previous.ordinal >= run.ordinal) break;
+      sources.unshift(previous.id);
+      run = previous;
+      previousId = run.restartContinuationOfRunId;
+    }
+    return sources;
+  });
+
   const recordAgentUnwatch = Effect.fn("Orchestrator.recordAgentUnwatch")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "thread.pull-request.watch" }>,
     thread: OrchestrationV2AppThread,
@@ -5579,17 +5595,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (link) => link.source !== "stack-dismissed" && threadPullRequestKeysEqual(link, command),
     )?.watch;
     if (watch === undefined) return;
-    const {
-      runs: [run],
-      messages,
-    } = yield* projectionStore
-      .getThreadRecords(thread.id, ["runs", "messages"], {
-        runIds: [runId],
-        messageRunIds: [runId],
-        messageRoles: ["user"],
-      })
-      .pipe(mapDispatchError(command));
+    const run = yield* projectionStore.getRun(thread.id, runId).pipe(mapDispatchError(command));
     if (run?.status !== "running" || run.delegatedTaskId !== undefined) return;
+    const sources = yield* restartRunSources(thread.id, run).pipe(mapDispatchError(command));
+    const { messages } = yield* projectionStore
+      .getThreadRecords(thread.id, ["messages"], { messageRunIds: sources, messageRoles: ["user"] })
+      .pipe(mapDispatchError(command));
     const wokeForWatch = messages.some(
       (message) =>
         isPullRequestWatchWake(message) &&
@@ -19094,19 +19105,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const bindAgentUnwatchFollowups = Effect.fn("Orchestrator.bindAgentUnwatchFollowups")(function* (
     child: OrchestrationV2AppThread,
     original: OrchestrationV2Subagent,
-    syncRunId?: RunId,
+    syncRunId: RunId | undefined,
+    settledContinuationOf?: RunId,
   ) {
+    const current =
+      syncRunId === undefined ? undefined : yield* projectionStore.getRun(child.id, syncRunId);
     const actions =
       syncRunId === undefined
         ? (yield* projectionStore.getThreadRecords(child.id, ["turnItems"], {
             turnItemTypes: ["system_notice"],
           })).turnItems
-        : [
-            yield* projectionStore.getTurnItem({
-              threadId: child.id,
-              itemId: agentUnwatchItemId(syncRunId),
-            }),
-          ];
+        : current === undefined || current.delegatedTaskId !== undefined
+          ? []
+          : yield* Effect.forEach(yield* restartRunSources(child.id, current), (id) =>
+              projectionStore.getTurnItem({ threadId: child.id, itemId: agentUnwatchItemId(id) }),
+            );
     const tasks: Array<OrchestrationV2Subagent> = [];
     for (const action of actions) {
       if (
@@ -19119,15 +19132,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const task = yield* threadDispatch.withLock(
         child.id,
         Effect.gen(function* () {
-          const run = yield* projectionStore.getRun(child.id, runId);
+          const { runs } = yield* projectionStore.getThreadRecords(child.id, ["runs"], {
+            runIds: [runId],
+            includeRestartContinuations: true,
+          });
+          const source = runs.find((run) => run.id === runId);
           if (
-            run === undefined ||
-            run.delegatedTaskId !== undefined ||
+            source?.startedAt == null ||
+            runs.some((run) => run.delegatedTaskId !== undefined || run.status === "rolled_back")
+          )
+            return;
+          const run = latestRestartContinuation(runs, source);
+          // An action proves its source had started. A queued continuation cancelled before
+          // execution cannot take over its result, and an explicit Stop cancels the whole chain.
+          if (
+            run.startedAt === null ||
             delegatedTaskTerminalStatus(run.status) === null ||
-            run.status === "cancelled" ||
-            run.status === "rolled_back" ||
             (yield* awaitsCheckpointCapture(run)) ||
-            (yield* projectionStore.hasRunInterruptRequest(child.id, runId))
+            (run.id !== settledContinuationOf && (yield* awaitsRestartContinuation(run))) ||
+            (yield* Effect.forEach(runs, (candidate) =>
+              projectionStore.hasRunInterruptRequest(child.id, candidate.id),
+            )).includes(true)
           )
             return;
           const parent = yield* projectionStore.getThreadRecords(original.threadId, ["runs"], {
@@ -19157,6 +19182,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             false,
           );
           if (task !== undefined) {
+            // Bind the proof and each existing continuation in the same commit. Later
+            // continuations inherit the task through normal message dispatch.
+            for (const previous of runs) {
+              if (previous.id === run.id) continue;
+              yield* emit(
+                events,
+                command,
+              )({
+                type: "run.updated",
+                threadId: child.id,
+                runId: previous.id,
+                occurredAt: action.updatedAt,
+                payload: { ...previous, delegatedTaskId: task.id },
+              });
+            }
             // Recovery can find either the unbound action or the bound task until delivery commits.
             yield* eventSink.write({
               commandId: command.commandId,
@@ -19211,10 +19251,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (
       original !== undefined &&
       resultSent &&
-      (options?.syncRunId !== undefined || options?.recoverUnwatch === true)
+      (options?.syncRunId !== undefined ||
+        options?.settledContinuationOf !== undefined ||
+        options?.recoverUnwatch === true)
     ) {
       openTasks.push(
-        ...(yield* bindAgentUnwatchFollowups(child.thread, original, options.syncRunId)),
+        ...(yield* bindAgentUnwatchFollowups(
+          child.thread,
+          original,
+          options.syncRunId ?? options.settledContinuationOf,
+          options.settledContinuationOf,
+        )),
       );
     }
     const { controls: childControls, progress } = yield* readDelegatedChildControls(

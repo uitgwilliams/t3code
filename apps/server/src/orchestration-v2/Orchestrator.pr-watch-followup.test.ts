@@ -246,19 +246,19 @@ it.effect.each(["notice only", "external unwatch", "Stop"] as const)(
     ),
 );
 
-it.effect("recovers the unbound unwatch across startup reconciliation", () => {
-  const afterMissedReaction = Story.make({
-    name: "recover-pr-watch-child-followup",
-    // Simulate losing the live reaction before the terminal run could be bound.
-    wrapProjectionStore: (store) => ({
-      ...store,
-      getTurnItem: (input) =>
-        input.itemId.startsWith(agentUnwatchItemPrefix)
-          ? Effect.succeed(null)
-          : store.getTurnItem(input),
-    }),
-  });
-  return afterMissedReaction(
+const afterMissedReaction = Story.make({
+  name: "recover-pr-watch-child-followup",
+  // Simulate losing the live reaction before the terminal run could be bound.
+  wrapProjectionStore: (store) => ({
+    ...store,
+    getTurnItem: (input) =>
+      input.itemId.startsWith(agentUnwatchItemPrefix)
+        ? Effect.succeed(null)
+        : store.getTurnItem(input),
+  }),
+});
+it.effect("recovers the unbound unwatch across startup reconciliation", () =>
+  afterMissedReaction(
     ...firstHead(),
     Story.when(read(child, "second head", false)),
     Story.turnStarts(child, "second head passed"),
@@ -271,5 +271,179 @@ it.effect("recovers the unbound unwatch across startup reconciliation", () => {
     Story.reconcile(),
     Story.runs(parent, ["completed", "completed", "completed"]),
     Story.projection(parent, ({ subagents }) => assert.lengthOf(subagents, 2)),
-  );
-});
+  ),
+);
+
+const restartStory = (continueThreadsAfterServerUpdate: boolean) =>
+  Story.make({ name: "restart-pr-watch-followup", continueThreadsAfterServerUpdate });
+const restart = () => Story.reconcile("startup", { abortInFlightCalls: true });
+const secondHead = () => [
+  Story.when(read(child, "second head", false)),
+  Story.turnStarts(child, "second head passed"),
+];
+const noFollowup = () => [
+  Story.runs(parent, ["completed", "completed"]),
+  Story.projection(parent, ({ contextTransfers }) =>
+    assert.lengthOf(
+      contextTransfers.filter((transfer) => transfer.type === "subagent_result"),
+      1,
+    ),
+  ),
+];
+const oneFollowup = (report: RegExp) => [
+  Story.turnStarts(parent, report),
+  Story.emit(Provider.turnCompleted(parent)),
+  Story.reconcile(),
+  Story.runs(parent, ["completed", "completed", "completed"]),
+  Story.projection(parent, ({ contextTransfers }) =>
+    assert.lengthOf(
+      contextTransfers.filter((transfer) => transfer.type === "subagent_result"),
+      2,
+    ),
+  ),
+];
+
+it.effect("restart continuation reports its final outcome", () =>
+  restartStory(true)(
+    ...firstHead(),
+    ...secondHead(),
+    Story.when(watch(child, false)),
+    restart(),
+    Story.turnStarts(child, /Continue where you left off/),
+    ...noFollowup(),
+    Story.emit(Provider.assistantMessage(child, "Finished after restart")),
+    Story.emit(Provider.turnCompleted(child)),
+    ...oneFollowup(/Finished after restart/),
+  ),
+);
+
+it.effect("restart without continuation reports cancellation", () =>
+  restartStory(false)(
+    ...firstHead(),
+    ...secondHead(),
+    Story.when(watch(child, false)),
+    restart(),
+    Story.runs(child, ["completed", "completed", "completed", "cancelled"]),
+    ...oneFollowup(/ended with status cancelled/),
+  ),
+);
+
+it.effect("unwatch in a restart continuation reports once", () =>
+  restartStory(true)(
+    ...firstHead(),
+    ...secondHead(),
+    restart(),
+    Story.turnStarts(child, /Continue where you left off/),
+    Story.when(watch(child, false)),
+    Story.emit(Provider.assistantMessage(child, "Unwatched after restart")),
+    Story.emit(Provider.turnCompleted(child)),
+    ...oneFollowup(/Unwatched after restart/),
+  ),
+);
+
+it.effect("second restart keeps a single parent result", () =>
+  restartStory(true)(
+    ...firstHead(),
+    ...secondHead(),
+    Story.when(watch(child, false)),
+    restart(),
+    Story.turnStarts(child, /Continue where you left off/),
+    Story.advance("1 second"),
+    restart(),
+    Story.turnStarts(child, /Continue where you left off/),
+    ...noFollowup(),
+    Story.emit(Provider.assistantMessage(child, "Finished after two restarts")),
+    Story.emit(Provider.turnCompleted(child)),
+    ...oneFollowup(/Finished after two restarts/),
+  ),
+);
+
+it.effect.each(["child", "parent"] as const)("%s Stop survives restart without a wake", (who) =>
+  restartStory(false)(
+    ...firstHead(),
+    ...secondHead(),
+    Story.when(watch(child, false)),
+    Story.advance("1 second"),
+    Story.when(Thread.stop(who === "child" ? child : parent)),
+    Story.call(Provider.interruptTurn, { threadId: child }),
+    restart(),
+    Story.runs(child, ["completed", "completed", "completed", "cancelled"]),
+    ...noFollowup(),
+  ),
+);
+
+it.effect("cancelling an unstarted watch wake produces no result", () =>
+  Story.make({
+    name: "cancel-unstarted-watch",
+    continueThreadsAfterServerUpdate: false,
+    providers: {
+      codex: { capabilities: { turns: { supportsActiveSteering: false } } },
+    },
+  })(
+    ...firstHead(),
+    Story.when(
+      Thread.queue(child, "Check related notes", {
+        createdBy: "agent",
+        creationSource: "server",
+        notification: {
+          source: { kind: "monitor" },
+          outcome: "updated",
+          summary: "Check related notes",
+        },
+      }),
+    ),
+    Story.turnStarts(child, "Check related notes"),
+    Story.when(read(child, "second head", false)),
+    Story.runs(child, ["completed", "completed", "completed", "running", "queued"]),
+    Story.when(Thread.cancelQueued(child)),
+    restart(),
+    ...noFollowup(),
+  ),
+);
+
+it.effect("rolling back the action produces no result", () =>
+  afterMissedReaction(
+    ...firstHead(),
+    ...secondHead(),
+    Story.when(watch(child, false)),
+    Story.emit(Provider.turnCompleted(child)),
+    Story.when(Thread.rollback(child, 3, { restoreFiles: false })),
+    Story.call(Provider.rollbackThread, { threadId: child }),
+    Story.succeed(Provider.rollbackThread),
+    Story.runs(child, ["completed", "completed", "completed", "rolled_back"]),
+    Story.reconcile(),
+    ...noFollowup(),
+  ),
+);
+
+it.effect("restart of a plain notice produces no result", () =>
+  restartStory(true)(
+    ...firstHead(),
+    ...secondHead(),
+    restart(),
+    Story.turnStarts(child, /Continue where you left off/),
+    Story.emit(Provider.assistantMessage(child, "Checks noted")),
+    Story.emit(Provider.turnCompleted(child)),
+    Story.reconcile(),
+    ...noFollowup(),
+  ),
+);
+
+it.effect.each([true, false])(
+  "explicit follow-up retains its result with continuation %s",
+  (resume) =>
+    restartStory(resume)(
+      ...firstHead(),
+      Story.when(Thread.send(child, "Review notes")),
+      Story.turnStarts(child, "Review notes"),
+      restart(),
+      ...(resume
+        ? [
+            Story.turnStarts(child, /Continue where you left off/),
+            Story.emit(Provider.assistantMessage(child, "Explicit follow-up finished")),
+            Story.emit(Provider.turnCompleted(child)),
+          ]
+        : []),
+      ...oneFollowup(resume ? /Explicit follow-up finished/ : /ended with status cancelled/),
+    ),
+);
