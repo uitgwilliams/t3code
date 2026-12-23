@@ -1,6 +1,10 @@
+import { MonitorsFeedEvent } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Schema from "effect/Schema";
 
 import { parseCiSnapshot } from "./ciSnapshotParser.ts";
+
+const encodeFeed = Schema.encodeUnknownSync(MonitorsFeedEvent);
 
 const enc = (value: unknown) =>
   Buffer.from(typeof value === "string" ? value : JSON.stringify(value));
@@ -523,5 +527,100 @@ describe("parseCiSnapshot", () => {
     expect(host.installedConfig?.overflowRepos).toBeNull();
     // repos: 3 over-cap + 1 invalid = 4; overflow_repos: 1; installed_config.repos: 1 invalid; installed_config.overflow_repos: 1 => 7
     expect(snap.droppedRows).toBe(7);
+  });
+
+  it("F-3: guards every converted/summed number in Part 2 and encodes every result with MonitorsFeedEvent", () => {
+    const maxSafeSec = Math.floor(Number.MAX_SAFE_INTEGER / 1000);
+    // Root updated_at overflow -> parse_error.
+    expect(parseCiSnapshot(enc('{"version":3,"updated_at":1e308}'))).toEqual({
+      kind: "parse_error",
+    });
+    expect(parseCiSnapshot(enc({ version: 3, updated_at: maxSafeSec + 1 }))).toEqual({
+      kind: "parse_error",
+    });
+    expect(parseCiSnapshot(enc('{"version":1e308,"updated_at":1000}'))).toEqual({
+      kind: "parse_error",
+    });
+
+    // Optional timestamps overflow -> null; required history.at overflow -> row dropped & counted;
+    // slot_holds.updated_at overflow -> malformed; api_requests sum overflow -> null;
+    // non-finite durations (1e309 parsed as Infinity) -> null.
+    const rawJson = `{
+      "version": 3,
+      "updated_at": ${maxSafeSec},
+      "api_requests": { "a": ${Number.MAX_SAFE_INTEGER}, "b": 1 },
+      "limits": { "bair": { "slots": 4, "timeout": 1e309 } },
+      "history": {
+        "bair": [
+          { "at": 1e308, "running": 1, "queued": 0 },
+          { "at": ${maxSafeSec + 1}, "running": 1, "queued": 0 },
+          { "at": 1000, "running": 2, "queued": 1 }
+        ]
+      },
+      "pools": {
+        "bair": [
+          {
+            "host": "host-a",
+            "measured_at": 1e308,
+            "last_successful_poll": ${maxSafeSec + 1},
+            "installed_config": { "overflow_after_seconds": 1e309 },
+            "limits": { "max_job_minutes": 1e309, "overflow_after_seconds": 1e309 },
+            "slot_holds": { "version": 1, "updated_at": 1e308, "holds": [{ "code": "x" }] }
+          },
+          {
+            "host": "host-b",
+            "slot_holds": { "version": 1e308, "updated_at": 1000, "holds": [] }
+          },
+          {
+            "host": "host-c",
+            "slot_holds": {
+              "version": 1,
+              "updated_at": 1000,
+              "holds": [{ "code": "c", "cooldown_s": 1e309, "retry_s": 1e309 }]
+            }
+          }
+        ]
+      },
+      "jobs": [
+        { "id": 700000000001, "status": "in_progress", "since": 1e308, "estimate": 1e309 }
+      ],
+      "recent": [
+        { "id": 700000000002, "conclusion": "success", "finished": 1e308, "duration": 1e309 }
+      ]
+    }`;
+
+    const snap = parseOk(rawJson);
+    expect(snap.updatedAtMs).toBe(maxSafeSec * 1000);
+    expect(snap.apiRequestsTotal).toBeNull();
+    expect(snap.limits!.bair!.timeoutSec).toBeNull();
+    expect(snap.history!.bair!.points).toHaveLength(1);
+    expect(snap.history!.bair!.total).toBe(1);
+    expect(snap.droppedRows).toBe(2); // 2 overflowed history rows dropped
+    const [a, b, c] = snap.pools!.bair!.items;
+    expect(a).toMatchObject({
+      measuredAtMs: null,
+      lastSuccessfulPollAtMs: null,
+      installedConfig: { overflowAfterSec: null },
+      limits: { maxJobMinutes: null, overflowAfterSec: null },
+      slotHolds: { status: "malformed" },
+    });
+    expect(b!.slotHolds.status).toBe("malformed");
+    expect(c!.slotHolds.holds.items[0]).toMatchObject({ cooldownSec: null, retrySec: null });
+    expect(snap.jobs!.items[0]).toMatchObject({ sinceMs: null, estimateSec: null });
+    expect(snap.recent!.items[0]).toMatchObject({ finishedAtMs: null, durationSec: null });
+
+    expect(() =>
+      encodeFeed({
+        type: "ci",
+        ci: {
+          state: "ok",
+          staleCause: null,
+          receivedVersion: null,
+          expectedVersion: null,
+          snapshot: snap,
+          lastGoodAtMs: 1_000_000,
+        },
+      }),
+    ).not.toThrow();
   });
 });

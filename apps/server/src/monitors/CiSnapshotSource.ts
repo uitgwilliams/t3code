@@ -187,7 +187,7 @@ const make = Effect.gen(function* () {
   };
 
   const refresh = Effect.fn("CiSnapshotSource.refresh")(function* () {
-    const result = yield* Effect.promise(() => readFile(rawPath));
+    const result = yield* Effect.uninterruptible(Effect.promise(() => readFile(rawPath)));
     const nowMs = yield* Clock.currentTimeMillis;
     const kept = lastGood ? { snapshot: lastGood.snapshot, lastGoodAtMs: lastGood.atMs } : {};
     if (result.kind !== "ok") {
@@ -244,7 +244,7 @@ const make = Effect.gen(function* () {
       mutex.withPermits(1)(
         Effect.sync(() => {
           closeWatcher();
-          published = publishedJson = lastRaw = lastGood = null;
+          published = publishedJson = lastRaw = null;
           lastParseOk = false;
         }),
       ),
@@ -273,7 +273,14 @@ const make = Effect.gen(function* () {
         on || !active ? Effect.succeed(on) : Effect.delay(Effect.succeed(false), "5 seconds"),
       ),
     ),
-    Stream.tap((on) => Effect.sync(() => void (active = on))),
+    Stream.tap((on) =>
+      mutex.withPermits(1)(
+        Effect.sync(() => {
+          active = on;
+          if (!on) published = publishedJson = null;
+        }),
+      ),
+    ),
     Stream.changes,
     Stream.switchMap((on) => (on ? Stream.fromEffect(watchLoop()) : Stream.empty)),
     Stream.runDrain,

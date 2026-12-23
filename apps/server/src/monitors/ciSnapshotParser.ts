@@ -25,7 +25,9 @@ const isRec = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 const epochMs = (v: unknown) => {
   const s = num(v);
-  return s === null ? null : Math.round(s * 1000);
+  if (s === null) return null;
+  const ms = Math.round(s * 1000);
+  return Number.isSafeInteger(ms) ? ms : null;
 };
 const txt = (v: unknown, max = 120): string | null => {
   if (typeof v !== "string") return null;
@@ -294,11 +296,12 @@ export function parseCiSnapshot(bytes: Uint8Array) {
   let apiRequestsTotal: number | null = null;
   if (isRec(raw.api_requests)) {
     const entries = Object.values(raw.api_requests);
-    apiRequestsTotal = entries.every(
-      (x): x is number => typeof x === "number" && Number.isSafeInteger(x) && x >= 0,
-    )
-      ? entries.reduce((a, b) => a + b, 0)
-      : null;
+    if (
+      entries.every((x): x is number => typeof x === "number" && Number.isSafeInteger(x) && x >= 0)
+    ) {
+      const sum = entries.reduce((a, b) => a + b, 0);
+      apiRequestsTotal = Number.isSafeInteger(sum) ? sum : null;
+    }
   }
   const limits = keepRecord(
     raw.limits,
