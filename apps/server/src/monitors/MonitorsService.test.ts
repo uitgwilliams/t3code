@@ -84,8 +84,10 @@ if (behavior === "old") {
   sample.processes = summary ? null : [
     { pid: process.pid, name: "example", user: null, threads: null, cpuPercent: null, rssBytes: null, argv: ["private"] },
   ];
+  let lastTs = 0;
   const emit = (done) => {
-    sample.sampledAtMs = Date.now();
+    lastTs = Math.max(Date.now(), lastTs + 1);
+    sample.sampledAtMs = lastTs;
     process.stdout.write(JSON.stringify(sample) + "\\n", done);
   };
   if (behavior === "bad") process.stdout.write("{broken\\n");
@@ -144,25 +146,36 @@ if (behavior === "old") {
   const launches = yield* Queue.unbounded<void>();
   const stdoutEnds = yield* Queue.unbounded<void>();
   const exits = yield* Queue.unbounded<void>();
+  const summaryPids = yield* Queue.unbounded<number>();
+  const summarySamples = yield* Queue.unbounded<void>();
   const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const observedSpawner = ChildProcessSpawner.make((command) => {
     const isLive = command._tag === "StandardCommand" && !command.args.includes("--summary");
-    return Effect.map(realSpawner.spawn(command), (handle) =>
-      isLive
-        ? ChildProcessSpawner.makeHandle({
-            ...handle,
-            stdout: handle.stdout.pipe(
-              Stream.ensuring(Queue.offer(stdoutEnds, undefined).pipe(Effect.asVoid)),
-            ),
-            exitStatus: handle.exitStatus.pipe(Effect.tap(() => Queue.offer(exits, undefined))),
-          })
-        : handle,
-    );
+    return Effect.map(realSpawner.spawn(command), (handle) => {
+      if (!isLive) {
+        Queue.offerUnsafe(summaryPids, Number(handle.pid));
+        return ChildProcessSpawner.makeHandle({
+          ...handle,
+          stdout: handle.stdout.pipe(
+            Stream.tap(() => Queue.offer(summarySamples, undefined).pipe(Effect.asVoid)),
+          ),
+        });
+      }
+      return ChildProcessSpawner.makeHandle({
+        ...handle,
+        stdout: handle.stdout.pipe(
+          Stream.ensuring(Queue.offer(stdoutEnds, undefined).pipe(Effect.asVoid)),
+        ),
+        exitStatus: handle.exitStatus.pipe(Effect.tap(() => Queue.offer(exits, undefined))),
+      });
+    });
   });
   return {
     launches,
     stdoutEnds,
     exits,
+    summaryPids,
+    summarySamples,
     setMode: (next: string) => fs.writeFileString(modeFile, next),
     layer: Monitors.layer.pipe(
       Layer.provide(
@@ -424,7 +437,7 @@ describe("host monitor collector", () => {
             Array.isArray(entry.message) &&
             typeof entry.message[1] === "object" &&
             entry.message[1] !== null &&
-            (entry.message[1] as { readonly signal?: unknown }).signal === "SIGKILL",
+            (entry.message[1] as { readonly signal?: unknown }).signal === "SIGTERM",
         );
         expect(signalWarn).toBeDefined();
       }).pipe(Effect.provide(fake.layer.pipe(Layer.provideMerge(capture))));
@@ -683,21 +696,14 @@ describe("host monitor collector", () => {
         const service = yield* Monitors.MonitorsService;
         const viewer = yield* openViewer(service);
         yield* Queue.take(viewer.events);
-        const first = yield* nextEvent(
-          viewer.events,
-          (event) => event.machines[0]?.status === "live",
-        );
-        const second = yield* nextEvent(
-          viewer.events,
-          (event) =>
-            event.machines[0]?.status === "live" &&
-            event.machines[0]?.latest?.sampledAtMs !== first.machines[0]?.latest?.sampledAtMs,
-        );
-        expect(second.machines[0]?.status).toBe("live");
         yield* nextEvent(
           viewer.events,
           (event) => event.machines[0]?.reason === "collector-exited",
         );
+        const snapshot = Option.getOrThrow(yield* service.subscribe().pipe(Stream.runHead));
+        expect(
+          snapshot.type === "snapshot" && snapshot.machines[0]!.history.recent.length,
+        ).toBeGreaterThanOrEqual(2);
         const warn = logs.find((entry) => entry.level === "Warn");
         expect(warn).toBeDefined();
         const details = (warn!.message as ReadonlyArray<Record<string, unknown>>)[1]!;
@@ -843,6 +849,273 @@ describe("host monitor collector", () => {
         expect(yield* Queue.size(fake.launches)).toBe(0);
         yield* TestClock.adjust("1 millis");
         yield* Queue.take(fake.launches);
+      }).pipe(Effect.provide(fake.layer.pipe(Layer.provideMerge(capture))));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "scopes the 60 s stability clock to a single collector process across mode switches",
+    (ctx) =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32")
+          return ctx.skip("The fake helper uses a shebang.");
+        const warnQueue = yield* Queue.unbounded<Record<string, unknown>>();
+        const capture = Logger.layer(
+          [
+            Logger.make(({ logLevel, message }) => {
+              if (logLevel === "Warn" && Array.isArray(message) && message[1]) {
+                Queue.offerUnsafe(warnQueue, message[1] as Record<string, unknown>);
+              }
+            }),
+          ],
+          { mergeWithExisting: false },
+        );
+        const fake = yield* helper("bad");
+        yield* Effect.gen(function* () {
+          const service = yield* Monitors.MonitorsService;
+          const viewer = yield* openViewer(service);
+          yield* Queue.take(viewer.events);
+
+          // Two immediate failures push backoff to 4 s.
+          yield* nextEvent(
+            viewer.events,
+            (event) => event.machines[0]?.reason === "invalid-sample",
+          );
+          yield* Queue.clear(fake.launches);
+          yield* TestClock.adjust("1 second");
+          yield* Queue.take(fake.launches);
+          yield* nextEvent(
+            viewer.events,
+            (event) => event.machines[0]?.reason === "invalid-sample",
+          );
+          yield* fake.setMode("steady");
+          yield* Queue.clear(fake.launches);
+          yield* TestClock.adjust("2 seconds");
+          yield* Queue.take(fake.launches);
+
+          // Live collector runs healthy for 50 s + 5 s linger (55 s total, < 60 s), then switches to summary.
+          yield* nextEvent(
+            viewer.events,
+            (event) =>
+              event.machines[0]?.status === "live" &&
+              event.machines[0]?.latest?.intervalMs === 2000,
+          );
+          for (let step = 0; step < 10; step++) {
+            yield* TestClock.adjust("5 seconds");
+            yield* nextEvent(viewer.events, (event) => event.machines[0]?.status === "live");
+          }
+          yield* Queue.clear(fake.launches);
+          yield* Queue.clear(fake.summaryPids);
+          yield* Queue.clear(fake.summarySamples);
+          yield* Fiber.interrupt(viewer.fiber);
+          yield* TestClock.adjust("5 seconds");
+          yield* Queue.take(fake.launches);
+          const summaryPid = yield* Queue.take(fake.summaryPids);
+
+          // Replacement summary collector runs 6 s (61 s combined, 6 s of its own), then dies: wait stays 4 s.
+          yield* Queue.take(fake.summarySamples);
+          yield* TestClock.adjust("6 seconds");
+          yield* Queue.clear(fake.summarySamples);
+          yield* Queue.take(fake.summarySamples);
+          yield* Queue.take(fake.summarySamples);
+          yield* Queue.clear(warnQueue);
+          yield* Queue.clear(fake.launches);
+          process.kill(summaryPid, "SIGTERM");
+          const warnAfterShortSummary = yield* Queue.take(warnQueue);
+          expect(warnAfterShortSummary).toMatchObject({
+            reason: "collector-exited",
+            nextWaitMs: 4000,
+          });
+          yield* TestClock.adjust("3999 millis");
+          expect(yield* Queue.size(fake.launches)).toBe(0);
+          yield* TestClock.adjust("1 millis");
+          yield* Queue.take(fake.launches);
+
+          // A single process healthy for 60 s in live mode resets backoff to 1 s even after switching modes.
+          const reopened = yield* openViewer(service);
+          yield* Queue.take(reopened.events);
+          yield* nextEvent(
+            reopened.events,
+            (event) =>
+              event.machines[0]?.status === "live" &&
+              event.machines[0]?.latest?.intervalMs === 2000,
+          );
+          for (let step = 0; step < 12; step++) {
+            yield* TestClock.adjust("5 seconds");
+            yield* nextEvent(reopened.events, (event) => event.machines[0]?.status === "live");
+          }
+          yield* fake.setMode("bad");
+          yield* Queue.clear(warnQueue);
+          yield* Queue.clear(fake.launches);
+          yield* Fiber.interrupt(reopened.fiber);
+          yield* TestClock.adjust("5 seconds");
+          yield* Queue.take(fake.launches);
+          const warnAfterSteadySwitch = yield* Queue.take(warnQueue);
+          expect(warnAfterSteadySwitch).toMatchObject({
+            reason: "invalid-sample",
+            attempt: 1,
+            nextWaitMs: 1000,
+          });
+          yield* Queue.clear(fake.launches);
+          yield* TestClock.adjust("999 millis");
+          expect(yield* Queue.size(fake.launches)).toBe(0);
+          yield* TestClock.adjust("1 millis");
+          yield* Queue.take(fake.launches);
+        }).pipe(Effect.provide(fake.layer.pipe(Layer.provideMerge(capture))));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("keeps failure warning rate limit and skipped count across a healthy minute", (ctx) =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32")
+        return ctx.skip("The fake helper uses a shebang.");
+      const logs: Array<{ readonly level: string; readonly message: unknown }> = [];
+      const capture = Logger.layer(
+        [Logger.make(({ logLevel, message }) => logs.push({ level: logLevel, message }))],
+        { mergeWithExisting: false },
+      );
+      const warnings = () =>
+        logs
+          .filter((entry) => entry.level === "Warn")
+          .map((entry) => (Array.isArray(entry.message) ? entry.message[1] : undefined)) as Array<
+          Record<string, unknown>
+        >;
+      const infos = () => logs.filter((entry) => entry.level === "Info");
+      const fake = yield* helper("old");
+      yield* Effect.gen(function* () {
+        const service = yield* Monitors.MonitorsService;
+        const viewer = yield* openViewer(service);
+        yield* Queue.take(viewer.events);
+
+        // Failure 1 at t=0 logs warning #1; failure 2 at t=1 s is suppressed (skipped=1).
+        yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.reason === "collector-exited",
+        );
+        expect(warnings()).toHaveLength(1);
+        expect(infos()).toHaveLength(0);
+        yield* Queue.clear(fake.launches);
+        yield* TestClock.adjust("1 second");
+        yield* Queue.take(fake.launches);
+        yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.reason === "collector-exited",
+        );
+        expect(warnings()).toHaveLength(1);
+
+        // Recover and stay healthy for 60 s (t=3 s..63 s): one info log, none per sample.
+        yield* fake.setMode("steady");
+        yield* Queue.clear(fake.launches);
+        yield* TestClock.adjust("2 seconds");
+        yield* Queue.take(fake.launches);
+        const steadyLive = yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.status === "live",
+        );
+        const steadyPid = steadyLive.machines[0]!.latest!.uptimeSec!;
+        expect(infos()).toHaveLength(1);
+        for (let step = 0; step < 12; step++) {
+          yield* TestClock.adjust("5 seconds");
+          yield* nextEvent(viewer.events, (event) => event.machines[0]?.status === "live");
+        }
+        expect(infos()).toHaveLength(1);
+
+        // Same reason at t=63 s after a healthy minute: backoff resets to 1 s, warning stays suppressed (skipped=2).
+        yield* Queue.clear(fake.launches);
+        process.kill(steadyPid, "SIGTERM");
+        yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.reason === "collector-exited",
+        );
+        expect(warnings()).toHaveLength(1);
+        yield* TestClock.adjust("999 millis");
+        expect(yield* Queue.size(fake.launches)).toBe(0);
+        yield* TestClock.adjust("1 millis");
+        yield* Queue.take(fake.launches);
+
+        // Recovery after a suppressed failure does not log another info line.
+        for (let count = 0; count < 3; count++) {
+          yield* nextEvent(viewer.events, (event) => event.machines[0]?.status === "live");
+        }
+        expect(infos()).toHaveLength(1);
+
+        // Switch to summary mode (t=69 s) and advance cleanly to t=599 s (1 s under 10 min).
+        yield* Queue.clear(fake.launches);
+        yield* Queue.clear(fake.summarySamples);
+        yield* Fiber.interrupt(viewer.fiber);
+        yield* TestClock.adjust("5 seconds");
+        yield* Queue.take(fake.launches);
+        yield* Queue.take(fake.summarySamples);
+        for (const step of [
+          "60 seconds",
+          "60 seconds",
+          "60 seconds",
+          "60 seconds",
+          "60 seconds",
+          "60 seconds",
+          "60 seconds",
+          "60 seconds",
+          "50 seconds",
+        ] as const) {
+          yield* TestClock.adjust(step);
+          yield* Queue.clear(fake.summarySamples);
+          yield* Queue.take(fake.summarySamples);
+          yield* Queue.take(fake.summarySamples);
+        }
+
+        // Failure at t=599 s (just under 10 min) is still suppressed (skipped=3).
+        yield* fake.setMode("old");
+        yield* Queue.clear(fake.launches);
+        const reopened = yield* openViewer(service);
+        yield* Queue.take(reopened.events);
+        yield* Queue.take(fake.launches);
+        yield* nextEvent(
+          reopened.events,
+          (event) => event.machines[0]?.reason === "collector-exited",
+        );
+        expect(warnings()).toHaveLength(1);
+
+        // Failure at t=600 s (10 min elapsed) logs warning #2 with all 3 skipped failures.
+        yield* Queue.clear(fake.launches);
+        yield* TestClock.adjust("1 second");
+        yield* Queue.take(fake.launches);
+        yield* nextEvent(
+          reopened.events,
+          (event) => event.machines[0]?.reason === "collector-exited",
+        );
+        expect(warnings()).toHaveLength(2);
+        expect(warnings()[1]).toMatchObject({
+          reason: "collector-exited",
+          exitCode: 2,
+          attempt: 2,
+          nextWaitMs: 2000,
+          skipped: 3,
+        });
+
+        // Changed reason warns immediately; recovering after that logged warning emits info #2 only once.
+        yield* fake.setMode("bad");
+        yield* Queue.clear(fake.launches);
+        yield* TestClock.adjust("2 seconds");
+        yield* Queue.take(fake.launches);
+        yield* nextEvent(
+          reopened.events,
+          (event) => event.machines[0]?.reason === "invalid-sample",
+        );
+        expect(warnings()).toHaveLength(3);
+        expect(warnings()[2]).toMatchObject({
+          reason: "invalid-sample",
+          attempt: 3,
+          nextWaitMs: 4000,
+        });
+
+        yield* fake.setMode("steady");
+        yield* Queue.clear(fake.launches);
+        yield* TestClock.adjust("4 seconds");
+        yield* Queue.take(fake.launches);
+        for (let count = 0; count < 3; count++) {
+          yield* nextEvent(reopened.events, (event) => event.machines[0]?.status === "live");
+        }
+        expect(infos()).toHaveLength(2);
       }).pipe(Effect.provide(fake.layer.pipe(Layer.provideMerge(capture))));
     }).pipe(Effect.provide(NodeServices.layer)),
   );

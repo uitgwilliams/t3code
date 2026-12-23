@@ -73,7 +73,6 @@ const make = Effect.gen(function* () {
   let reason: MonitorMachine["reason"] = null;
   let delay = 1000;
   let attempts = 0;
-  let healthySinceMs: number | null = null;
   let nextRetryAtMs: number | null = null;
   let logState: {
     reason: FailureReason;
@@ -159,6 +158,7 @@ const make = Effect.gen(function* () {
       Effect.forkScoped,
     );
 
+    let firstSampleAtMs: number | null = null;
     const failureReason = yield* hostMonitorSamples(
       child.stdout.pipe(Stream.mapError(() => "collector-exited" as const)),
     ).pipe(
@@ -169,8 +169,8 @@ const make = Effect.gen(function* () {
       Stream.runForEach((sample) =>
         Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
-          healthySinceMs ??= now;
-          if (now - healthySinceMs >= STABLE_MS) [delay, attempts, logState] = [1000, 0, null];
+          firstSampleAtMs ??= now;
+          if (now - firstSampleAtMs >= STABLE_MS) [delay, attempts] = [1000, 0];
           if (logState && !logState.recovered) {
             logState.recovered = true;
             yield* Effect.logInfo("Monitors collector recovered", { attempts });
@@ -216,7 +216,6 @@ const make = Effect.gen(function* () {
     return yield* Effect.forever(
       Effect.catch(runAttempt(live), (failure) =>
         Effect.gen(function* () {
-          healthySinceMs = null;
           attempts += 1;
           const waitMs = delay;
           delay = Math.min(delay * 2, STABLE_MS);
