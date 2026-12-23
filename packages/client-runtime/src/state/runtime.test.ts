@@ -6,6 +6,8 @@ import {
   type ReviewDiffPreviewInput,
   type ReviewDiffPreviewResult,
   type PreviewEvent,
+  type MonitorMachine,
+  type MonitorsFeedEvent,
   type TerminalAttachInput,
   type TerminalAttachStreamEvent,
   type TerminalMetadataStreamEvent,
@@ -41,6 +43,7 @@ import type * as RpcSession from "../rpc/session.ts";
 import { createReviewEnvironmentAtoms } from "./review.ts";
 import { createPreviewEnvironmentAtoms } from "./preview.ts";
 import type { QueryPersistence } from "./queryPersistence.ts";
+import { createMonitorsFeedAtomFamily } from "./server.ts";
 import { createTerminalEnvironmentAtoms } from "./terminal.ts";
 import {
   atomCommandFailureMessage,
@@ -1758,6 +1761,79 @@ describe("finite environment subscription lifecycle", () => {
       }),
   );
 });
+
+it.effect(
+  "shares the monitors feed across two surfaces and replaces its snapshot after reconnect",
+  () =>
+    Effect.gen(function* () {
+      const harness = yield* makeEnvironmentQueryHarness(Effect.void);
+      const started = yield* Queue.unbounded<string>();
+      const events = yield* Queue.unbounded<MonitorsFeedEvent>();
+      const snapshots = yield* Queue.unbounded<string>();
+      const makeSession = (label: string): RpcSession.RpcSession => ({
+        ...QUERY_RPC_SESSION,
+        client: {
+          [WS_METHODS.subscribeMonitors]: () =>
+            Stream.fromEffect(Queue.offer(started, label)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.fromQueue(events)),
+            ),
+        } as unknown as RpcSession.RpcSession["client"],
+      });
+      const machine: MonitorMachine = {
+        id: "local",
+        label: "Before",
+        status: "starting",
+        reason: null,
+        ageMs: null,
+        latest: null,
+      };
+      yield* SubscriptionRef.set(harness.supervisorSession, Option.some(makeSession("first")));
+
+      const monitorsFeed = createMonitorsFeedAtomFamily(harness.runtime);
+      const environmentId = QUERY_ENVIRONMENT.environmentId;
+      const first = monitorsFeed({ environmentId, input: {} });
+      const second = monitorsFeed({ environmentId, input: {} });
+      expect(first).toBe(second);
+      const registry = AtomRegistry.make();
+      const unmount = registry.mount(first);
+      const unsubscribe = registry.subscribe(second, (result) => {
+        if (!AsyncResult.isSuccess(result)) return;
+        const current = result.value.machines[0];
+        if (current) Queue.offerUnsafe(snapshots, current.label);
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          unmount();
+          unsubscribe();
+          registry.dispose();
+        }),
+      );
+      expect(yield* Queue.take(started)).toBe("first");
+      yield* Queue.offer(events, {
+        type: "snapshot",
+        machines: [{ ...machine, history: { recent: [], minute: [] } }],
+      });
+      expect(yield* Queue.take(snapshots)).toBe("Before");
+      expect(yield* Queue.size(started)).toBe(0);
+      unmount();
+      yield* Queue.offer(events, {
+        type: "update",
+        machines: [{ ...machine, label: "Still subscribed" }],
+      });
+      expect(yield* Queue.take(snapshots)).toBe("Still subscribed");
+
+      yield* SubscriptionRef.set(harness.supervisorSession, Option.none());
+      yield* SubscriptionRef.set(harness.supervisorSession, Option.some(makeSession("second")));
+      expect(yield* Queue.take(started)).toBe("second");
+      yield* Queue.offer(events, {
+        type: "snapshot",
+        machines: [{ ...machine, label: "After", history: { recent: [], minute: [] } }],
+      });
+      expect(yield* Queue.take(snapshots)).toBe("After");
+      expect(yield* Queue.size(started)).toBe(0);
+    }),
+);
 
 describe("environment query lifecycle", () => {
   it.effect(

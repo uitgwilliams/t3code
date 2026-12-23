@@ -7,6 +7,8 @@ import {
   withI18nMessage,
 } from "../errors/translatable.ts";
 import {
+  appendMonitorHistory,
+  type MonitorsSnapshot,
   type DesktopUpdateChannel,
   type DesktopUpdateState,
   type StagedUpdate,
@@ -1143,6 +1145,43 @@ export async function writeAgentMcpServerOff<A>(
   }
 }
 
+export function createMonitorsFeedAtomFamily<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
+) {
+  return createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+    label: "environment-data:server:monitors",
+    tag: WS_METHODS.subscribeMonitors,
+    idleTtlMs: 0,
+    transform: (events) =>
+      events.pipe(
+        Stream.scan(
+          (): MonitorsSnapshot | null => null,
+          (previous, event): MonitorsSnapshot | null => {
+            if (event.type === "snapshot") return event;
+            if (previous === null) return null;
+            return {
+              type: "snapshot",
+              machines: event.machines.map((machine) => {
+                const history = previous.machines.find(({ id }) => id === machine.id)?.history ?? {
+                  recent: [],
+                  minute: [],
+                };
+                return {
+                  ...machine,
+                  history:
+                    machine.latest === null
+                      ? history
+                      : appendMonitorHistory(history, machine.latest),
+                };
+              }),
+            };
+          },
+        ),
+        Stream.filter((snapshot) => snapshot !== null),
+      ),
+  });
+}
+
 /**
  * The config subscription's options come from `EnvironmentServers.layer`, which takes the
  * session's own options so only one config subscription opens per environment.
@@ -2023,6 +2062,7 @@ export function createServerEnvironmentAtoms<R, E>(
         );
       }),
     }),
+    monitorsFeed: createMonitorsFeedAtomFamily(runtime),
     resourceTelemetry: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
       label: "environment-data:server:resource-telemetry",
       tag: WS_METHODS.subscribeResourceTelemetry,

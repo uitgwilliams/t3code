@@ -31,6 +31,7 @@ import {
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as RpcTest from "effect/rpc/RpcTest";
 
@@ -205,6 +206,49 @@ describe("RPC scope middleware", () => {
     }),
   );
 });
+
+it("rejects monitor payloads with a client-supplied host, path, or command", () => {
+  const rpc = WsRpcGroup.requests.get(WS_METHODS.subscribeMonitors)!;
+  const decode = Schema.decodeUnknownSync(rpc.payloadSchema);
+  expect(decode({})).toEqual({});
+  for (const field of ["host", "path", "command"]) {
+    expect(() => decode({ [field]: "example" })).toThrow();
+  }
+});
+
+it.effect(
+  "denies monitor subscriptions without diagnostics access before calling the handler",
+  () =>
+    Effect.gen(function* () {
+      const method = WS_METHODS.subscribeMonitors;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof method> => tag !== method,
+        ),
+      );
+      let calls = 0;
+      const client = yield* RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.merge(
+            group.toLayerHandler(method, () =>
+              Stream.fromEffect(
+                Effect.sync(() => {
+                  calls += 1;
+                  return { type: "snapshot", machines: [] } as const;
+                }),
+              ),
+            ),
+            RpcAuthorization.layer([AuthOrchestrationReadScope]),
+          ),
+        ),
+      );
+      expect(yield* client[method]({}).pipe(Stream.runHead, Effect.flip)).toMatchObject({
+        _tag: "EnvironmentAuthorizationError",
+        requiredPermission: AuthDiagnosticsReadScope,
+      });
+      expect(calls).toBe(0);
+    }),
+);
 
 it.effect(
   "holds Roles mutations before the handler unless the socket has direct owner authority",

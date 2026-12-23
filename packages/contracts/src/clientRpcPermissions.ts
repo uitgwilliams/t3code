@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import { GitPreparePullRequestThreadInput, GitRunStackedActionInput } from "./git.ts";
 import {
   AuthAccessWriteScope,
+  AuthDiagnosticsReadScope,
   AuthEnvironmentMaintainScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -51,6 +52,7 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   // Listing models spends the stored API key, so only those who can choose a model may.
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
+  [WS_METHODS.subscribeMonitors]: AuthDiagnosticsReadScope,
   [WS_METHODS.roleRoutingValidateDraft]: AuthOrchestrationReadScope,
   [WS_METHODS.roleRoutingSetRole]: AuthProvidersManageScope,
   [WS_METHODS.roleRoutingSetPreset]: AuthProvidersManageScope,

@@ -465,6 +465,7 @@ import {
   ResourceTelemetryRetryResult,
   ResourceTelemetrySnapshot,
 } from "./resourceTelemetry.ts";
+import { MonitorsFeedEvent } from "./monitors.ts";
 import {
   UsageLimitSourceError,
   ProviderConsumeResetCreditInput,
@@ -875,6 +876,7 @@ export const WS_METHODS = {
   subscribeServerLifecycle: "subscribeServerLifecycle",
   subscribeAuthAccess: "subscribeAuthAccess",
   subscribeResourceTelemetry: "subscribeResourceTelemetry",
+  subscribeMonitors: "monitors.subscribe",
 } as const;
 
 const WsServerUpsertKeybindingRpc = Rpc.make(WS_METHODS.serverUpsertKeybinding, {
@@ -2956,6 +2958,13 @@ const WsSubscribeResourceTelemetryRpc = Rpc.make(WS_METHODS.subscribeResourceTel
   stream: true,
 });
 
+const WsSubscribeMonitorsRpc = Rpc.make(WS_METHODS.subscribeMonitors, {
+  payload: Schema.Record(Schema.String, Schema.Never),
+  success: MonitorsFeedEvent,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
 export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthorization>()(
   "t3/contracts/RpcScopeAuthorization",
   { error: EnvironmentAuthorizationError },
@@ -3234,6 +3243,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribeServerLifecycleRpc,
   WsSubscribeAuthAccessRpc,
   WsSubscribeResourceTelemetryRpc,
+  WsSubscribeMonitorsRpc,
   WsOrchestrationV2DispatchCommandRpc,
   WsSwitchGenerationReadRpc,
   WsSwitchGenerationAdvanceRpc,
