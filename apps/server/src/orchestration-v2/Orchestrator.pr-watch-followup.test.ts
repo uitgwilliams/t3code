@@ -669,36 +669,6 @@ const activateGoal = (threadId: ThreadId): ProviderEventBuilder => ({
   }),
 });
 
-it.effect(
-  "queues a PR wake on an active goal without passive steering and delivers it once after the turn",
-  () => {
-    const t = Thread.ref("goal-no-passive-pr-wake");
-    return Story.make({
-      name: "goal-no-passive-pr-wake",
-      providers: {
-        codex: {
-          capabilities: {
-            turns: { supportsActiveSteering: true, supportsPassiveSteering: false },
-          },
-        },
-      },
-    })(
-      Story.runningTurn(t, "first"),
-      Story.emit(activateGoal(t)),
-      Story.when(watch(t, true), read(t, "head-1", false)),
-      Story.runs(t, ["running", "queued"]),
-      Story.emit(Provider.turnCompleted(t)),
-      Story.turnStarts(t, "head-1 passed"),
-      Story.emit(Provider.turnCompleted(t)),
-      Story.runs(t, ["completed", "completed"]),
-      Story.projection(t, ({ messages }) => {
-        const wakes = messages.filter((message) => message.text === "head-1 passed");
-        assert.lengthOf(wakes, 1);
-      }),
-    );
-  },
-);
-
 it.effect.each([false, true])(
   "steers a PR wake once when passive steering is supported (activeGoal: %s)",
   (activeGoal) => {

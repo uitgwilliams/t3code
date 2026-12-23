@@ -1398,61 +1398,84 @@ describe("PR watch wakes during a turn", () => {
     );
   });
 
-  it.effect.each([{ decline: false }, { decline: true }])(
-    "delivers a PR wake once on a goal without steer receipts (declined: $decline)",
-    ({ decline }) => {
-      const t = Thread.ref("goal-pr-wake");
-      const activateGoal: ProviderEventBuilder = {
-        _tag: "ProviderEventBuilder",
-        label: "provider activates a goal",
-        threadId: t,
-        build: Effect.fn("Story.activateGoal")(function* (turn, ctx) {
-          const { providerThreads } = yield* projectionOf(ctx.orchestrator, turn.threadId);
-          const providerThread = providerThreads.find((row) => row.id === turn.providerThreadId);
-          if (providerThread === undefined)
-            return yield* new StepFailed({ message: "Missing provider thread" });
-          return {
-            events: [
-              {
-                type: "provider_thread.updated",
-                driver: turn.driver,
-                providerThread: {
-                  ...providerThread,
-                  goal: { objective: "Finish the release", status: "active" },
-                  updatedAt: yield* DateTime.now,
-                },
+  it.effect.each([
+    { label: "queues without passive steering", supportsPassiveSteering: false },
+    { label: "requeues a declined passive steer", supportsPassiveSteering: true },
+  ])("delivers a PR wake once on an active goal ($label)", ({ supportsPassiveSteering }) => {
+    const t = Thread.ref("goal-pr-wake");
+    const activateGoal: ProviderEventBuilder = {
+      _tag: "ProviderEventBuilder",
+      label: "provider activates a goal",
+      threadId: t,
+      build: Effect.fn("Story.activateGoal")(function* (turn, ctx) {
+        const { providerThreads } = yield* projectionOf(ctx.orchestrator, turn.threadId);
+        const providerThread = providerThreads.find((row) => row.id === turn.providerThreadId);
+        if (providerThread === undefined)
+          return yield* new StepFailed({ message: "Missing provider thread" });
+        return {
+          events: [
+            {
+              type: "provider_thread.updated",
+              driver: turn.driver,
+              providerThread: {
+                ...providerThread,
+                goal: { objective: "Finish the release", status: "active" },
+                updatedAt: yield* DateTime.now,
               },
-            ],
-            ingested: (event) =>
-              event.type === "provider-thread.updated" && event.payload.goal?.status === "active",
-          };
-        }),
-      };
-      return Story.make({
-        name: "goal-pr-wake",
-        providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
-      })(
-        Story.runningTurn(t, "first"),
-        Story.emit(activateGoal),
-        Story.when(watch(t, 1), wake(t, 1)),
-        Story.runs(t, ["running"]),
-        Story.call(Provider.steerTurn, { threadId: t, text: "PR 1 checks passed" }),
-        ...(decline
-          ? [
-              Story.fail(Provider.steerTurn, Provider.steerDeclined()),
-              Story.emit(Provider.turnCompleted(t)),
-              ...Story.turnStarts(t, "PR 1 checks passed"),
-              Story.emit(Provider.turnCompleted(t)),
-              Story.runs(t, ["completed", "completed"]),
-            ]
-          : [
-              Story.succeed(Provider.steerTurn),
-              Story.emit(Provider.turnCompleted(t)),
-              Story.runs(t, ["completed"]),
-            ]),
-      );
-    },
-  );
+            },
+          ],
+          ingested: (event) =>
+            event.type === "provider-thread.updated" && event.payload.goal?.status === "active",
+        };
+      }),
+    };
+    return Story.make({
+      name: "goal-pr-wake",
+      providers: {
+        codex: {
+          capabilities: {
+            turns: { supportsActiveSteering: true, supportsPassiveSteering },
+          },
+        },
+      },
+    })(
+      Story.runningTurn(t, "first"),
+      Story.emit(activateGoal),
+      Story.when(watch(t, 1), wake(t, 1)),
+      ...(supportsPassiveSteering
+        ? [
+            Story.runs(t, ["running"]),
+            Story.call(Provider.steerTurn, { threadId: t, text: "PR 1 checks passed" }),
+            Story.fail(Provider.steerTurn, Provider.steerDeclined()),
+            Story.emit(Provider.turnCompleted(t)),
+            ...Story.turnStarts(t, "PR 1 checks passed"),
+            Story.emit(Provider.turnCompleted(t)),
+            Story.runs(t, ["completed", "completed"]),
+            Story.projection(t, ({ runs, messages }) => {
+              assert.lengthOf(
+                messages.filter(
+                  (message) =>
+                    message.runId === runs[1]?.id && message.text === "PR 1 checks passed",
+                ),
+                1,
+              );
+            }),
+          ]
+        : [
+            Story.runs(t, ["running", "queued"]),
+            Story.emit(Provider.turnCompleted(t)),
+            ...Story.turnStarts(t, "PR 1 checks passed"),
+            Story.emit(Provider.turnCompleted(t)),
+            Story.runs(t, ["completed", "completed"]),
+            Story.projection(t, ({ messages }) => {
+              assert.lengthOf(
+                messages.filter((message) => message.text === "PR 1 checks passed"),
+                1,
+              );
+            }),
+          ]),
+    );
+  });
 
   it.effect("queues a PR wake behind an open question or a pending Stop", () => {
     const t = Thread.ref("blocked-pr-wake");
