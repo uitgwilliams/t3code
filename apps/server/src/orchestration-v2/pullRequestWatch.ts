@@ -289,12 +289,11 @@ export function evaluatePullRequestWatch(
   // Null records an empty baseline; historical IDs are saved without waking the watch.
   const mergeQueueRemovalId = removal?.id ?? watch.mergeQueueRemovalId ?? null;
 
-  const previous = headMoved ? undefined : watch.reportedCheckOutcomes;
-  const reported = previous !== undefined && "outcome" in previous ? previous : undefined;
-  const previousFailure =
-    previous !== undefined && !("outcome" in previous)
-      ? previous.includes("failed")
-      : !headMoved && watch.failedChecks.length > 0 && watch.checksPending !== true;
+  const runsBefore = headMoved ? undefined : watch.reportedCheckRuns;
+  const outcomesBefore = headMoved
+    ? []
+    : (watch.reportedCheckOutcomes ??
+      (watch.failedChecks.length > 0 && watch.checksPending !== true ? (["failed"] as const) : []));
   const retryingUnknownFailure = checks.some(
     (check) =>
       check.status === "pending" &&
@@ -309,28 +308,22 @@ export function evaluatePullRequestWatch(
     (failed.length > 0 || awaitingApproval.length === 0) &&
     checks.every((check) => check.status !== "pending");
   const outcome = failed.length > 0 ? ("failed" as const) : ("passed" as const);
-  const runs = new Set(reported?.runs);
-  const previousOutcome = retryingUnknownFailure
-    ? undefined
-    : (reported?.outcome ?? (previousFailure ? "failed" : undefined));
+  const runs = new Set(runsBefore);
+  const outcomes = retryingUnknownFailure ? [] : outcomesBefore;
   // Older watches could save a pass for skipped checks. Treat their first real pass as news.
-  let reportChecks = complete && previousOutcome !== outcome;
+  let reportChecks =
+    complete && (!outcomes.includes(outcome) || (outcome === "passed" && runsBefore === undefined));
   if (complete) {
     for (const check of [...succeeded, ...failed]) {
       const run = workflowAttemptOf(check);
       if (run === null) continue;
-      if (!runs.has(run) && reported !== undefined) reportChecks = true;
+      if (!runs.has(run) && runsBefore !== undefined) reportChecks = true;
       runs.add(run);
     }
     reportChecks ||= newlyFailed.some(
-      (check) => reported === undefined || workflowAttemptOf(check) === null,
+      (check) => runsBefore === undefined || workflowAttemptOf(check) === null,
     );
   }
-  const reportedCheckOutcomes = complete
-    ? { outcome, runs: [...runs] }
-    : retryingUnknownFailure
-      ? []
-      : previous;
   const checkKinds = new Set([
     "checks-failed",
     "checks-passed",
@@ -362,7 +355,8 @@ export function evaluatePullRequestWatch(
       startedAt: watch.startedAt,
       headSha,
       failedChecks,
-      reportedCheckOutcomes,
+      reportedCheckOutcomes: complete ? [outcome] : outcomes,
+      reportedCheckRuns: complete ? [...runs] : runsBefore,
       passed,
       passedChecks,
       owedChecks,
@@ -457,6 +451,7 @@ export function evaluatePullRequestWatchFastWake(
       passedChecks: [],
       owedChecks: [],
       reportedCheckOutcomes: [],
+      reportedCheckRuns: undefined,
     },
     detail,
     remarks,
@@ -485,7 +480,7 @@ export function evaluatePullRequestWatchFastWake(
   if (fresh) {
     return withLeading(
       watch,
-      { ...base, next: { ...base.next, reportedCheckOutcomes: main.next.reportedCheckOutcomes } },
+      { ...base, next: { ...base.next, reportedCheckRuns: main.next.reportedCheckRuns } },
       readyChange,
       fastWake,
       headMoved,

@@ -1009,7 +1009,8 @@ describe("evaluatePullRequestWatchFastWake", () => {
       headSha: "aaaaaaaaaa",
       passed: true,
       passedChecks: ["A"],
-      reportedCheckOutcomes: { outcome: "passed", runs: [`${run(1)}/attempts/1`] },
+      reportedCheckOutcomes: ["passed"],
+      reportedCheckRuns: [`${run(1)}/attempts/1`],
       checksPending: false,
       checksAwaitedSince: null,
       ...overrides,
@@ -1423,5 +1424,31 @@ describe("real PR check results", () => {
     const recovered = evaluatePullRequestWatch(stored, green, noRemarks);
     assert.equal(recovered.changes[0]?.kind, "checks-passed");
     assert.deepEqual(evaluatePullRequestWatch(recovered.next, green, noRemarks).changes, []);
+  });
+
+  it("recovers a real result after an older version reads and updates the watch", () => {
+    const oldWatch = ThreadPullRequestWatch.mapFields(
+      ({ reportedCheckRuns: _runs, ...fields }) => ({
+        ...fields,
+        reportedCheckOutcomes: Schema.optional(Schema.Array(Schema.Literals(["passed", "failed"]))),
+      }),
+    );
+    const read = Schema.decodeUnknownSync(oldWatch);
+    const write = Schema.encodeSync(oldWatch);
+    const first = evaluatePullRequestWatch(
+      watch(),
+      detail({ checks: [job("success", 1)] }),
+      noRemarks,
+    );
+    const downgraded = read(encodeWatch(first.next));
+    assert.deepEqual(downgraded.reportedCheckOutcomes, ["passed"]);
+
+    // The old evaluator records a skipped-only list as passed.
+    const upgraded = decodeWatch(write({ ...downgraded, passedChecks: ["job-2"] }));
+    assert.isUndefined(upgraded.reportedCheckRuns);
+    const real = detail({ checks: [job("success", 2, 2)] });
+    const recovered = evaluatePullRequestWatch(upgraded, real, noRemarks);
+    assert.equal(recovered.changes[0]?.kind, "checks-passed");
+    assert.deepEqual(evaluatePullRequestWatch(recovered.next, real, noRemarks).changes, []);
   });
 });

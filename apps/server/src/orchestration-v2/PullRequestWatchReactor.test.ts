@@ -821,6 +821,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       yield* watch(true, "start");
 
       let remainingStatus: "pending" | "action-required" | "success" = initialStatus;
+      let runAttempt = 1;
       const approval = initialStatus === "action-required";
       const runUrl = "https://github.com/pingdotgg/t3code/actions/runs/123";
       const host = Layer.mergeAll(
@@ -840,6 +841,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
                 status: name === "test" ? remainingStatus : ("success" as const),
                 description: null,
                 url: name === "test" ? `${runUrl}/job/7` : null,
+                ...(name === "test" && { runAttempt }),
                 required: name === "lint",
               })),
             })),
@@ -910,6 +912,18 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         [],
       );
       yield* watch(false, "end");
+      yield* TestClock.adjust("2 minutes");
+      yield* watch(true, "after-pass");
+      yield* restarted.sweep;
+      yield* worker.drain();
+      assert.deepEqual(yield* summaries, ["#12: checks passed"]);
+
+      runAttempt = 2;
+      yield* TestClock.adjust("10 minutes");
+      yield* restarted.sweep;
+      yield* worker.drain();
+      assert.deepEqual(yield* summaries, ["#12: checks passed", "#12: checks passed"]);
+      yield* watch(false, "end-rerun");
     }),
   );
 
