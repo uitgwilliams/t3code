@@ -24604,5 +24604,11 @@
   "3d799f1cb8173d21": [["minutes"], " Min."],
   "4b9ffa39d38e5ea1": [["label"], " in den letzten ", ["minutes"], " Minuten"],
   "a9ccf96b79aac2b8": "Lesezugriffe",
-  "31aae5892d76b5e6": "Schreibzugriffe"
+  "31aae5892d76b5e6": "Schreibzugriffe",
+  "e2c861ad176aadec": "Normal",
+  "fdaf1d1de0dbf627": "Kritisch",
+  "d8206f1f775e01d6": "Im Cache",
+  "37b3e3c4a9b6f2c8": [["used"], " von ", ["total"]],
+  "75d4be60217f10d7": "Netzwerkschnittstelle",
+  "332943320400df11": "Empfangen"
 }

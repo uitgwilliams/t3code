@@ -24551,5 +24551,11 @@
   "3d799f1cb8173d21": [["minutes"], " min"],
   "4b9ffa39d38e5ea1": [["label"], " nos últimos ", ["minutes"], " minutos"],
   "a9ccf96b79aac2b8": "Leituras do disco",
-  "31aae5892d76b5e6": "Gravações no disco"
+  "31aae5892d76b5e6": "Gravações no disco",
+  "e2c861ad176aadec": "Normal",
+  "fdaf1d1de0dbf627": "Crítico",
+  "d8206f1f775e01d6": "Em cache",
+  "37b3e3c4a9b6f2c8": [["used"], " de ", ["total"]],
+  "75d4be60217f10d7": "Interface de rede",
+  "332943320400df11": "Recebido"
 }

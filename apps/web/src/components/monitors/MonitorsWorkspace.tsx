@@ -13,6 +13,7 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
+import { useMonitorUptime } from "./machineDetail.logic";
 import { MonitorMachineDetail } from "./MonitorMachineDetail";
 import { monitorStatus, resolveMonitorTab } from "./monitors.logic";
 
@@ -73,6 +74,7 @@ function MachineHeading({ machine, connected }: { machine: MonitorMachine; conne
 function MachineCard({ machine, connected }: { machine: MonitorMachine; connected: boolean }) {
   const gt = useGT();
   const sample = machine.latest;
+  const uptime = useMonitorUptime(sample?.uptimeSec);
   const disk = sample?.disks.find(({ mount }) => mount === "/") ?? sample?.disks[0];
   const status = monitorStatus(machine, connected);
   const rate = (value: number | null | undefined) =>
@@ -95,12 +97,7 @@ function MachineCard({ machine, connected }: { machine: MonitorMachine; connecte
       sample?.cpu.packageTempC == null ? null : `${Math.round(sample.cpu.packageTempC)} °C`,
     ],
     [gt`Load`, sample?.loadAvg?.map((value) => value.toFixed(2)).join(" / ")],
-    [
-      gt`Uptime`,
-      sample?.uptimeSec == null
-        ? null
-        : gt`${{ hours: Math.floor(sample.uptimeSec / 3600) }} h ${{ minutes: Math.floor(sample.uptimeSec / 60) % 60 }} min`,
-    ],
+    [gt`Uptime`, uptime],
   ];
   return (
     <article className="min-w-0 rounded-xl border bg-card p-4 text-card-foreground">

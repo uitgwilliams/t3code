@@ -2,11 +2,13 @@ import type { MonitorHistory } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 import {
   changeProcessSort,
+  darwinMemoryPressure,
   defaultProcessSort,
   formatReading,
   historyPath,
   historyWindow,
   joinsHistory,
+  monitorMemoryExtras,
   sortProcesses,
 } from "./machineDetail.logic";
 
@@ -85,4 +87,41 @@ describe("current machine readings", () => {
       sortProcesses([a, b, c, d], changeProcessSort(byUser, "user"), collator).map((p) => p.pid),
     ).toEqual([4, 1, 2, 3]);
   });
+});
+
+describe("additional machine readings", () => {
+  it.each([
+    [1, "Normal"],
+    [2, "Warning"],
+    [4, "Critical"],
+    [3, null],
+    [null, null],
+  ] as const)(
+    "maps macOS pressure level %s to %s and hides it on other systems",
+    (level, label) => {
+      expect(darwinMemoryPressure("darwin", level)).toBe(label);
+      expect(darwinMemoryPressure("linux", level)).toBeUndefined();
+      expect(darwinMemoryPressure("other", level)).toBeUndefined();
+    },
+  );
+
+  it.each([
+    [
+      { cachedBytes: null, swapUsedBytes: 0, swapTotalBytes: 1024 },
+      { cached: null, swap: { used: "0 B", total: "1.00 KB" } },
+    ],
+    [
+      { cachedBytes: 0, swapUsedBytes: null, swapTotalBytes: 1024 },
+      { cached: "0 B", swap: null },
+    ],
+    [
+      { cachedBytes: 1024, swapUsedBytes: 42, swapTotalBytes: null },
+      { cached: "1.00 KB", swap: null },
+    ],
+  ] as const)(
+    "keeps unknown cache or partial swap distinct from measured zero",
+    (memory, expected) => {
+      expect(monitorMemoryExtras(memory)).toEqual(expected);
+    },
+  );
 });

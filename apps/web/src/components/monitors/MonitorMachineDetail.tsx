@@ -1,10 +1,15 @@
 import type { HostMonitorSample, MonitorsSnapshot } from "@t3tools/contracts";
-import { useGT } from "gt-react";
+import { useGT, useMessages } from "gt-react";
 import { useState, type ReactNode } from "react";
 import { formatBytes, formatFixed } from "../../lib/formatBytes";
 import { cn } from "../../lib/utils";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
-import { formatReading } from "./machineDetail.logic";
+import {
+  darwinMemoryPressure,
+  formatReading,
+  monitorMemoryExtras,
+  useMonitorUptime,
+} from "./machineDetail.logic";
 import { MonitorHistoryCharts } from "./MonitorHistoryCharts";
 import { MonitorProcesses } from "./MonitorProcesses";
 
@@ -137,7 +142,15 @@ export function MonitorMachineDetail({
   stale: boolean;
 }) {
   const gt = useGT();
+  const m = useMessages();
   const sample = machine.latest;
+  const uptime = useMonitorUptime(sample?.uptimeSec);
+  const memory = sample === null ? null : monitorMemoryExtras(sample.memory);
+  const pressure =
+    sample === null
+      ? undefined
+      : darwinMemoryPressure(sample.os, sample.pressure.darwinMemoryLevel);
+  const network = sample?.network;
   return (
     <article className="grid gap-3">
       <header className="rounded-xl border bg-card p-3">{header}</header>
@@ -159,7 +172,13 @@ export function MonitorMachineDetail({
                   [gt`Used`, formatBytes(sample.memory.usedBytes)],
                   [gt`Available`, formatBytes(sample.memory.availableBytes)],
                   [gt`Total`, formatBytes(sample.memory.totalBytes)],
-                  [gt`Swap used`, formatReading(sample.memory.swapUsedBytes, formatBytes)],
+                  [gt`Cached`, memory?.cached ?? null],
+                  [
+                    gt`Swap used`,
+                    memory?.swap
+                      ? gt`${{ used: memory.swap.used }} of ${{ total: memory.swap.total }}`
+                      : null,
+                  ],
                 ]}
               />
             </ReadingSection>
@@ -184,10 +203,27 @@ export function MonitorMachineDetail({
                 ))}
               </div>
             </ReadingSection>
+            <ReadingSection title={gt`Network`}>
+              {network ? (
+                <Readings
+                  rows={[
+                    [gt`Network interface`, network.interface],
+                    [gt`Download`, formatReading(network.rxBytesPerSec, rate)],
+                    [gt`Upload`, formatReading(network.txBytesPerSec, rate)],
+                    [gt`Received`, formatBytes(network.rxTotalBytes)],
+                    [gt`Sent`, formatBytes(network.txTotalBytes)],
+                  ]}
+                />
+              ) : (
+                <p className="text-xs text-muted-foreground">{gt`Not available`}</p>
+              )}
+            </ReadingSection>
             <ReadingSection title={gt`Health`}>
               <Readings
                 rows={[
                   [gt`CPU`, formatReading(sample.cpu.utilization, utilization)],
+                  [gt`Uptime`, uptime],
+                  [gt`Clock speed`, formatReading(sample.cpu.clockMhz, clock)],
                   [gt`Temperature`, formatReading(sample.cpu.packageTempC, temperature)],
                   [
                     gt`Load (1 / 5 / 15 min)`,
@@ -196,12 +232,14 @@ export function MonitorMachineDetail({
                   [gt`CPU pressure`, formatReading(sample.pressure.cpu?.someAvg10, percent)],
                   [gt`Memory pressure`, formatReading(sample.pressure.memory?.someAvg10, percent)],
                   [gt`Disk pressure`, formatReading(sample.pressure.io?.someAvg10, percent)],
-                  [
-                    gt`Memory pressure level`,
-                    formatReading(sample.pressure.darwinMemoryLevel, (value) =>
-                      formatFixed(value, 0),
-                    ),
-                  ],
+                  ...(pressure === undefined
+                    ? []
+                    : [
+                        [
+                          gt`Memory pressure level`,
+                          pressure === null ? null : m(pressure),
+                        ] as const,
+                      ]),
                   [
                     gt`Thermal throttling`,
                     formatReading(sample.cpu.throttled, (value) => (value ? gt`Yes` : gt`No`)),

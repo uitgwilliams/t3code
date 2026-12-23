@@ -1,4 +1,6 @@
 import type { HostMonitorSample, MonitorHistory } from "@t3tools/contracts";
+import { msg, useGT } from "gt-react";
+import { formatBytes } from "../../lib/formatBytes";
 
 export const historyMinutes = { recent: 15, minute: 60 } as const;
 export type HistoryRange = keyof typeof historyMinutes;
@@ -72,4 +74,38 @@ export function sortProcesses(
 
 export function formatReading<T>(value: T | null | undefined, format: (value: T) => string) {
   return value == null ? null : format(value);
+}
+
+export function useMonitorUptime(seconds: number | null | undefined) {
+  const gt = useGT();
+  return seconds == null
+    ? null
+    : gt`${{ hours: Math.floor(seconds / 3600) }} h ${{ minutes: Math.floor(seconds / 60) % 60 }} min`;
+}
+
+export function monitorMemoryExtras(
+  memory: Pick<HostMonitorSample["memory"], "cachedBytes" | "swapUsedBytes" | "swapTotalBytes">,
+) {
+  const { cachedBytes, swapUsedBytes, swapTotalBytes } = memory;
+  return {
+    cached: formatReading(cachedBytes, formatBytes),
+    swap:
+      swapUsedBytes === null || swapTotalBytes === null
+        ? null
+        : { used: formatBytes(swapUsedBytes), total: formatBytes(swapTotalBytes) },
+  };
+}
+
+export function darwinMemoryPressure(os: HostMonitorSample["os"], level: number | null) {
+  if (os !== "darwin") return undefined;
+  switch (level) {
+    case 1:
+      return msg("Normal");
+    case 2:
+      return msg("Warning");
+    case 4:
+      return msg("Critical");
+    default:
+      return null;
+  }
 }
