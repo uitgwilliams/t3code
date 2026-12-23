@@ -34,6 +34,7 @@ import {
 import { withTerminalTurnUsage } from "./turnTokenUsage.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { isQuestionCardAnswerMessage } from "./UserInputProvenance.ts";
 import {
   endOrphanedNativeSubagent,
   endRunlessRootTurns,
@@ -437,7 +438,7 @@ export const make = Effect.gen(function* () {
         queuedMessages
           .filter(
             (message) =>
-              message.createdBy === "user" &&
+              (message.createdBy === "user" || isQuestionCardAnswerMessage(message)) &&
               message.scheduledTaskId === undefined &&
               message.notification === undefined &&
               message.delegatedCompletion === undefined,

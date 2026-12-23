@@ -22,6 +22,8 @@ import * as ProviderContinuationRequests from "@t3tools/provider-core/server/Pro
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Digest from "effect/crypto/Digest";
+import * as Hex from "effect/encoding/Hex";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
@@ -37,6 +39,7 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
+import { launchCommandId } from "../mcp/threadAccess.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
@@ -777,7 +780,15 @@ it.effect(
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("keeps a forwarded wait short and its retries scoped to the caller", () =>
+const legacyForwardedId = (namespace: string, key: string) =>
+  Digest.Digest.pipe(
+    Effect.flatMap((crypto) =>
+      crypto.digest(Digest.sha256, new TextEncoder().encode(`${namespace}\n${key}`)),
+    ),
+    Effect.map((digest) => `fwd:${Hex.encode(digest)}`),
+  );
+
+it.effect("P1-2: keeps forwarded sends in the original request namespace", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { a, seen } = yield* setupLinked("auto");
@@ -820,12 +831,16 @@ it.effect("keeps a forwarded wait short and its retries scoped to the caller", (
       // key does not.
       expect(retried).toBe(first);
       expect(other).not.toBe(first);
-      expect(first).not.toContain("same-key");
+      const legacyId = yield* legacyForwardedId(
+        "provider-session:thread:laptop-full",
+        "same-key",
+      ).pipe(Effect.provide(NodeCrypto.layer));
+      expect(first?.endsWith(`:${encodeURIComponent(legacyId)}`)).toBe(true);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect("launches in a linked environment with the caller's modes, retry-safe", () =>
+it.effect("P1-2: linked launches keep their original request IDs and caller modes", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const { a, b, seen } = yield* setupLinked("full-access");
@@ -854,7 +869,15 @@ it.effect("launches in a linked environment with the caller's modes, retry-safe"
       expect(launched).toMatchObject({ runtimeMode: "full-access", interactionMode: "plan" });
       expect(relaunched?.threadId).toBe(launched?.threadId);
       expect(retried.structuredContent).toEqual(first.structuredContent);
-
+      const [linkSession] = yield* b.linkedSessions;
+      const legacyCommand = yield* legacyForwardedId(
+        "provider-session:thread:laptop-plan",
+        "launch-1",
+      ).pipe(
+        Effect.flatMap((id) => launchCommandId(`client:${linkSession!.sessionId}`, id)),
+        Effect.provide(NodeCrypto.layer),
+      );
+      expect(launched?.threadId).toBe(legacyCommand);
       // An escalation past the caller's own modes is refused here.
       const escalated = yield* launch("thread:laptop-plan", { interactionMode: "default" });
       expect(failureOf(escalated)).toMatchObject({ code: "interaction_mode_escalation_denied" });

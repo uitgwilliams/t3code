@@ -55,7 +55,6 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
-import { remoteQuestionNotice } from "./remoteQuestion.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 
 /** How long one follow of a remote task waits on its thread there before checking again. */
@@ -851,7 +850,7 @@ const make = Effect.gen(function* () {
         commandId: CommandId.make(`server:${prefix}${id}`),
         threadId: parentThreadId,
         messageId: MessageId.make(`message:${prefix}${id}`),
-        text: remoteQuestionNotice(taskId, remote.environmentId, remote.threadId, id),
+        text: `Delegated task ${taskId} is blocked on a question. Read it with t3_pending_request action read with environmentId ${remote.environmentId}, threadId ${remote.threadId}, and requestId ${id}. Ask the user to answer it in G3 Code.`,
         notification: {
           source: { kind: "delegated_task", taskIds: [taskId] },
           ...(task.runId === null ? {} : { sourceRunId: task.runId }),

@@ -1,18 +1,77 @@
-import type {
-  EnvironmentId,
-  OrchestrationV2Command,
-  OrchestrationV2UserInputQuestion,
-  ProviderUserInputAnswers,
-  UserInputAnswerSources,
-  UserInputResponder,
+import {
+  isProviderNativeSubagentThread,
+  type EnvironmentId,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2Command,
+  type OrchestrationV2UserInputQuestion,
+  type ProviderUserInputAnswers,
+  type UserInputAnswerSources,
+  type UserInputResponder,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 
+export type AnsweringClientContext = UserInputResponder & {
+  readonly linked?: true;
+};
+
 // Transports supply the responder independently of the client command and its receipt fingerprint.
-export const AnsweringClient = Context.Reference<UserInputResponder | undefined>(
+export const AnsweringClient = Context.Reference<AnsweringClientContext | undefined>(
   "t3/orchestration-v2/AnsweringClient",
   { defaultValue: () => undefined },
 );
+
+const ASYNC_ANSWER_MESSAGE_PREFIX = "async-answer:";
+
+// Card answers keep agent/mcp authorship while delivery, queue, settle, Stop and recovery
+// keep treating them as card answers rather than disposable unattended agent prompts.
+export function isQuestionCardAnswerMessage(
+  message:
+    | {
+        readonly id?: string | undefined;
+        readonly messageId?: string | undefined;
+        readonly scheduledTaskId?: unknown;
+        readonly notification?: unknown;
+        readonly delegatedCompletion?: unknown;
+      }
+    | undefined,
+): boolean {
+  if (message === undefined) return false;
+  const id = message.id ?? message.messageId;
+  return (
+    id !== undefined &&
+    id.startsWith(ASYNC_ANSWER_MESSAGE_PREFIX) &&
+    message.scheduledTaskId === undefined &&
+    message.notification === undefined &&
+    message.delegatedCompletion === undefined
+  );
+}
+
+export function isAgentResponder(
+  responder: AnsweringClientContext | undefined,
+): responder is AnsweringClientContext & { readonly agentOriginated: true } {
+  return responder?.agentOriginated === true;
+}
+
+export function storedUserInputResponder(
+  responder: AnsweringClientContext | undefined,
+): UserInputResponder | undefined {
+  if (responder === undefined) return undefined;
+  const { linked: _linked, ...stored } = responder;
+  return stored;
+}
+
+export function canAgentAnswerQuestion(
+  responder: AnsweringClientContext,
+  thread: Pick<OrchestrationV2AppThread, "lineage" | "creationSource">,
+): boolean {
+  return (
+    (responder.authKind === "agentThread" || responder.authKind === "delegatedChild") &&
+    responder.threadId !== undefined &&
+    thread.lineage.relationshipToParent === "subagent" &&
+    thread.lineage.parentThreadId === responder.threadId &&
+    !isProviderNativeSubagentThread(thread)
+  );
+}
 
 // The transport sets this from the authenticated session, never from command fields.
 export const HumanMessageEnvironment = Context.Reference<EnvironmentId | undefined>(

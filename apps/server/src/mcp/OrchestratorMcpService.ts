@@ -7,6 +7,7 @@ import {
   type RunId,
   idleCompactionOf,
   isProviderAvailable,
+  orchestratorMcpQuestionBlocksSend,
   MessageId,
   type ModelSelection,
   OPENCODE_TRIAL_SANDBOX_OPTION,
@@ -157,6 +158,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import {
   clientModeCeiling,
   logicalRequestOwner,
+  mcpAnsweringClient,
   type McpInvocationScope,
   type McpThreadInvocationScope,
   requireThreadScope,
@@ -185,6 +187,7 @@ import {
   validateThreadWaitTimeoutMs,
 } from "./threadAccess.ts";
 import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlToken.ts";
+import { AnsweringClient } from "../orchestration-v2/UserInputProvenance.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
@@ -4571,13 +4574,21 @@ const make = Effect.gen(function* () {
             Effect.mapError((error) =>
               isThreadManagementError(error)
                 ? threadManagementFailure(error)
-                : error._tag === "OrchestratorSteerBlockedByQuestionError" ||
-                    error._tag === "OrchestratorSubagentThreadReadOnlyError"
-                  ? failure("thread_not_sendable", error.message)
-                  : failure(
-                      "orchestration_error",
-                      `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                    ),
+                : error._tag === "OrchestratorSteerBlockedByQuestionError"
+                  ? failure(
+                      "thread_not_sendable",
+                      orchestratorMcpQuestionBlocksSend(
+                        error.threadId,
+                        error.requestIds,
+                        scope.client?.linked,
+                      ),
+                    )
+                  : error._tag === "OrchestratorSubagentThreadReadOnlyError"
+                    ? failure("thread_not_sendable", error.message)
+                    : failure(
+                        "orchestration_error",
+                        `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                      ),
             ),
           );
         return {
@@ -4733,9 +4744,13 @@ const make = Effect.gen(function* () {
           operation: linkedRunId === undefined ? "thread-stop" : "linked-task-stop",
         });
         const reason = agentStopReason(input.reason);
-        // The cause goes to the log; the caller learns only that the stop failed.
-        const stopFailed = (error: unknown) =>
-          Effect.logWarning("orchestrator-mcp.thread-stop-failed", {
+        // The cause goes to the log; the caller learns only that the stop failed, unless explicitly refused.
+        const stopFailed = (error: unknown) => {
+          const refusedMessage = userFacingDispatchErrorMessage(error);
+          if (refusedMessage?.startsWith("Refused:")) {
+            return Effect.fail(failure("invalid_request", refusedMessage));
+          }
+          return Effect.logWarning("orchestrator-mcp.thread-stop-failed", {
             threadId: input.threadId,
             error,
           }).pipe(
@@ -4745,6 +4760,7 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
+        };
         const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
         const stopped = yield* Effect.gen(function* () {
           const stopped = yield* threadManagement.dispatch(
@@ -4821,6 +4837,7 @@ const make = Effect.gen(function* () {
           reason: agentStopReason(input.reason),
         })
         .pipe(
+          Effect.provideService(AnsweringClient, mcpAnsweringClient(scope)),
           Effect.mapError((error) =>
             isThreadManagementError(error)
               ? threadManagementFailure(error)

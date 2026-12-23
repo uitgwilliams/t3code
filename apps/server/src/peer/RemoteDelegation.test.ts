@@ -2356,87 +2356,91 @@ const followUpsBehindEachOther = Effect.fnUntraced(function* (
   return { thread, a, b, started, queued, remoteThreadId, send };
 });
 
-it.effect("a linked question wakes its parent once and an answer withdraws the queued wake", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const { a, started, remoteThreadId } = yield* followUpsBehindEachOther(false, true);
-      const run = (yield* a.orchestrator.getThreadProjection(remoteThreadId)).runs[0]!;
-      const now = yield* DateTime.now;
-      const request = {
-        id: RuntimeRequestId.make("request:node-version"),
-        nodeId: run.rootNodeId!,
-        providerTurnId: null,
-        nativeRequestRef: null,
-        kind: "user_input",
-        status: "pending",
-        responseCapability: {
-          type: "live",
-          providerSessionId: ProviderSessionId.make("session:box"),
-        },
-        createdAt: now,
-        resolvedAt: null,
-      } as const;
-      const event = {
-        id: EventId.make("event:question"),
-        type: "runtime-request.updated",
-        threadId: remoteThreadId,
-        runId: run.id,
-        occurredAt: now,
-        payload: request,
-      } as const;
-      yield* a.sink.write({ events: [event] });
-      const wakes = a.orchestrator.streamStoredEventsFrom({
-        threadId: parentThreadId,
-        afterSequence: 0,
-        eventType: "message.updated",
-      });
-      const wake = yield* wakes.pipe(
-        Stream.filterMap(({ event }) =>
-          event.type === "message.updated" && event.payload.text.includes(request.id)
-            ? Result.succeed(event.payload)
-            : Result.failVoid,
-        ),
-        Stream.runHead,
-        Effect.map(Option.getOrThrow),
-      );
-      expect(wake.text).toContain(box.environmentId);
-      expect(wake.text).toContain(remoteThreadId);
-      expect(wake.notification?.sourceRunId).toBe(parentRunId);
-      expect(wake.notification?.source).toMatchObject({
-        kind: "delegated_task",
-        taskIds: [started],
-      });
-      yield* a.sink.write({
-        events: [
-          {
-            ...event,
-            id: EventId.make("event:answered"),
-            payload: { ...request, status: "resolved", resolvedAt: now },
+it.effect(
+  "P1-3: a linked question wakes its parent to ask the user and an answer withdraws the wake",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { a, started, remoteThreadId } = yield* followUpsBehindEachOther(false, true);
+        const run = (yield* a.orchestrator.getThreadProjection(remoteThreadId)).runs[0]!;
+        const now = yield* DateTime.now;
+        const request = {
+          id: RuntimeRequestId.make("request:node-version"),
+          nodeId: run.rootNodeId!,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: {
+            type: "live",
+            providerSessionId: ProviderSessionId.make("session:box"),
           },
-        ],
-      });
-      yield* a.orchestrator
-        .streamStoredEventsFrom({
+          createdAt: now,
+          resolvedAt: null,
+        } as const;
+        const event = {
+          id: EventId.make("event:question"),
+          type: "runtime-request.updated",
+          threadId: remoteThreadId,
+          runId: run.id,
+          occurredAt: now,
+          payload: request,
+        } as const;
+        yield* a.sink.write({ events: [event] });
+        const wakes = a.orchestrator.streamStoredEventsFrom({
           threadId: parentThreadId,
           afterSequence: 0,
-          eventType: "run.updated",
-        })
-        .pipe(
-          Stream.filter(
-            ({ event }) =>
-              event.type === "run.updated" &&
-              event.payload.userMessageId === wake.id &&
-              event.payload.status === "cancelled",
+          eventType: "message.updated",
+        });
+        const wake = yield* wakes.pipe(
+          Stream.filterMap(({ event }) =>
+            event.type === "message.updated" && event.payload.text.includes(request.id)
+              ? Result.succeed(event.payload)
+              : Result.failVoid,
           ),
           Stream.runHead,
+          Effect.map(Option.getOrThrow),
         );
-      const parent = yield* a.orchestrator.getThreadProjection(parentThreadId);
-      expect(parent.messages.filter((message) => message.text.includes(request.id))).toHaveLength(
-        1,
-      );
-      expect(parent.subagents.find((task) => task.id === started)?.result).toBeNull();
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+        expect(wake.text).toContain(box.environmentId);
+        expect(wake.text).toContain(remoteThreadId);
+        expect(wake.text).toContain("Ask the user to answer it in G3 Code.");
+        expect(wake.text).not.toContain("action respond");
+        expect(wake.notification?.sourceRunId).toBe(parentRunId);
+        expect(wake.notification?.source).toMatchObject({
+          kind: "delegated_task",
+          taskIds: [started],
+        });
+        yield* a.sink.write({
+          events: [
+            {
+              ...event,
+              id: EventId.make("event:answered"),
+              payload: { ...request, status: "resolved", resolvedAt: now },
+            },
+          ],
+        });
+        yield* a.orchestrator
+          .streamStoredEventsFrom({
+            threadId: parentThreadId,
+            afterSequence: 0,
+            eventType: "run.updated",
+          })
+          .pipe(
+            Stream.filter(
+              ({ event }) =>
+                event.type === "run.updated" &&
+                event.payload.userMessageId === wake.id &&
+                event.payload.status === "cancelled",
+            ),
+            Stream.runHead,
+          );
+        const parent = yield* a.orchestrator.getThreadProjection(parentThreadId);
+        expect(parent.messages.filter((message) => message.text.includes(request.id))).toHaveLength(
+          1,
+        );
+        expect(parent.subagents.find((task) => task.id === started)?.result).toBeNull();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
 it.effect(
