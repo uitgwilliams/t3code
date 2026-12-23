@@ -1,0 +1,233 @@
+import { useAtomValue } from "@effect/atom-react";
+import { type EnvironmentId, type MonitorMachine } from "@t3tools/contracts";
+import { AsyncResult } from "effect/reactivity";
+import { T, useGT } from "gt-react";
+import { ActivityIcon, ArrowLeftIcon, Maximize2Icon, PanelRightIcon, XIcon } from "lucide-react";
+import type { ReactNode } from "react";
+import { formatBytes } from "../../lib/formatBytes";
+import { cn } from "../../lib/utils";
+import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "../../workspaceTitlebar";
+import { serverEnvironment } from "../../state/server";
+import { Badge } from "../ui/badge";
+import { Button } from "../ui/button";
+import { Skeleton } from "../ui/skeleton";
+import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
+import { monitorStatus, resolveMonitorTab } from "./monitors.logic";
+
+const EMPTY_MACHINES: readonly MonitorMachine[] = [];
+
+function ReadingSkeleton() {
+  return <Skeleton className="h-28 w-full" />;
+}
+
+function MachineCard({ machine, connected }: { machine: MonitorMachine; connected: boolean }) {
+  const gt = useGT();
+  const status = monitorStatus(machine, connected);
+  const sample = machine.latest;
+  const disk = sample?.disks.find(({ mount }) => mount === "/") ?? sample?.disks[0];
+  const age = machine.ageMs === null ? null : Math.floor(machine.ageMs / 1000);
+  const reasons = {
+    "binary-unavailable": gt`The resource monitor is unavailable on this server.`,
+    "spawn-failed": gt`The resource monitor could not start.`,
+    "collector-exited": gt`The resource monitor stopped.`,
+    "invalid-sample": gt`The resource monitor sent an invalid reading.`,
+    "unsupported-version": gt`The resource monitor needs an update.`,
+    "sample-timeout": gt`The resource monitor did not send a reading in time.`,
+  };
+  const rate = (value: number | null | undefined) =>
+    value == null ? gt`Not available` : gt`${{ rate: formatBytes(value) }}/s`;
+  const used = (value: { usedBytes: number; totalBytes: number } | undefined) =>
+    value && value.totalBytes > 0
+      ? `${formatBytes(value.usedBytes)} / ${formatBytes(value.totalBytes)}`
+      : null;
+  const readings = [
+    [
+      gt`CPU`,
+      sample?.cpu.utilization == null ? null : `${Math.round(sample.cpu.utilization * 100)}%`,
+    ],
+    [gt`Memory`, used(sample?.memory)],
+    [gt`Disk`, used(disk)],
+    [gt`Download`, rate(sample?.network?.rxBytesPerSec)],
+    [gt`Upload`, rate(sample?.network?.txBytesPerSec)],
+    [
+      gt`Temperature`,
+      sample?.cpu.packageTempC == null ? null : `${Math.round(sample.cpu.packageTempC)} °C`,
+    ],
+    [gt`Load`, sample?.loadAvg?.map((value) => value.toFixed(2)).join(" / ")],
+    [
+      gt`Uptime`,
+      sample?.uptimeSec == null
+        ? null
+        : gt`${{ hours: Math.floor(sample.uptimeSec / 3600) }} h ${{ minutes: Math.floor(sample.uptimeSec / 60) % 60 }} min`,
+    ],
+  ];
+  const labels = {
+    starting: gt`Starting`,
+    live: gt`Live`,
+    stale: gt`Stale`,
+    unavailable: gt`Unavailable`,
+    disconnected: gt`Server disconnected`,
+  };
+
+  return (
+    <article className="min-w-0 rounded-xl border bg-card p-4 text-card-foreground">
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="min-w-0 break-words text-sm font-semibold">{machine.label}</h2>
+        <Badge variant="outline">
+          <span aria-hidden>{status === "live" ? "●" : status === "stale" ? "◐" : "○"}</span>
+          {labels[status]}
+        </Badge>
+      </header>
+      {age !== null && (
+        <p className="mt-1 text-xs text-muted-foreground">{gt`Last reading ${{ age }} s ago`}</p>
+      )}
+      {connected && machine.reason && (
+        <p className="mt-1 text-xs text-muted-foreground">{reasons[machine.reason]}</p>
+      )}
+      {status === "starting" && (
+        <div className="mt-4">
+          <ReadingSkeleton />
+        </div>
+      )}
+      {sample && (
+        <dl className="mt-4 grid grid-cols-2 gap-x-3 gap-y-3 border-t pt-3 text-xs">
+          {readings.map(([label, value]) => (
+            <div key={label} className="min-w-0">
+              <dt className="text-muted-foreground">{label}</dt>
+              <dd
+                className={
+                  status === "live" && value != null ? "tabular-nums" : "text-muted-foreground"
+                }
+              >
+                {value ?? gt`Not available`}
+              </dd>
+            </div>
+          ))}
+        </dl>
+      )}
+    </article>
+  );
+}
+
+interface Props {
+  tab: string;
+  onTab: (tab: string) => void;
+  expanded: boolean;
+  onClose: () => void;
+  onSwitch: (() => void) | undefined;
+}
+
+function MonitorReadings({
+  environmentId,
+  connected,
+  tab,
+  onTab,
+}: Pick<Props, "tab" | "onTab"> & {
+  environmentId: EnvironmentId;
+  connected: boolean;
+}) {
+  const gt = useGT();
+  const feed = useAtomValue(serverEnvironment.monitorsFeed({ environmentId, input: {} }));
+  const machines: readonly MonitorMachine[] =
+    AsyncResult.getOrElse(feed, () => null)?.machines ?? EMPTY_MACHINES;
+  const selected = resolveMonitorTab(tab, machines);
+  return (
+    <>
+      <nav aria-label={gt`Monitor views`} className="overflow-x-auto border-b px-3 py-2">
+        <ToggleGroup
+          value={[selected]}
+          onValueChange={([next]) => {
+            if (next) onTab(next);
+          }}
+        >
+          <ToggleGroupItem value="overview">
+            <T>Overview</T>
+          </ToggleGroupItem>
+          {machines.map(({ id, label }) => (
+            <ToggleGroupItem key={id} value={`host:${id}`}>
+              {label}
+            </ToggleGroupItem>
+          ))}
+        </ToggleGroup>
+      </nav>
+      <div className="@container min-h-0 flex-1 overflow-auto p-3">
+        {machines.length ? (
+          <div className="grid gap-3 @[820px]:grid-cols-2">
+            {machines
+              .filter(({ id }) => selected === "overview" || selected === `host:${id}`)
+              .map((machine) => (
+                <MachineCard key={machine.id} machine={machine} connected={connected} />
+              ))}
+          </div>
+        ) : !connected || feed._tag === "Failure" ? (
+          <p className="text-sm text-muted-foreground">
+            {connected ? gt`Monitor readings are unavailable.` : gt`Server disconnected`}
+          </p>
+        ) : feed._tag === "Initial" ? (
+          <div aria-label={gt`Starting`} aria-busy="true">
+            <ReadingSkeleton />
+          </div>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            <T>No machines reported.</T>
+          </p>
+        )}
+      </div>
+    </>
+  );
+}
+
+export function MonitorsWorkspace({
+  environmentId,
+  connected,
+  expanded,
+  onClose,
+  onSwitch,
+  tab,
+  onTab,
+}: Props & {
+  environmentId: EnvironmentId | null;
+  connected: boolean;
+}) {
+  const gt = useGT();
+  const action = (label: string, icon: ReactNode, onClick: () => void) => (
+    <Button variant="ghost" size="icon-sm" aria-label={label} title={label} onClick={onClick}>
+      {icon}
+    </Button>
+  );
+  return (
+    <div className="flex h-full min-h-0 min-w-0 flex-col bg-background text-foreground">
+      <header
+        className={cn(
+          "flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-3",
+          expanded && COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+        )}
+      >
+        {expanded && action(gt`Back`, <ArrowLeftIcon />, onClose)}
+        <ActivityIcon aria-hidden className="size-4 text-muted-foreground" />
+        <h1 className="mr-auto text-sm font-semibold">
+          <T>Monitors</T>
+        </h1>
+        {onSwitch &&
+          action(
+            expanded ? gt`Dock Monitors` : gt`Expand Monitors`,
+            expanded ? <PanelRightIcon /> : <Maximize2Icon />,
+            onSwitch,
+          )}
+        {!expanded && action(gt`Close Monitors`, <XIcon />, onClose)}
+      </header>
+      {environmentId ? (
+        <MonitorReadings
+          environmentId={environmentId}
+          connected={connected}
+          tab={tab}
+          onTab={onTab}
+        />
+      ) : (
+        <p className="p-4 text-sm text-muted-foreground">
+          <T>Monitors are unavailable for this connection.</T>
+        </p>
+      )}
+    </div>
+  );
+}

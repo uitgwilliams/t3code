@@ -1,0 +1,51 @@
+import { AuthDiagnosticsReadScope, type MonitorMachine } from "@t3tools/contracts";
+import { usePrimaryEnvironmentId } from "../../state/environments";
+import { useEnvironmentPresentation } from "../../state/presentation";
+import { useEnvironmentScope } from "../../state/session";
+
+export function offersMonitors(support: boolean | undefined, canRead: boolean) {
+  return support === true && canRead;
+}
+
+export function useMonitorsAccess() {
+  const environmentId = usePrimaryEnvironmentId();
+  const { presentation } = useEnvironmentPresentation(environmentId);
+  const canRead = useEnvironmentScope(environmentId, AuthDiagnosticsReadScope);
+  return {
+    environmentId: offersMonitors(
+      presentation?.serverConfig?.environment.capabilities.monitors,
+      canRead,
+    )
+      ? environmentId
+      : null,
+    connected: presentation?.connection.phase === "connected",
+  };
+}
+
+export function threadPanelTakesEdge(
+  before: { isOpen: boolean; activeSurfaceId: string | null },
+  after: { isOpen: boolean; activeSurfaceId: string | null },
+  activated = false,
+) {
+  return (
+    after.isOpen &&
+    (activated || !before.isOpen || before.activeSurfaceId !== after.activeSurfaceId)
+  );
+}
+
+export function monitorStatus(machine: MonitorMachine, connected: boolean) {
+  return connected ? machine.status : "disconnected";
+}
+
+export function resolveMonitorTab(tab: string, machines: readonly Pick<MonitorMachine, "id">[]) {
+  return machines.some(({ id }) => tab === `host:${id}`) ? tab : "overview";
+}
+
+export function monitorsDockBounds(viewport: number, workspace: number) {
+  const overlay = viewport < 980 || workspace < 720;
+  const max = Math.max(
+    360,
+    Math.min(Math.floor((viewport * 7) / 10), overlay ? viewport : workspace - 360),
+  );
+  return { overlay, full: viewport <= 760, max };
+}

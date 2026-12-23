@@ -1,5 +1,6 @@
 import {
   ActivityIcon,
+  ClipboardListIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
   ChartNoAxesColumnIcon,
@@ -39,6 +40,8 @@ import {
   useSidebarMobile,
 } from "../ui/sidebar";
 import { useEnvironments } from "../../state/environments";
+import { useMonitorsAccess } from "../monitors/monitors.logic";
+import { useMonitorsUiStore } from "../../monitorsUiStore";
 import { offersOperations } from "../operations/overview.logic";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
 import { SidebarUsageCounters } from "./SidebarUsageCounters";
@@ -66,7 +69,7 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
       ? resolveEnvironmentIdentificationPillLabel(stageLabel)
       : null;
 
-  return (
+  const header = (
     <div
       className={cn(
         "relative flex h-[var(--workspace-topbar-height)] shrink-0 flex-row items-center gap-2 pr-3",
@@ -101,7 +104,36 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
       </div>
     </div>
   );
+  return (
+    <>
+      {header}
+      <SidebarMonitorsLink />
+    </>
+  );
 });
+
+function SidebarMonitorsLink() {
+  const { environmentId } = useMonitorsAccess();
+  const { setOpenMobile } = useSidebarMobile();
+  if (!environmentId) return null;
+  return (
+    <SidebarMenu className="mx-2 w-auto!">
+      <SidebarMenuItem>
+        <SidebarMenuButton
+          render={
+            <Link to="/monitors" search={() => ({ tab: useMonitorsUiStore.getState().tab })} />
+          }
+          onClick={() => setOpenMobile(false)}
+        >
+          <ActivityIcon />
+          <span>
+            <T>Monitors</T>
+          </span>
+        </SidebarMenuButton>
+      </SidebarMenuItem>
+    </SidebarMenu>
+  );
+}
 
 export function SidebarBrandWidthProbe({
   isElectron,
@@ -292,7 +324,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
       {!isOnUtilityPage && hasOperations && (
         <SidebarUtilityItem
           className="[inset-inline-start:var(--sidebar-update-unused-width,0px)]"
-          icon={<ActivityIcon />}
+          icon={<ClipboardListIcon />}
           label={gt`Operations`}
           onClick={() => {
             closeMobileSidebar();

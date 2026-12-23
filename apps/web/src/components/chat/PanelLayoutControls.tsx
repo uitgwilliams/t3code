@@ -1,4 +1,5 @@
 import {
+  ActivityIcon,
   PanelBottomIcon,
   PanelRightIcon,
   SquareMenuIcon,
@@ -15,6 +16,8 @@ import { requestWorkspaceContentFocus } from "~/lib/workspaceFocus";
 import type { ThreadPanelPresentation } from "../../rightPanelLayout";
 import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
 import { useMobileSidebarSheetMounted } from "../ui/sidebar";
+import { useMonitorsAccess } from "../monitors/monitors.logic";
+import { toggleMonitorsDock, useMonitorsUiStore } from "../../monitorsUiStore";
 import { Toggle } from "../ui/toggle";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { preloadThreadTerminalDrawer } from "../PersistentThreadTerminals";
@@ -62,7 +65,11 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
   onToggleRightPanel,
 }: PanelLayoutControlsProps) {
   const gt = useGT();
+  const monitors = useMonitorsAccess();
+  const mode = useMonitorsUiStore((state) => state.mode);
   const ownerDocument = useOwnerWindow().document;
+  const monitorsAvailable = monitors.environmentId !== null && ownerDocument === document;
+  const monitorsDocked = monitorsAvailable && mode === "docked";
   const closeFromPanelByPointer = useRef(false);
   const threadPanelToggle = (
     <Toggle
@@ -99,7 +106,9 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       className="flex h-full shrink-0 items-center gap-1 [-webkit-app-region:no-drag]"
       data-panel-layout-controls
     >
-      {showThreadPanelControl ? threadPanelControl : null}
+      {showThreadPanelControl || (monitorsDocked && showRightPanelControl)
+        ? threadPanelControl
+        : null}
       {showTerminalControl ? (
         <SharedTooltipTrigger
           render={<span className="flex shrink-0" />}
@@ -127,6 +136,24 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
           </Toggle>
         </SharedTooltipTrigger>
       ) : null}
+      {showRightPanelControl && monitorsAvailable && (
+        <SharedTooltipTrigger
+          render={<span className="flex shrink-0" />}
+          label={gt`Toggle Monitors`}
+          side="bottom"
+        >
+          <Toggle
+            className="shrink-0 [-webkit-app-region:no-drag]"
+            pressed={monitorsDocked}
+            onPressedChange={toggleMonitorsDock}
+            aria-label={gt`Toggle Monitors`}
+            variant="ghost"
+            size="sm"
+          >
+            <ActivityIcon className="size-4" />
+          </Toggle>
+        </SharedTooltipTrigger>
+      )}
       {showRightPanelControl ? (
         <SharedTooltipTrigger
           render={<span className="flex shrink-0" />}
@@ -141,7 +168,7 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
         >
           <Toggle
             className="shrink-0 [-webkit-app-region:no-drag]"
-            pressed={rightPanelOpen}
+            pressed={rightPanelOpen && !monitorsDocked}
             onPointerDown={() => {
               // The press moves focus onto this button, so read where it was first.
               closeFromPanelByPointer.current =
@@ -154,6 +181,10 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
                 "detail" in event && typeof event.detail === "number" && event.detail > 0;
               const shouldFocusChat = isPointerClick && closeFromPanelByPointer.current;
               closeFromPanelByPointer.current = false;
+              if (monitorsDocked) {
+                useMonitorsUiStore.setState({ mode: "off" });
+                if (rightPanelOpen) return;
+              }
               onToggleRightPanel();
               if (shouldFocusChat) requestWorkspaceContentFocus(ownerDocument);
             }}
@@ -216,6 +247,7 @@ export function ThreadPanelHeaderControl(props: PanelLayoutControlsProps) {
         "absolute top-[var(--workspace-controls-top)] right-[calc(env(safe-area-inset-right)+0.75rem)] z-50 flex h-[var(--workspace-topbar-height)] items-center [-webkit-app-region:no-drag]",
         mobileSidebarSheetMounted && "hidden",
       )}
+      data-thread-panel-header-control
       data-workspace-titlebar-controls
     >
       <PanelLayoutControls {...props} showTerminalControl={false} showRightPanelControl={false} />
