@@ -190,7 +190,7 @@ describe("CiSnapshotSource", () => {
             validPayload({
               updated_at: 1000,
               errors: ["raw secret error text"],
-              api_requests: { acct_one: 15, acct_two: 27, bad: "nope" },
+              api_requests: { acct_one: 15, acct_two: 27 },
               pools: { bair: [] },
               jobs: [],
             }),
@@ -226,6 +226,21 @@ describe("CiSnapshotSource", () => {
         expect(serialized).not.toContain("raw secret error text");
         expect(serialized).not.toContain("acct_one");
         expect(serialized).not.toContain(file);
+
+        // Any invalid entry yields null; an empty object yields 0.
+        const readApiTotal = (api_requests: unknown) =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() =>
+              writeAtomic(file, validPayload({ updated_at: 1000, api_requests })),
+            );
+            const source = yield* CiSnapshot.CiSnapshotSource;
+            const viewer = yield* openViewer(source);
+            return (yield* Queue.take(viewer.events)).snapshot?.apiRequestsTotal;
+          }).pipe(Effect.provide(envLayer(file)));
+
+        expect(yield* readApiTotal({ acct_one: 15, bad: "nope" })).toBeNull();
+        expect(yield* readApiTotal({ acct_one: 15, neg: -1 })).toBeNull();
+        expect(yield* readApiTotal({})).toBe(0);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 

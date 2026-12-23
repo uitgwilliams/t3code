@@ -116,11 +116,11 @@ function parseCiSnapshotHeader(bytes: Uint8Array) {
   let apiRequestsTotal: number | null = null;
   if (typeof apiRaw === "object" && apiRaw !== null && !Array.isArray(apiRaw)) {
     const entries = Object.values(apiRaw);
-    const vals = entries.filter(
+    apiRequestsTotal = entries.every(
       (v): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0,
-    );
-    apiRequestsTotal =
-      entries.length === 0 || vals.length > 0 ? vals.reduce((a, b) => a + b, 0) : null;
+    )
+      ? entries.reduce((a, b) => a + b, 0)
+      : null;
   }
   return {
     kind: "ok",
