@@ -11178,8 +11178,16 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           input.context.pendingSteers.clear();
           const currentQuery = yield* Ref.get(queryContext);
           for (const [, { messageId, liveQuery, passive }] of droppedSteers) {
-            if (passive) continue;
             if (input.status !== "interrupted" && liveQuery !== currentQuery) continue;
+            // An error result does not identify which queued sends will still run.
+            if (
+              passive &&
+              (input.status !== "completed" ||
+                input.result?.subtype !== "success" ||
+                liveQuery.stopping ||
+                liveQuery.exitCause !== undefined)
+            )
+              continue;
             yield* emitSteerStatus(
               input.context,
               messageId,

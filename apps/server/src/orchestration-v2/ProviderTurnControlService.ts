@@ -25,6 +25,7 @@ import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import { withMessageReferences } from "./NotificationMailbox.ts";
 import {
+  canDeliverPullRequestSteer,
   hasPassiveSteerBlockers,
   isPullRequestWatchWake,
   pullRequestWatchSteerMustQueue,
@@ -448,7 +449,10 @@ export const layer: Layer.Layer<
               threadId: input.threadId,
               itemId: derive.userTurnItem({ messageId: storedMessage.id }),
             });
-            if (item?.type !== "notification" || item.status !== "pending" || item.runId !== run.id)
+            if (
+              item?.status === "cancelled" ||
+              !canDeliverPullRequestSteer(item, storedMessage.id, run.id)
+            )
               return;
             const state = yield* projections.getThreadRecords(
               input.threadId,

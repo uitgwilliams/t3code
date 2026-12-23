@@ -1109,9 +1109,101 @@ describe("PR watch wakes during a turn", () => {
     );
   });
 
+  it.effect("reports a delegated result after its joined PR wake runs", () => {
+    const parent = Thread.ref("wake-parent");
+    const child = Thread.ref("wake-child");
+    return story(
+      Story.runningTurn(parent, "Delegate a review"),
+      Story.when(
+        Thread.delegate(parent, "Review the diff", { as: child, completionWake: "always" }),
+      ),
+      Story.turnStarts(child),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.when(watch(child, 1), wake(child, 1)),
+      Story.call(Provider.steerTurn, { threadId: child }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit(Provider.assistantMessage(child, "Diff reviewed")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.turnStarts(child, "PR 1 checks passed"),
+      Story.projection(parent, ({ subagents }) => assert.isNull(subagents[0]?.result)),
+      Story.emit(Provider.assistantMessage(child, "PR result handled")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.turnStarts(parent, /PR result handled/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.runs(parent, ["completed", "completed"]),
+    );
+  });
+
+  it.effect.each(["failed", "stopped", "stale"] as const)(
+    "reports one delegated result when a joined PR wake is %s",
+    (ending) => {
+      const parent = Thread.ref("blocked-wake-parent");
+      const child = Thread.ref("blocked-wake-child");
+      return story(
+        Story.runningTurn(parent, "Delegate a review"),
+        Story.when(
+          Thread.delegate(parent, "Review the diff", { as: child, completionWake: "always" }),
+        ),
+        Story.turnStarts(child),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.when(watch(child, 1), wake(child, 1)),
+        Story.call(Provider.steerTurn, { threadId: child }),
+        Story.succeed(Provider.steerTurn),
+        Story.emit(Provider.assistantMessage(child, "Diff reviewed")),
+        ...(ending === "failed"
+          ? [
+              Story.emit(Provider.turnFailed(child, { message: "Provider disconnected" })),
+              Story.runs(child, ["failed", "queued:held"]),
+            ]
+          : ending === "stopped"
+            ? [
+                Story.when(Thread.stop(child)),
+                ...Story.turnInterrupts(child),
+                Story.runs(child, ["interrupted", "queued:held"]),
+              ]
+            : [
+                Story.when(wake(child, 1, "new-head", false)),
+                Story.emit(Provider.turnCompleted(child)),
+                Story.runs(child, ["completed", "cancelled"]),
+              ]),
+        Story.turnStarts(parent),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.runs(parent, ["completed", "completed"]),
+      );
+    },
+  );
+
+  it.effect("continues interrupted work before retrying its joined PR wake", () => {
+    const t = Thread.ref("restart-continuation-pr-wake");
+    return Story.make({ name: "continue-then-pr-wake", continueThreadsAfterServerUpdate: true })(
+      Story.runningTurn(t, "First task"),
+      Story.when(Thread.queue(t, "Older user message"), watch(t, 1), watch(t, 2), wake(t, 1)),
+      Story.call(Provider.steerTurn, { threadId: t }),
+      Story.succeed(Provider.steerTurn),
+      Story.when(wake(t, 2)),
+      Story.call(Provider.steerTurn, { threadId: t }),
+      Story.succeed(Provider.steerTurn),
+      Story.reconcile("startup"),
+      Story.turnStarts(t),
+      Story.projection(t, ({ runs }) =>
+        assert.isDefined(runs.find((run) => run.status === "running")?.restartContinuationOfRunId),
+      ),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "PR 1 checks passed"),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "PR 2 checks passed"),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.projection(t, ({ runs, messages }) => {
+        assert.lengthOf(runs, 5);
+        const user = messages.find((message) => message.text === "Older user message");
+        assert.isTrue(runs.find((run) => run.id === user?.runId)?.queueHeld);
+      }),
+    );
+  });
+
   it.effect("recovers a PR wake even if the server stops before it reaches the provider", () => {
     const t = Thread.ref("recover-pr-wake");
-    return story(
+    return Story.make({ name: "recover-pr-wake-only", continueThreadsAfterServerUpdate: false })(
       Story.runningTurn(t, "first"),
       Story.when(Thread.queue(t, "an older follow-up"), watch(t, 1), wake(t, 1)),
       Story.runs(t, ["running", "queued"]),
@@ -1132,22 +1224,37 @@ describe("PR watch wakes during a turn", () => {
     );
   });
 
-  it.effect("holds an unread PR wake when Stop ends the turn", () => {
+  it.effect("holds two unread PR wakes in arrival order after Stop", () => {
     const t = Thread.ref("stopped-pr-wake");
     return story(
       Story.runningTurn(t, "first"),
-      Story.when(watch(t, 1), wake(t, 1)),
+      Story.when(watch(t, 1), watch(t, 2), wake(t, 1)),
       Story.runs(t, ["running"]),
+      Story.call(Provider.steerTurn, { threadId: t }),
+      Story.succeed(Provider.steerTurn),
+      Story.when(wake(t, 2)),
       Story.call(Provider.steerTurn, { threadId: t }),
       Story.succeed(Provider.steerTurn),
       Story.when(Thread.stop(t)),
       ...Story.turnInterrupts(t),
-      Story.runs(t, ["interrupted", "queued:held"]),
+      Story.runs(t, ["interrupted", "queued:held", "queued:held"]),
       Story.projection(t, ({ thread }) =>
         assert.isUndefined(threadPullRequestsOf(thread).find((link) => link.number === 1)?.watch),
       ),
+      Story.projection(t, ({ runs }) =>
+        assert.deepEqual(
+          runs
+            .filter((run) => run.status === "queued")
+            .toSorted(
+              (left, right) =>
+                (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal),
+            )
+            .map((run) => run.userMessageId),
+          ["message:pr-watch:1", "message:pr-watch:2"],
+        ),
+      ),
       Story.reconcile("startup"),
-      Story.runs(t, ["interrupted", "queued:held"]),
+      Story.runs(t, ["interrupted", "queued:held", "queued:held"]),
     );
   });
 
@@ -1183,49 +1290,61 @@ describe("PR watch wakes during a turn", () => {
     );
   });
 
-  it.effect("joins an active goal even when the provider has no passive steering opt-in", () => {
-    const t = Thread.ref("goal-pr-wake");
-    const activateGoal: ProviderEventBuilder = {
-      _tag: "ProviderEventBuilder",
-      label: "provider activates a goal",
-      threadId: t,
-      build: Effect.fn("Story.activateGoal")(function* (turn, ctx) {
-        const { providerThreads } = yield* projectionOf(ctx.orchestrator, turn.threadId);
-        const providerThread = providerThreads.find((row) => row.id === turn.providerThreadId);
-        if (providerThread === undefined)
-          return yield* new StepFailed({ message: "Missing provider thread" });
-        return {
-          events: [
-            {
-              type: "provider_thread.updated",
-              driver: turn.driver,
-              providerThread: {
-                ...providerThread,
-                goal: { objective: "Finish the release", status: "active" },
-                updatedAt: yield* DateTime.now,
+  it.effect.each([{ decline: false }, { decline: true }])(
+    "delivers a PR wake once on a goal without steer receipts (declined: $decline)",
+    ({ decline }) => {
+      const t = Thread.ref("goal-pr-wake");
+      const activateGoal: ProviderEventBuilder = {
+        _tag: "ProviderEventBuilder",
+        label: "provider activates a goal",
+        threadId: t,
+        build: Effect.fn("Story.activateGoal")(function* (turn, ctx) {
+          const { providerThreads } = yield* projectionOf(ctx.orchestrator, turn.threadId);
+          const providerThread = providerThreads.find((row) => row.id === turn.providerThreadId);
+          if (providerThread === undefined)
+            return yield* new StepFailed({ message: "Missing provider thread" });
+          return {
+            events: [
+              {
+                type: "provider_thread.updated",
+                driver: turn.driver,
+                providerThread: {
+                  ...providerThread,
+                  goal: { objective: "Finish the release", status: "active" },
+                  updatedAt: yield* DateTime.now,
+                },
               },
-            },
-          ],
-          ingested: (event) =>
-            event.type === "provider-thread.updated" && event.payload.goal?.status === "active",
-        };
-      }),
-    };
-    return Story.make({
-      name: "goal-pr-wake",
-      providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
-    })(
-      Story.runningTurn(t, "first"),
-      Story.emit(activateGoal),
-      Story.when(watch(t, 1), wake(t, 1)),
-      Story.runs(t, ["running"]),
-      Story.call(Provider.steerTurn, { threadId: t, text: "PR 1 checks passed" }),
-      Story.succeed(Provider.steerTurn),
-      Story.emit(confirmWake(t, 1)),
-      Story.emit(Provider.turnCompleted(t)),
-      Story.runs(t, ["completed"]),
-    );
-  });
+            ],
+            ingested: (event) =>
+              event.type === "provider-thread.updated" && event.payload.goal?.status === "active",
+          };
+        }),
+      };
+      return Story.make({
+        name: "goal-pr-wake",
+        providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+      })(
+        Story.runningTurn(t, "first"),
+        Story.emit(activateGoal),
+        Story.when(watch(t, 1), wake(t, 1)),
+        Story.runs(t, ["running"]),
+        Story.call(Provider.steerTurn, { threadId: t, text: "PR 1 checks passed" }),
+        ...(decline
+          ? [
+              Story.fail(Provider.steerTurn, Provider.steerDeclined()),
+              Story.emit(Provider.turnCompleted(t)),
+              ...Story.turnStarts(t, "PR 1 checks passed"),
+              Story.emit(Provider.turnCompleted(t)),
+              Story.runs(t, ["completed", "completed"]),
+            ]
+          : [
+              Story.succeed(Provider.steerTurn),
+              Story.emit(Provider.turnCompleted(t)),
+              Story.runs(t, ["completed"]),
+            ]),
+      );
+    },
+  );
 
   it.effect("queues a PR wake behind an open question or a pending Stop", () => {
     const t = Thread.ref("blocked-pr-wake");

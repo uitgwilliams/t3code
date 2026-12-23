@@ -1597,6 +1597,21 @@ export function isPullRequestWatchWake(
   );
 }
 
+export function canDeliverPullRequestSteer(
+  item: OrchestrationV2TurnItem | null | undefined,
+  messageId: MessageId,
+  runId: RunId,
+): boolean {
+  return (
+    item?.type === "notification" &&
+    item.runId === runId &&
+    (item.steerMessageId === undefined
+      ? item.status === "completed"
+      : item.steerMessageId === messageId &&
+        (item.status === "pending" || item.status === "cancelled"))
+  );
+}
+
 function pullRequestWatchOwnerForStamp(
   links: ReadonlyArray<ThreadPullRequestLink>,
   stamp: MonitorPullRequestStamp,
@@ -4537,9 +4552,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   });
 
   const isUnreadSteer = (item: OrchestrationV2TurnItem) =>
-    item.type === "user_message" &&
-    item.status === "pending" &&
-    (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer");
+    item.type === "notification"
+      ? item.steerMessageId !== undefined &&
+        (item.status === "pending" || item.status === "cancelled")
+      : item.type === "user_message" &&
+        item.status === "pending" &&
+        (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer");
 
   const requeueUnreadSteers = Effect.fn("Orchestrator.requeueUnreadSteers")(function* (
     threadId: ThreadId,
@@ -8270,7 +8288,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           providerInstanceId: messageInput.providerInstanceId,
           occurredAt: now,
           payload:
-            notification.type === "notification" && isPullRequestWatchWake(message)
+            notification.type === "notification" &&
+            session.providerSession.capabilities.turns.supportsPassiveSteering === true &&
+            isPullRequestWatchWake(message)
               ? {
                   ...notification,
                   steerMessageId: message.id,
@@ -8999,16 +9019,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const prWake = isPullRequestWatchWake({ ...command, id: command.messageId });
     const retriedPrWake = prWake && command.steerFollowUpOfRunId !== undefined;
     let holdStoppedPrWake = false;
+    let steerItems = projection.turnItems;
     if (command.steerFollowUpOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
-      const item = retriedPrWake
-        ? yield* mapDispatchError(command)(
-            projectionStore.getTurnItem({
-              threadId: command.threadId,
-              itemId: idAllocator.derive.userTurnItem({ messageId: command.messageId }),
-            }),
-          )
-        : undefined;
+      const steerItemId = idAllocator.derive.userTurnItem({ messageId: command.messageId });
+      if (retriedPrWake) {
+        const { turnItems } = yield* mapDispatchError(command)(
+          projectionStore.getThreadRecords(command.threadId, ["turnItems"], {
+            turnItemRunIds: [command.steerFollowUpOfRunId],
+            turnItemTypes: ["notification"],
+          }),
+        );
+        steerItems = [...steerItems, ...turnItems];
+      }
+      const item = retriedPrWake ? steerItems.find((row) => row.id === steerItemId) : undefined;
       const stopping =
         source !== undefined && (yield* stopReachedRun(command, command.threadId, source.id));
       if (
@@ -9020,10 +9044,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
         (retriedPrWake
-          ? item?.type !== "notification" ||
-            item.steerMessageId !== command.messageId ||
-            item.runId !== source.id ||
-            (item.status !== "pending" && item.status !== "cancelled") ||
+          ? !canDeliverPullRequestSteer(item, command.messageId, source.id) ||
             (stopping && isActiveRun(source))
           : stopping)
       ) {
@@ -10109,14 +10130,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       let steerFollowUpQueuePosition: number | undefined;
       if (command.steerFollowUpAfterRunOrdinal !== undefined) {
         const afterRunOrdinal = command.steerFollowUpAfterRunOrdinal;
-        const steerOrdinal =
-          projection.turnItems.find(
-            (item) => item.type === "user_message" && item.messageId === command.messageId,
-          )?.ordinal ?? -1;
+        const steerItemId = idAllocator.derive.userTurnItem({ messageId: command.messageId });
+        const steerOrdinal = steerItems.find((item) => item.id === steerItemId)?.ordinal ?? -1;
         // Earlier declined steers have newer runs but retain their original turn-item ordinals.
-        const earlierSteerMessageIds = new Set(
-          projection.turnItems.flatMap((item) =>
-            item.type === "user_message" && item.ordinal < steerOrdinal ? [item.messageId] : [],
+        const earlierSteerItemIds = new Set(
+          steerItems.flatMap((item) =>
+            (item.type === "user_message" || item.type === "notification") &&
+            item.ordinal < steerOrdinal
+              ? [item.id]
+              : [],
           ),
         );
         steerFollowUpQueuePosition =
@@ -10127,17 +10149,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 (candidate) =>
                   candidate.status === "queued" &&
                   (candidate.ordinal <= afterRunOrdinal ||
-                    earlierSteerMessageIds.has(candidate.userMessageId)),
+                    earlierSteerItemIds.has(
+                      idAllocator.derive.userTurnItem({ messageId: candidate.userMessageId }),
+                    )),
               )
               .map((candidate) => candidate.queuePosition ?? candidate.ordinal),
           ) + 1;
       }
-      // Retry a wake due after completion or restart while keeping older queue holds in place.
       const retryPrWake =
         retriedPrWake &&
         !holdStoppedPrWake &&
         (steerFollowUpSource?.status === "completed" ||
           steerFollowUpSource?.status === "cancelled");
+      const waitForRestart =
+        retryPrWake &&
+        (yield* mapDispatchError(command)(awaitsRestartContinuation(steerFollowUpSource)));
       const run: OrchestrationV2Run = {
         id: runId,
         threadId: command.threadId,
@@ -10153,6 +10179,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
         ...(worktreeMissingRun !== undefined ||
         holdStoppedPrWake ||
+        waitForRestart ||
         (!retryPrWake && steerFollowUpSource?.status === "cancelled") ||
         // With nothing else queued, only this hold shows a restart that a Stop was in progress.
         answerStopped ||
@@ -18521,8 +18548,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       {
         messageRoles: ["user"],
         delegatedTaskMessagesOnly: true,
-        turnItemTypes: ["user_message"],
-        turnItemStatuses: ["pending"],
+        turnItemTypes: ["user_message", "notification"],
+        turnItemStatuses: ["pending", "cancelled"],
+        unreadSteersOnly: true,
       },
     );
 
@@ -21641,7 +21669,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const child = yield* projectionStore.getThreadRecords(
         childThreadId,
         ["runs", "messages", "subagents", "providerThreads", "turnItems"],
-        { messageRoles: ["user"], turnItemTypes: ["user_message"], turnItemStatuses: ["pending"] },
+        {
+          messageRoles: ["user"],
+          turnItemTypes: ["user_message", "notification"],
+          turnItemStatuses: ["pending", "cancelled"],
+          unreadSteersOnly: true,
+        },
       );
       if (taskId !== undefined) {
         const runs = delegatedTaskRuns(child, taskId);
