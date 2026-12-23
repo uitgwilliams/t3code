@@ -3,9 +3,12 @@ import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
+import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 import type { Tool } from "effect/ai";
 import * as AssetSigner from "../../../assets/AssetSigner.ts";
 import * as PendingUploadOwners from "../../../assets/PendingUploadOwners.ts";
+import * as LogicalMcpRequests from "../../LogicalMcpRequests.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as Upload from "../../../assets/AttachmentUpload.ts";
 import * as Claims from "../../../orchestration-v2/AttachmentClaims.ts";
@@ -25,24 +28,32 @@ import {
 } from "../../threadAccess.ts";
 import { AttachmentToolkit } from "./tools.ts";
 
+type AttachmentSendMode = "auto" | "queue";
+
 const attachmentSendIds = Effect.fn("mcp.attachmentSendIds")(function* (
   scope: McpInvocationContext.McpInvocationScope,
   threadId: string,
+  requestKey: string | undefined,
   input: Tool.Parameters<typeof AttachmentToolkit.tools.t3_thread_send_attachments>,
+  mode: AttachmentSendMode,
 ) {
-  if (input.clientRequestId === undefined) {
+  if (requestKey === undefined) {
     const commandId = yield* newCommandId();
     return { commandId, messageId: MessageId.make(commandId) };
   }
   const commandId = stableCommandId({
     scope,
-    requestKey: input.clientRequestId,
+    requestKey,
     operation: "thread-send-attachments",
   });
   // A key identifies one command. Hash the request into its message id before claims replace the upload ids.
   const crypto = yield* Digest.Digest;
   const bytes = new TextEncoder().encode(
-    stableStringify([commandId, threadId, input.message ?? "", input.attachments]),
+    stableStringify(
+      mode === "auto"
+        ? [commandId, threadId, input.message ?? "", input.attachments]
+        : [commandId, threadId, input.message ?? "", input.attachments, mode],
+    ),
   );
   const digest = yield* crypto.digest(Digest.sha256, bytes).pipe(Effect.mapError(unavailable));
   return { commandId, messageId: MessageId.make(`message:mcp:attachments:${Hex.encode(digest)}`) };
@@ -74,6 +85,15 @@ export const layer = McpToolAccess.toLayer(
     const sendToThread = yield* ThreadMessageIntake.makeAttachmentSender;
     const assetSigner = yield* AssetSigner.AssetSigner;
     const uploadOwners = yield* PendingUploadOwners.PendingUploadOwners;
+    const existingLogicalRequests = yield* Effect.serviceOption(
+      LogicalMcpRequests.LogicalMcpRequests,
+    );
+    const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+    const logicalRequests = Option.isSome(existingLogicalRequests)
+      ? existingLogicalRequests.value
+      : Option.isSome(sql)
+        ? yield* LogicalMcpRequests.make.pipe(Effect.provideService(SqlClient.SqlClient, sql.value))
+        : undefined;
     return {
       // A pending upload belongs to its caller until a send claims it, so
       // linked callers may stage the uploads their own sends need.
@@ -118,10 +138,12 @@ export const layer = McpToolAccess.toLayer(
         (input) => [input.threadId],
         (input) =>
           Effect.gen(function* () {
-            const { caller, projection, scope } = yield* readThread(
+            const mode: AttachmentSendMode = input.mode ?? "auto";
+            const { caller, projection, scope, threads } = yield* readThread(
               input.threadId,
               ["messages"],
-              input.attachments.every(Claims.attachmentIsPendingUpload)
+              input.logicalRequestId !== undefined ||
+                input.attachments.every(Claims.attachmentIsPendingUpload)
                 ? { messageIds: [] }
                 : undefined,
             );
@@ -131,53 +153,118 @@ export const layer = McpToolAccess.toLayer(
                 code: "invalid_request",
                 message: "Unarchive the target thread before sending attachments.",
               });
-            const attachments = yield* resolveAttachmentReferences(
-              input.attachments,
-              projection.messages.flatMap((message) => message.attachments),
-            );
-            const { commandId, messageId } = yield* attachmentSendIds(
-              scope,
-              projection.thread.id,
-              input,
-            );
-            const result = yield* sendToThread({
-              retryable: input.clientRequestId !== undefined,
-              projectId: projection.thread.projectId,
-              threadId: projection.thread.id,
-              commandId,
-              messageId,
-              ...(caller === undefined ? {} : { senderThreadId: caller.id }),
-              text: input.message ?? "",
-              attachments,
-              mode: "auto",
-              createdBy: "agent",
-              creationSource: "mcp",
-            }).pipe(
-              Effect.mapError((error) => {
-                switch (error._tag) {
-                  case "AttachmentSendConflictError":
-                    return new OrchestratorMcpFailure({
-                      code: "invalid_request",
-                      message: error.message,
-                    });
-                  case "AttachmentClaimError":
-                    return new OrchestratorMcpFailure({
-                      code: "orchestration_error",
-                      message: error.message,
-                    });
-                  default:
-                    return isThreadManagementError(error)
-                      ? threadManagementFailure(error)
-                      : dispatchFailure(error);
-                }
-              }),
-            );
-            return {
-              threadId: projection.thread.id,
-              messageId,
-              runId: result.run.id,
-              status: result.run.status,
+
+            const dispatch = Effect.fn("mcp.dispatchAttachmentSend")(function* (
+              requestScope: McpInvocationContext.McpInvocationScope,
+              requestKey: string | undefined,
+              storedAttachments?: ReadonlyArray<ChatAttachment>,
+            ) {
+              const ownedAttachments =
+                storedAttachments ??
+                (input.attachments.every(Claims.attachmentIsPendingUpload)
+                  ? []
+                  : (yield* threads
+                      .getProjectThreadRecords(
+                        { projectId: projection.thread.projectId, threadId: projection.thread.id },
+                        ["messages"],
+                      )
+                      .pipe(Effect.mapError(unavailable))).messages.flatMap(
+                      (message) => message.attachments,
+                    ));
+              const attachments = yield* resolveAttachmentReferences(
+                input.attachments,
+                ownedAttachments,
+              );
+              const { commandId, messageId } = yield* attachmentSendIds(
+                requestScope,
+                projection.thread.id,
+                requestKey,
+                input,
+                mode,
+              );
+              const result = yield* sendToThread({
+                retryable: requestKey !== undefined,
+                projectId: projection.thread.projectId,
+                threadId: projection.thread.id,
+                commandId,
+                messageId,
+                ...(caller === undefined ? {} : { senderThreadId: caller.id }),
+                text: input.message ?? "",
+                attachments,
+                mode,
+                createdBy: "agent",
+                creationSource: "mcp",
+              }).pipe(
+                Effect.mapError((error) => {
+                  switch (error._tag) {
+                    case "AttachmentSendConflictError":
+                      return new OrchestratorMcpFailure({
+                        code: "invalid_request",
+                        message: error.message,
+                      });
+                    case "AttachmentClaimError":
+                      return new OrchestratorMcpFailure({
+                        code: "orchestration_error",
+                        message: error.message,
+                      });
+                    default:
+                      return isThreadManagementError(error)
+                        ? threadManagementFailure(error)
+                        : dispatchFailure(error);
+                  }
+                }),
+              );
+              return {
+                threadId: projection.thread.id,
+                messageId,
+                runId: result.run.id,
+                status: result.run.status,
+              };
+            });
+
+            if (input.logicalRequestId === undefined) {
+              return yield* dispatch(
+                scope,
+                input.clientRequestId,
+                projection.messages.flatMap((message) => message.attachments),
+              );
+            }
+            if (logicalRequests === undefined) {
+              return yield* new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Unable to access the logical MCP request receipt.",
+              });
+            }
+            const logicalScope = {
+              ...scope,
+              requestNamespace: LogicalMcpRequests.LOGICAL_REQUEST_NAMESPACE,
             };
+            return yield* logicalRequests.run(
+              [
+                scope.environmentId,
+                "thread-send-attachments",
+                ...McpInvocationContext.logicalRequestOwner(scope),
+                input.logicalRequestId,
+              ],
+              {
+                threadId: projection.thread.id,
+                message: input.message ?? "",
+                attachments: input.attachments,
+                mode,
+              },
+              AttachmentToolkit.tools.t3_thread_send_attachments.successSchema,
+              (key) => dispatch(logicalScope, key),
+              {
+                canReleaseOnFailure: (key) =>
+                  logicalRequests.commandDidNotCommit(
+                    stableCommandId({
+                      scope: logicalScope,
+                      requestKey: key,
+                      operation: "thread-send-attachments",
+                    }),
+                  ),
+              },
+            );
           }),
       ),
     };

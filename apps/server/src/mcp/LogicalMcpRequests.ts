@@ -1,4 +1,4 @@
-import { OrchestratorMcpFailure } from "@t3tools/contracts";
+import { type CommandId, OrchestratorMcpFailure } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -14,6 +14,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 // Allow a week for interrupted work to resume and cap storage without evicting unexpired keys.
 const retentionMs = Duration.toMillis(Duration.days(7));
 const maxReceipts = 50_000;
+export const LOGICAL_REQUEST_NAMESPACE = "logical-mcp";
 
 const encodeScope = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const encodeContent = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
@@ -40,6 +41,7 @@ export class LogicalMcpRequests extends Context.Service<
       execute: (key: string, replay: boolean) => Effect.Effect<A, OrchestratorMcpFailure, R>,
       policy?: ReceiptPolicy<A>,
     ) => Effect.Effect<A, OrchestratorMcpFailure, R>;
+    readonly commandDidNotCommit: (commandId: CommandId) => Effect.Effect<boolean>;
   }
 >()("t3/mcp/LogicalMcpRequests") {}
 
@@ -49,11 +51,22 @@ const storageFailure = () =>
     message: "Unable to access the logical MCP request receipt.",
   });
 
-const make = Effect.gen(function* () {
+export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const random = yield* SecureRandom.SecureRandom;
   const crypto = yield* Digest.Digest;
   const locks = yield* KeyedLock.make<string>();
+
+  const commandDidNotCommit = Effect.fn("LogicalMcpRequests.commandDidNotCommit")(
+    (commandId: CommandId) =>
+      sql<{ readonly status: string }>`
+        SELECT status FROM orchestration_command_receipts
+        WHERE command_id = ${commandId}
+      `.pipe(
+        Effect.map((rows) => rows.length === 0 || rows[0]!.status === "rejected"),
+        Effect.orElseSucceed(() => false),
+      ),
+  );
 
   const run = Effect.fn("LogicalMcpRequests.run")(function* <A, I, R>(
     scope: ReadonlyArray<string>,
@@ -153,7 +166,7 @@ const make = Effect.gen(function* () {
     );
   });
 
-  return LogicalMcpRequests.of({ run });
+  return LogicalMcpRequests.of({ run, commandDidNotCommit });
 });
 
 export const layer = Layer.effect(LogicalMcpRequests, make);
