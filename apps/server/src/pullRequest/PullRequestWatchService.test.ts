@@ -1,8 +1,12 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import {
+  EnvironmentId,
   EventId,
+  MessageId,
+  NodeId,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   SourceControlProviderKind,
   ThreadId,
   type OrchestrationProjectShell,
@@ -21,6 +25,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 
+import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
+import { AgentUnwatchRun } from "../orchestration-v2/delegatedTaskWatch.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
@@ -130,12 +136,14 @@ interface HarnessOptions {
   readonly readState?: PullRequestSummary["state"];
   readonly readChecksState?: PullRequestSummary["checksState"];
   readonly snoozedUntil?: string;
+  readonly running?: RunId;
 }
 
 const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
   options: HarnessOptions = {},
 ) {
   const commands = yield* Ref.make<ReadonlyArray<OrchestrationCommand>>([]);
+  const unwatchRuns = yield* Ref.make<ReadonlyArray<RunId | undefined>>([]);
   const thread = options.thread ?? makeThread([]);
   let draws = 0;
   const testCrypto = SecureRandom.make((size) => new Uint8Array(size).fill(++draws));
@@ -165,12 +173,48 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
     ],
   });
 
+  if (options.running !== undefined) {
+    yield* eventSink.write({
+      events: [
+        {
+          id: EventId.make("event:running"),
+          type: "run.created",
+          threadId: thread.id,
+          runId: options.running,
+          occurredAt: NOW,
+          payload: {
+            id: options.running,
+            threadId: thread.id,
+            ordinal: 1,
+            providerInstanceId: thread.providerInstanceId,
+            modelSelection: thread.modelSelection,
+            providerThreadId: null,
+            userMessageId: MessageId.make("message:running"),
+            rootNodeId: null,
+            activeAttemptId: null,
+            status: "running",
+            requestedAt: NOW,
+            startedAt: NOW,
+            completedAt: null,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        },
+      ],
+    });
+  }
+
   const observedOrchestrator = Layer.succeed(Orchestrator.OrchestratorV2, {
     ...engine,
     dispatch: (command) =>
-      Ref.update(commands, (recorded) => [...recorded, command]).pipe(
-        Effect.andThen(engine.dispatch(command)),
-      ),
+      Effect.gen(function* () {
+        yield* Ref.update(commands, (recorded) => [...recorded, command]);
+        if (command.type === "thread.pull-request.watch" && !command.watching) {
+          const runId = yield* AgentUnwatchRun;
+          yield* Ref.update(unwatchRuns, (runs) => [...runs, runId]);
+        }
+        return yield* engine.dispatch(command);
+      }),
   });
 
   const prHarness = yield* makePullRequestServiceHarness({
@@ -210,6 +254,7 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
   );
   return {
     commands,
+    unwatchRuns,
     getThread: () => engine.getThreadShell(THREAD_ID),
     setWatching: (watching: boolean, target: PullRequestTarget) =>
       service.setWatching({ threadId: THREAD_ID, target, watching }),
@@ -217,6 +262,40 @@ const makeHarness = Effect.fn("makePullRequestWatchHarness")(function* (
 });
 
 describe("PullRequestWatchService", () => {
+  it.effect("passes the run only for the calling child's own unwatch", () =>
+    Effect.gen(function* () {
+      const parent = ThreadId.make("parent");
+      const run = RunId.make("run:watching");
+      const thread = makeThread([makeLink(1)], {
+        lineage: { rootThreadId: parent, parentThreadId: parent, relationshipToParent: "subagent" },
+        forkedFrom: { type: "node", nodeId: NodeId.make("node:delegate") },
+      });
+      const harness = yield* makeHarness({ thread, running: run, readChecksState: "pending" });
+      for (const caller of [THREAD_ID, parent, undefined]) {
+        const target = { repository: "example/project", number: 1 };
+        yield* harness.setWatching(true, target);
+        const unwatch = harness.setWatching(false, target);
+        yield* caller === undefined
+          ? unwatch
+          : unwatch.pipe(
+              Effect.provideService(McpInvocationContext, {
+                environmentId: EnvironmentId.make("environment"),
+                capabilities: new Set(["pull-requests"] as const),
+                issuedAt: 0,
+                requestNamespace: "watch-test",
+                client: undefined,
+                thread: {
+                  threadId: caller,
+                  providerInstanceId: thread.providerInstanceId,
+                  providerSessionId: "session",
+                },
+              }),
+            );
+      }
+      expect(yield* Ref.get(harness.unwatchRuns)).toEqual([run, undefined, undefined]);
+    }).pipe(Effect.scoped),
+  );
+
   it.effect("links an unlinked watch even while the host has a transient read failure", () =>
     Effect.scoped(
       Effect.gen(function* () {

@@ -14,9 +14,12 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import { McpInvocationContext } from "../mcp/McpInvocationContext.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import { AgentUnwatchRun } from "../orchestration-v2/delegatedTaskWatch.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import {
   resolveTarget,
@@ -137,11 +140,14 @@ const make = Effect.gen(function* () {
     if (watching && isProviderNativeSubagentThread(thread)) {
       return yield* new PullRequestWatchFromSubagentError();
     }
+    const caller = Option.getOrUndefined(yield* Effect.serviceOption(McpInvocationContext))?.thread;
+    const selfUnwatch = !watching && caller?.threadId === thread.id;
     let expectedRunId: RunId | null | undefined;
     if (
-      watching &&
-      ((thread.lineage.relationshipToParent === "subagent" && thread.forkedFrom?.type === "node") ||
-        thread.delegatedFrom?.taskOwnedPullRequestWatches === true)
+      ((watching || selfUnwatch) &&
+        thread.lineage.relationshipToParent === "subagent" &&
+        thread.forkedFrom?.type === "node") ||
+      (watching && thread.delegatedFrom?.taskOwnedPullRequestWatches === true)
     ) {
       const {
         runs: [latest],
@@ -236,7 +242,7 @@ const make = Effect.gen(function* () {
         number: key.number,
         watching,
         ...(watching ? { link: { url: target.url, source: "agent" as const } } : {}),
-        ...(expectedRunId !== undefined && { expectedRunId }),
+        ...(watching && expectedRunId !== undefined && { expectedRunId }),
         ...(watching && input.until !== undefined && { until: input.until }),
         ...(watching && { expectedEndedWatch }),
         ...(watching && checksPendingAtStart !== undefined
@@ -244,6 +250,10 @@ const make = Effect.gen(function* () {
           : {}),
       })
       .pipe(
+        Effect.provideService(
+          AgentUnwatchRun,
+          selfUnwatch ? (expectedRunId ?? undefined) : undefined,
+        ),
         Effect.catchCause((cause) =>
           Cause.hasInterruptsOnly(cause)
             ? Effect.failCause(cause as Cause.Cause<never>)

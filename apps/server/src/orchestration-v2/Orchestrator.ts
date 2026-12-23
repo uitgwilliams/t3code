@@ -124,6 +124,9 @@ import {
 } from "./contextBoundary.ts";
 import { isPlaceholderThreadTitle } from "./placeholderThreadTitle.ts";
 import {
+  AgentUnwatchRun,
+  agentUnwatchItemId,
+  agentUnwatchItemPrefix,
   makeDelegatedTaskWatchStopped,
   stoppedPullRequestWatchItemId,
 } from "./delegatedTaskWatch.ts";
@@ -5556,6 +5559,99 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return decided.success;
   });
 
+  const restartRunSources = Effect.fn("Orchestrator.restartRunSources")(function* (
+    threadId: ThreadId,
+    run: OrchestrationV2Run,
+  ) {
+    const sources = [run.id];
+    let previousId = run.restartContinuationOfRunId;
+    while (previousId !== undefined) {
+      const previous = yield* projectionStore.getRun(threadId, previousId);
+      if (previous === undefined || previous.ordinal >= run.ordinal) break;
+      sources.unshift(previous.id);
+      run = previous;
+      previousId = run.restartContinuationOfRunId;
+    }
+    return sources;
+  });
+
+  const recordAgentUnwatch = Effect.fn("Orchestrator.recordAgentUnwatch")(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "thread.pull-request.watch" }>,
+    thread: OrchestrationV2AppThread,
+    now: DateTime.Utc,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+  ) {
+    const runId = yield* AgentUnwatchRun;
+    const parentId = thread.lineage.parentThreadId;
+    if (
+      command.watching ||
+      runId === undefined ||
+      parentId === null ||
+      thread.lineage.relationshipToParent !== "subagent" ||
+      thread.forkedFrom?.type !== "node"
+    )
+      return;
+    const watch = threadPullRequestsOf(thread).find(
+      (link) => link.source !== "stack-dismissed" && threadPullRequestKeysEqual(link, command),
+    )?.watch;
+    if (watch === undefined) return;
+    const run = yield* projectionStore.getRun(thread.id, runId).pipe(mapDispatchError(command));
+    if (run?.status !== "running" || run.delegatedTaskId !== undefined) return;
+    const sources = yield* restartRunSources(thread.id, run).pipe(mapDispatchError(command));
+    const { messages } = yield* projectionStore
+      .getThreadRecords(thread.id, ["messages"], { messageRunIds: sources, messageRoles: ["user"] })
+      .pipe(mapDispatchError(command));
+    const wokeForWatch = messages.some(
+      (message) =>
+        isPullRequestWatchWake(message) &&
+        monitorPullRequestStamps(message.notification?.source).some(
+          (stamp) =>
+            stamp.watchStartedAt === watch.startedAt && threadPullRequestKeysEqual(stamp, command),
+        ),
+    );
+    if (!wokeForWatch) return;
+    const { subagents } = yield* projectionStore
+      .getThreadRecords(parentId, ["subagents"], {
+        subagentChildThreadIds: [thread.id],
+      })
+      .pipe(mapDispatchError(command));
+    if (subagents.some((task) => task.origin === "app_owned" && task.result === null)) return;
+    const itemId = agentUnwatchItemId(runId);
+    if (
+      yield* projectionStore
+        .getTurnItem({ threadId: thread.id, itemId })
+        .pipe(mapDispatchError(command))
+    )
+      return;
+    yield* emit(
+      events,
+      command,
+    )({
+      type: "turn-item.updated",
+      threadId: thread.id,
+      runId,
+      occurredAt: now,
+      payload: {
+        id: itemId,
+        threadId: thread.id,
+        runId,
+        nodeId: run.rootNodeId,
+        providerThreadId: run.providerThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: yield* nextTurnItemOrdinal({ thread }).pipe(mapDispatchError(command)),
+        status: "completed",
+        title: null,
+        startedAt: now,
+        completedAt: now,
+        updatedAt: now,
+        type: "system_notice",
+        message: `The child stopped watching pull request #${command.number}.`,
+      },
+    });
+  });
+
   const dispatchThreadMutation = Effect.fn("orchestrationV2.dispatch.threadMutation")(function* (
     command: Extract<
       OrchestrationV2ServerCommand,
@@ -7081,6 +7177,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: updatedThread,
     });
+    if (command.type === "thread.pull-request.watch" && updatedThread !== thread) {
+      yield* recordAgentUnwatch(command, thread, now, events);
+    }
     // Commit the stop record alongside unlink so parent finalization can run after the link is gone.
     if (unlinkedStoppedTaskId !== undefined) {
       const taskId = unlinkedStoppedTaskId;
@@ -12461,12 +12560,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       return;
     }
     if (options?.existingFollowupOnly === true) return;
+    yield* createSubagentFollowup(command, events, child, run, parent, original, message.createdAt);
+  });
+
+  const createSubagentFollowup = Effect.fn("Orchestrator.createSubagentFollowup")(function* (
+    command: Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>,
+    events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    child: OrchestrationV2AppThread,
+    run: OrchestrationV2Run,
+    parent: Pick<OrchestrationV2ThreadProjection, "thread" | "runs">,
+    original: OrchestrationV2Subagent,
+    now: DateTime.Utc,
+    reopenAfterStop = true,
+  ) {
+    const parentThreadId = parent.thread.id;
     const owner = followUpOwnerRun(parent.runs);
     if (owner === null || owner.rootNodeId === null) return;
     const ownerRecords = yield* projectionStore
       .getRunProviderRecords(parentThreadId, owner.id, owner.rootNodeId)
       .pipe(mapDispatchError(command));
-    const now = message.createdAt;
     const adapter = yield* providerAdapters.get(run.providerInstanceId);
     const taskId = idAllocator.derive.delegatedTaskNode({ commandId: command.commandId });
     const task: OrchestrationV2Subagent = {
@@ -12537,7 +12649,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // Stop disposed the results owed at the time; a follow-up started after it is owed a wake again.
     // Re-read the owner so a terminal update since `parent` was read is kept.
     const currentOwner =
-      owner.delegatedCompletion?.disposition === "stopped"
+      reopenAfterStop && owner.delegatedCompletion?.disposition === "stopped"
         ? (yield* projectionStore
             .getThreadRecords(parentThreadId, ["runs"], { runIds: [owner.id] })
             .pipe(mapDispatchError(command))).runs[0]
@@ -12591,6 +12703,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       occurredAt: now,
       payload: turnItem,
     });
+    return task;
   });
 
   /** Lifts the fence from a thread that was moved here; see the command. */
@@ -18833,7 +18946,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
 
       const now = yield* DateTime.now;
-      const result = subagentResultForRun(childProjection, { ...childRun, status: outcome });
+      const report = subagentResultForRun(childProjection, { ...childRun, status: outcome });
+      const action = childResult.turnItems.find(
+        (item) => item.id === agentUnwatchItemId(childRun.id),
+      );
+      const result =
+        action &&
+        action.type === "system_notice" &&
+        report.turnItemId === null &&
+        report.messageId === null &&
+        outcome === "completed"
+          ? { ...report, text: action.message, turnItemId: action.id }
+          : report;
       const { parentRun, ...parentProjection } = yield* readDelegatedCompletionPlanRecords(
         parentThreadId,
         task,
@@ -18978,9 +19102,121 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       options,
     );
 
+  const bindAgentUnwatchFollowups = Effect.fn("Orchestrator.bindAgentUnwatchFollowups")(function* (
+    child: OrchestrationV2AppThread,
+    original: OrchestrationV2Subagent,
+    syncRunId: RunId | undefined,
+    settledContinuationOf?: RunId,
+  ) {
+    const current =
+      syncRunId === undefined ? undefined : yield* projectionStore.getRun(child.id, syncRunId);
+    const actions =
+      syncRunId === undefined
+        ? (yield* projectionStore.getThreadRecords(child.id, ["turnItems"], {
+            turnItemTypes: ["system_notice"],
+          })).turnItems
+        : current === undefined || current.delegatedTaskId !== undefined
+          ? []
+          : yield* Effect.forEach(yield* restartRunSources(child.id, current), (id) =>
+              projectionStore.getTurnItem({ threadId: child.id, itemId: agentUnwatchItemId(id) }),
+            );
+    const tasks: Array<OrchestrationV2Subagent> = [];
+    for (const action of actions) {
+      if (
+        action?.type !== "system_notice" ||
+        !action.id.startsWith(agentUnwatchItemPrefix) ||
+        action.runId === null
+      )
+        continue;
+      const runId = action.runId;
+      const task = yield* threadDispatch.withLock(
+        child.id,
+        Effect.gen(function* () {
+          const { runs } = yield* projectionStore.getThreadRecords(child.id, ["runs"], {
+            runIds: [runId],
+            includeRestartContinuations: true,
+          });
+          const source = runs.find((run) => run.id === runId);
+          if (
+            source?.startedAt == null ||
+            runs.some((run) => run.delegatedTaskId !== undefined || run.status === "rolled_back")
+          )
+            return;
+          const run = latestRestartContinuation(runs, source);
+          // Only the source must have started. A continuation can fail or be cancelled
+          // before its provider turn starts. An explicit Stop still suppresses the whole chain.
+          if (
+            delegatedTaskTerminalStatus(run.status) === null ||
+            (yield* awaitsCheckpointCapture(run)) ||
+            (run.id !== settledContinuationOf && (yield* awaitsRestartContinuation(run))) ||
+            (yield* Effect.forEach(runs, (candidate) =>
+              projectionStore.hasRunInterruptRequest(child.id, candidate.id),
+            )).includes(true)
+          )
+            return;
+          const parent = yield* projectionStore.getThreadRecords(original.threadId, ["runs"], {
+            runStatuses: ["preparing", "starting", "running", "waiting"],
+            includeLatestExecutedRun: true,
+          });
+          const command = {
+            type: "message.dispatch",
+            commandId: CommandId.make(`server:agent-unwatch-result:${runId}`),
+            threadId: child.id,
+            messageId: run.userMessageId,
+            text: action.message,
+            attachments: [],
+            createdBy: "agent",
+            creationSource: "server",
+            dispatchMode: { type: "queue_after_active" },
+          } as const;
+          const events = yield* Ref.make<Array<OrchestrationV2DomainEvent>>([]);
+          const task = yield* createSubagentFollowup(
+            command,
+            events,
+            child,
+            run,
+            parent,
+            original,
+            action.updatedAt,
+            false,
+          );
+          if (task !== undefined) {
+            // Bind the proof and each existing continuation in the same commit. Later
+            // continuations inherit the task through normal message dispatch.
+            for (const previous of runs) {
+              if (previous.id === run.id) continue;
+              yield* emit(
+                events,
+                command,
+              )({
+                type: "run.updated",
+                threadId: child.id,
+                runId: previous.id,
+                occurredAt: action.updatedAt,
+                payload: { ...previous, delegatedTaskId: task.id },
+              });
+            }
+            // Recovery can find either the unbound action or the bound task until delivery commits.
+            yield* eventSink.write({
+              commandId: command.commandId,
+              events: yield* Ref.get(events),
+            });
+          }
+          return task;
+        }),
+      );
+      if (task !== undefined) tasks.push(task);
+    }
+    return tasks;
+  });
+
   const finalizeAppOwnedSubagent = Effect.fn("Orchestrator.finalizeAppOwnedSubagent")(function* (
     childThreadId: ThreadId,
-    options?: { readonly settledContinuationOf?: RunId; readonly syncRunId?: RunId },
+    options?: {
+      readonly settledContinuationOf?: RunId;
+      readonly syncRunId?: RunId;
+      readonly recoverUnwatch?: boolean;
+    },
   ) {
     const child = yield* projectionStore.getThreadRecords(childThreadId, ["contextTransfers"]);
     const parentThreadId = child.thread.lineage.parentThreadId;
@@ -19007,6 +19243,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         task.childThreadId === childThreadId &&
         !(task.result !== null && resultSent),
     );
+    const original = parent.subagents.find(
+      (task) =>
+        task.id === forkedFrom.nodeId && task.origin === "app_owned" && task.result !== null,
+    );
+    if (
+      original !== undefined &&
+      resultSent &&
+      (options?.syncRunId !== undefined ||
+        options?.settledContinuationOf !== undefined ||
+        options?.recoverUnwatch === true)
+    ) {
+      openTasks.push(
+        ...(yield* bindAgentUnwatchFollowups(
+          child.thread,
+          original,
+          options.syncRunId ?? options.settledContinuationOf,
+          options.settledContinuationOf,
+        )),
+      );
+    }
     const { controls: childControls, progress } = yield* readDelegatedChildControls(
       childThreadId,
       openTasks.map((task) => task.id),
@@ -21613,7 +21869,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             Effect.gen(function* () {
               const parentThreadId = yield* appOwnedSubagentParentThreadId(threadId);
               if (parentThreadId === undefined) return;
-              yield* threadDispatch.withLock(parentThreadId, finalizeAppOwnedSubagent(threadId));
+              yield* threadDispatch.withLock(
+                parentThreadId,
+                finalizeAppOwnedSubagent(threadId, { recoverUnwatch: true }),
+              );
             }).pipe(
               Effect.catchCause((cause) =>
                 Effect.logWarning("Failed to recover terminal app-owned subagent", {
