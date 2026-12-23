@@ -323,6 +323,7 @@ const cleanupFixture = (
     worktreeOnDelete: true,
   },
   sqlOverride?: SqlClient.SqlClient,
+  projectionOverride?: ProjectionStore.ProjectionStoreV2["Service"],
 ) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -450,37 +451,41 @@ const cleanupFixture = (
             })),
           ),
       } as unknown as ProjectStore.ProjectStoreV2["Service"]),
-      Effect.provideService(ProjectionStore.ProjectionStoreV2, {
-        getShellSnapshot: (input?: { location?: string }) =>
-          Effect.sync(() => {
-            snapshotReads++;
-            const visible = threads.filter((thread) => thread.deletedAt === null);
-            return {
-              threads:
-                input?.location === "archive"
-                  ? []
-                  : visible.filter((thread) => thread.archivedAt === null),
-              archivedThreads:
-                input?.location === "active"
-                  ? []
-                  : visible.filter((thread) => thread.archivedAt !== null),
-            };
-          }),
-        getThreadWorktreePaths: (input?: { includeArchived?: boolean }) =>
-          Effect.sync(() =>
-            threads.flatMap((thread) =>
-              thread.deletedAt === null &&
-              (input?.includeArchived === true || thread.archivedAt === null) &&
-              thread.worktreePath !== null
-                ? [{ threadId: thread.id, worktreePath: thread.worktreePath }]
-                : [],
-            ),
-          ),
-        getThreadShell: (threadId: ThreadId) =>
-          Effect.sync(() => threads.find((thread) => thread.id === threadId) ?? null),
-        findThread: (threadId: ThreadId) =>
-          Effect.sync(() => threads.find((thread) => thread.id === threadId) ?? null),
-      } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
+      Effect.provideService(
+        ProjectionStore.ProjectionStoreV2,
+        projectionOverride ??
+          ({
+            getShellSnapshot: (input?: { location?: string }) =>
+              Effect.sync(() => {
+                snapshotReads++;
+                const visible = threads.filter((thread) => thread.deletedAt === null);
+                return {
+                  threads:
+                    input?.location === "archive"
+                      ? []
+                      : visible.filter((thread) => thread.archivedAt === null),
+                  archivedThreads:
+                    input?.location === "active"
+                      ? []
+                      : visible.filter((thread) => thread.archivedAt !== null),
+                };
+              }),
+            getThreadWorktreePaths: (input?: { includeArchived?: boolean }) =>
+              Effect.sync(() =>
+                threads.flatMap((thread) =>
+                  thread.deletedAt === null &&
+                  (input?.includeArchived === true || thread.archivedAt === null) &&
+                  thread.worktreePath !== null
+                    ? [{ threadId: thread.id, worktreePath: thread.worktreePath }]
+                    : [],
+                ),
+              ),
+            getThreadShell: (threadId: ThreadId) =>
+              Effect.sync(() => threads.find((thread) => thread.id === threadId) ?? null),
+            findThread: (threadId: ThreadId) =>
+              Effect.sync(() => threads.find((thread) => thread.id === threadId) ?? null),
+          } as unknown as ProjectionStore.ProjectionStoreV2["Service"]),
+      ),
       Effect.provideService(ThreadManagement.ThreadManagementService, {
         getShellSnapshot: (input?: { threadIds?: ReadonlyArray<ThreadId> }) =>
           Effect.sync(() => ({
@@ -521,42 +526,53 @@ const cleanupFixture = (
         sqlOverride ??
           (((strings: TemplateStringsArray) =>
             Effect.sync(() =>
-              strings.join("").includes("retained_checkpoint_threads")
-                ? []
-                : openSessionCwd !== null &&
-                    strings.join("").includes("projection_provider_sessions")
-                  ? [
-                      {
-                        payload_json: JSON.stringify({
-                          id: "session-1",
-                          driver: "codex",
-                          providerInstanceId: "codex",
-                          status: "ready",
-                          cwd: openSessionCwd,
-                          model: null,
-                          capabilities: CodexProviderCapabilities,
-                          createdAt: "2026-06-01T12:00:00.000Z",
-                          updatedAt: "2026-06-01T12:00:00.000Z",
-                          lastError: null,
-                        }),
-                      },
-                    ]
-                  : outboxStatus !== null &&
-                      strings.join("").includes("orchestration_v2_effect_outbox")
-                    ? [{ status: outboxStatus }]
-                    : strings.join("").includes("deleted_at IS NOT NULL")
-                      ? deletedThreads.map((thread) => ({
-                          payload_json: JSON.stringify(thread),
-                          workspaceRoot: repo,
-                        }))
-                      : strings.join("").includes('AS "worktreePath"')
-                        ? [
-                            ...threads.flatMap((thread) => thread.worktreePath ?? []),
-                            ...storedWorktreePaths,
-                          ].map((worktreePath) => ({ worktreePath }))
-                        : strings.join("").includes("scheduled_tasks")
-                          ? scheduledThreadIds.map((threadId) => ({ threadId }))
-                          : [],
+              strings.join("").includes('AS "activityAt"')
+                ? deletedThreads.flatMap((thread) =>
+                    thread.latestRunCompletedAt == null
+                      ? []
+                      : [
+                          {
+                            threadId: thread.id,
+                            activityAt: DateTime.toEpochMillis(thread.latestRunCompletedAt),
+                          },
+                        ],
+                  )
+                : strings.join("").includes("retained_checkpoint_threads")
+                  ? []
+                  : openSessionCwd !== null &&
+                      strings.join("").includes("projection_provider_sessions")
+                    ? [
+                        {
+                          payload_json: JSON.stringify({
+                            id: "session-1",
+                            driver: "codex",
+                            providerInstanceId: "codex",
+                            status: "ready",
+                            cwd: openSessionCwd,
+                            model: null,
+                            capabilities: CodexProviderCapabilities,
+                            createdAt: "2026-06-01T12:00:00.000Z",
+                            updatedAt: "2026-06-01T12:00:00.000Z",
+                            lastError: null,
+                          }),
+                        },
+                      ]
+                    : outboxStatus !== null &&
+                        strings.join("").includes("orchestration_v2_effect_outbox")
+                      ? [{ status: outboxStatus }]
+                      : strings.join("").includes("deleted_at IS NOT NULL")
+                        ? deletedThreads.map((thread) => ({
+                            payload_json: JSON.stringify(thread),
+                            workspaceRoot: repo,
+                          }))
+                        : strings.join("").includes('AS "worktreePath"')
+                          ? [
+                              ...threads.flatMap((thread) => thread.worktreePath ?? []),
+                              ...storedWorktreePaths,
+                            ].map((worktreePath) => ({ worktreePath }))
+                          : strings.join("").includes("scheduled_tasks")
+                            ? scheduledThreadIds.map((threadId) => ({ threadId }))
+                            : [],
             )) as unknown as SqlClient.SqlClient),
       ),
       Effect.provideService(GitManager.GitManager, {
@@ -745,13 +761,13 @@ const cleanupFixture = (
       },
     };
   });
-const pausedMeasurementFixture = (storageCleanup?: StorageCleanupSettings) =>
+const pausedMeasurementFixture = (...args: Parameters<typeof cleanupFixture>) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
     const measuring = yield* Deferred.make<void>();
     const resume = yield* Deferred.make<void>();
     let measuredPath: string | undefined;
-    const fixture = yield* cleanupFixture(storageCleanup).pipe(
+    const fixture = yield* cleanupFixture(...args).pipe(
       Effect.provideService(FileSystem.FileSystem, {
         ...fs,
         readDirectory: (directory, options) =>
@@ -767,6 +783,7 @@ const pausedMeasurementFixture = (storageCleanup?: StorageCleanupSettings) =>
     measuredPath = yield* fs.realPath(fixture.worktree);
     return { ...fixture, measuring, resume };
   });
+const sqliteProjectionLayer = ProjectionStore.layer.pipe(Layer.provideMerge(Sqlite.layerMemory));
 const cleanupTestLayer = GitVcsDriver.layer.pipe(
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "storage-cleanup-" })),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
@@ -2052,7 +2069,7 @@ describe("subagent worktree ownership", () => {
             : scenario === "recent-settle" || scenario === "settle-grace"
               ? at(-30_000)
               : scenario === "immediate"
-                ? at(-120_000)
+                ? at(-2 * DAY_MS)
                 : at(-20 * DAY_MS),
         settledOverride: scenario === "active-parent" ? null : "settled",
         updatedAt: scenario === "settle-grace" ? at(-30_000) : at(-10 * DAY_MS),
@@ -2100,7 +2117,7 @@ describe("subagent worktree ownership", () => {
         outcome: removed ? "removed" : "kept",
         reason: removed
           ? scenario === "immediate"
-            ? "Settled for 0 days"
+            ? "Settled for 2 days"
             : "Settled for 20 days"
           : scenario === "settle-grace"
             ? "Settled moments ago"
@@ -2168,7 +2185,7 @@ describe("subagent worktree ownership", () => {
         const parent = shell({
           branch: "parent-branch",
           status: "completed",
-          settledAt: at(-DAY_MS),
+          settledAt: at(-2 * DAY_MS),
           createdAt: at(-3 * DAY_MS),
           updatedAt: at(-DAY_MS),
         });
@@ -2252,7 +2269,7 @@ describe("subagent worktree ownership", () => {
             branch: "t3/review-pr-branch",
             worktreePath: worktree,
             status: "completed",
-            settledAt: at(-DAY_MS),
+            settledAt: at(-2 * DAY_MS),
             createdAt: at(-3 * DAY_MS),
             updatedAt: at(-DAY_MS),
           }),
@@ -3798,14 +3815,14 @@ describe("storage cleanup reports and local file policies", () => {
           const parent = shell({
             branch: "parent-branch",
             status: "completed",
-            settledAt: at(-DAY_MS),
+            settledAt: at(-2 * DAY_MS),
           });
           const thread = shell({
             id: ThreadId.make("landed"),
             branch: "feature",
             worktreePath: worktree,
             status: "completed",
-            settledAt: at(-DAY_MS),
+            settledAt: at(-2 * DAY_MS),
             ...(kind === "subagent"
               ? {
                   lineage: {
@@ -3827,9 +3844,10 @@ describe("storage cleanup reports and local file policies", () => {
         }),
       ),
   );
-  it.live("keeps an unsettled new thread's unchanged worktree after its first turn", () =>
+  it.effect("keeps an unsettled new thread's unchanged worktree after its first turn", () =>
     runCleanupTest(
       Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
         const { service, fs, worktree, setThreads } = yield* cleanupFixture({
           ...DEFAULT_SERVER_SETTINGS.storageCleanup,
           worktreeSettledAfterDays: 11,
@@ -3856,6 +3874,11 @@ describe("storage cleanup reports and local file policies", () => {
         expect(yield* fs.exists(worktree)).toBe(true);
 
         setThreads([{ ...thread, settledAt: minutesAgo(10), updatedAt: minutesAgo(10) }]);
+        expect((yield* service.runNow).entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: "Settled within the last 48 hours",
+        });
+        yield* TestClock.adjust("48 hours");
         const settled = yield* service.runNow;
         expect(settled.entries[0]).toMatchObject({
           outcome: "removed",
@@ -4208,7 +4231,7 @@ describe("settled worktree rechecks", () => {
           const thread = shell({
             branch: "feature",
             worktreePath: fixture.worktree,
-            settledAt: at(0),
+            settledAt: at(-2 * DAY_MS),
           });
           fixture.setSettings({
             storageCleanup: {
@@ -4265,6 +4288,607 @@ describe("bounded storage cleanup sweeps", () => {
       },
       ...overrides,
     });
+
+  it.effect.each(["on-merge", "unchanged", "after-days", "settled", "subagent-activity"] as const)(
+    "enforces the 48-hour quiet period on automatic triggers (%s)",
+    (triggerKind) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture({
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: triggerKind === "after-days" ? 1 : null,
+            worktreeSettledAfterDays: triggerKind === "settled" ? 0 : null,
+            worktreeOnMerge: triggerKind === "on-merge",
+            worktreeUnchanged: triggerKind === "unchanged" || triggerKind === "subagent-activity",
+            worktreeOnDelete: false,
+          });
+          if (triggerKind === "on-merge") {
+            const remote = yield* fixture.fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+            yield* fixture.command(remote, ["init", "--bare", "-b", "main"]);
+            yield* fixture.command(fixture.repo, ["remote", "add", "origin", remote]);
+            yield* fixture.command(fixture.repo, ["push", "origin", "main"]);
+            yield* fixture.fs.writeFileString(`${fixture.worktree}/tracked.txt`, "shipped\n");
+            yield* fixture.command(fixture.worktree, ["commit", "-am", "shipped"]);
+            yield* fixture.command(fixture.worktree, ["push", "origin", "feature"]);
+            yield* fixture.command(fixture.repo, ["merge", "--no-ff", "-m", "merge", "feature"]);
+            yield* fixture.command(fixture.repo, ["push", "origin", "main"]);
+            const headSha = (yield* fixture.command(fixture.worktree, [
+              "rev-parse",
+              "HEAD",
+            ])).stdout.trim();
+            fixture.setBranchPullRequests({
+              feature: {
+                number: 12,
+                title: "Feature",
+                url: "https://github.com/example/repo/pull/12",
+                baseRef: "main",
+                headRef: "feature",
+                headSha,
+                state: "merged",
+                repositoryKey: null,
+                updatedAt: "2026-06-08T12:00:00.000Z",
+              },
+            });
+          }
+          const owner = shell({
+            branch: "feature",
+            worktreePath: fixture.worktree,
+            settledAt: at(-30 * DAY_MS),
+            latestRunCompletedAt:
+              triggerKind === "subagent-activity" ? at(-10 * DAY_MS) : at(-36 * 60 * 60 * 1_000),
+          });
+          const subagent = shell({
+            id: ThreadId.make("subagent-recent"),
+            branch: "feature",
+            worktreePath: fixture.worktree,
+            status: "completed",
+            latestRunCompletedAt: at(-12 * 60 * 60 * 1_000),
+            lineage: {
+              rootThreadId: owner.id,
+              parentThreadId: owner.id,
+              relationshipToParent: "subagent",
+            },
+          });
+          fixture.setThreads(triggerKind === "subagent-activity" ? [owner, subagent] : [owner]);
+
+          const gitBefore = fixture.gitInspections();
+          const kept = yield* fixture.service.runNow;
+          expect(kept.entries[0]).toMatchObject({
+            outcome: "kept",
+            reason: "Active within the last 48 hours",
+          });
+          expect(fixture.gitInspections()).toBe(gitBefore);
+          expect(fixture.pullRequestRefreshCalls()).toBe(0);
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+
+          yield* TestClock.adjust("37 hours");
+          const removed = yield* fixture.service.runNow;
+          expect(removed.entries[0]).toMatchObject({ outcome: "removed" });
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+        }),
+      ),
+  );
+
+  it.effect("keeps explicit thread deletion prompt even within the quiet period", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeAfterDays: null,
+          worktreeOnDelete: true,
+        });
+        fixture.setThreads([]);
+        fixture.setDeletedThreads([
+          shell({
+            branch: "feature",
+            worktreePath: fixture.worktree,
+            latestRunCompletedAt: at(-5 * 60 * 1_000),
+            deletedAt: at(-2 * 60 * 1_000),
+          }),
+        ]);
+
+        const report = yield* fixture.service.runNow;
+        expect(report.entries[0]).toMatchObject({
+          outcome: "removed",
+          reason: "Thread was deleted",
+        });
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+      }),
+    ),
+  );
+
+  it.effect.each([
+    "recent-settle",
+    "recent-parent-settle",
+    "deleted-with-surviving-thread",
+  ] as const)("enforces the 48-hour quiet period for %s", (scenario) =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* cleanupFixture({
+          ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+          worktreeSettledAfterDays: scenario === "deleted-with-surviving-thread" ? null : 0,
+          worktreeOnDelete: scenario === "deleted-with-surviving-thread",
+          worktreeAfterDays: null,
+        });
+        if (scenario === "recent-settle") {
+          fixture.setThreads([
+            shell({
+              branch: "feature",
+              worktreePath: fixture.worktree,
+              latestRunCompletedAt: at(-5 * DAY_MS),
+              settledAt: at(-2 * 60 * 1_000),
+              updatedAt: at(-2 * 60 * 1_000),
+            }),
+          ]);
+        } else if (scenario === "recent-parent-settle") {
+          const parentId = ThreadId.make("parent");
+          const parent = shell({
+            id: parentId,
+            lineage: {
+              rootThreadId: parentId,
+              parentThreadId: null,
+              relationshipToParent: null,
+            },
+            settledAt: at(-2 * 60 * 1_000),
+            updatedAt: at(-2 * 60 * 1_000),
+            latestRunCompletedAt: at(-5 * DAY_MS),
+          });
+          const child = shell({
+            id: ThreadId.make("child"),
+            branch: "feature",
+            worktreePath: fixture.worktree,
+            latestRunCompletedAt: at(-5 * DAY_MS),
+            lineage: {
+              rootThreadId: parent.id,
+              parentThreadId: parent.id,
+              relationshipToParent: "subagent",
+            },
+          });
+          fixture.setThreads([child, parent]);
+        } else {
+          const owner = shell({
+            branch: "feature",
+            worktreePath: fixture.worktree,
+            deletedAt: at(-5 * 60 * 1_000),
+          });
+          const survivingSubagent = shell({
+            id: ThreadId.make("child"),
+            branch: "feature",
+            worktreePath: fixture.worktree,
+            status: "completed",
+            latestRunCompletedAt: at(-60 * 60 * 1_000),
+            lineage: {
+              rootThreadId: owner.id,
+              parentThreadId: owner.id,
+              relationshipToParent: "subagent",
+            },
+          });
+          fixture.setDeletedThreads([owner]);
+          fixture.setThreads([survivingSubagent]);
+        }
+
+        const kept = yield* fixture.service.runNow;
+        expect(kept.entries[0]).toMatchObject({
+          outcome: "kept",
+          reason: expect.stringMatching(/48 hours/i),
+        });
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+
+        yield* TestClock.adjust("48 hours");
+        const removed = yield* fixture.service.runNow;
+        expect(removed.entries[0]).toMatchObject({ outcome: "removed" });
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+      }),
+    ),
+  );
+
+  it.effect.each([
+    "deleted-owner-active",
+    "deleted-owner-settled",
+    "live-owner-with-deleted-no-delete-rule",
+    "several-deleted-threads-with-surviving",
+  ] as const)(
+    "enforces the 48-hour quiet period from deleted threads sharing a checkout with a surviving thread (%s)",
+    (scenario) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture({
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeOnDelete: scenario !== "live-owner-with-deleted-no-delete-rule",
+            worktreeAfterDays: scenario === "live-owner-with-deleted-no-delete-rule" ? 8 : null,
+          });
+          if (
+            scenario === "live-owner-with-deleted-no-delete-rule" ||
+            scenario === "several-deleted-threads-with-surviving"
+          ) {
+            fixture.setSettings({
+              projectSettingsOverrides: {
+                [ProjectId.make("project-2")]: { worktreeCleanup: { mode: "off" } },
+              },
+            });
+          }
+          const expectedReason =
+            scenario === "deleted-owner-settled" ||
+            scenario === "several-deleted-threads-with-surviving"
+              ? "Settled within the last 48 hours"
+              : "Active within the last 48 hours";
+          if (scenario === "deleted-owner-active") {
+            const owner = shell({
+              branch: "feature",
+              worktreePath: fixture.worktree,
+              latestRunCompletedAt: at(-5 * 60 * 1_000),
+              deletedAt: at(-2 * 60 * 1_000),
+            });
+            const subagent = shell({
+              id: ThreadId.make("child"),
+              branch: "feature",
+              worktreePath: fixture.worktree,
+              status: "completed",
+              latestRunCompletedAt: at(-10 * DAY_MS),
+              lineage: {
+                rootThreadId: owner.id,
+                parentThreadId: owner.id,
+                relationshipToParent: "subagent",
+              },
+            });
+            fixture.setDeletedThreads([owner]);
+            fixture.setThreads([subagent]);
+          } else if (scenario === "deleted-owner-settled") {
+            const owner = shell({
+              branch: "feature",
+              worktreePath: fixture.worktree,
+              latestRunCompletedAt: at(-5 * DAY_MS),
+              settledAt: at(-2 * 60 * 1_000),
+              updatedAt: at(-2 * 60 * 1_000),
+              deletedAt: at(-60 * 1_000),
+            });
+            const subagent = shell({
+              id: ThreadId.make("child"),
+              branch: "feature",
+              worktreePath: fixture.worktree,
+              status: "completed",
+              latestRunCompletedAt: at(-10 * DAY_MS),
+              lineage: {
+                rootThreadId: owner.id,
+                parentThreadId: owner.id,
+                relationshipToParent: "subagent",
+              },
+            });
+            fixture.setDeletedThreads([owner]);
+            fixture.setThreads([subagent]);
+          } else if (scenario === "live-owner-with-deleted-no-delete-rule") {
+            const live = shell({
+              branch: "feature",
+              worktreePath: fixture.worktree,
+              latestRunCompletedAt: at(-10 * DAY_MS),
+            });
+            const deletedOtherProject = shell({
+              id: ThreadId.make("deleted-other-project"),
+              projectId: ProjectId.make("project-2"),
+              branch: "feature",
+              worktreePath: fixture.worktree,
+              latestRunCompletedAt: at(-5 * 60 * 1_000),
+              deletedAt: at(-2 * 60 * 1_000),
+              lineage: {
+                rootThreadId: live.id,
+                parentThreadId: live.id,
+                relationshipToParent: "subagent",
+              },
+            });
+            fixture.setDeletedThreads([deletedOtherProject]);
+            fixture.setThreads([live]);
+          } else {
+            const owner = shell({
+              branch: "feature",
+              worktreePath: fixture.worktree,
+              latestRunCompletedAt: at(-10 * DAY_MS),
+              deletedAt: at(-5 * DAY_MS),
+            });
+            const otherDeleted = shell({
+              id: ThreadId.make("deleted-second"),
+              projectId: ProjectId.make("project-2"),
+              branch: "feature",
+              worktreePath: fixture.worktree,
+              latestRunCompletedAt: at(-5 * DAY_MS),
+              settledAt: at(-2 * 60 * 1_000),
+              updatedAt: at(-2 * 60 * 1_000),
+              deletedAt: at(-60 * 1_000),
+              lineage: {
+                rootThreadId: owner.id,
+                parentThreadId: owner.id,
+                relationshipToParent: "subagent",
+              },
+            });
+            const surviving = shell({
+              id: ThreadId.make("child"),
+              branch: "feature",
+              worktreePath: fixture.worktree,
+              status: "completed",
+              latestRunCompletedAt: at(-10 * DAY_MS),
+              lineage: {
+                rootThreadId: owner.id,
+                parentThreadId: owner.id,
+                relationshipToParent: "subagent",
+              },
+            });
+            fixture.setDeletedThreads([owner, otherDeleted]);
+            fixture.setThreads([surviving]);
+          }
+
+          const kept = yield* fixture.service.runNow;
+          expect(kept.entries[0]).toMatchObject({
+            outcome: "kept",
+            reason: expectedReason,
+          });
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+
+          yield* TestClock.adjust("48 hours");
+          const removed = yield* fixture.service.runNow;
+          expect(removed.entries[0]).toMatchObject({ outcome: "removed" });
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+        }),
+      ),
+  );
+
+  const insertCleanupProject = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    repo: string,
+  ) {
+    const created = DateTime.formatIso(at(-30 * DAY_MS));
+    yield* sql`INSERT INTO projection_projects ${sql.insert({
+      project_id: "project-1",
+      title: "Cleanup",
+      workspace_root: repo,
+      scripts_json: "[]",
+      created_at: created,
+      updated_at: created,
+      deleted_at: null,
+    })}`;
+  });
+
+  const insertCleanupThread = Effect.fnUntraced(function* (
+    sql: SqlClient.SqlClient,
+    thread: OrchestrationV2ThreadShell,
+  ) {
+    yield* sql`INSERT INTO orchestration_v2_projection_threads ${sql.insert({
+      thread_id: thread.id,
+      project_id: thread.projectId,
+      title: thread.title,
+      default_provider: "codex",
+      runtime_mode: thread.runtimeMode,
+      interaction_mode: thread.interactionMode,
+      created_at: DateTime.formatIso(thread.createdAt),
+      updated_at: DateTime.formatIso(thread.updatedAt),
+      archived_at: null,
+      deleted_at: thread.deletedAt === null ? null : DateTime.formatIso(thread.deletedAt),
+      payload_json: JSON.stringify(thread),
+    })}`;
+  });
+
+  it.effect.each(["live", "deleted"] as const)(
+    "keeps activity from an older run in SQLite (%s)",
+    (state) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const sql = yield* SqlClient.SqlClient;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const fixture = yield* cleanupFixture(
+            {
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnDelete: true,
+              worktreeUnchanged: true,
+            },
+            sql,
+            projections,
+          );
+          yield* insertCleanupProject(sql, fixture.repo);
+          const owner = makeThread("owner", "feature", fixture.worktree, {
+            settledAt: at(-10 * DAY_MS),
+            settledOverride: "settled",
+            deletedAt: state === "deleted" ? at(-DAY_MS) : null,
+          });
+          yield* insertCleanupThread(sql, owner);
+          if (state === "deleted") {
+            yield* insertCleanupThread(
+              sql,
+              makeThread("child", "feature", fixture.worktree, {
+                lineage: {
+                  rootThreadId: owner.id,
+                  parentThreadId: owner.id,
+                  relationshipToParent: "subagent",
+                },
+              }),
+            );
+          }
+          const earlier = DateTime.formatIso(at(-49 * 60 * 60 * 1_000));
+          const later = DateTime.formatIso(at(-47 * 60 * 60 * 1_000));
+          for (const [ordinal, completedAt] of [
+            [1, later],
+            [2, earlier],
+          ] as const) {
+            yield* sql`INSERT INTO orchestration_v2_projection_runs ${sql.insert({
+              run_id: `run-${ordinal}`,
+              thread_id: owner.id,
+              ordinal,
+              provider: "codex",
+              provider_thread_id: null,
+              status: ordinal === 1 ? "completed" : "cancelled",
+              requested_at: earlier,
+              completed_at: completedAt,
+              payload_json: JSON.stringify({
+                startedAt: ordinal === 1 || state === "live" ? earlier : null,
+              }),
+            })}`;
+          }
+
+          const kept = yield* fixture.service.runNow;
+          expect(kept.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
+            outcome: "kept",
+            reason: "Active within the last 48 hours",
+          });
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+          yield* TestClock.adjust("1 hour");
+          expect(
+            (yield* fixture.service.runNow).entries.find(
+              (entry) => entry.path === fixture.worktree,
+            ),
+          ).toMatchObject({ outcome: "removed" });
+        }).pipe(Effect.provide(sqliteProjectionLayer)),
+      ),
+  );
+
+  it.effect.each(["retargeted binding", "late run activity"] as const)(
+    "rechecks SQLite under the lease after measurement (%s)",
+    (change) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const sql = yield* SqlClient.SqlClient;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const fixture = yield* pausedMeasurementFixture(
+            {
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeAfterDays: 8,
+            },
+            sql,
+            projections,
+          );
+          yield* insertCleanupProject(sql, fixture.repo);
+          const alias = `${fixture.config.stateDir}/alias`;
+          const retargeted = change === "retargeted binding";
+          yield* fixture.fs.symlink(retargeted ? fixture.repo : fixture.worktree, alias);
+          const owner = makeThread("owner", "feature", fixture.worktree);
+          const recent = makeThread(
+            "recent",
+            "main",
+            alias,
+            retargeted ? { createdAt: at(-DAY_MS) } : { deletedAt: at(-DAY_MS) },
+          );
+          yield* insertCleanupThread(sql, owner);
+          yield* insertCleanupThread(sql, recent);
+
+          const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
+          yield* Deferred.await(fixture.measuring);
+          if (retargeted) {
+            yield* fixture.fs.remove(alias);
+            yield* fixture.fs.symlink(fixture.worktree, alias);
+            const tombstone = { ...recent, deletedAt: at(0) };
+            yield* sql`UPDATE orchestration_v2_projection_threads
+            SET deleted_at = ${DateTime.formatIso(at(0))}, payload_json = ${JSON.stringify(tombstone)}
+            WHERE thread_id = ${recent.id}`;
+          } else {
+            const now = DateTime.formatIso(at(0));
+            yield* sql`INSERT INTO orchestration_v2_projection_runs ${sql.insert({
+              run_id: "late-run",
+              thread_id: recent.id,
+              ordinal: 1,
+              provider: "codex",
+              provider_thread_id: null,
+              status: "completed",
+              requested_at: now,
+              completed_at: now,
+              payload_json: JSON.stringify({ startedAt: now }),
+            })}`;
+          }
+          yield* Deferred.succeed(fixture.resume, undefined);
+
+          const report = yield* Fiber.join(run);
+          expect(report.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
+            outcome: "kept",
+            reason: "Active within the last 48 hours",
+          });
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+        }).pipe(Effect.provide(sqliteProjectionLayer)),
+      ),
+  );
+
+  it.effect.each(["missing checkout", "handled checkout", "shared task folder"] as const)(
+    "counts only remaining candidates after a time stop (%s)",
+    (scenario) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const sql = yield* SqlClient.SqlClient;
+          const fixture = yield* cleanupFixture(
+            {
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnDelete: true,
+            },
+            sql,
+          );
+          yield* insertCleanupProject(sql, fixture.repo);
+          const first = yield* addWorktree(fixture, "a-first");
+          const remaining = yield* addWorktree(fixture, "z-remaining");
+          const deleted = at(-DAY_MS);
+          yield* insertCleanupThread(
+            sql,
+            makeThread("a-first", "a-first", first, { deletedAt: deleted }),
+          );
+          if (scenario === "shared task folder") {
+            const root = `${fixture.config.worktreesDir}/z-task`;
+            yield* fixture.fs.makeDirectory(root);
+            const left = `${root}/left`;
+            const right = `${root}/right`;
+            yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "left", left]);
+            yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "right", right]);
+            yield* sql`INSERT INTO task_folders ${sql.insert({
+              root,
+              real_root: root,
+              project_id: "project-1",
+              project_root: fixture.repo,
+              anchor: "test",
+              project_path: left,
+              project_is_worktree: 1,
+              created_at: DateTime.formatIso(deleted),
+            })}`;
+            yield* insertCleanupThread(
+              sql,
+              makeThread("left", "left", left, { deletedAt: deleted }),
+            );
+            yield* insertCleanupThread(
+              sql,
+              makeThread("right", "right", right, { deletedAt: deleted }),
+            );
+          } else {
+            const [branch, target] =
+              scenario === "missing checkout"
+                ? ["missing", `${fixture.config.worktreesDir}/missing`]
+                : ["a-first", first];
+            yield* insertCleanupThread(
+              sql,
+              makeThread("duplicate-or-missing", branch, target, { deletedAt: deleted }),
+            );
+            yield* insertCleanupThread(
+              sql,
+              makeThread("remaining", "z-remaining", remaining, { deletedAt: deleted }),
+            );
+          }
+          fixture.setThreads([]);
+          let gitAtStop = 0;
+          fixture.setOnGitExecute((input) =>
+            input.operation !== "StorageCleanup.cleanupGit"
+              ? Effect.void
+              : Effect.gen(function* () {
+                  gitAtStop = fixture.gitInspections();
+                  yield* TestClock.adjust("5 minutes");
+                }),
+          );
+
+          const report = yield* fixture.service.runNow;
+          expect(yield* fixture.fs.exists(first)).toBe(false);
+          expect(report.deferred).toEqual({
+            count: 1,
+            reasons: [{ reason: "time-budget", count: 1 }],
+          });
+          expect(fixture.gitInspections()).toBe(gitAtStop);
+        }).pipe(Effect.provide(Sqlite.layerMemory)),
+      ),
+  );
 
   it.effect.each(["candidate-cap", "time-budget", "memory-pressure"] as const)(
     "counts two deleted threads sharing a checkout once after a %s stop",
