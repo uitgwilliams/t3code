@@ -464,4 +464,64 @@ describe("parseCiSnapshot", () => {
     expect(byHost["h-unknown"]).toMatchObject({ status: "no_reason", coverage: "unknown" });
     expect(snap.droppedRows).toBe(1);
   });
+
+  it("marks non-empty slot_holds with all invalid rows as malformed while keeping dropped count", () => {
+    const snap = parseOk({
+      version: 3,
+      updated_at: 1000,
+      pools: {
+        bair: [
+          {
+            host: "h-all-invalid",
+            slot_holds: { version: 1, updated_at: 1000, holds: [{ bad: 1 }, "nope"] },
+          },
+          {
+            host: "h-empty",
+            slot_holds: { version: 1, updated_at: 1000, holds: [] },
+          },
+          {
+            host: "h-mixed",
+            slot_holds: { version: 1, updated_at: 1000, holds: [{ code: "cooldown" }, { bad: 1 }] },
+          },
+        ],
+      },
+    });
+    const byHost = Object.fromEntries(snap.pools!.bair!.items.map((h) => [h.host, h.slotHolds]));
+    expect(byHost["h-all-invalid"]).toMatchObject({
+      status: "malformed",
+      coverage: null,
+      holds: { items: [], total: 0 },
+    });
+    expect(byHost["h-empty"]).toMatchObject({ status: "no_reason" });
+    expect(byHost["h-mixed"]).toMatchObject({ status: "reported", holds: { total: 1 } });
+    expect(snap.droppedRows).toBe(3);
+  });
+
+  it("counts invalid, over-cap, and wrong-typed repos across row, overflow, and installed_config", () => {
+    const overCap = Array.from({ length: 131 }, (_, i) => `org-a/repo-${i}`);
+    const snap = parseOk({
+      version: 3,
+      updated_at: 1000,
+      pools: {
+        bair: [
+          {
+            host: "h-repos",
+            repos: [...overCap, "not-a-repo"],
+            overflow_repos: "wrong-type",
+            installed_config: {
+              repos: ["org-a/ok", "../bad"],
+              overflow_repos: 123,
+            },
+          },
+        ],
+      },
+    });
+    const host = snap.pools!.bair!.items[0]!;
+    expect(host.repos).toHaveLength(128);
+    expect(host.overflowRepos).toBeNull();
+    expect(host.installedConfig?.repos).toEqual(["org-a/ok"]);
+    expect(host.installedConfig?.overflowRepos).toBeNull();
+    // repos: 3 over-cap + 1 invalid = 4; overflow_repos: 1; installed_config.repos: 1 invalid; installed_config.overflow_repos: 1 => 7
+    expect(snap.droppedRows).toBe(7);
+  });
 });

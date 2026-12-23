@@ -49,13 +49,20 @@ const pr = (v: unknown): number | null => {
   const d = digits(v);
   return d !== null && d.length <= 10 && Number.isSafeInteger(Number(d)) ? Number(d) : null;
 };
-const repos = (v: unknown): ReadonlyArray<string> | null =>
-  Array.isArray(v)
-    ? v
-        .map(repo)
-        .filter((r): r is string => r !== null)
-        .slice(0, CAP.repos)
-    : null;
+const repos = (v: unknown, drop: () => void): ReadonlyArray<string> | null => {
+  if (v === undefined || v === null) return null;
+  if (!Array.isArray(v)) {
+    drop();
+    return null;
+  }
+  const out: string[] = [];
+  for (const item of v) {
+    const r = repo(item);
+    if (r === null || out.length >= CAP.repos) drop();
+    else out.push(r);
+  }
+  return out;
+};
 const pickLimit = (a: number | null, b: number | null): MonitorsCiSourcedNumber | null =>
   a !== null
     ? { value: a, source: "limits" }
@@ -186,6 +193,7 @@ function parseSlotHolds(
     },
     drop,
   )!;
+  if (raw.holds.length > 0 && holds.total === 0) return slotHoldsOf("malformed");
   return slotHoldsOf(holds.total > 0 ? "reported" : "no_reason", {
     coverage,
     scope,
@@ -210,8 +218,8 @@ const parseBairHost = (r: unknown, drop: () => void): MonitorsCiBairHost | null 
   const ic = isRec(r.installed_config)
     ? {
         ...commonLimits(r.installed_config),
-        repos: repos(r.installed_config.repos),
-        overflowRepos: repos(r.installed_config.overflow_repos),
+        repos: repos(r.installed_config.repos, drop),
+        overflowRepos: repos(r.installed_config.overflow_repos, drop),
       }
     : null;
   const lm = isRec(r.limits)
@@ -229,8 +237,8 @@ const parseBairHost = (r: unknown, drop: () => void): MonitorsCiBairHost | null 
     measuredAtMs: epochMs(r.measured_at),
     lastSuccessfulPollAtMs: epochMs(r.last_successful_poll),
     holdReason: txt(r.hold_reason, 240),
-    repos: repos(r.repos),
-    overflowRepos: repos(r.overflow_repos),
+    repos: repos(r.repos, drop),
+    overflowRepos: repos(r.overflow_repos, drop),
     overflowMode: txt(r.overflow_mode, 40),
     overflowActiveJobs: int(r.overflow_active_jobs),
     installedConfig: ic,
