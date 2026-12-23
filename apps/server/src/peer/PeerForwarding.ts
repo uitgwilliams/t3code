@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import type * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import type * as Tool from "effect/ai/Tool";
 
@@ -56,6 +57,7 @@ export class PeerForwarding extends Context.Service<
       tool: T,
       environmentId: EnvironmentId,
       params: Tool.Parameters<T>,
+      delegatedLaunch?: Ref.Ref<boolean>,
     ) => Effect.Effect<Tool.Success<T>, OrchestratorMcpFailure>;
     /** `t3_thread_read` there. */
     readonly readThread: (
@@ -138,9 +140,9 @@ const make = Effect.gen(function* () {
    * key is scoped to its caller before it leaves: two agents here reusing a
    * key never collide there, and one agent retrying gets its first result.
    */
-  const scopedRequestId = (namespace: string, clientRequestId: string) =>
+  const scopedRequestId = (namespace: string, clientRequestId: string, prefix = "fwd:") =>
     crypto.digest(Digest.sha256, new TextEncoder().encode(`${namespace}\n${clientRequestId}`)).pipe(
-      Effect.map((digest) => `fwd:${Hex.encode(digest)}`),
+      Effect.map((digest) => `${prefix}${Hex.encode(digest)}`),
       Effect.orDie,
     );
 
@@ -175,6 +177,7 @@ const make = Effect.gen(function* () {
     environmentId: EnvironmentId,
     params: unknown,
     questionCursor?: string,
+    delegatedLaunch?: Ref.Ref<boolean>,
   ) {
     const { caller, limits } = yield* forwardingCaller(scope);
     const encoded = (yield* Schema.encodeUnknownEffect(parameters as Schema.Encoder<unknown>)(
@@ -198,6 +201,25 @@ const make = Effect.gen(function* () {
             threadId: caller.id,
             title: caller.title,
           };
+    const delegatedChildThreadId =
+      toolName === "t3_pending_request" &&
+      args.action === "respond" &&
+      caller !== undefined &&
+      typeof args.threadId === "string"
+        ? yield* threads.getThreadRecords(caller.id, ["subagents"]).pipe(
+            Effect.map(
+              ({ subagents }) =>
+                subagents.find(
+                  (task) =>
+                    task.origin === "app_owned" &&
+                    task.remoteChild?.delegatedLaunch === true &&
+                    task.remoteChild.environmentId === environmentId &&
+                    task.remoteChild.threadId === args.threadId,
+                )?.remoteChild?.threadId,
+            ),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
     const call = (arguments_: Record<string, unknown>) =>
       peers.call({
         environmentId,
@@ -206,6 +228,8 @@ const make = Effect.gen(function* () {
         arguments: arguments_,
         limits,
         ...(sender === undefined ? {} : { sender }),
+        ...(delegatedChildThreadId === undefined ? {} : { delegatedChildThreadId }),
+        delegatedLaunch,
         success: success as Schema.Decoder<A>,
       });
     if (
@@ -249,7 +273,11 @@ const make = Effect.gen(function* () {
       args.logicalRequestId = yield* scopedRequestId(logicalScope, args.logicalRequestId);
     }
     if (typeof args.clientRequestId === "string") {
-      args.clientRequestId = yield* scopedRequestId(scope.requestNamespace, args.clientRequestId);
+      args.clientRequestId = yield* scopedRequestId(
+        scope.requestNamespace,
+        args.clientRequestId,
+        delegatedLaunch === undefined ? "fwd:" : "fwd:delegate:",
+      );
     }
     return yield* call(args);
   });
@@ -314,7 +342,13 @@ const make = Effect.gen(function* () {
       : undefined;
   };
 
-  const call: PeerForwarding["Service"]["call"] = (scope, tool, environmentId, params) => {
+  const call: PeerForwarding["Service"]["call"] = (
+    scope,
+    tool,
+    environmentId,
+    params,
+    delegatedLaunch,
+  ) => {
     const forwardTool = (
       args: unknown,
     ): Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure> => {
@@ -326,6 +360,8 @@ const make = Effect.gen(function* () {
           tool.successSchema,
           environmentId,
           input,
+          undefined,
+          delegatedLaunch,
         );
       const { detail, ...legacyArgs } = args as { readonly detail?: unknown };
       return detail === "full"

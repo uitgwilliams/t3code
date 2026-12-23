@@ -32,6 +32,8 @@ import {
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
+import * as Digest from "effect/crypto/Digest";
+import * as Hex from "effect/encoding/Hex";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -76,6 +78,7 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
@@ -116,7 +119,7 @@ interface BoxThread {
   readonly beforeTail: Ref.Ref<Effect.Effect<void>>;
   readonly launched: Ref.Ref<ThreadId | null>;
   /** The link session that launched it, as the box stamps it. */
-  readonly linkOrigin: Ref.Ref<{ readonly sessionId: string; readonly label: string } | null>;
+  readonly linkOrigin: Ref.Ref<NonNullable<ThreadLaunch.ThreadLaunchInput["linkOrigin"]> | null>;
   /** The parent the launch names, so the thread there can link back to it. */
   readonly delegatedFrom: Ref.Ref<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>;
   /** The model and modes it was launched with. */
@@ -174,7 +177,7 @@ const makeBoxThread = Effect.gen(function* () {
     holdRefill: yield* Ref.make(false),
     beforeTail: yield* Ref.make<Effect.Effect<void>>(Effect.void),
     launched: yield* Ref.make<ThreadId | null>(null),
-    linkOrigin: yield* Ref.make<{ readonly sessionId: string; readonly label: string } | null>(
+    linkOrigin: yield* Ref.make<NonNullable<ThreadLaunch.ThreadLaunchInput["linkOrigin"]> | null>(
       null,
     ),
     delegatedFrom: yield* Ref.make<ThreadLaunch.ThreadLaunchInput["delegatedFrom"] | null>(null),
@@ -909,7 +912,25 @@ const makeLaptop = (
         remoteUrl: "git@github.com:acme/app.git",
       },
     };
-    const layerHere = McpHttpServer.layerOrchestratorToolkit.pipe(
+    const laptopCodex: ServerProvider = {
+      instanceId,
+      driver,
+      enabled: true,
+      installed: true,
+      version: "test",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-09-13T00:00:00.000Z",
+      models: [{ slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+    };
+    const layerHere = Layer.mergeAll(
+      McpHttpServer.layerOrchestratorToolkit,
+      McpHttpServer.layerProjectRegistration,
+      McpHttpServer.layerThreadToolkit,
+    ).pipe(
+      Layer.provide(DocumentText.layer),
       Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
       Layer.provide(layerDatabase),
       Layer.provideMerge(
@@ -953,6 +974,8 @@ const makeLaptop = (
           ),
         ),
       ),
+      Layer.provide(ProviderRegistryMock.layer([laptopCodex])),
+      Layer.provide(ProviderAdapterRegistry.layerFromAdapters([adapter])),
       Layer.provide(McpToolkitSupport.layerMcpToolkitSupport),
       Layer.provide(FetchHttpClient.layer),
       Layer.provide(Layer.succeedContext(linking)),
@@ -970,6 +993,7 @@ const makeLaptop = (
     const server = Context.get(here, McpServer.McpServer);
     return {
       links: Context.get(linking, PeerLinks.PeerLinks),
+      peers: Context.get(linking, PeerMcpClient.PeerMcpClient),
       orchestrator: Context.get(here, Orchestrator.OrchestratorV2),
       remote: Context.get(here, RemoteDelegation.RemoteDelegation),
       threads: Context.get(here, ThreadManagement.ThreadManagementService),
@@ -2357,7 +2381,7 @@ const followUpsBehindEachOther = Effect.fnUntraced(function* (
 });
 
 it.effect(
-  "P1-3: a linked question wakes its parent to ask the user and an answer withdraws the wake",
+  "P2-3: a marked follow-up wakes its parent with answer guidance and withdraws the wake",
   () =>
     Effect.scoped(
       Effect.gen(function* () {
@@ -2403,8 +2427,11 @@ it.effect(
         );
         expect(wake.text).toContain(box.environmentId);
         expect(wake.text).toContain(remoteThreadId);
-        expect(wake.text).toContain("Ask the user to answer it in G3 Code.");
-        expect(wake.text).not.toContain("action respond");
+        expect(wake.text).toContain("action respond");
+        const followUp = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+          (task) => task.id === started,
+        );
+        expect(followUp?.remoteChild?.delegatedLaunch).toBe(true);
         expect(wake.notification?.sourceRunId).toBe(parentRunId);
         expect(wake.notification?.source).toMatchObject({
           kind: "delegated_task",
@@ -2789,6 +2816,33 @@ it.effect("a local task runs in this thread's project", () =>
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
+const installLaunchedChild = Effect.fnUntraced(function* (
+  thread: BoxThread,
+  boxState: Effect.Success<typeof makeBoxState>,
+  threadId: ThreadId,
+) {
+  const launchedWith = (yield* Ref.get(thread.launchedWith))!;
+  const linkOrigin = (yield* Ref.get(thread.linkOrigin))!;
+  const delegatedFrom = (yield* Ref.get(thread.delegatedFrom))!;
+  yield* boxState.orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make(`command:box:create:${threadId}`),
+    threadId,
+    projectId: boxProject,
+    title: "Child on the box",
+    modelSelection: launchedWith.modelSelection!,
+    runtimeMode: launchedWith.runtimeMode!,
+    interactionMode: launchedWith.interactionMode!,
+    branch: null,
+    worktreePath: null,
+    linkOrigin,
+    delegatedFrom,
+    createdBy: "agent",
+    creationSource: "mcp",
+  });
+  yield* Ref.set(thread.real, boxState.threads);
+});
+
 const makeBoxForFollowUps = Effect.gen(function* () {
   const thread = yield* makeBoxThread;
   const box_ = yield* makeBoxState;
@@ -2807,28 +2861,8 @@ const makeBoxForFollowUps = Effect.gen(function* () {
   yield* Deferred.succeed(thread.finished, undefined);
   expect(yield* taskResult(a, delegated.taskId)).toMatchObject({ status: "completed" });
 
-  // The box's real orchestration takes over the thread, created as the launch recorded it.
   const remoteId = delegated.remoteChild.threadId;
-  const launchedWith = (yield* Ref.get(thread.launchedWith))!;
-  const linkOrigin = (yield* Ref.get(thread.linkOrigin))!;
-  const delegatedFrom = (yield* Ref.get(thread.delegatedFrom))!;
-  yield* box_.orchestrator.dispatch({
-    type: "thread.create",
-    commandId: CommandId.make("command:box:create-task-thread"),
-    threadId: remoteId,
-    projectId: boxProject,
-    title: "Run the full suite on the box.",
-    modelSelection: launchedWith.modelSelection!,
-    runtimeMode: launchedWith.runtimeMode!,
-    interactionMode: launchedWith.interactionMode!,
-    branch: null,
-    worktreePath: null,
-    linkOrigin: linkOrigin as never,
-    delegatedFrom: delegatedFrom!,
-    createdBy: "agent",
-    creationSource: "mcp",
-  });
-  yield* Ref.set(thread.real, box_.threads);
+  yield* installLaunchedChild(thread, box_, remoteId);
   return { a, box_, remoteId, thread };
 });
 
@@ -3387,4 +3421,247 @@ it.effect.each(linkedWatchScenarios)(
         }
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+const linkedLaunchInput = {
+  projectId: boxProject,
+  modelSelection,
+  title: "Ordinary linked launch",
+  message: "Run a separate check.",
+  delegatedFrom: {
+    environmentId: laptop.environmentId,
+    threadId: parentThreadId,
+    title: "Laptop parent",
+  },
+};
+
+const seedRemoteCard = Effect.fnUntraced(function* (
+  receiver: Effect.Success<typeof makeBoxState>,
+  threadId: ThreadId,
+  key: string,
+) {
+  const now = yield* DateTime.now;
+  const requestId = RuntimeRequestId.make(`question:${key}`);
+  const nodeId = NodeId.make(`node:${key}`);
+  const event = { threadId, occurredAt: now };
+  yield* receiver.sink.write({
+    events: [
+      {
+        ...event,
+        id: EventId.make(`request:${key}`),
+        type: "runtime-request.updated",
+        payload: {
+          id: requestId,
+          nodeId,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      },
+      {
+        ...event,
+        id: EventId.make(`item:${key}`),
+        type: "turn-item.updated",
+        payload: {
+          id: TurnItemId.make(`item:${key}`),
+          threadId,
+          runId: null,
+          nodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "waiting",
+          title: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+          type: "user_input_request",
+          requestId,
+          questions: [
+            {
+              id: "choice",
+              header: "Choice",
+              question: "Pick one?",
+              options: [],
+              multiSelect: false,
+            },
+          ],
+        },
+      },
+    ],
+  });
+  return requestId;
+});
+
+const answerAtBox = (
+  a: Effect.Success<ReturnType<typeof makeLaptop>>,
+  threadId: ThreadId,
+  requestId: RuntimeRequestId,
+) =>
+  a.call("t3_pending_request", {
+    environmentId: box.environmentId,
+    action: "respond",
+    threadId,
+    requestId,
+    answers: { choice: "Alpha" },
+  });
+
+it.effect("P2-1: legacy task receipt replays without granting card access", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const { a, thread } = yield* setupDelegation();
+      const ordinary = yield* a.call("t3_thread_launch", {
+        ...linkedLaunchInput,
+        environmentId: box.environmentId,
+        clientRequestId: `delegate:${parentThreadId}:suite-on-box`,
+      });
+      expect(ordinary.isError, JSON.stringify(ordinary.content)).toBe(false);
+      const threadId = (ordinary.structuredContent as { threadId: ThreadId }).threadId;
+      const recorded = yield* a.threads.dispatch({
+        type: "delegated_task.remote.request",
+        commandId: CommandId.make(
+          `command:mcp:${encodeURIComponent(parentScope.requestNamespace)}:remote-delegate:suite-on-box`,
+        ),
+        parentThreadId,
+        parentRunId,
+        parentNodeId: parentRootNode,
+        task: "Run the full suite on the box.",
+        driver: ProviderDriverKind.make("remote"),
+        modelSelection,
+        remoteChild: { environmentId: box.environmentId, threadId, label: "Box", runId: boxRunId },
+        completionWake: "always",
+      });
+      const oldTask = recorded.storedEvents.find(({ event }) => event.type === "subagent.updated");
+      const boxState = yield* makeBoxState;
+      yield* installLaunchedChild(thread, boxState, threadId);
+      const requestId = yield* seedRemoteCard(boxState, threadId, "legacy");
+      const denied = yield* answerAtBox(a, threadId, requestId);
+      expect(denied.isError).toBe(true);
+      expect(JSON.stringify(denied.content)).toContain("still open");
+
+      const retry = yield* delegateToBox(a);
+      expect(retry.taskId).toBe(
+        oldTask?.event.type === "subagent.updated" && oldTask.event.payload.id,
+      );
+      expect(retry.remoteChild.threadId).toBe(threadId);
+      expect(
+        (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.remoteChild,
+      ).not.toHaveProperty("delegatedLaunch");
+
+      yield* a.threads.dispatch({
+        type: "delegated_task.remote.complete",
+        commandId: CommandId.make("legacy:complete"),
+        parentThreadId,
+        taskId: retry.taskId,
+        status: "completed",
+        result: "Done",
+      });
+      const sent = yield* a.call("t3_thread_send", {
+        environmentId: box.environmentId,
+        threadId,
+        mode: "queue",
+        message: "Follow up on the old task.",
+      });
+      expect(sent.isError, JSON.stringify(sent.content)).toBe(false);
+      const followUpId = (sent.structuredContent as { taskId: NodeId }).taskId;
+      expect(followUpId).toBeDefined();
+      const followUp = (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents.find(
+        (task) => task.id === followUpId,
+      );
+      expect(followUp?.remoteChild).not.toHaveProperty("delegatedLaunch");
+      expect((yield* answerAtBox(a, threadId, requestId)).isError).toBe(true);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect.each(["full-access", "auto"] as const)(
+  "P2-2/P2-5: reserved launch excludes ordinary receipts and grants the parent over %s",
+  (access) =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const thread = yield* makeBoxThread;
+        const b = yield* serveBox(thread);
+        const database = yield* SqlitePersistence.layerMemory.pipe(Layer.build);
+        const offers = yield* SubscriptionRef.make<
+          ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>
+        >([]);
+        const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+        const boxState = yield* makeBoxState;
+        const { childId, requestId, taskId } = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const a = yield* makeLaptop(database, offers, linking);
+            yield* linkTo(a.links, b, access);
+            yield* seedParent(a);
+            const oldKey = `delegate:${parentThreadId}:suite-on-box`;
+            const ordinary = yield* a.call("t3_thread_launch", {
+              ...linkedLaunchInput,
+              environmentId: box.environmentId,
+              clientRequestId: oldKey,
+            });
+            expect(ordinary.isError, JSON.stringify(ordinary.content)).toBe(false);
+            const ordinaryId = (ordinary.structuredContent as { threadId: ThreadId }).threadId;
+            yield* installLaunchedChild(thread, boxState, ordinaryId);
+            const forgedCard = yield* seedRemoteCard(boxState, ordinaryId, "ordinary");
+
+            // A direct ordinary launch can also supply a literal raw key on the peer.
+            const digest = yield* Digest.Digest;
+            const raw = yield* digest.digest(
+              Digest.sha256,
+              new TextEncoder().encode(`${parentScope.requestNamespace}\n${oldKey}`),
+            );
+            const direct = yield* a.peers.call({
+              environmentId: box.environmentId,
+              tool: "t3_thread_launch",
+              arguments: {
+                ...linkedLaunchInput,
+                clientRequestId: `fwd:delegate:${Hex.encode(raw)}`,
+              },
+              limits: { runtimeMode: "full-access", interactionMode: "default" },
+              success: ProjectToolkit.tools.t3_thread_launch.successSchema,
+            });
+            yield* installLaunchedChild(thread, boxState, direct.threadId);
+
+            const delegated = yield* delegateToBox(a);
+            const childId = delegated.remoteChild.threadId;
+            expect(childId).not.toBe(ordinaryId);
+            expect(childId).not.toBe(direct.threadId);
+            expect(
+              (yield* a.orchestrator.getThreadProjection(parentThreadId)).subagents[0]?.remoteChild
+                ?.delegatedLaunch,
+            ).toBe(true);
+            yield* installLaunchedChild(thread, boxState, childId);
+            const requestId = yield* seedRemoteCard(boxState, childId, "delegated");
+            expect((yield* answerAtBox(a, ordinaryId, forgedCard)).isError).toBe(true);
+            expect(
+              (yield* boxState.orchestrator.getThreadProjection(ordinaryId)).runtimeRequests[0]
+                ?.status,
+            ).toBe("pending");
+
+            return { childId, requestId, taskId: delegated.taskId };
+          }),
+        );
+        const after = yield* makeLaptop(database, offers, linking);
+        yield* after.remote.start();
+        const revived = (yield* after.orchestrator.getThreadProjection(
+          parentThreadId,
+        )).subagents.find((task) => task.id === taskId);
+        expect(revived?.remoteChild?.delegatedLaunch).toBe(true);
+        const answer = yield* answerAtBox(after, childId, requestId);
+        expect(answer.isError, JSON.stringify(answer.content)).toBe(false);
+        const { runtimeRequests, messages } =
+          yield* boxState.orchestrator.getThreadProjection(childId);
+        expect(runtimeRequests[0]?.answerProvenance?.responder?.agentOriginated).toBe(true);
+        expect(runtimeRequests[0]?.status).toBe("resolved");
+        expect(messages.find(({ id }) => id === `async-answer:${requestId}`)).toMatchObject({
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(NodeHttpServer.layerTest, NodeCrypto.layer))),
 );

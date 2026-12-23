@@ -2945,6 +2945,20 @@ const make = Effect.gen(function* () {
     if (input.target !== undefined && environmentId !== undefined) {
       yield* requireCapability(requestScope);
       const scope = yield* requireThreadScope(requestScope, "delegate_task");
+      if (logicalKey === undefined && input.clientRequestId !== undefined) {
+        const task = yield* readCommittedDelegation(
+          stableCommandId({
+            scope,
+            requestKey: input.clientRequestId,
+            operation: "remote-delegate",
+          }),
+        );
+        if (task !== undefined) {
+          return yield* input.mode === "wait"
+            ? awaitTask(scope, task.id, task.id, input.timeoutMs)
+            : readTask(scope, task.id, false, true);
+        }
+      }
       // The task's child runs as an ordinary thread there; this thread keeps the task.
       const { taskId } = yield* remoteDelegation.delegate(
         scope,
