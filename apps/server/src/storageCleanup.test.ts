@@ -4984,6 +4984,156 @@ describe("bounded storage cleanup sweeps", () => {
       ),
   );
 
+  describe.each(["live", "deleted"] as const)("leased path checks for a %s owner", (state) => {
+    const deleted = state === "deleted";
+    const deletion = deleted ? at(-3 * DAY_MS) : null;
+    const denied = (target: string) =>
+      Effect.fail(
+        PlatformError.systemError({
+          _tag: "PermissionDenied",
+          module: "FileSystem",
+          method: "realPath",
+          pathOrDescriptor: target,
+        }),
+      );
+
+    it.effect.each([
+      "retargeted then deleted",
+      "unreadable alias",
+      "loop through checkout",
+      "dangling alias",
+      "missing suffix under aliased parent",
+      "unrelated missing path",
+      "unrelated unreadable path",
+    ] as const)("rechecks a %s across two sweeps", (scenario) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fs = yield* FileSystem.FileSystem;
+          let unreadable: string | undefined;
+          const fixture = yield* pausedMeasurementFixture().pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              realPath: (target) => (target === unreadable ? denied(target) : fs.realPath(target)),
+            }),
+          );
+          const outside = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+          const alias = `${outside}/alias`;
+          const target = fixture.worktree;
+          const owner = makeThread("owner", "feature", target, { deletedAt: deletion });
+          let binding = alias;
+          switch (scenario) {
+            case "retargeted then deleted":
+              yield* fs.symlink(outside, alias);
+              break;
+            case "unreadable alias":
+              yield* fs.symlink(target, alias);
+              unreadable = alias;
+              break;
+            case "loop through checkout":
+              yield* fs.makeDirectory(`${target}/dist`);
+              yield* fs.symlink(alias, `${target}/dist/loop`);
+              yield* fs.symlink(`${target}/dist/loop`, alias);
+              break;
+            case "dangling alias":
+              yield* fs.symlink(`${target}/absent`, alias);
+              break;
+            case "missing suffix under aliased parent":
+              yield* fs.symlink(fixture.config.worktreesDir, alias);
+              binding = `${alias}/feature/absent`;
+              break;
+            case "unrelated missing path":
+              break;
+            case "unrelated unreadable path":
+              yield* fs.makeDirectory(alias);
+              unreadable = alias;
+              break;
+          }
+          const other = makeThread(
+            "other",
+            scenario === "retargeted then deleted" ? "feature" : "other",
+            binding,
+            {
+              deletedAt: scenario === "retargeted then deleted" ? null : deletion,
+              latestRunCompletedAt: at(-60_000),
+            },
+          );
+          const setBindings = (member: OrchestrationV2ThreadShell) => {
+            fixture.setThreads([owner, member].filter((thread) => thread.deletedAt === null));
+            fixture.setDeletedThreads(
+              [owner, member].filter((thread) => thread.deletedAt !== null),
+            );
+          };
+          setBindings(other);
+          if (scenario === "retargeted then deleted") {
+            const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
+            yield* Deferred.await(fixture.measuring);
+            yield* fs.remove(alias);
+            yield* fs.symlink(target, alias);
+            setBindings({ ...other, deletedAt: at(0) });
+            yield* Deferred.succeed(fixture.resume, undefined);
+            yield* Fiber.join(run);
+          } else {
+            yield* Deferred.succeed(fixture.resume, undefined);
+            yield* fixture.service.runNow;
+          }
+          const first = yield* fs.exists(target);
+          yield* fixture.service.runNow;
+          const second = yield* fs.exists(target);
+          const keep = !scenario.startsWith("unrelated");
+          expect([first, second]).toEqual([keep, keep]);
+        }),
+      ),
+    );
+
+    it.effect.each(["activity", "session", "thread", "project root"] as const)(
+      "keeps a checkout when a %s appears during measurement and on the next sweep",
+      (change) =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* pausedMeasurementFixture();
+            const owner = makeThread("owner", "feature", fixture.worktree, { deletedAt: deletion });
+            const active = deleted
+              ? makeThread("child", "feature", fixture.worktree, {
+                  lineage: {
+                    rootThreadId: owner.id,
+                    parentThreadId: owner.id,
+                    relationshipToParent: "subagent",
+                  },
+                })
+              : owner;
+            fixture.setThreads(!deleted || change === "activity" ? [active] : []);
+            fixture.setDeletedThreads(deleted ? [owner] : []);
+            const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
+            yield* Deferred.await(fixture.measuring);
+            switch (change) {
+              case "activity":
+                fixture.setThreads([{ ...active, latestRunCompletedAt: at(0) }]);
+                break;
+              case "session":
+                fixture.setOpenSessionCwd(fixture.worktree);
+                break;
+              case "thread":
+                fixture.setThreads([
+                  ...(deleted ? [] : [owner]),
+                  makeThread("other", "other", `${fixture.worktree}/absent`),
+                ]);
+                break;
+              case "project root":
+                fixture.setProjectRoots([fixture.repo, fixture.worktree]);
+                break;
+            }
+            yield* Deferred.succeed(fixture.resume, undefined);
+            yield* Fiber.join(run);
+            expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+            yield* fixture.service.runNow;
+            expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+          }),
+        ),
+    );
+  });
+
   it.effect("keeps a checkout when a live binding to a missing nested directory appears", () =>
     runCleanupTest(
       Effect.gen(function* () {
@@ -5684,14 +5834,15 @@ describe("bounded storage cleanup sweeps", () => {
       return { name, path: folder };
     });
 
-    const nestedTaskFolder = Effect.fnUntraced(function* (
+    const createCleanupTaskFolder = Effect.fnUntraced(function* (
       fixture: Effect.Success<ReturnType<typeof cleanupFixture>>,
+      workspaceRoot: string,
+      trackedFolders: ReadonlyArray<{ readonly name: string; readonly path: string }>,
     ) {
-      const repo = yield* createTrackedRepo(fixture, "nested");
       const context = yield* Layer.build(
         layerTaskFoldersWithGit({
-          workspaceRoot: fixture.repo,
-          trackedFolders: [repo],
+          workspaceRoot,
+          trackedFolders,
           thread: null,
         }).pipe(Layer.provide(NodeCrypto.layer)),
       );
@@ -5704,10 +5855,102 @@ describe("bounded storage cleanup sweeps", () => {
         startFromOrigin: false,
         projectCommands: "permitted",
       });
-      const nested = taskFolder.repositories[0]!.worktreePath;
       fixture.setTaskFolders(taskFolders);
+      return taskFolder;
+    });
+
+    const nestedTaskFolder = Effect.fnUntraced(function* (
+      fixture: Effect.Success<ReturnType<typeof cleanupFixture>>,
+    ) {
+      const repo = yield* createTrackedRepo(fixture, "nested");
+      const taskFolder = yield* createCleanupTaskFolder(fixture, fixture.repo, [repo]);
+      const nested = taskFolder.repositories[0]!.worktreePath;
       return { repo, taskFolder, nested };
     });
+
+    const twoCheckoutTaskFolder = Effect.fnUntraced(function* (
+      fixture: Effect.Success<ReturnType<typeof cleanupFixture>>,
+      missingParent: boolean,
+    ) {
+      const plain = !missingParent;
+      const a = yield* createTrackedRepo(fixture, "a");
+      const b = yield* createTrackedRepo(fixture, missingParent ? "a/dist/b" : "b");
+      const workspace = plain ? `${fixture.repo}/dist` : fixture.repo;
+      const taskFolder = yield* createCleanupTaskFolder(fixture, workspace, [a, b]);
+      const checkoutA = taskFolder.repositories.find((entry) => entry.repositoryPath === a.path)!;
+      const checkoutB = taskFolder.repositories.find((entry) => entry.repositoryPath === b.path)!;
+      if (missingParent) {
+        yield* fixture.command(b.path, ["worktree", "remove", checkoutB.worktreePath]);
+        yield* fixture.command(a.path, ["worktree", "remove", "--force", checkoutA.worktreePath]);
+      }
+      return {
+        repo: plain ? a : b,
+        taskFolder,
+        nested: plain ? checkoutA.worktreePath : checkoutB.worktreePath,
+      };
+    });
+
+    describe.each(["live", "deleted"] as const)(
+      "task folder path checks for a %s owner",
+      (state) => {
+        it.effect.each([
+          "nested checkout removed during sweep",
+          "plain project with a dirty sibling",
+          "checkout with a missing parent",
+          "symlinked worktrees folder",
+          "nested checkout missing before sweep",
+        ] as const)("cleans up a %s across two sweeps", (scenario) =>
+          runCleanupTest(
+            Effect.gen(function* () {
+              yield* TestClock.setTime(NOW_MS);
+              const fixture = yield* cleanupFixture();
+              if (scenario === "symlinked worktrees folder") {
+                const worktrees = fixture.config.worktreesDir;
+                yield* fixture.fs.rename(worktrees, `${worktrees}-real`);
+                yield* fixture.fs.symlink(`${worktrees}-real`, worktrees);
+              }
+              const plain = scenario === "plain project with a dirty sibling";
+              const missingParent = scenario === "checkout with a missing parent";
+              const { repo, taskFolder, nested } =
+                plain || missingParent
+                  ? yield* twoCheckoutTaskFolder(fixture, missingParent)
+                  : yield* nestedTaskFolder(fixture);
+              const deletion = state === "deleted" ? at(-3 * DAY_MS) : null;
+              const thread = makeThread("nested", "task", nested, { deletedAt: deletion });
+              fixture.setThreads(deletion === null ? [thread] : []);
+              fixture.setDeletedThreads(deletion === null ? [] : [thread]);
+              if (scenario === "nested checkout missing before sweep") {
+                yield* fixture.command(repo.path, ["worktree", "remove", nested]);
+              }
+              const sibling = plain
+                ? taskFolder.repositories.find((entry) => entry.worktreePath !== nested)!
+                    .worktreePath
+                : null;
+              if (sibling !== null) {
+                yield* fixture.fs.writeFileString(`${sibling}/tracked.txt`, "dirty\n");
+              }
+
+              const first = yield* fixture.service.runNow;
+              expect(yield* fixture.fs.exists(nested)).toBe(false);
+              expect(yield* fixture.fs.exists(taskFolder.projectPath)).toBe(plain);
+              if (scenario === "nested checkout removed during sweep") {
+                expect(
+                  first.entries
+                    .filter((entry) => entry.outcome === "removed")
+                    .map((entry) => entry.path),
+                ).toEqual([nested, taskFolder.projectPath]);
+              }
+              if (sibling !== null) {
+                expect(yield* fixture.fs.readFileString(`${sibling}/tracked.txt`)).toBe("dirty\n");
+                yield* fixture.command(sibling, ["restore", "tracked.txt"]);
+              }
+              yield* fixture.service.runNow;
+              expect(yield* fixture.fs.exists(taskFolder.root)).toBe(false);
+            }),
+          ),
+        );
+      },
+    );
 
     it.effect.each(["live", "deleted"] as const)(
       "rechecks the project after removing the only thread's nested checkout (%s)",
