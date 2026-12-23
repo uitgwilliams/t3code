@@ -56,6 +56,7 @@ export class PeerForwarding extends Context.Service<
       tool: T,
       environmentId: EnvironmentId,
       params: Tool.Parameters<T>,
+      options?: { readonly delegatedLaunch?: boolean },
     ) => Effect.Effect<Tool.Success<T>, OrchestratorMcpFailure>;
     /** `t3_thread_read` there. */
     readonly readThread: (
@@ -138,9 +139,9 @@ const make = Effect.gen(function* () {
    * key is scoped to its caller before it leaves: two agents here reusing a
    * key never collide there, and one agent retrying gets its first result.
    */
-  const scopedRequestId = (namespace: string, clientRequestId: string) =>
+  const scopedRequestId = (namespace: string, clientRequestId: string, prefix = "fwd:") =>
     crypto.digest(Digest.sha256, new TextEncoder().encode(`${namespace}\n${clientRequestId}`)).pipe(
-      Effect.map((digest) => `fwd:${Hex.encode(digest)}`),
+      Effect.map((digest) => `${prefix}${Hex.encode(digest)}`),
       Effect.orDie,
     );
 
@@ -175,6 +176,7 @@ const make = Effect.gen(function* () {
     environmentId: EnvironmentId,
     params: unknown,
     questionCursor?: string,
+    reservedRequestSpace = false,
   ) {
     const { caller, limits } = yield* forwardingCaller(scope);
     const encoded = (yield* Schema.encodeUnknownEffect(parameters as Schema.Encoder<unknown>)(
@@ -256,7 +258,8 @@ const make = Effect.gen(function* () {
         ),
       );
     }
-    if (toolName === "t3_thread_launch" && typeof args.logicalRequestId === "string") {
+    const requestIdPrefix = reservedRequestSpace ? "fwd:" : "fwd:agent:";
+    if (typeof args.logicalRequestId === "string") {
       const logicalScope = [
         "logical-launch",
         scope.environmentId,
@@ -265,10 +268,18 @@ const make = Effect.gen(function* () {
       ]
         .map(encodeURIComponent)
         .join(":");
-      args.logicalRequestId = yield* scopedRequestId(logicalScope, args.logicalRequestId);
+      args.logicalRequestId = yield* scopedRequestId(
+        logicalScope,
+        args.logicalRequestId,
+        requestIdPrefix,
+      );
     }
     if (typeof args.clientRequestId === "string") {
-      args.clientRequestId = yield* scopedRequestId(scope.requestNamespace, args.clientRequestId);
+      args.clientRequestId = yield* scopedRequestId(
+        scope.requestNamespace,
+        args.clientRequestId,
+        requestIdPrefix,
+      );
     }
     return yield* call(args);
   });
@@ -295,6 +306,8 @@ const make = Effect.gen(function* () {
       OrchestratorMcpThreadInterruptResult,
       environmentId,
       input,
+      undefined,
+      true,
     );
 
   const waitForThread: PeerForwarding["Service"]["waitForThread"] = (
@@ -333,7 +346,7 @@ const make = Effect.gen(function* () {
       : undefined;
   };
 
-  const call: PeerForwarding["Service"]["call"] = (scope, tool, environmentId, params) => {
+  const call: PeerForwarding["Service"]["call"] = (scope, tool, environmentId, params, options) => {
     const forwardTool = (
       args: unknown,
     ): Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure> => {
@@ -345,6 +358,8 @@ const make = Effect.gen(function* () {
           tool.successSchema,
           environmentId,
           input,
+          undefined,
+          options?.delegatedLaunch === true,
         );
       const { detail, ...legacyArgs } = args as { readonly detail?: unknown };
       return detail === "full"

@@ -2828,4 +2828,209 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
         assert.notInclude(pinMsg, "A person can answer in G3 Code; do not retry.");
       }),
   );
+
+  // F-1 (round 2): Linked task Stop refuses direct target of queued card answer and excludes queued card answers from ownedRuns
+  it.effect(
+    "F-1 (round 2): linked task Stop refuses targeting a queued card answer directly and leaves queued card answers out of ownedRuns",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const threadId = ThreadId.make("thread:f1-r2:linked-stop");
+        const laptopEnvId = EnvironmentId.make("environment:laptop");
+        const remoteParentId = ThreadId.make("thread:laptop-parent");
+        const taskId = NodeId.make("task:f1-r2:owned");
+
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create:f1-r2:linked-stop"),
+          threadId,
+          projectId,
+          title: "Linked child F-1 round 2",
+          modelSelection: { instanceId, model: "gpt-5" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          linkOrigin: {
+            sessionId: "trusted",
+            label: "T3 Code · trusted",
+            access: "full-access",
+          },
+          delegatedFrom: {
+            environmentId: laptopEnvId,
+            threadId: remoteParentId,
+            title: "Laptop parent",
+            taskOwnedPullRequestWatches: true,
+          },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+
+        // Start active run and attach a task-owned PR watch and sibling non-card queued run.
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("msg:f1-r2:active"),
+          threadId,
+          messageId: MessageId.make("msg:f1-r2:active"),
+          text: "Run linked task",
+          attachments: [],
+          modelSelection: { instanceId, model: "gpt-5" },
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const activeRun = (yield* projections.getThreadProjection(threadId)).runs[0]!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("ev:f1-r2:active-task"),
+              type: "run.updated",
+              threadId,
+              runId: activeRun.id,
+              occurredAt: now,
+              payload: { ...activeRun, delegatedTaskId: taskId },
+            },
+          ],
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("watch:f1-r2"),
+          threadId,
+          host: "github.com",
+          repository: "acme/example",
+          number: 77,
+          watching: true,
+          until: "merged",
+          link: { url: "https://github.com/acme/example/pull/77", source: "agent" },
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("msg:f1-r2:sibling"),
+          threadId,
+          messageId: MessageId.make("msg:f1-r2:sibling"),
+          text: "Sibling task follow-up",
+          attachments: [],
+          modelSelection: { instanceId, model: "gpt-5" },
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const siblingRun = (yield* projections.getThreadProjection(threadId)).runs.find(
+          (r) => r.userMessageId === MessageId.make("msg:f1-r2:sibling"),
+        )!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("ev:f1-r2:sibling-task"),
+              type: "run.updated",
+              threadId,
+              runId: siblingRun.id,
+              occurredAt: now,
+              payload: { ...siblingRun, delegatedTaskId: taskId },
+            },
+          ],
+        });
+
+        // Resolve two message cards into queued card-answer runs: one unowned, one tagged with taskId.
+        const unownedReq = RuntimeRequestId.make("req:f1-r2:unowned");
+        const ownedReq = RuntimeRequestId.make("req:f1-r2:owned");
+        yield* seedQuestion({ threadId, requestId: unownedReq, capability: "message" });
+        yield* seedQuestion({ threadId, requestId: ownedReq, capability: "message" });
+        const linkedCaller: McpInvocationContext.McpInvocationScope = {
+          ...trusted,
+          client: {
+            ...trusted.client!,
+            senderThread: {
+              environmentId: laptopEnvId,
+              threadId: remoteParentId,
+              title: "Laptop parent",
+            },
+            delegatedChildThreadId: threadId,
+          },
+        };
+        for (const reqId of [unownedReq, ownedReq]) {
+          const answered = yield* call(linkedCaller, "t3_pending_request", {
+            action: "respond",
+            threadId,
+            requestId: reqId,
+            answers: { choice: "Alpha" },
+          });
+          assert.equal(answered.isError, false, JSON.stringify(answered.content));
+        }
+        const beforeStop = yield* projections.getThreadProjection(threadId);
+        const unownedAnswerRun = beforeStop.runs.find(
+          (r) => r.status === "queued" && r.userMessageId === `async-answer:${unownedReq}`,
+        )!;
+        const ownedAnswerRun = beforeStop.runs.find(
+          (r) => r.status === "queued" && r.userMessageId === `async-answer:${ownedReq}`,
+        )!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("ev:f1-r2:owned-answer-task"),
+              type: "run.updated",
+              threadId,
+              runId: ownedAnswerRun.id,
+              occurredAt: now,
+              payload: { ...ownedAnswerRun, delegatedTaskId: taskId },
+            },
+          ],
+        });
+
+        // Direct request targeting either queued card answer (unowned or task-owned) must refuse with A12 and cancel nothing.
+        for (const [label, targetRunId] of [
+          ["unowned queued answer", unownedAnswerRun.id],
+          ["task-owned queued answer", ownedAnswerRun.id],
+        ] as const) {
+          const seqBefore = yield* orchestrator.getThreadEventSequence(threadId);
+          const directStop = yield* call(linkedCaller, "t3_thread_interrupt", {
+            threadId,
+            runId: targetRunId,
+            stop: true,
+          });
+          assert.equal(directStop.isError, true, `${label}: expected linked Stop refusal`);
+          assert.include(
+            JSON.stringify(directStop.content),
+            "Refused: a queued question-card answer cannot be cancelled by an agent.",
+          );
+          const afterDirect = yield* projections.getThreadProjection(threadId);
+          assert.equal(
+            yield* orchestrator.getThreadEventSequence(threadId),
+            seqBefore,
+            `${label}: nothing may be partly cancelled before refusal`,
+          );
+          assert.equal(afterDirect.runs.find((r) => r.id === activeRun.id)?.status, "starting");
+          assert.equal(afterDirect.runs.find((r) => r.id === siblingRun.id)?.status, "queued");
+          assert.equal(afterDirect.runs.find((r) => r.id === ownedAnswerRun.id)?.status, "queued");
+          assert.equal(
+            afterDirect.runs.find((r) => r.id === unownedAnswerRun.id)?.status,
+            "queued",
+          );
+          assert.isDefined(afterDirect.thread.pullRequests?.find((pr) => pr.number === 77)?.watch);
+        }
+
+        // Owned-set Stop on the active task run stops activeRun, cancels siblingRun, clears PR watch,
+        // and leaves both queued card answers (including the task-owned one) queued.
+        const ownedStop = yield* call(linkedCaller, "t3_thread_interrupt", {
+          threadId,
+          runId: activeRun.id,
+          stop: true,
+        });
+        assert.equal(ownedStop.isError, false, JSON.stringify(ownedStop.content));
+        const afterOwnedStop = yield* projections.getThreadProjection(threadId);
+        assert.equal(afterOwnedStop.runs.find((r) => r.id === activeRun.id)?.status, "interrupted");
+        assert.equal(afterOwnedStop.runs.find((r) => r.id === siblingRun.id)?.status, "cancelled");
+        assert.isUndefined(
+          afterOwnedStop.thread.pullRequests?.find((pr) => pr.number === 77)?.watch,
+        );
+        assert.equal(afterOwnedStop.runs.find((r) => r.id === ownedAnswerRun.id)?.status, "queued");
+        assert.equal(
+          afterOwnedStop.runs.find((r) => r.id === unownedAnswerRun.id)?.status,
+          "queued",
+        );
+      }),
+  );
 });

@@ -4735,9 +4735,13 @@ const make = Effect.gen(function* () {
           operation: linkedRunId === undefined ? "thread-stop" : "linked-task-stop",
         });
         const reason = agentStopReason(input.reason);
-        // The cause goes to the log; the caller learns only that the stop failed.
-        const stopFailed = (error: unknown) =>
-          Effect.logWarning("orchestrator-mcp.thread-stop-failed", {
+        // The cause goes to the log; the caller learns only that the stop failed, unless explicitly refused.
+        const stopFailed = (error: unknown) => {
+          const refusedMessage = userFacingDispatchErrorMessage(error);
+          if (refusedMessage?.startsWith("Refused:")) {
+            return Effect.fail(failure("invalid_request", refusedMessage));
+          }
+          return Effect.logWarning("orchestrator-mcp.thread-stop-failed", {
             threadId: input.threadId,
             error,
           }).pipe(
@@ -4747,6 +4751,7 @@ const make = Effect.gen(function* () {
               ),
             ),
           );
+        };
         const refused = yield* Ref.make<DispatchModeRefusal | undefined>(undefined);
         const stopped = yield* Effect.gen(function* () {
           const stopped = yield* threadManagement.dispatch(

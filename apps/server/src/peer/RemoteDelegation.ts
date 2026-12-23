@@ -374,29 +374,35 @@ const make = Effect.gen(function* () {
       const title = input.title ?? parent.thread.title;
       yield* beforePeerLaunch ?? Effect.void;
       const launched = yield* forwarding
-        .call(scope, ProjectToolkit.tools.t3_thread_launch, target.environmentId, {
-          projectId,
-          title,
-          modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
-          ...(runtimeMode === undefined ? {} : { runtimeMode }),
-          ...(interactionMode === undefined ? {} : { interactionMode }),
-          // A remote worktree branches from the peer project's default branch, fetching only its configured remote.
-          ...(input.isolation === "worktree"
-            ? { workspaceStrategy: { type: "worktree" as const, startFromOrigin: true } }
-            : {}),
-          message: task,
-          clientRequestId:
-            logicalKey === undefined
-              ? `delegate:${scope.thread.threadId}:${key}`
-              : `delegate:logical:${logicalKey}`,
-          // The thread there shows it is this thread's subagent, with a way back.
-          delegatedFrom: {
-            environmentId: hereId,
-            threadId: parent.thread.id,
-            title: parent.thread.title,
-            taskOwnedPullRequestWatches: true,
+        .call(
+          scope,
+          ProjectToolkit.tools.t3_thread_launch,
+          target.environmentId,
+          {
+            projectId,
+            title,
+            modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
+            ...(runtimeMode === undefined ? {} : { runtimeMode }),
+            ...(interactionMode === undefined ? {} : { interactionMode }),
+            // A remote worktree branches from the peer project's default branch, fetching only its configured remote.
+            ...(input.isolation === "worktree"
+              ? { workspaceStrategy: { type: "worktree" as const, startFromOrigin: true } }
+              : {}),
+            message: task,
+            clientRequestId:
+              logicalKey === undefined
+                ? `delegate:${scope.thread.threadId}:${key}`
+                : `delegate:logical:${logicalKey}`,
+            // The thread there shows it is this thread's subagent, with a way back.
+            delegatedFrom: {
+              environmentId: hereId,
+              threadId: parent.thread.id,
+              title: parent.thread.title,
+              taskOwnedPullRequestWatches: true,
+            },
           },
-        })
+          { delegatedLaunch: true },
+        )
         .pipe(
           Effect.catchIf(
             (error) =>

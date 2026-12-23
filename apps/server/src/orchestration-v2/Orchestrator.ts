@@ -15107,6 +15107,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
   });
 
+  const isQueuedCardAnswerRun = (
+    run: Pick<OrchestrationV2Run, "status" | "answersRuntimeRequestId" | "userMessageId">,
+  ) =>
+    run.status === "queued" &&
+    (run.answersRuntimeRequestId !== undefined ||
+      isQuestionCardAnswerMessage({ id: run.userMessageId }));
+
   const dispatchQueuedRunCancel = Effect.fn("Orchestrator.dispatchQueuedRunCancel")(function* (
     command: Extract<OrchestrationV2Command, { readonly type: "queued-run.cancel" }>,
     events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
@@ -15132,11 +15139,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Run ${command.runId} is not queued.`,
       });
     }
-    if (
-      (queuedRun.answersRuntimeRequestId !== undefined ||
-        isQuestionCardAnswerMessage({ id: queuedRun.userMessageId })) &&
-      isAgentResponder(yield* AnsweringClient)
-    ) {
+    if (isQueuedCardAnswerRun(queuedRun) && isAgentResponder(yield* AnsweringClient)) {
       return yield* new OrchestratorDispatchError({
         commandId: command.commandId,
         commandType: command.type,
@@ -15264,8 +15267,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     if (
-      (queuedRun.answersRuntimeRequestId !== undefined ||
-        isQuestionCardAnswerMessage({ id: queuedRun.userMessageId })) &&
+      isQueuedCardAnswerRun(queuedRun) &&
       (command.editedByAgent === true || isAgentResponder(yield* AnsweringClient))
     ) {
       return yield* new OrchestratorDispatchError({
@@ -17733,8 +17735,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Run ${command.runId} does not identify a linked task on this thread.`,
       });
     }
+    if (isQueuedCardAnswerRun(requestedRun)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Refused: a queued question-card answer cannot be cancelled by an agent.",
+      });
+    }
     const owner = requestedRun.delegatedTaskId;
-    const ownedRuns = owner === undefined ? [requestedRun] : delegatedTaskRuns(projection, owner);
+    const ownedRuns = (
+      owner === undefined ? [requestedRun] : delegatedTaskRuns(projection, owner)
+    ).filter((run) => !isQueuedCardAnswerRun(run));
     const delegatedTask =
       owner === undefined
         ? undefined

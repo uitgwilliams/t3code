@@ -98,6 +98,7 @@ import { isProviderCommand, outputInstructions } from "./runOutput.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { restartSteerPrompt } from "./restartSteerPrompt.ts";
+import { isQuestionCardAnswerMessage } from "./UserInputProvenance.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { unsentManualContinuationSource } from "@t3tools/shared/orchestrationV2ManualContinuation";
@@ -2007,7 +2008,7 @@ export const layer: Layer.Layer<
         previous = earlierRuns.pop();
       }
       const eligibleReply = (reply: typeof message) =>
-        reply.createdBy === "user" &&
+        (reply.createdBy === "user" || isQuestionCardAnswerMessage(reply)) &&
         reply.scheduledTaskId === undefined &&
         reply.notification === undefined &&
         !reply.context?.records.some((record) => record.kind === "response") &&

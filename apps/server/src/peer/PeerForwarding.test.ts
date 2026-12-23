@@ -1558,6 +1558,30 @@ it.effect(
         expect(
           forgedProjection.messages.find((m) => m.id === `async-answer:${forgedReqId}`),
         ).toBeUndefined();
+
+        // 5. Ordinary remote t3_thread_launch with clientRequestId matching RemoteDelegation's space stays
+        // findable via t3_thread_list with the same clientRequestId and never collides with delegatedLaunch.
+        const retryKey = `delegate:${parentFull}:collision-probe`;
+        const launchRes = yield* callLaptop(parentFull, "t3_thread_launch", {
+          environmentId: box.environmentId,
+          projectId: boxProject,
+          title: "Launch with delegate-like key",
+          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          clientRequestId: retryKey,
+        });
+        expect(launchRes.isError, JSON.stringify(launchRes.content)).toBe(false);
+        const launchedId = (launchRes.structuredContent as { threadId: ThreadId }).threadId;
+
+        const launchListRes = yield* callLaptop(parentFull, "t3_thread_list", {
+          environmentId: box.environmentId,
+          projectId: boxProject,
+          clientRequestId: retryKey,
+        });
+        expect(launchListRes.isError, JSON.stringify(launchListRes.content)).toBe(false);
+        const listedThreads = (
+          launchListRes.structuredContent as { threads: ReadonlyArray<{ threadId: ThreadId }> }
+        ).threads;
+        expect(listedThreads.map((t) => t.threadId)).toEqual([launchedId]);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

@@ -909,7 +909,24 @@ const makeLaptop = (
         remoteUrl: "git@github.com:acme/app.git",
       },
     };
-    const layerHere = McpHttpServer.layerOrchestratorToolkit.pipe(
+    const laptopCodex: ServerProvider = {
+      instanceId,
+      driver,
+      enabled: true,
+      installed: true,
+      version: "test",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-09-13T00:00:00.000Z",
+      models: [{ slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, capabilities: null }],
+      slashCommands: [],
+      skills: [],
+    };
+    const layerHere = Layer.mergeAll(
+      McpHttpServer.layerOrchestratorToolkit,
+      McpHttpServer.layerProjectRegistration,
+    ).pipe(
+      Layer.provide(DocumentText.layer),
       Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
       Layer.provide(layerDatabase),
       Layer.provideMerge(
@@ -953,6 +970,8 @@ const makeLaptop = (
           ),
         ),
       ),
+      Layer.provide(ProviderRegistryMock.layer([laptopCodex])),
+      Layer.provide(ProviderAdapterRegistry.layerFromAdapters([adapter])),
       Layer.provide(McpToolkitSupport.layerMcpToolkitSupport),
       Layer.provide(FetchHttpClient.layer),
       Layer.provide(Layer.succeedContext(linking)),
@@ -3381,6 +3400,183 @@ it.effect.each(linkedWatchScenarios)(
           const { subagents } = yield* a.threads.getThreadRecords(parentThreadId, ["subagents"]);
           expect(subagents.find((task) => task.id === sibling.taskId)?.result).toBeNull();
         }
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "F-2: ordinary launch request ids cannot collide with RemoteDelegation replay across tools and id kinds",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const { a, thread } = yield* setupDelegation();
+
+        // 1. t3_thread_launch with clientRequestId matching RemoteDelegation's delegate:<thread>:<key>
+        const forgedKey = "hijack-client";
+        const forgedClientLaunch = yield* a.call("t3_thread_launch", {
+          environmentId: box.environmentId,
+          projectId: boxProject,
+          title: "Forged client launch",
+          modelSelection: { instanceId, model: "gpt-5.4" },
+          message: "Ordinary launch masquerading as delegation",
+          clientRequestId: `delegate:${parentThreadId}:${forgedKey}`,
+          delegatedFrom: {
+            environmentId: laptop.environmentId,
+            threadId: parentThreadId,
+            title: "Parent",
+            taskOwnedPullRequestWatches: true,
+          },
+        });
+        expect(forgedClientLaunch.isError, JSON.stringify(forgedClientLaunch.content)).toBe(false);
+        const forgedClientThreadId = (
+          forgedClientLaunch.structuredContent as { threadId: ThreadId }
+        ).threadId;
+
+        // Retry of the same ordinary launch still replays to the same ordinary thread.
+        const forgedClientRetry = yield* a.call("t3_thread_launch", {
+          environmentId: box.environmentId,
+          projectId: boxProject,
+          title: "Forged client launch",
+          modelSelection: { instanceId, model: "gpt-5.4" },
+          message: "Ordinary launch masquerading as delegation",
+          clientRequestId: `delegate:${parentThreadId}:${forgedKey}`,
+        });
+        expect(forgedClientRetry.isError, JSON.stringify(forgedClientRetry.content)).toBe(false);
+        expect((forgedClientRetry.structuredContent as { threadId: ThreadId }).threadId).toBe(
+          forgedClientThreadId,
+        );
+
+        // Calling delegate_task with the same key must NOT replay onto the ordinary launch.
+        const delegatedClient = yield* a.call("delegate_task", {
+          task: "Real remote task",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: forgedKey,
+        });
+        expect(delegatedClient.isError, JSON.stringify(delegatedClient.content)).toBe(false);
+        const delegatedClientChildId = (
+          delegatedClient.structuredContent as { remoteChild: { threadId: ThreadId } }
+        ).remoteChild.threadId;
+        expect(delegatedClientChildId).not.toBe(forgedClientThreadId);
+
+        // Replaying delegate_task with the same clientRequestId still returns the same delegated child.
+        const delegatedClientRetry = yield* a.call("delegate_task", {
+          task: "Real remote task",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: forgedKey,
+        });
+        expect(delegatedClientRetry.isError, JSON.stringify(delegatedClientRetry.content)).toBe(
+          false,
+        );
+        expect(
+          (delegatedClientRetry.structuredContent as { remoteChild: { threadId: ThreadId } })
+            .remoteChild.threadId,
+        ).toBe(delegatedClientChildId);
+
+        // 2. t3_thread_launch with logicalRequestId + delegate:logical:<key> then delegate_task with logicalRequestId
+        const forgedLogicalKey = "hijack-logical";
+        const forgedLogicalLaunch = yield* a.call("t3_thread_launch", {
+          environmentId: box.environmentId,
+          projectId: boxProject,
+          title: "Forged logical launch",
+          modelSelection: { instanceId, model: "gpt-5.4" },
+          message: "Ordinary logical launch",
+          logicalRequestId: forgedLogicalKey,
+          clientRequestId: `delegate:logical:${forgedLogicalKey}`,
+          delegatedFrom: {
+            environmentId: laptop.environmentId,
+            threadId: parentThreadId,
+            title: "Parent",
+            taskOwnedPullRequestWatches: true,
+          },
+        });
+        expect(forgedLogicalLaunch.isError, JSON.stringify(forgedLogicalLaunch.content)).toBe(
+          false,
+        );
+        const forgedLogicalThreadId = (
+          forgedLogicalLaunch.structuredContent as { threadId: ThreadId }
+        ).threadId;
+
+        const delegatedLogical = yield* a.call("delegate_task", {
+          task: "Real logical remote task",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          logicalRequestId: forgedLogicalKey,
+        });
+        expect(delegatedLogical.isError, JSON.stringify(delegatedLogical.content)).toBe(false);
+        const delegatedLogicalChildId = (
+          delegatedLogical.structuredContent as { remoteChild: { threadId: ThreadId } }
+        ).remoteChild.threadId;
+        expect(delegatedLogicalChildId).not.toBe(forgedLogicalThreadId);
+
+        // Replaying delegate_task with the same logicalRequestId returns the same delegated child.
+        const delegatedLogicalRetry = yield* a.call("delegate_task", {
+          task: "Real logical remote task",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          logicalRequestId: forgedLogicalKey,
+        });
+        expect(delegatedLogicalRetry.isError, JSON.stringify(delegatedLogicalRetry.content)).toBe(
+          false,
+        );
+        expect(
+          (delegatedLogicalRetry.structuredContent as { remoteChild: { threadId: ThreadId } })
+            .remoteChild.threadId,
+        ).toBe(delegatedLogicalChildId);
+
+        // 3. create_threads with delegate:<thread>:<key> stays local and never replays into delegate_task
+        const createKey = "hijack-create";
+        const created = yield* a.call("create_threads", {
+          threads: [{ title: "Ordinary created thread", prompt: "Work locally" }],
+          clientRequestId: `delegate:${parentThreadId}:${createKey}`,
+        });
+        expect(created.isError, JSON.stringify(created.content)).toBe(false);
+        const createdThreadId = (
+          created.structuredContent as { threads: ReadonlyArray<{ threadId: ThreadId }> }
+        ).threads[0]!.threadId;
+
+        const delegatedAfterCreate = yield* a.call("delegate_task", {
+          task: "Real task after create_threads",
+          target: {
+            environmentId: box.environmentId,
+            providerInstanceId: instanceId,
+            model: "gpt-5.4",
+          },
+          mode: "async",
+          clientRequestId: createKey,
+        });
+        expect(delegatedAfterCreate.isError, JSON.stringify(delegatedAfterCreate.content)).toBe(
+          false,
+        );
+        const delegatedAfterCreateChildId = (
+          delegatedAfterCreate.structuredContent as { remoteChild: { threadId: ThreadId } }
+        ).remoteChild.threadId;
+        expect(delegatedAfterCreateChildId).not.toBe(createdThreadId);
+        expect(yield* Ref.get(thread.launched)).toBe(delegatedAfterCreateChildId);
+
+        // None of the ordinary launches were recorded as app-owned remote children.
+        const { subagents } = yield* a.threads.getThreadRecords(parentThreadId, ["subagents"]);
+        const recordedRemoteIds = new Set(subagents.map((task) => task.remoteChild?.threadId));
+        expect(recordedRemoteIds.has(forgedClientThreadId)).toBe(false);
+        expect(recordedRemoteIds.has(forgedLogicalThreadId)).toBe(false);
+        expect(recordedRemoteIds.has(createdThreadId)).toBe(false);
       }),
     ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
