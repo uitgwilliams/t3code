@@ -39,7 +39,6 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as Result from "effect/Result";
 import * as Ref from "effect/Ref";
 import type { PlatformError } from "effect/PlatformError";
 import * as Schedule from "effect/Schedule";
@@ -79,7 +78,15 @@ import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { isNetworkPath, isWslSharePath } from "@t3tools/shared/path";
 
 const decodeCleanupThread = Schema.decodeUnknownEffect(
-  Schema.fromJsonString(OrchestrationV2AppThreadJson),
+  Schema.fromJsonString(
+    OrchestrationV2AppThreadJson.mapFields((fields) => ({
+      ...fields,
+      deletedAt: fields.deletedAt.pipe(
+        Schema.catchDecoding(() => Effect.succeedSome(null)),
+        Schema.withDecodingDefault(Effect.succeed(null)),
+      ),
+    })),
+  ),
 );
 const encodeQuietMemberIds = Schema.encodeEffect(
   Schema.fromJsonString(Schema.Array(Schema.String)),
@@ -134,8 +141,9 @@ const SETTLE_SCRIPT_GRACE_MS = 60_000;
 const ORPHAN_WORKTREE_GRACE_MS = 60 * 60 * 1_000;
 const GiB = 1024 ** 3;
 
+const DEFAULT_WORKTREE_QUIET_PERIOD_MS = 2 * DAY_MS;
 const DEFAULT_SWEEP_LIMITS = {
-  quietPeriodMs: 48 * 60 * 60 * 1_000,
+  quietPeriodMs: DEFAULT_WORKTREE_QUIET_PERIOD_MS,
   maxCandidates: 50,
   maxDurationMs: 5 * 60_000,
   maxPullRequestRefreshes: 20,
@@ -2328,26 +2336,34 @@ const make = Effect.gen(function* () {
       canonicalPaths.set(resolved, key);
       return key;
     });
-    // Keep sweep keys for candidate order and compare against disk only during leased checks.
     const resolveBinding = Effect.fnUntraced(function* (
       target: string,
       inFolder: (key: string) => boolean,
     ) {
-      if (isWslSharePath(target)) return { key: pathKey(target), missing: false };
+      if (isWslSharePath(target)) return { key: pathKey(target), ancestor: null };
       let current = path.resolve(target);
       let suffix = "";
       let touchesFolder = inFolder(canonicalPaths.get(current) ?? pathKey(current));
+      let unreadable = false;
       const visited = new Set<string>();
-      // Follow visible links even when realPath fails, and retain any missing suffix.
+      // Follow visible links on failure and retain the nearest existing ancestor.
       while (!visited.has(current)) {
         visited.add(current);
         touchesFolder ||= inFolder(pathKey(path.join(current, suffix)));
-        const resolved = yield* fs.realPath(current).pipe(Effect.result);
-        if (Result.isSuccess(resolved))
-          return { key: pathKey(path.join(resolved.success, suffix)), missing: suffix !== "" };
+        const resolved = yield* fs.realPath(current).pipe(Effect.catch(Effect.succeed));
+        if (typeof resolved === "string") {
+          const key = pathKey(path.join(resolved, suffix));
+          return {
+            key: unreadable && (touchesFolder || inFolder(key)) ? null : key,
+            ancestor: pathKey(resolved),
+          };
+        }
+        const code = errorCode(resolved);
+        unreadable ||=
+          resolved.reason._tag !== "NotFound" && code !== "ENOENT" && code !== "ENOTDIR";
+        const parent = path.dirname(current);
         const link = yield* fs.readLink(current).pipe(Effect.orElseSucceed(() => null));
         if (link !== null) {
-          const parent = path.dirname(current);
           const linkParent = path.isAbsolute(link)
             ? parent
             : yield* fs.realPath(parent).pipe(Effect.orElseSucceed(() => parent));
@@ -2355,27 +2371,11 @@ const make = Effect.gen(function* () {
           if (isWslSharePath(link) || isWslSharePath(current)) break;
           continue;
         }
-        const parent = path.dirname(current);
-        const code = errorCode(resolved.failure);
         if (parent === current) break;
-        if (
-          resolved.failure.reason._tag !== "NotFound" &&
-          code !== "ENOENT" &&
-          code !== "ENOTDIR"
-        ) {
-          // A failed descendant can still have a readable link as an ancestor.
-          const ancestor = yield* fs.realPath(parent).pipe(Effect.orElseSucceed(() => null));
-          if (ancestor !== null) {
-            touchesFolder ||= inFolder(
-              pathKey(path.join(ancestor, path.basename(current), suffix)),
-            );
-            break;
-          }
-        }
         suffix = path.join(path.basename(current), suffix);
         current = parent;
       }
-      return { key: touchesFolder ? null : pathKey(target), missing: false };
+      return { key: touchesFolder ? null : pathKey(target), ancestor: null };
     });
     const scratchRootKey = scratchRoot === null ? null : pathKey(scratchRoot);
     // A deleted thread without a branch owns only a scratch folder.
@@ -2748,6 +2748,9 @@ const make = Effect.gen(function* () {
           const { key } = yield* resolveBinding(target, isGuarded);
           return key === null || isGuarded(key);
         });
+        const nestedKeys = taskFolder?.repositories.map(({ worktreePath }) =>
+          pathKey(path.join(guardedKey, path.relative(guardedPath, worktreePath))),
+        );
         const boundDeleted = allDeletedThreads.filter(
           (member, index) =>
             isGuarded(allDeletedKeys[index]!) ||
@@ -2802,20 +2805,27 @@ const make = Effect.gen(function* () {
             ? yield* projections.getThreadWorktreePaths({ includeArchived: true })
             : [];
           const recheckBinding = Effect.fnUntraced(function* (target: string, id: ThreadId) {
-            const resolved = yield* resolveBinding(target, isGuarded);
-            // The owner can remain bound to a checkout that was already removed.
-            if (
-              resolved.missing &&
-              pathKey(target) === pathKey(worktreePath) &&
-              members.some((member) => member.id === id)
-            )
-              return worktreeKey;
-            return resolved.key;
+            const { key, ancestor } = yield* resolveBinding(target, isGuarded);
+            const stored = pathKey(target);
+            // A gone checkout can retain its binding without protecting the rest of the folder.
+            if (key !== null && ancestor !== null && key !== ancestor) {
+              if (stored === pathKey(worktreePath) && members.some((member) => member.id === id))
+                return { key: worktreeKey, protect: false };
+              if (
+                !isGuarded(stored) &&
+                nestedKeys?.some(
+                  (nested) =>
+                    (nested === key || insideKey(nested, key)) && insideKey(ancestor, nested),
+                )
+              )
+                return { key: canonicalPaths.get(path.resolve(target)) ?? stored, protect: false };
+            }
+            return { key, protect: true, missing: ancestor !== null && key !== ancestor };
           });
           const latest = [];
           let latestElsewhere = 0;
           for (const binding of bindings) {
-            const key = yield* recheckBinding(binding.worktreePath, binding.threadId);
+            const { key } = yield* recheckBinding(binding.worktreePath, binding.threadId);
             if (key === worktreeKey) latest.push(binding);
             else if (key === null || isGuarded(key) || isGuarded(pathKey(binding.worktreePath)))
               latestElsewhere++;
@@ -2854,7 +2864,7 @@ const make = Effect.gen(function* () {
             const latestKeys = yield* Effect.forEach(latestGroup, (shell) =>
               shell.worktreePath === null
                 ? Effect.succeed(null)
-                : recheckBinding(shell.worktreePath, shell.id),
+                : recheckBinding(shell.worktreePath, shell.id).pipe(Effect.map(({ key }) => key)),
             );
             const latestOwner = worktreeOwner(deleted ? [thread, ...latestGroup] : latestGroup);
             if (
@@ -2911,25 +2921,22 @@ const make = Effect.gen(function* () {
             }
             const freshDeleted = [];
             let unsafeDeletedBinding = false;
+            const deletionCutoff =
+              (yield* Clock.currentTimeMillis) - DEFAULT_WORKTREE_QUIET_PERIOD_MS;
             for (const member of yield* readDeletedWithWorktree()) {
               const target = member.worktreePath!;
-              const key = yield* recheckBinding(target, member.id);
-              if (key === null) {
-                unsafeDeletedBinding = true;
-                freshDeleted.push(member);
-                continue;
-              }
+              const { key, protect, missing } = yield* recheckBinding(target, member.id);
               const storedInFolder = isGuarded(pathKey(target));
-              // A leaf link from outside the folder is a separate binding even at the same branch.
+              const mayTouchFolder = key === null || isGuarded(key);
+              const recentlyDeleted =
+                member.deletedAt === null ||
+                DateTime.toEpochMillis(member.deletedAt) > deletionCutoff;
               if (
-                isGuarded(key) &&
-                !storedInFolder &&
-                (key !== worktreeKey ||
-                  member.branch !== thread.branch ||
-                  (yield* fs.readLink(target).pipe(Effect.isSuccess)))
+                key === null ||
+                (mayTouchFolder && !storedInFolder && protect && (missing || recentlyDeleted))
               )
                 unsafeDeletedBinding = true;
-              if (isGuarded(key) || storedInFolder) freshDeleted.push(member);
+              if (mayTouchFolder || storedInFolder) freshDeleted.push(member);
             }
             if (quietActivity !== null) {
               const freshById = new Map(latestGroup.map((member) => [member.id, member]));

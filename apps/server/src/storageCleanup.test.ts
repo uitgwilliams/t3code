@@ -5082,6 +5082,11 @@ describe("bounded storage cleanup sweeps", () => {
           const second = yield* fs.exists(target);
           const keep = !scenario.startsWith("unrelated");
           expect([first, second]).toEqual([keep, keep]);
+          if (keep) {
+            yield* TestClock.adjust(3 * DAY_MS);
+            yield* fixture.service.runNow;
+            expect(yield* fs.exists(target)).toBe(scenario !== "retargeted then deleted");
+          }
         }),
       ),
     );
@@ -5889,6 +5894,158 @@ describe("bounded storage cleanup sweeps", () => {
         nested: plain ? checkoutA.worktreePath : checkoutB.worktreePath,
       };
     });
+
+    describe.each(["live", "deleted"] as const)("deleted link expiry for a %s owner", (state) => {
+      it.effect.each([
+        "leaf link on the same branch",
+        "linked parent on a different branch",
+        "mixed links and direct paths",
+        "leaf link to a nested checkout",
+        "leaf link to the project checkout",
+        "leaf link to a sibling checkout",
+        "leaf link to a subfolder",
+        "linked parent and subfolder",
+      ] as const)("expires a %s exactly 48 hours after deletion", (shape) =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* cleanupFixture().pipe(
+              Effect.provideService(StorageCleanup.SweepLimits, { quietPeriodMs: 0 }),
+            );
+            const { fs, config } = fixture;
+            let checkout = fixture.worktree;
+            let remaining = checkout;
+            let destination = checkout;
+            let branch = "feature";
+            if (
+              shape === "leaf link to a nested checkout" ||
+              shape === "leaf link to the project checkout" ||
+              shape === "leaf link to a sibling checkout"
+            ) {
+              const a = yield* createTrackedRepo(fixture, "a");
+              const b = yield* createTrackedRepo(fixture, "b");
+              const folder = yield* createCleanupTaskFolder(fixture, fixture.repo, [a, b]);
+              const [first, second] = folder.repositories;
+              checkout = first!.worktreePath;
+              remaining = folder.root;
+              destination =
+                shape === "leaf link to the project checkout"
+                  ? folder.projectPath
+                  : shape === "leaf link to a sibling checkout"
+                    ? second!.worktreePath
+                    : checkout;
+              branch = "task";
+            }
+
+            const links = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+            const parent = `${links}/parent`;
+            const leaf = `${links}/leaf`;
+            yield* fs.symlink(config.worktreesDir, parent);
+            if (shape.endsWith("subfolder")) {
+              destination = `${checkout}/dist`;
+              yield* fs.makeDirectory(destination);
+            }
+            yield* fs.symlink(destination, leaf);
+            const linkedParentPath = destination.replace(config.worktreesDir, parent);
+            const owner = makeThread("owner", branch, checkout, {
+              deletedAt: state === "deleted" ? at(-3 * DAY_MS) : null,
+            });
+            const aliases = [
+              makeThread(
+                "alias",
+                shape === "linked parent on a different branch" ? "other" : branch,
+                shape.startsWith("linked parent") ? linkedParentPath : leaf,
+                { deletedAt: at(-DAY_MS) },
+              ),
+            ];
+            if (shape === "mixed links and direct paths") {
+              aliases.push(
+                makeThread("linked-parent", branch, linkedParentPath, {
+                  deletedAt: at(-DAY_MS),
+                }),
+              );
+            }
+            fixture.setThreads(owner.deletedAt === null ? [owner] : []);
+            fixture.setDeletedThreads(owner.deletedAt === null ? aliases : [owner, ...aliases]);
+
+            const exists = [];
+            for (const advance of [0, DAY_MS - 1, 1, DAY_MS]) {
+              if (advance > 0) yield* TestClock.adjust(advance);
+              yield* fixture.service.runNow;
+              exists.push(yield* fs.exists(remaining));
+            }
+            expect(exists).toEqual([true, true, false, false]);
+          }),
+        ),
+      );
+    });
+
+    it.effect.each(["missing", "invalid"] as const)(
+      "keeps only the linked checkout with a %s deletion time",
+      (timestamp) =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const sql = yield* SqlClient.SqlClient;
+            const projections = yield* ProjectionStore.ProjectionStoreV2;
+            const fixture = yield* cleanupFixture(undefined, sql, projections).pipe(
+              Effect.provideService(StorageCleanup.SweepLimits, { quietPeriodMs: 0 }),
+            );
+            const unrelated = yield* addWorktree(fixture, "unrelated");
+            const links = yield* fixture.fs.realPath(yield* fixture.fs.makeTempDirectoryScoped());
+            const alias = `${links}/alias`;
+            yield* fixture.fs.symlink(fixture.worktree, alias);
+            yield* insertCleanupProject(sql, fixture.repo);
+            yield* insertCleanupThread(sql, makeThread("owner", "feature", fixture.worktree));
+            yield* insertCleanupThread(sql, makeThread("unrelated", "unrelated", unrelated));
+            const deleted = makeThread("alias", "feature", alias, { deletedAt: at(-3 * DAY_MS) });
+            yield* insertCleanupThread(sql, deleted);
+            if (timestamp === "invalid") {
+              yield* sql`UPDATE orchestration_v2_projection_threads
+                SET payload_json = json_set(payload_json, '$.deletedAt', 'invalid')
+                WHERE thread_id = ${deleted.id}`;
+            } else {
+              yield* sql`UPDATE orchestration_v2_projection_threads
+                SET payload_json = json_remove(payload_json, '$.deletedAt')
+                WHERE thread_id = ${deleted.id}`;
+            }
+            for (const advance of [0, 3 * DAY_MS]) {
+              if (advance > 0) yield* TestClock.adjust(advance);
+              yield* fixture.service.runNow;
+              expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+              expect(yield* fixture.fs.exists(unrelated)).toBe(false);
+            }
+          }).pipe(Effect.provide(sqliteProjectionLayer)),
+        ),
+    );
+
+    it.effect.each(["live", "deleted"] as const)(
+      "removes a task folder with a %s alias to a checkout already gone",
+      (state) =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* cleanupFixture();
+            const { repo, taskFolder, nested } = yield* nestedTaskFolder(fixture);
+            const links = yield* fixture.fs.realPath(yield* fixture.fs.makeTempDirectoryScoped());
+            const alias = `${links}/alias`;
+            yield* fixture.fs.symlink(`${nested}/absent`, alias);
+            yield* fixture.command(repo.path, ["worktree", "remove", nested]);
+            const owner = makeThread("owner", "task", nested, { deletedAt: at(-3 * DAY_MS) });
+            const other = makeThread("alias", "task", alias, {
+              deletedAt: state === "deleted" ? at(-60_000) : null,
+            });
+            fixture.setThreads(state === "live" ? [other] : []);
+            fixture.setDeletedThreads(state === "deleted" ? [owner, other] : [owner]);
+            const exists = [];
+            for (const _ of [1, 2]) {
+              yield* fixture.service.runNow;
+              exists.push(yield* fixture.fs.exists(taskFolder.root));
+            }
+            expect(exists).toEqual([false, false]);
+          }),
+        ),
+    );
 
     describe.each(["live", "deleted"] as const)(
       "task folder path checks for a %s owner",
