@@ -1449,6 +1449,60 @@ describe("real PR check results", () => {
     }
   });
 
+  const readJobs = (fastWake: boolean) => {
+    let current = watch();
+    return (lint: PullRequestCheck, test: PullRequestCheck) => {
+      const snapshot = detail({ checks: [lint, test] });
+      const result = fastWake
+        ? evaluatePullRequestWatchFastWake(current, { ...snapshot, isDraft: false }, noRemarks, 0)
+        : evaluatePullRequestWatch(current, snapshot, noRemarks);
+      current = decodeWatch(encodeWatch(result.next));
+      return result.changes.map((change) => change.kind);
+    };
+  };
+  const status = (name: string, state: PullRequestCheck["status"]) => ({
+    ...check(name, state),
+    url: `${run(7)}/job/${name}`,
+  });
+
+  it.each([false, true])(
+    "reports a different failing job on retry without attempt numbers (fast wake: %s)",
+    (fastWake) => {
+      const read = readJobs(fastWake);
+      assert.deepEqual(read(status("lint", "failure"), status("test", "success")), [
+        "checks-finished",
+      ]);
+      assert.deepEqual(read(status("lint", "success"), status("test", "pending")), []);
+      assert.deepEqual(read(status("lint", "success"), status("test", "failure")), [
+        "checks-finished",
+      ]);
+      assert.deepEqual(read(status("lint", "success"), status("test", "failure")), []);
+    },
+  );
+
+  it("reports a failure after skipped checks even when its peer finishes last", () => {
+    const read = readJobs(false);
+    const failed = status("lint", "failure");
+    const passed = status("test", "success");
+    assert.deepEqual(read(failed, passed), ["checks-finished"]);
+    assert.deepEqual(read(status("lint", "skipped"), status("test", "neutral")), []);
+    assert.deepEqual(read(failed, status("test", "pending")), []);
+    assert.deepEqual(read(failed, passed), ["checks-finished"]);
+    assert.deepEqual(read(failed, passed), []);
+  });
+
+  it("only deduplicates jobs with a known attempt in a shared run", () => {
+    const read = readJobs(true);
+    const failed = status("test", "failure");
+    assert.deepEqual(read(job("failure", 7, 1, 2), status("test", "success")), ["checks-finished"]);
+    assert.deepEqual(read(job("pending", 7, 1, 2), failed), []);
+    assert.deepEqual(read(job("failure", 7, 1, 2), failed), ["checks-finished"]);
+    assert.deepEqual(read(job("pending", 7, 1, 2), failed), []);
+    assert.deepEqual(read(job("failure", 7, 1, 2), failed), []);
+    assert.deepEqual(read(job("failure", 7, 1, 3), failed), ["checks-finished"]);
+    assert.deepEqual(read(job("failure", 7, 1, 3), failed), []);
+  });
+
   it("keeps a known failed attempt quiet while a later job is pending", () => {
     const original = job("failure", 1, 1, 2);
     const read = (current: ThreadPullRequestWatch, checks: PullRequestCheck[]) =>

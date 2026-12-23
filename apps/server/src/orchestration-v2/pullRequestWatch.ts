@@ -43,8 +43,9 @@ const isFailedCheck = (check: PullRequestCheck) =>
 // A GitHub Actions job's URL extends its workflow run's URL; their names need not match.
 const workflowRunOf = (url: string | null) => url?.match(/^.*\/actions\/runs\/\d+/)?.[0] ?? null;
 const workflowAttemptOf = (check: PullRequestCheck) => {
+  if (check.runAttempt === undefined) return null;
   const run = workflowRunOf(check.url?.trim() ?? null);
-  return run === null ? null : `${run}/attempts/${check.runAttempt ?? 1}`;
+  return run === null ? null : `${run}/attempts/${check.runAttempt}`;
 };
 const approvalKey = (check: PullRequestCheck) => workflowRunOf(check.url) ?? check.name;
 
@@ -297,8 +298,12 @@ export function evaluatePullRequestWatch(
   const retryingUnknownFailure = checks.some(
     (check) =>
       check.status === "pending" &&
-      check.runAttempt === undefined &&
-      failedBefore.includes(check.name),
+      failedBefore.includes(check.name) &&
+      workflowAttemptOf(check) === null,
+  );
+  // A new failure can appear while another job is pending. Remember it until the list settles.
+  const newFailure = newlyFailed.some(
+    (check) => runsBefore === undefined || workflowAttemptOf(check) === null,
   );
   const succeeded = checks.filter((check) => check.status === "success");
   const complete =
@@ -309,20 +314,24 @@ export function evaluatePullRequestWatch(
     checks.every((check) => check.status !== "pending");
   const outcome = failed.length > 0 ? ("failed" as const) : ("passed" as const);
   const runs = new Set(runsBefore);
-  const outcomes = retryingUnknownFailure ? [] : outcomesBefore;
+  const outcomes =
+    retryingUnknownFailure || (newFailure && outcomesBefore.includes("failed"))
+      ? []
+      : outcomesBefore;
   // Older watches could save a pass for skipped checks. Treat their first real pass as news.
   let reportChecks =
     complete && (!outcomes.includes(outcome) || (outcome === "passed" && runsBefore === undefined));
   if (complete) {
+    // A URL alone identifies a new run, but cannot rule out a retry of a failed job.
+    const seenRuns = new Set(runsBefore?.map(workflowRunOf));
     for (const check of [...succeeded, ...failed]) {
-      const run = workflowAttemptOf(check);
-      if (run === null) continue;
-      if (!runs.has(run) && runsBefore !== undefined) reportChecks = true;
-      runs.add(run);
+      const attempt = workflowAttemptOf(check);
+      const key = attempt ?? workflowRunOf(check.url?.trim() ?? null);
+      if (key === null) continue;
+      const seen = attempt === null ? seenRuns.has(key) : runs.has(key);
+      if (!seen && runsBefore !== undefined) reportChecks = true;
+      runs.add(key);
     }
-    reportChecks ||= newlyFailed.some(
-      (check) => runsBefore === undefined || workflowAttemptOf(check) === null,
-    );
   }
   const checkKinds = new Set([
     "checks-failed",
@@ -391,7 +400,9 @@ const RAN_STATUSES = new Set<PullRequestCheck["status"]>(["success", "failure", 
 const runOf = (check: PullRequestCheck) => {
   const url = check.url?.trim();
   if (!url) return null;
-  return (check.runAttempt ?? 1) > 1 ? `${url}#attempt-${check.runAttempt}` : url;
+  return check.runAttempt !== undefined && check.runAttempt > 1
+    ? `${url}#attempt-${check.runAttempt}`
+    : url;
 };
 
 /**
