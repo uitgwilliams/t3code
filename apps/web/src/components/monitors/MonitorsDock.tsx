@@ -5,7 +5,7 @@ import { useEffect, useState } from "react";
 import { useResizeDrag } from "../../hooks/useResizeDrag";
 import { requestWorkspaceContentFocus } from "../../lib/workspaceFocus";
 import { observeResize } from "../../lib/observeResize";
-import { toggleMonitorsDock, useMonitorsUiStore } from "../../monitorsUiStore";
+import { rememberMonitorsTab, toggleMonitorsDock, useMonitorsUiStore } from "../../monitorsUiStore";
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
 import { registerCommands } from "../../shortcuts/dispatcher";
 import { isThreadPoppedOut, useThreadPopout } from "../../threadPopoutStore";
@@ -110,10 +110,19 @@ export function MonitorsDock({ viewport }: { viewport: number }) {
     <MonitorsWorkspace
       {...access}
       tab={tab}
-      onTab={(tab) => useMonitorsUiStore.setState({ tab })}
+      onTab={rememberMonitorsTab}
       expanded={false}
       onClose={close}
-      onSwitch={full ? undefined : () => void router.navigate({ to: "/monitors", search: { tab } })}
+      onSwitch={
+        full
+          ? undefined
+          : () =>
+              void router.navigate({
+                to: "/monitors",
+                search: { tab },
+                state: { monitorsReturn: true },
+              })
+      }
     />
   );
   return (

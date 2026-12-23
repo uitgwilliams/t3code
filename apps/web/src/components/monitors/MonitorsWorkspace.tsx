@@ -1,9 +1,10 @@
 import { useAtomValue } from "@effect/atom-react";
-import { type EnvironmentId, type MonitorMachine } from "@t3tools/contracts";
+import { type EnvironmentId, type MonitorMachine, type MonitorsSnapshot } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import { ActivityIcon, ArrowLeftIcon, Maximize2Icon, PanelRightIcon, XIcon } from "lucide-react";
 import type { ReactNode } from "react";
+import { useNowSecond } from "../../hooks/useNowSecond";
 import { formatBytes } from "../../lib/formatBytes";
 import { cn } from "../../lib/utils";
 import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "../../workspaceTitlebar";
@@ -12,20 +13,24 @@ import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
+import { useMonitorUptime } from "./machineDetail.logic";
+import { MonitorMachineDetail } from "./MonitorMachineDetail";
 import { monitorStatus, resolveMonitorTab } from "./monitors.logic";
 
-const EMPTY_MACHINES: readonly MonitorMachine[] = [];
+const EMPTY_MACHINES: MonitorsSnapshot["machines"] = [];
 
 function ReadingSkeleton() {
   return <Skeleton className="h-28 w-full" />;
 }
 
-function MachineCard({ machine, connected }: { machine: MonitorMachine; connected: boolean }) {
+function MachineHeading({ machine, connected }: { machine: MonitorMachine; connected: boolean }) {
   const gt = useGT();
   const status = monitorStatus(machine, connected);
-  const sample = machine.latest;
-  const disk = sample?.disks.find(({ mount }) => mount === "/") ?? sample?.disks[0];
-  const age = machine.ageMs === null ? null : Math.floor(machine.ageMs / 1000);
+  const now = useNowSecond();
+  const age =
+    machine.latest === null
+      ? null
+      : Math.floor(Math.max(machine.ageMs ?? 0, now - machine.latest.sampledAtMs) / 1000);
   const reasons = {
     "binary-unavailable": gt`The resource monitor is unavailable on this server.`,
     "spawn-failed": gt`The resource monitor could not start.`,
@@ -34,6 +39,44 @@ function MachineCard({ machine, connected }: { machine: MonitorMachine; connecte
     "unsupported-version": gt`The resource monitor needs an update.`,
     "sample-timeout": gt`The resource monitor did not send a reading in time.`,
   };
+  const labels = {
+    starting: gt`Starting`,
+    live: gt`Live`,
+    stale: gt`Stale`,
+    unavailable: gt`Unavailable`,
+    disconnected: gt`Server disconnected`,
+  };
+
+  return (
+    <>
+      <header className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="min-w-0 break-words text-sm font-semibold">{machine.label}</h2>
+        <Badge variant="outline">
+          <span aria-hidden>{status === "live" ? "●" : status === "stale" ? "◐" : "○"}</span>
+          {labels[status]}
+        </Badge>
+      </header>
+      {age !== null && (
+        <p className="mt-1 text-xs text-muted-foreground">{gt`Last reading ${{ age }} s ago`}</p>
+      )}
+      {connected && machine.reason && (
+        <p className="mt-1 text-xs text-muted-foreground">{reasons[machine.reason]}</p>
+      )}
+      {status === "starting" && (
+        <div className="mt-4">
+          <ReadingSkeleton />
+        </div>
+      )}
+    </>
+  );
+}
+
+function MachineCard({ machine, connected }: { machine: MonitorMachine; connected: boolean }) {
+  const gt = useGT();
+  const sample = machine.latest;
+  const uptime = useMonitorUptime(sample?.uptimeSec);
+  const disk = sample?.disks.find(({ mount }) => mount === "/") ?? sample?.disks[0];
+  const status = monitorStatus(machine, connected);
   const rate = (value: number | null | undefined) =>
     value == null ? null : gt`${{ rate: formatBytes(value) }}/s`;
   const used = (value: { usedBytes: number; totalBytes: number } | undefined) =>
@@ -54,41 +97,11 @@ function MachineCard({ machine, connected }: { machine: MonitorMachine; connecte
       sample?.cpu.packageTempC == null ? null : `${Math.round(sample.cpu.packageTempC)} °C`,
     ],
     [gt`Load`, sample?.loadAvg?.map((value) => value.toFixed(2)).join(" / ")],
-    [
-      gt`Uptime`,
-      sample?.uptimeSec == null
-        ? null
-        : gt`${{ hours: Math.floor(sample.uptimeSec / 3600) }} h ${{ minutes: Math.floor(sample.uptimeSec / 60) % 60 }} min`,
-    ],
+    [gt`Uptime`, uptime],
   ];
-  const labels = {
-    starting: gt`Starting`,
-    live: gt`Live`,
-    stale: gt`Stale`,
-    unavailable: gt`Unavailable`,
-    disconnected: gt`Server disconnected`,
-  };
-
   return (
     <article className="min-w-0 rounded-xl border bg-card p-4 text-card-foreground">
-      <header className="flex flex-wrap items-center justify-between gap-2">
-        <h2 className="min-w-0 break-words text-sm font-semibold">{machine.label}</h2>
-        <Badge variant="outline">
-          <span aria-hidden>{status === "live" ? "●" : status === "stale" ? "◐" : "○"}</span>
-          {labels[status]}
-        </Badge>
-      </header>
-      {age !== null && (
-        <p className="mt-1 text-xs text-muted-foreground">{gt`Last reading ${{ age }} s ago`}</p>
-      )}
-      {connected && machine.reason && (
-        <p className="mt-1 text-xs text-muted-foreground">{reasons[machine.reason]}</p>
-      )}
-      {status === "starting" && (
-        <div className="mt-4">
-          <ReadingSkeleton />
-        </div>
-      )}
+      <MachineHeading machine={machine} connected={connected} />
       {sample && (
         <dl className="mt-4 grid grid-cols-2 gap-x-3 gap-y-3 border-t pt-3 text-xs">
           {readings.map(([label, value]) => (
@@ -128,9 +141,9 @@ function MonitorReadings({
 }) {
   const gt = useGT();
   const feed = useAtomValue(serverEnvironment.monitorsFeed({ environmentId, input: {} }));
-  const machines: readonly MonitorMachine[] =
-    AsyncResult.getOrElse(feed, () => null)?.machines ?? EMPTY_MACHINES;
+  const machines = AsyncResult.getOrElse(feed, () => null)?.machines ?? EMPTY_MACHINES;
   const selected = resolveMonitorTab(tab, machines);
+  const machine = machines.find(({ id }) => selected === `host:${id}`);
   return (
     <>
       <nav aria-label={gt`Monitor views`} className="overflow-x-auto border-b px-3 py-2">
@@ -150,28 +163,35 @@ function MonitorReadings({
           ))}
         </ToggleGroup>
       </nav>
-      <div className="@container min-h-0 flex-1 overflow-auto p-3">
-        {machines.length ? (
-          <div className="grid gap-3 @[820px]:grid-cols-2">
-            {machines
-              .filter(({ id }) => selected === "overview" || selected === `host:${id}`)
-              .map((machine) => (
+      <div className="@container min-h-0 flex-1 overflow-auto">
+        <div className="p-3">
+          {machine ? (
+            <MonitorMachineDetail
+              key={machine.id}
+              machine={machine}
+              header={<MachineHeading machine={machine} connected={connected} />}
+              stale={monitorStatus(machine, connected) !== "live"}
+            />
+          ) : machines.length ? (
+            <div className="grid gap-3 @[820px]:grid-cols-2">
+              {machines.map((machine) => (
                 <MachineCard key={machine.id} machine={machine} connected={connected} />
               ))}
-          </div>
-        ) : !connected || feed._tag === "Failure" ? (
-          <p className="text-sm text-muted-foreground">
-            {connected ? gt`Monitor readings are unavailable.` : gt`Server disconnected`}
-          </p>
-        ) : feed._tag === "Initial" ? (
-          <div aria-label={gt`Starting`} aria-busy="true">
-            <ReadingSkeleton />
-          </div>
-        ) : (
-          <p className="text-sm text-muted-foreground">
-            <T>No machines reported.</T>
-          </p>
-        )}
+            </div>
+          ) : !connected || feed._tag === "Failure" ? (
+            <p className="text-sm text-muted-foreground">
+              {connected ? gt`Monitor readings are unavailable.` : gt`Server disconnected`}
+            </p>
+          ) : feed._tag === "Initial" ? (
+            <div aria-label={gt`Starting`} aria-busy="true">
+              <ReadingSkeleton />
+            </div>
+          ) : (
+            <p className="text-sm text-muted-foreground">
+              <T>No machines reported.</T>
+            </p>
+          )}
+        </div>
       </div>
     </>
   );
