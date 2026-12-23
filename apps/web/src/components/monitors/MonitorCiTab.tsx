@@ -18,6 +18,7 @@ import { InlineButton } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import {
   buildCiHistoryChart,
+  ciElapsedSec,
   ciJobBarColor,
   ciJobConclusion,
   ciJobEstimate,
@@ -146,7 +147,7 @@ export function MonitorCiTab({
 
   const jobs = classifyCiJobs(snapshot.jobs);
   const chart = buildCiHistoryChart(snapshot.history, snapshot.updatedAtMs);
-  const oldestWait = jobs ? ciOldestWaitSec(jobs.waiting, nowMs) : null;
+  const oldestWait = jobs ? ciOldestWaitSec(jobs.waiting, view.clockMs) : null;
   const { recent, apiRequestsTotal } = snapshot;
   const dropped = snapshot.droppedRows ?? 0;
   const runningLabel = gt({ context: "CI job state" })`Running`;
@@ -202,8 +203,7 @@ export function MonitorCiTab({
   };
   const renderJob = (job: MonitorsCiJob, i: number, mode: "running" | "waiting" | "other") => {
     const machine = job.bairHost ?? job.runner ?? job.pool;
-    const elapsed =
-      job.sinceMs === null ? null : Math.max(0, Math.floor((nowMs - job.sinceMs) / 1000));
+    const elapsed = ciElapsedSec(job.sinceMs, view.clockMs);
     const est = mode === "running" ? ciJobEstimate(elapsed, job.estimateSec) : null;
     const estText = !est
       ? null
@@ -314,7 +314,7 @@ export function MonitorCiTab({
             </div>
           ))}
         </section>
-        <MonitorCiChart chart={chart} muted={view.muted} live={view.kind === "ok"} nowMs={nowMs} />
+        <MonitorCiChart chart={chart} muted={view.muted} live={view.live} nowMs={nowMs} />
         <section className={CARD}>
           {jobGroups.map(([title, list, emptyMsg, mode], idx) => (
             <div key={mode} className={cn(idx > 0 && "mt-4 border-t pt-3")}>

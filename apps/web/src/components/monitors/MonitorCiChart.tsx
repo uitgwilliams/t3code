@@ -124,7 +124,7 @@ export function MonitorCiChart({
                     </td>
                     {chart.tableSeries.map((name) => (
                       <td key={name} className={TD}>
-                        {s.bySeries[name] ?? "-"}
+                        {s.bySeries.get(name) ?? "-"}
                       </td>
                     ))}
                     <td className={TD}>
@@ -142,12 +142,12 @@ export function MonitorCiChart({
           {bars(chart.maxRunning, "h-20", "flex-col-reverse gap-px", runLabel, (s) =>
             chart.chartSeries.map(({ name, colorClass, isOther }) => {
               const n = isOther
-                ? chart.otherNames.reduce((sum, k) => sum + (s.bySeries[k] ?? 0), 0)
-                : (s.bySeries[name!] ?? 0);
+                ? chart.otherNames.reduce((sum, k) => sum + (s.bySeries.get(k) ?? 0), 0)
+                : (s.bySeries.get(name!) ?? 0);
               const cls = cn(BAR, "last:rounded-t-xs", colorClass);
               return n > 0 ? (
                 <span
-                  key={name ?? "__other__"}
+                  key={isOther ? "other" : `s:${name}`}
                   className={cls}
                   style={{ height: pct(n, chart.maxRunning) }}
                 />
@@ -173,7 +173,10 @@ export function MonitorCiChart({
             className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-2xs text-muted-foreground"
           >
             {chart.chartSeries.map(({ name, colorClass, isOther }) => (
-              <li key={name ?? "__other__"} className="inline-flex items-center gap-1.5">
+              <li
+                key={isOther ? "other" : `s:${name}`}
+                className="inline-flex items-center gap-1.5"
+              >
                 <span aria-hidden className={cn("inline-block size-2 rounded-xs", colorClass)} />
                 <span>{isOther ? otherLabel : name}</span>
               </li>

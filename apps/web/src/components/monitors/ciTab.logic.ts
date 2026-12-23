@@ -12,18 +12,26 @@ const WAITING = new Set(["queued", "waiting", "pending", "requested"]);
 export const CI_SERIES_PALETTE = ["bg-warning", "bg-primary", "bg-success", "bg-guest"] as const;
 export const CI_OTHER_COLOR = "bg-info";
 export const CI_NEUTRAL_BAR = "bg-muted-foreground";
-const CONCLUSIONS = {
-  success: "passed",
-  failure: "failed",
-  startup_failure: "failed",
-  timed_out: "timed_out",
-  cancelled: "cancelled",
-  canceled: "cancelled",
-  skipped: "skipped",
-  neutral: "neutral",
-  action_required: "action_required",
-} as const;
-export type CiConclusionKind = (typeof CONCLUSIONS)[keyof typeof CONCLUSIONS] | "unknown";
+export type CiConclusionKind =
+  | "passed"
+  | "failed"
+  | "timed_out"
+  | "cancelled"
+  | "skipped"
+  | "neutral"
+  | "action_required"
+  | "unknown";
+const CONCLUSIONS = new Map<string, CiConclusionKind>([
+  ["success", "passed"],
+  ["failure", "failed"],
+  ["startup_failure", "failed"],
+  ["timed_out", "timed_out"],
+  ["cancelled", "cancelled"],
+  ["canceled", "cancelled"],
+  ["skipped", "skipped"],
+  ["neutral", "neutral"],
+  ["action_required", "action_required"],
+]);
 
 export function resolveCiFeedView(
   ci: MonitorsCiState | null,
@@ -43,11 +51,14 @@ export function resolveCiFeedView(
   const refMs = ci?.lastGoodAtMs ?? snapshot?.updatedAtMs ?? null;
   const delta = refMs === null ? null : Math.floor((nowMs - refMs) / 1000);
   const staleCause = kind === "stale" ? (ci?.staleCause ?? "age") : null;
+  const live = kind === "ok" && !snapshot?.pollFailed;
   return {
     kind,
     staleCause,
     snapshot,
+    live,
     muted: kind !== "ok" && snapshot !== null,
+    clockMs: live ? nowMs : (refMs ?? nowMs),
     ageSec: delta === null ? null : Math.max(0, delta),
     aheadSec: staleCause === "future" && delta !== null && delta < 0 ? Math.abs(delta) : null,
     receivedVersion: ci?.receivedVersion ?? null,
@@ -89,17 +100,19 @@ export function classifyCiJobs(jobs: MonitorsCiSnapshot["jobs"]) {
   };
 }
 
-export const ciOldestWaitSec = (waiting: readonly MonitorsCiJob[], nowMs: number) =>
-  waiting.reduce<number | null>(
-    (max, { sinceMs }) =>
-      sinceMs === null ? max : Math.max(max ?? 0, Math.floor((nowMs - sinceMs) / 1000)),
-    null,
-  );
+export const ciElapsedSec = (sinceMs: number | null, atMs: number) =>
+  sinceMs === null ? null : Math.max(0, Math.floor((atMs - sinceMs) / 1000));
 
-export const ciJobConclusion = (raw: string): { kind: CiConclusionKind; raw: string } => {
-  const k = raw.toLowerCase();
-  return { kind: k in CONCLUSIONS ? CONCLUSIONS[k as keyof typeof CONCLUSIONS] : "unknown", raw };
-};
+export const ciOldestWaitSec = (waiting: readonly MonitorsCiJob[], atMs: number) =>
+  waiting.reduce<number | null>((max, { sinceMs }) => {
+    const sec = ciElapsedSec(sinceMs, atMs);
+    return sec === null ? max : Math.max(max ?? 0, sec);
+  }, null);
+
+export const ciJobConclusion = (raw: string): { kind: CiConclusionKind; raw: string } => ({
+  kind: CONCLUSIONS.get(raw.toLowerCase()) ?? "unknown",
+  raw,
+});
 
 const safeRepo = (repo: string | null): repo is string => {
   const m = repo !== null && repo.length <= 140 ? VALID_REPO.exec(repo) : null;
@@ -137,7 +150,7 @@ export function buildCiHistoryChart(history: MonitorsCiSnapshot["history"], upda
   let peakRunning = 0;
   let maxWaiting = 0;
   const slots = buckets.map(({ atMs, pts }) => {
-    const bySeries: Record<string, number> = {};
+    const bySeries = new Map<string, number>();
     if (pts.size === 0) return { atMs, gap: true, partial: false, waiting: null, bySeries };
     let waiting = 0;
     for (const [pool, pt] of pts) {
@@ -147,27 +160,27 @@ export function buildCiHistoryChart(history: MonitorsCiSnapshot["history"], upda
         ? hosts.map(([h, c]) => [h, c.running] as const)
         : ([[pool, pt.running]] as const)) {
         names.add(name);
-        bySeries[name] = (bySeries[name] ?? 0) + n;
+        bySeries.set(name, (bySeries.get(name) ?? 0) + n);
       }
     }
     peakRunning = Math.max(
       peakRunning,
-      Object.values(bySeries).reduce((a, b) => a + b, 0),
+      [...bySeries.values()].reduce((a, b) => a + b, 0),
     );
     maxWaiting = Math.max(maxWaiting, waiting);
     return { atMs, gap: false, partial: pts.size < pools.length, waiting, bySeries };
   });
   const tableSeries = [...names].toSorted((a, b) => a.localeCompare(b));
   const otherNames = tableSeries.slice(CI_SERIES_PALETTE.length);
-  const colorByName: Record<string, string> = {};
+  const colorByName = new Map<string, string>();
   const chartSeries: Array<{ name: string | null; colorClass: string; isOther: boolean }> =
-    tableSeries.slice(0, CI_SERIES_PALETTE.length).map((name, i) => ({
-      name,
-      colorClass: (colorByName[name] = CI_SERIES_PALETTE[i]!),
-      isOther: false,
-    }));
+    tableSeries.slice(0, CI_SERIES_PALETTE.length).map((name, i) => {
+      const colorClass = CI_SERIES_PALETTE[i]!;
+      colorByName.set(name, colorClass);
+      return { name, colorClass, isOther: false };
+    });
   if (otherNames.length > 0) {
-    for (const name of otherNames) colorByName[name] = CI_OTHER_COLOR;
+    for (const name of otherNames) colorByName.set(name, CI_OTHER_COLOR);
     chartSeries.push({ name: null, colorClass: CI_OTHER_COLOR, isOther: true });
   }
   return {
@@ -186,4 +199,4 @@ export function buildCiHistoryChart(history: MonitorsCiSnapshot["history"], upda
 export type CiHistoryChart = NonNullable<ReturnType<typeof buildCiHistoryChart>>;
 
 export const ciJobBarColor = (machine: string | null, chart: CiHistoryChart | null) =>
-  machine !== null && chart?.colorByName[machine] ? chart.colorByName[machine]! : CI_NEUTRAL_BAR;
+  (machine !== null ? chart?.colorByName.get(machine) : undefined) ?? CI_NEUTRAL_BAR;

@@ -5,6 +5,7 @@ import {
   CI_NEUTRAL_BAR,
   CI_OTHER_COLOR,
   CI_SERIES_PALETTE,
+  ciElapsedSec,
   ciJobBarColor,
   ciJobConclusion,
   ciJobEstimate,
@@ -185,6 +186,71 @@ describe("resolveCiFeedView", () => {
       resolveCiFeedView(makeCiState({ state: "unconfigured" }), true, false, NOW),
     ).toMatchObject({ kind: "unconfigured", snapshot: null, muted: false });
   });
+
+  it("ticks clockMs when live and freezes it at refMs when stale, poll_failed, or disconnected", () => {
+    const snapAt = NOW - 840_000;
+    const later = NOW + 60_000;
+    const liveEarly = resolveCiFeedView(
+      makeCiState({ lastGoodAtMs: NOW - 8_000 }),
+      true,
+      false,
+      NOW,
+    );
+    const liveLater = resolveCiFeedView(
+      makeCiState({ lastGoodAtMs: NOW - 8_000 }),
+      true,
+      false,
+      later,
+    );
+    expect(liveEarly).toMatchObject({ clockMs: NOW, ageSec: 8 });
+    expect(liveLater).toMatchObject({ clockMs: later, ageSec: 68 });
+
+    const cases = [
+      {
+        label: "stale age",
+        ci: makeCiState({
+          state: "stale",
+          staleCause: "age",
+          snapshot: makeSnapshot({ updatedAtMs: snapAt }),
+          lastGoodAtMs: snapAt,
+        }),
+        connected: true,
+      },
+      {
+        label: "stale poll_failed",
+        ci: makeCiState({
+          state: "stale",
+          staleCause: "poll_failed",
+          snapshot: makeSnapshot({ updatedAtMs: snapAt, pollFailed: true }),
+          lastGoodAtMs: snapAt,
+        }),
+        connected: true,
+      },
+      {
+        label: "disconnected",
+        ci: makeCiState({
+          state: "ok",
+          snapshot: makeSnapshot({ updatedAtMs: snapAt }),
+          lastGoodAtMs: snapAt,
+        }),
+        connected: false,
+      },
+    ];
+    for (const { ci, connected } of cases) {
+      const first = resolveCiFeedView(ci, connected, false, NOW);
+      const second = resolveCiFeedView(ci, connected, false, later);
+      expect(first).toMatchObject({ clockMs: snapAt, ageSec: 840, live: false });
+      expect(second).toMatchObject({ clockMs: snapAt, ageSec: 900, live: false });
+      expect(ciElapsedSec(snapAt - 71_000, second.clockMs)).toBe(71);
+      expect(ciJobEstimate(ciElapsedSec(snapAt - 71_000, second.clockMs), 100)).toEqual({
+        kind: "percent",
+        percent: 71,
+      });
+      expect(ciElapsedSec(snapAt + 5_000, second.clockMs)).toBe(0);
+    }
+    expect(ciElapsedSec(null, NOW)).toBeNull();
+    expect(ciOldestWaitSec([makeJob({ sinceMs: NOW + 10_000 })], NOW)).toBe(0);
+  });
 });
 
 describe("durations, estimates, jobs, conclusions, and links", () => {
@@ -325,8 +391,8 @@ describe("buildCiHistoryChart and ciJobBarColor", () => {
     expect(slotMinus2).toMatchObject({ gap: false, partial: true, waiting: 2 });
     expect(slotMinus1).toMatchObject({ gap: true, partial: false, waiting: null });
     expect(slotNow).toMatchObject({ gap: false, partial: false, waiting: 2 });
-    expect(slotNow.bySeries["pool-extra"]).toBe(1);
-    expect(slotNow.bySeries["host-a"]).toBe(2);
+    expect(slotNow.bySeries.get("pool-extra")).toBe(1);
+    expect(slotNow.bySeries.get("host-a")).toBe(2);
     expect(chart!.lastPointAtMs).toBe(baseMin);
 
     // C5: running job bar color matches legend, matches Other for grouped machine, and falls back to neutral for jobs-only machine
@@ -335,5 +401,49 @@ describe("buildCiHistoryChart and ciJobBarColor", () => {
     expect(ciJobBarColor("host-only-in-jobs", chart)).toBe(CI_NEUTRAL_BAR);
     expect(ciJobBarColor(null, chart)).toBe(CI_NEUTRAL_BAR);
     expect(ciJobBarColor("host-a", null)).toBe(CI_NEUTRAL_BAR);
+  });
+
+  it("handles Object.prototype property names in conclusions, pools, and machines", () => {
+    expect(ciJobConclusion("constructor")).toEqual({ kind: "unknown", raw: "constructor" });
+    expect(ciJobConclusion("__proto__")).toEqual({ kind: "unknown", raw: "__proto__" });
+    expect(ciJobConclusion("toString")).toEqual({ kind: "unknown", raw: "toString" });
+
+    const baseMin = Math.floor(NOW / 60_000) * 60_000;
+    const normalChart = buildCiHistoryChart(
+      {
+        "pool-a": {
+          total: 1,
+          points: [
+            {
+              atMs: baseMin,
+              running: 1,
+              queued: 0,
+              hosts: { "host-a": { running: 1, queued: 0 } },
+            },
+          ],
+        },
+      },
+      baseMin,
+    );
+    expect(ciJobBarColor("constructor", normalChart)).toBe(CI_NEUTRAL_BAR);
+    expect(ciJobBarColor("__proto__", normalChart)).toBe(CI_NEUTRAL_BAR);
+    expect(ciJobBarColor("toString", normalChart)).toBe(CI_NEUTRAL_BAR);
+
+    const hosts = Object.fromEntries([
+      ["constructor", { running: 3, queued: 0 }],
+      ["__proto__", { running: 1, queued: 0 }],
+    ]);
+    const history = Object.fromEntries([
+      ["constructor", { total: 1, points: [{ atMs: baseMin, running: 4, queued: 0, hosts }] }],
+      ["__proto__", { total: 1, points: [{ atMs: baseMin, running: 2, queued: 1, hosts: null }] }],
+    ]);
+    const protoChart = buildCiHistoryChart(history, baseMin);
+    expect(protoChart).not.toBeNull();
+    expect(protoChart!.peakRunning).toBe(6);
+    expect(protoChart!.tableSeries).toEqual(["__proto__", "constructor"]);
+    expect(protoChart!.slots[59]!.bySeries.get("constructor")).toBe(3);
+    expect(protoChart!.slots[59]!.bySeries.get("__proto__")).toBe(3);
+    expect(ciJobBarColor("__proto__", protoChart)).toBe(CI_SERIES_PALETTE[0]);
+    expect(ciJobBarColor("constructor", protoChart)).toBe(CI_SERIES_PALETTE[1]);
   });
 });
