@@ -115,15 +115,24 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
 function SidebarMonitorsLink() {
   const { environmentId } = useMonitorsAccess();
   const { setOpenMobile } = useSidebarMobile();
+  const selected = useLocation({ select: ({ pathname }) => /^\/monitors\/?$/.test(pathname) });
   if (!environmentId) return null;
   return (
     <SidebarMenu className="mx-2 w-auto!">
       <SidebarMenuItem>
         <SidebarMenuButton
+          isActive={selected}
           render={
-            <Link to="/monitors" search={() => ({ tab: useMonitorsUiStore.getState().tab })} />
+            <Link
+              to="/monitors"
+              search={() => ({ tab: useMonitorsUiStore.getState().tab })}
+              state={{ monitorsReturn: true }}
+            />
           }
-          onClick={() => setOpenMobile(false)}
+          onClick={(event) => {
+            if (selected) event.preventDefault();
+            setOpenMobile(false);
+          }}
         >
           <ActivityIcon />
           <span>

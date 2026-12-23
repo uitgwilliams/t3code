@@ -2,6 +2,12 @@ import * as Schema from "effect/Schema";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
+declare module "@tanstack/react-router" {
+  interface HistoryState {
+    monitorsReturn?: boolean;
+  }
+}
+
 const Preferences = Schema.Struct({
   mode: Schema.Literals(["off", "docked", "expanded"]),
   width: Schema.Finite.check(Schema.isGreaterThanOrEqualTo(360)),
@@ -17,10 +23,21 @@ export const useMonitorsUiStore = create<Preferences>()(
     name: "t3code:monitors-ui",
     version: 1,
     migrate: () => defaults,
-    merge: (stored, current) => (isPreferences(stored) ? stored : current),
+    merge: (stored, current) =>
+      isPreferences(stored)
+        ? { ...stored, mode: stored.mode === "expanded" ? "off" : stored.mode }
+        : current,
   }),
 );
 
 export function toggleMonitorsDock() {
   useMonitorsUiStore.setState(({ mode }) => ({ mode: mode === "docked" ? "off" : "docked" }));
+}
+
+export function rememberMonitorsTab(tab: string) {
+  useMonitorsUiStore.setState({ tab });
+}
+
+export function openMonitorMachine() {
+  useMonitorsUiStore.setState({ mode: "docked", tab: "host:local" });
 }

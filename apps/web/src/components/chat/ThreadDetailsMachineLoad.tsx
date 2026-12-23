@@ -4,6 +4,10 @@ import { AsyncResult, Atom } from "effect/reactivity";
 import { useGT, plural, part } from "gt-react";
 import { use, useState, useSyncExternalStore } from "react";
 
+import { ActivityIcon } from "lucide-react";
+import { openMonitorMachine } from "../../monitorsUiStore";
+import { useMonitorsAccess } from "../monitors/monitors.logic";
+import { Button } from "../ui/button";
 import { formatBytes } from "../../lib/formatBytes";
 import { environmentHostPressureAtom, environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
@@ -146,6 +150,7 @@ export function ThreadDetailsMachineLoad({
   readonly environmentId: EnvironmentId;
 }) {
   const gt = useGT();
+  const monitors = useMonitorsAccess();
   const hiddenThread = use(HiddenThreadContext);
   const documentVisible = useSyncExternalStore(
     subscribeDocumentVisibility,
@@ -184,6 +189,12 @@ export function ThreadDetailsMachineLoad({
       showHeading={false}
       data-thread-details-compact-rows
     >
+      {monitors.environmentId === environmentId && (
+        <Button variant="ghost" size="xs" onClick={openMonitorMachine}>
+          <ActivityIcon />
+          {gt`Open machine monitors`}
+        </Button>
+      )}
       <div className="grid grid-cols-[auto_minmax(1.5rem,1fr)_auto] gap-x-3 text-xs">
         <UsageRow
           label={gt({ context: "machine load row label" })`CPU`}

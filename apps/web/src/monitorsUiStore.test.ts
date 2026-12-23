@@ -14,8 +14,15 @@ async function setup(raw: string | null) {
     },
   };
   vi.stubGlobal("window", { localStorage: storage });
-  const { useMonitorsUiStore, toggleMonitorsDock } = await import("./monitorsUiStore");
-  return { store: useMonitorsUiStore, toggleMonitorsDock, stored: () => stored };
+  const { useMonitorsUiStore, toggleMonitorsDock, rememberMonitorsTab, openMonitorMachine } =
+    await import("./monitorsUiStore");
+  return {
+    store: useMonitorsUiStore,
+    toggleMonitorsDock,
+    rememberMonitorsTab,
+    openMonitorMachine,
+    stored: () => stored,
+  };
 }
 
 afterEach(() => vi.unstubAllGlobals());
@@ -43,4 +50,24 @@ describe("monitors preferences", () => {
     const { store } = await setup(raw);
     expect(store.getState()).toEqual({ mode: "off", width: 480, tab: "overview" });
   });
+});
+
+it("restores the dock preference when leaving the route-owned expanded view", async () => {
+  const { store, rememberMonitorsTab, openMonitorMachine } = await setup(null);
+  rememberMonitorsTab("host:local");
+  expect(store.getState()).toEqual({ mode: "off", width: 480, tab: "host:local" });
+  openMonitorMachine();
+  expect(store.getState()).toEqual({ mode: "docked", width: 480, tab: "host:local" });
+  rememberMonitorsTab("overview");
+  expect(store.getState()).toEqual({ mode: "docked", width: 480, tab: "overview" });
+});
+
+it("retains width and tab from an older persisted expanded view", async () => {
+  const { store } = await setup(
+    JSON.stringify({
+      version: 1,
+      state: { mode: "expanded", width: 520, tab: "host:example" },
+    }),
+  );
+  expect(store.getState()).toEqual({ mode: "off", width: 520, tab: "host:example" });
 });
