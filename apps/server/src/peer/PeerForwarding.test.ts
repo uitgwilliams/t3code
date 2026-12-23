@@ -4,16 +4,22 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   type AuthMcpClientAccess,
+  CommandId,
   EnvironmentId,
   EventId,
   managedPolicyDeniedMessage,
   MessageId,
+  NodeId,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
+  orchestratorMcpQuestionAnswerRefused,
   ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
   ProviderTurnId,
   RunId,
+  RuntimeRequestId,
   type SourceControlCloneRepositoryInput,
   ThreadId,
   TurnItemId,
@@ -24,6 +30,7 @@ import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import { HttpRouter, HttpServerRequest } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -34,12 +41,14 @@ import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import type { ProjectionTimelinePageOptions } from "../orchestration-v2/ProjectionStore.ts";
@@ -1059,4 +1068,496 @@ it.effect("refuses what a linked environment cannot take before anything leaves"
       expect(yield* Ref.get(b.bearers)).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect(
+  "F-2: PeerForwarding attests recorded remote delegated tasks via T3-Delegated-Child and refuses forged launches and non-parent callers",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capturedHeaders = yield* Ref.make<
+          ReadonlyArray<{
+            readonly delegatedChild: string | undefined;
+            readonly senderThread: string | undefined;
+          }>
+        >([]);
+        const layerCaptureHeaders = HttpRouter.middleware(
+          (httpEffect) =>
+            Effect.gen(function* () {
+              const request = yield* HttpServerRequest.HttpServerRequest;
+              if (request.url.startsWith("/mcp") && request.method === "POST") {
+                yield* Ref.update(capturedHeaders, (current) => [
+                  ...current,
+                  {
+                    delegatedChild: request.headers["t3-delegated-child"],
+                    senderThread: request.headers["t3-sender-thread"],
+                  },
+                ]);
+              }
+              return yield* httpEffect;
+            }),
+          { global: true },
+        );
+
+        // Real Box (receiver) with persistent ThreadLaunch -> real Orchestrator + real McpHttpServer
+        const boxConfig = ServerConfig.layerTest(process.cwd(), {
+          prefix: "t3-peer-f2-box-",
+        }).pipe(Layer.provide(NodeServices.layer));
+        const boxSecrets = ServerSecretStore.layer.pipe(
+          Layer.provideMerge(boxConfig),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+        const boxCoreLayer = layerOrchestrationCore("peer-f2-box").pipe(
+          Layer.provideMerge(boxSecrets),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+        const boxCoreCtx = yield* Layer.build(boxCoreLayer);
+        const boxProjections = Context.get(boxCoreCtx, ProjectionStore.ProjectionStoreV2);
+        const boxOrchestrator = Context.get(boxCoreCtx, Orchestrator.OrchestratorV2);
+        const boxLaunches = Layer.effect(
+          ThreadLaunch.ThreadLaunchService,
+          Effect.gen(function* () {
+            const real = yield* ThreadLaunch.ThreadLaunchService;
+            const threads = yield* ThreadManagement.ThreadManagementService;
+            return ThreadLaunch.ThreadLaunchService.of({
+              ...real,
+              launch: (input: ThreadLaunch.ThreadLaunchInput) =>
+                threads
+                  .dispatch({
+                    type: "thread.create",
+                    commandId: input.commandId,
+                    threadId: input.threadId!,
+                    projectId: input.projectId,
+                    title: input.title,
+                    modelSelection: input.modelSelection,
+                    runtimeMode: input.runtimeMode,
+                    interactionMode: input.interactionMode,
+                    branch: null,
+                    worktreePath: null,
+                    ...(input.linkOrigin === undefined ? {} : { linkOrigin: input.linkOrigin }),
+                    ...(input.delegatedFrom === undefined
+                      ? {}
+                      : { delegatedFrom: input.delegatedFrom }),
+                    createdBy: input.createdBy,
+                    creationSource: input.creationSource,
+                  })
+                  .pipe(
+                    Effect.flatMap(() => threads.getThreadProjection(input.threadId!)),
+                    Effect.map((projection) => ({
+                      threadId: input.threadId!,
+                      projection,
+                      resumed: false,
+                    })),
+                    Effect.orDie,
+                  ),
+            });
+          }),
+        );
+        const boxEnv = Layer.succeed(ServerEnvironment.ServerEnvironment, {
+          getEnvironmentId: Effect.succeed(box.environmentId),
+          getDescriptor: Effect.succeed(box),
+        });
+        const boxPeerLinks = PeerMcpClient.layer.pipe(
+          Layer.provideMerge(PeerLinks.layer),
+          Layer.provide(FetchHttpClient.layer),
+        );
+        const boxSupport = McpToolkitSupport.layerMcpToolkitSupport.pipe(
+          Layer.provideMerge(seedBoxState),
+          Layer.provide(boxPeerLinks),
+          Layer.provide(boxEnv),
+          Layer.provide(FetchHttpClient.layer),
+          Layer.provide(Layer.succeedContext(boxCoreCtx)),
+        );
+        const boxTools = Layer.mergeAll(
+          McpHttpServer.layerOrchestratorToolkit,
+          McpHttpServer.layerProjectRegistration,
+          McpHttpServer.layerThreadToolkit,
+        ).pipe(
+          Layer.provide(DocumentText.layer),
+          Layer.provide(boxLaunches),
+          Layer.provide(layerNamedProjectsRoot),
+          Layer.provide(boxSupport),
+          Layer.provide(Layer.succeedContext(boxCoreCtx)),
+          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+        const b = yield* servePeer(box, boxTools, layerCaptureHeaders);
+
+        // Real Laptop (source) with exposed EventSink so we can seed real recorded remote tasks
+        const linking = yield* layerLinkingEnvironment(laptop).pipe(Layer.build);
+        const laptopCoreCtx = yield* Layer.build(
+          layerOrchestrationCore("peer-f2-laptop").pipe(
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+        );
+        const laptopEventSink = Context.get(laptopCoreCtx, EventSink.EventSinkV2);
+        const laptopHere = yield* Layer.build(
+          Layer.mergeAll(
+            McpHttpServer.layerOrchestratorToolkit,
+            McpHttpServer.layerProjectRegistration,
+            McpHttpServer.layerThreadToolkit,
+          ).pipe(
+            Layer.provide(DocumentText.layer),
+            Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+            Layer.provide(layerNamedProjectsRoot),
+            Layer.provide(McpToolkitSupport.layerMcpToolkitSupport),
+            Layer.provide(seedLaptopThreads),
+            Layer.provide(FetchHttpClient.layer),
+            Layer.provide(Layer.succeedContext(linking)),
+            Layer.provide(Layer.succeedContext(laptopCoreCtx)),
+            Layer.provide(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-peer-f2-laptop-" }).pipe(
+                Layer.provide(NodeServices.layer),
+              ),
+            ),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            Layer.fresh,
+          ),
+        );
+        const laptopServer = Context.get(laptopHere, McpServer.McpServer);
+        const laptopLinks = Context.get(linking, PeerLinks.PeerLinks);
+        yield* linkTo(laptopLinks, b, "full-access");
+        const linkSessionId = (yield* b.linkedSessions)[0]!.sessionId;
+
+        const callLaptop = (caller: string, name: string, args: Record<string, unknown>) =>
+          laptopServer.callTool({ name, arguments: args }).pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, {
+              environmentId: laptop.environmentId,
+              requestNamespace: `provider-session:${caller}`,
+              thread: {
+                threadId: ThreadId.make(caller),
+                providerSessionId: `provider-session:${caller}`,
+                providerInstanceId: ProviderInstanceId.make("codex"),
+              },
+              client: undefined,
+              capabilities: new Set<McpInvocationContext.McpCapability>(["orchestration"]),
+              issuedAt: 1,
+            }),
+            Effect.provideService(McpSchema.McpServerClient, mcpClient),
+          );
+
+        const seedBoxQuestion = (threadId: ThreadId, requestId: RuntimeRequestId) =>
+          Effect.gen(function* () {
+            const now = DateTime.makeUnsafe(1);
+            const nodeId = NodeId.make(`node:${requestId}`);
+            const sessionId = ProviderSessionId.make(`session:${requestId}`);
+            yield* boxProjections.apply({
+              id: EventId.make(`session:${requestId}`),
+              type: "provider-session.attached",
+              threadId,
+              occurredAt: now,
+              payload: {
+                id: sessionId,
+                driver: ProviderDriverKind.make("codex"),
+                providerInstanceId: ProviderInstanceId.make("codex"),
+                status: "ready",
+                cwd: "/box/t3code",
+                model: "gpt-5.4",
+                capabilities: CodexProviderCapabilities,
+                createdAt: now,
+                updatedAt: now,
+                lastError: null,
+              },
+            });
+            yield* boxProjections.apply({
+              id: EventId.make(`node:${requestId}`),
+              type: "node.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                id: nodeId,
+                threadId,
+                runId: null,
+                parentNodeId: null,
+                rootNodeId: nodeId,
+                kind: "user_input_request",
+                status: "waiting",
+                countsForRun: false,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                runtimeRequestId: requestId,
+                checkpointScopeId: null,
+                startedAt: now,
+                completedAt: null,
+              },
+            });
+            yield* boxProjections.apply({
+              id: EventId.make(`req:${requestId}`),
+              type: "runtime-request.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                id: requestId,
+                nodeId,
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind: "user_input",
+                status: "pending",
+                responseCapability: {
+                  type: "live",
+                  providerSessionId: sessionId,
+                },
+                createdAt: now,
+                resolvedAt: null,
+              },
+            });
+            yield* boxProjections.apply({
+              id: EventId.make(`item:${requestId}`),
+              type: "turn-item.updated",
+              threadId,
+              occurredAt: now,
+              payload: {
+                id: TurnItemId.make(`item:${requestId}`),
+                threadId,
+                runId: null,
+                nodeId,
+                providerThreadId: null,
+                providerTurnId: null,
+                nativeItemRef: null,
+                parentItemId: null,
+                ordinal: 1,
+                status: "waiting",
+                title: null,
+                startedAt: now,
+                completedAt: null,
+                updatedAt: now,
+                type: "user_input_request",
+                requestId,
+                questions: [
+                  {
+                    id: "choice",
+                    header: "Choice",
+                    question: "Pick one?",
+                    options: [{ label: "Alpha", description: "Option A" }],
+                    multiSelect: false,
+                  },
+                ],
+              },
+            });
+          });
+
+        const seedLaptopRemoteTask = (input: {
+          readonly parentThreadId: ThreadId;
+          readonly taskId: string;
+          readonly origin: "app_owned" | "provider_native";
+          readonly remoteEnvId: EnvironmentId;
+          readonly remoteThreadId: ThreadId;
+        }) =>
+          laptopEventSink.write({
+            events: [
+              {
+                id: EventId.make(`subagent:${input.taskId}`),
+                type: "subagent.updated",
+                threadId: input.parentThreadId,
+                occurredAt: DateTime.makeUnsafe(1),
+                payload: {
+                  id: NodeId.make(`node:${input.taskId}`),
+                  threadId: input.parentThreadId,
+                  runId: RunId.make("run:laptop:0"),
+                  parentNodeId: NodeId.make(`parent:${input.taskId}`),
+                  origin: input.origin,
+                  createdBy: "agent",
+                  driver: ProviderDriverKind.make("remote"),
+                  providerInstanceId: ProviderInstanceId.make("codex"),
+                  providerThreadId: null,
+                  childThreadId: null,
+                  remoteChild: {
+                    environmentId: input.remoteEnvId,
+                    threadId: input.remoteThreadId,
+                    label: "Box",
+                  },
+                  nativeTaskRef: null,
+                  prompt: "Do remote task",
+                  title: "Remote child",
+                  model: "gpt-5.4",
+                  status: "running",
+                  result: null,
+                  startedAt: DateTime.makeUnsafe(1),
+                  completedAt: null,
+                  updatedAt: DateTime.makeUnsafe(1),
+                },
+              },
+            ],
+          });
+
+        const parentFull = ThreadId.make("thread:laptop-full");
+        const otherCaller = ThreadId.make("thread:laptop-other");
+        const realChildId = ThreadId.make("thread:box:real-remote-child");
+
+        // Create the genuine remote child on Box and record its app-owned task on Laptop
+        yield* boxOrchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create:box:real-remote-child"),
+          threadId: realChildId,
+          projectId: boxProject,
+          title: "Real remote child",
+          modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          linkOrigin: {
+            sessionId: linkSessionId,
+            label: "T3 Code · Laptop",
+            access: "full-access",
+          },
+          delegatedFrom: {
+            environmentId: laptop.environmentId,
+            threadId: parentFull,
+            title: "Laptop parent",
+          },
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        yield* seedLaptopRemoteTask({
+          parentThreadId: parentFull,
+          taskId: "real-remote",
+          origin: "app_owned",
+          remoteEnvId: box.environmentId,
+          remoteThreadId: realChildId,
+        });
+        const realReqId = RuntimeRequestId.make("req:box:real-remote");
+        yield* seedBoxQuestion(realChildId, realReqId);
+
+        // 1. Other tools & other t3_pending_request actions from parent targeting its own child: NO header
+        yield* Ref.set(capturedHeaders, []);
+        const listRes = yield* callLaptop(parentFull, "t3_pending_request", {
+          environmentId: box.environmentId,
+          action: "list",
+          threadId: realChildId,
+        });
+        expect(listRes.isError).toBe(false);
+        const readQRes = yield* callLaptop(parentFull, "t3_pending_request", {
+          environmentId: box.environmentId,
+          action: "read",
+          threadId: realChildId,
+          requestId: realReqId,
+        });
+        expect(readQRes.isError).toBe(false);
+        const readThreadRes = yield* callLaptop(parentFull, "t3_thread_read", {
+          environmentId: box.environmentId,
+          threadId: realChildId,
+        });
+        expect(readThreadRes.isError).toBe(false);
+        const nonRespondHeaders = yield* Ref.get(capturedHeaders);
+        expect(nonRespondHeaders.length).toBeGreaterThanOrEqual(3);
+        expect(nonRespondHeaders.every((entry) => entry.delegatedChild === undefined)).toBe(true);
+
+        // 2. Different thread on source server, record for another environment, another child, or provider_native: NO header
+        yield* seedLaptopRemoteTask({
+          parentThreadId: otherCaller,
+          taskId: "wrong-env",
+          origin: "app_owned",
+          remoteEnvId: EnvironmentId.make("environment-elsewhere"),
+          remoteThreadId: realChildId,
+        });
+        yield* seedLaptopRemoteTask({
+          parentThreadId: otherCaller,
+          taskId: "wrong-child",
+          origin: "app_owned",
+          remoteEnvId: box.environmentId,
+          remoteThreadId: ThreadId.make("thread:box:other-child"),
+        });
+        yield* seedLaptopRemoteTask({
+          parentThreadId: otherCaller,
+          taskId: "provider-native",
+          origin: "provider_native",
+          remoteEnvId: box.environmentId,
+          remoteThreadId: realChildId,
+        });
+        yield* Ref.set(capturedHeaders, []);
+        const wrongCallerRes = yield* callLaptop(otherCaller, "t3_pending_request", {
+          environmentId: box.environmentId,
+          action: "respond",
+          threadId: realChildId,
+          requestId: realReqId,
+          answers: { choice: "Alpha" },
+        });
+        expect(wrongCallerRes.isError).toBe(true);
+        expect((yield* Ref.get(capturedHeaders)).every((h) => h.delegatedChild === undefined)).toBe(
+          true,
+        );
+        expect((yield* boxProjections.getRuntimeRequest(realChildId, realReqId))?.status).toBe(
+          "pending",
+        );
+
+        // 3. Real recorded remote task: parent's answer sends T3-Delegated-Child and is accepted
+        yield* Ref.set(capturedHeaders, []);
+        const realAnswerRes = yield* callLaptop(parentFull, "t3_pending_request", {
+          environmentId: box.environmentId,
+          action: "respond",
+          threadId: realChildId,
+          requestId: realReqId,
+          answers: { choice: "Alpha" },
+        });
+        expect(realAnswerRes.isError, JSON.stringify(realAnswerRes.content)).toBe(false);
+        const answerHeaders = yield* Ref.get(capturedHeaders);
+        expect(answerHeaders.map((h) => h.delegatedChild)).toContain(
+          encodeURIComponent(realChildId),
+        );
+        const resolvedReq = yield* boxProjections.getRuntimeRequest(realChildId, realReqId);
+        expect(resolvedReq?.status).toBe("resolved");
+        expect(resolvedReq?.answerProvenance?.responder?.agentOriginated).toBe(true);
+        expect(resolvedReq?.answerProvenance?.responder).not.toHaveProperty("linked");
+        expect(resolvedReq?.answerProvenance?.responder).not.toHaveProperty(
+          "delegatedChildThreadId",
+        );
+
+        // Other write tools (t3_thread_organize) targeting the recorded remote child send NO T3-Delegated-Child header
+        yield* Ref.set(capturedHeaders, []);
+        const pinChildRes = yield* callLaptop(parentFull, "t3_thread_organize", {
+          environmentId: box.environmentId,
+          threadId: realChildId,
+          action: "pin",
+        });
+        expect(pinChildRes.isError, JSON.stringify(pinChildRes.content)).toBe(false);
+        expect((yield* Ref.get(capturedHeaders)).length).toBeGreaterThanOrEqual(1);
+        expect((yield* Ref.get(capturedHeaders)).every((h) => h.delegatedChild === undefined)).toBe(
+          true,
+        );
+
+        // 4. Ordinary remote t3_thread_launch claiming delegatedFrom: NO header sent, receiver refuses with A16 text
+        const forgedLaunch = yield* callLaptop(parentFull, "t3_thread_launch", {
+          environmentId: box.environmentId,
+          projectId: boxProject,
+          title: "Forged remote launch",
+          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+          delegatedFrom: {
+            environmentId: laptop.environmentId,
+            threadId: parentFull,
+            title: "Forged parent claim",
+          },
+        });
+        expect(forgedLaunch.isError, JSON.stringify(forgedLaunch.content)).toBe(false);
+        const forgedThreadId = (forgedLaunch.structuredContent as { threadId: ThreadId }).threadId;
+        const forgedReqId = RuntimeRequestId.make("req:box:forged");
+        yield* seedBoxQuestion(forgedThreadId, forgedReqId);
+
+        yield* Ref.set(capturedHeaders, []);
+        const forgedAnswerRes = yield* callLaptop(parentFull, "t3_pending_request", {
+          environmentId: box.environmentId,
+          action: "respond",
+          threadId: forgedThreadId,
+          requestId: forgedReqId,
+          answers: { choice: "Alpha" },
+        });
+        expect((yield* Ref.get(capturedHeaders)).every((h) => h.delegatedChild === undefined)).toBe(
+          true,
+        );
+        expect(forgedAnswerRes.isError).toBe(true);
+        expect(failureOf(forgedAnswerRes).message).toBe(
+          orchestratorMcpQuestionAnswerRefused({
+            id: forgedThreadId,
+            title: "Forged remote launch",
+          }),
+        );
+        expect((yield* boxProjections.getRuntimeRequest(forgedThreadId, forgedReqId))?.status).toBe(
+          "pending",
+        );
+        const forgedProjection = yield* boxProjections.getThreadProjection(forgedThreadId);
+        expect(
+          forgedProjection.messages.find((m) => m.id === `async-answer:${forgedReqId}`),
+        ).toBeUndefined();
+      }),
+    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

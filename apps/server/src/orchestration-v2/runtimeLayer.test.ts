@@ -4409,6 +4409,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
                     linked: {
                       sessionId: `${threadId}:client`,
                       senderThread: { environmentId: peerEnvId, threadId: peerParentId },
+                      delegatedChildThreadId: threadId,
                     },
                   }
                 : from === "an agent's session"

@@ -955,7 +955,7 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       });
 
       const answered = yield* call(
-        linkedScopeWithSender(trusted, remoteParent),
+        linkedScopeWithSender(trusted, remoteParent, threadId),
         "t3_pending_request",
         {
           action: "respond",
@@ -1010,11 +1010,13 @@ const linkedScopeWithSender = (
     readonly threadId: ThreadId;
     readonly title: string;
   },
+  delegatedChildThreadId?: ThreadId,
 ): McpInvocationContext.McpInvocationScope => ({
   ...base,
   client: {
     ...base.client!,
     ...(senderThread === undefined ? {} : { senderThread }),
+    ...(delegatedChildThreadId === undefined ? {} : { delegatedChildThreadId }),
   },
 });
 
@@ -1419,11 +1421,15 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
               startedModes: { runtimeMode: access, interactionMode: "default" },
             },
           });
-          const senderScope = linkedScopeWithSender(scope, {
-            environmentId: remoteEnv,
-            threadId: remoteParentId,
-            title: "Remote parent",
-          });
+          const senderScope = linkedScopeWithSender(
+            scope,
+            {
+              environmentId: remoteEnv,
+              threadId: remoteParentId,
+              title: "Remote parent",
+            },
+            childId,
+          );
           for (const capability of ["live", "message"] as const) {
             const requestId = RuntimeRequestId.make(`req:a2:${label}:${capability}`);
             yield* seedQuestion({ threadId: childId, requestId, capability, runId: childRun.id });
@@ -1813,43 +1819,65 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
         const cases = [
           {
             name: "user thread over full-access link",
-            scope: linkedScopeWithSender(trusted, validSender),
+            scope: linkedScopeWithSender(trusted, validSender, userThread),
             targetId: userThread,
             title: "User card A6",
             requestId: userReq,
           },
           {
             name: "non-delegated thread launched by same link",
-            scope: linkedScopeWithSender(trusted, validSender),
+            scope: linkedScopeWithSender(trusted, validSender, launchedNonDelegated),
             targetId: launchedNonDelegated,
             title: "Linked non-delegated A6",
             requestId: nonDelReq,
           },
           {
             name: "missing sender thread",
-            scope: trusted,
+            scope: linkedScopeWithSender(trusted, undefined, delegatedChild),
+            targetId: delegatedChild,
+            title: "Delegated A6",
+            requestId: delReq,
+          },
+          {
+            name: "missing T3-Delegated-Child attestation (older peer)",
+            scope: linkedScopeWithSender(trusted, validSender),
+            targetId: delegatedChild,
+            title: "Delegated A6",
+            requestId: delReq,
+          },
+          {
+            name: "T3-Delegated-Child naming a different thread",
+            scope: linkedScopeWithSender(trusted, validSender, userThread),
             targetId: delegatedChild,
             title: "Delegated A6",
             requestId: delReq,
           },
           {
             name: "wrong sender threadId",
-            scope: linkedScopeWithSender(trusted, {
-              environmentId: envA,
-              threadId: otherParentA,
-              title: "Other",
-            }),
+            scope: linkedScopeWithSender(
+              trusted,
+              {
+                environmentId: envA,
+                threadId: otherParentA,
+                title: "Other",
+              },
+              delegatedChild,
+            ),
             targetId: delegatedChild,
             title: "Delegated A6",
             requestId: delReq,
           },
           {
             name: "wrong sender environmentId",
-            scope: linkedScopeWithSender(trusted, {
-              environmentId: envOther,
-              threadId: parentA,
-              title: "Parent A",
-            }),
+            scope: linkedScopeWithSender(
+              trusted,
+              {
+                environmentId: envOther,
+                threadId: parentA,
+                title: "Parent A",
+              },
+              delegatedChild,
+            ),
             targetId: delegatedChild,
             title: "Delegated A6",
             requestId: delReq,
@@ -1859,6 +1887,7 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
             scope: linkedScopeWithSender(
               clientScope("other-trusted", true, "full-access"),
               validSender,
+              delegatedChild,
             ),
             targetId: delegatedChild,
             title: "Delegated A6",
@@ -1866,7 +1895,7 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
           },
           {
             name: "legacy nested local subagent with delegatedFrom",
-            scope: linkedScopeWithSender(trusted, validSender),
+            scope: linkedScopeWithSender(trusted, validSender, legacyNestedId),
             targetId: legacyNestedId,
             title: "Legacy nested A6",
             requestId: nestedReq,

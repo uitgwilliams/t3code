@@ -6,6 +6,7 @@ import {
   type OrchestrationV2LinkedSender,
   type OrchestrationV2UserInputQuestion,
   type ProviderUserInputAnswers,
+  type ThreadId,
   type UserInputAnswerSources,
   type UserInputResponder,
 } from "@t3tools/contracts";
@@ -16,6 +17,7 @@ export interface LinkedAnsweringClient {
   readonly senderThread?:
     | Pick<OrchestrationV2LinkedSender, "environmentId" | "threadId">
     | undefined;
+  readonly delegatedChildThreadId?: ThreadId | undefined;
 }
 
 export type AnsweringClientContext = UserInputResponder & {
@@ -72,7 +74,7 @@ export function canAgentAnswerQuestion(
   responder: AnsweringClientContext,
   thread: Pick<
     OrchestrationV2AppThread,
-    "lineage" | "creationSource" | "delegatedFrom" | "linkOrigin"
+    "id" | "lineage" | "creationSource" | "delegatedFrom" | "linkOrigin"
   >,
 ): boolean {
   if (
@@ -86,8 +88,10 @@ export function canAgentAnswerQuestion(
     );
   }
   const linked = responder.linked;
-  if (linked?.senderThread === undefined) return false;
+  if (linked?.senderThread === undefined || linked.delegatedChildThreadId === undefined)
+    return false;
   return (
+    linked.delegatedChildThreadId === thread.id &&
     thread.lineage.relationshipToParent !== "subagent" &&
     thread.delegatedFrom != null &&
     thread.linkOrigin?.sessionId === linked.sessionId &&

@@ -198,6 +198,24 @@ const make = Effect.gen(function* () {
             threadId: caller.id,
             title: caller.title,
           };
+    const delegatedChildThreadId =
+      toolName === "t3_pending_request" &&
+      args.action === "respond" &&
+      caller !== undefined &&
+      typeof args.threadId === "string"
+        ? yield* threads.getThreadRecords(caller.id, ["subagents"]).pipe(
+            Effect.map(
+              ({ subagents }) =>
+                subagents.find(
+                  (task) =>
+                    task.origin === "app_owned" &&
+                    task.remoteChild?.environmentId === environmentId &&
+                    task.remoteChild.threadId === args.threadId,
+                )?.remoteChild?.threadId,
+            ),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
     const call = (arguments_: Record<string, unknown>) =>
       peers.call({
         environmentId,
@@ -206,6 +224,7 @@ const make = Effect.gen(function* () {
         arguments: arguments_,
         limits,
         ...(sender === undefined ? {} : { sender }),
+        ...(delegatedChildThreadId === undefined ? {} : { delegatedChildThreadId }),
         success: success as Schema.Decoder<A>,
       });
     if (
