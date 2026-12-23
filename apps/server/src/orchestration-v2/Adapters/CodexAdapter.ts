@@ -10113,7 +10113,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                 .pipe(
                   // A steer Codex did not take is not waiting to be read; the caller handles the failure.
                   Effect.onError(() =>
-                    pendingSteers.delete(clientUserMessageId)
+                    pendingSteers.delete(clientUserMessageId) && !turnInput.passive
                       ? emitProviderEvent({ ...pendingSteer, status: "completed" })
                       : Effect.void,
                   ),

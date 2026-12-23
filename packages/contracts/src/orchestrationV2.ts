@@ -400,6 +400,8 @@ export const OrchestrationV2TurnCapabilities = Schema.Struct({
   supportsActiveSteering: Schema.Boolean,
   // Some native steering mechanisms cancel pending tools before consuming the message.
   activeSteeringInterruptsTools: Schema.optional(Schema.Boolean),
+  // Passive steering leaves foreground tools in place.
+  supportsPassiveSteering: Schema.optional(Schema.Boolean),
   // Some take text only, so a steer with attachments restarts the turn instead.
   activeSteeringAcceptsAttachments: Schema.optional(Schema.Boolean),
   // Only where a steer leaves a running automatic compaction intact; otherwise clients queue.
@@ -2336,6 +2338,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       ...base,
       type: Schema.Literal("notification"),
       ...OrchestrationV2Notification.fields,
+      steerMessageId: Schema.optional(MessageId),
       detailTruncated: Schema.optional(Schema.Boolean),
     }),
     Schema.Struct({

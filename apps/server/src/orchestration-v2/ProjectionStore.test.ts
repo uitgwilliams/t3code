@@ -5199,6 +5199,113 @@ it.effect("a fork reads older local history without indexing its parent", () =>
 );
 
 it.layer(layerTest)("ProjectionStoreV2", (it) => {
+  it.effect("indexes a joined PR wake and preserves its message when the provider reads it", () =>
+    Effect.gen(function* () {
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const sql = yield* SqlClient.SqlClient;
+      const threadId = yield* addRolledBackRecoveryCandidate("joined-pr-wake");
+      const run = (yield* store.getThreadRecords(threadId, ["runs"])).runs[0]!;
+      const now = yield* DateTime.now;
+      const messageId = MessageId.make("message:pr-watch:joined");
+      const notification = {
+        source: {
+          kind: "monitor",
+          pullRequest: {
+            host: "github.com",
+            repository: "example/project",
+            number: 1,
+            watchStartedAt: DateTime.formatIso(now),
+            headSha: "first",
+          },
+        },
+        outcome: "updated",
+        summary: "Checks passed",
+      } as const;
+      yield* store.apply({
+        id: EventId.make("event:pr-wake:message"),
+        type: "message.updated",
+        threadId,
+        runId: run.id,
+        occurredAt: now,
+        payload: {
+          id: messageId,
+          threadId,
+          runId: run.id,
+          nodeId: null,
+          role: "user",
+          createdBy: "agent",
+          creationSource: "server",
+          text: "Checks passed",
+          attachments: [],
+          streaming: false,
+          createdAt: now,
+          updatedAt: now,
+          notification,
+        },
+      });
+      const item = {
+        id: EventId.make("event:pr-wake:item"),
+        type: "turn-item.updated",
+        threadId,
+        runId: run.id,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make("turn-item:pr-wake"),
+          threadId,
+          runId: run.id,
+          nodeId: null,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          type: "notification",
+          status: "pending",
+          title: null,
+          ordinal: 1,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+          steerMessageId: messageId,
+          ...notification,
+        },
+      } as const satisfies OrchestrationV2DomainEvent;
+      yield* store.apply(item);
+      const unread = () =>
+        store.getThreadRecords(threadId, ["turnItems"], { unreadSteersOnly: true });
+      assert.deepEqual((yield* unread()).turnItems, [item.payload]);
+      const rows = () => sql`
+        SELECT run_id, created_at, updated_at,
+          json_extract(payload_json, '$.createdAt') AS payload_created,
+          json_extract(payload_json, '$.updatedAt') AS payload_updated,
+          json_extract(payload_json, '$.context') AS context
+        FROM orchestration_v2_projection_messages WHERE message_id = ${messageId}
+      `;
+      const timestamp = DateTime.formatIso(now);
+      const expected = [
+        {
+          run_id: run.id,
+          created_at: timestamp,
+          updated_at: timestamp,
+          payload_created: timestamp,
+          payload_updated: timestamp,
+          context: null,
+        },
+      ];
+      assert.deepEqual(yield* rows(), expected);
+
+      const readAt = DateTime.add(now, { seconds: 1 });
+      yield* store.apply({
+        ...item,
+        id: EventId.make("event:pr-wake:read"),
+        occurredAt: readAt,
+        payload: { ...item.payload, status: "completed", completedAt: readAt, updatedAt: readAt },
+      });
+      assert.deepEqual((yield* unread()).turnItems, []);
+      assert.deepEqual(yield* rows(), expected);
+      assert.equal((yield* store.getRun(threadId, run.id))?.userMessageId, run.userMessageId);
+    }),
+  );
+
   // regression: #25157 streamed payloads are not re-parsed to read their indexed timestamps
   it.effect.each([8, 128])("indexes late IDs on %i KiB streams without parsing JSON", (size) =>
     Effect.gen(function* () {

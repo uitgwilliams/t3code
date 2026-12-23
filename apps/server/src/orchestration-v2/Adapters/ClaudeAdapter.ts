@@ -5915,6 +5915,7 @@ interface ActiveClaudeTurnContext {
     {
       readonly messageId: MessageId;
       readonly text: string;
+      readonly passive: boolean;
       readonly liveQuery: ClaudeLiveQueryContext;
       readonly pdfReservation: Effect.Success<ReturnType<typeof reserveClaudePdfBudget>>;
       readonly appContextOffered: ReadonlyMap<string, string> | undefined;
@@ -10976,7 +10977,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           context: ActiveClaudeTurnContext,
           live: ClaudeLiveQueryContext,
         ) {
-          if (context.pendingSteers.size === 0) return;
+          const hasForegroundSteer = () =>
+            context.pendingSteers.values().some((steer) => !steer.passive);
+          if (!hasForegroundSteer()) return;
           const schedule = Effect.fnUntraced(function* (
             toolUseId: string,
             startedAt: DateTime.Utc,
@@ -10991,7 +10994,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               (yield* Clock.currentTimeMillis);
             const move = Effect.gen(function* () {
               if (
-                context.pendingSteers.size === 0 ||
+                !hasForegroundSteer() ||
                 context.steersClosed ||
                 live.stopping ||
                 (yield* Ref.get(activeTurn)) !== context ||
@@ -11174,8 +11177,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           const droppedSteers = [...input.context.pendingSteers];
           input.context.pendingSteers.clear();
           const currentQuery = yield* Ref.get(queryContext);
-          for (const [, { messageId, liveQuery }] of droppedSteers) {
+          for (const [, { messageId, liveQuery, passive }] of droppedSteers) {
             if (input.status !== "interrupted" && liveQuery !== currentQuery) continue;
+            // An error result does not identify which queued sends will still run.
+            if (
+              passive &&
+              (input.status !== "completed" ||
+                input.result?.subtype !== "success" ||
+                liveQuery.stopping ||
+                liveQuery.exitCause !== undefined)
+            )
+              continue;
             yield* emitSteerStatus(
               input.context,
               messageId,
@@ -11322,7 +11334,8 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           }
 
           if (input.status === "interrupted") {
-            for (const [uuid, { text, liveQuery }] of droppedSteers) {
+            for (const [uuid, { text, liveQuery, passive }] of droppedSteers) {
+              if (passive) continue;
               // Only a CLI proven to echo prompt uuids can leave a steer unconfirmed.
               if (
                 liveQuery.promptEchoMode !== "early" &&
@@ -16653,6 +16666,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             currentTurn.pendingSteers.set(steerUuid, {
               messageId,
               text: turnInput.message.text,
+              passive: turnInput.passive === true,
               liveQuery: existing,
               pdfReservation,
               appContextOffered,
@@ -16670,7 +16684,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               ),
             ).pipe(
               Effect.onError(() =>
-                currentTurn.pendingSteers.delete(steerUuid)
+                currentTurn.pendingSteers.delete(steerUuid) && !turnInput.passive
                   ? emitSteerStatus(currentTurn, messageId, "completed")
                   : Effect.void,
               ),
