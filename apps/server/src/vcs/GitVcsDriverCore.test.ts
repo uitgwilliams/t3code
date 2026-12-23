@@ -1979,6 +1979,78 @@ it.effect("reads worktrees from git that rejects worktree list -z", () =>
   ),
 );
 
+it.effect.each(["list", "before-fallback", "fallback", "validation"] as const)(
+  "stops worktree listing I/O at %s and leaves ungated listing unchanged",
+  (stage) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const cwd = yield* fs.realPath(yield* makeTmpDir());
+      const linked = path.join(yield* fs.realPath(yield* makeTmpDir()), "linked");
+      yield* initRepoWithCommit(cwd);
+      yield* git(cwd, ["worktree", "add", "--detach", linked]);
+      const oldGit = stage === "before-fallback" || stage === "fallback";
+      let enforceGate = true;
+      let stopped = false;
+      const subsequentReads: string[] = [];
+      const driver = yield* makeGitVcsDriverCore().pipe(
+        Effect.provideService(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) =>
+            Effect.gen(function* () {
+              if (!ChildProcess.isStandardCommand(command))
+                return yield* Effect.die("expected Git command");
+              if (stopped) subsequentReads.push("Git");
+              if (command.args.includes("worktree") && command.args.includes("list")) {
+                const nul = command.args.includes("-z");
+                if (
+                  enforceGate &&
+                  ((stage === "list" && nul) ||
+                    (stage === "before-fallback" && nul) ||
+                    (stage === "fallback" && !nul))
+                )
+                  stopped = true;
+                if (oldGit && nul) return makeFailedHandle("error: unknown switch z");
+              }
+              return yield* spawner.spawn(command);
+            }),
+          ),
+        ),
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fs,
+          realPath: (target) =>
+            Effect.tap(fs.realPath(target), () =>
+              Effect.sync(() => {
+                if (stopped) subsequentReads.push("realPath");
+                if (enforceGate && stage === "validation" && target === linked) stopped = true;
+              }),
+            ),
+          readFileString: (...args) =>
+            Effect.tap(fs.readFileString(...args), () =>
+              Effect.sync(() => {
+                if (stopped) subsequentReads.push("readFileString");
+              }),
+            ),
+        }),
+      );
+
+      const result = yield* Effect.result(
+        driver.listWorktreePaths(
+          cwd,
+          Effect.sync(() => !stopped),
+        ),
+      );
+      assert.isTrue(stopped, "stop trigger was reached");
+      assert.isEmpty(subsequentReads);
+      assert.isTrue(Result.isFailure(result), "a stopped listing must not return a partial list");
+
+      enforceGate = false;
+      stopped = false;
+      assert.deepEqual(yield* driver.listWorktreePaths(cwd), [cwd, linked]);
+    }).pipe(Effect.provide(layerTest), Effect.scoped),
+);
+
 it.effect("lists worktrees when git worktree list output exceeds 1 MB", () =>
   Effect.scoped(
     Effect.gen(function* () {
