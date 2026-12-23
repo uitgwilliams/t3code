@@ -4862,27 +4862,85 @@ describe("bounded storage cleanup sweeps", () => {
     },
   );
 
-  it.effect("keeps a checkout when a previously bound path becomes unresolvable", () =>
+  it.effect.each(["loop", "missing"] as const)(
+    "keeps a checkout when only an earlier resolution ties an unavailable alias to it (%s)",
+    (change) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* pausedMeasurementFixture();
+          const alias = `${fixture.config.stateDir}/alias`;
+          yield* fixture.fs.symlink(fixture.worktree, alias);
+          fixture.setDeletedThreads([
+            makeThread("deleted", "feature", alias, { deletedAt: at(-DAY_MS) }),
+          ]);
+
+          const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
+          yield* Deferred.await(fixture.measuring);
+          yield* fixture.fs.remove(alias);
+          if (change === "loop") yield* fixture.fs.symlink(alias, alias);
+          yield* Deferred.succeed(fixture.resume, undefined);
+
+          const report = yield* Fiber.join(run);
+          expect(report.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
+            outcome: "kept",
+            reason: "A related worktree path could not be resolved",
+          });
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+          if (change === "missing") {
+            yield* fixture.service.runNow;
+            expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+          }
+        }),
+      ),
+  );
+
+  it.effect.each(["missing", "beneath a file"] as const)(
+    "uses a deleted nested binding that is %s for quiet time before removing the checkout",
+    (kind) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW_MS);
+          const fixture = yield* cleanupFixture();
+          const nested = `${fixture.worktree}/${kind === "missing" ? "absent" : "tracked.txt/absent"}`;
+          fixture.setDeletedThreads([
+            makeThread("nested", "feature", nested, {
+              deletedAt: at(-DAY_MS),
+              latestRunCompletedAt: at(-DAY_MS),
+            }),
+          ]);
+
+          const recent = yield* fixture.service.runNow;
+          expect(recent.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
+            outcome: "kept",
+            reason: "Active within the last 48 hours",
+          });
+          yield* TestClock.adjust("24 hours");
+
+          const quiet = yield* fixture.service.runNow;
+          expect(quiet.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
+            outcome: "removed",
+          });
+          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+        }),
+      ),
+  );
+
+  it.effect("keeps a checkout when a live binding to a missing nested directory appears", () =>
     runCleanupTest(
       Effect.gen(function* () {
         yield* TestClock.setTime(NOW_MS);
         const fixture = yield* pausedMeasurementFixture();
-        const alias = `${fixture.config.stateDir}/alias`;
-        yield* fixture.fs.symlink(fixture.worktree, alias);
-        fixture.setDeletedThreads([
-          makeThread("deleted", "feature", alias, { deletedAt: at(-DAY_MS) }),
-        ]);
-
+        const owner = shell({ branch: "feature", worktreePath: fixture.worktree });
         const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
         yield* Deferred.await(fixture.measuring);
-        yield* fixture.fs.remove(alias);
-        yield* fixture.fs.symlink(alias, alias);
+        fixture.setThreads([owner, makeThread("nested", "feature", `${fixture.worktree}/absent`)]);
         yield* Deferred.succeed(fixture.resume, undefined);
 
         const report = yield* Fiber.join(run);
         expect(report.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
           outcome: "kept",
-          reason: "A related worktree path could not be resolved",
+          reason: "Shared by 2 threads",
         });
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
       }),
@@ -5593,6 +5651,51 @@ describe("bounded storage cleanup sweeps", () => {
       }
       return { name, path: folder };
     });
+
+    it.effect(
+      "removes a task folder with an already removed checkout bound to a deleted thread",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* cleanupFixture();
+            const repo = yield* createTrackedRepo(fixture, "nested");
+            const context = yield* Layer.build(
+              layerTaskFoldersWithGit({
+                workspaceRoot: fixture.repo,
+                trackedFolders: [repo],
+                thread: null,
+              }).pipe(Layer.provide(NodeCrypto.layer)),
+            );
+            const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+            const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+            const { taskFolder } = yield* taskFolders.create({
+              plan: plan!,
+              branch: "task",
+              projectStart: { refName: "main", baseRefName: "main" },
+              startFromOrigin: false,
+              projectCommands: "permitted",
+            });
+            const nested = taskFolder.repositories[0]!.worktreePath;
+            yield* fixture.command(repo.path, ["worktree", "remove", nested]);
+            fixture.setTaskFolders(taskFolders);
+            fixture.setThreads([]);
+            fixture.setDeletedThreads([
+              makeThread("task", "task", taskFolder.root, { deletedAt: at(-DAY_MS) }),
+              makeThread("nested", "task", nested, { deletedAt: at(-DAY_MS) }),
+            ]);
+
+            const report = yield* fixture.service.runNow;
+            expect(
+              report.entries.find((entry) => entry.path === taskFolder.projectPath),
+            ).toMatchObject({
+              outcome: "removed",
+              reason: "Thread was deleted",
+            });
+            expect(yield* fixture.fs.exists(taskFolder.projectPath)).toBe(false);
+          }),
+        ),
+    );
 
     it.effect("charges link-only task folder removals against the candidate cap", () =>
       runCleanupTest(

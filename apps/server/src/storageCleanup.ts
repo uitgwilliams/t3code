@@ -237,6 +237,10 @@ const WORKTREE_BYTES_ENTRY_LIMIT = 2_000_000;
 const isGitCommandError = Schema.is(GitCommandError);
 const errorCode = (error: PlatformError) =>
   error.cause instanceof Error && "code" in error.cause ? error.cause.code : undefined;
+const isMissingPathError = (error: PlatformError) => {
+  const code = errorCode(error);
+  return error.reason._tag === "NotFound" || code === "ENOENT" || code === "ENOTDIR";
+};
 
 function cleanupFailureReason(error: { readonly message: string }) {
   return isGitCommandError(error)
@@ -2356,9 +2360,7 @@ const make = Effect.gen(function* () {
       if (cached !== undefined) return cached;
       const realPath = yield* fs.realPath(resolved).pipe(
         Effect.catch((error) => {
-          const code = errorCode(error);
-          if (error.reason._tag === "NotFound" || code === "ENOENT" || code === "ENOTDIR")
-            missingPaths.add(resolved);
+          if (isMissingPathError(error)) missingPaths.add(resolved);
           return Effect.succeed(resolved);
         }),
       );
@@ -2366,12 +2368,12 @@ const make = Effect.gen(function* () {
       canonicalPaths.set(resolved, key);
       return key;
     });
-    const freshPathKey = Effect.fnUntraced(function* (target: string) {
+    const readFreshPathKey = Effect.fnUntraced(function* (target: string) {
       if (isWslSharePath(target)) return pathKey(target);
-      const resolved = path.resolve(target);
-      const realPath = yield* resolvePath(resolved);
-      return realPath === null ? null : pathKey(realPath);
+      return yield* fs.realPath(path.resolve(target)).pipe(Effect.map(pathKey));
     });
+    const freshPathKey = (target: string) =>
+      readFreshPathKey(target).pipe(Effect.orElseSucceed(() => null));
     const scratchRootKey = scratchRoot === null ? null : pathKey(scratchRoot);
     // A deleted thread without a branch owns only a scratch folder.
     const allDeletedThreads = yield* readDeletedWithWorktree();
@@ -2402,21 +2404,26 @@ const make = Effect.gen(function* () {
       target: string,
       guardedPaths: ReadonlyArray<string>,
     ) {
-      const fresh = yield* freshPathKey(target);
-      if (fresh !== null) return fresh;
-      const named = path.resolve(target);
-      const namedKey = pathKey(named);
-      // An earlier resolution can only preserve a hold when a fresh resolution fails.
-      const spellings = [namedKey, canonicalPaths.get(named), projectRealPaths.get(named)];
-      const overlaps = guardedPaths.some((guarded) => {
-        const key = pathKey(guarded);
-        return spellings.some((spelling) => {
-          if (spelling === undefined) return false;
-          const other = pathKey(spelling);
-          return key === other || insideKey(key, other) || insideKey(other, key);
-        });
-      });
-      return overlaps ? null : namedKey;
+      return yield* readFreshPathKey(target).pipe(
+        Effect.catch((error) => {
+          const named = path.resolve(target);
+          const namedKey = pathKey(named);
+          const overlaps = (spelling: string | undefined) => {
+            if (spelling === undefined) return false;
+            const key = pathKey(spelling);
+            return guardedPaths.some((guarded) => {
+              const guard = pathKey(guarded);
+              return guard === key || insideKey(guard, key) || insideKey(key, guard);
+            });
+          };
+          if (overlaps(namedKey))
+            return Effect.succeed(isMissingPathError(error) ? namedKey : null);
+          // A formerly bound alias may have been removed or retargeted during the sweep.
+          const wasBound =
+            overlaps(canonicalPaths.get(named)) || overlaps(projectRealPaths.get(named));
+          return Effect.succeed(wasBound ? null : namedKey);
+        }),
+      );
     });
     const resolveDefaultBranch = Effect.fnUntraced(function* (
       repositoryCwd: string,
