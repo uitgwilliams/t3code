@@ -7,6 +7,7 @@ import {
   type RunId,
   idleCompactionOf,
   isProviderAvailable,
+  orchestratorMcpQuestionBlocksSend,
   MessageId,
   type ModelSelection,
   OPENCODE_TRIAL_SANDBOX_OPTION,
@@ -4573,13 +4574,21 @@ const make = Effect.gen(function* () {
             Effect.mapError((error) =>
               isThreadManagementError(error)
                 ? threadManagementFailure(error)
-                : error._tag === "OrchestratorSteerBlockedByQuestionError" ||
-                    error._tag === "OrchestratorSubagentThreadReadOnlyError"
-                  ? failure("thread_not_sendable", error.message)
-                  : failure(
-                      "orchestration_error",
-                      `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
-                    ),
+                : error._tag === "OrchestratorSteerBlockedByQuestionError"
+                  ? failure(
+                      "thread_not_sendable",
+                      orchestratorMcpQuestionBlocksSend(
+                        error.threadId,
+                        error.requestIds,
+                        scope.client?.linked,
+                      ),
+                    )
+                  : error._tag === "OrchestratorSubagentThreadReadOnlyError"
+                    ? failure("thread_not_sendable", error.message)
+                    : failure(
+                        "orchestration_error",
+                        `Unable to send to thread ${input.threadId}: ${userFacingDispatchErrorMessage(error) ?? errorMessage(error)}`,
+                      ),
             ),
           );
         return {

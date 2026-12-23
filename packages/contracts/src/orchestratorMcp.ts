@@ -256,19 +256,27 @@ export type OrchestratorMcpDelegateTaskInput = typeof OrchestratorMcpDelegateTas
 export const orchestratorMcpQuestionBlocksSend = (
   threadId: string,
   requestIds: ReadonlyArray<string>,
-): string =>
-  `Nothing was sent: thread ${threadId} is waiting on a question, and a message cannot reach it. Read the question with t3_pending_request action read, threadId ${threadId}, and requestId ${requestIds.join(" or ")}. Only the user, or the thread's direct parent when it is a delegated child, can answer it: if this thread is your direct delegated child and the answer follows from the user's instructions, answer with action respond; otherwise ask the user to answer it. Never guess an answer.`;
+  linked = false,
+): string => {
+  const guidance = linked
+    ? "Ask the user to answer it in G3 Code."
+    : "Only the user, or the thread's direct parent when it is a local delegated child, can answer it. If this is your local direct delegated child and the answer follows from the user's instructions, answer with action respond. Otherwise ask the user to answer it. Never guess an answer.";
+  return `Nothing was sent: thread ${threadId} is waiting on a question, and a message cannot reach it. Read the question with t3_pending_request action read, threadId ${threadId}, and requestId ${requestIds.join(" or ")}. ${guidance}`;
+};
 
 /** Why an agent caller was refused when trying to answer a pending question card. */
-export const orchestratorMcpQuestionAnswerRefused = (thread: {
-  readonly id: string;
-  readonly title: string;
-}): string => {
+export const orchestratorMcpQuestionAnswerRefused = (
+  thread: { readonly id: string; readonly title: string },
+  linked = false,
+): string => {
   const trimmed = thread.title.trim();
   const title =
     Array.from(trimmed).length > 200 ? `${Array.from(trimmed).slice(0, 200).join("")}...` : trimmed;
   const label = title.length > 0 ? `"${title}" (${thread.id})` : thread.id;
-  return `Refused: the question card in thread ${label} is still open. Only the user, or the thread's direct parent when it is a delegated child, can answer it. Do not retry.`;
+  const guidance = linked
+    ? "Ask the user to answer it in G3 Code."
+    : "Only the user, or the thread's direct parent when it is a delegated child, can answer it.";
+  return `Refused: the question card in thread ${label} is still open. ${guidance} Do not retry.`;
 };
 
 /** Why `t3_thread_send` refused a subagent its provider runs. Nothing was sent or claimed. */
@@ -354,7 +362,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   resultContextTransferId: Schema.NullOr(ContextTransferId),
   hasPendingQuestion: Schema.Boolean.annotate({
     description:
-      "A question blocks the child and ends a wait. Answer via `t3_pending_request` on `childThreadId`, or the user does.",
+      "A question blocks the child and ends a wait. Answer via `t3_pending_request` for a local direct child. For a linked child, ask the user to answer.",
   }),
   pendingApproval: Schema.NullOr(
     Schema.Struct({ requestId: RuntimeRequestId, kind: ProviderRequestKind, runId: RunId }),
@@ -706,7 +714,7 @@ export const OrchestratorMcpThreadDetail = Schema.Struct({
   pendingRequestCount: NonNegativeInt,
   /** Pending approval, user-input and secret requests on this thread, sorted by createdAt then requestId. Absent from linked environments that predate it. */
   pendingRequests: Schema.optional(Schema.Array(OrchestratorMcpPendingRequest)),
-  /** Live questions the active turn waits on; read them with `t3_pending_request`, or answer them if this is your direct delegated child. Absent when none. */
+  /** Live questions the active turn waits on; read them with `t3_pending_request`, or answer them if this is your local direct delegated child. Absent when none. */
   pendingQuestionRequestIds: Schema.optional(Schema.Array(RuntimeRequestId)),
   archived: Schema.Boolean,
   settled: Schema.Boolean,

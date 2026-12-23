@@ -55,7 +55,6 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
-import { remoteQuestionNotice } from "./remoteQuestion.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 
 /** How long one follow of a remote task waits on its thread there before checking again. */
@@ -374,35 +373,29 @@ const make = Effect.gen(function* () {
       const title = input.title ?? parent.thread.title;
       yield* beforePeerLaunch ?? Effect.void;
       const launched = yield* forwarding
-        .call(
-          scope,
-          ProjectToolkit.tools.t3_thread_launch,
-          target.environmentId,
-          {
-            projectId,
-            title,
-            modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
-            ...(runtimeMode === undefined ? {} : { runtimeMode }),
-            ...(interactionMode === undefined ? {} : { interactionMode }),
-            // A remote worktree branches from the peer project's default branch, fetching only its configured remote.
-            ...(input.isolation === "worktree"
-              ? { workspaceStrategy: { type: "worktree" as const, startFromOrigin: true } }
-              : {}),
-            message: task,
-            clientRequestId:
-              logicalKey === undefined
-                ? `delegate:${scope.thread.threadId}:${key}`
-                : `delegate:logical:${logicalKey}`,
-            // The thread there shows it is this thread's subagent, with a way back.
-            delegatedFrom: {
-              environmentId: hereId,
-              threadId: parent.thread.id,
-              title: parent.thread.title,
-              taskOwnedPullRequestWatches: true,
-            },
+        .call(scope, ProjectToolkit.tools.t3_thread_launch, target.environmentId, {
+          projectId,
+          title,
+          modelSelection: { instanceId, model, ...(options === undefined ? {} : { options }) },
+          ...(runtimeMode === undefined ? {} : { runtimeMode }),
+          ...(interactionMode === undefined ? {} : { interactionMode }),
+          // A remote worktree branches from the peer project's default branch, fetching only its configured remote.
+          ...(input.isolation === "worktree"
+            ? { workspaceStrategy: { type: "worktree" as const, startFromOrigin: true } }
+            : {}),
+          message: task,
+          clientRequestId:
+            logicalKey === undefined
+              ? `delegate:${scope.thread.threadId}:${key}`
+              : `delegate:logical:${logicalKey}`,
+          // The thread there shows it is this thread's subagent, with a way back.
+          delegatedFrom: {
+            environmentId: hereId,
+            threadId: parent.thread.id,
+            title: parent.thread.title,
+            taskOwnedPullRequestWatches: true,
           },
-          { delegatedLaunch: true },
-        )
+        })
         .pipe(
           Effect.catchIf(
             (error) =>
@@ -857,7 +850,7 @@ const make = Effect.gen(function* () {
         commandId: CommandId.make(`server:${prefix}${id}`),
         threadId: parentThreadId,
         messageId: MessageId.make(`message:${prefix}${id}`),
-        text: remoteQuestionNotice(taskId, remote.environmentId, remote.threadId, id),
+        text: `Delegated task ${taskId} is blocked on a question. Read it with t3_pending_request action read with environmentId ${remote.environmentId}, threadId ${remote.threadId}, and requestId ${id}. Ask the user to answer it in G3 Code.`,
         notification: {
           source: { kind: "delegated_task", taskIds: [taskId] },
           ...(task.runId === null ? {} : { sourceRunId: task.runId }),

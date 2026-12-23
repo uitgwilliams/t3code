@@ -15,7 +15,6 @@ import { Tool, Toolkit } from "effect/ai";
 import * as TestClock from "effect/testing/TestClock";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 
-import { ThreadId } from "@t3tools/contracts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
@@ -383,72 +382,4 @@ it.effect.each([
     // A lost transport says nothing lasting about the link, so the listing stays clean.
     expect(outcomes).toEqual([]);
   }),
-);
-
-it.effect(
-  "F-2: sends T3-Delegated-Child only on tools/call when delegatedChildThreadId is provided",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const seenHeaders: Array<{
-          readonly delegatedChild: string | undefined;
-          readonly isToolsCall: boolean;
-        }> = [];
-        const http = HttpClient.make((request) => {
-          const text =
-            request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : "";
-          seenHeaders.push({
-            delegatedChild: request.headers[McpInvocationContext.DELEGATED_CHILD_HEADER],
-            isToolsCall: text.includes('"method":"tools/call"'),
-          });
-          const body = text.includes('"method":"tools/call"') ? probeResult : "";
-          return Effect.succeed(
-            HttpClientResponse.fromWeb(
-              request,
-              new Response(body, {
-                status: text.includes('"notifications/initialized"') ? 202 : 200,
-                headers: { "mcp-session-id": "session-f2" },
-              }),
-            ),
-          );
-        });
-        const box = descriptorOf("environment-box", "Box");
-        const context = yield* Layer.build(
-          PeerMcpClient.layer.pipe(
-            Layer.provide(
-              Layer.mergeAll(
-                Layer.succeed(HttpClient.HttpClient, http),
-                layerHere,
-                layerFixedPeerLink(box),
-              ),
-            ),
-          ),
-        );
-        const client = Context.get(context, PeerMcpClient.PeerMcpClient);
-        const childId = ThreadId.make("thread:remote/child:1");
-
-        yield* client.call({
-          environmentId: box.environmentId,
-          tool: "probe",
-          arguments: {},
-          limits: { runtimeMode: "auto", interactionMode: "default" },
-          delegatedChildThreadId: childId,
-          success: Result,
-        });
-        yield* client.call({
-          environmentId: box.environmentId,
-          tool: "probe",
-          arguments: {},
-          limits: { runtimeMode: "auto", interactionMode: "default" },
-          success: Result,
-        });
-
-        expect(seenHeaders).toEqual([
-          { delegatedChild: undefined, isToolsCall: false },
-          { delegatedChild: undefined, isToolsCall: false },
-          { delegatedChild: encodeURIComponent(childId), isToolsCall: true },
-          { delegatedChild: undefined, isToolsCall: true },
-        ]);
-      }),
-    ),
 );

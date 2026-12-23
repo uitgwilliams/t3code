@@ -14066,7 +14066,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return yield* new OrchestratorDispatchError({
             commandId: command.commandId,
             commandType: command.type,
-            cause: orchestratorMcpQuestionAnswerRefused(targetThread),
+            cause: orchestratorMcpQuestionAnswerRefused(targetThread, clientResponder.linked),
           });
         }
       }

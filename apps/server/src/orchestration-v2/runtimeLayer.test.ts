@@ -4265,7 +4265,6 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     | "mobile"
     | "an agent's tool"
     | "a delegated child's tool"
-    | "an MCP client's tool"
     | "an agent's session"
     | "an unknown session"
     | "a CLI-paired session"
@@ -4274,7 +4273,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   const restartWithOpenCard = (
     threadId: ThreadId,
     held: ReadonlyArray<"person" | "agent">,
-    kind: "top-level" | "local-child" | "linked-child" = "top-level",
+    kind: "top-level" | "local-child" = "top-level",
   ) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -4282,59 +4281,38 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
       const parentId = ThreadId.make(`${threadId}:parent`);
-      const peerEnvId = EnvironmentId.make("env:restart-card-peer");
-      const peerParentId = ThreadId.make(`${threadId}:peer-parent`);
       const queue = yield* queueTestThread(threadId);
-      if (kind !== "top-level") {
-        if (kind === "local-child") {
-          yield* orchestrator.dispatch({
-            type: "thread.create",
-            createdBy: "user",
-            creationSource: "web",
-            commandId: CommandId.make(`${parentId}:create`),
-            threadId: parentId,
-            projectId: ProjectId.make(`${threadId}:project`),
-            title: "Parent",
-            modelSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: process.cwd(),
-          });
-        }
+      if (kind === "local-child") {
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${parentId}:create`),
+          threadId: parentId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          title: "Parent",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
         const current = yield* projections.getThread(threadId);
         yield* projections.apply({
           id: EventId.make(`${threadId}:delegated-shape`),
           type: "thread.created",
           threadId,
           occurredAt: current.createdAt,
-          payload:
-            kind === "local-child"
-              ? {
-                  ...current,
-                  lineage: {
-                    parentThreadId: parentId,
-                    relationshipToParent: "subagent",
-                    rootThreadId: parentId,
-                  },
-                  createdBy: "agent",
-                  creationSource: "mcp",
-                }
-              : {
-                  ...current,
-                  linkOrigin: {
-                    sessionId: `${threadId}:client`,
-                    label: "Peer",
-                    access: "full-access",
-                  },
-                  delegatedFrom: {
-                    environmentId: peerEnvId,
-                    threadId: peerParentId,
-                    title: "Peer parent",
-                  },
-                  createdBy: "agent",
-                  creationSource: "mcp",
-                },
+          payload: {
+            ...current,
+            lineage: {
+              parentThreadId: parentId,
+              relationshipToParent: "subagent",
+              rootThreadId: parentId,
+            },
+            createdBy: "agent",
+            creationSource: "mcp",
+          },
         });
       }
       yield* queue.send("asking", "user", true);
@@ -4377,9 +4355,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             ? "agentThread"
             : from === "a delegated child's tool"
               ? "delegatedChild"
-              : from === "an MCP client's tool"
-                ? "mcpClient"
-                : undefined;
+              : undefined;
         const agentTool = toolAuthKind !== undefined;
         const dispatched = orchestrator.dispatch(
           ThreadManagementService.withCreationProvenance(
@@ -4402,23 +4378,13 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
             sessionId: `${threadId}:client`,
             ...(toolAuthKind === "agentThread" || toolAuthKind === "delegatedChild"
               ? { authKind: toolAuthKind, threadId: parentId, agentOriginated: true }
-              : toolAuthKind === "mcpClient"
-                ? {
-                    authKind: "mcpClient" as const,
-                    agentOriginated: true,
-                    linked: {
-                      sessionId: `${threadId}:client`,
-                      senderThread: { environmentId: peerEnvId, threadId: peerParentId },
-                      delegatedChildThreadId: threadId,
-                    },
-                  }
-                : from === "an agent's session"
-                  ? { authKind: "agentToken", agentOriginated: true }
-                  : from === "an unknown session"
-                    ? { authKind: "unknown", agentOriginated: null }
-                    : from === "a CLI-paired session"
-                      ? { authKind: "cliPairing", agentOriginated: null }
-                      : { authKind: "ownerUi", agentOriginated: false }),
+              : from === "an agent's session"
+                ? { authKind: "agentToken", agentOriginated: true }
+                : from === "an unknown session"
+                  ? { authKind: "unknown", agentOriginated: null }
+                  : from === "a CLI-paired session"
+                    ? { authKind: "cliPairing", agentOriginated: null }
+                    : { authKind: "ownerUi", agentOriginated: false }),
           }),
         );
       };
@@ -4503,22 +4469,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  const agentOrNobody = [
-    "an agent's tool",
-    "a delegated child's tool",
-    "an MCP client's tool",
-    "nobody known",
-  ] as const;
+  const agentOrNobody = ["an agent's tool", "a delegated child's tool", "nobody known"] as const;
   const threadKindFor = (from: (typeof agentOrNobody)[number]) =>
     from === "an agent's tool" || from === "a delegated child's tool"
       ? ("local-child" as const)
-      : from === "an MCP client's tool"
-        ? ("linked-child" as const)
-        : ("top-level" as const);
+      : ("top-level" as const);
   const storedResponder: Record<(typeof agentOrNobody)[number], ReadonlyArray<unknown>> = {
     "an agent's tool": ["agentThread", true],
     "a delegated child's tool": ["delegatedChild", true],
-    "an MCP client's tool": ["mcpClient", true],
     "nobody known": [undefined, undefined],
   };
   it.effect.each(agentOrNobody)("holds an answer from %s behind held messages", (from) =>

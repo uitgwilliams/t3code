@@ -3,25 +3,15 @@ import {
   type EnvironmentId,
   type OrchestrationV2AppThread,
   type OrchestrationV2Command,
-  type OrchestrationV2LinkedSender,
   type OrchestrationV2UserInputQuestion,
   type ProviderUserInputAnswers,
-  type ThreadId,
   type UserInputAnswerSources,
   type UserInputResponder,
 } from "@t3tools/contracts";
 import * as Context from "effect/Context";
 
-export interface LinkedAnsweringClient {
-  readonly sessionId: string;
-  readonly senderThread?:
-    | Pick<OrchestrationV2LinkedSender, "environmentId" | "threadId">
-    | undefined;
-  readonly delegatedChildThreadId?: ThreadId | undefined;
-}
-
 export type AnsweringClientContext = UserInputResponder & {
-  readonly linked?: LinkedAnsweringClient | undefined;
+  readonly linked?: true;
 };
 
 // Transports supply the responder independently of the client command and its receipt fingerprint.
@@ -72,31 +62,14 @@ export function storedUserInputResponder(
 
 export function canAgentAnswerQuestion(
   responder: AnsweringClientContext,
-  thread: Pick<
-    OrchestrationV2AppThread,
-    "id" | "lineage" | "creationSource" | "delegatedFrom" | "linkOrigin"
-  >,
+  thread: Pick<OrchestrationV2AppThread, "lineage" | "creationSource">,
 ): boolean {
-  if (
-    (responder.authKind === "agentThread" || responder.authKind === "delegatedChild") &&
-    responder.threadId !== undefined
-  ) {
-    return (
-      thread.lineage.relationshipToParent === "subagent" &&
-      thread.lineage.parentThreadId === responder.threadId &&
-      !isProviderNativeSubagentThread(thread)
-    );
-  }
-  const linked = responder.linked;
-  if (linked?.senderThread === undefined || linked.delegatedChildThreadId === undefined)
-    return false;
   return (
-    linked.delegatedChildThreadId === thread.id &&
-    thread.lineage.relationshipToParent !== "subagent" &&
-    thread.delegatedFrom != null &&
-    thread.linkOrigin?.sessionId === linked.sessionId &&
-    linked.senderThread.environmentId === thread.delegatedFrom.environmentId &&
-    linked.senderThread.threadId === thread.delegatedFrom.threadId
+    (responder.authKind === "agentThread" || responder.authKind === "delegatedChild") &&
+    responder.threadId !== undefined &&
+    thread.lineage.relationshipToParent === "subagent" &&
+    thread.lineage.parentThreadId === responder.threadId &&
+    !isProviderNativeSubagentThread(thread)
   );
 }
 

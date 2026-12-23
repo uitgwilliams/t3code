@@ -69,11 +69,15 @@ it("preserves optional consume-schedule fields through the MCP and WebSocket inp
 
 it("A15: question-blocking guidance and t3_pending_request description restrict answering to direct delegated children", () => {
   const blocked = orchestratorMcpQuestionBlocksSend("thread-1", ["req-1"]);
-  expect(blocked).toMatch(/direct parent|direct delegated child/i);
+  expect(blocked).toMatch(/local direct delegated child/i);
   expect(blocked).toMatch(/ask the user/i);
   expect(blocked).not.toMatch(/Answer it with action respond only when the answer follows/i);
 
+  const linked = orchestratorMcpQuestionBlocksSend("thread-1", ["req-1"], true);
+  expect(linked).toContain("Ask the user to answer it in G3 Code.");
+  expect(linked).not.toContain("action respond");
+
   const description = ThreadToolkit.tools.t3_pending_request.description ?? "";
   expect(description).toMatch(/direct delegated child/i);
-  expect(description).toMatch(/ask the user/i);
+  expect(description).toContain("For linked or other threads, ask the user to answer.");
 });

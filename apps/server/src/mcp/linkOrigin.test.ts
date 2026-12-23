@@ -849,131 +849,6 @@ it.layer(makeTestLayer())("work a link starts", (it) => {
       }
     }),
   );
-
-  it.effect("records an agent's answer to a live question as the agent's, not the user's", () =>
-    Effect.gen(function* () {
-      const projections = yield* ProjectionStore.ProjectionStoreV2;
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const threadId = ThreadId.make("thread:live-question-agent-answer");
-      const sessionId = ProviderSessionId.make("session:live-question-agent-answer");
-      const requestId = RuntimeRequestId.make("request:live-question-agent-answer");
-      const nodeId = NodeId.make("node:live-question-agent-answer");
-      const remoteParent = {
-        environmentId: EnvironmentId.make("environment:desk"),
-        threadId: ThreadId.make("thread:desk-parent"),
-        title: "Desk parent",
-      };
-      const now = yield* DateTime.now;
-      yield* orchestrator.dispatch({
-        type: "thread.create",
-        commandId: CommandId.make("create:live-question-agent-answer"),
-        threadId,
-        projectId,
-        title: "Live question",
-        modelSelection: { instanceId, model: "gpt-5" },
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: null,
-        linkOrigin: {
-          sessionId: trusted.client!.sessionId,
-          label: trusted.client!.label,
-          access: "full-access",
-        },
-        delegatedFrom: remoteParent,
-        createdBy: "agent",
-        creationSource: "mcp",
-      });
-      const event = { threadId, occurredAt: now };
-      yield* projections.apply({
-        ...event,
-        id: EventId.make("live-question-agent-answer:session"),
-        type: "provider-session.attached",
-        payload: {
-          id: sessionId,
-          driver: adapter.driver,
-          providerInstanceId: instanceId,
-          status: "ready",
-          cwd: "/repo",
-          model: "gpt-5",
-          capabilities: CodexProviderCapabilities,
-          createdAt: now,
-          updatedAt: now,
-          lastError: null,
-        },
-      });
-      yield* projections.apply({
-        ...event,
-        id: EventId.make("live-question-agent-answer:request"),
-        type: "runtime-request.updated",
-        payload: {
-          id: requestId,
-          nodeId,
-          providerTurnId: null,
-          nativeRequestRef: null,
-          kind: "user_input",
-          status: "pending",
-          responseCapability: { type: "live", providerSessionId: sessionId },
-          createdAt: now,
-          resolvedAt: null,
-        },
-      });
-      yield* projections.apply({
-        ...event,
-        id: EventId.make("live-question-agent-answer:item"),
-        type: "turn-item.updated",
-        payload: {
-          id: TurnItemId.make("item:live-question-agent-answer"),
-          threadId,
-          runId: null,
-          nodeId,
-          providerThreadId: null,
-          providerTurnId: null,
-          nativeItemRef: null,
-          parentItemId: null,
-          ordinal: 1,
-          status: "waiting",
-          title: null,
-          startedAt: now,
-          completedAt: null,
-          updatedAt: now,
-          type: "user_input_request",
-          requestId,
-          questions: [
-            {
-              id: "colour",
-              header: "Colour",
-              question: "Which colour?",
-              options: [
-                { label: "Red", description: "Red" },
-                { label: "Green", description: "Green" },
-              ],
-              multiSelect: false,
-            },
-          ],
-        },
-      });
-
-      const answered = yield* call(
-        linkedScopeWithSender(trusted, remoteParent, threadId),
-        "t3_pending_request",
-        {
-          action: "respond",
-          threadId,
-          requestId,
-          answers: { colour: "Green" },
-        },
-      );
-      assert.equal(answered.isError, false, JSON.stringify(answered.content));
-
-      const reply = (yield* projections.getThreadProjection(threadId)).messages.find(
-        (message) => message.role === "user",
-      );
-      assert.equal(reply?.text, "Which colour?\nGreen");
-      assert.equal(reply?.createdBy, "agent");
-      assert.equal(reply?.creationSource, "mcp");
-    }),
-  );
 });
 
 const failureText = (result: McpSchema.CallToolResult) => {
@@ -985,6 +860,9 @@ const failureText = (result: McpSchema.CallToolResult) => {
 
 const expectedRefusalText = (title: string, id: ThreadId) =>
   `Refused: the question card in thread "${title}" (${id}) is still open. Only the user, or the thread's direct parent when it is a delegated child, can answer it. Do not retry.`;
+
+const expectedLinkedRefusalText = (title: string, id: ThreadId) =>
+  `Refused: the question card in thread "${title}" (${id}) is still open. Ask the user to answer it in G3 Code. Do not retry.`;
 
 const threadScopeOf = (
   threadId: ThreadId,
@@ -1010,13 +888,11 @@ const linkedScopeWithSender = (
     readonly threadId: ThreadId;
     readonly title: string;
   },
-  delegatedChildThreadId?: ThreadId,
 ): McpInvocationContext.McpInvocationScope => ({
   ...base,
   client: {
     ...base.client!,
     ...(senderThread === undefined ? {} : { senderThread }),
-    ...(delegatedChildThreadId === undefined ? {} : { delegatedChildThreadId }),
   },
 });
 
@@ -1362,9 +1238,9 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
       }),
   );
 
-  // A2: Parent on machine A answers its delegated child on machine B, full-access and narrower links
+  // The linked parent may still read the pending card.
   it.effect(
-    "A2: linked machine parent answers its delegated child over full-access and narrower links",
+    "P1-1: linked parent is refused on live and message cards at every link access level",
     () =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1421,18 +1297,15 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
               startedModes: { runtimeMode: access, interactionMode: "default" },
             },
           });
-          const senderScope = linkedScopeWithSender(
-            scope,
-            {
-              environmentId: remoteEnv,
-              threadId: remoteParentId,
-              title: "Remote parent",
-            },
-            childId,
-          );
+          const senderScope = linkedScopeWithSender(scope, {
+            environmentId: remoteEnv,
+            threadId: remoteParentId,
+            title: "Remote parent",
+          });
           for (const capability of ["live", "message"] as const) {
             const requestId = RuntimeRequestId.make(`req:a2:${label}:${capability}`);
             yield* seedQuestion({ threadId: childId, requestId, capability, runId: childRun.id });
+            const beforeSeq = yield* orchestrator.getThreadEventSequence(childId);
             const answered = yield* call(senderScope, "t3_pending_request", {
               action: "respond",
               threadId: childId,
@@ -1440,14 +1313,14 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
               answers: { choice: "Alpha" },
             });
             assert.equal(
-              answered.isError,
-              false,
-              `${label}/${capability}: ${JSON.stringify(answered.content)}`,
+              failureText(answered),
+              expectedLinkedRefusalText(`Remote child ${label}`, childId),
             );
             assert.equal(
               (yield* projections.getRuntimeRequest(childId, requestId))?.status,
-              "resolved",
+              "pending",
             );
+            assert.equal(yield* orchestrator.getThreadEventSequence(childId), beforeSeq);
           }
         }
       }),
@@ -1819,65 +1692,43 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
         const cases = [
           {
             name: "user thread over full-access link",
-            scope: linkedScopeWithSender(trusted, validSender, userThread),
+            scope: linkedScopeWithSender(trusted, validSender),
             targetId: userThread,
             title: "User card A6",
             requestId: userReq,
           },
           {
             name: "non-delegated thread launched by same link",
-            scope: linkedScopeWithSender(trusted, validSender, launchedNonDelegated),
+            scope: linkedScopeWithSender(trusted, validSender),
             targetId: launchedNonDelegated,
             title: "Linked non-delegated A6",
             requestId: nonDelReq,
           },
           {
             name: "missing sender thread",
-            scope: linkedScopeWithSender(trusted, undefined, delegatedChild),
-            targetId: delegatedChild,
-            title: "Delegated A6",
-            requestId: delReq,
-          },
-          {
-            name: "missing T3-Delegated-Child attestation (older peer)",
-            scope: linkedScopeWithSender(trusted, validSender),
-            targetId: delegatedChild,
-            title: "Delegated A6",
-            requestId: delReq,
-          },
-          {
-            name: "T3-Delegated-Child naming a different thread",
-            scope: linkedScopeWithSender(trusted, validSender, userThread),
+            scope: trusted,
             targetId: delegatedChild,
             title: "Delegated A6",
             requestId: delReq,
           },
           {
             name: "wrong sender threadId",
-            scope: linkedScopeWithSender(
-              trusted,
-              {
-                environmentId: envA,
-                threadId: otherParentA,
-                title: "Other",
-              },
-              delegatedChild,
-            ),
+            scope: linkedScopeWithSender(trusted, {
+              environmentId: envA,
+              threadId: otherParentA,
+              title: "Other",
+            }),
             targetId: delegatedChild,
             title: "Delegated A6",
             requestId: delReq,
           },
           {
             name: "wrong sender environmentId",
-            scope: linkedScopeWithSender(
-              trusted,
-              {
-                environmentId: envOther,
-                threadId: parentA,
-                title: "Parent A",
-              },
-              delegatedChild,
-            ),
+            scope: linkedScopeWithSender(trusted, {
+              environmentId: envOther,
+              threadId: parentA,
+              title: "Parent A",
+            }),
             targetId: delegatedChild,
             title: "Delegated A6",
             requestId: delReq,
@@ -1887,7 +1738,6 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
             scope: linkedScopeWithSender(
               clientScope("other-trusted", true, "full-access"),
               validSender,
-              delegatedChild,
             ),
             targetId: delegatedChild,
             title: "Delegated A6",
@@ -1895,7 +1745,7 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
           },
           {
             name: "legacy nested local subagent with delegatedFrom",
-            scope: linkedScopeWithSender(trusted, validSender, legacyNestedId),
+            scope: linkedScopeWithSender(trusted, validSender),
             targetId: legacyNestedId,
             title: "Legacy nested A6",
             requestId: nestedReq,
@@ -1911,7 +1761,7 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
             answers: { choice: "Alpha" },
           });
           assert.equal(res.isError, true, `expected refusal for ${entry.name}`);
-          assert.equal(failureText(res), expectedRefusalText(entry.title, entry.targetId));
+          assert.equal(failureText(res), expectedLinkedRefusalText(entry.title, entry.targetId));
           assert.equal(
             (yield* projections.getRuntimeRequest(entry.targetId, entry.requestId))?.status,
             "pending",
@@ -2948,17 +2798,18 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
               threadId: remoteParentId,
               title: "Laptop parent",
             },
-            delegatedChildThreadId: threadId,
           },
         };
         for (const reqId of [unownedReq, ownedReq]) {
-          const answered = yield* call(linkedCaller, "t3_pending_request", {
-            action: "respond",
+          yield* orchestrator.dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make(`respond:${reqId}`),
             threadId,
             requestId: reqId,
             answers: { choice: "Alpha" },
+            createdBy: "user",
+            creationSource: "web",
           });
-          assert.equal(answered.isError, false, JSON.stringify(answered.content));
         }
         const beforeStop = yield* projections.getThreadProjection(threadId);
         const unownedAnswerRun = beforeStop.runs.find(

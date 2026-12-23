@@ -57,8 +57,6 @@ export interface McpClientCaller {
   readonly narrowedTo?: ClientModes | undefined;
   /** A linked environment's thread this request is made for (`T3-Sender-Thread`). */
   readonly senderThread?: OrchestrationV2LinkedSender | undefined;
-  /** Remote child thread id attested by a linked environment's recorded task (`T3-Delegated-Child`). */
-  readonly delegatedChildThreadId?: ThreadId | undefined;
   /** An outside client's thread links go through this hosted app, as Copy thread's do. */
   readonly hostedAppUrl?: string | undefined;
 }
@@ -83,13 +81,6 @@ export const LINK_EXPIRES_AT_HEADER = "t3-link-expires-at";
  * it. Read only from a linked client.
  */
 export const SENDER_THREAD_HEADER = "t3-sender-thread";
-
-/**
- * `T3-Delegated-Child: <URI-encoded threadId>`: set by a linked environment only when
- * forwarding a card answer for a target recorded as one of the calling thread's app-owned
- * remote delegated tasks. Read only from a linked client; never stored, logged or shown.
- */
-export const DELEGATED_CHILD_HEADER = "t3-delegated-child";
 
 /** A header because older peers reject unknown tool arguments. */
 export const QUESTION_CURSOR_HEADER = "t3-question-cursor";
@@ -395,16 +386,6 @@ export const mcpAnsweringClient = (scope: McpInvocationScope): AnsweringClientCo
     sessionId: client.sessionId,
     sessionMethod: "bearer-access-token",
     agentOriginated: true,
-    ...(client.linked === true
-      ? {
-          linked: {
-            sessionId: client.sessionId,
-            ...(client.senderThread === undefined ? {} : { senderThread: client.senderThread }),
-            ...(client.delegatedChildThreadId === undefined
-              ? {}
-              : { delegatedChildThreadId: client.delegatedChildThreadId }),
-          },
-        }
-      : {}),
+    ...(client.linked === true ? { linked: true } : {}),
   };
 };

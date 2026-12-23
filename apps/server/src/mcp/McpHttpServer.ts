@@ -301,28 +301,6 @@ const withSenderThread = (
     : { ...invocation, client: { ...invocation.client, senderThread: decoded.value } };
 };
 
-const decodeDelegatedChildThreadId = Schema.decodeUnknownOption(ThreadId);
-
-/** Reads the remote child thread id a linked environment attested for a card answer; malformed values are ignored. */
-const withDelegatedChild = (
-  invocation: McpInvocationContext.McpInvocationScope,
-  request: HttpServerRequest.HttpServerRequest,
-): McpInvocationContext.McpInvocationScope => {
-  const header = request.headers[McpInvocationContext.DELEGATED_CHILD_HEADER];
-  if (header === undefined || invocation.client?.linked !== true) return invocation;
-  const trimmed = header.trim();
-  if (trimmed.length === 0 || trimmed.includes("/") || /\s/.test(trimmed)) return invocation;
-  let decoded: Option.Option<ThreadId>;
-  try {
-    decoded = decodeDelegatedChildThreadId(decodeURIComponent(trimmed));
-  } catch {
-    return invocation;
-  }
-  return Option.isNone(decoded)
-    ? invocation
-    : { ...invocation, client: { ...invocation.client, delegatedChildThreadId: decoded.value } };
-};
-
 /** Same bound as a client name at registration (`McpOAuth`). */
 const LINK_LABEL_MAX_LENGTH = 100;
 
@@ -488,7 +466,7 @@ const makeMcpAuthMiddleware = Effect.gen(function* () {
       });
     }
     const asked = withModeLimit(
-      withLinkLabel(withDelegatedChild(withSenderThread(invocation, request), request), request),
+      withLinkLabel(withSenderThread(invocation, request), request),
       request,
     );
     if (asked === undefined) return invalidModeLimit;

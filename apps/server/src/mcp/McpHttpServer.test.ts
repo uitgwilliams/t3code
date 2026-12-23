@@ -9,7 +9,6 @@ import {
   EventId,
   NodeId,
   OrchestratorMcpFailure,
-  orchestratorMcpQuestionAnswerRefused,
   PreviewTabId,
   ProjectId,
   ProviderDriverKind,
@@ -2157,299 +2156,270 @@ it.effect("lists optional tools to a deferring client only after tool_search loa
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
 
-it.effect(
-  "F-2: McpHttpServer reads T3-Delegated-Child only for linked clients and refuses missing, malformed, wrong-thread, or unlinked headers",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const linkedToken = "linked-payload.linked-sig";
-        const unlinkedToken = "unlinked-payload.unlinked-sig";
-        const remoteEnv = EnvironmentId.make("environment:remote-source");
-        const remoteParentId = ThreadId.make("thread:remote-parent");
-        const childId = ThreadId.make("thread:receiver-child");
-        const otherChildId = ThreadId.make("thread:receiver-other");
-        const projectId = ProjectId.make("project:mcp-http-f2");
-        const instanceId = ProviderInstanceId.make("codex");
-        const linkSessionId = "session:linked-f2";
+it.effect("P1-1: linked parent cannot answer its child even with the old attestation header", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const linkedToken = "linked-payload.linked-sig";
+      const unlinkedToken = "unlinked-payload.unlinked-sig";
+      const remoteEnv = EnvironmentId.make("environment:remote-source");
+      const remoteParentId = ThreadId.make("thread:remote-parent");
+      const childId = ThreadId.make("thread:receiver-child");
+      const projectId = ProjectId.make("project:mcp-http-f2");
+      const instanceId = ProviderInstanceId.make("codex");
+      const linkSessionId = "session:linked-f2";
 
-        const layerDb = Sqlite.layerMemory.pipe(Layer.provide(NodeServices.layer));
-        const layerStores = Layer.mergeAll(
-          layerDb,
-          EventStore.layer.pipe(Layer.provide(layerDb)),
-          ProjectionStore.layer.pipe(Layer.provide(layerDb), Layer.provide(NodeCrypto.layer)),
-        );
-        const layerOrch = ProviderReplayHarness.layerWithRegistry(
-          { name: "mcp-http-f2" },
-          ProviderAdapterRegistry.layerFromAdapters([]),
-          { databaseLayer: layerDb, runEffectWorker: false },
-        );
-        const layerCore = ThreadManagementService.layer.pipe(
-          Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDb))),
-          Layer.provideMerge(Layer.merge(layerOrch, ServerSettings.layerTest())),
-          Layer.provideMerge(EventSink.layer.pipe(Layer.provide(layerStores))),
-          Layer.provideMerge(layerStores),
-        );
-        const coreCtx = yield* Layer.build(layerCore);
-        const orchestrator = Context.get(coreCtx, Orchestrator.OrchestratorV2);
-        const projections = Context.get(coreCtx, ProjectionStore.ProjectionStoreV2);
+      const layerDb = Sqlite.layerMemory.pipe(Layer.provide(NodeServices.layer));
+      const layerStores = Layer.mergeAll(
+        layerDb,
+        EventStore.layer.pipe(Layer.provide(layerDb)),
+        ProjectionStore.layer.pipe(Layer.provide(layerDb), Layer.provide(NodeCrypto.layer)),
+      );
+      const layerOrch = ProviderReplayHarness.layerWithRegistry(
+        { name: "mcp-http-f2" },
+        ProviderAdapterRegistry.layerFromAdapters([]),
+        { databaseLayer: layerDb, runEffectWorker: false },
+      );
+      const layerCore = ThreadManagementService.layer.pipe(
+        Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDb))),
+        Layer.provideMerge(Layer.merge(layerOrch, ServerSettings.layerTest())),
+        Layer.provideMerge(EventSink.layer.pipe(Layer.provide(layerStores))),
+        Layer.provideMerge(layerStores),
+      );
+      const coreCtx = yield* Layer.build(layerCore);
+      const orchestrator = Context.get(coreCtx, Orchestrator.OrchestratorV2);
+      const projections = Context.get(coreCtx, ProjectionStore.ProjectionStoreV2);
 
-        const now = DateTime.makeUnsafe(1);
-        yield* orchestrator.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make("create:mcp-http-f2"),
+      const now = DateTime.makeUnsafe(1);
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:mcp-http-f2"),
+        threadId: childId,
+        projectId,
+        title: "Receiver Child F2",
+        modelSelection: { instanceId, model: "gpt-5" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        linkOrigin: {
+          sessionId: linkSessionId,
+          label: "T3 Code · source",
+          access: "full-access",
+        },
+        delegatedFrom: {
+          environmentId: remoteEnv,
+          threadId: remoteParentId,
+          title: "Remote Parent",
+        },
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const requestId = RuntimeRequestId.make("req:mcp-http-f2");
+      const nodeId = NodeId.make("node:mcp-http-f2");
+      const sessionId = ProviderSessionId.make("session:mcp-http-f2");
+      yield* projections.apply({
+        id: EventId.make("session:mcp-http-f2"),
+        type: "provider-session.attached",
+        threadId: childId,
+        occurredAt: now,
+        payload: {
+          id: sessionId,
+          driver: ProviderDriverKind.make("codex"),
+          providerInstanceId: instanceId,
+          status: "ready",
+          cwd: "/repo",
+          model: "gpt-5",
+          capabilities: CodexProviderCapabilities,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("node:mcp-http-f2"),
+        type: "node.updated",
+        threadId: childId,
+        occurredAt: now,
+        payload: {
+          id: nodeId,
           threadId: childId,
-          projectId,
-          title: "Receiver Child F2",
-          modelSelection: { instanceId, model: "gpt-5" },
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          linkOrigin: {
-            sessionId: linkSessionId,
-            label: "T3 Code · source",
-            access: "full-access",
+          runId: null,
+          parentNodeId: null,
+          rootNodeId: nodeId,
+          kind: "user_input_request",
+          status: "waiting",
+          countsForRun: false,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          runtimeRequestId: requestId,
+          checkpointScopeId: null,
+          startedAt: now,
+          completedAt: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("req:mcp-http-f2"),
+        type: "runtime-request.updated",
+        threadId: childId,
+        occurredAt: now,
+        payload: {
+          id: requestId,
+          nodeId,
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: {
+            type: "live",
+            providerSessionId: ProviderSessionId.make("session:mcp-http-f2"),
           },
-          delegatedFrom: {
-            environmentId: remoteEnv,
-            threadId: remoteParentId,
-            title: "Remote Parent",
-          },
-          createdBy: "agent",
-          creationSource: "mcp",
-        });
-        const requestId = RuntimeRequestId.make("req:mcp-http-f2");
-        const nodeId = NodeId.make("node:mcp-http-f2");
-        const sessionId = ProviderSessionId.make("session:mcp-http-f2");
-        yield* projections.apply({
-          id: EventId.make("session:mcp-http-f2"),
-          type: "provider-session.attached",
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("item:mcp-http-f2"),
+        type: "turn-item.updated",
+        threadId: childId,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make("item:mcp-http-f2"),
           threadId: childId,
-          occurredAt: now,
-          payload: {
-            id: sessionId,
-            driver: ProviderDriverKind.make("codex"),
-            providerInstanceId: instanceId,
-            status: "ready",
-            cwd: "/repo",
-            model: "gpt-5",
-            capabilities: CodexProviderCapabilities,
-            createdAt: now,
-            updatedAt: now,
-            lastError: null,
-          },
-        });
-        yield* projections.apply({
-          id: EventId.make("node:mcp-http-f2"),
-          type: "node.updated",
-          threadId: childId,
-          occurredAt: now,
-          payload: {
-            id: nodeId,
-            threadId: childId,
-            runId: null,
-            parentNodeId: null,
-            rootNodeId: nodeId,
-            kind: "user_input_request",
-            status: "waiting",
-            countsForRun: false,
-            providerThreadId: null,
-            providerTurnId: null,
-            nativeItemRef: null,
-            runtimeRequestId: requestId,
-            checkpointScopeId: null,
-            startedAt: now,
-            completedAt: null,
-          },
-        });
-        yield* projections.apply({
-          id: EventId.make("req:mcp-http-f2"),
-          type: "runtime-request.updated",
-          threadId: childId,
-          occurredAt: now,
-          payload: {
-            id: requestId,
-            nodeId,
-            providerTurnId: null,
-            nativeRequestRef: null,
-            kind: "user_input",
-            status: "pending",
-            responseCapability: {
-              type: "live",
-              providerSessionId: ProviderSessionId.make("session:mcp-http-f2"),
+          runId: null,
+          nodeId,
+          providerThreadId: null,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 1,
+          status: "waiting",
+          title: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+          type: "user_input_request",
+          requestId,
+          questions: [
+            {
+              id: "choice",
+              header: "Choice",
+              question: "Pick one?",
+              options: [{ label: "Alpha", description: "Option A" }],
+              multiSelect: false,
             },
-            createdAt: now,
-            resolvedAt: null,
-          },
-        });
-        yield* projections.apply({
-          id: EventId.make("item:mcp-http-f2"),
-          type: "turn-item.updated",
-          threadId: childId,
-          occurredAt: now,
-          payload: {
-            id: TurnItemId.make("item:mcp-http-f2"),
-            threadId: childId,
-            runId: null,
-            nodeId,
-            providerThreadId: null,
-            providerTurnId: null,
-            nativeItemRef: null,
-            parentItemId: null,
-            ordinal: 1,
-            status: "waiting",
-            title: null,
-            startedAt: now,
-            completedAt: null,
-            updatedAt: now,
-            type: "user_input_request",
-            requestId,
-            questions: [
-              {
-                id: "choice",
-                header: "Choice",
-                question: "Pick one?",
-                options: [{ label: "Alpha", description: "Option A" }],
-                multiSelect: false,
-              },
-            ],
-          },
-        });
+          ],
+        },
+      });
 
-        const makeScope = (linked: boolean): McpInvocationContext.McpInvocationScope => ({
-          environmentId,
-          requestNamespace: linked ? `client:${linkSessionId}` : "client:unlinked",
-          thread: undefined,
-          client: {
-            sessionId: linked ? linkSessionId : "session:unlinked-f2",
-            label: linked ? "T3 Code · source" : "Outside Client",
-            access: "full-access",
-            linked,
-          },
-          capabilities: new Set(["orchestration"]),
-          issuedAt: 1,
-        });
-        const support = makeLayerMcpSupport("t3-mcp-http-f2-");
-        const serverLayer = McpHttpServer.layerMcpTransport(McpHttpServer.layerThreadToolkit).pipe(
-          Layer.provide(Layer.succeedContext(coreCtx)),
-          Layer.provide(support),
-          Layer.provide(ServerSettings.layerTest()),
-          Layer.provide(layerSessionRegistry),
-          Layer.provide(
-            Layer.succeed(McpHttpServer.McpClientAuthenticator, {
-              authenticate: (request) =>
-                Effect.succeed(
-                  request.headers.authorization === `Bearer ${linkedToken}`
-                    ? makeScope(true)
-                    : request.headers.authorization === `Bearer ${unlinkedToken}`
-                      ? makeScope(false)
-                      : undefined,
-                ),
-            }),
-          ),
-        );
-        yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
-          Layer.build,
-        );
-        const httpClient = yield* HttpClient.HttpClient;
-        const senderHeader = [remoteEnv, remoteParentId, "Remote Parent"]
-          .map(encodeURIComponent)
-          .join("/");
+      const makeScope = (linked: boolean): McpInvocationContext.McpInvocationScope => ({
+        environmentId,
+        requestNamespace: linked ? `client:${linkSessionId}` : "client:unlinked",
+        thread: undefined,
+        client: {
+          sessionId: linked ? linkSessionId : "session:unlinked-f2",
+          label: linked ? "T3 Code · source" : "Outside Client",
+          access: "full-access",
+          linked,
+        },
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      });
+      const support = makeLayerMcpSupport("t3-mcp-http-f2-");
+      const serverLayer = McpHttpServer.layerMcpTransport(McpHttpServer.layerThreadToolkit).pipe(
+        Layer.provide(Layer.succeedContext(coreCtx)),
+        Layer.provide(support),
+        Layer.provide(ServerSettings.layerTest()),
+        Layer.provide(layerSessionRegistry),
+        Layer.provide(
+          Layer.succeed(McpHttpServer.McpClientAuthenticator, {
+            authenticate: (request) =>
+              Effect.succeed(
+                request.headers.authorization === `Bearer ${linkedToken}`
+                  ? makeScope(true)
+                  : request.headers.authorization === `Bearer ${unlinkedToken}`
+                    ? makeScope(false)
+                    : undefined,
+              ),
+          }),
+        ),
+      );
+      yield* HttpRouter.serve(serverLayer, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.build,
+      );
+      const httpClient = yield* HttpClient.HttpClient;
+      const senderHeader = [remoteEnv, remoteParentId, "Remote Parent"]
+        .map(encodeURIComponent)
+        .join("/");
 
-        const respondViaHttp = (token: string, delegatedChildHeader?: string) =>
-          Effect.gen(function* () {
-            const baseHeaders = {
-              accept: "application/json, text/event-stream",
-              authorization: `Bearer ${token}`,
-              "t3-sender-thread": senderHeader,
-            };
-            const init = yield* httpClient.post("/mcp", {
-              headers: baseHeaders,
-              body: HttpBody.text(
-                `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
-                "application/json",
-              ),
-            });
-            expect(init.status).toBe(200);
-            const resp = yield* httpClient.post("/mcp", {
-              headers: {
-                ...baseHeaders,
-                ...(delegatedChildHeader === undefined
-                  ? {}
-                  : { "t3-delegated-child": delegatedChildHeader }),
-                "mcp-session-id": init.headers["mcp-session-id"]!,
-                "mcp-protocol-version": "2025-06-18",
-              },
-              body: HttpBody.text(
-                JSON.stringify({
-                  jsonrpc: "2.0",
-                  id: 2,
-                  method: "tools/call",
-                  params: {
-                    name: "t3_pending_request",
-                    arguments: {
-                      action: "respond",
-                      threadId: childId,
-                      requestId,
-                      answers: { choice: "Alpha" },
-                    },
-                  },
-                }),
-                "application/json",
-              ),
-            });
-            expect(resp.status).toBe(200);
-            const raw = yield* resp.text;
-            const jsonLine = raw.startsWith("data:")
-              ? raw
-                  .split("\n")
-                  .find((l) => l.startsWith("data:"))!
-                  .slice("data:".length)
-              : raw;
-            return (
-              JSON.parse(jsonLine) as {
-                result: { isError?: boolean; content: ReadonlyArray<{ text: string }> };
-              }
-            ).result;
+      const respondViaHttp = (token: string, delegatedChildHeader?: string) =>
+        Effect.gen(function* () {
+          const baseHeaders = {
+            accept: "application/json, text/event-stream",
+            authorization: `Bearer ${token}`,
+            "t3-sender-thread": senderHeader,
+          };
+          const init = yield* httpClient.post("/mcp", {
+            headers: baseHeaders,
+            body: HttpBody.text(
+              `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"probe","version":"1.0.0"}}}`,
+              "application/json",
+            ),
           });
-
-        const expectedRefusal = orchestratorMcpQuestionAnswerRefused({
-          id: childId,
-          title: "Receiver Child F2",
+          expect(init.status).toBe(200);
+          const resp = yield* httpClient.post("/mcp", {
+            headers: {
+              ...baseHeaders,
+              ...(delegatedChildHeader === undefined
+                ? {}
+                : { "t3-delegated-child": delegatedChildHeader }),
+              "mcp-session-id": init.headers["mcp-session-id"]!,
+              "mcp-protocol-version": "2025-06-18",
+            },
+            body: HttpBody.text(
+              JSON.stringify({
+                jsonrpc: "2.0",
+                id: 2,
+                method: "tools/call",
+                params: {
+                  name: "t3_pending_request",
+                  arguments: {
+                    action: "respond",
+                    threadId: childId,
+                    requestId,
+                    answers: { choice: "Alpha" },
+                  },
+                },
+              }),
+              "application/json",
+            ),
+          });
+          expect(resp.status).toBe(200);
+          const raw = yield* resp.text;
+          const jsonLine = raw.startsWith("data:")
+            ? raw
+                .split("\n")
+                .find((l) => l.startsWith("data:"))!
+                .slice("data:".length)
+            : raw;
+          return (
+            JSON.parse(jsonLine) as {
+              result: { isError?: boolean; content: ReadonlyArray<{ text: string }> };
+            }
+          ).result;
         });
 
-        for (const [label, token, header] of [
-          ["missing header (older source)", linkedToken, undefined],
-          ["empty header", linkedToken, ""],
-          ["blank header", linkedToken, "   "],
-          ["malformed percent escape", linkedToken, "%ZZ"],
-          ["header with slash", linkedToken, `${childId}/extra`],
-          ["header naming another thread", linkedToken, encodeURIComponent(otherChildId)],
-          ["unlinked client with valid header", unlinkedToken, encodeURIComponent(childId)],
-        ] as const) {
-          const res = yield* respondViaHttp(token, header);
-          expect(res.isError, label).toBe(true);
-          expect((JSON.parse(res.content[0]!.text) as { message: string }).message, label).toBe(
-            expectedRefusal,
-          );
-          expect((yield* projections.getRuntimeRequest(childId, requestId))?.status, label).toBe(
-            "pending",
-          );
-          const proj = yield* projections.getThreadProjection(childId);
-          expect(
-            proj.messages.find((m) => m.id === `async-answer:${requestId}`),
-            label,
-          ).toBeUndefined();
-        }
-
-        // Valid linked client with matching T3-Delegated-Child header succeeds
-        const ok = yield* respondViaHttp(linkedToken, encodeURIComponent(childId));
-        expect(ok.isError ?? false, JSON.stringify(ok.content)).toBe(false);
-        const resolved = yield* projections.getRuntimeRequest(childId, requestId);
-        expect(resolved?.status).toBe("resolved");
-        expect(resolved?.answerProvenance?.responder?.agentOriginated).toBe(true);
-        expect(resolved?.answerProvenance?.responder).not.toHaveProperty("linked");
-        expect(resolved?.answerProvenance?.responder).not.toHaveProperty("delegatedChildThreadId");
-      }),
-    ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+      const expectedRefusal = `Refused: the question card in thread "Receiver Child F2" (${childId}) is still open. Ask the user to answer it in G3 Code. Do not retry.`;
+      for (const header of [encodeURIComponent(childId), undefined]) {
+        const res = yield* respondViaHttp(linkedToken, header);
+        expect(res.isError).toBe(true);
+        expect((JSON.parse(res.content[0]!.text) as { message: string }).message).toBe(
+          expectedRefusal,
+        );
+        expect((yield* projections.getRuntimeRequest(childId, requestId))?.status).toBe("pending");
+        const proj = yield* projections.getThreadProjection(childId);
+        expect(proj.messages.find((m) => m.id === `async-answer:${requestId}`)).toBeUndefined();
+      }
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );
