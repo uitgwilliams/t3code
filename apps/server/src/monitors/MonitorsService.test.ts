@@ -12,6 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
@@ -49,22 +50,32 @@ const sample: HostMonitorSample = {
   processes: null,
 };
 
-const helper = Effect.fn("Fixture.hostMonitor")(function* (behavior: string) {
+const helper = Effect.fn("Fixture.hostMonitor")(function* (initialBehavior: string) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const folder = yield* fs.makeTempDirectoryScoped({ prefix: "host-monitor-" });
   const executable = path.join(folder, "monitor-fixture");
+  const modeFile = path.join(folder, "mode");
+  yield* fs.writeFileString(modeFile, initialBehavior);
   yield* fs.writeFileString(
     executable,
     `#!/usr/bin/env node
+const fs = require("node:fs");
 const args = process.argv.slice(2);
 const interval = Number(args[2]);
 const summary = args.includes("--summary");
 if (args[0] !== "--host-stream" || args[1] !== "--interval-ms" ||
     interval !== (summary ? 30000 : 2000) || args.length !== (summary ? 4 : 3)) process.exit(3);
-const behavior = ${JSON.stringify(behavior)};
+const behavior = fs.readFileSync(${JSON.stringify(modeFile)}, "utf8").trim();
 if (behavior === "old") {
   process.stderr.write("unrecognized option --host-stream\\n", () => process.exit(2));
+} else if (behavior === "old-noisy") {
+  const payload = Buffer.concat([
+    Buffer.from("HEAD_DROPPED "),
+    Buffer.from("🔥".repeat(520), "utf8"),
+    Buffer.from("x\\x1b[31mwarn\\x1b[0m\\tline1\\r\\nline2\\x00\\x07\\x7f\\u0085TAIL_OK\\n", "utf8"),
+  ]);
+  process.stderr.write(payload, () => process.exit(2));
 } else {
   const sample = ${JSON.stringify(sample)};
   sample.intervalMs = interval;
@@ -79,6 +90,32 @@ if (behavior === "old") {
   if (behavior === "bad") process.stdout.write("{broken\\n");
   if (behavior === "version") process.stdout.write('{"version":2}\\n');
   if (behavior === "crash") emit(() => process.exit(4));
+  if (behavior === "flap") emit(() => emit(() => emit(() => process.exit(4))));
+  if (behavior === "quiet") {
+    emit();
+    setInterval(() => {}, 60000);
+  }
+  if (behavior === "noisy") {
+    const writeFlood = (done) => {
+      const chunk = Buffer.alloc(16 * 1024, 0x7a);
+      let left = 32;
+      const step = () => {
+        if (left === 0) return done();
+        left -= 1;
+        if (process.stderr.write(chunk)) step();
+        else process.stderr.once("drain", step);
+      };
+      step();
+    };
+    writeFlood(() =>
+      emit(() =>
+        writeFlood(() => {
+          const tail = Buffer.concat([Buffer.alloc(2100, 0xff), Buffer.from("endless-tail-ok\\n")]);
+          process.stderr.write(tail, () => emit(() => process.exit(5)));
+        }),
+      ),
+    );
+  }
   if (behavior === "steady") {
     emit();
     setInterval(emit, 25);
@@ -90,6 +127,7 @@ if (behavior === "old") {
   const launches = yield* Queue.unbounded<void>();
   return {
     launches,
+    setMode: (next: string) => fs.writeFileString(modeFile, next),
     layer: Monitors.layer.pipe(
       Layer.provide(
         Layer.merge(
@@ -250,6 +288,423 @@ describe("host monitor collector", () => {
         yield* TestClock.adjust("1 millis");
         yield* Queue.take(fake.launches);
       }).pipe(Effect.provide(fake.layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("keeps doubling backoff when a collector dies within 60 s of its first sample", (ctx) =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32")
+        return ctx.skip("The fake helper uses a shebang.");
+      const fake = yield* helper("flap");
+      yield* Effect.gen(function* () {
+        const service = yield* Monitors.MonitorsService;
+        const viewer = yield* openViewer(service);
+        yield* Queue.take(viewer.events);
+        for (const waitMs of [1000, 2000, 4000, 8000, 16_000, 32_000, 60_000, 60_000]) {
+          yield* nextEvent(
+            viewer.events,
+            (event) =>
+              event.machines[0]?.reason === "collector-exited" && event.machines[0]?.ageMs === 0,
+          );
+          yield* Queue.clear(fake.launches);
+          yield* TestClock.adjust(`${waitMs - 1} millis`);
+          expect(yield* Queue.size(fake.launches)).toBe(0);
+          yield* TestClock.adjust("1 millis");
+          yield* Queue.take(fake.launches);
+        }
+      }).pipe(Effect.provide(fake.layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("resets backoff to 1 s after a collector keeps sending for 60 s", (ctx) =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32")
+        return ctx.skip("The fake helper uses a shebang.");
+      const logs: Array<{ readonly level: string; readonly message: unknown }> = [];
+      const capture = Logger.layer(
+        [Logger.make(({ logLevel, message }) => logs.push({ level: logLevel, message }))],
+        { mergeWithExisting: false },
+      );
+      const fake = yield* helper("steady");
+      yield* Effect.gen(function* () {
+        const service = yield* Monitors.MonitorsService;
+        const viewer = yield* openViewer(service);
+        yield* Queue.take(viewer.events);
+
+        // Two quick deaths push backoff to 1 s, then 2 s (next would be 4 s).
+        const firstLive = yield* nextEvent(
+          viewer.events,
+          (event) =>
+            event.machines[0]?.status === "live" && event.machines[0]?.latest?.intervalMs === 2000,
+        );
+        process.kill(firstLive.machines[0]!.latest!.uptimeSec!, "SIGTERM");
+        yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.reason === "collector-exited",
+        );
+        yield* Queue.clear(fake.launches);
+        yield* TestClock.adjust("1 second");
+        yield* Queue.take(fake.launches);
+
+        const secondLive = yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.status === "live",
+        );
+        process.kill(secondLive.machines[0]!.latest!.uptimeSec!, "SIGTERM");
+        yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.reason === "collector-exited",
+        );
+        yield* Queue.clear(fake.launches);
+        yield* TestClock.adjust("2 seconds");
+        yield* Queue.take(fake.launches);
+
+        // Keep sending across 60 s of test time, then kill with a signal.
+        const thirdLive = yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.status === "live",
+        );
+        const steadyPid = thirdLive.machines[0]!.latest!.uptimeSec!;
+        for (let step = 0; step < 12; step++) {
+          yield* TestClock.adjust("5 seconds");
+          yield* nextEvent(viewer.events, (event) => event.machines[0]?.status === "live");
+        }
+        process.kill(steadyPid, "SIGKILL");
+        yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.reason === "collector-exited",
+        );
+        yield* Queue.clear(fake.launches);
+
+        yield* TestClock.adjust("999 millis");
+        expect(yield* Queue.size(fake.launches)).toBe(0);
+        yield* TestClock.adjust("1 millis");
+        yield* Queue.take(fake.launches);
+
+        const signalWarn = logs.find(
+          (entry) =>
+            entry.level === "Warn" &&
+            Array.isArray(entry.message) &&
+            typeof entry.message[1] === "object" &&
+            entry.message[1] !== null &&
+            (entry.message[1] as { readonly signal?: unknown }).signal === "SIGKILL",
+        );
+        expect(signalWarn).toBeDefined();
+      }).pipe(Effect.provide(fake.layer.pipe(Layer.provideMerge(capture))));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "preserves backoff across mode switches while steady switches remain immediate",
+    (ctx) =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32")
+          return ctx.skip("The fake helper uses a shebang.");
+        const warnQueue = yield* Queue.unbounded<unknown>();
+        const capture = Logger.layer(
+          [
+            Logger.make(({ logLevel, message }) => {
+              if (logLevel === "Warn") Queue.offerUnsafe(warnQueue, message);
+            }),
+          ],
+          { mergeWithExisting: false },
+        );
+        const fake = yield* helper("old");
+        yield* Effect.gen(function* () {
+          const service = yield* Monitors.MonitorsService;
+          const viewer = yield* openViewer(service);
+          yield* Queue.take(viewer.events);
+          // Push backoff through 1 s, 2 s, 4 s into an 8 s wait.
+          for (const waitMs of [1000, 2000, 4000]) {
+            yield* nextEvent(
+              viewer.events,
+              (event) => event.machines[0]?.reason === "collector-exited",
+            );
+            yield* Queue.clear(fake.launches);
+            yield* TestClock.adjust(`${waitMs} millis`);
+            yield* Queue.take(fake.launches);
+          }
+          yield* nextEvent(
+            viewer.events,
+            (event) => event.machines[0]?.reason === "collector-exited",
+          );
+          yield* Queue.clear(fake.launches);
+
+          // Closing the panel switches to summary mode after 5 s while 3 s remain; no early launch or 1 s reset.
+          yield* Fiber.interrupt(viewer.fiber);
+          yield* fake.setMode("bad");
+          yield* TestClock.adjust("5 seconds");
+          expect(yield* Queue.size(fake.launches)).toBe(0);
+          yield* TestClock.adjust("2999 millis");
+          expect(yield* Queue.size(fake.launches)).toBe(0);
+          yield* TestClock.adjust("1 millis");
+          yield* Queue.take(fake.launches);
+
+          // Summary mode fails with changed reason ("bad"), logging a warning and entering a 16 s wait.
+          yield* Queue.clear(warnQueue);
+          yield* Queue.take(warnQueue);
+          yield* Queue.clear(fake.launches);
+          yield* TestClock.adjust("1 second");
+          expect(yield* Queue.size(fake.launches)).toBe(0);
+
+          // Opening the panel may trigger one immediate try, and on failure continues with 32 s (not 1 s).
+          const reopened = yield* openViewer(service);
+          yield* Queue.take(reopened.events);
+          yield* Queue.take(fake.launches);
+          yield* nextEvent(
+            reopened.events,
+            (event) => event.machines[0]?.reason === "invalid-sample",
+          );
+          yield* Queue.clear(fake.launches);
+          yield* TestClock.adjust("31999 millis");
+          expect(yield* Queue.size(fake.launches)).toBe(0);
+          yield* TestClock.adjust("1 millis");
+          yield* Queue.take(fake.launches);
+        }).pipe(Effect.provide(fake.layer.pipe(Layer.provideMerge(capture))));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "republishes growing ageMs every 5 s while down with a viewer, not while live or without viewers",
+    (ctx) =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32")
+          return ctx.skip("The fake helper uses a shebang.");
+        const fake = yield* helper("crash");
+        yield* Effect.gen(function* () {
+          const service = yield* Monitors.MonitorsService;
+          const viewer = yield* openViewer(service);
+          yield* Queue.take(viewer.events);
+          // Advance past 1 s, 2 s, 4 s, 8 s waits into the 16 s wait.
+          for (const waitMs of [1000, 2000, 4000, 8000]) {
+            yield* nextEvent(
+              viewer.events,
+              (event) =>
+                event.machines[0]?.reason === "collector-exited" && event.machines[0]?.ageMs === 0,
+            );
+            yield* Queue.clear(fake.launches);
+            yield* TestClock.adjust(`${waitMs} millis`);
+            yield* Queue.take(fake.launches);
+          }
+          const down = yield* nextEvent(
+            viewer.events,
+            (event) =>
+              event.machines[0]?.reason === "collector-exited" && event.machines[0]?.ageMs === 0,
+          );
+          expect(down.machines[0]).toMatchObject({
+            status: "stale",
+            reason: "collector-exited",
+            ageMs: 0,
+          });
+          yield* Queue.clear(fake.launches);
+          yield* Queue.clear(viewer.events);
+
+          for (const expectedAgeMs of [5000, 10_000, 15_000]) {
+            yield* TestClock.adjust("5 seconds");
+            const tick = yield* Queue.take(viewer.events);
+            expect(tick.machines[0]).toMatchObject({
+              status: "stale",
+              reason: "collector-exited",
+              ageMs: expectedAgeMs,
+            });
+          }
+          expect(yield* Queue.size(fake.launches)).toBe(0);
+
+          // Disconnect viewer: no republish traffic while down with no viewers.
+          yield* Fiber.interrupt(viewer.fiber);
+          yield* TestClock.adjust("1 second");
+          yield* Queue.take(fake.launches);
+
+          // While live (quiet collector), 6 s passes without any 5 s age republish.
+          yield* fake.setMode("quiet");
+          const liveViewer = yield* openViewer(service);
+          yield* Queue.take(liveViewer.events);
+          const live = yield* nextEvent(
+            liveViewer.events,
+            (event) => event.machines[0]?.status === "live",
+          );
+          const quietPid = live.machines[0]!.latest!.uptimeSec!;
+          yield* Queue.clear(liveViewer.events);
+          yield* TestClock.adjust("6 seconds");
+          process.kill(quietPid, "SIGTERM");
+          const afterKill = yield* Queue.take(liveViewer.events);
+          expect(afterKill.machines[0]).toMatchObject({
+            status: "stale",
+            reason: "collector-exited",
+          });
+        }).pipe(Effect.provide(fake.layer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("logs bounded sanitized failure warnings and rate-limits repeated reasons", (ctx) =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32")
+        return ctx.skip("The fake helper uses a shebang.");
+      const logs: Array<{ readonly level: string; readonly message: unknown }> = [];
+      const capture = Logger.layer(
+        [Logger.make(({ logLevel, message }) => logs.push({ level: logLevel, message }))],
+        { mergeWithExisting: false },
+      );
+      const fake = yield* helper("old-noisy");
+      yield* Effect.gen(function* () {
+        const service = yield* Monitors.MonitorsService;
+        const viewer = yield* openViewer(service);
+        yield* Queue.take(viewer.events);
+        yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.reason === "collector-exited",
+        );
+
+        const warnings = () =>
+          logs
+            .filter((entry) => entry.level === "Warn")
+            .map((entry) => (Array.isArray(entry.message) ? entry.message[1] : undefined)) as Array<
+            Record<string, unknown>
+          >;
+
+        expect(warnings()).toHaveLength(1);
+        const first = warnings()[0]!;
+        expect(first).toMatchObject({
+          reason: "collector-exited",
+          exitCode: 2,
+          attempt: 1,
+          nextWaitMs: 1000,
+        });
+        const stderr = String(first.stderr ?? "");
+        expect(Buffer.byteLength(stderr, "utf8")).toBeLessThanOrEqual(2048);
+        expect(Buffer.from(stderr, "utf8").toString("utf8")).toBe(stderr);
+        expect(stderr).not.toMatch(/\p{Cc}/u);
+        expect(stderr).not.toContain("\ufffd");
+        expect(stderr).not.toContain("HEAD_DROPPED");
+        expect(stderr).toContain("warn");
+        expect(stderr).toContain("TAIL_OK");
+
+        // Repeated failures with the same reason within 10 min are skipped.
+        for (const waitMs of [1000, 2000]) {
+          yield* Queue.clear(fake.launches);
+          yield* TestClock.adjust(`${waitMs} millis`);
+          yield* Queue.take(fake.launches);
+          yield* nextEvent(
+            viewer.events,
+            (event) => event.machines[0]?.reason === "collector-exited",
+          );
+        }
+        expect(warnings()).toHaveLength(1);
+
+        // A changed reason logs immediately with the skipped count.
+        yield* fake.setMode("bad");
+        yield* Queue.clear(fake.launches);
+        yield* TestClock.adjust("4 seconds");
+        yield* Queue.take(fake.launches);
+        yield* nextEvent(viewer.events, (event) => event.machines[0]?.reason === "invalid-sample");
+        expect(warnings()).toHaveLength(2);
+        expect(warnings()[1]).toMatchObject({
+          reason: "invalid-sample",
+          attempt: 4,
+          nextWaitMs: 8000,
+          skipped: 2,
+        });
+
+        // Repeated invalid-sample logs again only once 10 minutes have elapsed.
+        let elapsed = 0;
+        let nextWait = 8000;
+        while (elapsed < 600_000) {
+          yield* Queue.clear(fake.launches);
+          yield* TestClock.adjust(`${nextWait} millis`);
+          yield* Queue.take(fake.launches);
+          yield* nextEvent(
+            viewer.events,
+            (event) => event.machines[0]?.reason === "invalid-sample",
+          );
+          elapsed += nextWait;
+          nextWait = Math.min(nextWait * 2, 60_000);
+          if (elapsed < 600_000) {
+            expect(warnings()).toHaveLength(2);
+          }
+        }
+        expect(warnings()).toHaveLength(3);
+        expect(warnings()[2]).toMatchObject({
+          reason: "invalid-sample",
+          nextWaitMs: 60_000,
+        });
+        expect(Number(warnings()[2]!.skipped)).toBeGreaterThan(0);
+      }).pipe(Effect.provide(fake.layer.pipe(Layer.provideMerge(capture))));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("drains endless stderr with bounded memory while samples keep flowing", (ctx) =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32")
+        return ctx.skip("The fake helper uses a shebang.");
+      const logs: Array<{ readonly level: string; readonly message: unknown }> = [];
+      const capture = Logger.layer(
+        [Logger.make(({ logLevel, message }) => logs.push({ level: logLevel, message }))],
+        { mergeWithExisting: false },
+      );
+      const fake = yield* helper("noisy");
+      yield* Effect.gen(function* () {
+        const service = yield* Monitors.MonitorsService;
+        const viewer = yield* openViewer(service);
+        yield* Queue.take(viewer.events);
+        const first = yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.status === "live",
+        );
+        const second = yield* nextEvent(
+          viewer.events,
+          (event) =>
+            event.machines[0]?.status === "live" &&
+            event.machines[0]?.latest?.sampledAtMs !== first.machines[0]?.latest?.sampledAtMs,
+        );
+        expect(second.machines[0]?.status).toBe("live");
+        yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.reason === "collector-exited",
+        );
+        const warn = logs.find((entry) => entry.level === "Warn");
+        expect(warn).toBeDefined();
+        const details = (warn!.message as ReadonlyArray<Record<string, unknown>>)[1]!;
+        const stderr = String(details.stderr ?? "");
+        expect(details).toMatchObject({ reason: "collector-exited", exitCode: 5 });
+        expect(Buffer.byteLength(stderr, "utf8")).toBeLessThanOrEqual(2048);
+        expect(Buffer.from(stderr, "utf8").toString("utf8")).toBe(stderr);
+        expect(stderr).not.toMatch(/\p{Cc}/u);
+        expect(stderr).toContain("endless-tail-ok");
+      }).pipe(Effect.provide(fake.layer.pipe(Layer.provideMerge(capture))));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("logs one info line on recovery after a logged failure and none per sample", (ctx) =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32")
+        return ctx.skip("The fake helper uses a shebang.");
+      const logs: Array<{ readonly level: string; readonly message: unknown }> = [];
+      const capture = Logger.layer(
+        [Logger.make(({ logLevel, message }) => logs.push({ level: logLevel, message }))],
+        { mergeWithExisting: false },
+      );
+      const fake = yield* helper("old");
+      yield* Effect.gen(function* () {
+        const service = yield* Monitors.MonitorsService;
+        const viewer = yield* openViewer(service);
+        yield* Queue.take(viewer.events);
+        yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.reason === "collector-exited",
+        );
+        expect(logs.filter((entry) => entry.level === "Warn")).toHaveLength(1);
+        expect(logs.filter((entry) => entry.level === "Info")).toHaveLength(0);
+
+        yield* fake.setMode("steady");
+        yield* Queue.clear(fake.launches);
+        yield* TestClock.adjust("1 second");
+        yield* Queue.take(fake.launches);
+        for (let count = 0; count < 5; count++) {
+          yield* nextEvent(viewer.events, (event) => event.machines[0]?.status === "live");
+        }
+        expect(logs.filter((entry) => entry.level === "Info")).toHaveLength(1);
+        expect(logs.filter((entry) => entry.level === "Warn")).toHaveLength(1);
+      }).pipe(Effect.provide(fake.layer.pipe(Layer.provideMerge(capture))));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
