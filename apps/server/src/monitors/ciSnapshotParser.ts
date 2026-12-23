@@ -10,7 +10,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 const CAP = { jobs: 200, recent: 50, history: 60, pool: 64, holds: 64, repos: 128, map: 16 };
+const MAX_DURATION_SECONDS = 10 * 365 * 24 * 60 * 60;
+const MAX_DURATION_MINUTES = 10 * 365 * 24 * 60;
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const IDENT_RE = /^[A-Za-z0-9._:@-]+$/;
+const BARE_HEX_RE = /^[0-9a-fA-F]{32,}$/;
+const PRIVATE_TEXT_RE =
+  /(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s)\]}"',;]+|file:[^\s)\]}"',;]+|(?:^|(?<=[\s([{"'=,:]))(?:~[A-Za-z0-9._-]*\/[^\s)\]}"',;]*|[A-Za-z]:[\\/][^\s)\]}"',;]*|\\\\[^\s)\]}"',;]+|\/[^\s)\]}"',;]+)|(?<![0-9a-fA-F])[0-9a-fA-F]{32,}(?![0-9a-fA-F]))/g;
 
 const lenient = <A>(schema: Schema.Decoder<A>) => {
   const decode = Schema.decodeUnknownOption(schema);
@@ -18,6 +24,12 @@ const lenient = <A>(schema: Schema.Decoder<A>) => {
 };
 const ver = lenient(Schema.Struct({ version: Schema.Int }));
 const num = lenient(Schema.Finite.check(Schema.isGreaterThanOrEqualTo(0)));
+const durSec = lenient(
+  Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: MAX_DURATION_SECONDS })),
+);
+const durMin = lenient(
+  Schema.Finite.check(Schema.isBetween({ minimum: 0, maximum: MAX_DURATION_MINUTES })),
+);
 const int = lenient(Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)));
 const bool = lenient(Schema.Boolean);
 
@@ -29,10 +41,20 @@ const epochMs = (v: unknown) => {
   const ms = Math.round(s * 1000);
   return Number.isSafeInteger(ms) ? ms : null;
 };
-const txt = (v: unknown, max = 120): string | null => {
+const ident = (v: unknown, max: number): string | null => {
   if (typeof v !== "string") return null;
   const clean = v.replace(/\p{Cc}/gu, "").trim();
-  return clean.length === 0 ? null : clean.slice(0, max);
+  return clean.length === 0 ||
+    clean.length > max ||
+    !IDENT_RE.test(clean) ||
+    BARE_HEX_RE.test(clean)
+    ? null
+    : clean;
+};
+const freeText = (v: unknown, max = 120): string | null => {
+  if (typeof v !== "string") return null;
+  const clean = v.replace(/\p{Cc}/gu, "").trim();
+  return clean.length === 0 ? null : clean.replace(PRIVATE_TEXT_RE, "[removed]").slice(0, max);
 };
 const repo = (v: unknown): string | null => {
   if (typeof v !== "string" || v.length > 140) return null;
@@ -114,14 +136,18 @@ function keepRecord<T>(
   const out: Record<string, T> = {};
   let kept = 0;
   for (const [rawKey, val] of Object.entries(raw)) {
-    const key = txt(rawKey, keyMax);
-    const parsed = key === null || FORBIDDEN_KEYS.has(key) ? null : parseVal(val);
+    const key = ident(rawKey, keyMax);
+    if (key === null || FORBIDDEN_KEYS.has(key) || Object.hasOwn(out, key)) {
+      drop();
+      continue;
+    }
+    const parsed = parseVal(val);
     if (parsed === null) {
       drop();
       continue;
     }
     if (kept < cap) {
-      out[key!] = parsed;
+      out[key] = parsed;
       kept += 1;
     }
   }
@@ -159,28 +185,36 @@ function parseSlotHolds(
   }
   const updatedAtMs = epochMs(raw.updated_at);
   if (updatedAtMs === null || !Array.isArray(raw.holds)) return slotHoldsOf("malformed");
+  const hasRawScope = raw.scope !== undefined && raw.scope !== null;
+  const hasRawRepo = raw.repo !== undefined && raw.repo !== null;
+  const rawScopeClean =
+    typeof raw.scope === "string" && raw.scope === raw.scope.trim() && !/\p{Cc}/u.test(raw.scope)
+      ? ident(raw.scope, 64)
+      : null;
   const [activeSlots, maxSlots, scope, reportRepo] = [
     int(raw.active_slots),
     int(raw.max_slots),
-    txt(raw.scope, 64),
+    rawScopeClean,
     repo(raw.repo),
   ];
   const coverage: MonitorsCiSlotHoldsCoverage =
-    scope === "host"
+    raw.scope === "host"
       ? "host"
-      : scope !== null || reportRepo !== null
+      : hasRawRepo || scope !== null
         ? "partial"
-        : activeSlots !== null && maxSlots !== null
-          ? "host"
-          : activeSlots === null && maxSlots === null && g3OverflowConfigured === true
-            ? "partial"
-            : "unknown";
+        : hasRawScope
+          ? "unknown"
+          : activeSlots !== null && maxSlots !== null
+            ? "host"
+            : activeSlots === null && maxSlots === null && g3OverflowConfigured === true
+              ? "partial"
+              : "unknown";
   const holds = keepRows(
     raw.holds,
     CAP.holds,
     (e) => {
       if (!isRec(e)) return null;
-      const code = txt(e.code, 80);
+      const code = ident(e.code, 80);
       return code === null
         ? null
         : {
@@ -188,9 +222,9 @@ function parseSlotHolds(
             slots: int(e.slots),
             repo: repo(e.repo),
             jobId: digits(e.job),
-            detail: txt(e.detail, 240),
-            cooldownSec: num(e.cooldown_s),
-            retrySec: num(e.retry_s),
+            detail: freeText(e.detail, 240),
+            cooldownSec: durSec(e.cooldown_s),
+            retrySec: durSec(e.retry_s),
           };
     },
     drop,
@@ -209,13 +243,13 @@ function parseSlotHolds(
 
 const commonLimits = (o: Record<string, unknown>) => ({
   maxParallel: int(o.max_parallel),
-  overflowAfterSec: num(o.overflow_after_seconds),
+  overflowAfterSec: durSec(o.overflow_after_seconds),
   overflowMaxParallel: int(o.overflow_max_parallel),
 });
 
 const parseBairHost = (r: unknown, drop: () => void): MonitorsCiBairHost | null => {
   if (!isRec(r)) return null;
-  const host = txt(r.host, 80);
+  const host = ident(r.host, 80);
   if (host === null) return null;
   const ic = isRec(r.installed_config)
     ? {
@@ -225,23 +259,23 @@ const parseBairHost = (r: unknown, drop: () => void): MonitorsCiBairHost | null 
       }
     : null;
   const lm = isRec(r.limits)
-    ? { ...commonLimits(r.limits), maxJobMinutes: num(r.limits.max_job_minutes) }
+    ? { ...commonLimits(r.limits), maxJobMinutes: durMin(r.limits.max_job_minutes) }
     : null;
   const g3OverflowConfigured = bool(r.g3_overflow_configured);
   return {
-    unit: txt(r.unit, 120),
+    unit: ident(r.unit, 120),
     host,
-    state: txt(r.state, 40),
+    state: ident(r.state, 40),
     slots: int(r.slots),
     activeJobs: int(r.active_jobs),
     vms: int(r.vms),
     queueDepth: int(r.queue_depth),
     measuredAtMs: epochMs(r.measured_at),
     lastSuccessfulPollAtMs: epochMs(r.last_successful_poll),
-    holdReason: txt(r.hold_reason, 240),
+    holdReason: freeText(r.hold_reason, 240),
     repos: repos(r.repos, drop),
     overflowRepos: repos(r.overflow_repos, drop),
-    overflowMode: txt(r.overflow_mode, 40),
+    overflowMode: ident(r.overflow_mode, 40),
     overflowActiveJobs: int(r.overflow_active_jobs),
     installedConfig: ic,
     limits: lm,
@@ -256,24 +290,24 @@ const parseBairHost = (r: unknown, drop: () => void): MonitorsCiBairHost | null 
     },
     g3OverflowConfigured,
     g3OverflowEligible: bool(r.g3_overflow_eligible),
-    g3OverflowReason: txt(r.g3_overflow_reason, 80),
+    g3OverflowReason: ident(r.g3_overflow_reason, 80),
     slotHolds: parseSlotHolds(r.slot_holds, g3OverflowConfigured, drop),
   };
 };
 
 const parseRunner = (r: unknown) => {
   if (!isRec(r)) return null;
-  const unit = txt(r.unit, 120);
-  return unit === null ? null : { unit, state: txt(r.state, 40), vms: int(r.vms) };
+  const unit = ident(r.unit, 120);
+  return unit === null ? null : { unit, state: ident(r.state, 40), vms: int(r.vms) };
 };
 
 const jobBase = (o: Record<string, unknown>) => ({
   jobId: digits(o.id),
   repo: repo(o.repo),
-  workflow: txt(o.workflow, 120),
-  name: txt(o.name, 120),
+  workflow: freeText(o.workflow, 120),
+  name: freeText(o.name, 120),
   pr: pr(o.pr),
-  branch: txt(o.branch, 120),
+  branch: freeText(o.branch, 120),
 });
 
 export function parseCiSnapshot(bytes: Uint8Array) {
@@ -307,7 +341,7 @@ export function parseCiSnapshot(bytes: Uint8Array) {
     raw.limits,
     CAP.map,
     40,
-    (x) => (isRec(x) ? { slots: int(x.slots), timeoutSec: num(x.timeout) } : null),
+    (x) => (isRec(x) ? { slots: int(x.slots), timeoutSec: durSec(x.timeout) } : null),
     drop,
   );
   const history = keepRecord(
@@ -359,17 +393,17 @@ export function parseCiSnapshot(bytes: Uint8Array) {
     (item) => {
       if (!isRec(item)) return null;
       const base = jobBase(item);
-      const status = txt(item.status, 40);
+      const status = ident(item.status, 40);
       return status === null || (base.name === null && base.jobId === null)
         ? null
         : {
             ...base,
-            pool: txt(item.pool, 40),
-            runner: txt(item.runner, 120),
+            pool: ident(item.pool, 40),
+            runner: ident(item.runner, 120),
             status,
             sinceMs: epochMs(item.since),
-            estimateSec: num(item.estimate),
-            bairHost: txt(item.bair_host, 80),
+            estimateSec: durSec(item.estimate),
+            bairHost: ident(item.bair_host, 80),
           };
     },
     drop,
@@ -380,14 +414,14 @@ export function parseCiSnapshot(bytes: Uint8Array) {
     (item) => {
       if (!isRec(item)) return null;
       const base = jobBase(item);
-      const conclusion = txt(item.conclusion, 40);
+      const conclusion = ident(item.conclusion, 40);
       return conclusion === null || (base.name === null && base.jobId === null)
         ? null
         : {
             ...base,
             conclusion,
             finishedAtMs: epochMs(item.finished),
-            durationSec: num(item.duration),
+            durationSec: durSec(item.duration),
           };
     },
     drop,
