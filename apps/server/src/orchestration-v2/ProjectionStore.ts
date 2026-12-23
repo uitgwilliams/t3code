@@ -8,6 +8,7 @@ import {
   ProviderRequestKind,
 } from "@t3tools/contracts";
 import { applyThreadPullRequestLinkUpdate } from "../sourceControl/threadPullRequests.ts";
+import { agentUnwatchItemPrefix } from "./delegatedTaskWatch.ts";
 import { projectTurnItemForWire } from "./WireProjection.ts";
 import * as Digest from "effect/crypto/Digest";
 import * as Stream from "effect/Stream";
@@ -7067,6 +7068,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                          ORDER BY ordinal DESC LIMIT 1
                     ) IN ('completed', 'interrupted', 'failed', 'cancelled', 'rolled_back')
                   ))
+                UNION ALL
+                SELECT action.thread_id FROM orchestration_v2_projection_turn_items AS action
+                JOIN orchestration_v2_projection_runs AS run
+                  ON run.run_id = action.run_id AND run.thread_id = action.thread_id
+                WHERE action.turn_item_id GLOB ${agentUnwatchItemPrefix + "*"}
+                  AND run.status IN ('completed', 'failed', 'interrupted')
+                  AND CASE WHEN json_valid(run.payload_json)
+                    THEN json_extract(run.payload_json, '$.delegatedTaskId') IS NULL
+                    ELSE 0 END
               `;
             case "restart-continuations":
               return sql`
