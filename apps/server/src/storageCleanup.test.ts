@@ -4807,6 +4807,119 @@ describe("bounded storage cleanup sweeps", () => {
       ),
   );
 
+  describe.each(["retention", "explicit delete"] as const)(
+    "fresh path resolution for %s",
+    (rule) => {
+      for (const kind of ["live loop", "deleted loop", "deleted unreadable directory"] as const) {
+        // Root can traverse directories with no search permission.
+        it.effect.skipIf(kind === "deleted unreadable directory" && process.getuid?.() === 0)(
+          `removes the checkout despite an unrelated ${kind}`,
+          () =>
+            runCleanupTest(
+              Effect.gen(function* () {
+                yield* TestClock.setTime(NOW_MS);
+                const fixture = yield* cleanupFixture();
+                const owner = makeThread("owner", "feature", fixture.worktree);
+                const dir = yield* fixture.fs.makeTempDirectoryScoped({
+                  prefix: "cleanup-unrelated-",
+                });
+                const bad = `${dir}/unresolvable`;
+                if (kind === "deleted unreadable directory") {
+                  yield* fixture.fs.makeDirectory(bad);
+                  yield* Effect.addFinalizer(() =>
+                    fixture.fs.chmod(dir, 0o700).pipe(Effect.ignore),
+                  );
+                  yield* fixture.fs.chmod(dir, 0o000);
+                } else {
+                  yield* fixture.fs.symlink(bad, bad);
+                }
+                const deletion = at(-DAY_MS);
+                const other = makeThread("other", "other", bad, {
+                  deletedAt: kind === "live loop" ? null : deletion,
+                });
+                fixture.setThreads([
+                  ...(rule === "retention" ? [owner] : []),
+                  ...(other.deletedAt === null ? [other] : []),
+                ]);
+                fixture.setDeletedThreads([
+                  ...(rule === "explicit delete" ? [{ ...owner, deletedAt: deletion }] : []),
+                  ...(other.deletedAt === null ? [] : [other]),
+                ]);
+
+                const report = yield* fixture.service.runNow;
+                expect(
+                  report.entries.find((entry) => entry.path === fixture.worktree),
+                ).toMatchObject({
+                  outcome: "removed",
+                  reason:
+                    rule === "explicit delete" ? "Thread was deleted" : "Inactive for 30 days",
+                });
+                expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
+              }),
+            ),
+        );
+      }
+    },
+  );
+
+  it.effect("keeps a checkout when a previously bound path becomes unresolvable", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fixture = yield* pausedMeasurementFixture();
+        const alias = `${fixture.config.stateDir}/alias`;
+        yield* fixture.fs.symlink(fixture.worktree, alias);
+        fixture.setDeletedThreads([
+          makeThread("deleted", "feature", alias, { deletedAt: at(-DAY_MS) }),
+        ]);
+
+        const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
+        yield* Deferred.await(fixture.measuring);
+        yield* fixture.fs.remove(alias);
+        yield* fixture.fs.symlink(alias, alias);
+        yield* Deferred.succeed(fixture.resume, undefined);
+
+        const report = yield* Fiber.join(run);
+        expect(report.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
+          outcome: "kept",
+          reason: "A related worktree path could not be resolved",
+        });
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }),
+    ),
+  );
+
+  it.effect("keeps a candidate whose path becomes unresolvable after measurement starts", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-unresolvable-" });
+        const loop = `${dir}/loop`;
+        yield* fs.symlink(loop, loop);
+        let unresolvable: string | undefined;
+        const fixture = yield* pausedMeasurementFixture().pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            realPath: (target) => fs.realPath(target === unresolvable ? loop : target),
+          }),
+        );
+
+        const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
+        yield* Deferred.await(fixture.measuring);
+        unresolvable = fixture.worktree;
+        yield* Deferred.succeed(fixture.resume, undefined);
+
+        const report = yield* Fiber.join(run);
+        expect(report.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
+          outcome: "kept",
+          reason: "Worktree or task folder path could not be resolved",
+        });
+        expect(yield* fs.exists(fixture.worktree)).toBe(true);
+      }),
+    ),
+  );
+
   it.effect.each(["missing checkout", "handled checkout", "shared task folder"] as const)(
     "counts only remaining candidates after a time stop (%s)",
     (scenario) =>
