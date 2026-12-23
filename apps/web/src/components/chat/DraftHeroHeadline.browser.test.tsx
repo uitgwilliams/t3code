@@ -264,6 +264,20 @@ describe("Monitors docking", () => {
     expect(threadDetails().query()).toBeNull();
   });
 
+  it("returns to docked Monitors over the covered chat panel after expanding", async () => {
+    await using _app = await setup();
+    await act(() => useRightPanelStore.getState().open(threadRef, "diff"));
+    const before = rightPanel();
+    await toggleMonitors().click();
+    await expect.element(monitors()).toBeVisible();
+    await page.getByRole("button", { name: "Expand Monitors" }).click();
+    await expect.element(page.getByTitle("Back")).toBeVisible();
+    await page.getByTitle("Back").click();
+    await expect.element(monitors()).toBeVisible();
+    expect(useMonitorsUiStore.getState().mode).toBe("docked");
+    expect(rightPanel()).toEqual(before);
+  });
+
   it("offers maximize only while the chat panel is visible", async () => {
     await using _app = await setup();
     await act(() => useRightPanelStore.getState().open(threadRef, "diff"));
