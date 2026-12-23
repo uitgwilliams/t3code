@@ -248,7 +248,7 @@ const isDelegatedCaller = ({ scope, caller }: Caller) =>
 export const writesThreads = <P, A, E, R>(
   threads: (params: P) => ReadonlyArray<ThreadId | undefined>,
   handle: (params: P) => Effect.Effect<A, E, R>,
-  options?: { readonly subagents?: "own-thread" },
+  options?: { readonly subagents?: "own-thread"; readonly outsideLinkNote?: string },
 ) =>
   declare(
     (params: P) =>
@@ -264,7 +264,7 @@ export const writesThreads = <P, A, E, R>(
             .pipe(Effect.mapError(unavailable));
           if (target !== null && target.deletedAt === null) {
             yield* assertTargetWithinLimits(caller.limits, target, caller.scope.client);
-            yield* assertSameLink(caller, target);
+            yield* assertSameLink(caller, target, options?.outsideLinkNote);
           }
         }
         // Modes can rise after this check; the orchestrator rechecks under lock and records refusal before handlers wrap errors.

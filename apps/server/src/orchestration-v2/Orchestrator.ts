@@ -237,6 +237,7 @@ import {
   HumanMessageEnvironment,
   isAgentResponder,
   isHumanTurn,
+  isQuestionCardAnswerMessage,
   type MessageDispatch,
   storedUserInputResponder,
   UserInputBeforeAttachments,
@@ -4384,7 +4385,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const { messages } = projection;
     const unattended = new Set(
       messages
-        .filter((message) => message.createdBy !== "user" || message.scheduledTaskId !== undefined)
+        .filter(
+          (message) =>
+            !isQuestionCardAnswerMessage(message) &&
+            (message.createdBy !== "user" || message.scheduledTaskId !== undefined),
+        )
         .map((message) => message.id),
     );
     const now = yield* DateTime.now;
@@ -5896,6 +5901,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           .filter(
             (message) =>
               message.role === "user" &&
+              !isQuestionCardAnswerMessage(message) &&
               (message.createdBy !== "user" ||
                 message.scheduledTaskId !== undefined ||
                 message.notification !== undefined ||
@@ -8341,7 +8347,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         turnStartedModes(input.projection.attempts, targetRun),
       );
       // An agent's steer never reaches a live question the turn waits on; queued promotions still steer.
-      if (input.command.type === "message.dispatch" && input.creationSource === "mcp") {
+      if (
+        input.command.type === "message.dispatch" &&
+        input.creationSource === "mcp" &&
+        !isQuestionCardAnswerMessage(input)
+      ) {
         const requestIds = liveQuestionRequestIds({
           runtimeRequests: input.projection.runtimeRequests,
           providerTurns: [providerTurn],
@@ -15124,7 +15134,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (
       (queuedRun.answersRuntimeRequestId !== undefined ||
-        queuedRun.userMessageId.startsWith("async-answer:")) &&
+        isQuestionCardAnswerMessage({ id: queuedRun.userMessageId })) &&
       isAgentResponder(yield* AnsweringClient)
     ) {
       return yield* new OrchestratorDispatchError({
@@ -15255,7 +15265,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     if (
       (queuedRun.answersRuntimeRequestId !== undefined ||
-        queuedRun.userMessageId.startsWith("async-answer:")) &&
+        isQuestionCardAnswerMessage({ id: queuedRun.userMessageId })) &&
       (command.editedByAgent === true || isAgentResponder(yield* AnsweringClient))
     ) {
       return yield* new OrchestratorDispatchError({
@@ -21887,7 +21897,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             const taskRunIds = new Map(child.subagents.map((task) => [task.id, task.runId]));
             for (const run of child.runs) {
               const message = messages.get(run.userMessageId);
-              if (run.status === "queued" && message?.createdBy === "user") {
+              if (
+                run.status === "queued" &&
+                (message?.createdBy === "user" || isQuestionCardAnswerMessage(message))
+              ) {
                 runIds.delete(run.id);
                 continue;
               }
@@ -21927,6 +21940,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               // Workspace handoffs and provider mailbox notices can be persisted without a run link.
               const implicitWake =
                 message?.createdBy === "agent" &&
+                !isQuestionCardAnswerMessage(message) &&
                 message.senderThreadId === undefined &&
                 message.linkedSender === undefined &&
                 message.scheduledTaskId === undefined &&

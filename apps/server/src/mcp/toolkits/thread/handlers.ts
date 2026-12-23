@@ -35,10 +35,7 @@ import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
-import {
-  AnsweringClient,
-  type AnsweringClientContext,
-} from "../../../orchestration-v2/UserInputProvenance.ts";
+import { AnsweringClient } from "../../../orchestration-v2/UserInputProvenance.ts";
 import { ThreadToolkit } from "./tools.ts";
 
 const MARK = /^\p{M}/u;
@@ -78,7 +75,7 @@ const dispatch = Effect.fn("mcp.dispatchThreadCommand")(function* (
   const result = yield* threads
     .dispatch(command({ commandId: yield* newCommandId(), threadId: projection.thread.id }))
     .pipe(
-      Effect.provideService(AnsweringClient, mcpAnsweringClient(scope)),
+      Effect.provideService(AnsweringClient, McpInvocationContext.mcpAnsweringClient(scope)),
       Effect.mapError(dispatchFailure),
     );
   return { sequence: result.sequence };
@@ -183,37 +180,6 @@ const required = <A>(value: A | undefined, name: string) =>
         }),
       )
     : Effect.succeed(value);
-const mcpAnsweringClient = (
-  scope: McpInvocationContext.McpInvocationScope,
-): AnsweringClientContext => {
-  if (scope.thread !== undefined) {
-    return {
-      authKind: scope.thread.subagent === true ? "delegatedChild" : "agentThread",
-      sessionId: scope.thread.providerSessionId,
-      threadId: scope.thread.threadId,
-      agentOriginated: true,
-    };
-  }
-  const client = scope.client;
-  if (client === undefined) {
-    return { authKind: "mcpClient", sessionId: scope.requestNamespace, agentOriginated: true };
-  }
-  return {
-    authKind: "mcpClient",
-    sessionId: client.sessionId,
-    sessionMethod: "bearer-access-token",
-    agentOriginated: true,
-    ...(client.linked === true
-      ? {
-          linked: {
-            sessionId: client.sessionId,
-            ...(client.senderThread === undefined ? {} : { senderThread: client.senderThread }),
-          },
-        }
-      : {}),
-  };
-};
-
 const writesThread = <P extends { readonly threadId?: ThreadId | undefined }, A, E, R>(
   handle: (params: P) => Effect.Effect<A, E, R>,
 ) => McpToolAccess.writesThreads((params: P) => [params.threadId], handle);
@@ -426,32 +392,38 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         return { requestId, questions: item.questions };
       }),
     ),
-    writesThread((input) =>
-      Effect.gen(function* () {
-        const requestId = yield* required(input.requestId, "requestId");
-        const answers = yield* required(input.answers, "answers");
-        const { scope, threads, projection, item } = yield* readQuestion({
-          threadId: input.threadId,
-          requestId,
-        });
-        const questionIds = new Set(item.questions.map((question) => question.id));
-        const result = yield* threads
-          .dispatch({
-            type: "runtime-request.respond",
-            threadId: projection.thread.id,
-            commandId: yield* newCommandId(),
+    McpToolAccess.writesThreads(
+      (params) => [params.threadId],
+      (input) =>
+        Effect.gen(function* () {
+          const requestId = yield* required(input.requestId, "requestId");
+          const answers = yield* required(input.answers, "answers");
+          const { scope, threads, projection, item } = yield* readQuestion({
+            threadId: input.threadId,
             requestId,
-            answers: normalizeAnswerKeys(answers, questionIds),
-            createdBy: "agent",
-            creationSource: "mcp",
-          })
-          .pipe(
-            // The tool accepts answer content only. Its answer source is unknown.
-            Effect.provideService(AnsweringClient, mcpAnsweringClient(scope)),
-            Effect.mapError(dispatchFailure),
-          );
-        return { sequence: result.sequence };
-      }),
+          });
+          const questionIds = new Set(item.questions.map((question) => question.id));
+          const result = yield* threads
+            .dispatch({
+              type: "runtime-request.respond",
+              threadId: projection.thread.id,
+              commandId: yield* newCommandId(),
+              requestId,
+              answers: normalizeAnswerKeys(answers, questionIds),
+              createdBy: "agent",
+              creationSource: "mcp",
+            })
+            .pipe(
+              // The tool accepts answer content only. Its answer source is unknown.
+              Effect.provideService(
+                AnsweringClient,
+                McpInvocationContext.mcpAnsweringClient(scope),
+              ),
+              Effect.mapError(dispatchFailure),
+            );
+          return { sequence: result.sequence };
+        }),
+      { outsideLinkNote: "A person can answer in G3 Code; do not retry." },
     ),
   ),
   t3_submit_output: McpToolAccess.actsAsCaller((input) =>
@@ -540,7 +512,10 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             const result = yield* threads
               .dispatch({ ...command, editedByAgent: true })
               .pipe(
-                Effect.provideService(AnsweringClient, mcpAnsweringClient(scope)),
+                Effect.provideService(
+                  AnsweringClient,
+                  McpInvocationContext.mcpAnsweringClient(scope),
+                ),
                 Effect.mapError(dispatchFailure),
               );
             return { sequence: result.sequence };

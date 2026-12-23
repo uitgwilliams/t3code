@@ -4535,19 +4535,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect.each(agentOrNobody)("handles an answer from %s after a second restart", (from) =>
+  it.effect.each(agentOrNobody)("holds an answer from %s after a second restart", (from) =>
     Effect.gen(function* () {
       const threadId = senderThread("restart-card-second", from);
       const card = yield* restartWithOpenCard(threadId, [], threadKindFor(from));
       yield* card.answer("answer", { from });
       assert.deepEqual(yield* card.answerState, ["starting", false]);
       yield* card.restart;
-      // Agent-made answers carry createdBy="agent" / creationSource="mcp" (never answersRuntimeRequestId),
-      // so recovery resends them as unattended MCP prompts instead of holding them for user review.
-      assert.deepEqual(
-        yield* card.answerState,
-        from === "nobody known" ? ["queued", true] : ["starting", false],
-      );
+      assert.deepEqual(yield* card.answerState, ["queued", true]);
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const { runtimeRequests, messages, runs } = yield* orchestrator.getThreadProjection(threadId);
       const answerRun = runs.find((run) => run.userMessageId === card.answerId);

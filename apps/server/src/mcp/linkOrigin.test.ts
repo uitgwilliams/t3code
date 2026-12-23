@@ -35,6 +35,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import { McpSchema, McpServer, type Tool } from "effect/ai";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
@@ -51,6 +52,7 @@ import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "../orchestration-v2/ProviderRuntimeRecoveryService.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadForkService from "../orchestration-v2/ThreadForkService.ts";
 import * as ThreadLaunch from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -85,7 +87,25 @@ const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
   driver: ProviderDriverKind.make("codex"),
   getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-  openSession: () => Effect.die("No provider process needed for these commands"),
+  openSession: (input) =>
+    Effect.succeed({
+      instanceId,
+      driver: ProviderDriverKind.make("codex"),
+      providerSessionId: input.providerSessionId,
+      providerSession: {
+        id: input.providerSessionId,
+        driver: ProviderDriverKind.make("codex"),
+        providerInstanceId: instanceId,
+        status: "ready",
+        cwd: input.runtimePolicy.cwd,
+        model: "gpt-5",
+        capabilities: CodexProviderCapabilities,
+        createdAt: DateTime.makeUnsafe("2026-10-18T00:00:00.000Z"),
+        updatedAt: DateTime.makeUnsafe("2026-10-18T00:00:00.000Z"),
+        lastError: null,
+      },
+      events: Stream.never,
+    } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime),
 };
 
 const makeTestLayer = () => {
@@ -2335,6 +2355,448 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
             Effect.exit,
           );
         assert.isTrue(Exit.isFailure(exit));
+      }),
+  );
+
+  // F-1: Targeted MCP interrupt (local and linked) cannot cancel a queued card answer; running-turn interrupt stays allowed
+  it.effect(
+    "F-1: refuses targeted t3_thread_interrupt cancelling a queued card answer (local and linked), while allowing running-turn interrupt",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const { threadId, requestId, queuedRunId } = yield* startBusyRunWithQueuedCardAnswer("f1");
+        const activeRunId = (yield* projections.getThreadProjection(threadId)).runs.find(
+          (r) => r.id !== queuedRunId,
+        )!.id;
+
+        const localAgentId = ThreadId.make("thread:f1:agent");
+        const localAgent = threadScopeOf(localAgentId);
+        yield* createTopLevel({
+          threadId: localAgentId,
+          title: "Agent F-1",
+          runtimeMode: "full-access",
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("msg:f1:agent"),
+          threadId: localAgentId,
+          messageId: MessageId.make("msg:f1:agent"),
+          text: "Active agent",
+          attachments: [],
+          modelSelection: { instanceId, model: "gpt-5" },
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+
+        // Also verify linked narrower caller targeting a queued card answer on a link-owned thread
+        const linkedThreadId = ThreadId.make("thread:f1:linked");
+        yield* createTopLevel({
+          threadId: linkedThreadId,
+          title: "Linked F-1",
+          runtimeMode: "auto",
+          linkOrigin: { sessionId: "laptop", label: "T3 Code · laptop", access: "auto" },
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("busy:f1:linked"),
+          threadId: linkedThreadId,
+          messageId: MessageId.make("busy:f1:linked"),
+          text: "Active linked work",
+          attachments: [],
+          modelSelection: { instanceId, model: "gpt-5" },
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const linkedReqId = RuntimeRequestId.make("req:f1:linked-card");
+        yield* seedQuestion({
+          threadId: linkedThreadId,
+          requestId: linkedReqId,
+          capability: "message",
+        });
+        yield* orchestrator
+          .dispatch({
+            type: "runtime-request.respond",
+            commandId: CommandId.make("answer:f1:linked"),
+            threadId: linkedThreadId,
+            requestId: linkedReqId,
+            answers: { choice: "Alpha" },
+            createdBy: "user",
+            creationSource: "web",
+          })
+          .pipe(
+            Effect.provideService(AnsweringClient, {
+              authKind: "ownerUi",
+              sessionId: "human:f1:linked",
+              sessionMethod: "browser-session-cookie",
+              agentOriginated: false,
+            }),
+          );
+        const linkedQueuedRunId = (yield* projections.getThreadProjection(
+          linkedThreadId,
+        )).runs.find(
+          (r) => r.status === "queued" && r.userMessageId === `async-answer:${linkedReqId}`,
+        )!.id;
+
+        for (const [label, scope, targetThread, targetQueuedRun] of [
+          ["local agent", localAgent, threadId, queuedRunId],
+          ["linked full-access", trusted, threadId, queuedRunId],
+          ["linked narrower", laptop, linkedThreadId, linkedQueuedRunId],
+        ] as const) {
+          const res = yield* call(scope, "t3_thread_interrupt", {
+            threadId: targetThread,
+            runId: targetQueuedRun,
+          });
+          assert.equal(res.isError, true, `${label}: expected targeted interrupt refusal`);
+          assert.include(JSON.stringify(res.content), "cannot be cancelled by an agent");
+        }
+
+        const afterUser = yield* projections.getThreadProjection(threadId);
+        assert.equal(afterUser.runs.find((r) => r.id === queuedRunId)?.status, "queued");
+        assert.equal(
+          afterUser.messages.find((m) => m.id === `async-answer:${requestId}`)?.text,
+          "Which option?\nAlpha",
+        );
+        const afterLinked = yield* projections.getThreadProjection(linkedThreadId);
+        assert.equal(afterLinked.runs.find((r) => r.id === linkedQueuedRunId)?.status, "queued");
+
+        // Interrupting the running turn itself stays allowed
+        const runningInterrupt = yield* call(localAgent, "t3_thread_interrupt", {
+          threadId,
+          runId: activeRunId,
+        });
+        assert.equal(
+          runningInterrupt.isError,
+          false,
+          `running-turn interrupt failed: ${JSON.stringify(runningInterrupt.content)}`,
+        );
+      }),
+  );
+
+  // F-3: Authorized agent-made card answers preserve base delivery and safety across steer, settle, Stop and recovery
+  it.effect(
+    "F-3: authorized agent card answer is accepted while another live card waits in a steer-capable running turn",
+    () =>
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const { parentId, childId } = yield* createParentAndDelegatedChild(
+          "f3-steer",
+          "Child F-3 steer",
+        );
+        const childBefore = yield* projections.getThreadProjection(childId);
+        const activeRun = childBefore.runs[0]!;
+        const activeAttempt = childBefore.attempts[0]!;
+        const sessionId = ProviderSessionId.make("session:f3-steer");
+        const providerThreadId = activeRun.providerThreadId!;
+        const turnId = ProviderTurnId.make("turn:f3-steer:active");
+
+        yield* providerSessions.open({
+          threadId: childId,
+          providerSessionId: sessionId,
+          modelSelection: { instanceId, model: "gpt-5" },
+          runtimePolicy: {
+            cwd: process.cwd(),
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          },
+        });
+        yield* projections.apply({
+          id: EventId.make("f3-steer:session"),
+          type: "provider-session.attached",
+          threadId: childId,
+          occurredAt: now,
+          payload: {
+            id: sessionId,
+            driver: adapter.driver,
+            providerInstanceId: instanceId,
+            status: "ready",
+            cwd: process.cwd(),
+            model: "gpt-5",
+            capabilities: CodexProviderCapabilities,
+            createdAt: now,
+            updatedAt: now,
+            lastError: null,
+          },
+        });
+        yield* projections.apply({
+          id: EventId.make("f3-steer:provider-thread"),
+          type: "provider-thread.updated",
+          threadId: childId,
+          occurredAt: now,
+          payload: {
+            ...childBefore.providerThreads[0]!,
+            id: providerThreadId,
+            providerSessionId: sessionId,
+            status: "active",
+            updatedAt: now,
+          },
+        });
+        yield* projections.apply({
+          id: EventId.make("f3-steer:attempt"),
+          type: "run-attempt.updated",
+          threadId: childId,
+          occurredAt: now,
+          payload: { ...activeAttempt, status: "running", startedAt: now },
+        });
+        yield* projections.apply({
+          id: EventId.make("f3-steer:run"),
+          type: "run.updated",
+          threadId: childId,
+          runId: activeRun.id,
+          providerInstanceId: activeRun.providerInstanceId,
+          occurredAt: now,
+          payload: { ...activeRun, status: "running", startedAt: now },
+        });
+        yield* projections.apply({
+          id: EventId.make("f3-steer:turn"),
+          type: "provider-turn.updated",
+          threadId: childId,
+          occurredAt: now,
+          payload: {
+            id: turnId,
+            providerThreadId,
+            nodeId: activeRun.rootNodeId!,
+            runAttemptId: activeAttempt.id,
+            nativeTurnRef: null,
+            ordinal: 1,
+            status: "running",
+            startedAt: now,
+            completedAt: null,
+          },
+        });
+
+        const liveReq = RuntimeRequestId.make("req:f3-steer:live");
+        const olderMsgReq = RuntimeRequestId.make("req:f3-steer:older-msg");
+        yield* seedQuestion({
+          threadId: childId,
+          requestId: liveReq,
+          capability: "live",
+          runId: activeRun.id,
+          providerTurnId: turnId,
+        });
+        yield* seedQuestion({ threadId: childId, requestId: olderMsgReq, capability: "message" });
+
+        const answered = yield* call(threadScopeOf(parentId), "t3_pending_request", {
+          action: "respond",
+          threadId: childId,
+          requestId: olderMsgReq,
+          answers: { choice: "Alpha" },
+        });
+        assert.equal(answered.isError, false, JSON.stringify(answered.content));
+
+        const after = yield* projections.getThreadProjection(childId);
+        assert.equal(after.runtimeRequests.find((r) => r.id === olderMsgReq)?.status, "resolved");
+        assert.equal(after.runtimeRequests.find((r) => r.id === liveReq)?.status, "pending");
+        const answerMsg = after.messages.find((m) => m.id === `async-answer:${olderMsgReq}`);
+        assert.equal(answerMsg?.createdBy, "agent");
+        assert.equal(answerMsg?.creationSource, "mcp");
+      }),
+  );
+
+  it.effect(
+    "F-3 (settle): thread.settle refuses while a queued authorized agent card answer exists",
+    () =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const now = yield* DateTime.now;
+        const { parentId: settleParent, childId: settleChild } =
+          yield* createParentAndDelegatedChild("f3-settle", "Child F-3 settle");
+        const settleOrigRun = (yield* projections.getThreadProjection(settleChild)).runs[0]!;
+        const settleReq = RuntimeRequestId.make("req:f3-settle:msg");
+        yield* seedQuestion({ threadId: settleChild, requestId: settleReq, capability: "message" });
+        const settleAnswered = yield* call(threadScopeOf(settleParent), "t3_pending_request", {
+          action: "respond",
+          threadId: settleChild,
+          requestId: settleReq,
+          answers: { choice: "Alpha" },
+        });
+        assert.equal(settleAnswered.isError, false, JSON.stringify(settleAnswered.content));
+        const settleQueuedRun = (yield* projections.getThreadProjection(settleChild)).runs.find(
+          (r) => r.status === "queued" && r.userMessageId === `async-answer:${settleReq}`,
+        )!;
+        assert.isDefined(settleQueuedRun);
+        yield* projections.apply({
+          id: EventId.make("f3-settle:orig-complete"),
+          type: "run.updated",
+          threadId: settleChild,
+          runId: settleOrigRun.id,
+          providerInstanceId: settleOrigRun.providerInstanceId,
+          occurredAt: now,
+          payload: { ...settleOrigRun, status: "completed", startedAt: now, completedAt: now },
+        });
+        const settleExit = yield* orchestrator
+          .dispatch({
+            type: "thread.settle",
+            commandId: CommandId.make("settle:f3"),
+            threadId: settleChild,
+          })
+          .pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(settleExit), "expected settle to refuse queued card answer");
+        const settleAfter = yield* projections.getThreadProjection(settleChild);
+        assert.equal(settleAfter.runs.find((r) => r.id === settleQueuedRun.id)?.status, "queued");
+        const settleAnswerMsg = settleAfter.messages.find(
+          (m) => m.id === `async-answer:${settleReq}`,
+        );
+        assert.equal(settleAnswerMsg?.createdBy, "agent");
+        assert.equal(settleAnswerMsg?.creationSource, "mcp");
+      }),
+  );
+
+  it.effect("F-3 (Stop): delegated Stop preserves a queued authorized agent card answer", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const {
+        parentId: stopParent,
+        childId: stopChild,
+        taskId: stopTaskId,
+      } = yield* createParentAndDelegatedChild("f3-stop", "Child F-3 stop");
+      const stopReq = RuntimeRequestId.make("req:f3-stop:msg");
+      yield* seedQuestion({ threadId: stopChild, requestId: stopReq, capability: "message" });
+      const stopAnswered = yield* call(threadScopeOf(stopParent), "t3_pending_request", {
+        action: "respond",
+        threadId: stopChild,
+        requestId: stopReq,
+        answers: { choice: "Alpha" },
+      });
+      assert.equal(stopAnswered.isError, false, JSON.stringify(stopAnswered.content));
+      const stopQueuedRun = (yield* projections.getThreadProjection(stopChild)).runs.find(
+        (r) => r.status === "queued" && r.userMessageId === `async-answer:${stopReq}`,
+      )!;
+      assert.isDefined(stopQueuedRun);
+      yield* orchestrator.cancelDelegatedTask({
+        parentThreadId: stopParent,
+        taskId: stopTaskId,
+        command: {
+          type: "thread.stop",
+          commandId: CommandId.make("stop:f3"),
+          threadId: stopChild,
+          stopDelegatedTasks: false,
+          reason: "stop test",
+        },
+        stopDescendants: () => Effect.void,
+      });
+      const stopAfter = yield* projections.getThreadProjection(stopChild);
+      assert.equal(stopAfter.runs.find((r) => r.id === stopQueuedRun.id)?.status, "queued");
+      assert.equal(
+        stopAfter.messages.find((m) => m.id === `async-answer:${stopReq}`)?.createdBy,
+        "agent",
+      );
+    }),
+  );
+
+  it.effect(
+    "F-3 (recovery): startup recovery holds an unstarted authorized agent card answer when auto-continue is off",
+    () =>
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+        const now = yield* DateTime.now;
+        const { parentId: recParent, childId: recChild } = yield* createParentAndDelegatedChild(
+          "f3-rec",
+          "Child F-3 recovery",
+        );
+        const recOrigRun = (yield* projections.getThreadProjection(recChild)).runs[0]!;
+        yield* projections.apply({
+          id: EventId.make("f3-rec:orig-complete"),
+          type: "run.updated",
+          threadId: recChild,
+          runId: recOrigRun.id,
+          providerInstanceId: recOrigRun.providerInstanceId,
+          occurredAt: now,
+          payload: { ...recOrigRun, status: "completed", startedAt: now, completedAt: now },
+        });
+        const recReq = RuntimeRequestId.make("req:f3-rec:msg");
+        yield* seedQuestion({ threadId: recChild, requestId: recReq, capability: "message" });
+        const recAnswered = yield* call(threadScopeOf(recParent), "t3_pending_request", {
+          action: "respond",
+          threadId: recChild,
+          requestId: recReq,
+          answers: { choice: "Alpha" },
+        });
+        assert.equal(recAnswered.isError, false, JSON.stringify(recAnswered.content));
+        const recAnswerRunBefore = (yield* projections.getThreadProjection(recChild)).runs.find(
+          (r) => r.userMessageId === `async-answer:${recReq}`,
+        )!;
+        assert.equal(recAnswerRunBefore.status, "starting");
+        yield* recovery.reconcile("startup");
+        const recAfter = yield* projections.getThreadProjection(recChild);
+        const recAnswerRunAfter = recAfter.runs.find((r) => r.id === recAnswerRunBefore.id);
+        assert.equal(recAnswerRunAfter?.status, "queued");
+        assert.equal(recAnswerRunAfter?.queueHeld, true);
+        assert.equal(
+          recAfter.messages.find((m) => m.id === `async-answer:${recReq}`)?.createdBy,
+          "agent",
+        );
+      }),
+  );
+
+  // F-4: Narrower link fence adds fixed card-answer refusal text without lookup or leaking card details
+  it.effect(
+    "F-4: narrower link fence refuses t3_pending_request respond with fixed G3 Code guidance without lookup or leaking card details",
+    () =>
+      Effect.gen(function* () {
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const withCardId = ThreadId.make("thread:f4:with-card");
+        const noCardId = ThreadId.make("thread:f4:no-card");
+        yield* createTopLevel({
+          threadId: withCardId,
+          title: "Secret Payroll Card Thread",
+          runtimeMode: "auto",
+        });
+        yield* createTopLevel({
+          threadId: noCardId,
+          title: "Unrelated Quiet Thread",
+          runtimeMode: "auto",
+        });
+        const reqId = RuntimeRequestId.make("req:f4:secret-card");
+        yield* seedQuestion({ threadId: withCardId, requestId: reqId, capability: "live" });
+
+        const resWithCard = yield* call(laptop, "t3_pending_request", {
+          action: "respond",
+          threadId: withCardId,
+          requestId: reqId,
+          answers: { choice: "Alpha" },
+        });
+        const resNoCard = yield* call(laptop, "t3_pending_request", {
+          action: "respond",
+          threadId: noCardId,
+          requestId: reqId,
+          answers: { choice: "Alpha" },
+        });
+        assert.equal(resWithCard.isError, true);
+        assert.equal(resNoCard.isError, true);
+
+        const textOf = (res: {
+          readonly content: ReadonlyArray<{ readonly type: string; readonly text?: string }>;
+        }) => res.content[0]?.text ?? "";
+        const msgWithCard = (JSON.parse(textOf(resWithCard)) as { message: string }).message;
+        const msgNoCard = (JSON.parse(textOf(resNoCard)) as { message: string }).message;
+
+        assert.equal(msgWithCard, msgNoCard);
+        assert.include(msgWithCard, "it may change only threads that link started.");
+        assert.include(msgWithCard, "A person can answer in G3 Code; do not retry.");
+        assert.notInclude(msgWithCard, "Secret Payroll Card Thread");
+        assert.notInclude(msgWithCard, "Unrelated Quiet Thread");
+        assert.notInclude(msgWithCard, withCardId);
+        assert.notInclude(msgWithCard, noCardId);
+        assert.notInclude(msgWithCard, reqId);
+        assert.equal((yield* projections.getRuntimeRequest(withCardId, reqId))?.status, "pending");
+
+        // Other fenced write tools keep the plain fence wording without the card-answer note
+        const pinRes = yield* call(laptop, "t3_thread_organize", {
+          action: "pin",
+          threadId: withCardId,
+        });
+        assert.equal(pinRes.isError, true);
+        const pinMsg = (JSON.parse(textOf(pinRes)) as { message: string }).message;
+        assert.include(pinMsg, "it may change only threads that link started.");
+        assert.notInclude(pinMsg, "A person can answer in G3 Code; do not retry.");
       }),
   );
 });

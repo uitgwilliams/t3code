@@ -157,6 +157,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import {
   clientModeCeiling,
   logicalRequestOwner,
+  mcpAnsweringClient,
   type McpInvocationScope,
   type McpThreadInvocationScope,
   requireThreadScope,
@@ -185,6 +186,7 @@ import {
   validateThreadWaitTimeoutMs,
 } from "./threadAccess.ts";
 import { WITHHELD, withoutWebhookUrlToken } from "../scheduledTasks/webhookUrlToken.ts";
+import { AnsweringClient } from "../orchestration-v2/UserInputProvenance.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
@@ -4821,6 +4823,7 @@ const make = Effect.gen(function* () {
           reason: agentStopReason(input.reason),
         })
         .pipe(
+          Effect.provideService(AnsweringClient, mcpAnsweringClient(scope)),
           Effect.mapError((error) =>
             isThreadManagementError(error)
               ? threadManagementFailure(error)

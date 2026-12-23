@@ -18,6 +18,8 @@ import * as Fiber from "effect/Fiber";
 import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
 
+import type { AnsweringClientContext } from "../orchestration-v2/UserInputProvenance.ts";
+
 const ALL_MCP_CAPABILITIES = [
   "preview",
   "orchestration",
@@ -365,3 +367,32 @@ export const requireThreadScope = (scope: McpInvocationScope, operation: string)
   scope.thread === undefined
     ? Effect.fail(threadCallerRequired(operation))
     : Effect.succeed(scope as McpThreadInvocationScope);
+
+export const mcpAnsweringClient = (scope: McpInvocationScope): AnsweringClientContext => {
+  if (scope.thread !== undefined) {
+    return {
+      authKind: scope.thread.subagent === true ? "delegatedChild" : "agentThread",
+      sessionId: scope.thread.providerSessionId,
+      threadId: scope.thread.threadId,
+      agentOriginated: true,
+    };
+  }
+  const client = scope.client;
+  if (client === undefined) {
+    return { authKind: "mcpClient", sessionId: scope.requestNamespace, agentOriginated: true };
+  }
+  return {
+    authKind: "mcpClient",
+    sessionId: client.sessionId,
+    sessionMethod: "bearer-access-token",
+    agentOriginated: true,
+    ...(client.linked === true
+      ? {
+          linked: {
+            sessionId: client.sessionId,
+            ...(client.senderThread === undefined ? {} : { senderThread: client.senderThread }),
+          },
+        }
+      : {}),
+  };
+};

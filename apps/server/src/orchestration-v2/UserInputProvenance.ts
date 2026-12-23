@@ -28,6 +28,32 @@ export const AnsweringClient = Context.Reference<AnsweringClientContext | undefi
   { defaultValue: () => undefined },
 );
 
+const ASYNC_ANSWER_MESSAGE_PREFIX = "async-answer:";
+
+// Card answers keep agent/mcp authorship while delivery, queue, settle, Stop and recovery
+// keep treating them as card answers rather than disposable unattended agent prompts.
+export function isQuestionCardAnswerMessage(
+  message:
+    | {
+        readonly id?: string | undefined;
+        readonly messageId?: string | undefined;
+        readonly scheduledTaskId?: unknown;
+        readonly notification?: unknown;
+        readonly delegatedCompletion?: unknown;
+      }
+    | undefined,
+): boolean {
+  if (message === undefined) return false;
+  const id = message.id ?? message.messageId;
+  return (
+    id !== undefined &&
+    id.startsWith(ASYNC_ANSWER_MESSAGE_PREFIX) &&
+    message.scheduledTaskId === undefined &&
+    message.notification === undefined &&
+    message.delegatedCompletion === undefined
+  );
+}
+
 export function isAgentResponder(
   responder: AnsweringClientContext | undefined,
 ): responder is AnsweringClientContext & { readonly agentOriginated: true } {
