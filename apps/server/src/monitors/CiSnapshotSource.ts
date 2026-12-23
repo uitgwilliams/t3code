@@ -27,8 +27,17 @@ import { DirectoryWatchBackend } from "../watchDirectoryReplacements.ts";
 const MAX_BYTES = 2 * 1024 * 1024;
 const CHUNK_BYTES = 64 * 1024;
 const FALLBACK_MS = 30_000;
+const READ_TIMEOUT_MS = 10_000;
+const MAX_OUTSTANDING_READS = 2;
 const STALE_AGE_MS = 180_000;
 const STALE_FUTURE_MS = 60_000;
+
+interface ActiveRead {
+  readonly startedAtMs: number;
+  readonly watchGen: number;
+  abandoned: boolean;
+  readonly done: Promise<CiFileReadResult>;
+}
 
 const emptyState = (
   state: MonitorsCiStatus,
@@ -200,12 +209,16 @@ const make = Effect.gen(function* () {
   let lastRaw: Uint8Array | null = null;
   let lastParseOk = false;
   let lastGood: { readonly snapshot: MonitorsCiSnapshot; readonly atMs: number } | null = null;
+  let watchGen = 0;
+  let activeWatchGen: number | null = null;
+  let currentRead: ActiveRead | null = null;
+  let outstandingReads = 0;
 
-  const publish = (next: MonitorsCiState) => {
+  const publish = (myGen: number, next: MonitorsCiState) => {
     const json = JSON.stringify(next);
     return mutex.withPermits(1)(
       Effect.suspend(() => {
-        if (json === publishedJson) return Effect.void;
+        if (activeWatchGen !== myGen || json === publishedJson) return Effect.void;
         published = next;
         publishedJson = json;
         return PubSub.publish(changes, next);
@@ -213,18 +226,81 @@ const make = Effect.gen(function* () {
     );
   };
 
-  const refresh = Effect.fn("CiSnapshotSource.refresh")(function* () {
-    const result = yield* Effect.uninterruptible(Effect.promise(() => readFile(rawPath)));
+  const startRead = (myGen: number, nowMs: number): ActiveRead => {
+    outstandingReads += 1;
+    let rawPromise: Promise<CiFileReadResult>;
+    try {
+      rawPromise = Promise.resolve(readFile(rawPath));
+    } catch {
+      rawPromise = Promise.resolve({ kind: "read_error" } as const);
+    }
+    const read: ActiveRead = {
+      startedAtMs: nowMs,
+      watchGen: myGen,
+      abandoned: false,
+      done: rawPromise.then(
+        (result) => {
+          outstandingReads -= 1;
+          if (currentRead === read) currentRead = null;
+          return result;
+        },
+        () => {
+          outstandingReads -= 1;
+          if (currentRead === read) currentRead = null;
+          return { kind: "read_error" } as const;
+        },
+      ),
+    };
+    currentRead = read;
+    return read;
+  };
+
+  const runRead = Effect.fn("CiSnapshotSource.runRead")(function* (
+    myGen: number,
+  ): Effect.fn.Return<CiFileReadResult> {
+    while (true) {
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (currentRead !== null) {
+        const existing = currentRead;
+        const remaining = READ_TIMEOUT_MS - (nowMs - existing.startedAtMs);
+        if (remaining <= 0) {
+          existing.abandoned = true;
+          currentRead = null;
+          if (existing.watchGen === myGen) return { kind: "read_error" };
+          continue;
+        }
+        const waited = yield* Effect.promise(() => existing.done).pipe(
+          Effect.timeoutOption(Duration.millis(remaining)),
+        );
+        if (Option.isNone(waited)) {
+          existing.abandoned = true;
+          if (currentRead === existing) currentRead = null;
+          if (existing.watchGen === myGen) return { kind: "read_error" };
+          continue;
+        }
+        if (existing.abandoned || existing.watchGen !== myGen) continue;
+        return waited.value;
+      }
+      if (outstandingReads >= MAX_OUTSTANDING_READS) {
+        return { kind: "read_error" };
+      }
+      startRead(myGen, nowMs);
+    }
+  });
+
+  const refresh = Effect.fn("CiSnapshotSource.refresh")(function* (myGen: number) {
+    const result = yield* runRead(myGen);
+    if (activeWatchGen !== myGen) return;
     const nowMs = yield* Clock.currentTimeMillis;
     const kept = lastGood ? { snapshot: lastGood.snapshot, lastGoodAtMs: lastGood.atMs } : {};
     if (result.kind !== "ok") {
       lastRaw = null;
       lastParseOk = false;
-      return yield* publish(emptyState(result.kind, kept));
+      return yield* publish(myGen, emptyState(result.kind, kept));
     }
     if (lastRaw !== null && Buffer.compare(lastRaw, result.bytes) === 0) {
       if (lastParseOk && lastGood) {
-        yield* publish(evaluateFreshness(lastGood.snapshot, nowMs, lastGood.atMs));
+        yield* publish(myGen, evaluateFreshness(lastGood.snapshot, nowMs, lastGood.atMs));
       }
       return;
     }
@@ -233,16 +309,18 @@ const make = Effect.gen(function* () {
     lastParseOk = parsed.kind === "ok";
     if (parsed.kind === "ok") {
       lastGood = { snapshot: parsed.snapshot, atMs: nowMs };
-      return yield* publish(evaluateFreshness(parsed.snapshot, nowMs, nowMs));
+      return yield* publish(myGen, evaluateFreshness(parsed.snapshot, nowMs, nowMs));
     }
     const ver =
       parsed.kind === "unsupported_version"
         ? { receivedVersion: parsed.received, expectedVersion: MONITORS_CI_EXPECTED_VERSION }
         : {};
-    yield* publish(emptyState(parsed.kind, { ...kept, ...ver }));
+    yield* publish(myGen, emptyState(parsed.kind, { ...kept, ...ver }));
   }, refreshMutex.withPermits(1));
 
   const watchLoop = Effect.fn("CiSnapshotSource.watchLoop")(function* () {
+    const myGen = ++watchGen;
+    activeWatchGen = myGen;
     const triggers = yield* Queue.sliding<void>(1);
     let watcher: ReturnType<typeof watchBackend.watch> | null = null;
     let watchedDir: string | null = null;
@@ -270,6 +348,7 @@ const make = Effect.gen(function* () {
     yield* Effect.addFinalizer(() =>
       mutex.withPermits(1)(
         Effect.sync(() => {
+          if (activeWatchGen === myGen) activeWatchGen = null;
           closeWatcher();
           published = publishedJson = lastRaw = null;
           lastParseOk = false;
@@ -277,17 +356,17 @@ const make = Effect.gen(function* () {
       ),
     );
     ensureWatcher();
-    yield* refresh();
+    yield* refresh(myGen);
     yield* Stream.fromQueue(triggers).pipe(
       Stream.debounce("200 millis"),
-      Stream.runForEach(() => refresh()),
+      Stream.runForEach(() => refresh(myGen)),
       Effect.forkScoped,
     );
     while (true) {
       const snap = lastParseOk && lastGood ? lastGood.snapshot : null;
       yield* Effect.sleep(Duration.millis(nextCheckDelayMs(snap, yield* Clock.currentTimeMillis)));
       ensureWatcher();
-      yield* refresh();
+      yield* refresh(myGen);
     }
   }, Effect.scoped);
 

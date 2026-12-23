@@ -9,13 +9,16 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { MonitorsFeedEvent, type MonitorsCiState } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
@@ -675,11 +678,10 @@ describe("CiSnapshotSource", () => {
           yield* Effect.promise(() => entered1.promise);
           expect(openFds).toBe(1);
 
-          // Leaving viewer must not block on the in-progress read.
+          // Leaving viewer must not block on the in-progress read; idle stop closes the watcher at once.
           yield* Fiber.interrupt(v1.fiber);
           yield* TestClock.adjust("6 seconds");
-          // Watch must NOT count as stopped while the first descriptor is still open.
-          expect(watchCloses).toBe(0);
+          expect(watchCloses).toBe(1);
 
           // Returning viewer must not open a second read beside the first.
           const v2 = yield* openViewer(source);
@@ -711,7 +713,7 @@ describe("CiSnapshotSource", () => {
           const opensBeforeLeave = totalOpens;
           yield* Fiber.interrupt(v2.fiber);
           yield* TestClock.adjust("6 seconds");
-          expect(watchCloses).toBe(1);
+          expect(watchCloses).toBe(2);
 
           const v3 = yield* openViewer(source);
           yield* TestClock.adjust("100 millis");
@@ -887,6 +889,354 @@ describe("CiSnapshotSource", () => {
           });
           yield* encodeFeed({ type: "ci", ci: apiOverflow });
         }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "F-5.1: service shutdown completes while a read is gated, closes watcher at once, and closes fd when gate opens",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-f5-shutdown-" });
+        const file = NodePath.join(dir, "snapshot.json");
+        yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1000 })));
+
+        const gate = Promise.withResolvers<void>();
+        yield* Effect.addFinalizer(() => Effect.sync(() => gate.resolve()));
+        const entered = Promise.withResolvers<void>();
+        const fdClosed = Promise.withResolvers<void>();
+        let openFds = 0;
+        let watchCloses = 0;
+
+        const gatedOpen = (async (
+          p: NodeFS.PathLike,
+          flags?: number | string,
+          mode?: NodeFS.Mode,
+        ) => {
+          const real = await NodeFSP.open(p, flags, mode);
+          openFds += 1;
+          let closed = false;
+          return {
+            stat: () => real.stat(),
+            read: async (buf: Buffer, offset: number, length: number, position: number | null) => {
+              entered.resolve();
+              await gate.promise;
+              return real.read(buf, offset, length, position);
+            },
+            close: async () => {
+              if (!closed) {
+                closed = true;
+                openFds -= 1;
+                fdClosed.resolve();
+              }
+              return real.close();
+            },
+          } as unknown as NodeFSP.FileHandle;
+        }) as typeof NodeFSP.open;
+
+        const testLayer = envLayer(file).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(CiSnapshot.CiSnapshotReader, (p) =>
+                CiSnapshot.readBoundedSnapshotFile(p, undefined, gatedOpen),
+              ),
+              Layer.succeed(DirectoryWatchBackend, {
+                watch: () => ({
+                  on: () => {},
+                  close: () => {
+                    watchCloses += 1;
+                  },
+                }),
+                statIdentity: () => "1:1",
+                realPath: (p) => Effect.succeed(p),
+              }),
+            ),
+          ),
+        );
+
+        const scope = yield* Scope.make();
+        const services = yield* Layer.buildWithScope(testLayer, scope);
+        const source = Context.get(services, CiSnapshot.CiSnapshotSource);
+        const viewer = yield* openViewer(source);
+        yield* Effect.promise(() => entered.promise);
+        expect(openFds).toBe(1);
+
+        const closeFiber = yield* Scope.close(scope, Exit.void).pipe(Effect.forkChild);
+        yield* TestClock.adjust("100 millis");
+        const pollExit = closeFiber.pollUnsafe();
+        if (pollExit === undefined) {
+          gate.resolve();
+          yield* Fiber.await(closeFiber);
+        }
+        expect(pollExit).toBeDefined();
+        expect(watchCloses).toBe(1);
+        expect(openFds).toBe(1);
+
+        gate.resolve();
+        yield* Effect.promise(() => fdClosed.promise);
+        expect(openFds).toBe(0);
+        yield* Fiber.interrupt(viewer.fiber);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "F-5.2: returning viewer reads a healthy replacement after 10 s while the first read stays stuck",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-f5-replace-" });
+        const file = NodePath.join(dir, "snapshot.json");
+        yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1000 })));
+
+        const gate1 = Promise.withResolvers<void>();
+        yield* Effect.addFinalizer(() => Effect.sync(() => gate1.resolve()));
+        const entered1 = Promise.withResolvers<void>();
+        const fd1Closed = Promise.withResolvers<void>();
+        const fd2Closed = Promise.withResolvers<void>();
+        let openFds = 0;
+        let opens = 0;
+
+        const gatedOpen = (async (
+          p: NodeFS.PathLike,
+          flags?: number | string,
+          mode?: NodeFS.Mode,
+        ) => {
+          const myOpen = ++opens;
+          const real = await NodeFSP.open(p, flags, mode);
+          openFds += 1;
+          let closed = false;
+          return {
+            stat: () => real.stat(),
+            read: async (buf: Buffer, offset: number, length: number, position: number | null) => {
+              if (myOpen === 1) {
+                entered1.resolve();
+                await gate1.promise;
+              }
+              return real.read(buf, offset, length, position);
+            },
+            close: async () => {
+              if (!closed) {
+                closed = true;
+                openFds -= 1;
+                if (myOpen === 1) fd1Closed.resolve();
+                if (myOpen === 2) fd2Closed.resolve();
+              }
+              return real.close();
+            },
+          } as unknown as NodeFSP.FileHandle;
+        }) as typeof NodeFSP.open;
+
+        const testLayer = envLayer(file).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(CiSnapshot.CiSnapshotReader, (p) =>
+                CiSnapshot.readBoundedSnapshotFile(p, undefined, gatedOpen),
+              ),
+              Layer.succeed(DirectoryWatchBackend, {
+                watch: () => ({ on: () => {}, close: () => {} }),
+                statIdentity: () => "1:1",
+                realPath: (p) => Effect.succeed(p),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const source = yield* CiSnapshot.CiSnapshotSource;
+          const v1 = yield* openViewer(source);
+          yield* Effect.promise(() => entered1.promise);
+          yield* Fiber.interrupt(v1.fiber);
+          yield* TestClock.adjust("6 seconds");
+
+          // Write a healthy replacement while read #1 is still stuck on the old inode.
+          yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1020 })));
+          const v2 = yield* openViewer(source);
+          yield* TestClock.adjust("100 millis");
+          yield* TestClock.adjust("100 millis");
+          yield* TestClock.adjust("4 seconds");
+          yield* TestClock.adjust("100 millis");
+
+          // On ff2a699a, read #2 never starts while gate1 is held.
+          if (opens < 2) {
+            gate1.resolve();
+          }
+          expect(opens).toBe(2);
+          yield* Effect.promise(() => fd2Closed.promise);
+          const state2 = yield* Queue.take(v2.events);
+          expect(state2).toMatchObject({
+            state: "ok",
+            snapshot: { updatedAtMs: 1_020_000 },
+          });
+          yield* encodeFeed({ type: "ci", ci: state2 });
+
+          // Releasing the stuck first read closes its fd and publishes nothing stale.
+          gate1.resolve();
+          yield* Effect.promise(() => fd1Closed.promise);
+          expect(openFds).toBe(0);
+          expect(yield* Queue.size(v2.events)).toBe(0);
+        }).pipe(Effect.provide(testLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "F-5.3: caps stuck reads at 2 outstanding and ignores late abandoned read results",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-f5-cap-" });
+        const file = NodePath.join(dir, "snapshot.json");
+        yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1000 })));
+
+        const gate1 = Promise.withResolvers<void>();
+        const gate2 = Promise.withResolvers<void>();
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            gate1.resolve();
+            gate2.resolve();
+          }),
+        );
+        const settled1 = Promise.withResolvers<void>();
+        const settled2 = Promise.withResolvers<void>();
+        let watchListener: ((event: string, filename: string | null) => void) | null = null;
+        let readCalls = 0;
+
+        const testLayer = envLayer(file).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(CiSnapshot.CiSnapshotReader, async (p) => {
+                const n = ++readCalls;
+                if (n === 2) {
+                  await gate1.promise;
+                  settled1.resolve();
+                  return {
+                    kind: "ok",
+                    bytes: Buffer.from(validPayload({ updated_at: 1005 }), "utf8"),
+                  };
+                }
+                if (n === 3) {
+                  await gate2.promise;
+                  settled2.resolve();
+                  return {
+                    kind: "ok",
+                    bytes: Buffer.from(validPayload({ updated_at: 1006 }), "utf8"),
+                  };
+                }
+                return CiSnapshot.readBoundedSnapshotFile(p);
+              }),
+              Layer.succeed(DirectoryWatchBackend, {
+                watch: (_, cb) => {
+                  watchListener = cb;
+                  return {
+                    on: () => {},
+                    close: () => {
+                      watchListener = null;
+                    },
+                  };
+                },
+                statIdentity: () => "1:1",
+                realPath: (p) => Effect.succeed(p),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const source = yield* CiSnapshot.CiSnapshotSource;
+          const viewer = yield* openViewer(source);
+          const initial = yield* Queue.take(viewer.events);
+          expect(initial).toMatchObject({ state: "ok", snapshot: { updatedAtMs: 1_000_000 } });
+          const goodSnap = initial.snapshot;
+
+          // Stuck read #1 times out at 10 s -> read_error keeping lastGood.
+          watchListener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("200 millis");
+          expect(readCalls).toBe(2);
+          yield* TestClock.adjust("10 seconds");
+          const err1 = yield* Queue.take(viewer.events);
+          expect(err1).toMatchObject({
+            state: "read_error",
+            snapshot: goodSnap,
+            lastGoodAtMs: 1_000_000,
+          });
+          yield* encodeFeed({ type: "ci", ci: err1 });
+
+          // Stuck read #2 starts (2 outstanding) and times out at 10 s.
+          watchListener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("200 millis");
+          expect(readCalls).toBe(3);
+          yield* TestClock.adjust("10 seconds");
+
+          // At the 2-stuck limit, neither change trigger nor fallback starts a 3rd stuck read.
+          watchListener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("200 millis");
+          yield* TestClock.adjust("30 seconds");
+          expect(readCalls).toBe(3);
+
+          // Settling abandoned read #1 publishes NOTHING (late result ignored) and frees a slot.
+          gate1.resolve();
+          yield* Effect.promise(() => settled1.promise);
+          yield* TestClock.adjust("100 millis");
+          expect(yield* Queue.size(viewer.events)).toBe(0);
+
+          // Now a fresh read can start and deliver the healthy replacement.
+          yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1050 })));
+          watchListener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("200 millis");
+          const recovered = yield* Queue.take(viewer.events);
+          expect(recovered).toMatchObject({ state: "ok", snapshot: { updatedAtMs: 1_050_000 } });
+          expect(readCalls).toBe(4);
+
+          gate2.resolve();
+          yield* Effect.promise(() => settled2.promise);
+          expect(yield* Queue.size(viewer.events)).toBe(0);
+        }).pipe(Effect.provide(testLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "F-5.4: delivers an atomic rename update from a real native file-watch notification before the 30 s fallback",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-f5-native-" });
+        const file = NodePath.join(dir, "snapshot.json");
+        yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1000 })));
+
+        const nativeNotified = Promise.withResolvers<void>();
+        const observedNativeWatch = Layer.succeed(DirectoryWatchBackend, {
+          watch: (directory, listener) =>
+            NodeFS.watch(directory, (event, filename) => {
+              listener(event, filename);
+              if (filename === null || filename === "snapshot.json") nativeNotified.resolve();
+            }),
+          statIdentity: (p) => {
+            try {
+              const info = NodeFS.statSync(p, { bigint: true });
+              return `${info.dev}:${info.ino}:${info.birthtimeNs}`;
+            } catch {
+              return null;
+            }
+          },
+          realPath: (p) => Effect.succeed(p),
+        });
+
+        yield* Effect.gen(function* () {
+          const source = yield* CiSnapshot.CiSnapshotSource;
+          const viewer = yield* openViewer(source);
+          const first = yield* Queue.take(viewer.events);
+          expect(first).toMatchObject({ state: "ok", snapshot: { updatedAtMs: 1_000_000 } });
+
+          yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1005 })));
+          yield* Effect.promise(() => nativeNotified.promise);
+          // Only advance the 200 ms debounce — never the 30 s fallback.
+          yield* TestClock.adjust("200 millis");
+          const updated = yield* Queue.take(viewer.events);
+          expect(updated).toMatchObject({ state: "ok", snapshot: { updatedAtMs: 1_005_000 } });
+        }).pipe(Effect.provide(envLayer(file).pipe(Layer.provide(observedNativeWatch))));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
