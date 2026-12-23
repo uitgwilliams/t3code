@@ -182,15 +182,26 @@ const make = Effect.gen(function* () {
       Effect.catch((next) => Effect.succeed<FailureReason>(next)),
     );
 
-    const atMs = yield* Clock.currentTimeMillis;
-    const [exit] =
+    let exit: ChildProcessSpawner.ExitStatus | undefined;
+    if (
       failureReason === "collector-exited" ||
       !(yield* Effect.orElseSucceed(child.isRunning, () => true))
-        ? yield* Effect.all(
-            [Effect.orElseSucceed(child.exitStatus, () => undefined), Fiber.await(stderrFiber)],
-            { concurrency: "unbounded" },
-          )
-        : [undefined];
+    ) {
+      yield* Effect.all(
+        [
+          Effect.orElseSucceed(child.exitStatus, () => undefined).pipe(
+            Effect.tap((exitStatus) =>
+              Effect.sync(() => {
+                exit = exitStatus;
+              }),
+            ),
+          ),
+          Fiber.await(stderrFiber),
+        ],
+        { concurrency: "unbounded" },
+      ).pipe(Effect.timeoutOption(Duration.seconds(1)));
+    }
+    const atMs = yield* Clock.currentTimeMillis;
     return yield* Effect.fail<AttemptFailure>({
       reason: failureReason,
       atMs,

@@ -17,6 +17,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -95,6 +96,22 @@ if (behavior === "old") {
     emit();
     setInterval(() => {}, 60000);
   }
+  if (behavior === "close-stdout") {
+    setInterval(() => {}, 60000);
+    process.stderr.write("still-running-stderr\\n", () =>
+      emit(() => {
+        fs.closeSync(1);
+      }),
+    );
+  }
+  if (behavior === "orphan-stderr") {
+    const { spawn } = require("node:child_process");
+    const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 60000)"], {
+      stdio: ["ignore", "ignore", "inherit"],
+    });
+    sample.uptimeSec = child.pid;
+    process.stderr.write("orphan-stderr-held\\n", () => emit(() => process.exit(0)));
+  }
   if (behavior === "noisy") {
     const writeFlood = (done) => {
       const chunk = Buffer.alloc(16 * 1024, 0x7a);
@@ -125,12 +142,32 @@ if (behavior === "old") {
     { mode: 0o700 },
   );
   const launches = yield* Queue.unbounded<void>();
+  const stdoutEnds = yield* Queue.unbounded<void>();
+  const exits = yield* Queue.unbounded<void>();
+  const realSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const observedSpawner = ChildProcessSpawner.make((command) => {
+    const isLive = command._tag === "StandardCommand" && !command.args.includes("--summary");
+    return Effect.map(realSpawner.spawn(command), (handle) =>
+      isLive
+        ? ChildProcessSpawner.makeHandle({
+            ...handle,
+            stdout: handle.stdout.pipe(
+              Stream.ensuring(Queue.offer(stdoutEnds, undefined).pipe(Effect.asVoid)),
+            ),
+            exitStatus: handle.exitStatus.pipe(Effect.tap(() => Queue.offer(exits, undefined))),
+          })
+        : handle,
+    );
+  });
   return {
     launches,
+    stdoutEnds,
+    exits,
     setMode: (next: string) => fs.writeFileString(modeFile, next),
     layer: Monitors.layer.pipe(
       Layer.provide(
-        Layer.merge(
+        Layer.mergeAll(
+          Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, observedSpawner),
           Layer.succeed(ResourceMonitorBinary.ResourceMonitorBinary, {
             resolve: Queue.offer(launches, undefined).pipe(Effect.as(executable)),
           }),
@@ -704,6 +741,108 @@ describe("host monitor collector", () => {
         }
         expect(logs.filter((entry) => entry.level === "Info")).toHaveLength(1);
         expect(logs.filter((entry) => entry.level === "Warn")).toHaveLength(1);
+      }).pipe(Effect.provide(fake.layer.pipe(Layer.provideMerge(capture))));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("bounds the exit wait when stdout closes while the collector is still running", (ctx) =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32")
+        return ctx.skip("The fake helper uses a shebang.");
+      const logs: Array<{ readonly level: string; readonly message: unknown }> = [];
+      const capture = Logger.layer(
+        [Logger.make(({ logLevel, message }) => logs.push({ level: logLevel, message }))],
+        { mergeWithExisting: false },
+      );
+      const fake = yield* helper("close-stdout");
+      yield* Effect.gen(function* () {
+        const service = yield* Monitors.MonitorsService;
+        const viewer = yield* openViewer(service);
+        yield* Queue.take(viewer.events);
+        const live = yield* nextEvent(
+          viewer.events,
+          (event) =>
+            event.machines[0]?.status === "live" && event.machines[0]?.latest?.intervalMs === 2000,
+        );
+        const stuckPid = live.machines[0]!.latest!.uptimeSec!;
+        yield* Queue.clear(fake.launches);
+        yield* Queue.take(fake.stdoutEnds);
+
+        yield* TestClock.adjust("1 second");
+        const failure = yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.reason === "collector-exited",
+        );
+        expect(failure.machines[0]).toMatchObject({
+          status: "stale",
+          reason: "collector-exited",
+        });
+        expect(() => process.kill(stuckPid, 0)).toThrow();
+        const warn = logs.find((entry) => entry.level === "Warn");
+        expect(warn).toBeDefined();
+        expect((warn!.message as ReadonlyArray<Record<string, unknown>>)[1]).toMatchObject({
+          reason: "collector-exited",
+          attempt: 1,
+          nextWaitMs: 1000,
+          stderr: "still-running-stderr",
+        });
+
+        yield* TestClock.adjust("999 millis");
+        expect(yield* Queue.size(fake.launches)).toBe(0);
+        yield* TestClock.adjust("1 millis");
+        yield* Queue.take(fake.launches);
+      }).pipe(Effect.provide(fake.layer.pipe(Layer.provideMerge(capture))));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("bounds the exit wait when the collector exits but stderr never closes", (ctx) =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32")
+        return ctx.skip("The fake helper uses a shebang.");
+      const logs: Array<{ readonly level: string; readonly message: unknown }> = [];
+      const capture = Logger.layer(
+        [Logger.make(({ logLevel, message }) => logs.push({ level: logLevel, message }))],
+        { mergeWithExisting: false },
+      );
+      const fake = yield* helper("orphan-stderr");
+      yield* Effect.gen(function* () {
+        const service = yield* Monitors.MonitorsService;
+        const viewer = yield* openViewer(service);
+        yield* Queue.take(viewer.events);
+        const live = yield* nextEvent(
+          viewer.events,
+          (event) =>
+            event.machines[0]?.status === "live" && event.machines[0]?.latest?.intervalMs === 2000,
+        );
+        const grandchildPid = live.machines[0]!.latest!.uptimeSec!;
+        yield* Queue.clear(fake.launches);
+        yield* Queue.take(fake.stdoutEnds);
+        yield* Queue.take(fake.exits);
+
+        yield* TestClock.adjust("1 second");
+        const failure = yield* nextEvent(
+          viewer.events,
+          (event) => event.machines[0]?.reason === "collector-exited",
+        );
+        expect(failure.machines[0]).toMatchObject({
+          status: "stale",
+          reason: "collector-exited",
+        });
+        expect(() => process.kill(grandchildPid, 0)).toThrow();
+        const warn = logs.find((entry) => entry.level === "Warn");
+        expect(warn).toBeDefined();
+        expect((warn!.message as ReadonlyArray<Record<string, unknown>>)[1]).toMatchObject({
+          reason: "collector-exited",
+          exitCode: 0,
+          attempt: 1,
+          nextWaitMs: 1000,
+          stderr: "orphan-stderr-held",
+        });
+
+        yield* TestClock.adjust("999 millis");
+        expect(yield* Queue.size(fake.launches)).toBe(0);
+        yield* TestClock.adjust("1 millis");
+        yield* Queue.take(fake.launches);
       }).pipe(Effect.provide(fake.layer.pipe(Layer.provideMerge(capture))));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
