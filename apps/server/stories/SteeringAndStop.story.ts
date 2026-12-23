@@ -10,6 +10,7 @@ import {
   ScheduledTaskId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import { ProjectionStoreReadError } from "../src/orchestration-v2/ProjectionStore.ts";
 import { threadPullRequestsOf } from "../src/sourceControl/threadPullRequests.ts";
 import {
   projectionOf,
@@ -1198,6 +1199,113 @@ describe("PR watch wakes during a turn", () => {
         const user = messages.find((message) => message.text === "Older user message");
         assert.isTrue(runs.find((run) => run.id === user?.runId)?.queueHeld);
       }),
+    );
+  });
+
+  const joinWake = (t: ThreadId, number: number) => [
+    Story.when(watch(t, number), wake(t, number)),
+    Story.call(Provider.steerTurn, { threadId: t }),
+    Story.succeed(Provider.steerTurn),
+  ];
+
+  it.effect(
+    "delivers unread wakes in order at the restart limit and preserves a user's held message",
+    () => {
+      const t = Thread.ref("pr-wake-restart-limit");
+      const restart = [Story.advance("1 second"), Story.reconcile("startup"), Story.turnStarts(t)];
+      return Story.make({ name: "pr-wake-limit", continueThreadsAfterServerUpdate: true })(
+        Story.runningTurn(t, "first"),
+        Story.when(Thread.queue(t, "later")),
+        ...joinWake(t, 1),
+        ...restart,
+        ...restart,
+        ...restart,
+        ...joinWake(t, 2),
+        Story.advance("1 second"),
+        Story.reconcile("startup"),
+        Story.turnStarts(t, "PR 1 checks passed"),
+        Story.emit(Provider.turnCompleted(t)),
+        Story.turnStarts(t, "PR 2 checks passed"),
+        Story.emit(Provider.turnCompleted(t)),
+        Story.resumeQueuedRuns(),
+        Story.projection(t, ({ runs, messages }) => {
+          assert.lengthOf(runs, 7);
+          const held = runs.filter((run) => run.queueHeld === true);
+          assert.deepEqual(
+            held.map((run) => run.userMessageId),
+            [messages.find((m) => m.text === "later")?.id],
+          );
+        }),
+      );
+    },
+  );
+
+  it.effect.each([false, true])(
+    "rechecks wake delivery after a provider change skips continuation and recovery restarts (settled: %s)",
+    (settled) => {
+      const t = Thread.ref("pr-wake-restart-again");
+      let skips = 0;
+      let interrupted = false;
+      return Story.make({
+        name: "pr-wake-restart-again",
+        continueThreadsAfterServerUpdate: true,
+        wrapProjectionStore: (store) => ({
+          ...store,
+          getThreadRecords: Effect.fn("test.getThreadRecords")(
+            function* (threadId, fields, filter) {
+              const records = yield* store.getThreadRecords(threadId, fields, filter);
+              // The provider changes between startup reconciliation and the worker's eligibility check.
+              if (
+                filter?.messageIds?.some((id) => id.startsWith("message:restart-continuation:"))
+              ) {
+                skips++;
+                return {
+                  ...records,
+                  thread: {
+                    ...records.thread,
+                    providerInstanceId: ProviderInstanceId.make("other"),
+                  },
+                };
+              }
+              if (skips === 1 && !interrupted && filter?.includeRestartContinuations) {
+                interrupted = true;
+                return yield* new ProjectionStoreReadError({ threadId });
+              }
+              return records;
+            },
+          ),
+        }),
+      })(
+        Story.runningTurn(t, "first"),
+        ...joinWake(t, 1),
+        Story.reconcile("startup"),
+        Story.projection(t, () => assert.isTrue(interrupted)),
+        ...(settled ? [Story.when(Thread.settle(t))] : []),
+        Story.reconcile("startup"),
+        Story.advance("1 second"),
+        ...(settled
+          ? []
+          : [Story.turnStarts(t, "PR 1 checks passed"), Story.emit(Provider.turnCompleted(t))]),
+        Story.reconcile("startup"),
+        Story.projection(t, ({ runs, thread }) => {
+          assert.equal(skips, 2);
+          assert.equal(thread.settledOverride === "settled", settled);
+          assert.lengthOf(runs, settled ? 1 : 2);
+        }),
+      );
+    },
+  );
+
+  it.effect("holds the unread wake when Stop cuts off a pending restart", () => {
+    const t = Thread.ref("pr-wake-restart-stop");
+    return Story.make({ name: "pr-wake-restart-stop", continueThreadsAfterServerUpdate: true })(
+      Story.runningTurn(t, "first"),
+      ...joinWake(t, 1),
+      Story.when(Thread.stop(t)),
+      Story.call(Provider.interruptTurn, { threadId: t }),
+      Story.reconcile("startup", { abortInFlightCalls: true }),
+      Story.resumeQueuedRuns(),
+      Story.runs(t, ["cancelled", "queued:held"]),
     );
   });
 

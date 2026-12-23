@@ -470,10 +470,7 @@ export const layer: Layer.Layer<
               (loaded.providerThread.goal?.status !== "active" &&
                 turns.supportsPassiveSteering !== true) ||
               hasPassiveSteerBlockers(state) ||
-              pullRequestWatchSteerMustQueue(
-                { thread: state.thread, messages: [storedMessage] },
-                storedMessage,
-              ) ||
+              pullRequestWatchSteerMustQueue(state.thread, storedMessage) ||
               (yield* projections.hasRunInterruptRequest(input.threadId, run.id))
             ) {
               return yield* new ProviderTurnControlError({
