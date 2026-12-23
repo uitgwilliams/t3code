@@ -130,7 +130,7 @@ fn encode(mut frame: Value) -> Vec<u8> {
             return line;
         }
         // Keep the fixed schema and prefer the host metrics over individual rows.
-        let reduced = ["processes", "disks", "cpu"].into_iter().any(|key| {
+        let reduced = ["processes", "cpu", "disks"].into_iter().any(|key| {
             let rows = if key == "cpu" {
                 &mut frame[key]["cores"]
             } else {
@@ -182,7 +182,11 @@ impl Sampler {
             })
             .collect();
         let network = self.network(options.interface.as_deref(), elapsed);
-        let processes = (!options.summary).then(|| self.processes(elapsed));
+        let processes = if options.summary {
+            None
+        } else {
+            self.processes(platform::processes(), elapsed)
+        };
         Ok(json!({
             "version": 1, "type": "sample", "sampledAtMs": super::unix_time_ms(),
             "intervalMs": options.interval_ms,
@@ -216,9 +220,13 @@ impl Sampler {
         Some(result)
     }
 
-    fn processes(&mut self, elapsed: Option<f64>) -> Vec<Value> {
+    fn processes(
+        &mut self,
+        processes: Option<Vec<Process>>,
+        elapsed: Option<f64>,
+    ) -> Option<Vec<Value>> {
         let previous = std::mem::take(&mut self.processes);
-        let mut processes = platform::processes();
+        let mut processes = processes?;
         for process in &mut processes {
             let key = (process.pid, process.started);
             process.cpu =
@@ -226,7 +234,7 @@ impl Sampler {
             self.processes.insert(key, process.cpu_ns);
         }
         let mut users = HashMap::new();
-        select_processes(&processes)
+        let rows = select_processes(&processes)
             .into_iter()
             .map(|process| {
                 let basename = Path::new(&process.name)
@@ -245,7 +253,8 @@ impl Sampler {
                     "rssBytes": process.rss
                 })
             })
-            .collect()
+            .collect();
+        Some(rows)
     }
 }
 
@@ -572,7 +581,7 @@ mod platform {
                             ))
                             .ok()
                         })?;
-                    if seen.contains(&dev) || !physical(&dev) {
+                    if seen.contains(&dev) || !physical(&dev, Path::new("/sys/devices/virtual")) {
                         return None;
                     }
                     let device = dev.file_name()?.to_str()?.to_owned();
@@ -689,10 +698,17 @@ mod platform {
             .replace("\\134", "\\")
     }
 
-    fn physical(device: &Path) -> bool {
-        !device.starts_with("/sys/devices/virtual")
-            || entries(device.join("slaves"))
-                .any(|slave| fs::canonicalize(slave.path()).is_ok_and(|path| physical(&path)))
+    pub(super) fn physical(device: &Path, virtual_devices: &Path) -> bool {
+        if device.join("partition").is_file() {
+            return device
+                .parent()
+                .is_some_and(|parent| physical(parent, virtual_devices));
+        }
+        !device.starts_with(virtual_devices)
+            || device.starts_with(virtual_devices.join("nvme-subsystem"))
+            || entries(device.join("slaves")).any(|slave| {
+                fs::canonicalize(slave.path()).is_ok_and(|path| physical(&path, virtual_devices))
+            })
     }
 
     pub fn default_interface() -> Option<String> {
@@ -760,20 +776,37 @@ mod platform {
         })
     }
 
-    pub fn processes() -> Vec<Process> {
+    pub fn processes() -> Option<Vec<Process>> {
+        processes_at(Path::new("/proc"))
+    }
+
+    pub(super) fn processes_at(proc_dir: &Path) -> Option<Vec<Process>> {
         // sysconf exposes the conversion factors for the kernel's stat counters.
         let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).unwrap_or(0);
         let pages = u64::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(0);
         if ticks == 0 || pages == 0 {
-            return Vec::new();
+            return None;
         }
-        entries("/proc")
-            .filter_map(|entry| {
-                let pid = entry.file_name().to_str()?.parse().ok()?;
-                let stat = fs::read(entry.path().join("stat")).ok()?;
-                process_stat(pid, &String::from_utf8_lossy(&stat), ticks, pages)
-            })
-            .collect()
+        let mut rows = Vec::new();
+        for entry in fs::read_dir(proc_dir).ok()? {
+            let entry = entry.ok()?;
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| name.parse().ok())
+            else {
+                continue;
+            };
+            if let Ok(stat) = fs::read(entry.path().join("stat")) {
+                rows.extend(process_stat(
+                    pid,
+                    &String::from_utf8_lossy(&stat),
+                    ticks,
+                    pages,
+                ));
+            }
+        }
+        Some(rows)
     }
 
     pub(super) fn process_stat(pid: u32, stat: &str, ticks: u64, pages: u64) -> Option<Process> {
@@ -903,8 +936,8 @@ mod platform {
         None
     }
     #[cfg(not(target_os = "macos"))]
-    pub fn processes() -> Vec<Process> {
-        Vec::new()
+    pub fn processes() -> Option<Vec<Process>> {
+        None
     }
     #[cfg(not(target_os = "macos"))]
     pub fn uid(_: &Process) -> Option<u32> {
@@ -991,8 +1024,8 @@ mod platform {
                         .strip_prefix("/dev/disk")?
                         .to_owned();
                     let hidden = matches!(
-                        mount.rsplit('/').next()?,
-                        "VM" | "Preboot" | "Update" | "xarts" | "iSCPreboot"
+                        mount.strip_prefix("/System/Volumes/"),
+                        Some("VM" | "Preboot" | "Update" | "xarts" | "iSCPreboot")
                     );
                     (!hidden && stat.f_flags & (libc::MNT_LOCAL as u32) != 0)
                         .then_some((mount, device, stat))
@@ -1139,18 +1172,18 @@ mod platform {
         }
 
         #[allow(deprecated)]
-        pub fn processes() -> Vec<Process> {
+        pub fn processes() -> Option<Vec<Process>> {
             let mut timebase = MaybeUninit::<libc::mach_timebase_info>::uninit();
             if unsafe { libc::mach_timebase_info(timebase.as_mut_ptr()) } != libc::KERN_SUCCESS {
-                return Vec::new();
+                return None;
             }
             let timebase = unsafe { timebase.assume_init() };
             if timebase.denom == 0 {
-                return Vec::new();
+                return None;
             }
             let count = unsafe { libc::proc_listallpids(ptr::null_mut(), 0) };
             if count <= 0 {
-                return Vec::new();
+                return None;
             }
             let mut pids = vec![0i32; count as usize + 64];
             let count = unsafe {
@@ -1159,8 +1192,12 @@ mod platform {
                     size_of_val(pids.as_slice()) as i32,
                 )
             };
-            pids.truncate(count.max(0) as usize);
-            pids.into_iter()
+            if count <= 0 {
+                return None;
+            }
+            pids.truncate(count as usize);
+            let rows = pids
+                .into_iter()
                 .filter(|pid| *pid > 0)
                 .filter_map(|pid| {
                     // TASKALLINFO contains BSD metadata and task counters only.
@@ -1200,7 +1237,8 @@ mod platform {
                         uid: bsd.pbi_uid,
                     })
                 })
-                .collect()
+                .collect();
+            Some(rows)
         }
 
         pub fn uid(process: &Process) -> Option<u32> {
@@ -1265,6 +1303,95 @@ mod tests {
         assert_eq!(decoded["version"], 1);
         assert!(decoded["processes"].is_null());
         assert!(!decoded["disks"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn keeps_disks_when_trimming_oversized_frames() {
+        let core = json!({ "padding": "x".repeat(MAX_LINE_BYTES / 2) });
+        let disks = json!([{ "mount": "/" }]);
+        let line = encode(json!({
+            "processes": [{"pid": 1}],
+            "disks": disks,
+            "cpu": { "cores": [core, core] }
+        }));
+        let decoded: Value = serde_json::from_slice(&line).unwrap();
+        assert_eq!(decoded["processes"], json!([]));
+        assert_eq!(decoded["cpu"]["cores"], json!([core]));
+        assert_eq!(decoded["disks"], disks);
+    }
+
+    #[cfg(target_os = "linux")]
+    struct TestDir(std::path::PathBuf);
+
+    #[cfg(target_os = "linux")]
+    impl TestDir {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "t3-monitor-{label}-{}-{}",
+                std::process::id(),
+                crate::unix_time_ms()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn identifies_physical_backing_for_virtual_block_devices() {
+        use std::{fs, os::unix::fs::symlink};
+        let root = TestDir::new("sysfs");
+        let virtual_devices = root.0.join("devices/virtual");
+        let plain = root.0.join("devices/pci/block/nvme0n1");
+        let md = virtual_devices.join("block/md0");
+        let md_partition = md.join("md0p2");
+        let multipath = virtual_devices.join("nvme-subsystem/nvme-subsys0/nvme1n1");
+        let multipath_partition = multipath.join("nvme1n1p1");
+        let lvm = virtual_devices.join("block/dm-0");
+        let loop_device = virtual_devices.join("block/loop0");
+        let zram = virtual_devices.join("block/zram0");
+        let ram = virtual_devices.join("block/ram0");
+        for path in [
+            plain.clone(),
+            md.join("slaves"),
+            md_partition.clone(),
+            multipath_partition.clone(),
+            lvm.join("slaves"),
+            loop_device.clone(),
+            zram.clone(),
+            ram.clone(),
+        ] {
+            fs::create_dir_all(path).unwrap();
+        }
+        symlink(&plain, md.join("slaves/nvme0n1")).unwrap();
+        symlink(&multipath_partition, lvm.join("slaves/nvme1n1p1")).unwrap();
+        for path in [&md_partition, &multipath_partition] {
+            fs::write(path.join("partition"), "1\n").unwrap();
+        }
+        for path in [md, md_partition, multipath, multipath_partition, lvm] {
+            assert!(platform::physical(&path, &virtual_devices), "{path:?}");
+        }
+        for path in [loop_device, zram, ram] {
+            assert!(!platform::physical(&path, &virtual_devices), "{path:?}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn distinguishes_unavailable_and_empty_process_lists() {
+        let root = TestDir::new("proc");
+        let mut sampler = Sampler::default();
+        let unavailable = sampler.processes(platform::processes_at(&root.0.join("missing")), None);
+        let empty = sampler.processes(platform::processes_at(&root.0), None);
+        assert_eq!(json!(unavailable), Value::Null);
+        assert_eq!(json!(empty), json!([]));
     }
 
     #[test]
