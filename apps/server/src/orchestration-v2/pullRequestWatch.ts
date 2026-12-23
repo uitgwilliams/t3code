@@ -42,6 +42,11 @@ const isFailedCheck = (check: PullRequestCheck) =>
 
 // A GitHub Actions job's URL extends its workflow run's URL; their names need not match.
 const workflowRunOf = (url: string | null) => url?.match(/^.*\/actions\/runs\/\d+/)?.[0] ?? null;
+const workflowAttemptOf = (check: PullRequestCheck) => {
+  if (check.runAttempt === undefined) return null;
+  const run = workflowRunOf(check.url?.trim() ?? null);
+  return run === null ? null : `${run}/attempts/${check.runAttempt}`;
+};
 const approvalKey = (check: PullRequestCheck) => workflowRunOf(check.url) ?? check.name;
 
 function isReviewAcknowledgement(remark: PullRequestComment): boolean {
@@ -147,6 +152,7 @@ export function evaluatePullRequestWatch(
   const gate = required.length > 0 ? required : checks;
   const passedNow =
     awaitingApproval.length === 0 &&
+    gate.some((check) => check.status === "success") &&
     gate.every((check) => check.status !== "pending" && !isFailedCheck(check));
   if (checks.length > 0 && !(unread && passedNow)) {
     const gateNames = gate.map((check) => check.name);
@@ -284,29 +290,49 @@ export function evaluatePullRequestWatch(
   // Null records an empty baseline; historical IDs are saved without waking the watch.
   const mergeQueueRemovalId = removal?.id ?? watch.mergeQueueRemovalId ?? null;
 
-  // Intermediate check states never wake the thread.
-  const reportedCheckOutcomes =
-    headMoved ||
-    checks.some((check) => check.status === "pending" && watch.failedChecks.includes(check.name))
-      ? []
-      : [
-          ...(watch.reportedCheckOutcomes ?? [
-            ...(watch.passed && watch.checksPending !== true ? (["passed"] as const) : []),
-            ...(watch.failedChecks.length > 0 && watch.checksPending !== true
-              ? (["failed"] as const)
-              : []),
-          ]),
-        ];
+  const runsBefore = headMoved ? undefined : watch.reportedCheckRuns;
+  const outcomesBefore = headMoved
+    ? []
+    : (watch.reportedCheckOutcomes ??
+      (watch.failedChecks.length > 0 && watch.checksPending !== true ? (["failed"] as const) : []));
+  const retryingUnknownFailure = checks.some(
+    (check) =>
+      check.status === "pending" &&
+      failedBefore.includes(check.name) &&
+      workflowAttemptOf(check) === null,
+  );
+  // A new failure can appear while another job is pending. Remember it until the list settles.
+  const newFailure = newlyFailed.some(
+    (check) => runsBefore === undefined || workflowAttemptOf(check) === null,
+  );
+  const succeeded = checks.filter((check) => check.status === "success");
   const complete =
     detail.headSha !== undefined &&
-    checks.length > 0 &&
+    (failed.length > 0 || succeeded.length > 0) &&
     !unread &&
     (failed.length > 0 || awaitingApproval.length === 0) &&
     checks.every((check) => check.status !== "pending");
-  const outcome = failed.length > 0 ? "failed" : "passed";
-  const reportChecks =
-    complete && (!reportedCheckOutcomes.includes(outcome) || newlyFailed.length > 0);
-  if (complete) reportedCheckOutcomes.splice(0, reportedCheckOutcomes.length, outcome);
+  const outcome = failed.length > 0 ? ("failed" as const) : ("passed" as const);
+  const runs = new Set(runsBefore);
+  const outcomes =
+    retryingUnknownFailure || (newFailure && outcomesBefore.includes("failed"))
+      ? []
+      : outcomesBefore;
+  // Older watches could save a pass for skipped checks. Treat their first real pass as news.
+  let reportChecks =
+    complete && (!outcomes.includes(outcome) || (outcome === "passed" && runsBefore === undefined));
+  if (complete) {
+    // A URL alone identifies a new run, but cannot rule out a retry of a failed job.
+    const seenRuns = new Set(runsBefore?.map(workflowRunOf));
+    for (const check of [...succeeded, ...failed]) {
+      const attempt = workflowAttemptOf(check);
+      const key = attempt ?? workflowRunOf(check.url?.trim() ?? null);
+      if (key === null) continue;
+      const seen = attempt === null ? seenRuns.has(key) : runs.has(key);
+      if (!seen && runsBefore !== undefined) reportChecks = true;
+      runs.add(key);
+    }
+  }
   const checkKinds = new Set([
     "checks-failed",
     "checks-passed",
@@ -321,7 +347,7 @@ export function evaluatePullRequestWatch(
     if (failed.length > 0) {
       changes.push({
         kind: "checks-finished",
-        passed: checks.filter((check) => check.status === "success").length,
+        passed: succeeded.length,
         failing: failed,
       });
     } else {
@@ -338,7 +364,8 @@ export function evaluatePullRequestWatch(
       startedAt: watch.startedAt,
       headSha,
       failedChecks,
-      reportedCheckOutcomes,
+      reportedCheckOutcomes: complete ? [outcome] : outcomes,
+      reportedCheckRuns: complete ? [...runs] : runsBefore,
       passed,
       passedChecks,
       owedChecks,
@@ -370,8 +397,13 @@ export type FastWakeDetail = Parameters<typeof evaluatePullRequestWatch>[1] &
 
 const CHECK_WAKES = new Set<PullRequestWatchChange["kind"]>(["checks-passed", "checks-finished"]);
 const RAN_STATUSES = new Set<PullRequestCheck["status"]>(["success", "failure", "cancelled"]);
-// A rerun keeps its job's name but gets a new URL, so only a URL tells one run from another.
-const runOf = (check: PullRequestCheck) => check.url?.trim() || null;
+const runOf = (check: PullRequestCheck) => {
+  const url = check.url?.trim();
+  if (!url) return null;
+  return check.runAttempt !== undefined && check.runAttempt > 1
+    ? `${url}#attempt-${check.runAttempt}`
+    : url;
+};
 
 /**
  * `pr_watch_fast_wake`: main's evaluator plus a ready-for-review wake. Check results from before
@@ -430,6 +462,7 @@ export function evaluatePullRequestWatchFastWake(
       passedChecks: [],
       owedChecks: [],
       reportedCheckOutcomes: [],
+      reportedCheckRuns: undefined,
     },
     detail,
     remarks,
@@ -455,7 +488,15 @@ export function evaluatePullRequestWatchFastWake(
         Date.parse(check.completedAt) > readyAt)
     );
   });
-  if (fresh) return withLeading(watch, base, readyChange, fastWake, headMoved);
+  if (fresh) {
+    return withLeading(
+      watch,
+      { ...base, next: { ...base.next, reportedCheckRuns: main.next.reportedCheckRuns } },
+      readyChange,
+      fastWake,
+      headMoved,
+    );
+  }
   const stale: Array<PullRequestWatchChange> =
     epoch.staleTold === true ? [] : [{ kind: "checks-stale" }];
   return withLeading(watch, { ...main, changes: others }, [...readyChange, ...stale], {

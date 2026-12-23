@@ -780,13 +780,21 @@ describe("pull request detail decoding", () => {
     },
   );
 
-  it("only includes an attempt number for reruns in the check payload", () => {
+  it("preserves the attempt number after a rerun completes", () => {
     const detail = detailOf([
       inWorkflow({ name: "lint", workflowName: "CI", status: "IN_PROGRESS" }),
       inWorkflow({ name: "build", workflowName: "Build", status: "IN_PROGRESS", runAttempt: 2 }),
+      inWorkflow({
+        name: "test",
+        workflowName: "Test",
+        status: "COMPLETED",
+        conclusion: "SUCCESS",
+        runAttempt: 2,
+      }),
     ]);
     expect(detail.checks.find((check) => check.name === "lint")).not.toHaveProperty("runAttempt");
     expect(detail.checks.find((check) => check.name === "build")?.runAttempt).toBe(2);
+    expect(detail.checks.find((check) => check.name === "test")?.runAttempt).toBe(2);
   });
 
   it("drops a cancelled check whose workflow run was superseded by a newer run on the head", () => {
