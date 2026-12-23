@@ -8,6 +8,8 @@ use sysinfo::{
     MINIMUM_CPU_UPDATE_INTERVAL, Pid, ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind,
 };
 
+mod host_stream;
+
 const PROTOCOL_VERSION: u32 = 3;
 const MIN_SAMPLE_INTERVAL_MS: u64 = 250;
 const MAX_SAMPLE_INTERVAL_MS: u64 = 60_000;
@@ -1221,6 +1223,9 @@ fn write_history(
 }
 
 fn main() -> io::Result<()> {
+    if let Some(args) = host_stream::arguments() {
+        return host_stream::run(args);
+    }
     let mut writer = BufWriter::new(io::stdout().lock());
     write_event(
         &mut writer,
