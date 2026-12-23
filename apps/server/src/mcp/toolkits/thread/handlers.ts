@@ -35,7 +35,10 @@ import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { rejectionText } from "../../../orchestration-v2/runOutput.ts";
-import { AnsweringClient } from "../../../orchestration-v2/UserInputProvenance.ts";
+import {
+  AnsweringClient,
+  type AnsweringClientContext,
+} from "../../../orchestration-v2/UserInputProvenance.ts";
 import { ThreadToolkit } from "./tools.ts";
 
 const MARK = /^\p{M}/u;
@@ -71,10 +74,13 @@ const dispatch = Effect.fn("mcp.dispatchThreadCommand")(function* (
   threadId: ThreadId | undefined,
   command: (common: { commandId: CommandId; threadId: ThreadId }) => OrchestrationV2Command,
 ) {
-  const { threads, projection } = yield* readThread(threadId);
+  const { scope, threads, projection } = yield* readThread(threadId);
   const result = yield* threads
     .dispatch(command({ commandId: yield* newCommandId(), threadId: projection.thread.id }))
-    .pipe(Effect.mapError(dispatchFailure));
+    .pipe(
+      Effect.provideService(AnsweringClient, mcpAnsweringClient(scope)),
+      Effect.mapError(dispatchFailure),
+    );
   return { sequence: result.sequence };
 });
 
@@ -177,6 +183,37 @@ const required = <A>(value: A | undefined, name: string) =>
         }),
       )
     : Effect.succeed(value);
+const mcpAnsweringClient = (
+  scope: McpInvocationContext.McpInvocationScope,
+): AnsweringClientContext => {
+  if (scope.thread !== undefined) {
+    return {
+      authKind: scope.thread.subagent === true ? "delegatedChild" : "agentThread",
+      sessionId: scope.thread.providerSessionId,
+      threadId: scope.thread.threadId,
+      agentOriginated: true,
+    };
+  }
+  const client = scope.client;
+  if (client === undefined) {
+    return { authKind: "mcpClient", sessionId: scope.requestNamespace, agentOriginated: true };
+  }
+  return {
+    authKind: "mcpClient",
+    sessionId: client.sessionId,
+    sessionMethod: "bearer-access-token",
+    agentOriginated: true,
+    ...(client.linked === true
+      ? {
+          linked: {
+            sessionId: client.sessionId,
+            ...(client.senderThread === undefined ? {} : { senderThread: client.senderThread }),
+          },
+        }
+      : {}),
+  };
+};
+
 const writesThread = <P extends { readonly threadId?: ThreadId | undefined }, A, E, R>(
   handle: (params: P) => Effect.Effect<A, E, R>,
 ) => McpToolAccess.writesThreads((params: P) => [params.threadId], handle);
@@ -410,24 +447,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           })
           .pipe(
             // The tool accepts answer content only. Its answer source is unknown.
-            Effect.provideService(
-              AnsweringClient,
-              scope.thread !== undefined
-                ? {
-                    authKind: scope.thread.subagent === true ? "delegatedChild" : "agentThread",
-                    sessionId: scope.thread.providerSessionId,
-                    threadId: scope.thread.threadId,
-                    agentOriginated: true,
-                  }
-                : scope.client !== undefined
-                  ? {
-                      authKind: "mcpClient",
-                      sessionId: scope.client.sessionId,
-                      sessionMethod: "bearer-access-token",
-                      agentOriginated: true,
-                    }
-                  : undefined,
-            ),
+            Effect.provideService(AnsweringClient, mcpAnsweringClient(scope)),
             Effect.mapError(dispatchFailure),
           );
         return { sequence: result.sequence };
@@ -499,7 +519,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
         switch (input.action) {
           case "edit": {
             const text = yield* required(input.text, "text");
-            const { threads, projection } = yield* readThread(input.threadId);
+            const { scope, threads, projection } = yield* readThread(input.threadId);
             // An agent must not turn a person's queued message into a provider sign-out.
             const command = yield* ThreadMessageIntake.withQueuedAttachmentsOnSignOutText({
               type: "queued-run.edit",
@@ -519,7 +539,10 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
             );
             const result = yield* threads
               .dispatch({ ...command, editedByAgent: true })
-              .pipe(Effect.mapError(dispatchFailure));
+              .pipe(
+                Effect.provideService(AnsweringClient, mcpAnsweringClient(scope)),
+                Effect.mapError(dispatchFailure),
+              );
             return { sequence: result.sequence };
           }
           case "reorder": {

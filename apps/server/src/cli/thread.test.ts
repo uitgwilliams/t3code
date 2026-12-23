@@ -335,115 +335,76 @@ it.effect("list shows that a thread is waiting for an answer, not only that it i
   ),
 );
 
-it.effect("send answers the question a thread waits on instead of queuing behind it", () =>
-  Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    const path = yield* Path.Path;
-    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-send-" });
-    yield* persistServerRuntimeState({
-      path: path.join(baseDir, "userdata", "server-runtime.json"),
-      state: yield* makePersistedServerRuntimeState({
-        config: { host: "127.0.0.1", devUrl: undefined },
-        port: 3_773,
-      }),
-    });
-    const calls: Array<{ readonly tool: string; readonly args: unknown }> = [];
-    let questions: ReadonlyArray<Record<string, unknown>> = [];
-    const withSession = provideToolSession((tool, args) => {
-      calls.push({ tool, args });
-      if (tool !== "t3_pending_request") return Effect.die(`unexpected ${tool} call`);
-      const action = (args as { readonly action: string }).action;
-      return Effect.succeed({
-        structuredContent:
-          action === "list"
-            ? { requestIds: ["request-1"] }
-            : action === "read"
-              ? { requestId: "request-1", questions }
-              : { sequence: 7 },
+it.effect(
+  "A7/A16: send refuses with the standard card-open message when a thread waits on a question and sends nothing",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-send-" });
+      yield* persistServerRuntimeState({
+        path: path.join(baseDir, "userdata", "server-runtime.json"),
+        state: yield* makePersistedServerRuntimeState({
+          config: { host: "127.0.0.1", devUrl: undefined },
+          port: 3_773,
+        }),
       });
-    });
-    const send = (message: string) =>
-      Command.runWith(threadCommand, { version: "0.0.0" })([
-        "send",
-        threadId,
-        message,
-        "--base-dir",
-        baseDir,
-      ]).pipe(withSession);
-    const fixed = {
-      id: "color",
-      allowCustomAnswer: false,
-      options: [
-        { label: "Blue", value: "blue" },
-        { label: '" blue "', value: " blue " },
-      ],
-    };
-    for (const { question, message, answer } of [
-      { question: { id: "color", options: [] }, message: " blue ", answer: " blue " },
-      { question: fixed, message: "Blue", answer: "blue" },
-      // Provider values that differ only in whitespace stay distinct.
-      { question: fixed, message: " blue ", answer: " blue " },
-      { question: { ...fixed, multiSelect: true }, message: "blue", answer: ["blue"] },
-      {
-        question: { ...fixed, multiSelect: true, allowCustomAnswer: true },
-        message: "Blue",
-        answer: ["blue"],
-      },
-    ]) {
-      questions = [question];
-      yield* send(message);
-      assert.deepStrictEqual(calls.at(-1)?.args, {
-        action: "respond",
-        threadId,
-        requestId: "request-1",
-        answers: { color: answer },
+      const calls: Array<{ readonly tool: string; readonly args: unknown }> = [];
+      let pendingIds: ReadonlyArray<string> = ["request-1"];
+      const withSession = provideToolSession((tool, args) => {
+        calls.push({ tool, args });
+        if (tool === "t3_pending_request") {
+          const action = (args as { readonly action: string }).action;
+          if (action === "list")
+            return Effect.succeed({ structuredContent: { requestIds: pendingIds } });
+          return Effect.die(`CLI must not call t3_pending_request action ${action}`);
+        }
+        if (tool === "t3_thread_read") {
+          return Effect.succeed({
+            structuredContent: { thread: { title: "Waiting thread" } },
+          });
+        }
+        return Effect.die(`unexpected ${tool} call`);
       });
-    }
-    assert.strictEqual((yield* TestConsole.logLines).at(-1), "Answered.");
+      const send = (message: string) =>
+        Command.runWith(threadCommand, { version: "0.0.0" })([
+          "send",
+          threadId,
+          message,
+          "--base-dir",
+          baseDir,
+        ]).pipe(withSession);
 
-    const unanswered = `Thread ${threadId} is waiting on a question this message does not answer. Answer it in T3 Code.`;
-    for (const { pending, message, detail } of [
-      {
-        pending: [
-          { id: "color", options: [] },
-          { id: "size", options: [] },
-        ],
-        message: "blue",
-        detail: `Thread ${threadId} is waiting on 2 questions. Answer them in T3 Code.`,
-      },
-      { pending: [fixed], message: "red", detail: unanswered },
-      { pending: [fixed], message: "blue ", detail: unanswered },
-      {
-        pending: [{ ...fixed, multiSelect: true, minSelections: 2 }],
-        message: "blue",
-        detail: unanswered,
-      },
-      {
-        pending: [{ ...fixed, multiSelect: true, minSelections: 2, allowCustomAnswer: true }],
-        message: "blue",
-        detail: unanswered,
-      },
-    ]) {
-      questions = pending;
-      const error = yield* Effect.flip(send(message));
-      assert.strictEqual(error.message, detail);
-      assert.deepStrictEqual(calls.at(-1)?.args, {
-        action: "read",
-        threadId,
-        requestId: "request-1",
-      });
-    }
-  }).pipe(
-    Effect.scoped,
-    Effect.provide(
-      Layer.mergeAll(
-        NodeServices.layer,
-        NodeCrypto.layer,
-        NetService.layer,
-        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+      const expected = `Refused: the question card in thread "Waiting thread" (${threadId}) is still open. Only the user, or the thread's direct parent when it is a delegated child, can answer it. Do not retry.`;
+      for (const ids of [["request-1"], ["request-1", "request-2"]] as const) {
+        pendingIds = ids;
+        const error = yield* Effect.flip(send("Blue"));
+        assert.strictEqual(error.message, expected);
+      }
+      assert.isFalse(
+        calls.some(
+          (entry) =>
+            entry.tool === "t3_thread_send" ||
+            (entry.tool === "t3_pending_request" &&
+              (entry.args as { readonly action?: string }).action === "respond"),
+        ),
+      );
+
+      yield* Command.runWith(threadCommand, { version: "0.0.0" })(["send", "--help"]);
+      const help = (yield* TestConsole.logLines).map(String).join("\n");
+      assert.notMatch(help, /gets it as the answer/i);
+      assert.match(help, /Refuses when the thread is waiting on a question/i);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          NetService.layer,
+          ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+        ),
       ),
     ),
-  ),
 );
 
 it.effect("list resolves external tracked folders without overriding registered projects", () =>

@@ -79,6 +79,7 @@ import {
   type OrchestrationV2TurnItem,
   latestProviderTurnForAttempt,
   liveQuestionRequestIds,
+  orchestratorMcpQuestionAnswerRefused,
   orchestratorMcpQuestionBlocksSend,
   isIntermediateCheckpointBaseline,
   repositoryRewindCheckpoint,
@@ -232,9 +233,12 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import {
   AnsweringClient,
+  canAgentAnswerQuestion,
   HumanMessageEnvironment,
+  isAgentResponder,
   isHumanTurn,
   type MessageDispatch,
+  storedUserInputResponder,
   UserInputBeforeAttachments,
   validateUserInputAnswerSources,
 } from "./UserInputProvenance.ts";
@@ -5957,7 +5961,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           events,
           effects,
-        );
+        ).pipe(Effect.provideService(AnsweringClient, undefined));
       }
       for (const run of automaticQueuedRuns) {
         yield* dispatchQueuedRunCancel(
@@ -5969,7 +5973,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           events,
           "cohort",
-        );
+        ).pipe(Effect.provideService(AnsweringClient, undefined));
       }
     }
 
@@ -14029,6 +14033,33 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: runtimeRequest.responseCapability.reason,
         });
       }
+      const clientResponder = yield* AnsweringClient;
+      const agentResponder = isAgentResponder(clientResponder);
+      if (agentResponder) {
+        const targetThread = yield* projectionStore
+          .getThread(command.threadId)
+          .pipe(mapDispatchError(command));
+        if (runtimeRequest.kind !== "user_input") {
+          const title = targetThread.title.trim();
+          const label = title.length > 0 ? `"${title}" (${targetThread.id})` : targetThread.id;
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: `Refused: the approval request in thread ${label} is still open. Only the user can approve or decline it. Do not retry.`,
+          });
+        }
+        if (
+          command.decision === "decline" ||
+          command.decision === "cancel" ||
+          !canAgentAnswerQuestion(clientResponder, targetThread)
+        ) {
+          return yield* new OrchestratorDispatchError({
+            commandId: command.commandId,
+            commandType: command.type,
+            cause: orchestratorMcpQuestionAnswerRefused(targetThread),
+          });
+        }
+      }
       if (
         command.feedback !== undefined &&
         (runtimeRequest.responseCapability.type !== "live" ||
@@ -14123,7 +14154,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         runtimeRequest.kind === "user_input" &&
         answers !== undefined &&
         resolvedNodeStatus === "completed";
-      const responder = answeredUserInput ? yield* AnsweringClient : undefined;
+      const responder = answeredUserInput ? storedUserInputResponder(clientResponder) : undefined;
+      const agentMadeAnswer = agentResponder || command.createdBy === "agent";
       const submittedAnswers = (yield* UserInputBeforeAttachments) ?? answers;
       const sources =
         answeredUserInput &&
@@ -14283,12 +14315,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }
           : runtimeRequest.responseCapability.type === "live" &&
               replies.length > 0 &&
-              command.createdBy !== undefined
+              (command.createdBy !== undefined || agentMadeAnswer)
             ? {
                 messageId: MessageId.make(`async-answer:${command.requestId}`),
                 text: replies.join("\n\n"),
-                createdBy: command.createdBy,
-                creationSource: command.creationSource ?? "server",
+                createdBy: agentMadeAnswer ? ("agent" as const) : command.createdBy!,
+                creationSource: agentMadeAnswer
+                  ? ("mcp" as const)
+                  : (command.creationSource ?? "server"),
               }
             : undefined;
       if (userReply !== undefined) {
@@ -14469,8 +14503,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           messageId: MessageId.make(`async-answer:${command.requestId}`),
           text: replies.join("\n\n"),
           attachments: Object.values(command.attachmentsByQuestionId ?? {}).flat(),
-          createdBy: "user" as const,
-          creationSource: "server" as const,
+          createdBy: agentMadeAnswer ? ("agent" as const) : ("user" as const),
+          creationSource: agentMadeAnswer ? ("mcp" as const) : ("server" as const),
           ...(answerModel === undefined ? {} : { modelSelection: answerModel }),
           dispatchMode,
         };
@@ -15088,6 +15122,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Run ${command.runId} is not queued.`,
       });
     }
+    if (
+      (queuedRun.answersRuntimeRequestId !== undefined ||
+        queuedRun.userMessageId.startsWith("async-answer:")) &&
+      isAgentResponder(yield* AnsweringClient)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Refused: a queued question-card answer cannot be cancelled by an agent.",
+      });
+    }
     const queuedMessage = projection.messages.find(
       (candidate) => candidate.id === queuedRun.userMessageId,
     );
@@ -15206,6 +15251,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: `Run ${command.runId} is not queued.`,
+      });
+    }
+    if (
+      (queuedRun.answersRuntimeRequestId !== undefined ||
+        queuedRun.userMessageId.startsWith("async-answer:")) &&
+      (command.editedByAgent === true || isAgentResponder(yield* AnsweringClient))
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Refused: a queued question-card answer cannot be edited by an agent.",
       });
     }
     const queuedMessage = projection.messages.find(
@@ -16548,7 +16604,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             runId: run.id,
           },
           input.events,
-        );
+        ).pipe(Effect.provideService(AnsweringClient, undefined));
         continue;
       }
       if (run.queueHeld === true) continue;
@@ -17692,7 +17748,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             runId: run.id,
           },
           events,
-        );
+        ).pipe(Effect.provideService(AnsweringClient, undefined));
       } else if (run.id !== active?.id) {
         yield* markStoppedRun({ command, events, thread, run, now });
       }
@@ -19094,6 +19150,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           threadId: childThreadId,
           requestId: request.id,
         }).pipe(
+          Effect.provideService(AnsweringClient, undefined),
           Effect.catchCause((cause) =>
             Effect.logWarning("Failed to dismiss task question", {
               requestId: request.id,

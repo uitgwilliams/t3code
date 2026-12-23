@@ -4271,12 +4271,72 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     | "a CLI-paired session"
     | "nobody known";
 
-  const restartWithOpenCard = (threadId: ThreadId, held: ReadonlyArray<"person" | "agent">) =>
+  const restartWithOpenCard = (
+    threadId: ThreadId,
+    held: ReadonlyArray<"person" | "agent">,
+    kind: "top-level" | "local-child" | "linked-child" = "top-level",
+  ) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const eventSink = yield* EventSink.EventSinkV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
       const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const parentId = ThreadId.make(`${threadId}:parent`);
+      const peerEnvId = EnvironmentId.make("env:restart-card-peer");
+      const peerParentId = ThreadId.make(`${threadId}:peer-parent`);
       const queue = yield* queueTestThread(threadId);
+      if (kind !== "top-level") {
+        if (kind === "local-child") {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${parentId}:create`),
+            threadId: parentId,
+            projectId: ProjectId.make(`${threadId}:project`),
+            title: "Parent",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: process.cwd(),
+          });
+        }
+        const current = yield* projections.getThread(threadId);
+        yield* projections.apply({
+          id: EventId.make(`${threadId}:delegated-shape`),
+          type: "thread.created",
+          threadId,
+          occurredAt: current.createdAt,
+          payload:
+            kind === "local-child"
+              ? {
+                  ...current,
+                  lineage: {
+                    parentThreadId: parentId,
+                    relationshipToParent: "subagent",
+                    rootThreadId: parentId,
+                  },
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                }
+              : {
+                  ...current,
+                  linkOrigin: {
+                    sessionId: `${threadId}:client`,
+                    label: "Peer",
+                    access: "full-access",
+                  },
+                  delegatedFrom: {
+                    environmentId: peerEnvId,
+                    threadId: peerParentId,
+                    title: "Peer parent",
+                  },
+                  createdBy: "agent",
+                  creationSource: "mcp",
+                },
+        });
+      }
       yield* queue.send("asking", "user", true);
       const asking = yield* queue.runFor("asking");
       const startedAt = yield* DateTime.now;
@@ -4340,15 +4400,24 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         return dispatched.pipe(
           Effect.provideService(AnsweringClient, {
             sessionId: `${threadId}:client`,
-            ...(toolAuthKind !== undefined
-              ? { authKind: toolAuthKind, threadId, agentOriginated: true }
-              : from === "an agent's session"
-                ? { authKind: "agentToken", agentOriginated: true }
-                : from === "an unknown session"
-                  ? { authKind: "unknown", agentOriginated: null }
-                  : from === "a CLI-paired session"
-                    ? { authKind: "cliPairing", agentOriginated: null }
-                    : { authKind: "ownerUi", agentOriginated: false }),
+            ...(toolAuthKind === "agentThread" || toolAuthKind === "delegatedChild"
+              ? { authKind: toolAuthKind, threadId: parentId, agentOriginated: true }
+              : toolAuthKind === "mcpClient"
+                ? {
+                    authKind: "mcpClient" as const,
+                    agentOriginated: true,
+                    linked: {
+                      sessionId: `${threadId}:client`,
+                      senderThread: { environmentId: peerEnvId, threadId: peerParentId },
+                    },
+                  }
+                : from === "an agent's session"
+                  ? { authKind: "agentToken", agentOriginated: true }
+                  : from === "an unknown session"
+                    ? { authKind: "unknown", agentOriginated: null }
+                    : from === "a CLI-paired session"
+                      ? { authKind: "cliPairing", agentOriginated: null }
+                      : { authKind: "ownerUi", agentOriginated: false }),
           }),
         );
       };
@@ -4437,21 +4506,27 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     "an agent's tool",
     "a delegated child's tool",
     "an MCP client's tool",
-    "an agent's session",
     "nobody known",
   ] as const;
+  const threadKindFor = (from: (typeof agentOrNobody)[number]) =>
+    from === "an agent's tool" || from === "a delegated child's tool"
+      ? ("local-child" as const)
+      : from === "an MCP client's tool"
+        ? ("linked-child" as const)
+        : ("top-level" as const);
   const storedResponder: Record<(typeof agentOrNobody)[number], ReadonlyArray<unknown>> = {
     "an agent's tool": ["agentThread", true],
     "a delegated child's tool": ["delegatedChild", true],
     "an MCP client's tool": ["mcpClient", true],
-    "an agent's session": ["agentToken", true],
     "nobody known": [undefined, undefined],
   };
   it.effect.each(agentOrNobody)("holds an answer from %s behind held messages", (from) =>
     Effect.gen(function* () {
-      const card = yield* restartWithOpenCard(senderThread("restart-card-behind", from), [
-        "person",
-      ]);
+      const card = yield* restartWithOpenCard(
+        senderThread("restart-card-behind", from),
+        ["person"],
+        threadKindFor(from),
+      );
       yield* card.send("later", "agent", true);
       yield* card.answer("answer", { from });
       assert.deepEqual(yield* card.answerState, ["queued", true]);
@@ -4460,20 +4535,43 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect.each(agentOrNobody)("holds an answer from %s after a second restart", (from) =>
+  it.effect.each(agentOrNobody)("handles an answer from %s after a second restart", (from) =>
     Effect.gen(function* () {
-      const card = yield* restartWithOpenCard(senderThread("restart-card-second", from), []);
+      const threadId = senderThread("restart-card-second", from);
+      const card = yield* restartWithOpenCard(threadId, [], threadKindFor(from));
       yield* card.answer("answer", { from });
       assert.deepEqual(yield* card.answerState, ["starting", false]);
       yield* card.restart;
-      assert.deepEqual(yield* card.answerState, ["queued", true]);
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const { runtimeRequests } = yield* orchestrator.getThreadProjection(
-        senderThread("restart-card-second", from),
+      // Agent-made answers carry createdBy="agent" / creationSource="mcp" (never answersRuntimeRequestId),
+      // so recovery resends them as unattended MCP prompts instead of holding them for user review.
+      assert.deepEqual(
+        yield* card.answerState,
+        from === "nobody known" ? ["queued", true] : ["starting", false],
       );
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { runtimeRequests, messages, runs } = yield* orchestrator.getThreadProjection(threadId);
+      const answerRun = runs.find((run) => run.userMessageId === card.answerId);
+      assert.isUndefined(answerRun?.answersRuntimeRequestId);
       const responder = runtimeRequests.find((request) => request.id === card.requestId)
         ?.answerProvenance?.responder;
       assert.deepEqual([responder?.authKind, responder?.agentOriginated], storedResponder[from]);
+      assert.notProperty(responder ?? {}, "linked");
+      if (from !== "nobody known") {
+        const answerMessage = messages.find((message) => message.id === card.answerId);
+        assert.equal(answerMessage?.createdBy, "agent");
+        assert.equal(answerMessage?.creationSource, "mcp");
+      }
+    }),
+  );
+
+  it.effect("refuses an answer to a restarted card from an agent's session", () =>
+    Effect.gen(function* () {
+      const threadId = senderThread("restart-card-behind", "an agent's session");
+      const card = yield* restartWithOpenCard(threadId, ["person"]);
+      yield* card.send("later", "agent", true);
+      const exit = yield* card.answer("answer", { from: "an agent's session" }).pipe(Effect.exit);
+      assert.isTrue(Exit.isFailure(exit));
+      assert.deepEqual(yield* card.answerState, [undefined, false]);
     }),
   );
 

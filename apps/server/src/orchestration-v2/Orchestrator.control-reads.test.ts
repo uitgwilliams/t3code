@@ -861,6 +861,47 @@ it.effect(
           lastError: null,
         },
       });
+      const mcpChildId = ThreadId.make("thread:control-dispatch-child");
+      const parentThread = yield* projections.getThread(threadId);
+      yield* projections.apply({
+        id: EventId.make("create-control-child"),
+        type: "thread.created",
+        threadId: mcpChildId,
+        occurredAt: now,
+        payload: {
+          ...parentThread,
+          id: mcpChildId,
+          title: "Child",
+          lineage: {
+            parentThreadId: threadId,
+            relationshipToParent: "subagent",
+            rootThreadId: threadId,
+          },
+          createdBy: "agent",
+          creationSource: "mcp",
+        },
+      });
+      yield* sql`INSERT INTO orchestration_v2_projection_messages
+      (message_id, thread_id, run_id, node_id, role, streaming, created_at, updated_at, payload_json)
+      VALUES ('obsolete-child', ${mcpChildId}, NULL, NULL, 'assistant', 0, ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, '{"obsolete":true}')`;
+      yield* projections.apply({
+        id: EventId.make("attach-control-child"),
+        type: "provider-session.attached",
+        threadId: mcpChildId,
+        occurredAt: now,
+        payload: {
+          id: sessionId,
+          driver: adapter.driver,
+          providerInstanceId: instanceId,
+          status: "ready",
+          cwd: "/repo",
+          model: "gpt-6",
+          capabilities: CodexProviderCapabilities,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        },
+      });
       for (const [ordinal, mode] of [
         "legacy",
         "live",
@@ -869,6 +910,7 @@ it.effect(
         "mcp",
         "message",
       ].entries()) {
+        const targetThreadId = mode === "mcp" ? mcpChildId : threadId;
         const recordsProvenance = mode === "live" || mode === "cli-paired";
         const optionOnly = mode === "verified" || mode === "mcp";
         const requestId = RuntimeRequestId.make(`request:${mode}`);
@@ -876,7 +918,7 @@ it.effect(
         yield* projections.apply({
           id: EventId.make(`request:${mode}`),
           type: "runtime-request.updated",
-          threadId,
+          threadId: targetThreadId,
           occurredAt: now,
           payload: {
             id: requestId,
@@ -897,11 +939,11 @@ it.effect(
         yield* projections.apply({
           id: EventId.make(`node:${mode}`),
           type: "node.updated",
-          threadId,
+          threadId: targetThreadId,
           occurredAt: now,
           payload: {
             id: nodeId,
-            threadId,
+            threadId: targetThreadId,
             runId: null,
             parentNodeId: null,
             rootNodeId: nodeId,
@@ -920,11 +962,11 @@ it.effect(
         yield* projections.apply({
           id: EventId.make(`item:${mode}`),
           type: "turn-item.updated",
-          threadId,
+          threadId: targetThreadId,
           occurredAt: now,
           payload: {
             id: TurnItemId.make(`item:${mode}`),
-            threadId,
+            threadId: targetThreadId,
             runId: null,
             nodeId,
             providerThreadId: null,
@@ -993,7 +1035,7 @@ it.effect(
           yield* orchestrator.dispatch({
             type: "thread.snooze",
             commandId: CommandId.make(`snooze-${mode}-control`),
-            threadId,
+            threadId: targetThreadId,
             snoozedUntil: "2099-07-25T09:00:00.000Z",
           });
         }
@@ -1007,8 +1049,9 @@ it.effect(
               } as const)
             : mode === "mcp"
               ? ({
-                  authKind: "mcpClient",
+                  authKind: "agentThread",
                   sessionId: "mcp-session",
+                  threadId,
                   agentOriginated: true,
                 } as const)
               : ({
@@ -1026,7 +1069,7 @@ it.effect(
             ? {
                 type: "runtime-request.respond",
                 commandId,
-                threadId,
+                threadId: targetThreadId,
                 requestId,
                 ...(mode === "legacy"
                   ? { answers }
@@ -1050,7 +1093,7 @@ it.effect(
             : {
                 type: "thread.user-input.dismiss",
                 commandId,
-                threadId,
+                threadId: targetThreadId,
                 requestId,
               },
         );
@@ -1077,10 +1120,10 @@ it.effect(
             ),
           );
         assert.equal(
-          (yield* projections.getRuntimeRequest(threadId, requestId))?.status,
+          (yield* projections.getRuntimeRequest(targetThreadId, requestId))?.status,
           "resolved",
         );
-        const response = yield* projections.getRuntimeResponseContext(threadId, requestId);
+        const response = yield* projections.getRuntimeResponseContext(targetThreadId, requestId);
         const evidence = response.request?.authenticatedEvidence;
         if (mode === "verified") {
           const resolved = accepted.storedEvents.find(
