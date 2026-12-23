@@ -4742,73 +4742,56 @@ describe("bounded storage cleanup sweeps", () => {
       ),
   );
 
-  it.effect.each(["retargeted binding", "late run activity"] as const)(
-    "rechecks SQLite under the lease after measurement (%s)",
-    (change) =>
-      runCleanupTest(
-        Effect.gen(function* () {
-          yield* TestClock.setTime(NOW_MS);
-          const sql = yield* SqlClient.SqlClient;
-          const projections = yield* ProjectionStore.ProjectionStoreV2;
-          const fixture = yield* pausedMeasurementFixture(
-            {
-              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
-              worktreeAfterDays: 8,
-            },
-            sql,
-            projections,
-          );
-          yield* insertCleanupProject(sql, fixture.repo);
-          const alias = `${fixture.config.stateDir}/alias`;
-          const retargeted = change === "retargeted binding";
-          yield* fixture.fs.symlink(retargeted ? fixture.repo : fixture.worktree, alias);
-          const owner = makeThread("owner", "feature", fixture.worktree);
-          const recent = makeThread(
-            "recent",
-            "main",
-            alias,
-            retargeted ? { createdAt: at(-DAY_MS) } : { deletedAt: at(-DAY_MS) },
-          );
-          yield* insertCleanupThread(sql, owner);
-          yield* insertCleanupThread(sql, recent);
+  it.effect("rechecks SQLite under the lease after measurement (late run activity)", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW_MS);
+        const sql = yield* SqlClient.SqlClient;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
+        const fixture = yield* pausedMeasurementFixture(
+          {
+            ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+            worktreeAfterDays: 8,
+          },
+          sql,
+          projections,
+        );
+        yield* insertCleanupProject(sql, fixture.repo);
+        const alias = `${fixture.config.stateDir}/alias`;
+        yield* fixture.fs.symlink(fixture.worktree, alias);
+        const owner = makeThread("owner", "feature", fixture.worktree);
+        const recent = makeThread("recent", "main", alias, { deletedAt: at(-DAY_MS) });
+        yield* insertCleanupThread(sql, owner);
+        yield* insertCleanupThread(sql, recent);
 
-          const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
-          yield* Deferred.await(fixture.measuring);
-          if (retargeted) {
-            yield* fixture.fs.remove(alias);
-            yield* fixture.fs.symlink(fixture.worktree, alias);
-            const tombstone = { ...recent, deletedAt: at(0) };
-            yield* sql`UPDATE orchestration_v2_projection_threads
-            SET deleted_at = ${DateTime.formatIso(at(0))}, payload_json = ${JSON.stringify(tombstone)}
-            WHERE thread_id = ${recent.id}`;
-          } else {
-            const now = DateTime.formatIso(at(0));
-            yield* sql`INSERT INTO orchestration_v2_projection_runs ${sql.insert({
-              run_id: "late-run",
-              thread_id: recent.id,
-              ordinal: 1,
-              provider: "codex",
-              provider_thread_id: null,
-              status: "completed",
-              requested_at: now,
-              completed_at: now,
-              payload_json: JSON.stringify({ startedAt: now }),
-            })}`;
-          }
-          yield* Deferred.succeed(fixture.resume, undefined);
+        const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
+        yield* Deferred.await(fixture.measuring);
+        const now = DateTime.formatIso(at(0));
+        yield* sql`INSERT INTO orchestration_v2_projection_runs ${sql.insert({
+          run_id: "late-run",
+          thread_id: recent.id,
+          ordinal: 1,
+          provider: "codex",
+          provider_thread_id: null,
+          status: "completed",
+          requested_at: now,
+          completed_at: now,
+          payload_json: JSON.stringify({ startedAt: now }),
+        })}`;
+        yield* Deferred.succeed(fixture.resume, undefined);
 
-          const report = yield* Fiber.join(run);
-          expect(report.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
-            outcome: "kept",
-            reason: "Active within the last 48 hours",
-          });
-          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
-        }).pipe(Effect.provide(sqliteProjectionLayer)),
-      ),
+        const report = yield* Fiber.join(run);
+        expect(report.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
+          outcome: "kept",
+          reason: "Active within the last 48 hours",
+        });
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+      }).pipe(Effect.provide(sqliteProjectionLayer)),
+    ),
   );
 
   describe.each(["retention", "explicit delete"] as const)(
-    "fresh path resolution for %s",
+    "unrelated unresolvable bindings for %s",
     (rule) => {
       for (const kind of ["live loop", "deleted loop", "deleted unreadable directory"] as const) {
         // Root can traverse directories with no search permission.
@@ -4862,39 +4845,6 @@ describe("bounded storage cleanup sweeps", () => {
     },
   );
 
-  it.effect.each(["loop", "missing"] as const)(
-    "keeps a checkout when only an earlier resolution ties an unavailable alias to it (%s)",
-    (change) =>
-      runCleanupTest(
-        Effect.gen(function* () {
-          yield* TestClock.setTime(NOW_MS);
-          const fixture = yield* pausedMeasurementFixture();
-          const alias = `${fixture.config.stateDir}/alias`;
-          yield* fixture.fs.symlink(fixture.worktree, alias);
-          fixture.setDeletedThreads([
-            makeThread("deleted", "feature", alias, { deletedAt: at(-DAY_MS) }),
-          ]);
-
-          const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
-          yield* Deferred.await(fixture.measuring);
-          yield* fixture.fs.remove(alias);
-          if (change === "loop") yield* fixture.fs.symlink(alias, alias);
-          yield* Deferred.succeed(fixture.resume, undefined);
-
-          const report = yield* Fiber.join(run);
-          expect(report.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
-            outcome: "kept",
-            reason: "A related worktree path could not be resolved",
-          });
-          expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
-          if (change === "missing") {
-            yield* fixture.service.runNow;
-            expect(yield* fixture.fs.exists(fixture.worktree)).toBe(false);
-          }
-        }),
-      ),
-  );
-
   it.effect.each(["missing", "beneath a file"] as const)(
     "uses a deleted nested binding that is %s for quiet time before removing the checkout",
     (kind) =>
@@ -4943,37 +4893,6 @@ describe("bounded storage cleanup sweeps", () => {
           reason: "Shared by 2 threads",
         });
         expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
-      }),
-    ),
-  );
-
-  it.effect("keeps a candidate whose path becomes unresolvable after measurement starts", () =>
-    runCleanupTest(
-      Effect.gen(function* () {
-        yield* TestClock.setTime(NOW_MS);
-        const fs = yield* FileSystem.FileSystem;
-        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-unresolvable-" });
-        const loop = `${dir}/loop`;
-        yield* fs.symlink(loop, loop);
-        let unresolvable: string | undefined;
-        const fixture = yield* pausedMeasurementFixture().pipe(
-          Effect.provideService(FileSystem.FileSystem, {
-            ...fs,
-            realPath: (target) => fs.realPath(target === unresolvable ? loop : target),
-          }),
-        );
-
-        const run = yield* fixture.service.runNow.pipe(Effect.forkChild);
-        yield* Deferred.await(fixture.measuring);
-        unresolvable = fixture.worktree;
-        yield* Deferred.succeed(fixture.resume, undefined);
-
-        const report = yield* Fiber.join(run);
-        expect(report.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
-          outcome: "kept",
-          reason: "Worktree or task folder path could not be resolved",
-        });
-        expect(yield* fs.exists(fixture.worktree)).toBe(true);
       }),
     ),
   );
@@ -5677,7 +5596,7 @@ describe("bounded storage cleanup sweeps", () => {
       return { repo, taskFolder, nested };
     });
 
-    it.effect.each(["live", "deleted", "loop", "dangling link"] as const)(
+    it.effect.each(["live", "deleted"] as const)(
       "rechecks the project after removing the only thread's nested checkout (%s)",
       (scenario) =>
         runCleanupTest(
@@ -5692,30 +5611,15 @@ describe("bounded storage cleanup sweeps", () => {
             });
             fixture.setThreads(deleted ? [] : [thread]);
             fixture.setDeletedThreads(deleted ? [thread] : []);
-            const replaced = scenario === "loop" || scenario === "dangling link";
-            if (replaced) {
-              fixture.setOnGitExecute((input) => {
-                if (input.cwd !== project || input.operation !== "StorageCleanup.worktreeAdminDir")
-                  return Effect.void;
-                fixture.setOnGitExecute(() => Effect.void);
-                return fixture.fs
-                  .symlink(scenario === "loop" ? nested : `${nested}-absent`, nested)
-                  .pipe(Effect.orDie);
-              });
-            }
 
             const report = yield* fixture.service.runNow;
             expect(report.entries.find((entry) => entry.path === nested)).toMatchObject({
               outcome: "removed",
             });
             const projectEntry = report.entries.find((entry) => entry.path === project);
-            expect(projectEntry, projectEntry?.reason).toMatchObject(
-              replaced
-                ? { outcome: "kept", reason: "Worktree or task folder path could not be resolved" }
-                : { outcome: "removed" },
-            );
-            expect(yield* fixture.fs.exists(project)).toBe(replaced);
-            if (!replaced) expect(yield* fixture.fs.exists(nested)).toBe(false);
+            expect(projectEntry, projectEntry?.reason).toMatchObject({ outcome: "removed" });
+            expect(yield* fixture.fs.exists(project)).toBe(false);
+            expect(yield* fixture.fs.exists(nested)).toBe(false);
           }),
         ),
     );
@@ -5760,51 +5664,6 @@ describe("bounded storage cleanup sweeps", () => {
               reason: deleted ? "Thread was deleted" : "Inactive for 30 days",
             });
             expect(yield* fixture.fs.exists(project)).toBe(false);
-          }),
-        ),
-    );
-
-    it.effect.each([
-      "registered",
-      "broken registration",
-      "dangling link",
-      "loop",
-      "redirected parent",
-    ] as const)(
-      "keeps the project when a missing nested checkout cannot be verified (%s)",
-      (scenario) =>
-        runCleanupTest(
-          Effect.gen(function* () {
-            yield* TestClock.setTime(NOW_MS);
-            const fixture = yield* cleanupFixture();
-            const { repo, taskFolder, nested } = yield* nestedTaskFolder(fixture);
-            fixture.setThreads([makeThread("nested", "task", nested)]);
-            if (scenario === "registered") {
-              yield* fixture.fs.remove(nested, { recursive: true });
-            } else {
-              yield* fixture.command(repo.path, ["worktree", "remove", nested]);
-              if (scenario === "broken registration") {
-                const admin = `${repo.path}/.git/worktrees/other`;
-                yield* fixture.fs.makeDirectory(admin, { recursive: true });
-                yield* fixture.fs.symlink(`${admin}/gitdir`, `${admin}/gitdir`);
-              } else if (scenario === "redirected parent") {
-                const parent = `${taskFolder.projectPath}/dist`;
-                yield* fixture.fs.rename(parent, `${parent}-moved`);
-                yield* fixture.fs.symlink(`${parent}-moved`, parent);
-              } else {
-                yield* fixture.fs.symlink(
-                  scenario === "loop" ? nested : `${nested}-absent`,
-                  nested,
-                );
-              }
-            }
-
-            const report = yield* fixture.service.runNow;
-            expect(report.entries.find((entry) => entry.path === nested)).toMatchObject({
-              outcome: "kept",
-              reason: "Worktree or task folder path could not be resolved",
-            });
-            expect(yield* fixture.fs.exists(taskFolder.projectPath)).toBe(true);
           }),
         ),
     );
