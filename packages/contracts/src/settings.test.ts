@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { DEFAULT_READ_ALOUD_SETTINGS } from "./readAloud.ts";
@@ -20,6 +21,8 @@ import {
   resolveReportedProviderEnabled,
   ServerSettings,
   ServerSettingsPatch,
+  StorageCleanupReport,
+  StorageCleanupReportEntry,
   withIdleCompaction,
 } from "./settings.ts";
 
@@ -37,6 +40,20 @@ const decodeStringOnlyEnvironment = Schema.decodeUnknownSync(
 const decodeServerSettingsPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 const encodeServerSettings = Schema.encodeSync(ServerSettings);
 const encodeServerSettingsPatch = Schema.encodeSync(ServerSettingsPatch);
+const encodeStorageCleanupReport = Schema.encodeSync(StorageCleanupReport);
+const decodeStorageCleanupReport = Schema.decodeSync(StorageCleanupReport);
+// The cleanup report shape clients released before bounded sweeps decode.
+const decodeLegacyStorageCleanupReport = Schema.decodeSync(
+  Schema.Struct({
+    trigger: Schema.Literals(["automatic", "manual"]),
+    startedAt: Schema.String,
+    finishedAt: Schema.String,
+    entries: Schema.Array(StorageCleanupReportEntry),
+    counts: Schema.Struct({ removed: Schema.Number, kept: Schema.Number, failed: Schema.Number }),
+    omittedCount: Schema.Number,
+    bytesFreed: Schema.Number.pipe(Schema.withDecodingDefault(Effect.succeed(0))),
+  }),
+);
 const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
 
 describe("storage cleanup settings", () => {
@@ -75,6 +92,43 @@ describe("storage cleanup settings", () => {
     expect(() =>
       decodeServerSettingsPatch({ storageCleanup: { worktreeKeepWhen: "unknown" } }),
     ).toThrow();
+  });
+
+  it("decodes a storage cleanup report with deferred counts on older client schemas", () => {
+    const encoded = encodeStorageCleanupReport({
+      trigger: "manual",
+      startedAt: "2026-06-10T12:00:00.000Z",
+      finishedAt: "2026-06-10T12:00:01.000Z",
+      entries: [
+        {
+          kind: "worktree",
+          outcome: "kept",
+          reason:
+            "Deferred 3 worktree candidates to the next sweep (sweep candidate limit reached)",
+          path: null,
+          projectPath: null,
+          threadId: null,
+          threadTitle: null,
+          bytes: null,
+          files: null,
+        },
+      ],
+      counts: { removed: 2, kept: 1, failed: 0 },
+      omittedCount: 0,
+      bytesFreed: 4096,
+      deferred: {
+        count: 3,
+        reasons: [{ reason: "candidate-cap", count: 3 }],
+      },
+    });
+    const decodedNew = decodeStorageCleanupReport(encoded);
+    expect(decodedNew.deferred).toEqual({
+      count: 3,
+      reasons: [{ reason: "candidate-cap", count: 3 }],
+    });
+    const decodedLegacy = decodeLegacyStorageCleanupReport(encoded);
+    expect(decodedLegacy.counts).toEqual({ removed: 2, kept: 1, failed: 0 });
+    expect(decodedLegacy.entries[0]?.reason).toContain("Deferred 3");
   });
 });
 

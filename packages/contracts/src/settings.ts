@@ -1429,6 +1429,23 @@ export const StorageCleanupReportEntry = Schema.Struct({
   files: Schema.NullOr(Schema.Number).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
 });
 export type StorageCleanupReportEntry = typeof StorageCleanupReportEntry.Type;
+const StorageCleanupDeferralReason = Schema.Literals([
+  "candidate-cap",
+  "time-budget",
+  "pr-refresh-cap",
+  "memory-pressure",
+]);
+export type StorageCleanupDeferralReason = typeof StorageCleanupDeferralReason.Type;
+const StorageCleanupDeferred = Schema.Struct({
+  /** Deferred candidates; a task folder counts as one regardless of how many checkouts it holds. */
+  count: Schema.Int.check(Schema.isGreaterThanOrEqualTo(0)),
+  reasons: Schema.Array(
+    Schema.Struct({
+      reason: StorageCleanupDeferralReason,
+      count: Schema.Int.check(Schema.isGreaterThan(0)),
+    }),
+  ),
+});
 export const StorageCleanupReport = Schema.Struct({
   trigger: Schema.Literals(["automatic", "manual"]),
   startedAt: Schema.String,
@@ -1437,6 +1454,8 @@ export const StorageCleanupReport = Schema.Struct({
   counts: Schema.Struct({ removed: Schema.Number, kept: Schema.Number, failed: Schema.Number }),
   omittedCount: Schema.Number,
   bytesFreed: Schema.Number.pipe(Schema.withDecodingDefault(Effect.succeed(0))),
+  /** Deferred worktree candidates; a task folder counts as one regardless of its checkouts. */
+  deferred: Schema.optionalKey(StorageCleanupDeferred),
 });
 export type StorageCleanupReport = typeof StorageCleanupReport.Type;
 
