@@ -297,7 +297,7 @@ export function evaluatePullRequestWatch(
   const retryingUnknownFailure = checks.some(
     (check) =>
       check.status === "pending" &&
-      workflowAttemptOf(check) === null &&
+      check.runAttempt === undefined &&
       failedBefore.includes(check.name),
   );
   const succeeded = checks.filter((check) => check.status === "success");

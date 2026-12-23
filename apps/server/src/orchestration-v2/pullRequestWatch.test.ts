@@ -1413,6 +1413,60 @@ describe("real PR check results", () => {
     },
   );
 
+  it.each([
+    ["Forgejo check", "https://forgejo.test/o/r/actions/runs/7/jobs/2"],
+    ["GitHub commit status", `${run(7)}/job/2`],
+  ])("preserves retry wakes without an attempt number for a %s", (_, url) => {
+    const retries = [
+      ["failure", "failure", ["checks-finished"]],
+      ["failure", "success", ["checks-passed"]],
+      ["success", "success", []],
+      ["success", "failure", ["checks-finished"]],
+    ] as const;
+    for (const fastWake of [false, true]) {
+      for (const [before, after, expected] of retries) {
+        let current = watch();
+        const read = (status: PullRequestCheck["status"]) => {
+          const snapshot = detail({ checks: [{ ...check("ci", status), url }] });
+          const result = fastWake
+            ? evaluatePullRequestWatchFastWake(
+                current,
+                { ...snapshot, isDraft: false },
+                noRemarks,
+                0,
+              )
+            : evaluatePullRequestWatch(current, snapshot, noRemarks);
+          current = decodeWatch(encodeWatch(result.next));
+          return result.changes.map((change) => change.kind);
+        };
+        assert.deepEqual(read(before), [
+          before === "failure" ? "checks-finished" : "checks-passed",
+        ]);
+        assert.deepEqual(read("pending"), []);
+        assert.deepEqual(read(after), [...expected]);
+        assert.deepEqual(read(after), []);
+      }
+    }
+  });
+
+  it("keeps a known failed attempt quiet while a later job is pending", () => {
+    const original = job("failure", 1, 1, 2);
+    const read = (current: ThreadPullRequestWatch, checks: PullRequestCheck[]) =>
+      evaluatePullRequestWatch(decodeWatch(encodeWatch(current)), detail({ checks }), noRemarks);
+
+    const failed = read(watch(), [original]);
+    assert.equal(failed.changes[0]?.kind, "checks-finished");
+    const running = read(failed.next, [
+      { ...original, status: "pending" },
+      job("pending", 1, 2, 2),
+    ]);
+    assert.deepEqual(running.changes, []);
+    const finished = [original, job("success", 1, 2, 2)];
+    const late = read(running.next, finished);
+    assert.deepEqual(late.changes, []);
+    assert.deepEqual(read(late.next, finished).changes, []);
+  });
+
   it("recovers a stored watch that already counted skipped jobs as passed", () => {
     const stored = decodeWatch({
       ...watch({ headSha: "aaaaaaaaaa" }),
