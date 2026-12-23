@@ -1135,6 +1135,14 @@ export const ServerConfig = Schema.Struct({
   directEndpoints: Schema.optionalKey(ForwardCompatibleArray(ServerDirectEndpoint)),
   observability: ServerObservability,
   settings: ServerSettingsFullWire,
+  deskPmQuestionCards: Schema.optionalKey(
+    Schema.Struct({
+      enabled: Schema.Boolean,
+      deskThreadId: Schema.NullOr(ThreadId),
+      eligiblePmThreadIds: Schema.Array(ThreadId),
+      canAnswer: Schema.Boolean,
+    }),
+  ),
   /** Present when an administrator's policy file manages this environment. */
   managedPolicy: Schema.optionalKey(ManagedPolicySummary),
   updateMirror: Schema.optionalKey(EnvironmentUpdateMirror),

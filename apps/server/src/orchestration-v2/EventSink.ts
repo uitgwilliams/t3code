@@ -314,6 +314,7 @@ export interface EventSinkV2Shape {
     readonly threadId: ThreadId;
     readonly commandType: string;
     readonly sendMessageId?: MessageId;
+    readonly checkBeforeWrite?: Effect.Effect<string | undefined>;
     readonly afterCommit?: (
       events: ReadonlyArray<OrchestrationV2StoredEvent>,
     ) => Effect.Effect<void>;
@@ -1304,6 +1305,10 @@ const layerBase: Layer.Layer<
               cancelledEffectIds: [],
             };
           });
+          if (input.checkBeforeWrite !== undefined) {
+            const refusal = yield* input.checkBeforeWrite;
+            if (refusal !== undefined) return yield* reject(refusal);
+          }
 
           // A cleanup claim commits before unlinking, so the same writer transaction that
           // adds a reference must check for claims even if the file still exists.

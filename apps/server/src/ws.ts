@@ -187,6 +187,7 @@ import * as OperationsService from "./operations/OperationsService.ts";
 import * as OperationsSources from "./operations/OperationsSources.ts";
 import * as DeskRelay from "./desk/DeskRelay.ts";
 import * as DeskFence from "./desk/DeskFence.ts";
+import { DeskPmCardSession, readDeskPmCards } from "./desk/DeskPmCards.ts";
 import * as DeskDispatchPolicy from "./desk/DeskDispatchPolicy.ts";
 import * as FeedbackStore from "./feedback/FeedbackStore.ts";
 import * as GuestShareService from "./guest/GuestShareService.ts";
@@ -2377,6 +2378,7 @@ export const runGitStackedActionStream = (
 
 export const layerServerConfigWsRpc = (options: {
   readonly currentSession: EnvironmentAuth.AuthenticatedSession;
+  readonly directOwnerTransport?: EnvironmentAuth.AuthenticatedInputTransport | undefined;
   readonly settingsClient: ServerSettings.SettingsClient;
   /** Set for a socket from this machine or over Tailscale: its uploads may pass the usual cap. */
   readonly directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"] | undefined;
@@ -2398,6 +2400,7 @@ export const layerServerConfigWsRpc = (options: {
       const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
       const config = yield* ServerConfig.ServerConfig;
       const serverSettings = yield* ServerSettings.ServerSettingsService;
+      const sql = yield* SqlClient.SqlClient;
       const hostEnvironment = yield* HostProcess.Environment;
       const secretResolver = yield* SecretResolver.SecretResolver;
       const projectService = yield* ProjectService.ProjectService;
@@ -2498,6 +2501,10 @@ export const layerServerConfigWsRpc = (options: {
         });
 
         return {
+          deskPmQuestionCards: yield* readDeskPmCards(
+            currentSettings,
+            options.directOwnerTransport === undefined ? undefined : currentSession,
+          ).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie),
           environment:
             directFileAttachments && environment.capabilities.fileAttachments !== undefined
               ? {
@@ -3479,6 +3486,14 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                       )
                   ).pipe(
                     Effect.provideService(HumanMessageEnvironment, humanMessageEnvironmentId),
+                    (command.type === "runtime-request.respond" ||
+                      command.type === "thread.user-input.dismiss") &&
+                      command.deskBinding !== undefined
+                      ? Effect.provideService(
+                          DeskPmCardSession,
+                          options.directOwnerTransport === undefined ? undefined : currentSession,
+                        )
+                      : (effect) => effect,
                     Effect.provideService(AnsweringClient, {
                       sessionId: currentSession.sessionId,
                       sessionMethod: currentSession.method,
@@ -3633,6 +3648,7 @@ export const layerWsRpc = (
       currentSession,
       settingsClient,
       directFileAttachments,
+      directOwnerTransport,
     }),
     layerServerLifecycleAndTelemetryWsRpc(currentSession.sessionId),
     layerAuthAccessWsRpc(currentSession.sessionId),

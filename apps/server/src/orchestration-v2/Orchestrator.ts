@@ -304,6 +304,7 @@ import { planThreadDeletion } from "./ThreadDeletion.ts";
 import { withTerminalTurnUsage } from "./turnTokenUsage.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
+import { checkDeskPmCard, DeskPmAnswerOrigin } from "../desk/DeskPmCards.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 
 const isMessageQuestionAnswer = Schema.is(
@@ -820,8 +821,9 @@ function cardAnswerEvidence(input: {
   readonly sources: UserInputAnswerSources | undefined;
   readonly attachments: UserInputAttachments | undefined;
   readonly digests: ReadonlyMap<string, string> | undefined;
+  readonly viaDesk?: NonNullable<OrchestrationV2RuntimeRequest["answerProvenance"]>["viaDesk"];
 }): UnboundAnswerEvidence {
-  const { context, request, card, answers, sources, attachments, digests } = input;
+  const { context, request, card, answers, sources, attachments, digests, viaDesk } = input;
   if (input.agentOriginated) return unverifiedInput("agent-origin");
   if (context?.status !== "verified")
     return context ?? unverifiedInput("session-provenance-missing");
@@ -867,6 +869,10 @@ function cardAnswerEvidence(input: {
     questions: card.questions,
   });
   const answerSha256 = inputDigest(answers);
+  const deskEvidence =
+    viaDesk === undefined
+      ? {}
+      : { answeredVia: "desk" as const, deskThreadId: viaDesk.deskThreadId };
   return {
     ...context,
     requestId: request.id,
@@ -874,7 +880,8 @@ function cardAnswerEvidence(input: {
     cardVersion,
     answerSha256,
     selections,
-    contentSha256: inputDigest({ cardVersion, answerSha256, selections }),
+    ...deskEvidence,
+    contentSha256: inputDigest({ cardVersion, answerSha256, selections, ...deskEvidence }),
   };
 }
 
@@ -14300,6 +14307,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ...(responder === undefined ? {} : { responder }),
               ...(sources === undefined ? {} : { sources }),
             };
+      const viaDesk =
+        command.deskBinding === undefined || !answeredUserInput
+          ? undefined
+          : yield* DeskPmAnswerOrigin;
       const answerEvidence =
         runtimeRequest.kind === "user_input"
           ? cardAnswerEvidence({
@@ -14317,6 +14328,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               sources,
               attachments: command.attachmentsByQuestionId,
               digests: yield* AcceptedAttachmentDigests,
+              viaDesk,
             })
           : undefined;
       let answerModel: ModelSelection | undefined;
@@ -14424,7 +14436,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...(command.decision === undefined ? {} : { decision: command.decision }),
         ...(command.feedback === undefined ? {} : { feedback: command.feedback }),
         ...(answers === undefined ? {} : { answers }),
-        ...(answerProvenance === undefined ? {} : { answerProvenance }),
+        ...(viaDesk !== undefined
+          ? { answerProvenance: { ...answerProvenance, viaDesk } }
+          : answerProvenance === undefined
+            ? {}
+            : { answerProvenance }),
       };
       const emitEvent = emit(events, command);
       const requestNode = context.node;
@@ -20798,6 +20814,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const cancelledTask = delegatedCancellation?.marker;
     const deskGuard = yield* DeskDispatchCommitGuard;
     const guarded = deskGuard?.commandId === command.commandId ? deskGuard.check : undefined;
+    const checkDeskCard =
+      (command.type === "runtime-request.respond" ||
+        command.type === "thread.user-input.dismiss") &&
+      command.deskBinding !== undefined
+        ? (settings: ServerSettingsValue) =>
+            checkDeskPmCard(command, settings).pipe(
+              Effect.provideService(SqlClient.SqlClient, sql),
+              Effect.provideService(ProjectionStoreV2, projectionStore),
+              Effect.orElseSucceed(() => "Could not verify this PM question in Desk."),
+            )
+        : undefined;
+    const deskAnswerOrigin =
+      checkDeskCard === undefined
+        ? undefined
+        : yield* serverSettings.getSettings.pipe(
+            Effect.flatMap(checkDeskCard),
+            Effect.orElseSucceed(() => "Could not read the Desk question settings."),
+          );
+    if (typeof deskAnswerOrigin === "string") {
+      return yield* new OrchestratorCommandRejectedError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: deskAnswerOrigin,
+      });
+    }
     const guardedReceipt = <A, E>(work: Effect.Effect<A, E>) =>
       guarded === undefined ? work : sql.withTransaction(guarded.pipe(Effect.andThen(work)));
     const afterGuardedCommit = Effect.fn("Orchestrator.afterGuardedCommit")(function* (
@@ -20842,6 +20883,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
 
     if (Option.isSome(existingReceipt)) {
+      if (checkDeskCard !== undefined) {
+        return yield* new OrchestratorCommandRejectedError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "This Desk submission ID has already been used.",
+        });
+      }
       if (
         guarded !== undefined &&
         (existingReceipt.value.commandType !== command.type ||
@@ -20932,6 +20980,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         : undefined,
       pendingRestartStop,
     ).pipe(
+      deskAnswerOrigin === undefined
+        ? (effect) => effect
+        : Effect.provideService(DeskPmAnswerOrigin, deskAnswerOrigin),
       Effect.tap((planned) => refuseAboveRuntimeModeCeiling(command, planned.events)),
       Effect.filterOrFail(
         (planned) =>
@@ -21113,7 +21164,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       } satisfies OrchestratorV2DispatchResult;
     }
     const acceptedAt = plan.events.at(-1)?.occurredAt ?? (yield* DateTime.now);
-    const committed = yield* eventSink
+    const commandSink =
+      checkDeskCard === undefined
+        ? eventSink
+        : {
+            commitCommand: (input: Parameters<typeof eventSink.commitCommand>[0]) =>
+              serverSettings.withSettingsSnapshot((settings) =>
+                eventSink.commitCommand({
+                  ...input,
+                  checkBeforeWrite: checkDeskCard(settings).pipe(
+                    Effect.map((result) => (typeof result === "string" ? result : undefined)),
+                  ),
+                }),
+              ),
+          };
+    const committed = yield* commandSink
       .commitCommand({
         commandId: command.commandId,
         threadId: commandThreadId(command),

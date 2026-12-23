@@ -274,7 +274,7 @@ it.effect("streams the owner's thread events after the share and a snapshot", ()
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("hides authenticated evidence on live runtime requests", () =>
+it.effect("hides authenticated and Desk evidence on live runtime requests", () =>
   Effect.gen(function* () {
     const { orchestrator, guestShares, credential } = yield* shareThread;
     const sink = yield* EventSink.EventSinkV2;
@@ -298,6 +298,7 @@ it.effect("hides authenticated evidence on live runtime requests", () =>
           responseCapability: { type: "message" as const },
           createdAt: now,
           resolvedAt: now,
+          answerProvenance: { viaDesk: { deskThreadId: threadId, cardDigest: "a".repeat(64) } },
           authenticatedEvidence: {
             version: 1 as const,
             threadId,
@@ -327,7 +328,10 @@ it.effect("hides authenticated evidence on live runtime requests", () =>
         : [],
     );
     assert.isNotEmpty(during);
-    for (const request of during) assert.notProperty(request, "authenticatedEvidence");
+    for (const request of during) {
+      assert.notProperty(request, "authenticatedEvidence");
+      assert.notProperty(request, "answerProvenance");
+    }
   }).pipe(Effect.provide(layerTest)),
 );
 
