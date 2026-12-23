@@ -90,6 +90,7 @@ import * as ProviderMaintenanceRunner from "../src/provider/providerMaintenanceR
 import * as PullRequestReviewGuideService from "../src/pullRequest/PullRequestReviewGuideService.ts";
 import * as PullRequestService from "../src/pullRequest/PullRequestService.ts";
 import * as HostResources from "../src/resourceTelemetry/HostResources.ts";
+import * as MonitorsService from "../src/monitors/MonitorsService.ts";
 import * as ResourceTelemetry from "../src/resourceTelemetry/ResourceTelemetry.ts";
 import * as ReviewService from "../src/review/ReviewService.ts";
 import * as ScheduledTasks from "../src/scheduledTasks/ScheduledTaskService.ts";
@@ -212,6 +213,7 @@ export const layerUnusedRpcServices = Layer.mergeAll(
   unusedService(RelayClient.RelayClient),
   unusedService(RepositoryIdentityResolver.RepositoryIdentityResolver),
   unusedService(ResourceTelemetry.ResourceTelemetry),
+  unusedService(MonitorsService.MonitorsService),
   unusedService(ReviewService.ReviewService),
   unusedService(ScheduledTasks.ScheduledTaskService),
   Layer.succeed(Workflows.Workflows, Workflows.disabled),

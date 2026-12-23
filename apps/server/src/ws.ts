@@ -323,6 +323,7 @@ import * as RpcAuthorization from "./auth/RpcAuthorization.ts";
 import * as RpcInstrumentation from "./observability/RpcInstrumentation.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
+import * as MonitorsService from "./monitors/MonitorsService.ts";
 import * as ResourceTelemetry from "./resourceTelemetry/ResourceTelemetry.ts";
 import { RoleRoutingService } from "./roleRouting/RoleRoutingService.ts";
 import { RoleRoutingWriterIdentity } from "./roleRouting/roleRoutingAuthority.ts";
@@ -3937,7 +3938,9 @@ export const layerWsRpc = (
           return yield* mutateProjectWithClone(projectService, projectCloneTracker, mutation);
         });
 
+        const monitors = yield* MonitorsService.MonitorsService;
         const handlers = RemainingWsRpcGroup.of({
+          [WS_METHODS.subscribeMonitors]: monitors.subscribe,
           [WS_METHODS.issuesList]: (input) => issues.list(input),
           [WS_METHODS.issuesSummaries]: (input) => issues.summaries(input),
           [WS_METHODS.issuesDetail]: (input) => issues.detail(input),

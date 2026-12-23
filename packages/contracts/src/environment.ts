@@ -95,6 +95,7 @@ export type ServerSelfUpdateCapability = typeof ServerSelfUpdateCapability.Type;
 
 export const ExecutionEnvironmentCapabilities = Schema.Struct({
   operations: Schema.optionalKey(OperationsCapabilities),
+  monitors: Schema.optionalKey(Schema.Boolean),
   roleRouting: Schema.optionalKey(RoleRoutingCapabilities),
   repositoryIdentity: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   connectionProbe: Schema.optionalKey(Schema.Boolean),
