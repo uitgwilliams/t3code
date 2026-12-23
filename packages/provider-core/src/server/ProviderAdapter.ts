@@ -698,6 +698,8 @@ export interface ProviderAdapterSteerInput {
   readonly providerThread: OrchestrationV2ProviderThread;
   readonly providerTurnId: ProviderTurnId;
   readonly message: ProviderAdapterTurnMessage;
+  /** Wait for a natural prompt boundary and leave foreground tools in place. */
+  readonly passive?: true;
   /** The selection sent with the message when it differs from the running turn's. */
   readonly modelSelection?: ModelSelection;
   /** The thread's MCP app notes; the adapter sends those the agent has not seen yet. */

@@ -4108,6 +4108,65 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("a passive steer leaves Claude's foreground command alone", () =>
+    Effect.gen(function* () {
+      const moves: Array<string> = [];
+      const h = yield* makeClaudeHarness({
+        query: {
+          onBackgroundTasks: (id) =>
+            Effect.sync(() => {
+              moves.push(id);
+              return true;
+            }),
+        },
+      });
+      const turn = yield* h.startTurn("Run a command.");
+      const toolUseId = "foreground-bash";
+      yield* h.claude.emitAndWait(
+        F.assistantToolUse(
+          { id: toolUseId, name: "Bash", input: { command: "run-checks" } },
+          { userMessageUuids: [h.claude.promptUuid(0)] },
+        ),
+      );
+      const messageId = MessageId.make("message:pr-watch:foreground");
+      yield* h.runtime.steerTurn({
+        threadId: turn.threadId,
+        runId: turn.runId,
+        providerThread: turn.providerThread,
+        providerTurnId: h.lastProviderTurn().id,
+        passive: true,
+        message: {
+          messageId,
+          text: "Checks passed.",
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "server",
+        },
+      });
+      assert.equal(h.claude.offers()[1]?.priority, "next");
+      yield* h.claude.emitAndWait(
+        F.taskStarted({
+          taskId: "foreground-bash-task",
+          toolUseId,
+          description: "Run checks",
+          isBackgrounded: false,
+          taskType: "local_bash",
+        }),
+      );
+      yield* TestClock.adjust("5 seconds");
+      assert.deepEqual(moves, []);
+      yield* h.claude.emitAndWait(
+        F.assistantText("Noted.", { userMessageUuids: [h.claude.promptUuid(1)] }),
+      );
+      yield* h.harness.awaitEventOf(
+        "steer.updated",
+        (event) => event.messageId === messageId && event.status === "completed",
+      );
+      assert.isEmpty(h.harness.eventsOf("turn.terminal"));
+      assert.isTrue(h.runtime.providerSession.capabilities.turns.supportsPassiveSteering);
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   // regression: #23948 steers stay pending until command_lifecycle: started and keep the turn open
   it.effect("keeps a steer pending until Claude starts it", () =>
     Effect.gen(function* () {

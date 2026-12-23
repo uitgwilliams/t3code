@@ -1466,6 +1466,57 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 
+  it.effect("Codex offers passive steering without disrupting a foreground command", () =>
+    Effect.gen(function* () {
+      const { harness, thread, controller } = yield* openCodexHarness({
+        scenario: "passive-steer",
+        client: {
+          onTurnStart: ({ threadId, turnId, controller }) =>
+            controller.emitCommand({
+              threadId,
+              turnId,
+              id: "active-command",
+              command: "run-checks",
+              processId: "1234",
+              status: "inProgress",
+            }),
+        },
+      });
+      const turn = yield* thread.startTurn("Run checks.");
+      yield* harness.awaitEventOf(
+        "turn_item.updated",
+        (e) => e.turnItem.type === "command_execution" && e.turnItem.status === "running",
+      );
+      const before = controller.requests().length;
+      yield* harness.session.steerTurn({
+        threadId: thread.threadId,
+        runId: turn.runId,
+        providerThread: thread.currentProviderThread(),
+        providerTurnId: (yield* turn.providerTurnId)!,
+        passive: true,
+        message: {
+          messageId: MessageId.make("message:pr-watch:foreground"),
+          text: "PR checks passed.",
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "server",
+        },
+      });
+      assert.deepEqual(
+        controller
+          .requests()
+          .slice(before)
+          .map((request) => request.method),
+        ["turn/steer"],
+      );
+      assert.equal(
+        harness.turnItems().findLast((item) => item.type === "command_execution")?.status,
+        "running",
+      );
+      assert.isTrue(harness.session.providerSession.capabilities.turns.supportsPassiveSteering);
+    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
   it.effect.each([
     { codex: "records it", recorded: true, rejected: false, end: "completed" as const },
     { codex: "drops it on Stop", recorded: false, rejected: false, end: "interrupted" as const },

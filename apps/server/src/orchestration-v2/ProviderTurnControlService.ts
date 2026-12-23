@@ -19,10 +19,16 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 
+import { derive } from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as EventSink from "./EventSink.ts";
 import { withMessageReferences } from "./NotificationMailbox.ts";
+import {
+  hasPassiveSteerBlockers,
+  isPullRequestWatchWake,
+  pullRequestWatchSteerMustQueue,
+} from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 
@@ -436,12 +442,49 @@ export const layer: Layer.Layer<
             mcpAppModelContext,
             input.threadId,
           );
+          const passive = isPullRequestWatchWake(storedMessage);
+          if (passive) {
+            const item = yield* projections.getTurnItem({
+              threadId: input.threadId,
+              itemId: derive.userTurnItem({ messageId: storedMessage.id }),
+            });
+            if (item?.type !== "notification" || item.status !== "pending" || item.runId !== run.id)
+              return;
+            const state = yield* projections.getThreadRecords(
+              input.threadId,
+              ["runtimeRequests", "turnItems"],
+              {
+                turnItemTypes: ["secret_request"],
+                turnItemStatuses: ["waiting"],
+                runtimeRequestStatuses: ["pending"],
+              },
+            );
+            if (
+              loaded.session.value.providerSession.capabilities.turns.supportsPassiveSteering !==
+                true ||
+              hasPassiveSteerBlockers(state) ||
+              pullRequestWatchSteerMustQueue(
+                { thread: state.thread, messages: [storedMessage] },
+                storedMessage,
+              ) ||
+              (yield* projections.hasRunInterruptRequest(input.threadId, run.id))
+            ) {
+              return yield* new ProviderTurnControlError({
+                threadId: input.threadId,
+                operation: "steer",
+                providerTurnId: input.providerTurnId,
+                steerDeclined: true,
+                cause: "The PR wake must wait for its own turn.",
+              });
+            }
+          }
           yield* loaded.session.value
             .steerTurn({
               threadId: input.threadId,
               runId: run.id,
               providerThread: loaded.providerThread,
               providerTurnId: loaded.providerTurn.id,
+              ...(passive ? { passive: true as const } : {}),
               ...(input.modelSelection === undefined
                 ? {}
                 : { modelSelection: input.modelSelection }),

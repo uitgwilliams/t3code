@@ -1458,7 +1458,12 @@ function nextQueuedRun(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
 ): OrchestrationV2Run | undefined {
   return queuedRunsInDeliveryOrder(projection).find(
-    (run) => run.queueHeld !== true && !pullRequestWatchWakeAwaitsRead(projection, run),
+    (run) =>
+      run.queueHeld !== true &&
+      !pullRequestWatchWakeAwaitsRead(
+        projection,
+        projection.messages.find((message) => message.id === run.userMessageId),
+      ),
   );
 }
 
@@ -1577,6 +1582,21 @@ function monitorPullRequestStamps(
   return [source.pullRequest, ...(source.otherPullRequests ?? [])];
 }
 
+export function isPullRequestWatchWake(
+  message: Pick<
+    OrchestrationV2ConversationMessage,
+    "id" | "createdBy" | "creationSource" | "notification"
+  >,
+): boolean {
+  return (
+    message.id.startsWith("message:pr-watch:") &&
+    message.createdBy === "agent" &&
+    message.creationSource === "server" &&
+    message.notification?.source.kind === "monitor" &&
+    message.notification.source.pullRequest !== undefined
+  );
+}
+
 function pullRequestWatchOwnerForStamp(
   links: ReadonlyArray<ThreadPullRequestLink>,
   stamp: MonitorPullRequestStamp,
@@ -1595,6 +1615,7 @@ function pullRequestWatchOwnerForStamp(
 function isStalePullRequestWatchStamp(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
   stamp: MonitorPullRequestStamp,
+  retryAfterStop = false,
 ): boolean {
   const link = threadPullRequestsOf(projection.thread).find(
     (candidate) =>
@@ -1616,8 +1637,12 @@ function isStalePullRequestWatchStamp(
           threadPullRequestKeysEqual(ending, stamp),
       ),
     );
+    const stoppedWatch =
+      retryAfterStop &&
+      link.endedWatch?.stoppedAt !== undefined &&
+      (stamp.headSha === null || link.endedWatch.headSha === stamp.headSha);
     return (
-      !endedWithNotice ||
+      (!endedWithNotice && !stoppedWatch) ||
       link.endedWatch?.startedAt !== stamp.watchStartedAt ||
       pullRequestSnapshotEndsWatch(link.snapshot, stamp.watchStartedAt)
     );
@@ -1636,12 +1661,12 @@ function isStalePullRequestWatchStamp(
  */
 function pullRequestWatchWakeAwaitsRead(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
-  run: OrchestrationV2Run,
+  message: OrchestrationV2ConversationMessage | undefined,
 ): boolean {
   // Sections already stale are dropped when the wake starts, so only the others decide.
-  const stamps = monitorPullRequestStamps(
-    projection.messages.find((message) => message.id === run.userMessageId)?.notification?.source,
-  ).filter((stamp) => !isStalePullRequestWatchStamp(projection, stamp));
+  const stamps = monitorPullRequestStamps(message?.notification?.source).filter(
+    (stamp) => !isStalePullRequestWatchStamp(projection, stamp),
+  );
   return (
     stamps.length > 0 &&
     stamps.every(
@@ -1663,12 +1688,14 @@ function pullRequestWatchWakeAwaitsRead(
 function isStalePullRequestWatchWake(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
   run: OrchestrationV2Run,
+  retryAfterStop: boolean,
 ): boolean {
   const stamps = monitorPullRequestStamps(
     projection.messages.find((message) => message.id === run.userMessageId)?.notification?.source,
   );
   return (
-    stamps.length > 0 && stamps.every((stamp) => isStalePullRequestWatchStamp(projection, stamp))
+    stamps.length > 0 &&
+    stamps.every((stamp) => isStalePullRequestWatchStamp(projection, stamp, retryAfterStop))
   );
 }
 
@@ -1679,11 +1706,14 @@ function isStalePullRequestWatchWake(
 function currentPullRequestWatchWake(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
   run: OrchestrationV2Run,
+  retryAfterStop: boolean,
 ): OrchestrationV2ConversationMessage | undefined {
   const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
   const stamps = monitorPullRequestStamps(message?.notification?.source);
   if (message === undefined || stamps.length < 2) return undefined;
-  const current = stamps.filter((stamp) => !isStalePullRequestWatchStamp(projection, stamp));
+  const current = stamps.filter(
+    (stamp) => !isStalePullRequestWatchStamp(projection, stamp, retryAfterStop),
+  );
   const [first, ...rest] = current;
   if (first === undefined || rest.length === stamps.length - 1) return undefined;
   const sections = current.flatMap(({ section }) => (section === undefined ? [] : [section]));
@@ -1706,6 +1736,29 @@ function currentPullRequestWatchWake(
       },
     },
   };
+}
+
+export function pullRequestWatchSteerMustQueue(
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
+  message: OrchestrationV2ConversationMessage,
+): boolean {
+  return (
+    pullRequestWatchWakeAwaitsRead(projection, message) ||
+    monitorPullRequestStamps(message.notification?.source).some((stamp) =>
+      isStalePullRequestWatchStamp(projection, stamp),
+    )
+  );
+}
+
+export function hasPassiveSteerBlockers(
+  projection: Pick<OrchestrationV2ThreadProjection, "runtimeRequests" | "turnItems">,
+): boolean {
+  return (
+    projection.runtimeRequests.some((request) => request.status === "pending") ||
+    projection.turnItems.some(
+      (item) => item.type === "secret_request" && item.secretStatus === "pending",
+    )
+  );
 }
 
 function withoutSection({ section: _, ...stamp }: MonitorPullRequestStamp) {
@@ -3253,7 +3306,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             );
       while (
         storedQueuedRun !== undefined &&
-        isStalePullRequestWatchWake(projection, storedQueuedRun)
+        isStalePullRequestWatchWake(
+          projection,
+          storedQueuedRun,
+          storedQueuedRun.requeuedPullRequestWake === true,
+        )
       ) {
         yield* writeSystemEvents(
           queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
@@ -3270,7 +3327,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const currentWake =
         storedQueuedRun === undefined
           ? undefined
-          : currentPullRequestWatchWake(projection, storedQueuedRun);
+          : currentPullRequestWatchWake(
+              projection,
+              storedQueuedRun,
+              storedQueuedRun.requeuedPullRequestWake === true,
+            );
       if (storedQueuedRun !== undefined && currentWake !== undefined) {
         const now = yield* DateTime.now;
         yield* writeSystemEvents([
@@ -3281,7 +3342,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(storedQueuedRun.rootNodeId === null ? {} : { nodeId: storedQueuedRun.rootNodeId }),
             providerInstanceId: storedQueuedRun.providerInstanceId,
             occurredAt: now,
-            payload: { ...currentWake, updatedAt: now },
+            payload: currentWake,
           },
         ]);
         const runId = storedQueuedRun.id;
@@ -3346,7 +3407,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failureClass !== "validation_error" &&
         failedRun?.providerInstanceId === queuedRun.providerInstanceId;
       if (worktreeMissing || instanceDisabled || providerFailed) {
-        // A buffered wake prompts nothing: it replays output the CLI already produced.
+        // Preserve an unread steer even if the turn that was supposed to receive it failed.
         const wakes =
           worktreeMissing || instanceDisabled
             ? []
@@ -3357,7 +3418,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 return (
                   run.queueHeld !== true &&
                   message !== undefined &&
-                  isBufferedProviderNotification(message)
+                  (isBufferedProviderNotification(message) || run.requeuedPullRequestWake === true)
                 );
               });
         const now = yield* DateTime.now;
@@ -4503,27 +4564,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     runIds?: ReadonlyArray<RunId>,
   ) {
     const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
-      turnItemTypes: ["user_message"],
-      turnItemStatuses: ["pending"],
+      turnItemTypes: ["user_message", "notification"],
+      turnItemStatuses: ["pending", "cancelled"],
+      unreadSteersOnly: true,
       ...(runIds === undefined ? {} : { turnItemRunIds: runIds }),
     });
-    const unread = turnItems.filter(isUnreadSteer);
+    const unread = turnItems.flatMap((item) => {
+      const messageId =
+        item.type === "user_message"
+          ? item.messageId
+          : item.type === "notification"
+            ? item.steerMessageId
+            : undefined;
+      return messageId === undefined ? [] : [{ item, messageId }];
+    });
     if (unread.length === 0) return;
-    const messageIds = unread.flatMap((item) =>
-      item.type === "user_message" ? [item.messageId] : [],
-    );
+    const messageIds = unread.map(({ messageId }) => messageId);
     const projection = yield* projectionStore.getThreadRecords(threadId, ["runs", "messages"], {
       messageIds,
     });
     const firstSteers = yield* effectOutbox.firstSteers(threadId, messageIds);
     const placed = [];
-    for (const item of unread) {
+    for (const { item, messageId } of unread) {
       const run = projection.runs.find((candidate) => candidate.id === item.runId);
       const message = projection.messages.find(
-        (candidate) =>
-          item.type === "user_message" &&
-          candidate.id === item.messageId &&
-          candidate.runId === item.runId,
+        (candidate) => candidate.id === messageId && candidate.runId === item.runId,
       );
       if (
         run === undefined ||
@@ -4534,7 +4599,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         continue;
       }
       // Stop drops a steer it reached; say so, as the adapter does for steers it still held.
-      if (yield* projectionStore.hasRunInterruptRequest(threadId, run.id)) {
+      if (
+        item.type === "user_message" &&
+        (yield* projectionStore.hasRunInterruptRequest(threadId, run.id))
+      ) {
         const now = yield* DateTime.now;
         yield* writeSystemEvents([
           {
@@ -4607,7 +4675,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         messageId: message.id,
         steerFollowUpOfRunId: run.id,
         steerFollowUpAfterRunOrdinal: afterRunOrdinal,
-        ...(message.followsThreadSelection === true
+        ...(message.followsThreadSelection === true || isPullRequestWatchWake(message)
           ? {}
           : { modelSelection: steer?.modelSelection ?? run.modelSelection }),
         ...(message.preserveThreadModelSelection === true
@@ -8207,6 +8275,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           occurredAt: now,
           payload: message,
         });
+        const notification = notificationTurnItem(
+          turnItem,
+          message,
+          yield* notificationTasks(input.command.threadId, message, input.projection.subagents),
+        );
         yield* emitEvent({
           type: "turn-item.updated",
           threadId: input.command.threadId,
@@ -8214,11 +8287,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           nodeId: messageInput.nodeId,
           providerInstanceId: messageInput.providerInstanceId,
           occurredAt: now,
-          payload: notificationTurnItem(
-            turnItem,
-            message,
-            yield* notificationTasks(input.command.threadId, message, input.projection.subagents),
-          ),
+          payload:
+            notification.type === "notification" && isPullRequestWatchWake(message)
+              ? {
+                  ...notification,
+                  steerMessageId: message.id,
+                  status: "pending",
+                  completedAt: null,
+                }
+              : notification,
         });
       },
     );
@@ -8937,8 +9014,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           }
         : undefined,
     );
+    const prWake = isPullRequestWatchWake({ ...command, id: command.messageId });
+    const retriedPrWake = prWake && command.steerFollowUpOfRunId !== undefined;
     if (command.steerFollowUpOfRunId !== undefined) {
       const source = projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
+      const item = retriedPrWake
+        ? yield* mapDispatchError(command)(
+            projectionStore.getTurnItem({
+              threadId: command.threadId,
+              itemId: idAllocator.derive.userTurnItem({ messageId: command.messageId }),
+            }),
+          )
+        : undefined;
+      const stopping =
+        source !== undefined && (yield* stopReachedRun(command, command.threadId, source.id));
       if (
         source === undefined ||
         command.dispatchMode.type !== "queue_after_active" ||
@@ -8947,7 +9036,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ) ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
-        (yield* stopReachedRun(command, command.threadId, source.id))
+        (retriedPrWake
+          ? item?.type !== "notification" ||
+            item.steerMessageId !== command.messageId ||
+            item.runId !== source.id ||
+            (item.status !== "pending" && item.status !== "cancelled") ||
+            (stopping && isActiveRun(source))
+          : stopping)
       ) {
         yield* emit(
           events,
@@ -8959,6 +9054,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           payload: projection.thread,
         });
         return;
+      }
+      if (item?.type === "notification") {
+        const { steerMessageId: _, ...retired } = item;
+        const now = yield* DateTime.now;
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "turn-item.updated",
+          threadId: command.threadId,
+          runId: source.id,
+          ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+          providerInstanceId: source.providerInstanceId,
+          occurredAt: now,
+          payload: { ...retired, status: "cancelled", completedAt: now, updatedAt: now },
+        });
       }
     }
     if (yield* isStaleQuestionWake(projection, command.messageId, command.notification)) {
@@ -9605,14 +9716,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         dispatchMode = { type: "queue_after_active" };
       }
     }
-    // Deliver background results to a running goal under the thread lock so it
-    // can act on them before it ends. Never interrupt or restart a turn for one.
+    // Background results can join a running turn without interrupting it.
     const noticeKind = command.notification?.source.kind;
-    const goalNotice =
-      command.creationSource === "server" &&
-      (noticeKind === "command" ||
-        (command.notification?.source.kind === "monitor" &&
-          command.notification.source.pullRequest !== undefined));
+    const goalNotice = command.creationSource === "server" && noticeKind === "command";
     if (
       !freshContext &&
       // A steer follow-up was declined by the active turn; steering it again loses it.
@@ -9624,7 +9730,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             (id) =>
               projection.subagents.find((task) => task.id === id)?.completionWake === "always",
           )
-        : noticeKind === "delegated_task" || goalNotice)
+        : noticeKind === "delegated_task" || goalNotice || prWake)
     ) {
       const active = projection.runs.find((run) => run.status === "running");
       const providerThread = projection.providerThreads.find(
@@ -9641,6 +9747,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         activeTurn !== undefined &&
         providerThread?.providerSessionId != null &&
         (!goalNotice || providerThread.goal?.status === "active") &&
+        (!prWake || !hasPassiveSteerBlockers(projection)) &&
         (activeMessage === undefined || !isNativeMaintenanceCommand(activeMessage))
       ) {
         const session = yield* providerSessions
@@ -9650,6 +9757,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           Option.isSome(session) &&
           session.value.providerSession.capabilities.turns.supportsActiveSteering &&
           session.value.providerSession.capabilities.turns.activeSteeringInterruptsTools !== true &&
+          (!prWake ||
+            session.value.providerSession.capabilities.turns.supportsPassiveSteering === true) &&
           !(yield* stopReachedRun(command, command.threadId, active.id))
         ) {
           dispatchMode = { type: "steer_active", targetRunId: active.id };
@@ -10051,13 +10160,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         status: "queued",
         ...(command.explicitQueue === true ? { explicitQueue: true as const } : {}),
         ...(steerWhenReadyRunId === undefined ? {} : { steerWhenReadyRunId }),
-        // A restart cancels its run; nobody knows whether the provider read the steer, so a person decides.
+        ...(retriedPrWake ? { requeuedPullRequestWake: true as const } : {}),
+        // A restart cancels its run; only automatic PR wakes retry without a person's decision.
         ...(worktreeMissingRun !== undefined ||
-        steerFollowUpSource?.status === "cancelled" ||
+        (!retriedPrWake && steerFollowUpSource?.status === "cancelled") ||
         // With nothing else queued, only this hold shows a restart that a Stop was in progress.
         answerStopped ||
         (heldRunsToRelease.length === 0 &&
           queueIsHeld &&
+          !retriedPrWake &&
           !wakeSkipsHold &&
           !answerSkipsHold &&
           queuedRunStop?.skipsHeldQueue !== true)
@@ -16400,7 +16511,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
         continue;
       }
-      if (run.queueHeld === true) continue;
+      if (run.queueHeld === true || run.requeuedPullRequestWake === true) continue;
       yield* emitEvent({
         type: "run.updated",
         threadId: thread.id,
