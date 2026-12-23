@@ -2072,13 +2072,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd: string,
     gitArgs: readonly string[],
     options: ExecuteGitOptions = {},
+    beforeRead: Effect.Effect<void, GitCommandError> = Effect.void,
   ) {
     const args = [...gitArgs, "worktree", "list", "--porcelain"];
+    yield* beforeRead;
     const result = yield* executeGit(operation, cwd, [...args, "-z"], {
       ...options,
       allowNonZeroExit: true,
     });
     if (result.exitCode === 0) return result;
+    yield* beforeRead;
     const lineResult = yield* executeGit(operation, cwd, args, options);
     return { ...lineResult, stdout: lineResult.stdout.replaceAll("\n", "\0") };
   });
@@ -2891,18 +2894,25 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const resolveGitCommonDirOutput = Effect.fn("resolveGitCommonDirOutput")(function* (
     cwd: string,
     commonDirOutput: string,
+    beforeRead: Effect.Effect<void, GitCommandError> = Effect.void,
   ) {
     // Git reports relative paths from the physical cwd, which can differ from a symlink.
+    yield* beforeRead;
     const physicalCwd = yield* fileSystem.realPath(cwd).pipe(Effect.orElseSucceed(() => cwd));
     const resolvedGitCommonDir = path.isAbsolute(commonDirOutput)
       ? path.normalize(commonDirOutput)
       : path.resolve(physicalCwd, commonDirOutput);
+    yield* beforeRead;
     return yield* fileSystem
       .realPath(resolvedGitCommonDir)
       .pipe(Effect.orElseSucceed(() => resolvedGitCommonDir));
   });
 
-  const readGitCommonDir = Effect.fn("readGitCommonDir")(function* (cwd: string) {
+  const readGitCommonDir = Effect.fn("readGitCommonDir")(function* (
+    cwd: string,
+    beforeRead: Effect.Effect<void, GitCommandError> = Effect.void,
+  ) {
+    yield* beforeRead;
     const commonDirResult = yield* executeGitWithStableDiagnostics(
       "GitVcsDriver.resolveRepositoryPaths.commonDir",
       cwd,
@@ -2929,7 +2939,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       });
     }
 
-    return yield* resolveGitCommonDirOutput(cwd, commonDirResult.stdout.replace(/\n$/, ""));
+    return yield* resolveGitCommonDirOutput(
+      cwd,
+      commonDirResult.stdout.replace(/\n$/, ""),
+      beforeRead,
+    );
   });
 
   const normalizeWorktreeRootOutput = (cwd: string, output: string) =>
@@ -11154,12 +11168,28 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const listWorktreePaths: GitVcsDriver.GitVcsDriver["Service"]["listWorktreePaths"] = Effect.fn(
     "GitVcsDriver.listWorktreePaths",
-  )(function* (cwd) {
+  )(function* (cwd, canRead) {
+    const stopped =
+      canRead === undefined
+        ? null
+        : new GitCommandError({
+            operation: "GitVcsDriver.listWorktreePaths",
+            command: "git worktree list",
+            cwd,
+            detail: "Worktree discovery stopped before reading.",
+          });
+    const beforeRead =
+      canRead === undefined
+        ? Effect.void
+        : Effect.flatMap(canRead, (allowed) => (allowed ? Effect.void : Effect.fail(stopped!)));
+    const read = <A, E>(effect: Effect.Effect<A, E>) =>
+      canRead === undefined ? effect : Effect.andThen(beforeRead, effect);
     const { stdout, stdoutTruncated } = yield* executeWorktreeList(
       "GitVcsDriver.listWorktreePaths",
       cwd,
       [],
       { maxOutputBytes: REF_SNAPSHOT_MAX_OUTPUT_BYTES, appendTruncationMarker: true },
+      beforeRead,
     );
     if (stdoutTruncated) return [];
     const candidates = stdout.split("\0\0").flatMap((record, index) => {
@@ -11178,7 +11208,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         : [];
     });
     if (candidates.length === 0) return [];
-    const commonDir = yield* readGitCommonDir(cwd);
+    const commonDir = yield* readGitCommonDir(cwd, beforeRead);
     if (commonDir === null) return [];
 
     const valid = yield* Effect.filter(
@@ -11187,14 +11217,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         Effect.gen(function* () {
           // Locked registrations can outlive their checkouts, and Git can list a separate metadata
           // directory as the main worktree. Probe the current directory before granting access.
-          const physical = yield* fileSystem.realPath(worktree);
+          const physical = yield* read(fileSystem.realPath(worktree));
           const prefix = "false\ntrue\n";
           const readPaths = (...args: string[]) =>
-            executeGit(
-              "GitVcsDriver.validateWorktreePath",
-              physical,
-              ["rev-parse", "--is-inside-git-dir", "--is-inside-work-tree", ...args],
-              { timeoutMs: 5_000 },
+            read(
+              executeGit(
+                "GitVcsDriver.validateWorktreePath",
+                physical,
+                ["rev-parse", "--is-inside-git-dir", "--is-inside-work-tree", ...args],
+                { timeoutMs: 5_000 },
+              ),
             ).pipe(
               Effect.map(({ stdout, stdoutTruncated }) =>
                 !stdoutTruncated && stdout.startsWith(prefix) && stdout.endsWith("\n")
@@ -11223,23 +11255,31 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           ) {
             return false;
           }
-          const physicalRoot = yield* fileSystem.realPath(root);
+          const physicalRoot = yield* read(fileSystem.realPath(root));
           if (path.relative(physicalRoot, physical) !== "") return false;
-          const candidateCommonDir = yield* resolveGitCommonDirOutput(physical, commonDirOutput);
+          const candidateCommonDir = yield* resolveGitCommonDirOutput(
+            physical,
+            commonDirOutput,
+            beforeRead,
+          );
           if (path.relative(commonDir, candidateCommonDir) !== "") return false;
-          const adminDir = yield* fileSystem.realPath(gitDirPath);
+          const adminDir = yield* read(fileSystem.realPath(gitDirPath));
           if (main) return path.relative(commonDir, adminDir) === "";
           // Git lists the main entry first. A linked entry must point back from its own admin dir.
           if (path.relative(path.join(commonDir, "worktrees"), path.dirname(adminDir)) !== "") {
             return false;
           }
-          const gitFile = yield* fileSystem.readFileString(path.join(adminDir, "gitdir"));
+          const gitFile = yield* read(fileSystem.readFileString(path.join(adminDir, "gitdir")));
           const registered = path.resolve(adminDir, gitFile.replace(/\r?\n$/, ""));
           if (path.basename(registered) !== ".git") return false;
-          const registeredRoot = yield* fileSystem.realPath(path.dirname(registered));
+          const registeredRoot = yield* read(fileSystem.realPath(path.dirname(registered)));
           return path.relative(registeredRoot, physical) === "";
-        }).pipe(Effect.orElseSucceed(() => false)),
-      { concurrency: 8 },
+        }).pipe(
+          Effect.catch((error) =>
+            error === stopped && stopped !== null ? Effect.fail(stopped) : Effect.succeed(false),
+          ),
+        ),
+      { concurrency: canRead === undefined ? 8 : 1 },
     );
     return valid.map(({ worktree }) => worktree);
   });
