@@ -19143,10 +19143,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           )
             return;
           const run = latestRestartContinuation(runs, source);
-          // An action proves its source had started. A queued continuation cancelled before
-          // execution cannot take over its result, and an explicit Stop cancels the whole chain.
+          // Only the source must have started. A continuation can fail or be cancelled
+          // before its provider turn starts. An explicit Stop still suppresses the whole chain.
           if (
-            run.startedAt === null ||
             delegatedTaskTerminalStatus(run.status) === null ||
             (yield* awaitsCheckpointCapture(run)) ||
             (run.id !== settledContinuationOf && (yield* awaitsRestartContinuation(run))) ||

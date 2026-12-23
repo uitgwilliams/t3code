@@ -1,14 +1,17 @@
 import { assert, it } from "@effect/vitest";
 import {
   CommandId,
+  EventId,
   MessageId,
   type OrchestrationV2InternalCommand,
   type OrchestrationV2ServerCommand,
   type ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Queue from "effect/Queue";
 import { AgentUnwatchRun, agentUnwatchItemPrefix } from "./delegatedTaskWatch.ts";
-import { Provider, Story, Thread } from "../../testkit/story/Story.ts";
+import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
+import { Provider, type Steps, Story, Thread } from "../../testkit/story/Story.ts";
 import {
   type CommandBuilder,
   type CommandContext,
@@ -101,8 +104,15 @@ const autoSettle: CommandBuilder = {
   }) as unknown as Extract<CommandBuilder, { readonly peerId?: undefined }>["build"],
 };
 
-const firstHead = () => [
-  Story.runningTurn(parent, "Check the pull request"),
+const firstHead = (scriptOpen = false) => [
+  ...(scriptOpen
+    ? [
+        Story.when(Thread.create(parent), Thread.send(parent, "Check the pull request")),
+        Story.call(Provider.openSession, { threadId: parent }),
+        Story.succeed(Provider.openSession),
+        Story.turnStarts(parent, "Check the pull request"),
+      ]
+    : [Story.runningTurn(parent, "Check the pull request")]),
   Story.when(Thread.delegate(parent, "Check CI", { as: child, completionWake: "always" })),
   Story.turnStarts(child),
   Story.emit(Provider.turnCompleted(parent)),
@@ -281,6 +291,12 @@ const secondHead = () => [
   Story.when(read(child, "second head", false)),
   Story.turnStarts(child, "second head passed"),
 ];
+const twoMoreStartups = () => [
+  Story.advance("1 second"),
+  restart(),
+  Story.advance("1 second"),
+  restart(),
+];
 const noFollowup = () => [
   Story.runs(parent, ["completed", "completed"]),
   Story.projection(parent, ({ contextTransfers }) =>
@@ -290,10 +306,18 @@ const noFollowup = () => [
     ),
   ),
 ];
+// A queued continuation can leave a child start parked while we answer its parent.
+const parentTurn = Story.tag("parent", Provider.startTurn);
 const oneFollowup = (report: RegExp) => [
-  Story.turnStarts(parent, report),
+  Story.call(parentTurn, { threadId: parent, text: report }),
+  Story.succeed(parentTurn),
+  Story.emit(Provider.turnRunning(parent)),
   Story.emit(Provider.turnCompleted(parent)),
-  Story.reconcile(),
+  ...twoMoreStartups(),
+  Story.projection(child, ({ runs, contextTransfers }) => {
+    const report = contextTransfers.findLast((transfer) => transfer.type === "subagent_result");
+    assert.equal(report?.sourcePoint.runId, runs.at(-1)?.id);
+  }),
   Story.runs(parent, ["completed", "completed", "completed"]),
   Story.projection(parent, ({ contextTransfers }) =>
     assert.lengthOf(
@@ -396,7 +420,7 @@ it.effect("cancelling an unstarted watch wake produces no result", () =>
     Story.when(read(child, "second head", false)),
     Story.runs(child, ["completed", "completed", "completed", "running", "queued"]),
     Story.when(Thread.cancelQueued(child)),
-    restart(),
+    ...twoMoreStartups(),
     ...noFollowup(),
   ),
 );
@@ -411,7 +435,7 @@ it.effect("rolling back the action produces no result", () =>
     Story.call(Provider.rollbackThread, { threadId: child }),
     Story.succeed(Provider.rollbackThread),
     Story.runs(child, ["completed", "completed", "completed", "rolled_back"]),
-    Story.reconcile(),
+    ...twoMoreStartups(),
     ...noFollowup(),
   ),
 );
@@ -446,4 +470,174 @@ it.effect.each([true, false])(
         : []),
       ...oneFollowup(resume ? /Explicit follow-up finished/ : /ended with status cancelled/),
     ),
+);
+
+const followupSource = (kind: "explicit" | "unwatch") =>
+  kind === "explicit"
+    ? [Story.when(Thread.send(child, "Review notes")), Story.turnStarts(child, "Review notes")]
+    : [...secondHead(), Story.when(watch(child, false))];
+
+const beforeStart = (kind: "explicit" | "unwatch", ...steps: Steps[]) => {
+  // Story restarts the workers but keeps the in-memory provider. Close its stream
+  // after recovery reads the live run so the continuation must open a new session.
+  let closeSession = Effect.void;
+  const story = Story.make({
+    wrapProjectionStore: (store) => ({
+      ...store,
+      getRuntimeRecoveryProjection: (id) =>
+        store.getRuntimeRecoveryProjection(id).pipe(Effect.tap(() => closeSession)),
+    }),
+    name: "restart-before-provider-turn",
+    continueThreadsAfterServerUpdate: true,
+    providers: { codex: { scriptOpenSession: true } },
+  });
+
+  return story(
+    ...firstHead(true),
+    ...followupSource(kind),
+    Story.emit({
+      _tag: "ProviderEventBuilder",
+      label: "end provider session on restart",
+      threadId: child,
+      build: (turn) => {
+        closeSession = Queue.end(turn.session).pipe(Effect.asVoid);
+        return Effect.succeed({ events: [] });
+      },
+    }),
+    Story.advance("1 second"),
+    restart(),
+    Story.call(Provider.interruptTurn, { threadId: child }),
+    Story.succeed(Provider.interruptTurn),
+    Story.call(Provider.openSession, { threadId: child }),
+    Story.projection(child, ({ runs }) => {
+      assert.equal(runs.at(-1)?.status, "starting");
+      assert.isNull(runs.at(-1)?.startedAt);
+    }),
+    ...noFollowup(),
+    ...steps,
+  );
+};
+
+it.effect.each(["explicit", "unwatch"] as const)(
+  "%s reports cancellation at the restart limit before the provider turn starts",
+  (kind) =>
+    beforeStart(
+      kind,
+      ...Array.from({ length: 2 }, () => [
+        Story.advance("1 second"),
+        restart(),
+        Story.call(Provider.openSession, { threadId: child }),
+        ...noFollowup(),
+      ]),
+      Story.advance("1 second"),
+      restart(),
+      Story.projection(child, ({ runs }) => {
+        assert.equal(runs.at(-1)?.status, "cancelled");
+        assert.isNull(runs.at(-1)?.startedAt);
+      }),
+      Story.call(Provider.openSession, { threadId: parent }),
+      Story.succeed(Provider.openSession),
+      ...oneFollowup(/ended with status cancelled/),
+    ),
+);
+
+it.effect.each(["explicit", "unwatch"] as const)(
+  "%s reports failure after session open retries run out",
+  (kind) =>
+    beforeStart(
+      kind,
+      // Three continuation attempts, each with five attempts to open the session.
+      ...Array.from({ length: 15 }, (_, attempt) => [
+        ...(attempt === 0
+          ? []
+          : [
+              Story.advance("10 minutes"),
+              Story.call(Provider.openSession, { threadId: child }),
+              ...noFollowup(),
+            ]),
+        Story.fail(Provider.openSession, Provider.openSessionError("provider unavailable")),
+        ...(attempt === 4 || attempt === 9
+          ? [
+              Story.projection(child, ({ runs }) => assert.equal(runs.at(-1)?.status, "failed")),
+              ...twoMoreStartups(),
+              ...noFollowup(),
+            ]
+          : []),
+      ]),
+      Story.advance("10 minutes"),
+      Story.projection(child, ({ runs }) => {
+        assert.equal(runs.at(-1)?.status, "failed");
+        assert.isNull(runs.at(-1)?.startedAt);
+      }),
+      Story.call(Provider.openSession, { threadId: parent }),
+      Story.succeed(Provider.openSession),
+      ...oneFollowup(/Failed to open codex provider session/),
+    ),
+);
+
+it.effect("Stop while the restart continuation is starting suppresses the follow-up", () =>
+  beforeStart(
+    "unwatch",
+    Story.when(Thread.stop(child)),
+    ...noFollowup(),
+    ...twoMoreStartups(),
+    ...noFollowup(),
+  ),
+);
+
+it.effect.each(["Stop", "explicit", "unwatch"] as const)(
+  "%s with a queued restart continuation",
+  (kind) => {
+    let projections: ProjectionStoreV2Shape;
+    const queued = Story.make({
+      name: "queued-restart",
+      continueThreadsAfterServerUpdate: true,
+      wrapProjectionStore: (store) => {
+        projections = store;
+        return store;
+      },
+    });
+    return queued(
+      ...firstHead(),
+      ...followupSource(kind === "explicit" ? "explicit" : "unwatch"),
+      restart(),
+      Story.call(Provider.startTurn, { threadId: child }),
+      // The restart dispatcher normally starts immediately. Stage the queued state
+      // before the provider accepts the turn, then use the real queue commands.
+      Story.emit({
+        _tag: "ProviderEventBuilder",
+        label: "stage the continuation in the queue",
+        threadId: child,
+        build: Effect.fn("Story.queueContinuation")(function* (turn, ctx) {
+          const { runs } = yield* projectionOf(ctx.orchestrator, turn.threadId);
+          const run = runs.at(-1)!;
+          assert.isDefined(run.restartContinuationOfRunId);
+          yield* projections
+            .apply({
+              id: EventId.make("event:queued-continuation"),
+              type: "run.updated",
+              threadId: turn.threadId,
+              runId: run.id,
+              occurredAt: run.requestedAt,
+              payload: { ...run, status: "queued", startedAt: null, queuePosition: 1 },
+            })
+            .pipe(Effect.orDie);
+          return { events: [] };
+        }),
+      }),
+      Story.runs(child, ["completed", "completed", "completed", "cancelled", "queued"]),
+      ...noFollowup(),
+      Story.when(kind === "Stop" ? Thread.stop(child) : Thread.cancelQueued(child)),
+      ...(kind === "Stop"
+        ? [
+            Story.runs(child, ["completed", "completed", "completed", "cancelled", "queued:held"]),
+            ...twoMoreStartups(),
+            ...noFollowup(),
+          ]
+        : [
+            Story.runs(child, ["completed", "completed", "completed", "cancelled", "cancelled"]),
+            ...oneFollowup(/ended with status cancelled/),
+          ]),
+    );
+  },
 );
