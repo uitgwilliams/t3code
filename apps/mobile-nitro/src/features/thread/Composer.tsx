@@ -180,6 +180,7 @@ import {
 } from "./composerLocalCommands.ts";
 import { ComposerFeedback } from "./ComposerFeedback.tsx";
 import { ComposerUsageLimits } from "./ComposerUsageLimits.tsx";
+import { deskPmStackLayout } from "./deskPmQuestions.logic.ts";
 import { useDictation } from "./dictation.ts";
 import { globalVoiceSession } from "../voice/voiceSession.ts";
 import {
@@ -586,6 +587,8 @@ export const Composer = memo(function Composer(props: {
   readonly workspaceMissing?: boolean;
   /** Shown above the draft, like apps/mobile's new-task context controls. */
   readonly accessory?: React.ReactNode;
+  /** How tall the stack may be, from the screen's edge; only Desk's question card sets it. */
+  readonly stackRoom?: number;
   readonly onFocusChange?: (focused: boolean) => void;
   /** An existing thread's run: Stop, Resume, the send-mode menu and approvals a send declines. */
   readonly run?: {
@@ -1576,8 +1579,9 @@ export const Composer = memo(function Composer(props: {
       right: sides.right + 12,
       bottom: composerBottom,
       gap: 6,
+      ...deskPmStackLayout(props.stackRoom, composerBottom),
     }),
-    [sides.left, sides.right, composerBottom],
+    [sides.left, sides.right, composerBottom, props.stackRoom],
   );
   const pillContainerLayout = useMemo(
     () => ({

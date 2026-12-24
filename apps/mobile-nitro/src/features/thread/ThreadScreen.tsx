@@ -1232,6 +1232,8 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
       userInput,
     ],
   );
+  // Set by Desk's question card alone, so it stays undefined on every other thread.
+  const [deskStackRoom, setDeskStackRoom] = useState<number>();
   const composerAccessory = useMemo(
     () => (
       <>
@@ -1271,7 +1273,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
           onOpenAgents={canUseInspectorColumn ? toggleAgentsInspector : undefined}
         />
         <PendingReviewComments threadRef={threadRef} onOpenReview={openThreadReview} />
-        <DeskPmQuestionsCard threadRef={threadRef} />
+        <DeskPmQuestionsCard threadRef={threadRef} onStackRoom={setDeskStackRoom} />
         {approval ? (
           <PendingApprovalCard
             key={approval.requestId}
@@ -1458,6 +1460,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
             workspaceMissing={missingWorkspace !== null}
             run={composerRun}
             accessory={composerAccessory}
+            stackRoom={deskStackRoom}
           />
         )}
       </KeyboardInset>

@@ -3,7 +3,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts";
 import { msg } from "gt-i18n";
 import { type StackNavigationProp, useNavigation } from "nitro-ui-navigation";
 import { ScrollView, ScrollViewContent, Text, useKeyboardInset, View } from "nitro-ui-renderer";
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 
 import { useMessages } from "../../i18n/messages.ts";
 import { useIsFocused } from "../../lib/screenState.ts";
@@ -23,7 +23,9 @@ import {
   type DeskPmNoticeKind,
   type DeskPmPress,
   deskPmCardModel,
-  deskPmCardMaxHeight,
+  deskPmCardLayout,
+  deskPmShown,
+  deskPmStackRoom,
   openDeskPmQuestion,
   pressDeskPmCard,
   showsDeskPmQuestions,
@@ -56,15 +58,21 @@ function Tap(props: { readonly label: string; readonly onPress: () => void }) {
   );
 }
 
+interface Props {
+  readonly threadRef: ScopedThreadRef;
+  /** How tall the composer's stack may be with the card in it; see `deskPmStackRoom`. */
+  readonly onStackRoom: (room: number | undefined) => void;
+}
+
 /** The PMs' open questions, above Desk's message box. Read only; nothing on any other thread. */
-export function DeskPmQuestionsCard(props: { readonly threadRef: ScopedThreadRef }) {
+export function DeskPmQuestionsCard(props: Props) {
   const config = useAtomValue(serverEnvironment.configValueAtom(props.threadRef.environmentId));
   return showsDeskPmQuestions(config, props.threadRef.threadId) ? (
-    <DeskPmQuestions threadRef={props.threadRef} />
+    <DeskPmQuestions {...props} />
   ) : null;
 }
 
-function DeskPmQuestions(props: { readonly threadRef: ScopedThreadRef }) {
+function DeskPmQuestions(props: Props) {
   const { environmentId } = props.threadRef;
   // A covered Desk lets the PM threads go.
   const focused = useIsFocused();
@@ -73,8 +81,14 @@ function DeskPmQuestions(props: { readonly threadRef: ScopedThreadRef }) {
   const data = currentDeskPmQuestions(read, unconfirmed);
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
   const { height } = useScreenSize();
-  const { top, bottom } = useSafeArea("top", "bottom");
+  const { top } = useSafeArea("top");
   const keyboard = useKeyboardInset();
+  const room = deskPmStackRoom(height, top, keyboard);
+  const { onStackRoom } = props;
+  useLayoutEffect(() => {
+    onStackRoom(room);
+    return () => onStackRoom(undefined);
+  }, [onStackRoom, room]);
   const size = useTextRoles();
   // Every line of the card follows the Appearance text size.
   const type = (role: TextRole) => ({
@@ -85,7 +99,8 @@ function DeskPmQuestions(props: { readonly threadRef: ScopedThreadRef }) {
   const m = useMessages();
   const [held, setHeld] = useState<DeskPmHeld>({ pinned: null, collapsed: false });
   const { collapsed } = held;
-  const selection = openDeskPmQuestion(data, held.pinned, focused);
+  const shown = deskPmShown(focused, keyboard);
+  const selection = openDeskPmQuestion(data, held.pinned, shown);
   if (selection.pinned !== held.pinned) setHeld({ ...held, pinned: selection.pinned });
   const { notices, card, previews } = deskPmCardModel(
     data,
@@ -93,9 +108,9 @@ function DeskPmQuestions(props: { readonly threadRef: ScopedThreadRef }) {
     collapsed,
     m(msg("PM")),
   );
-  const maxHeight = deskPmCardMaxHeight({ screen: height, top, bottom, keyboard });
-  // Null, not unmounted: with no room there is no gap either, and the choice and fold stay.
-  if (maxHeight === 0 || (notices.length === 0 && !card)) return null;
+  // Null, not unmounted: behind the keyboard there is no gap either, the choice and fold stay, and
+  // the PM threads stay read, so the card is back at once.
+  if (keyboard > 0 || (notices.length === 0 && !card)) return null;
   const press = (action: DeskPmPress) => {
     if (action.type === "open") {
       const { threadId, name: title } = action;
@@ -116,7 +131,7 @@ function DeskPmQuestions(props: { readonly threadRef: ScopedThreadRef }) {
     <ScrollView
       contentInsetAdjustmentBehavior="never"
       isNestedScrollingEnabled
-      layout={{ flex: undefined, maxHeight }}
+      layout={deskPmCardLayout(height)}
     >
       <ScrollViewContent layout={{ gap: 8 }}>
         {notices.map((notice) => {

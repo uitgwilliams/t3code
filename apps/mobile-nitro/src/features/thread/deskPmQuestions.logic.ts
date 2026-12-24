@@ -48,15 +48,15 @@ export function currentDeskPmQuestions(
 /**
  * Touch gives no sign that someone is reading, so a question shown counts as chosen. While its PM
  * cannot be read, or lists it without its text, the choice stays and no other question opens by
- * itself. Once it is closed it is forgotten and the oldest one opens. A covered Desk reads nothing,
- * so it changes nothing.
+ * itself. Once it is closed it is forgotten and the oldest one opens. A card not shown, covered or
+ * behind the keyboard, changes nothing.
  */
 export function openDeskPmQuestion(
   data: DeskPmQuestions,
   chosen: DeskPmQuestion | null,
-  focused: boolean,
+  shown: boolean,
 ) {
-  if (!focused) return { open: undefined, pinned: chosen };
+  if (!shown) return { open: undefined, pinned: chosen };
   if (chosen !== null) {
     const kept = data.questions.find((entry) => questionKey(entry) === questionKey(chosen));
     const unread =
@@ -68,37 +68,32 @@ export function openDeskPmQuestion(
   return { open, pinned: open ?? null };
 }
 
-/** apps/mobile-nitro's composer at its tallest: a 140 pt draft, its controls and its padding. */
-const COMPOSER_HEIGHT = 204;
-/** The composer's gap above the screen's edge or the keyboard. */
-const COMPOSER_GAP = 24;
-/** The composer's row of attachments, and what parts it from the card. */
-const ATTACHMENT_ROW_HEIGHT = 86;
-/** What stays readable of the conversation. */
+/** The keyboard hides the card: nothing fits between the conversation and the message box. */
+export function deskPmShown(focused: boolean, keyboard: number): boolean {
+  return focused && keyboard === 0;
+}
+
+/** What stays readable of the conversation below the navigation bar. */
 const CONVERSATION_HEIGHT = 72;
 
+/** From there to the screen's edge. None with the keyboard up, where the card takes no room. */
+export function deskPmStackRoom(screen: number, top: number, keyboard: number) {
+  return keyboard === 0 ? screen - top - CONVERSATION_HEIGHT : undefined;
+}
+
 /**
- * About a third of the screen, or less where the keyboard and composer leave less. The card
- * scrolls, so it keeps one control's height, except that with the keyboard up and less than that
- * left it takes none. `keyboard` is what it covers above the bottom safe area.
+ * Bounds the composer's stack, which sits `bottom` above the screen's edge. What does not fit
+ * grows upward, so the message box stays on screen. Nothing changes where there is no room to hold.
  */
-export function deskPmCardMaxHeight(space: {
-  readonly screen: number;
-  readonly top: number;
-  readonly bottom: number;
-  readonly keyboard: number;
-}): number {
-  const left =
-    space.screen -
-    space.top -
-    space.bottom -
-    space.keyboard -
-    COMPOSER_GAP -
-    COMPOSER_HEIGHT -
-    ATTACHMENT_ROW_HEIGHT -
-    CONVERSATION_HEIGHT;
-  if (space.keyboard > 0 && left < 44) return 0;
-  return Math.max(44, Math.min(Math.round(space.screen * 0.35), Math.round(left)));
+export function deskPmStackLayout(room: number | undefined, bottom: number) {
+  return room === undefined
+    ? {}
+    : { maxHeight: room - bottom, justifyContent: "flex-end" as const };
+}
+
+/** The card is the only row of the stack that gives up height; it scrolls inside what it gets. */
+export function deskPmCardLayout(screen: number) {
+  return { flex: undefined, flexShrink: 1, minHeight: 44, maxHeight: Math.round(screen * 0.35) };
 }
 
 /** client-runtime's own test for reading PM questions, so the card mounts only where it can show. */

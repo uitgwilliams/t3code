@@ -15,7 +15,10 @@ import {
   createPhoneDeskPmQuestionsAtom,
   currentDeskPmQuestions,
   deskPmCardModel,
-  deskPmCardMaxHeight,
+  deskPmCardLayout,
+  deskPmShown,
+  deskPmStackLayout,
+  deskPmStackRoom,
   openDeskPmQuestion,
   pressDeskPmCard,
   questionKey,
@@ -252,9 +255,10 @@ describe("Desk PM questions on the phone", () => {
   function card() {
     const app = phone({ pms: [first, second] });
     let held: Parameters<typeof pressDeskPmCard>[0] = { pinned: null, collapsed: false };
-    const see = (focused = true) => {
+    // `keyboard` is what it covers: the card is off screen then, but Desk still reads.
+    const see = (focused = true, keyboard = 0) => {
       const data = app.read(focused ? desk : null);
-      const selection = openDeskPmQuestion(data, held.pinned, focused);
+      const selection = openDeskPmQuestion(data, held.pinned, deskPmShown(focused, keyboard));
       held = { ...held, pinned: selection.pinned };
       const model = deskPmCardModel(data, selection.open, held.collapsed, "PM");
       return {
@@ -457,6 +461,31 @@ describe("Desk PM questions on the phone", () => {
     expect(see()).toMatchObject({ open: A, folded: true });
   });
 
+  it("13: chooses nothing while the keyboard hides the card", () => {
+    const { app, see } = card();
+    app.pm(A, "loading");
+    app.pm(B, "loading");
+    see(true, 302);
+    // B's newer question is readable first, then A's older one.
+    app.pm(B, "replaced");
+    expect(see(true, 302).open).toBeUndefined();
+    app.pm(A, "live");
+    expect(see(true, 302).open).toBeUndefined();
+    expect(see()).toMatchObject({ open: A, previews: [B] });
+  });
+
+  it("13: keeps the choice and the fold while the keyboard is up", () => {
+    const { app, see, fold, chosen } = card();
+    // A, though B's is the older one.
+    chosen();
+    fold();
+    see(true, 302);
+    app.pm(A, "loading");
+    expect(see(true, 302).open).toBeUndefined();
+    app.pm(A, "live");
+    expect(see()).toMatchObject({ open: A, folded: true });
+  });
+
   it("opens the oldest at first, and keeps previews oldest first", () => {
     const newest = { ...entry(second), requestId: RuntimeRequestId.make("newest") };
     const all = data({ questions: [entry(first), entry(second), newest] });
@@ -482,19 +511,42 @@ describe("Desk PM questions on the phone", () => {
     expect(showsDeskPmQuestions(null, desk)).toBe(false);
   });
 
-  it("caps the card by the space the keyboard and composer leave", () => {
-    const small = { screen: 667, top: 64, bottom: 0 };
-    // A long draft with an attachment leaves nothing: no card while the keyboard is up.
-    expect(deskPmCardMaxHeight({ ...small, keyboard: 270 })).toBe(0);
-    expect(deskPmCardMaxHeight({ ...small, keyboard: 0 })).toBe(217);
-    const tall = { screen: 932, top: 106, bottom: 34 };
-    expect(deskPmCardMaxHeight({ ...tall, keyboard: 302 })).toBe(104);
-    expect(deskPmCardMaxHeight({ ...tall, keyboard: 0 })).toBe(326);
-    // One control's height left, and one point less.
-    expect(deskPmCardMaxHeight({ ...tall, screen: 872, keyboard: 302 })).toBe(44);
-    expect(deskPmCardMaxHeight({ ...tall, screen: 871, keyboard: 302 })).toBe(0);
-    // With no keyboard the card stays tall enough to scroll, however short the screen.
-    expect(deskPmCardMaxHeight({ screen: 375, top: 44, bottom: 21, keyboard: 0 })).toBe(44);
+  /**
+   * The stacked case on a tall phone: four rows of review chips (162 pt), and a composer with a
+   * 140 pt draft, its toolbar and attachments (274 pt), 40 pt above the screen's edge.
+   */
+  const tall = { screen: 932, top: 106, bottom: 40 };
+  const CHIPS = 162;
+  const COMPOSER = 274;
+  const GAP = 6;
+
+  it("bounds the composer's stack so 72 pt of conversation stays", () => {
+    const stack = deskPmStackLayout(deskPmStackRoom(tall.screen, tall.top, 0), tall.bottom);
+    expect(stack).toEqual({ maxHeight: 714, justifyContent: "flex-end" });
+    expect(tall.screen - tall.top - tall.bottom - stack.maxHeight!).toBe(72);
+    // The card alone gives up height: what is left of the stack is between its floor and cap.
+    const card = deskPmCardLayout(tall.screen);
+    const left = stack.maxHeight! - CHIPS - COMPOSER - 2 * GAP;
+    expect(card).toEqual({ flex: undefined, flexShrink: 1, minHeight: 44, maxHeight: 326 });
+    expect(left).toBe(266);
+    expect(left).toBeGreaterThanOrEqual(card.minHeight);
+    expect(left).toBeLessThan(card.maxHeight);
+  });
+
+  it("leaves the stack unbounded while the keyboard is up", () => {
+    expect(deskPmShown(true, 302)).toBe(false);
+    expect(deskPmStackLayout(deskPmStackRoom(tall.screen, tall.top, 302), tall.bottom)).toEqual({});
+  });
+
+  it("keeps the 35% cap with nothing stacked, and a 44 pt floor on a small phone", () => {
+    const stack = deskPmStackLayout(deskPmStackRoom(tall.screen, tall.top, 0), tall.bottom);
+    expect(stack.maxHeight! - COMPOSER - GAP).toBeGreaterThan(deskPmCardLayout(932).maxHeight);
+    expect(deskPmCardLayout(667)).toMatchObject({ minHeight: 44, maxHeight: 233 });
+  });
+
+  it("changes no layout on any other thread", () => {
+    // Only Desk with the setting on mounts the card, and only the card reports room.
+    expect(deskPmStackLayout(undefined, tall.bottom)).toEqual({});
   });
 
   it("holds every question and option in full, and offers no way to answer", () => {
