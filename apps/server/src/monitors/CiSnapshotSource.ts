@@ -199,6 +199,8 @@ const make = Effect.gen(function* () {
   let lastGood: { readonly snapshot: MonitorsCiSnapshot; readonly atMs: number } | null = null;
   let watchGen = 0;
   let activeWatchGen: number | null = null;
+  let pendingRetryGen: number | null = null;
+  let activeSlotWake: Queue.Queue<void> | null = null;
   let currentRead: ActiveRead | null = null;
   let outstandingReads = 0;
 
@@ -216,25 +218,37 @@ const make = Effect.gen(function* () {
 
   const startRead = (myGen: number, nowMs: number): ActiveRead => {
     outstandingReads += 1;
+    if (pendingRetryGen === myGen) pendingRetryGen = null;
     let rawPromise: Promise<CiFileReadResult>;
     try {
       rawPromise = Promise.resolve(readFile(rawPath));
     } catch {
       rawPromise = Promise.resolve({ kind: "read_error" } as const);
     }
+    const finishRead = () => {
+      outstandingReads -= 1;
+      if (currentRead === read) currentRead = null;
+      if (
+        outstandingReads < MAX_OUTSTANDING_READS &&
+        pendingRetryGen !== null &&
+        pendingRetryGen === activeWatchGen &&
+        activeSlotWake !== null
+      ) {
+        pendingRetryGen = null;
+        Queue.offerUnsafe(activeSlotWake, undefined);
+      }
+    };
     const read: ActiveRead = {
       startedAtMs: nowMs,
       watchGen: myGen,
       abandoned: false,
       done: rawPromise.then(
         (result) => {
-          outstandingReads -= 1;
-          if (currentRead === read) currentRead = null;
+          finishRead();
           return result;
         },
         () => {
-          outstandingReads -= 1;
-          if (currentRead === read) currentRead = null;
+          finishRead();
           return { kind: "read_error" } as const;
         },
       ),
@@ -270,6 +284,7 @@ const make = Effect.gen(function* () {
         return waited.value;
       }
       if (outstandingReads >= MAX_OUTSTANDING_READS) {
+        if (activeWatchGen === myGen) pendingRetryGen = myGen;
         return { kind: "read_error" };
       }
       startRead(myGen, nowMs);
@@ -315,8 +330,10 @@ const make = Effect.gen(function* () {
 
   const watchLoop = Effect.fn("CiSnapshotSource.watchLoop")(function* () {
     const myGen = ++watchGen;
-    activeWatchGen = myGen;
     const triggers = yield* Queue.sliding<void>(1);
+    const slotWake = yield* Queue.sliding<void>(1);
+    activeWatchGen = myGen;
+    activeSlotWake = slotWake;
     let watcher: ReturnType<typeof watchBackend.watch> | null = null;
     let watchedDir: string | null = null;
     const closeWatcher = () => {
@@ -343,7 +360,11 @@ const make = Effect.gen(function* () {
     yield* Effect.addFinalizer(() =>
       mutex.withPermits(1)(
         Effect.sync(() => {
-          if (activeWatchGen === myGen) activeWatchGen = null;
+          if (activeWatchGen === myGen) {
+            activeWatchGen = null;
+            activeSlotWake = null;
+          }
+          if (pendingRetryGen === myGen) pendingRetryGen = null;
           closeWatcher();
           published = publishedJson = lastRaw = null;
           lastParseOk = false;
@@ -353,6 +374,10 @@ const make = Effect.gen(function* () {
     );
     ensureWatcher();
     yield* refresh(myGen);
+    yield* Stream.fromQueue(slotWake).pipe(
+      Stream.runForEach(() => refresh(myGen)),
+      Effect.forkScoped,
+    );
     yield* Stream.fromQueue(triggers).pipe(
       Stream.debounce("200 millis"),
       Stream.runForEach(() => refresh(myGen)),
