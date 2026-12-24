@@ -1,21 +1,33 @@
-import type { MonitorsCiJob, MonitorsCiSnapshot, MonitorsCiState } from "@t3tools/contracts";
+import type {
+  MonitorsCiBairHost,
+  MonitorsCiJob,
+  MonitorsCiSlotHolds,
+  MonitorsCiSnapshot,
+  MonitorsCiState,
+} from "@t3tools/contracts";
 import { mSource } from "gt-react";
 import { describe, expect, it } from "vite-plus/test";
 import { formatElapsedSeconds } from "../../lib/formatElapsed";
 import {
   buildCiHistoryChart,
+  CI_HOLD_CODES,
   CI_NEUTRAL_BAR,
   CI_OTHER_COLOR,
   CI_SERIES_PALETTE,
   ciElapsedSec,
+  ciHoldSentence,
   ciJobBarColor,
   ciJobConclusion,
   ciJobEstimate,
   ciJobUrl,
   ciOldestWaitSec,
   ciPrUrl,
+  ciSlotReportNote,
+  ciSlotSegments,
   classifyCiJobs,
   resolveCiFeedView,
+  resolveCiHostSlots,
+  summarizeCiSlots,
 } from "./ciTab.logic";
 
 const NOW = 1_700_000_000_000;
@@ -68,6 +80,15 @@ function makeJob(overrides: Partial<MonitorsCiJob> = {}): MonitorsCiJob {
 }
 
 describe("resolveCiFeedView", () => {
+  it("F-6: gives no age for a kept snapshot dated ahead of the clock when the feed is not ok", () => {
+    const ci = makeCiState({
+      state: "read_error",
+      snapshot: makeSnapshot({ updatedAtMs: NOW + 300_000 }),
+    });
+    expect(resolveCiFeedView(ci, true, false, NOW).ageSec).toBeNull();
+    expect(resolveCiFeedView(makeCiState(), false, false, NOW).ageSec).toBe(8);
+  });
+
   it("resolves loading, unavailable, and disconnected states with and without last-good snapshot", () => {
     expect(resolveCiFeedView(null, true, false, NOW)).toMatchObject({
       kind: "loading",
@@ -604,5 +625,232 @@ describe("buildCiHistoryChart and ciJobBarColor", () => {
       lastPointAtMs: fourMinEarlier,
       endMs: baseMin,
     });
+  });
+});
+
+it("F-8: the Other series colour is a theme token, not a palette class", () => {
+  expect(CI_OTHER_COLOR).not.toMatch(/-\d{2,3}$/);
+  expect([...CI_SERIES_PALETTE, CI_NEUTRAL_BAR]).not.toContain(CI_OTHER_COLOR);
+});
+
+function makeReport(overrides: Partial<MonitorsCiSlotHolds> = {}): MonitorsCiSlotHolds {
+  return {
+    status: "no_reason",
+    coverage: "host",
+    scope: null,
+    repo: null,
+    updatedAtMs: NOW,
+    activeSlots: null,
+    maxSlots: null,
+    receivedVersion: 1,
+    expectedVersion: 1,
+    holds: { items: [], total: 0 },
+    ...overrides,
+  };
+}
+
+function makeHold(slots: number | null) {
+  return {
+    code: "budget",
+    slots,
+    repo: null,
+    jobId: null,
+    detail: null,
+    cooldownSec: null,
+    retrySec: null,
+  };
+}
+
+function makeHost(overrides: Partial<MonitorsCiBairHost> = {}) {
+  return {
+    host: "host-a",
+    state: "active",
+    slots: 4,
+    activeJobs: 1,
+    slotHolds: makeReport(),
+    ...overrides,
+  } as MonitorsCiBairHost;
+}
+
+const poolsWith = (items: MonitorsCiBairHost[], total = items.length) =>
+  ({ linux: null, win: null, g3: null, bair: { items, total } }) as MonitorsCiSnapshot["pools"];
+
+describe("CI hold codes", () => {
+  it("has one distinct sentence for every known code", () => {
+    const codes = [
+      "disk_space",
+      "memory_pressure",
+      "swap_write",
+      "host_swap",
+      "host_memory",
+      "host_memory_worst_case",
+      "cpu_pressure",
+      "timing_cpu_reserved",
+      "budget",
+      "guest_exceeds_budget",
+      "repo_cap",
+      "timing_exclusive",
+      "overflow_cap",
+      "overflow_base_unready",
+      "overflow_delay",
+      "overflow_timing_guard",
+      "job_held",
+      "runner_credit",
+      "poll_error",
+      "poll_throttled",
+      "dev_token_unavailable",
+      "no_eligible_job",
+      "draining",
+    ];
+    expect(CI_HOLD_CODES).toEqual(codes);
+    const sentences = codes.map((code) => mSource(ciHoldSentence(code)!));
+    expect(new Set(sentences).size).toBe(codes.length);
+  });
+
+  it.each(["something_new", "constructor", "__proto__", "toString", ""])(
+    "has no sentence for the unknown code %j",
+    (code) => {
+      expect(ciHoldSentence(code)).toBeNull();
+    },
+  );
+});
+
+describe("CI slot counting", () => {
+  it.each([
+    ["no_reason", "host", { ready: 3, held: 0, unreported: 0 }],
+    ["no_reason", "partial", { ready: 0, held: 0, unreported: 3 }],
+    ["no_reason", "unknown", { ready: 0, held: 0, unreported: 3 }],
+    ["no_reason", null, { ready: 0, held: 0, unreported: 3 }],
+    ["reported", "host", { ready: 0, held: 2, unreported: 1 }],
+    ["reported", "partial", { ready: 0, held: 0, unreported: 3 }],
+    ["reported", "unknown", { ready: 0, held: 0, unreported: 3 }],
+    ["not_reported", "host", { ready: 0, held: 0, unreported: 3 }],
+    ["stale", "host", { ready: 0, held: 0, unreported: 3 }],
+    ["malformed", "host", { ready: 0, held: 0, unreported: 3 }],
+    ["unsupported_version", "host", { ready: 0, held: 0, unreported: 3 }],
+  ] as const)("counts a %s report with %s coverage", (status, coverage, expected) => {
+    const slotHolds = makeReport({
+      status,
+      coverage,
+      holds: { items: [makeHold(2)], total: 1 },
+    });
+    expect(resolveCiHostSlots(makeHost({ slotHolds }), true)).toMatchObject(expected);
+  });
+
+  it("counts no slot as ready on a feed that is not ok", () => {
+    expect(resolveCiHostSlots(makeHost(), false)).toMatchObject({ ready: 0, unreported: 3 });
+  });
+
+  it("never holds more than the free slots, nor assigns the remainder to a reason", () => {
+    const report = (slots: number | null) =>
+      makeReport({ status: "reported", holds: { items: [makeHold(slots)], total: 1 } });
+    expect(resolveCiHostSlots(makeHost({ slotHolds: report(9) }), true)).toMatchObject({
+      held: 3,
+      unreported: 0,
+    });
+    expect(resolveCiHostSlots(makeHost({ slotHolds: report(1) }), true)).toMatchObject({
+      held: 1,
+      unreported: 2,
+    });
+    expect(resolveCiHostSlots(makeHost({ slotHolds: report(null) }), true)).toMatchObject({
+      held: 0,
+      unreported: 3,
+    });
+    expect(resolveCiHostSlots(makeHost({ slotHolds: report(-2) }), true)).toMatchObject({
+      held: 0,
+      unreported: 3,
+    });
+    expect(resolveCiHostSlots(makeHost({ activeJobs: 7 }), true)).toMatchObject({
+      active: 7,
+      inUse: 4,
+      ready: 0,
+      held: 0,
+      unreported: 0,
+    });
+  });
+
+  it.each([
+    ["one hold", [2], { held: 2, unreported: 1, atLeast: false }],
+    ["two holds that may cover one slot", [1, 1], { held: 1, unreported: 2, atLeast: true }],
+    ["holds of 1 and 2", [1, 2], { held: 2, unreported: 1, atLeast: true }],
+    ["one counted and one uncounted hold", [1, null], { held: 1, unreported: 2, atLeast: false }],
+    ["a hold larger than the free slots", [9], { held: 3, unreported: 0, atLeast: false }],
+  ] as const)("F-9: takes the largest hold from %s", (_name, counts, expected) => {
+    const items = counts.map((slots) => makeHold(slots));
+    const slotHolds = makeReport({ status: "reported", holds: { items, total: items.length } });
+    expect(resolveCiHostSlots(makeHost({ slotHolds }), true)).toMatchObject(expected);
+  });
+
+  it("F-9: has no minimum to announce when no slot is free", () => {
+    const items = [makeHold(1), makeHold(1)];
+    const slotHolds = makeReport({ status: "reported", holds: { items, total: 2 } });
+    expect(resolveCiHostSlots(makeHost({ slotHolds, activeJobs: 4 }), true)).toMatchObject({
+      held: 0,
+      atLeast: false,
+    });
+  });
+
+  it("F-9: carries one host's minimum into the total", () => {
+    const report = (items: ReturnType<typeof makeHold>[]) =>
+      makeReport({ status: "reported", holds: { items, total: items.length } });
+    const single = makeHost({ slotHolds: report([makeHold(1)]) });
+    const double = makeHost({ slotHolds: report([makeHold(1), makeHold(1)]) });
+    expect(summarizeCiSlots(poolsWith([single, single]), true)).toMatchObject({
+      held: 2,
+      atLeast: false,
+    });
+    expect(summarizeCiSlots(poolsWith([single, double]), true)).toMatchObject({
+      held: 2,
+      atLeast: true,
+    });
+  });
+
+  it.each([
+    [{ slots: null }, "unknown"],
+    [{ activeJobs: null }, "unknown"],
+    [{ slots: -1 }, "unknown"],
+    [{ activeJobs: -1 }, "unknown"],
+    [{ slots: 0, activeJobs: null }, "closed"],
+    [{ state: "standby", slots: null }, "closed"],
+  ] as const)("treats %j as %s", (overrides, kind) => {
+    expect(resolveCiHostSlots(makeHost(overrides), true).kind).toBe(kind);
+  });
+
+  it("draws one segment per slot, then one per kind for huge counts", () => {
+    const kinds = (overrides: Partial<MonitorsCiBairHost>) =>
+      ciSlotSegments(resolveCiHostSlots(makeHost(overrides), true)).map((s) => s.kind);
+    expect(kinds({})).toEqual(["used", "ready", "ready", "ready"]);
+    expect(kinds({ slots: 100_000, activeJobs: 2 })).toEqual(["used", "ready"]);
+    // F-10: unknown occupancy must not look like free slots.
+    expect(kinds({ slots: 3, activeJobs: null })).toEqual([]);
+    expect(kinds({ slots: 100_000, activeJobs: null })).toEqual([]);
+    expect(kinds({ slots: null })).toEqual([]);
+    expect(kinds({ slots: 0 })).toEqual([]);
+    expect(kinds({ state: "standby" })).toEqual([]);
+  });
+
+  it.each([
+    ["no_reason", "host", null],
+    ["reported", "partial", "partial"],
+    ["reported", "unknown", "unknown_scope"],
+    ["no_reason", null, "unknown_scope"],
+    ["not_reported", null, null],
+    ["stale", "host", "stale"],
+    ["malformed", null, "malformed"],
+    ["unsupported_version", null, "unsupported_version"],
+  ] as const)("words a %s report with %s coverage", (status, coverage, note) => {
+    expect(ciSlotReportNote(makeReport({ status, coverage }))).toBe(note);
+  });
+
+  it("sums the machines, leaving out those it cannot count", () => {
+    expect(summarizeCiSlots(null, true)).toBeNull();
+    expect(summarizeCiSlots({ linux: null, win: null, g3: null, bair: null }, true)).toBeNull();
+    expect(summarizeCiSlots(poolsWith([makeHost({ slots: null })]), true)).toBeNull();
+    expect(
+      summarizeCiSlots(
+        poolsWith([makeHost(), makeHost({ activeJobs: null }), makeHost({ slots: 0 })], 5),
+        true,
+      ),
+    ).toEqual({ ready: 3, held: 0, unreported: 0, uncounted: 1, capped: true, atLeast: false });
   });
 });

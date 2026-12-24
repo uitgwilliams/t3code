@@ -1,16 +1,18 @@
 import type {
+  MonitorsCiBairHost,
   MonitorsCiHistoryPoint,
   MonitorsCiJob,
   MonitorsCiSnapshot,
   MonitorsCiState,
 } from "@t3tools/contracts";
+import { msg } from "gt-react";
 
 const VALID_REPO = /^([A-Za-z0-9][A-Za-z0-9._-]{0,63})\/([A-Za-z0-9._-]{1,100})$/;
 const VALID_DIGITS = /^[1-9]\d{0,24}$/;
 const RUNNING = new Set(["in_progress", "running"]);
 const WAITING = new Set(["queued", "waiting", "pending", "requested"]);
 export const CI_SERIES_PALETTE = ["bg-warning", "bg-primary", "bg-success", "bg-guest"] as const;
-export const CI_OTHER_COLOR = "bg-cyan-500";
+export const CI_OTHER_COLOR = "bg-foreground";
 export const CI_NEUTRAL_BAR = "bg-muted-foreground";
 const CONCLUSION_MAP = {
   success: "passed",
@@ -51,7 +53,11 @@ export function resolveCiFeedView(
     live,
     muted: kind !== "ok" && snapshot !== null,
     clockMs: live ? nowMs : (refMs ?? nowMs),
-    ageSec: delta === null ? null : Math.max(0, delta),
+    // A kept snapshot dated ahead of this clock has no age to state after a failed read.
+    ageSec:
+      delta === null || (delta < 0 && kind !== "ok" && kind !== "stale")
+        ? null
+        : Math.max(0, delta),
     aheadSec: staleCause === "future" && delta !== null && delta < 0 ? Math.abs(delta) : null,
     receivedVersion: ci?.receivedVersion ?? null,
     expectedVersion: ci?.expectedVersion ?? null,
@@ -192,3 +198,119 @@ export type CiHistoryChart = NonNullable<ReturnType<typeof buildCiHistoryChart>>
 
 export const ciJobBarColor = (machine: string | null, chart: CiHistoryChart | null) =>
   (machine !== null ? chart?.colorByName.get(machine) : undefined) ?? CI_NEUTRAL_BAR;
+
+const HOLD_SENTENCES = new Map([
+  ["disk_space", msg("Disk space is too low.")],
+  ["memory_pressure", msg("Memory is under pressure.")],
+  ["swap_write", msg("Swap writing is too high.")],
+  ["host_swap", msg("The machine is using too much swap.")],
+  ["host_memory", msg("The machine does not have enough free memory.")],
+  ["host_memory_worst_case", msg("Free memory would not cover the worst case.")],
+  ["cpu_pressure", msg("The CPU is under pressure.")],
+  ["timing_cpu_reserved", msg("CPU is reserved for timing-sensitive work.")],
+  ["budget", msg("The resource budget is used up.")],
+  ["guest_exceeds_budget", msg("The next VM would exceed the resource budget.")],
+  ["repo_cap", msg("A repository has reached its limit.")],
+  ["timing_exclusive", msg("A timing-sensitive job needs the machine to itself.")],
+  ["overflow_cap", msg("The overflow limit is reached.")],
+  ["overflow_base_unready", msg("The overflow base image is not ready.")],
+  ["overflow_delay", msg("Overflow is waiting for its delay to pass.")],
+  ["overflow_timing_guard", msg("The overflow timing guard is holding jobs back.")],
+  ["job_held", msg("A job is being held.")],
+  ["runner_credit", msg("No runner credit is available.")],
+  ["poll_error", msg("The last status check failed.")],
+  ["poll_throttled", msg("Status checks are being rate limited.")],
+  ["dev_token_unavailable", msg("A required access token is not available.")],
+  ["no_eligible_job", msg("No waiting job can run here.")],
+  ["draining", msg("The machine is draining and takes no new jobs.")],
+]);
+export const CI_HOLD_CODES = [...HOLD_SENTENCES.keys()];
+export const ciHoldSentence = (code: string) => HOLD_SENTENCES.get(code) ?? null;
+
+const CI_SLOT_SEGMENT_LIMIT = 24;
+const wholeCount = (n: number | null) => (n !== null && n >= 0 ? Math.floor(n) : null);
+
+export function resolveCiHostSlots(row: MonitorsCiBairHost, live: boolean) {
+  const slots = wholeCount(row.slots);
+  const active = wholeCount(row.activeJobs);
+  const standby = row.state?.toLowerCase() === "standby";
+  if (standby || slots === 0) return { kind: "closed", standby, slots, active } as const;
+  if (slots === null || active === null) return { kind: "unknown", slots, active } as const;
+  const inUse = Math.min(active, slots);
+  const free = slots - inUse;
+  const { status, coverage, holds } = row.slotHolds;
+  const wholeHost = coverage === "host";
+  const ready = live && wholeHost && status === "no_reason" ? free : 0;
+  const counts =
+    wholeHost && status === "reported"
+      ? holds.items.map((hold) => wholeCount(hold.slots) ?? 0).filter((count) => count > 0)
+      : [];
+  // Two holds may cover the same slot, so only the largest is certain.
+  const held = Math.min(free, Math.max(0, ...counts));
+  const atLeast = free > 0 && counts.length > 1;
+  return {
+    kind: "known",
+    slots,
+    active,
+    inUse,
+    ready,
+    held,
+    atLeast,
+    unreported: free - ready - held,
+  } as const;
+}
+export type CiHostSlots = ReturnType<typeof resolveCiHostSlots>;
+
+export function ciSlotSegments(host: CiHostSlots) {
+  if (host.kind !== "known") return [];
+  const groups = [
+    ["used", host.inUse],
+    ["ready", host.ready],
+    ["held", host.held],
+    ["unreported", host.unreported],
+  ] as const;
+  return groups.flatMap(([kind, count]) =>
+    host.slots <= CI_SLOT_SEGMENT_LIMIT
+      ? Array.from({ length: count }, (_, n) => ({ id: `${kind}:${n}`, kind, weight: 1 }))
+      : count > 0
+        ? [{ id: kind, kind, weight: count }]
+        : [],
+  );
+}
+
+export function ciSlotReportNote({ status, coverage }: MonitorsCiBairHost["slotHolds"]) {
+  if (status === "stale" || status === "malformed" || status === "unsupported_version")
+    return status;
+  if (status === "not_reported" || coverage === "host") return null;
+  return coverage === "partial" ? ("partial" as const) : ("unknown_scope" as const);
+}
+
+export function summarizeCiSlots(
+  pools: MonitorsCiSnapshot["pools"],
+  live: boolean,
+): {
+  ready: number;
+  held: number;
+  unreported: number;
+  uncounted: number;
+  capped: boolean;
+  atLeast: boolean;
+} | null {
+  const bair = pools?.bair;
+  if (!bair) return null;
+  const sum = { ready: 0, held: 0, unreported: 0, uncounted: 0 };
+  let known = 0;
+  let atLeast = false;
+  for (const row of bair.items) {
+    const host = resolveCiHostSlots(row, live);
+    if (host.kind === "unknown") sum.uncounted += 1;
+    if (host.kind !== "known") continue;
+    known += 1;
+    sum.ready += host.ready;
+    sum.held += host.held;
+    atLeast ||= host.atLeast;
+    sum.unreported += host.unreported;
+  }
+  const capped = bair.total > bair.items.length;
+  return known === 0 && sum.uncounted > 0 ? null : { ...sum, capped, atLeast };
+}

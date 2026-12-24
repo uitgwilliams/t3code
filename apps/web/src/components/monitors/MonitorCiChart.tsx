@@ -175,13 +175,14 @@ export function MonitorCiChart({
           )}
           <div className="mt-1 flex justify-between pe-7 text-3xs text-muted-foreground tabular-nums">
             <span>{rightIsNow ? gt`60 min ago` : atTime(chart.startMs)}</span>
-            {rightIsNow ? (
-              <span>{gt`30 min`}</span>
-            ) : endsEarly ? (
-              <span>{gt`Last reading ${{ time: atTime(chart.lastPointAtMs) }}`}</span>
-            ) : null}
+            {rightIsNow ? <span>{gt`30 min`}</span> : null}
             <span>{rightIsNow ? gt`Now` : atTime(chart.endMs)}</span>
           </div>
+          {endsEarly && (
+            <p className="mt-1 pe-7 text-end text-2xs text-muted-foreground tabular-nums">
+              {gt`Last reading ${{ time: atTime(chart.lastPointAtMs) }}`}
+            </p>
+          )}
           <p className="mt-3 mb-1 text-2xs text-muted-foreground">{waiting}</p>
           {bars(
             chart.maxWaiting,
