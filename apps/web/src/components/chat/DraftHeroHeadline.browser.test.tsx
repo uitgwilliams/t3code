@@ -1166,6 +1166,216 @@ describe("Monitors CI tab", () => {
     }
   });
 
+  it("F-7: keeps the last reading note off the chart's axis row", async () => {
+    const stale: MonitorsCiState = {
+      state: "stale",
+      staleCause: "age",
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: syntheticCiSnapshot({ history: syntheticHistory(CI_NOW - 900_000) }),
+      lastGoodAtMs: CI_NOW - 2_000,
+    };
+    await using _app = await setupCi([
+      { type: "snapshot", machines: [] },
+      { type: "ci", ci: stale },
+    ]);
+    const note = page.getByText(/^Last reading /);
+    await expect.element(note).toBeVisible();
+    const chart = document.querySelector('[role="img"]')!.getBoundingClientRect();
+    const axisStart = [...document.querySelectorAll("span")].find(
+      (el) => el.textContent?.match(/^\d+:\d{2}/) && el.getBoundingClientRect().top >= chart.bottom,
+    )!;
+    expect(note.element().getBoundingClientRect().top).toBeGreaterThanOrEqual(
+      axisStart.getBoundingClientRect().bottom,
+    );
+  });
+
+  function syntheticPools(): NonNullable<MonitorsCiSnapshot["pools"]> {
+    type Host = NonNullable<NonNullable<MonitorsCiSnapshot["pools"]>["bair"]>["items"][number];
+    type Hold = Host["slotHolds"]["holds"]["items"][number];
+    const report = (
+      status: Host["slotHolds"]["status"],
+      coverage: Host["slotHolds"]["coverage"],
+      items: Hold[] = [],
+    ): Host["slotHolds"] => ({
+      status,
+      coverage,
+      scope: null,
+      repo: null,
+      updatedAtMs: CI_NOW - 8_000,
+      activeSlots: null,
+      maxSlots: null,
+      receivedVersion: null,
+      expectedVersion: 1,
+      holds: { items, total: items.length },
+    });
+    const host = (
+      name: string,
+      slots: number,
+      activeJobs: number,
+      slotHolds: Host["slotHolds"],
+      state = "active",
+    ): Host => ({
+      unit: `ci-${name}`,
+      host: name,
+      state,
+      slots,
+      activeJobs,
+      vms: activeJobs,
+      queueDepth: 0,
+      measuredAtMs: null,
+      lastSuccessfulPollAtMs: null,
+      holdReason: null,
+      repos: null,
+      overflowRepos: null,
+      overflowMode: null,
+      overflowActiveJobs: null,
+      installedConfig: null,
+      limits: null,
+      effectiveLimits: {
+        maxParallel: null,
+        maxJobMinutes: null,
+        overflowAfterSec: null,
+        overflowMaxParallel: null,
+      },
+      g3OverflowConfigured: null,
+      g3OverflowEligible: null,
+      g3OverflowReason: null,
+      slotHolds,
+    });
+    const hold = (code: string, jobId: string | null = null): Hold => ({
+      code,
+      slots: 1,
+      repo: null,
+      jobId,
+      detail: null,
+      cooldownSec: null,
+      retrySec: 120,
+    });
+    const hosts = [
+      host(
+        "host-a",
+        6,
+        3,
+        report("reported", "host", [
+          { ...hold("memory_pressure", "700001"), repo: "example/app" },
+          hold("brand_new_code"),
+        ]),
+      ),
+      host("host-b", 3, 1, report("no_reason", "host")),
+      host("host-c", 2, 0, report("no_reason", "partial")),
+      host("host-d", 0, 0, report("not_reported", null), "standby"),
+      host("host-e", 100_000, 2, report("malformed", null)),
+    ];
+    return {
+      linux: { items: [{ unit: "ci-linux-1", state: "active", vms: 2 }], total: 1 },
+      win: { items: [{ unit: "ci-win-1", state: null, vms: null }], total: 3 },
+      g3: null,
+      bair: { items: hosts, total: hosts.length },
+    };
+  }
+
+  const runnersEvents = (state: MonitorsCiState["state"] = "ok"): readonly MonitorsFeedEvent[] => [
+    { type: "snapshot", machines: [] },
+    {
+      type: "ci",
+      ci: {
+        state,
+        staleCause: state === "stale" ? "age" : null,
+        receivedVersion: null,
+        expectedVersion: 3,
+        snapshot: syntheticCiSnapshot({ pools: syntheticPools() }),
+        lastGoodAtMs: CI_NOW - 2_000,
+      },
+    },
+  ];
+  const runners = () => page.getByRole("region", { name: "Runners" });
+  const slotKinds = (host: string) =>
+    [...document.querySelectorAll(`[data-host="${host}"] [data-slot-kind]`)].map((el) =>
+      el.getAttribute("data-slot-kind"),
+    );
+
+  it.each([
+    ["expanded", "dark", [1480, 900]],
+    ["expanded", "light", [1480, 900]],
+    ["docked", "dark", [1480, 900]],
+    ["docked", "light", [1480, 900]],
+    ["docked", "dark", [390, 844]],
+    ["docked", "light", [390, 844]],
+  ] as const)("shows runner slots and reasons when %s, %s, %j", async (mode, theme, viewport) => {
+    // The expanded view is the /monitors route; the dock sits beside a thread.
+    await using _app = await setupCi(runnersEvents(), {
+      ...(mode === "docked" ? { path: threadPath, mode } : {}),
+      theme,
+      viewport,
+    });
+    await expect.element(runners()).toBeVisible();
+    await expect
+      .element(page.getByText("2 ready, 2 not taking jobs, 100001 reason not reported"))
+      .toBeVisible();
+    await expect
+      .element(
+        page.getByRole("img", {
+          name: "host-a: 3 of 6 slots in use, 0 ready, 2 not taking jobs, 1 reason not reported",
+        }),
+      )
+      .toBeVisible();
+    expect(slotKinds("host-a")).toEqual(["used", "used", "used", "held", "held", "unreported"]);
+    expect(slotKinds("host-b")).toEqual(["used", "ready", "ready"]);
+    expect(slotKinds("host-c")).toEqual(["unreported", "unreported"]);
+    expect(slotKinds("host-d")).toEqual([]);
+    expect(slotKinds("host-e")).toEqual(["used", "unreported"]);
+    const text = runners().element().textContent!;
+    for (const words of [
+      "Memory is under pressure.",
+      "Reason not reported brand_new_code",
+      "Retry in 2m 00s.",
+      "Repository: example/app.",
+      "2 slots are ready.",
+      "1 free slot: reason not reported",
+      "The slot report covers only a separately switched repository.",
+      "The slot report could not be read.",
+      "Standby. No slots are open.",
+      "Free, not taking jobs",
+      "VMs: not reported",
+      "Showing 1 of 3",
+      "Not reported",
+    ]) {
+      expect(text).toContain(words);
+    }
+    const chart = document.querySelector('[role="img"]')!.getBoundingClientRect();
+    const column = runners().element().getBoundingClientRect();
+    // Side by side only when the panel is wide; otherwise Runners follows the jobs.
+    if (mode === "expanded") expect(column.left).toBeGreaterThanOrEqual(chart.right);
+    else expect(column.top).toBeGreaterThanOrEqual(chart.bottom);
+    expect(column.right).toBeLessThanOrEqual(viewport[0]);
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(viewport[0]);
+  });
+
+  it("counts no slot as ready on a stale feed", async () => {
+    await using _app = await setupCi(runnersEvents("stale"));
+    await expect
+      .element(page.getByText("Last known figures. No slot is counted as ready."))
+      .toBeVisible();
+    await expect
+      .element(page.getByText("0 ready, 2 not taking jobs, 100003 reason not reported"))
+      .toBeVisible();
+    expect(slotKinds("host-b")).toEqual(["used", "unreported", "unreported"]);
+  });
+
+  it("reaches a held job's link by keyboard", async () => {
+    await using _app = await setupCi(runnersEvents());
+    const link = page.getByRole("link", { name: "Job #700001" });
+    await expect
+      .element(link)
+      .toHaveAttribute("href", "https://github.com/example/app/runs/700001");
+    page.getByRole("button", { name: "Show table" }).element().focus();
+    for (let i = 0; i < 40 && document.activeElement !== link.element(); i++) {
+      await userEvent.tab();
+    }
+    expect(document.activeElement).toBe(link.element());
+  });
+
   it("F-5: translates CI durations through the active locale catalog", async () => {
     const ci: MonitorsCiState = {
       state: "ok",

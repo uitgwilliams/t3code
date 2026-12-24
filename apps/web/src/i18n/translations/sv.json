@@ -17078,6 +17078,66 @@
   "22f257d19888e1d5": "Nu",
   "27a4384311575e06": "Diagramförklaring",
   "1c662a5b7b74b8a9": "Delvis minut",
+  "8ae150f20a4cea63": ["Jobb nr ", ["job"]],
+  "3d9d88910b278526": "Orsak inte rapporterad",
+  "b188b0edc08b4c07": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " plats."],
+        "other": [["count"], " platser."]
+      }
+    ]
+  ],
+  "9a5b037c32a14dcb": ["Nytt försök om ", ["duration"], "."],
+  "086014d50966a7db": ["Spärrtid ", ["duration"], "."],
+  "1b2e21bec97ad2ae": ["Repository: ", ["repo"], "."],
+  "8b564e4634d894b1": [
+    ["host"],
+    ": ",
+    ["used"],
+    " av ",
+    ["slots"],
+    " platser används, ",
+    ["ready"],
+    " redo, ",
+    ["held"],
+    " tar inte emot jobb, ",
+    ["unreported"],
+    " utan rapporterad orsak"
+  ],
+  "574a0819fae61ce3": [["host"], ": pågående jobb inte rapporterade"],
+  "0b11022afde81428": "Platsrapporten är inaktuell.",
+  "7721c94f1fe63bda": "Platsrapporten kunde inte läsas.",
+  "687823570e602843": "Platsrapporten använder en version som inte stöds.",
+  "5cdadb32be321e43": "Platsrapporten täcker bara ett separat aktiverat repository.",
+  "7c6279e3d6ba04c0": ["Platsrapporten täcker bara ", ["repo"], "."],
+  "416de7e9bd7524ef": "Platsrapporten anger inte vad den täcker.",
+  "18072ad2974414c0": "Vänteläge. Inga platser är öppna.",
+  "63e781f1b3a550eb": "Den här maskinen rapporterar 0 platser.",
+  "441fa1bbbcb3ad6e": "Platser: inte rapporterat",
+  "621612cdac33fd21": "Pågående jobb: inte rapporterat",
+  "ddac62fd2efa13bf": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " plats är redo."],
+        "other": [["count"], " platser är redo."]
+      }
+    ]
+  ],
+  "ccbb40af82943a6b": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " ledig plats: orsak inte rapporterad"],
+        "other": [["count"], " lediga platser: orsak inte rapporterad"]
+      }
+    ]
+  ],
   "78c45740060bef13": [["rate"], "/s"],
   "e8f6b55327ac71ed": [["source"], ": ", ["platform"], " tillgänglig"],
   "2644167696e563e0": [["source"], ": ", ["platform"], " inte tillgänglig"],
@@ -17350,6 +17410,11 @@
   "c2879fcb4586a015": ["Länka ", ["label"], " till en annan maskin"],
   "707b6166d96ab097": "Släpp på en maskin för att länka",
   "d6d44db75e57322b": "Används",
+  "d2ce80595f3f6eed": "Ledig, redo",
+  "ce6c5971dc8bdabd": "Ledig, tar inte emot jobb",
+  "ce1e7095eb6053a2": "Ledig, orsak inte rapporterad",
+  "959fb861efb2ace8": "VM: inte rapporterat",
+  "4f8f1ea138cfe802": ["VM: ", ["count"]],
   "34592a8c83a457e2": "Reserv",
   "ac1779e153e2402e": "Används inte",
   "40f2237f3d34185f": "Inloggning nekad",
@@ -18947,9 +19012,32 @@
   "ded1f9bdb77eb094": ["Listan avkortad: visar ", ["shown"], " av ", ["total"]],
   "5e5dc782fe08a017": ["Äldsta ", ["duration"]],
   "265df05a11b25324": ["Visar ", ["shown"], " av ", ["total"]],
+  "698537de35dce5c0": "Körare",
+  "9709acfc9c830dd0": "Senast kända värden. Ingen plats räknas som redo.",
+  "d77531b1427f734d": "Inga körare.",
+  "9a1fa48d8a727283": "Teckenförklaring för platser",
   "9341ac4950c7f651": ["Topp ", ["peak"]],
   "247fd8e96915c716": "Inga pågående jobb i den visade listan.",
   "a63c42c3559eab70": "CI-sammanfattning",
+  "fe7b4a674d645d96": "Lediga platser",
+  "1694bd308f325e88": [
+    ["ready"],
+    " redo, ",
+    ["held"],
+    " tar inte emot jobb, ",
+    ["unreported"],
+    " utan rapporterad orsak"
+  ],
+  "c858728ff75f6bb0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " maskin inte räknad"],
+        "other": [["count"], " maskiner inte räknade"]
+      }
+    ]
+  ],
   "1220da0e06e152c0": "Inga körande jobb.",
   "ec73c8ee32e05b62": "Inga väntande jobb i den visade listan.",
   "8498ca456b6fb8bf": "Inga väntande jobb.",
@@ -18991,6 +19079,29 @@
   "e570f0684bf346db": "Inga maskiner rapporterades.",
   "5d4f39bb5fdbaaa6": "Övervakning",
   "e3585f5f249ab425": "Övervakning är inte tillgänglig för den här anslutningen.",
+  "83c7c2c81e3c1cfd": "Det finns för lite diskutrymme.",
+  "788babb20c717937": "Minnet är under press.",
+  "2a290dc0477f2e91": "Det skrivs för mycket till växlingsutrymmet.",
+  "0cab7c79fc2bfb7f": "Maskinen använder för mycket växlingsutrymme.",
+  "fab4976c82742752": "Maskinen har inte tillräckligt med ledigt minne.",
+  "aadc0007a4397e6f": "Det lediga minnet skulle inte räcka i värsta fall.",
+  "fb800c5a129bbc3a": "Processorn är under press.",
+  "6a004e0d564ce12f": "Processorkraft är reserverad för tidskänsligt arbete.",
+  "6f71b4d31b7f447c": "Resursbudgeten är slut.",
+  "05ebc17f8dff05a5": "Nästa VM skulle överskrida resursbudgeten.",
+  "6ce2f5de3b5a1cd2": "Ett repository har nått sin gräns.",
+  "28aa5079382d9345": "Ett tidskänsligt jobb behöver maskinen för sig självt.",
+  "68675eda081c8da6": "Gränsen för överflöde är nådd.",
+  "2d7d4da0b3b62327": "Basavbilden för överflöde är inte redo.",
+  "0e9ec5f6abc564b6": "Överflödet väntar på att fördröjningen ska passera.",
+  "e1bf44f672ffd7a1": "Överflödets tidsskydd håller tillbaka jobb.",
+  "71237c1437a08a71": "Ett jobb hålls tillbaka.",
+  "7901e35a6dc875ff": "Ingen körarkredit finns tillgänglig.",
+  "cd5477f9ec235f98": "Den senaste statuskontrollen misslyckades.",
+  "86f7da3b72b1ede8": "Statuskontrollerna begränsas av anropsgränser.",
+  "8f7bf11aa4d0bf43": "En nödvändig åtkomsttoken är inte tillgänglig.",
+  "bf9e64b3a8868653": "Inget väntande jobb kan köras här.",
+  "1603e6df3a24c87d": "Maskinen töms och tar inte emot nya jobb.",
   "983b2b056cdc3088": "Försämrad",
   "c4955b010c0c6a0a": "Frånkopplad",
   "19f5400af7eb10ec": "Delvis",

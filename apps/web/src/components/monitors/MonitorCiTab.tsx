@@ -28,9 +28,11 @@ import {
   ciPrUrl,
   classifyCiJobs,
   resolveCiFeedView,
+  summarizeCiSlots,
   type CiConclusionKind,
 } from "./ciTab.logic";
 import { MonitorCiChart } from "./MonitorCiChart";
+import { MonitorCiRunners } from "./MonitorCiRunners";
 
 const CARD = "min-w-0 rounded-xl border bg-card p-3";
 const DIM = "text-muted-foreground";
@@ -157,6 +159,8 @@ export function MonitorCiTab({
   const oldestWait = jobs ? ciOldestWaitSec(jobs.waiting, view.clockMs) : null;
   const { recent, apiRequestsTotal } = snapshot;
   const dropped = snapshot.droppedRows ?? 0;
+  const slots = summarizeCiSlots(snapshot.pools, view.live);
+  const free = slots ? slots.ready + slots.held + slots.unreported : null;
   const runningLabel = gt({ context: "CI job state" })`Running`;
   const waitingLabel = gt({ context: "CI job state" })`Waiting`;
   const jobsCount = (count: number) =>
@@ -319,9 +323,12 @@ export function MonitorCiTab({
     <div className="grid gap-3">
       {statusBar}
       <div className={cn("grid gap-3", view.muted && DIM)}>
-        <section aria-label={gt`CI summary`} className={cn(CARD, "grid grid-cols-2 divide-x")}>
+        <section
+          aria-label={gt`CI summary`}
+          className={cn(CARD, "grid grid-cols-2 gap-y-2 @[420px]:grid-cols-3")}
+        >
           {summary.map(([label, value, sub], idx) => (
-            <div key={label} className={cn("min-w-0", idx === 0 ? "pe-3" : "ps-3")}>
+            <div key={label} className={cn("min-w-0", idx === 0 ? "pe-3" : "border-s ps-3")}>
               <div className={cn("text-xs", DIM)}>{label}</div>
               <div className="mt-1 text-xl font-semibold tabular-nums">
                 {value === null ? (
@@ -335,47 +342,84 @@ export function MonitorCiTab({
               {sub && <div className={cn("text-2xs tabular-nums", DIM)}>{sub}</div>}
             </div>
           ))}
-        </section>
-        <MonitorCiChart chart={chart} muted={view.muted} live={view.live} nowMs={nowMs} />
-        <section className={CARD}>
-          {jobGroups.map(([title, list, emptyMsg, mode], idx) => (
-            <div key={mode} className={cn(idx > 0 && "mt-4 border-t pt-3")}>
-              {cardHead(
-                title,
-                list &&
-                  (jobs?.capped
-                    ? gt`At least ${{ count: list.length }} (showing ${{ shown: jobs.shown }} of ${{ total: jobs.total }})`
-                    : jobsCount(list.length)),
-              )}
-              {!list || list.length === 0 ? (
-                <p className={cn("text-xs", DIM)}>{!list ? na : emptyMsg}</p>
+          <div
+            className={cn(
+              "col-span-2 min-w-0 border-t pt-2 @[420px]:col-span-1 @[420px]:border-s @[420px]:border-t-0 @[420px]:ps-3 @[420px]:pt-0",
+              !view.live && DIM,
+            )}
+          >
+            <div className={cn("text-xs", DIM)}>{gt`Free slots`}</div>
+            <div className="mt-1 text-xl font-semibold tabular-nums">
+              {free === null ? (
+                <span className={cn("text-sm font-normal", DIM)}>{na}</span>
+              ) : slots?.capped ? (
+                <span className="text-base">{gt`At least ${{ count: free }}`}</span>
               ) : (
-                <ul>{list.map((j, i) => renderJob(j, i, mode))}</ul>
+                free
               )}
             </div>
-          ))}
+            {slots && (
+              <div className={cn("text-2xs tabular-nums", DIM)}>
+                {gt`${{ ready: slots.ready }} ready, ${{ held: slots.held }} not taking jobs, ${{ unreported: slots.unreported }} reason not reported`}
+              </div>
+            )}
+            {slots && slots.uncounted > 0 && (
+              <div className={cn("text-2xs tabular-nums", DIM)}>
+                {gt`${plural({ count: slots.uncounted }, { one: part`${{ count: slots.uncounted }} machine not counted`, other: part`${{ count: slots.uncounted }} machines not counted` })}`}
+              </div>
+            )}
+          </div>
         </section>
-        <section className={CARD}>
-          {cardHead(
-            gt`Recent`,
-            recent
-              ? recentCapped
-                ? gt`Showing ${{ shown: recent.items.length }} of ${{ total: recent.total }}`
-                : jobsCount(recent.total)
-              : undefined,
-          )}
-          {!recent || recent.items.length === 0 ? (
-            <p className={cn("text-xs", DIM)}>
-              {!recent
-                ? na
-                : recentCapped
-                  ? gt`No recent jobs in the shown list.`
-                  : gt`No recent jobs.`}
-            </p>
-          ) : (
-            <ul>{recent.items.map(renderRecent)}</ul>
-          )}
-        </section>
+        <div className="grid min-w-0 gap-3 @[900px]:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)] @[900px]:grid-rows-[auto_auto_1fr] @[900px]:items-start">
+          <MonitorCiChart chart={chart} muted={view.muted} live={view.live} nowMs={nowMs} />
+          <section className={CARD}>
+            {jobGroups.map(([title, list, emptyMsg, mode], idx) => (
+              <div key={mode} className={cn(idx > 0 && "mt-4 border-t pt-3")}>
+                {cardHead(
+                  title,
+                  list &&
+                    (jobs?.capped
+                      ? gt`At least ${{ count: list.length }} (showing ${{ shown: jobs.shown }} of ${{ total: jobs.total }})`
+                      : jobsCount(list.length)),
+                )}
+                {!list || list.length === 0 ? (
+                  <p className={cn("text-xs", DIM)}>{!list ? na : emptyMsg}</p>
+                ) : (
+                  <ul>{list.map((j, i) => renderJob(j, i, mode))}</ul>
+                )}
+              </div>
+            ))}
+          </section>
+          <div className="min-w-0 @[900px]:col-start-2 @[900px]:row-span-3 @[900px]:row-start-1">
+            <MonitorCiRunners
+              pools={snapshot.pools}
+              chart={chart}
+              live={view.live}
+              fmtDur={fmtDur}
+            />
+          </div>
+          <section className={CARD}>
+            {cardHead(
+              gt`Recent`,
+              recent
+                ? recentCapped
+                  ? gt`Showing ${{ shown: recent.items.length }} of ${{ total: recent.total }}`
+                  : jobsCount(recent.total)
+                : undefined,
+            )}
+            {!recent || recent.items.length === 0 ? (
+              <p className={cn("text-xs", DIM)}>
+                {!recent
+                  ? na
+                  : recentCapped
+                    ? gt`No recent jobs in the shown list.`
+                    : gt`No recent jobs.`}
+              </p>
+            ) : (
+              <ul>{recent.items.map(renderRecent)}</ul>
+            )}
+          </section>
+        </div>
         {dropped > 0 && (
           <p className={cn("text-xs", DIM)}>
             {gt`${plural({ count: dropped }, { one: part`${{ count: dropped }} row in the CI snapshot could not be read.`, other: part`${{ count: dropped }} rows in the CI snapshot could not be read.` })}`}

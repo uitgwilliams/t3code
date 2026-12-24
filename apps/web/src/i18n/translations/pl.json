@@ -18599,6 +18599,71 @@
   "22f257d19888e1d5": "Teraz",
   "27a4384311575e06": "Legenda wykresu",
   "1c662a5b7b74b8a9": "Niepełna minuta",
+  "8ae150f20a4cea63": ["Zadanie nr ", ["job"]],
+  "3d9d88910b278526": "Nie podano powodu",
+  "b188b0edc08b4c07": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " miejsce."],
+        "few": [["count"], " miejsca."],
+        "many": [["count"], " miejsc."],
+        "other": [["count"], " miejsca."]
+      }
+    ]
+  ],
+  "9a5b037c32a14dcb": ["Ponowna próba za ", ["duration"], "."],
+  "086014d50966a7db": ["Czas wstrzymania ", ["duration"], "."],
+  "1b2e21bec97ad2ae": ["Repozytorium: ", ["repo"], "."],
+  "8b564e4634d894b1": [
+    ["host"],
+    ": zajęte miejsca: ",
+    ["used"],
+    " z ",
+    ["slots"],
+    ", gotowe: ",
+    ["ready"],
+    ", bez przyjmowania zadań: ",
+    ["held"],
+    ", bez podanego powodu: ",
+    ["unreported"]
+  ],
+  "574a0819fae61ce3": [["host"], ": nie podano liczby zajętych zadań"],
+  "0b11022afde81428": "Raport o miejscach jest nieaktualny.",
+  "7721c94f1fe63bda": "Nie udało się odczytać raportu o miejscach.",
+  "687823570e602843": "Raport o miejscach ma nieobsługiwaną wersję.",
+  "5cdadb32be321e43": "Raport o miejscach obejmuje tylko osobno włączane repozytorium.",
+  "7c6279e3d6ba04c0": ["Raport o miejscach obejmuje tylko ", ["repo"], "."],
+  "416de7e9bd7524ef": "Raport o miejscach nie podaje, co obejmuje.",
+  "18072ad2974414c0": "Tryb czuwania. Żadne miejsce nie jest otwarte.",
+  "63e781f1b3a550eb": "Ta maszyna zgłasza 0 miejsc.",
+  "441fa1bbbcb3ad6e": "Miejsca: nie podano",
+  "621612cdac33fd21": "Zajęte zadania: nie podano",
+  "ddac62fd2efa13bf": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " miejsce jest gotowe."],
+        "few": [["count"], " miejsca są gotowe."],
+        "many": [["count"], " miejsc jest gotowych."],
+        "other": [["count"], " miejsca jest gotowe."]
+      }
+    ]
+  ],
+  "ccbb40af82943a6b": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " wolne miejsce: nie podano powodu"],
+        "few": [["count"], " wolne miejsca: nie podano powodu"],
+        "many": [["count"], " wolnych miejsc: nie podano powodu"],
+        "other": [["count"], " wolnego miejsca: nie podano powodu"]
+      }
+    ]
+  ],
   "78c45740060bef13": [["rate"], "/s"],
   "e8f6b55327ac71ed": [["source"], ": ", ["platform"], " dostępne"],
   "2644167696e563e0": [["source"], ": ", ["platform"], " niedostępne"],
@@ -18889,6 +18954,11 @@
   "c2879fcb4586a015": ["Powiąż ", ["label"], " z innym komputerem"],
   "707b6166d96ab097": "Upuść na komputerze, aby powiązać",
   "d6d44db75e57322b": "W użyciu",
+  "d2ce80595f3f6eed": "Wolne, gotowe",
+  "ce6c5971dc8bdabd": "Wolne, nie przyjmuje zadań",
+  "ce1e7095eb6053a2": "Wolne, nie podano powodu",
+  "959fb861efb2ace8": "VM: nie podano",
+  "4f8f1ea138cfe802": ["VM: ", ["count"]],
   "34592a8c83a457e2": "Gotowość",
   "ac1779e153e2402e": "Nieużywane",
   "40f2237f3d34185f": "Logowanie odrzucone",
@@ -20545,9 +20615,34 @@
   "ded1f9bdb77eb094": ["Lista skrócona: wyświetlono ", ["shown"], " z ", ["total"]],
   "5e5dc782fe08a017": ["Najstarsze ", ["duration"]],
   "265df05a11b25324": ["Wyświetlono ", ["shown"], " z ", ["total"]],
+  "698537de35dce5c0": "Runnery",
+  "9709acfc9c830dd0": "Ostatnie znane dane. Żadne miejsce nie jest liczone jako gotowe.",
+  "d77531b1427f734d": "Brak runnerów.",
+  "9a1fa48d8a727283": "Legenda miejsc",
   "9341ac4950c7f651": ["Szczyt ", ["peak"]],
   "247fd8e96915c716": "Brak uruchomionych zadań na wyświetlonej liście.",
   "a63c42c3559eab70": "Podsumowanie CI",
+  "fe7b4a674d645d96": "Wolne miejsca",
+  "1694bd308f325e88": [
+    "gotowe: ",
+    ["ready"],
+    ", bez przyjmowania zadań: ",
+    ["held"],
+    ", bez podanego powodu: ",
+    ["unreported"]
+  ],
+  "c858728ff75f6bb0": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " maszyna niepoliczona"],
+        "few": [["count"], " maszyny niepoliczone"],
+        "many": [["count"], " maszyn niepoliczonych"],
+        "other": [["count"], " maszyny niepoliczonej"]
+      }
+    ]
+  ],
   "1220da0e06e152c0": "Brak uruchomionych zadań.",
   "ec73c8ee32e05b62": "Brak oczekujących zadań na wyświetlonej liście.",
   "8498ca456b6fb8bf": "Brak oczekujących zadań.",
@@ -20591,6 +20686,29 @@
   "e570f0684bf346db": "Nie zgłoszono żadnych maszyn.",
   "5d4f39bb5fdbaaa6": "Monitory",
   "e3585f5f249ab425": "Monitory są niedostępne dla tego połączenia.",
+  "83c7c2c81e3c1cfd": "Za mało miejsca na dysku.",
+  "788babb20c717937": "Pamięć jest mocno obciążona.",
+  "2a290dc0477f2e91": "Zbyt dużo zapisów do pliku wymiany.",
+  "0cab7c79fc2bfb7f": "Maszyna używa zbyt dużo pamięci wymiany.",
+  "fab4976c82742752": "Maszyna nie ma dość wolnej pamięci.",
+  "aadc0007a4397e6f": "Wolna pamięć nie wystarczyłaby w najgorszym przypadku.",
+  "fb800c5a129bbc3a": "Procesor jest mocno obciążony.",
+  "6a004e0d564ce12f": "Procesor jest zarezerwowany dla pracy wrażliwej na czas.",
+  "6f71b4d31b7f447c": "Budżet zasobów został wyczerpany.",
+  "05ebc17f8dff05a5": "Następna VM przekroczyłaby budżet zasobów.",
+  "6ce2f5de3b5a1cd2": "Repozytorium osiągnęło swój limit.",
+  "28aa5079382d9345": "Zadanie wrażliwe na czas potrzebuje maszyny na wyłączność.",
+  "68675eda081c8da6": "Osiągnięto limit przelewania.",
+  "2d7d4da0b3b62327": "Obraz bazowy przelewania nie jest gotowy.",
+  "0e9ec5f6abc564b6": "Przelewanie czeka na upływ opóźnienia.",
+  "e1bf44f672ffd7a1": "Zabezpieczenie czasowe przelewania wstrzymuje zadania.",
+  "71237c1437a08a71": "Zadanie jest wstrzymane.",
+  "7901e35a6dc875ff": "Brak dostępnego limitu runnerów.",
+  "cd5477f9ec235f98": "Ostatnie sprawdzenie stanu nie powiodło się.",
+  "86f7da3b72b1ede8": "Sprawdzanie stanu jest ograniczane limitem zapytań.",
+  "8f7bf11aa4d0bf43": "Wymagany token dostępu jest niedostępny.",
+  "bf9e64b3a8868653": "Żadne oczekujące zadanie nie może tu działać.",
+  "1603e6df3a24c87d": "Maszyna jest opróżniana i nie przyjmuje nowych zadań.",
   "983b2b056cdc3088": "Ograniczone",
   "c4955b010c0c6a0a": "Rozłączono",
   "19f5400af7eb10ec": "Częściowo",
