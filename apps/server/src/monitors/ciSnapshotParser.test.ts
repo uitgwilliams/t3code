@@ -732,6 +732,7 @@ describe("parseCiSnapshot", () => {
       "https://internal.invalid/wf",
       "/tmp/work",
       "~/dir/file",
+      "/usr/bin/runner",
       hex40,
       hex32,
     ]) {
@@ -773,7 +774,7 @@ describe("parseCiSnapshot", () => {
         pr: null,
         branch: "g3/some-name",
         pool: null,
-        runner: null,
+        runner: "[removed]",
         status: "in_progress",
         sinceMs: null,
         estimateSec: null,
@@ -1029,5 +1030,281 @@ describe("parseCiSnapshot", () => {
     expect(snap.history!.bair!.points[0]!.hosts).toEqual({ "host-a": { running: 3, queued: 1 } });
     // Dropped: limits(over-long + collision = 2) + history(over-long + collision = 2) + hosts(2 over-long + 1 collision = 3) = 7
     expect(snap.droppedRows).toBe(7);
+  });
+
+  it("D-1 (round 2): redacts backtick/bracket/punct-quoted paths and rejects identifiers containing 32+ hex", () => {
+    const hex32 = "abcdef0123456789abcdef0123456789";
+    const prefixedHex = `sha256:${hex32}`;
+    const snap = parseOk({
+      version: 3,
+      updated_at: 1000,
+      limits: {
+        [prefixedHex]: { slots: 2, timeout: 60 },
+        bair: { slots: 4, timeout: 60 },
+      },
+      pools: {
+        bair: [
+          { host: `host-${hex32}` },
+          {
+            host: "host-a",
+            g3_overflow_reason: `reason_${hex32}_end`,
+            hold_reason:
+              "failed on `/var/private-quoted/key` and 'C:/Users/bob/key' and <\\\\srv\\share\\secret> and |~/priv/id| and ;file:/etc/secret",
+            slot_holds: {
+              version: 1,
+              updated_at: 1000,
+              scope: "host",
+              holds: [
+                { code: `hold_${hex32}`, detail: "dropped" },
+                {
+                  code: "cooldown",
+                  detail: `cannot open \`/var/private-quoted/key\` for token=${hex32} or prefix_${hex32}_sfx`,
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    const encoded = encodeFeed({
+      type: "ci",
+      ci: {
+        state: "ok",
+        staleCause: null,
+        receivedVersion: null,
+        expectedVersion: null,
+        snapshot: snap,
+        lastGoodAtMs: 1_000_000,
+      },
+    });
+    const wire = JSON.stringify(encoded);
+    for (const leaked of [
+      prefixedHex,
+      hex32,
+      "/var/private-quoted/key",
+      "C:/Users/bob/key",
+      "\\\\srv\\share\\secret",
+      "~/priv/id",
+      "file:/etc/secret",
+    ]) {
+      expect(wire).not.toContain(leaked);
+    }
+    expect(Object.keys(snap.limits!)).toEqual(["bair"]);
+    const host = snap.pools!.bair!.items[0]!;
+    expect(host.host).toBe("host-a");
+    expect(host.g3OverflowReason).toBeNull();
+    expect(host.holdReason).toBe(
+      "failed on `[removed] and '[removed] and <[removed] and |[removed] and ;[removed]",
+    );
+    expect(host.slotHolds.holds.items).toEqual([
+      {
+        code: "cooldown",
+        slots: null,
+        repo: null,
+        jobId: null,
+        detail: "cannot open `[removed] for token=[removed] or prefix_[removed]_sfx",
+        cooldownSec: null,
+        retrySec: null,
+      },
+    ]);
+    // Dropped: limits(1) + bair(1) + holds(1) = 3
+    expect(snap.droppedRows).toBe(3);
+  });
+
+  it("F-6: parses 128k-char adversarial fields and a near-2 MiB multi-job snapshot in linear time without partial leaks", () => {
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      ["z", "z".repeat(128_000)],
+      ["/", "/".repeat(128_000)],
+      [":", ":".repeat(128_000)],
+      ["a:", "a:".repeat(64_000)],
+      ["hex", "abcdef01".repeat(16_000)],
+    ];
+    for (const [, text] of cases) {
+      const payload = enc({
+        version: 3,
+        updated_at: 1000,
+        jobs: [{ id: 700000000100, status: "in_progress", name: text }],
+      });
+      const res = parseCiSnapshot(payload);
+      expect(res.kind).toBe("ok");
+      if (res.kind === "ok") {
+        encodeFeed({
+          type: "ci",
+          ci: {
+            state: "ok",
+            staleCause: null,
+            receivedVersion: null,
+            expectedVersion: null,
+            snapshot: res.snapshot,
+            lastGoodAtMs: 1_000_000,
+          },
+        });
+      }
+    }
+
+    // Near-2 MiB snapshot with many 128k-char jobs.
+    const bigPayload = enc({
+      version: 3,
+      updated_at: 1000,
+      jobs: Array.from({ length: 14 }, (_, i) => ({
+        id: 700000000200 + i,
+        status: "in_progress",
+        name: cases[i % cases.length]![1],
+      })),
+    });
+    expect(bigPayload.byteLength).toBeGreaterThan(1_700_000);
+    expect(bigPayload.byteLength).toBeLessThan(2 * 1024 * 1024);
+    const bigRes = parseCiSnapshot(bigPayload);
+    expect(bigRes.kind).toBe("ok");
+
+    // Cut partial word at raw cap cannot leak half a path/key; output cap never splits [removed].
+    const cutSnap = parseOk({
+      version: 3,
+      updated_at: 1000,
+      jobs: [
+        {
+          id: 700000000301,
+          status: "in_progress",
+          name: `prefix ${"w ".repeat(235)}/tmp/secret/very-long-private-path-tail`,
+        },
+        {
+          id: 700000000302,
+          status: "in_progress",
+          name: `${"a ".repeat(58)}/tmp/secret`,
+        },
+      ],
+    });
+    const wire = JSON.stringify(
+      encodeFeed({
+        type: "ci",
+        ci: {
+          state: "ok",
+          staleCause: null,
+          receivedVersion: null,
+          expectedVersion: null,
+          snapshot: cutSnap,
+          lastGoodAtMs: 1_000_000,
+        },
+      }),
+    );
+    expect(wire).not.toContain("/tmp/secret");
+    expect(cutSnap.jobs!.items[1]!.name).not.toContain("[rem");
+    expect(cutSnap.jobs!.items[1]!.name!.length).toBeLessThanOrEqual(120);
+  });
+
+  it("F-7: accepts systemd \\xNN escapes for unit fields only and treats job runner as redacted free text", () => {
+    const escapedUnit = "runner@linux\\x2d01.service";
+    const escapedBairUnit = "bair@host\\x2d01.service";
+    const hex32 = "abcdef0123456789abcdef0123456789";
+    const snap = parseOk({
+      version: 3,
+      updated_at: 1000,
+      pools: {
+        linux: [
+          { unit: escapedUnit, state: "idle", vms: 1 },
+          { unit: "runner-plain.service", state: "busy", vms: 2 },
+          { unit: "C:\\Users\\bad", state: "idle" },
+          { unit: "bad\\xZZ.service", state: "idle" },
+          { unit: `runner@${hex32}.service`, state: "idle" },
+          { unit: "bad unit", state: "idle" },
+        ],
+        bair: [{ host: "host-a", unit: escapedBairUnit }, { host: "host\\x2dbad" }],
+      },
+      jobs: [
+        {
+          id: 700000000401,
+          status: "in_progress",
+          name: "build",
+          runner: "Linux Runner 01",
+        },
+        {
+          id: 700000000402,
+          status: "in_progress",
+          name: "test",
+          runner: "Runner at /tmp/priv-runner",
+        },
+      ],
+    });
+    encodeFeed({
+      type: "ci",
+      ci: {
+        state: "ok",
+        staleCause: null,
+        receivedVersion: null,
+        expectedVersion: null,
+        snapshot: snap,
+        lastGoodAtMs: 1_000_000,
+      },
+    });
+    expect(snap.pools!.linux!.items).toEqual([
+      { unit: escapedUnit, state: "idle", vms: 1 },
+      { unit: "runner-plain.service", state: "busy", vms: 2 },
+    ]);
+    expect(snap.pools!.linux!.total).toBe(2);
+    expect(snap.pools!.bair!.items.map((h) => ({ host: h.host, unit: h.unit }))).toEqual([
+      { host: "host-a", unit: escapedBairUnit },
+    ]);
+    expect(snap.jobs!.items.map((j) => j.runner)).toEqual([
+      "Linux Runner 01",
+      "Runner at [removed]",
+    ]);
+    // Dropped: 4 bad linux units + 1 bad bair host (escapes not allowed on host) = 5
+    expect(snap.droppedRows).toBe(5);
+  });
+
+  it("F-8: preserves profile:linux-x64 and ordinary slash/colon near-miss text unchanged", () => {
+    const snap = parseOk({
+      version: 3,
+      updated_at: 1000,
+      pools: {
+        bair: [
+          {
+            host: "host-a",
+            hold_reason: "waiting for profile:linux-x64 and/or I/O 10/12",
+            slot_holds: {
+              version: 1,
+              updated_at: 1000,
+              scope: "host",
+              holds: [
+                {
+                  code: "cooldown",
+                  detail: "waiting for profile:linux-x64 before retry on owner/some.repo",
+                },
+              ],
+            },
+          },
+        ],
+      },
+      jobs: [
+        {
+          id: 700000000501,
+          status: "in_progress",
+          workflow: "CI a/b I/O",
+          name: "build profile:linux-x64 10/12 and/or owner/some.repo",
+          branch: "feature/release-1.2",
+        },
+      ],
+    });
+    encodeFeed({
+      type: "ci",
+      ci: {
+        state: "ok",
+        staleCause: null,
+        receivedVersion: null,
+        expectedVersion: null,
+        snapshot: snap,
+        lastGoodAtMs: 1_000_000,
+      },
+    });
+    const host = snap.pools!.bair!.items[0]!;
+    expect(host.holdReason).toBe("waiting for profile:linux-x64 and/or I/O 10/12");
+    expect(host.slotHolds.holds.items[0]!.detail).toBe(
+      "waiting for profile:linux-x64 before retry on owner/some.repo",
+    );
+    expect(snap.jobs!.items[0]).toMatchObject({
+      workflow: "CI a/b I/O",
+      name: "build profile:linux-x64 10/12 and/or owner/some.repo",
+      branch: "feature/release-1.2",
+    });
   });
 });

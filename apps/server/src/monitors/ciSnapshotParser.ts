@@ -12,11 +12,172 @@ import * as Schema from "effect/Schema";
 const CAP = { jobs: 200, recent: 50, history: 60, pool: 64, holds: 64, repos: 128, map: 16 };
 const MAX_DURATION_SECONDS = 10 * 365 * 24 * 60 * 60;
 const MAX_DURATION_MINUTES = 10 * 365 * 24 * 60;
+const FREE_TEXT_INPUT_MULT = 4;
+const IDENT_RAW_PAD = 32;
+const HEX_RUN_MIN = 32;
+const REDACTED = "[removed]";
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const IDENT_RE = /^[A-Za-z0-9._:@-]+$/;
-const BARE_HEX_RE = /^[0-9a-fA-F]{32,}$/;
-const PRIVATE_TEXT_RE =
-  /(?:[A-Za-z][A-Za-z0-9+.-]*:\/\/[^\s)\]}"',;]+|file:[^\s)\]}"',;]+|(?:^|(?<=[\s([{"'=,:]))(?:~[A-Za-z0-9._-]*\/[^\s)\]}"',;]*|[A-Za-z]:[\\/][^\s)\]}"',;]*|\\\\[^\s)\]}"',;]+|\/[^\s)\]}"',;]+)|(?<![0-9a-fA-F])[0-9a-fA-F]{32,}(?![0-9a-fA-F]))/g;
+
+const isAsciiLetter = (c: number) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+const isHexCode = (c: number) =>
+  (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+const isWsCode = (c: number) =>
+  c === 32 || (c >= 9 && c <= 13) || c === 160 || c === 0x2028 || c === 0x2029;
+const isIdentChar = (c: number) =>
+  (c >= 48 && c <= 57) ||
+  isAsciiLetter(c) ||
+  c === 46 ||
+  c === 95 ||
+  c === 58 ||
+  c === 64 ||
+  c === 45;
+const isSchemeChar = (c: number) =>
+  (c >= 48 && c <= 57) || isAsciiLetter(c) || c === 43 || c === 46 || c === 45;
+const isTildeUserChar = (c: number) =>
+  (c >= 48 && c <= 57) || isAsciiLetter(c) || c === 46 || c === 95 || c === 45;
+const isBoundaryBlocker = (c: number) =>
+  (c >= 48 && c <= 57) ||
+  isAsciiLetter(c) ||
+  c === 46 ||
+  c === 95 ||
+  c === 45 ||
+  c === 126 ||
+  c === 64;
+
+const isValidIdent = (s: string, allowSystemdEscape: boolean): boolean => {
+  let hexRun = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (
+      allowSystemdEscape &&
+      c === 92 &&
+      i + 3 < s.length &&
+      s.charCodeAt(i + 1) === 120 &&
+      isHexCode(s.charCodeAt(i + 2)) &&
+      isHexCode(s.charCodeAt(i + 3))
+    ) {
+      hexRun = 0;
+      i += 3;
+      continue;
+    }
+    if (!isIdentChar(c)) return false;
+    if (isHexCode(c)) {
+      if (++hexRun >= HEX_RUN_MIN) return false;
+    } else {
+      hexRun = 0;
+    }
+  }
+  return true;
+};
+
+const redactHexRuns = (w: string): string => {
+  let out = "";
+  let last = 0;
+  let i = 0;
+  while (i < w.length) {
+    if (!isHexCode(w.charCodeAt(i))) {
+      i += 1;
+      continue;
+    }
+    const start = i;
+    while (i < w.length && isHexCode(w.charCodeAt(i))) i += 1;
+    if (i - start >= HEX_RUN_MIN) {
+      out += w.slice(last, start) + REDACTED;
+      last = i;
+    }
+  }
+  return last === 0 ? w : out + w.slice(last);
+};
+
+const redactWord = (w: string): string => {
+  let schemeFailEnd = 0;
+  let tildeFailEnd = 0;
+  for (let i = 0; i < w.length; i += 1) {
+    if (i > 0 && isBoundaryBlocker(w.charCodeAt(i - 1))) continue;
+    const c = w.charCodeAt(i);
+    if (c === 47 && i + 1 < w.length) return redactHexRuns(w.slice(0, i)) + REDACTED;
+    if (c === 126 && i >= tildeFailEnd) {
+      let j = i + 1;
+      while (j < w.length && isTildeUserChar(w.charCodeAt(j))) j += 1;
+      if (j + 1 < w.length && w.charCodeAt(j) === 47) {
+        return redactHexRuns(w.slice(0, i)) + REDACTED;
+      }
+      tildeFailEnd = j;
+    }
+    if (c === 92 && i + 2 < w.length && w.charCodeAt(i + 1) === 92) {
+      return redactHexRuns(w.slice(0, i)) + REDACTED;
+    }
+    if (
+      isAsciiLetter(c) &&
+      i + 2 < w.length &&
+      w.charCodeAt(i + 1) === 58 &&
+      (w.charCodeAt(i + 2) === 92 || w.charCodeAt(i + 2) === 47)
+    ) {
+      return redactHexRuns(w.slice(0, i)) + REDACTED;
+    }
+    if (
+      (c === 102 || c === 70) &&
+      i + 5 < w.length &&
+      w.slice(i, i + 5).toLowerCase() === "file:"
+    ) {
+      return redactHexRuns(w.slice(0, i)) + REDACTED;
+    }
+    if (isAsciiLetter(c) && i >= schemeFailEnd) {
+      let j = i + 1;
+      while (j < w.length && isSchemeChar(w.charCodeAt(j))) j += 1;
+      if (
+        j + 2 < w.length &&
+        w.charCodeAt(j) === 58 &&
+        w.charCodeAt(j + 1) === 47 &&
+        w.charCodeAt(j + 2) === 47
+      ) {
+        return redactHexRuns(w.slice(0, i)) + REDACTED;
+      }
+      schemeFailEnd = j;
+    }
+  }
+  return redactHexRuns(w);
+};
+
+const truncateKeepingRedacted = (s: string, max: number): string => {
+  if (s.length <= max) return s;
+  let cut = max;
+  const markerIdx = s.lastIndexOf(REDACTED, max - 1);
+  if (markerIdx !== -1 && markerIdx + REDACTED.length > max) {
+    cut = markerIdx;
+  }
+  return s.slice(0, cut).trimEnd();
+};
+
+const parseText = (v: unknown, max: number, kind: "ident" | "unit" | "free"): string | null => {
+  if (typeof v !== "string" || v.length === 0) return null;
+  if (kind !== "free") {
+    if (v.length > max + IDENT_RAW_PAD) return null;
+    const clean = v.replace(/\p{Cc}/gu, "").trim();
+    return clean.length === 0 || clean.length > max || !isValidIdent(clean, kind === "unit")
+      ? null
+      : clean;
+  }
+  const rawLimit = max * FREE_TEXT_INPUT_MULT;
+  let raw = v;
+  if (raw.length > rawLimit) {
+    const splitMidWord = !isWsCode(raw.charCodeAt(rawLimit));
+    raw = raw.slice(0, rawLimit);
+    if (splitMidWord) {
+      let lastWs = raw.length - 1;
+      while (lastWs >= 0 && !isWsCode(raw.charCodeAt(lastWs))) lastWs -= 1;
+      if (lastWs < 0) return null;
+      raw = raw.slice(0, lastWs);
+    }
+  }
+  const clean = raw
+    .replace(/[\t\n\r\v\f]/g, " ")
+    .replace(/\p{Cc}/gu, "")
+    .trim();
+  if (clean.length === 0) return null;
+  const out = truncateKeepingRedacted(clean.split(/\s+/).map(redactWord).join(" "), max);
+  return out.length === 0 ? null : out;
+};
 
 const lenient = <A>(schema: Schema.Decoder<A>) => {
   const decode = Schema.decodeUnknownOption(schema);
@@ -41,21 +202,9 @@ const epochMs = (v: unknown) => {
   const ms = Math.round(s * 1000);
   return Number.isSafeInteger(ms) ? ms : null;
 };
-const ident = (v: unknown, max: number): string | null => {
-  if (typeof v !== "string") return null;
-  const clean = v.replace(/\p{Cc}/gu, "").trim();
-  return clean.length === 0 ||
-    clean.length > max ||
-    !IDENT_RE.test(clean) ||
-    BARE_HEX_RE.test(clean)
-    ? null
-    : clean;
-};
-const freeText = (v: unknown, max = 120): string | null => {
-  if (typeof v !== "string") return null;
-  const clean = v.replace(/\p{Cc}/gu, "").trim();
-  return clean.length === 0 ? null : clean.replace(PRIVATE_TEXT_RE, "[removed]").slice(0, max);
-};
+const ident = (v: unknown, max: number) => parseText(v, max, "ident");
+const unitName = (v: unknown, max: number) => parseText(v, max, "unit");
+const freeText = (v: unknown, max = 120) => parseText(v, max, "free");
 const repo = (v: unknown): string | null => {
   if (typeof v !== "string" || v.length > 140) return null;
   const m = /^([A-Za-z0-9][A-Za-z0-9._-]{0,63})\/([A-Za-z0-9._-]{1,100})$/.exec(v);
@@ -66,7 +215,7 @@ const repo = (v: unknown): string | null => {
 const digits = (v: unknown): string | null =>
   typeof v === "number" && Number.isSafeInteger(v) && v > 0
     ? String(v)
-    : typeof v === "string" && /^[1-9]\d{0,24}$/.test(v)
+    : typeof v === "string" && v.length <= 25 && /^[1-9]\d{0,24}$/.test(v)
       ? v
       : null;
 const pr = (v: unknown): number | null => {
@@ -188,7 +337,10 @@ function parseSlotHolds(
   const hasRawScope = raw.scope !== undefined && raw.scope !== null;
   const hasRawRepo = raw.repo !== undefined && raw.repo !== null;
   const rawScopeClean =
-    typeof raw.scope === "string" && raw.scope === raw.scope.trim() && !/\p{Cc}/u.test(raw.scope)
+    typeof raw.scope === "string" &&
+    raw.scope.length <= 64 &&
+    raw.scope === raw.scope.trim() &&
+    !/\p{Cc}/u.test(raw.scope)
       ? ident(raw.scope, 64)
       : null;
   const [activeSlots, maxSlots, scope, reportRepo] = [
@@ -263,7 +415,7 @@ const parseBairHost = (r: unknown, drop: () => void): MonitorsCiBairHost | null 
     : null;
   const g3OverflowConfigured = bool(r.g3_overflow_configured);
   return {
-    unit: ident(r.unit, 120),
+    unit: unitName(r.unit, 120),
     host,
     state: ident(r.state, 40),
     slots: int(r.slots),
@@ -297,7 +449,7 @@ const parseBairHost = (r: unknown, drop: () => void): MonitorsCiBairHost | null 
 
 const parseRunner = (r: unknown) => {
   if (!isRec(r)) return null;
-  const unit = ident(r.unit, 120);
+  const unit = unitName(r.unit, 120);
   return unit === null ? null : { unit, state: ident(r.state, 40), vms: int(r.vms) };
 };
 
@@ -399,7 +551,7 @@ export function parseCiSnapshot(bytes: Uint8Array) {
         : {
             ...base,
             pool: ident(item.pool, 40),
-            runner: ident(item.runner, 120),
+            runner: freeText(item.runner, 120),
             status,
             sinceMs: epochMs(item.since),
             estimateSec: durSec(item.estimate),
