@@ -14,6 +14,7 @@ import {
   CI_NEUTRAL_BAR,
   CI_OTHER_COLOR,
   CI_SERIES_PALETTE,
+  ciAge,
   ciElapsedSec,
   ciHoldSentence,
   ciJobBarColor,
@@ -21,6 +22,8 @@ import {
   ciJobEstimate,
   ciJobUrl,
   ciOldestWaitSec,
+  ciOverflowReason,
+  ciReportsOverflow,
   ciPrUrl,
   ciSlotReportNote,
   ciSlotSegments,
@@ -42,7 +45,7 @@ function makeSnapshot(overrides: Partial<MonitorsCiSnapshot> = {}): MonitorsCiSn
     limits: null,
     history: null,
     pools: null,
-    jobs: null,
+    jobs: { items: [], total: 0 },
     recent: null,
     droppedRows: 0,
     ...overrides,
@@ -121,6 +124,39 @@ describe("resolveCiFeedView", () => {
       muted: true,
       ageSec: 90,
     });
+  });
+
+  // What the server parser returns for `"pools": {}`.
+  const unreportedPools = { linux: null, win: null, g3: null, bair: null };
+  const emptyList = { items: [], total: 0 };
+  const unread = { history: null, pools: null, jobs: null, recent: null };
+  const liveKind = (readings: Partial<MonitorsCiSnapshot>) => {
+    const state = makeCiState({ snapshot: makeSnapshot({ ...unread, ...readings }) });
+    return resolveCiFeedView(state, true, false, NOW);
+  };
+
+  it.each<[string, Partial<MonitorsCiSnapshot>]>([
+    ["nothing", {}],
+    ["all-null pools", { pools: unreportedPools }],
+    ["an empty history", { history: {} }],
+    ["only empty series", { history: { "pool-a": { points: [], total: 0 } } }],
+  ])("names a current snapshot with %s as having no readings", (_name, readings) => {
+    expect(liveKind(readings)).toMatchObject({
+      kind: "no_readings",
+      live: true,
+      muted: false,
+      ageSec: 8,
+    });
+  });
+
+  const point = { atMs: NOW - 60_000, running: 0, queued: 0, hosts: null };
+  it.each<[string, Partial<MonitorsCiSnapshot>]>([
+    ["recent jobs only", { recent: emptyList }],
+    ["one empty reported pool", { pools: { ...unreportedPools, linux: emptyList } }],
+    ["an empty jobs list", { jobs: emptyList }],
+    ["a history point", { history: { "pool-a": { points: [point], total: 1 } } }],
+  ])("keeps a snapshot reporting %s ok", (_name, readings) => {
+    expect(liveKind(readings).kind).toBe("ok");
   });
 
   it("resolves ok and all three stale causes without negative age", () => {
@@ -852,5 +888,70 @@ describe("CI slot counting", () => {
         true,
       ),
     ).toEqual({ ready: 3, held: 0, unreported: 0, uncounted: 1, capped: true, atLeast: false });
+  });
+});
+
+describe("CI controller ages", () => {
+  it("reports a missing time as missing, never as an age", () => {
+    expect(ciAge(null, NOW)).toEqual({ kind: "missing" });
+  });
+
+  it("does not read a future time as zero seconds ago", () => {
+    expect(ciAge(NOW + 5_000, NOW)).toEqual({ kind: "ahead" });
+    expect(ciAge(NOW + 1_000, NOW)).toEqual({ kind: "ahead" });
+  });
+
+  it("counts whole seconds up to the clock it is given", () => {
+    expect(ciAge(NOW - 90_500, NOW)).toEqual({ kind: "age", sec: 90 });
+    // The clock ticks in whole seconds, so a reading inside the current second is not ahead.
+    expect(ciAge(NOW + 400, NOW)).toEqual({ kind: "age", sec: 0 });
+  });
+});
+
+describe("CI overflow", () => {
+  it.each([
+    "ready",
+    "overflow_disabled",
+    "overflow_base_unready",
+    "overflow_image_unknown",
+    "overflow_image_mismatch",
+  ])("has words for %s", (code) => {
+    expect(ciOverflowReason(code)).not.toBeNull();
+  });
+
+  it.each(["something_new", "constructor", "__proto__", "toString", ""])(
+    "has no words for the unknown code %j",
+    (code) => {
+      expect(ciOverflowReason(code)).toBeNull();
+    },
+  );
+
+  it("counts a machine as reporting when any overflow value is present, zero and false too", () => {
+    const none = makeHost({
+      overflowMode: null,
+      overflowActiveJobs: null,
+      g3OverflowConfigured: null,
+      g3OverflowEligible: null,
+      g3OverflowReason: null,
+      effectiveLimits: {
+        maxParallel: null,
+        maxJobMinutes: null,
+        overflowAfterSec: null,
+        overflowMaxParallel: null,
+      },
+    });
+    expect(ciReportsOverflow(none)).toBe(false);
+    const sourced = { value: 0, source: "installed_config" as const };
+    for (const overrides of [
+      { overflowMode: "auto" },
+      { overflowActiveJobs: 0 },
+      { g3OverflowConfigured: false },
+      { g3OverflowEligible: false },
+      { g3OverflowReason: "ready" },
+      { effectiveLimits: { ...none.effectiveLimits, overflowAfterSec: sourced } },
+      { effectiveLimits: { ...none.effectiveLimits, overflowMaxParallel: sourced } },
+    ]) {
+      expect(ciReportsOverflow({ ...none, ...overrides })).toBe(true);
+    }
   });
 });

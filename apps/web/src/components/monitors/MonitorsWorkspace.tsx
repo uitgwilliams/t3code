@@ -3,7 +3,7 @@ import { type EnvironmentId, type MonitorMachine, type MonitorsSnapshot } from "
 import { AsyncResult } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import { ActivityIcon, ArrowLeftIcon, Maximize2Icon, PanelRightIcon, XIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { useNowSecond } from "../../hooks/useNowSecond";
 import { formatBytes } from "../../lib/formatBytes";
 import { cn } from "../../lib/utils";
@@ -14,6 +14,7 @@ import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 import { useMonitorUptime } from "./machineDetail.logic";
+import { MonitorCiOverviewCard } from "./MonitorCiOverviewCard";
 import { MonitorCiTab } from "./MonitorCiTab";
 import { MonitorMachineDetail } from "./MonitorMachineDetail";
 import { monitorStatus, resolveMonitorTab } from "./monitors.logic";
@@ -141,6 +142,7 @@ function MonitorReadings({
   connected: boolean;
 }) {
   const gt = useGT();
+  const ciTabRef = useRef<HTMLButtonElement>(null);
   const feed = useAtomValue(serverEnvironment.monitorsFeed({ environmentId, input: {} }));
   const snapshot = AsyncResult.getOrElse(feed, () => null);
   const machines = snapshot?.machines ?? EMPTY_MACHINES;
@@ -163,7 +165,7 @@ function MonitorReadings({
               {label}
             </ToggleGroupItem>
           ))}
-          <ToggleGroupItem value="ci">
+          <ToggleGroupItem ref={ciTabRef} value="ci">
             <T>CI</T>
           </ToggleGroupItem>
         </ToggleGroup>
@@ -183,24 +185,38 @@ function MonitorReadings({
               header={<MachineHeading machine={machine} connected={connected} />}
               stale={monitorStatus(machine, connected) !== "live"}
             />
-          ) : machines.length ? (
-            <div className="grid gap-3 @[820px]:grid-cols-2">
-              {machines.map((machine) => (
-                <MachineCard key={machine.id} machine={machine} connected={connected} />
-              ))}
-            </div>
-          ) : !connected || feed._tag === "Failure" ? (
-            <p className="text-sm text-muted-foreground">
-              {connected ? gt`Monitor readings are unavailable.` : gt`Server disconnected`}
-            </p>
-          ) : feed._tag === "Initial" ? (
-            <div aria-label={gt`Starting`} aria-busy="true">
-              <ReadingSkeleton />
-            </div>
           ) : (
-            <p className="text-sm text-muted-foreground">
-              <T>No machines reported.</T>
-            </p>
+            <div className="grid gap-3">
+              <MonitorCiOverviewCard
+                ci={snapshot?.ci ?? null}
+                connected={connected}
+                failed={feed._tag === "Failure"}
+                onOpen={() => {
+                  // The card unmounts with this tab, so focus moves to the CI tab first.
+                  ciTabRef.current?.focus();
+                  onTab("ci");
+                }}
+              />
+              {machines.length ? (
+                <div className="grid gap-3 @[820px]:grid-cols-2">
+                  {machines.map((machine) => (
+                    <MachineCard key={machine.id} machine={machine} connected={connected} />
+                  ))}
+                </div>
+              ) : !connected || feed._tag === "Failure" ? (
+                <p className="text-sm text-muted-foreground">
+                  {connected ? gt`Monitor readings are unavailable.` : gt`Server disconnected`}
+                </p>
+              ) : feed._tag === "Initial" ? (
+                <div aria-label={gt`Starting`} aria-busy="true">
+                  <ReadingSkeleton />
+                </div>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  <T>No machines reported.</T>
+                </p>
+              )}
+            </div>
           )}
         </div>
       </div>
