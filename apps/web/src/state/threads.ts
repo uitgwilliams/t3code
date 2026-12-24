@@ -98,7 +98,9 @@ export const deskPmQuestionsAtom = createDeskPmQuestionsAtom({
   serverConfigAtom: serverEnvironment.configValueAtom,
   shellStateAtom: environmentShell.stateValueAtom,
   threadShellAtom: environmentThreadShells.threadShellAtom,
-  threadStateAtom: environmentThreadDetails.stateAtom,
+  confirmedThreadStateAtom: createEnvironmentThreadDetailAtoms(
+    environmentThreads.confirmedStateAtom,
+  ).stateAtom,
   connectionPhaseAtom: environmentPresentations.connectionPhaseAtom,
 });
 

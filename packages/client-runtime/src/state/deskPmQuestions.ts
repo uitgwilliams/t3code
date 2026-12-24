@@ -159,7 +159,7 @@ export function createDeskPmQuestionsAtom(input: {
   readonly serverConfigAtom: (environmentId: EnvironmentId) => Atom.Atom<ServerConfig | null>;
   readonly shellStateAtom: (environmentId: EnvironmentId) => Atom.Atom<EnvironmentShellState>;
   readonly threadShellAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadShell | null>;
-  readonly threadStateAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadState>;
+  readonly confirmedThreadStateAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadState>;
   readonly connectionPhaseAtom: (
     environmentId: EnvironmentId,
   ) => Atom.Atom<EnvironmentConnectionPhase | undefined>;
@@ -204,7 +204,7 @@ export function createDeskPmQuestionsAtom(input: {
         }
         let reason = shellReason;
         if (shell !== null && shell.source.pendingRuntimeRequest !== null) {
-          const state = get(input.threadStateAtom(ref));
+          const state = get(input.confirmedThreadStateAtom(ref));
           if (state.status === "deleted") continue;
           const pm = readPmRequests(shell, state);
           reason ??= pm.reason;

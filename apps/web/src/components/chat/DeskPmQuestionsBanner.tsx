@@ -272,6 +272,13 @@ export function DeskPmQuestionsCard(props: {
       onFocus={(event) => {
         focused.current = event.target;
       }}
+      // Removing the focused button may also blur it, and so does leaving the window; keep both.
+      onBlur={({ target }) => {
+        queueMicrotask(() => {
+          if (focused.current === target && target.isConnected && document.activeElement !== target)
+            focused.current = null;
+        });
+      }}
     >
       <ComposerBanner.Root>
         {links.length + unknown.length > 0 ? (

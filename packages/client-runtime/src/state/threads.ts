@@ -13,21 +13,27 @@ import { EMPTY_ENVIRONMENT_THREAD_STATE } from "./threadState.ts";
 export function createEnvironmentThreadStateAtoms<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentThreads.EnvironmentThreads | R, E>,
 ) {
-  const family = Atom.family((key: string) => {
-    const ref = parseThreadKey(key);
-    return runtime
-      .atom(
-        Stream.unwrap(
-          Effect.map(EnvironmentThreads.EnvironmentThreads, (threads) => threads.changes(ref)),
-        ),
-        { initialValue: EMPTY_ENVIRONMENT_THREAD_STATE },
-      )
-      .pipe(Atom.setIdleTTL(0), Atom.withLabel(`environment-thread-state:${key}`));
-  });
+  const stateFamily = (read: "changes" | "confirmedChanges", label: string) =>
+    Atom.family((key: string) => {
+      const ref = parseThreadKey(key);
+      return runtime
+        .atom(
+          Stream.unwrap(
+            Effect.map(EnvironmentThreads.EnvironmentThreads, (threads) => threads[read](ref)),
+          ),
+          { initialValue: EMPTY_ENVIRONMENT_THREAD_STATE },
+        )
+        .pipe(Atom.setIdleTTL(0), Atom.withLabel(`${label}:${key}`));
+    });
+  const family = stateFamily("changes", "environment-thread-state");
+  const confirmedFamily = stateFamily("confirmedChanges", "environment-thread-confirmed-state");
 
   return {
     stateAtom: (environmentId: EnvironmentIdType, threadId: ThreadIdType) =>
       family(threadKey({ environmentId, threadId })),
+    /** For readers that must not show a state this subscription has not confirmed yet. */
+    confirmedStateAtom: (environmentId: EnvironmentIdType, threadId: ThreadIdType) =>
+      confirmedFamily(threadKey({ environmentId, threadId })),
   };
 }
 

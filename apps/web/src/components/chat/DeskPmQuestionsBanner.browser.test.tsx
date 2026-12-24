@@ -328,6 +328,27 @@ it("F-3 moves focus to the open card when the focused button goes away", async (
   }
 });
 
+it("N-1 leaves focus alone when the user left the button before it goes away", async () => {
+  await using screen = await render(
+    <>
+      <p>Transcript</p>
+      {card({ questions: [olderThan, newerThan] })}
+    </>,
+  );
+  const name = "Show the question from Setup PM";
+  (screen.getByRole("button", { name }).element() as HTMLElement).focus();
+  await screen.getByText("Transcript").click();
+  expect(document.activeElement).toBe(document.body);
+  await screen.rerender(
+    <>
+      <p>Transcript</p>
+      {card({ questions: [newerThan] })}
+    </>,
+  );
+  await expect.element(screen.getByText("Newer question")).toBeInTheDocument();
+  expect(document.activeElement).toBe(document.body);
+});
+
 it("F-4 wraps a long PM name instead of overflowing a narrow card", async () => {
   const name = "Cross-application customer rollout and environment configuration project";
   await using screen = await render(

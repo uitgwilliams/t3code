@@ -1,24 +1,38 @@
+import { it as effectIt } from "@effect/vitest";
 import {
   EnvironmentId,
+  EventId,
+  NodeId,
+  ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2ThreadStreamItem,
   ProjectId,
   RuntimeRequestId,
   ThreadId,
+  TurnItemId,
+  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2ThreadShell,
   type ScopedThreadRef,
   type ServerConfig,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it } from "vite-plus/test";
 
+import { awaitAtom, makeAtomRuntime, recordRpcStream } from "../../testkit/story/Runner.ts";
+import * as Story from "../../testkit/story/Story.ts";
 import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import { createDeskPmQuestionsAtom } from "./deskPmQuestions.ts";
 import { threadKey } from "./entities.ts";
 import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "./environmentShells.ts";
 import { presentThreadShell, type EnvironmentThreadShell } from "./models.ts";
 import { v2Now, v2Projection, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
+import { createEnvironmentThreadDetailAtoms } from "./threadDetail.ts";
+import { createEnvironmentThreadStateAtoms } from "./threads.ts";
 import { EMPTY_ENVIRONMENT_THREAD_STATE, type EnvironmentThreadState } from "./threadState.ts";
 
 const environmentId = EnvironmentId.make("local");
@@ -138,7 +152,7 @@ function setup() {
       shellReads.add(threadKey(ref));
       return shells(ref.threadId);
     },
-    threadStateAtom: (ref) => subscriptions(ref.threadId),
+    confirmedThreadStateAtom: (ref) => subscriptions(ref.threadId),
   });
   // The registry drops unused atoms in a scheduled task; `settle` runs those.
   const tasks: Array<() => void> = [];
@@ -495,4 +509,152 @@ it("F-6 says disconnected, not loading, before the first shell snapshot", () => 
   app.registry.set(app.connectionPhaseAtom, "offline");
   app.registry.set(app.shellStateAtom, { ...EMPTY_SHELL_STATE, error: Option.some({} as never) });
   expect(reasons()).toEqual(["failed", "failed"]);
+});
+
+const encodeStreamItem = Schema.encodeSync(Schema.toCodecJson(OrchestrationV2ThreadStreamItem));
+const storedRequest = (id: string): OrchestrationV2RuntimeRequest => ({
+  id: RuntimeRequestId.make(id),
+  nodeId: NodeId.make(`node-${id}`),
+  providerTurnId: null,
+  nativeRequestRef: null,
+  kind: "user_input",
+  status: "pending",
+  responseCapability: { type: "message" },
+  createdAt: v2Now,
+  resolvedAt: null,
+});
+const twoQuestions: OrchestrationV2ThreadProjection = {
+  ...Story.Thread.projection({
+    threadId: first,
+    turnItems: ["a", "b"].map((id, ordinal) => ({
+      id: TurnItemId.make(`card-${id}`),
+      threadId: first,
+      runId: null,
+      nodeId: NodeId.make(`node-${id}`),
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal,
+      status: "running",
+      title: null,
+      startedAt: v2Now,
+      completedAt: null,
+      updatedAt: v2Now,
+      type: "user_input_request",
+      requestId: RuntimeRequestId.make(id),
+      questions: [{ id: "q", header: "Q", question: `Question ${id}?`, options: [] }],
+    })),
+  }),
+  runtimeRequests: [storedRequest("a"), storedRequest("b")],
+};
+const answeredA: OrchestrationV2ThreadStreamItem = {
+  kind: "event",
+  sequence: 2,
+  event: {
+    id: EventId.make("answered-a"),
+    type: "runtime-request.updated",
+    threadId: first,
+    occurredAt: v2Now,
+    payload: { ...storedRequest("a"), status: "resolved", resolvedAt: v2Now },
+  },
+};
+const synced = Story.Thread.synced();
+
+effectIt.effect("R-5 shows no retained question until the new subscription confirms it", () => {
+  const box = Story.Thread.box("local");
+  return Story.make({ name: "desk-warm-return", hosts: [box] })(
+    Story.Client.registerBearer(box),
+    Story.Client.awaitConnected(box, { minGeneration: 1 }),
+    Story.do("view Desk, leave, return, reconnect", (story) =>
+      Effect.gen(function* () {
+        const subs = yield* recordRpcStream(
+          story.host(box),
+          ORCHESTRATION_V2_WS_METHODS.subscribeThread,
+          { encode: encodeStreamItem },
+        );
+        const registry = story.atomRegistry;
+        const threads = createEnvironmentThreadStateAtoms(yield* makeAtomRuntime(story));
+        const ref = { environmentId, threadId: first };
+        const confirmed = createEnvironmentThreadDetailAtoms(threads.confirmedStateAtom).stateAtom;
+        const ordinary = createEnvironmentThreadDetailAtoms(threads.stateAtom).stateAtom(ref);
+        const deskAtom = createDeskPmQuestionsAtom({
+          serverConfigAtom: () => Atom.make(config({ eligiblePmThreadIds: [first] })),
+          shellStateAtom: () =>
+            Atom.make<EnvironmentShellState>({ ...EMPTY_SHELL_STATE, status: "live" }),
+          connectionPhaseAtom: () => Atom.make("connected" as const),
+          threadShellAtom: () => Atom.make(shellFor(first)),
+          confirmedThreadStateAtom: confirmed,
+        })(desk);
+        const read = () => {
+          const { questions, unknown } = registry.get(deskAtom);
+          return [
+            ...questions.map((entry) => String(entry.requestId)),
+            ...unknown.map((entry) => entry.reason),
+          ];
+        };
+        const awaitDesk = (...expected: ReadonlyArray<string>) =>
+          awaitAtom(registry, deskAtom, () => read().join() === expected.join());
+        const enter = () => {
+          const unmounts = [registry.mount(deskAtom), registry.mount(ordinary)];
+          return () => unmounts.forEach((unmount) => unmount());
+        };
+        const awaitRetained = Effect.all([
+          awaitAtom(registry, confirmed(ref), (next) => Option.isSome(next.data)),
+          awaitAtom(registry, ordinary, (next) => Option.isSome(next.data)),
+        ]);
+
+        let leave = enter();
+        let sub = yield* subs.take();
+        sub.send(Story.Thread.snapshot(1, twoQuestions), synced);
+        yield* awaitDesk("a", "b");
+        leave();
+        yield* Deferred.await(sub.closed);
+
+        // A was answered while Desk was closed.
+        leave = enter();
+        sub = yield* subs.take();
+        expect(sub.input).toMatchObject({ afterSequence: 1 });
+        yield* awaitRetained;
+        expect(read()).toEqual(["loading"]);
+        expect(registry.get(ordinary).status).toBe("live");
+        sub.send(answeredA);
+        yield* awaitAtom(registry, ordinary, (next) => next.status === "synchronizing");
+        expect(read()).toEqual(["loading"]);
+        sub.send(synced);
+        yield* awaitDesk("b");
+        leave();
+        yield* Deferred.await(sub.closed);
+
+        // Nothing changed this time. The ordinary reader stays live and hears nothing.
+        leave = enter();
+        sub = yield* subs.take();
+        yield* awaitRetained;
+        expect(read()).toEqual(["loading"]);
+        const heard: Array<EnvironmentThreadState> = [];
+        const stop = registry.subscribe(ordinary, (next) => heard.push(next));
+        sub.send(synced);
+        yield* awaitDesk("b");
+        expect(registry.get(ordinary).status).toBe("live");
+        expect(heard).toEqual([]);
+        stop();
+
+        yield* Story.Client.reconnect(box).run(story);
+        sub = yield* subs.take();
+        expect(read()).toEqual(["loading"]);
+        sub.send(synced);
+        yield* awaitDesk("b");
+        leave();
+        yield* Deferred.await(sub.closed);
+
+        // No completion marker: the ordinary thread stays live, and Desk claims nothing.
+        leave = enter();
+        yield* subs.take();
+        yield* awaitRetained;
+        expect(registry.get(ordinary).status).toBe("live");
+        expect(read()).toEqual(["loading"]);
+        leave();
+      }),
+    ),
+  );
 });
