@@ -45,6 +45,7 @@ import { HtmlRenderScreen } from "../features/thread/HtmlRender.tsx";
 import { LinkedThreadScreen } from "../features/thread/LinkedThreadScreen.tsx";
 import { McpAppScreen } from "../features/thread/McpApp.tsx";
 import { ThreadAgentsScreen } from "../features/thread/ThreadAgentsScreen.tsx";
+import { DeskPmQuestionsScreen } from "../features/thread/DeskPmQuestionsScreen.tsx";
 import { ThreadBackgroundWorkScreen } from "../features/thread/ThreadBackgroundWorkScreen.tsx";
 import { NativeChildWorkSheet } from "../features/thread/NativeChildWorkSheet.tsx";
 import { ThreadGuestShareScreen } from "../features/thread/ThreadGuestShareScreen.tsx";
@@ -269,6 +270,11 @@ export function detailScreens(m: MessageResolver) {
         name="ThreadAgents"
         component={ThreadAgentsScreen}
         options={{ title: m(msg("Agents")) }}
+      />
+      <DetailStack.Screen
+        name="DeskPmQuestions"
+        component={DeskPmQuestionsScreen}
+        options={{ title: m(msg("PM questions")) }}
       />
       <DetailStack.Screen
         name="ThreadBackgroundWork"

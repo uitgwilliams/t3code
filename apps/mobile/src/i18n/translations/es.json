@@ -61,6 +61,7 @@
   "7ff599ce2f4147af": "Ramas y worktrees",
   "32fc3d65c651252d": "Confirmar acción",
   "ee4d104c54e60bd3": "Agentes",
+  "820da7f447c1da21": "Preguntas de los PM",
   "a3a757da09429992": "Trabajo en segundo plano",
   "ee013911cb499b1e": "Pull requests vinculadas",
   "ee6c5844f9bfa854": "Compartir con un invitado",
@@ -3753,6 +3754,8 @@
     ]
   ],
   "65ad422d24f5314e": "Selecciona todas las opciones que correspondan",
+  "822ab4b47830ae30": ["Aquí solo lectura. Responde esta pregunta en el hilo ", ["pm"], "."],
+  "0bf3e61b3f12b77d": "Ir a esta pregunta",
   "ae12c2b2be63ee1b": "O escribe una respuesta personalizada",
   "3e6dabf84db3ba18": "Enviar respuestas",
   "fab1b6c87b210073": "Descartar sin responder",
@@ -4051,6 +4054,17 @@
   "e83195b8efce45d6": "El chat lateral ya no está disponible.",
   "9f2c6d51d49ab51c": "No se pudo definir el modo de permisos del chat lateral.",
   "ca4a81232e0343af": "No se pudo enviar el mensaje del chat lateral.",
+  "93dbeb668a3ba9cb": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " PM te necesita"],
+        "other": [["count"], " PM te necesitan"]
+      }
+    ]
+  ],
+  "ba3aa612f8fba1a8": "Preguntas de los PM sin cargar",
   "f79e35cb72c72980": "Poner en cola",
   "106be1e8dc6f2be8": "Redirigir",
   "c09ec4b564598a2f": "Reiniciar",
@@ -14562,6 +14576,19 @@
   "60c30249e2f08911": "cuota",
   "d3763974939986f2": "porcentaje",
   "0f31682a17c49180": [["used"], "% usado"],
+  "47cb37877f66fcde": "Abrir las preguntas de los PM",
+  "8749e39296a549a2": "Esperando un secreto",
+  "0625d22e1c6cc072": "Aprobación pendiente",
+  "1e87bda69b6f79d8": "Pregunta pendiente",
+  "26ea1bc60a71e117": "Esperando tu respuesta",
+  "967a7a60a76e0fca": "Cargando preguntas",
+  "c4955b010c0c6a0a": "Desconectado",
+  "9e201d42fef0380a": "No se pudieron cargar las preguntas",
+  "b20087033a290a82": "PM",
+  "59cf0440e2e72094": "No hay preguntas abiertas",
+  "c65291bfb532a4a7": "Publicada · el PM sigue trabajando",
+  "360239229afd5a17": "Solo se gestiona en el hilo del PM",
+  "0c8bc6bb26fed40e": ["Abrir ", ["pm"]],
   "c7f781342da64658": ["Ritmo uniforme: ", ["elapsed"], "% usado a estas alturas"],
   "e38451cf750023a4": [
     "Ritmo uniforme: debería haberse usado un ",

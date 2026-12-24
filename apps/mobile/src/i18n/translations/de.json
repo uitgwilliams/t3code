@@ -64,6 +64,7 @@
   "7ff599ce2f4147af": "Branches & Worktrees",
   "32fc3d65c651252d": "Aktion bestätigen",
   "ee4d104c54e60bd3": "Agenten",
+  "820da7f447c1da21": "PM-Fragen",
   "a3a757da09429992": "Hintergrundarbeit",
   "ee013911cb499b1e": "Verknüpfte Pull Requests",
   "ee6c5844f9bfa854": "Mit Gast teilen",
@@ -3731,6 +3732,8 @@
     ]
   ],
   "65ad422d24f5314e": "Wähle alle zutreffenden Optionen aus",
+  "822ab4b47830ae30": ["Hier nur lesbar. Beantworte diese Frage im Thread ", ["pm"], "."],
+  "0bf3e61b3f12b77d": "Zu dieser Frage",
   "ae12c2b2be63ee1b": "Oder gib eine eigene Antwort ein",
   "3e6dabf84db3ba18": "Antworten senden",
   "fab1b6c87b210073": "Ohne Antwort schließen",
@@ -4023,6 +4026,17 @@
   "e83195b8efce45d6": "Der Nebenchat ist nicht mehr verfügbar.",
   "9f2c6d51d49ab51c": "Der Berechtigungsmodus des Nebenchats konnte nicht festgelegt werden.",
   "ca4a81232e0343af": "Die Nachricht des Nebenchats konnte nicht gesendet werden.",
+  "93dbeb668a3ba9cb": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " PM braucht dich"],
+        "other": [["count"], " PMs brauchen dich"]
+      }
+    ]
+  ],
+  "ba3aa612f8fba1a8": "PM-Fragen nicht geladen",
   "f79e35cb72c72980": "Einreihen",
   "106be1e8dc6f2be8": "Umlenken",
   "c09ec4b564598a2f": "Neu starten",
@@ -14599,6 +14613,19 @@
   "60c30249e2f08911": "kontingent",
   "d3763974939986f2": "prozent",
   "0f31682a17c49180": [["used"], " % verbraucht"],
+  "47cb37877f66fcde": "PM-Fragen öffnen",
+  "8749e39296a549a2": "Eingabe eines Geheimnisses ausstehend",
+  "0625d22e1c6cc072": "Genehmigung ausstehend",
+  "1e87bda69b6f79d8": "Frage wartet",
+  "26ea1bc60a71e117": "Wartet auf dich",
+  "967a7a60a76e0fca": "Fragen werden geladen",
+  "c4955b010c0c6a0a": "Getrennt",
+  "9e201d42fef0380a": "Fragen konnten nicht geladen werden",
+  "b20087033a290a82": "PM",
+  "59cf0440e2e72094": "Keine offenen Fragen",
+  "c65291bfb532a4a7": "Gepostet · PM arbeitet weiter",
+  "360239229afd5a17": "Nur im PM-Thread bearbeitbar",
+  "0c8bc6bb26fed40e": [["pm"], " öffnen"],
   "c7f781342da64658": ["Gleichmäßiges Tempo: jetzt ", ["elapsed"], " % verbraucht"],
   "e38451cf750023a4": [
     "Gleichmäßiges Tempo: ",
