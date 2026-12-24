@@ -246,6 +246,7 @@ import * as DesktopAppUpdate from "./desktopUpdate/DesktopAppUpdate.ts";
 import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import * as ProcessDiagnostics from "./diagnostics/ProcessDiagnostics.ts";
 import * as HistoryReads from "./diagnostics/HistoryReads.ts";
+import * as CiSnapshotSource from "./monitors/CiSnapshotSource.ts";
 import * as MonitorsService from "./monitors/MonitorsService.ts";
 import * as HostResources from "./resourceTelemetry/HostResources.ts";
 import * as ProcessResourceMonitor from "./diagnostics/ProcessResourceMonitor.ts";
@@ -973,7 +974,9 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   Layer.provideMerge(layerResourceDiagnostics),
   Layer.provideMerge(
     MonitorsService.layer.pipe(
-      Layer.provide(Layer.merge(ResourceMonitorBinary.layer, layerServerEnvironment)),
+      Layer.provide(
+        Layer.mergeAll(ResourceMonitorBinary.layer, layerServerEnvironment, CiSnapshotSource.layer),
+      ),
     ),
   ),
   Layer.provideMerge(TraceDiagnostics.layer),

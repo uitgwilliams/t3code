@@ -3,11 +3,14 @@ import {
   EnvironmentId,
   type HostMonitorSample,
   type MonitorHistory,
+  type MonitorsCiState,
   type MonitorsFeedEvent,
 } from "@t3tools/contracts";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -22,8 +25,11 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ResourceMonitorBinary from "../resourceTelemetry/ResourceMonitorBinary.ts";
+import * as CiSnapshotSource from "./CiSnapshotSource.ts";
 import { hostMonitorSamples } from "./HostMonitorStream.ts";
 import * as Monitors from "./MonitorsService.ts";
+
+type MachineEvent = Exclude<MonitorsFeedEvent, { type: "ci" }>;
 
 const sample: HostMonitorSample = {
   version: 1,
@@ -197,6 +203,9 @@ if (behavior === "old") {
               platform: { os: "linux", arch: "x64" },
             }),
           }),
+          CiSnapshotSource.layer.pipe(
+            Layer.provide(ConfigProvider.layer(ConfigProvider.fromEnv({ env: {} }))),
+          ),
         ),
       ),
     ),
@@ -206,17 +215,20 @@ if (behavior === "old") {
 const openViewer = Effect.fn("Fixture.openViewer")(function* (
   service: Monitors.MonitorsService["Service"],
 ) {
-  const events = yield* Queue.unbounded<MonitorsFeedEvent>();
+  const events = yield* Queue.unbounded<MachineEvent>();
+  const ciEvents = yield* Queue.unbounded<MonitorsCiState>();
   const fiber = yield* service.subscribe().pipe(
-    Stream.runForEach((event) => Queue.offer(events, event)),
+    Stream.runForEach((event) =>
+      event.type === "ci" ? Queue.offer(ciEvents, event.ci) : Queue.offer(events, event),
+    ),
     Effect.forkScoped,
   );
-  return { fiber, events };
+  return { fiber, events, ciEvents };
 });
 
 const nextEvent = Effect.fn("Fixture.nextMonitorEvent")(function* (
-  events: Queue.Dequeue<MonitorsFeedEvent>,
-  matches: (event: MonitorsFeedEvent) => boolean,
+  events: Queue.Dequeue<MachineEvent>,
+  matches: (event: MachineEvent) => boolean,
 ) {
   while (true) {
     const event = yield* Queue.take(events);
@@ -258,7 +270,11 @@ describe("host monitor collector", () => {
         });
         yield* Effect.scoped(
           Effect.gen(function* () {
-            const pull = yield* Stream.toPull(service.subscribe());
+            const pull = yield* Stream.toPull(
+              service
+                .subscribe()
+                .pipe(Stream.filter((event): event is MachineEvent => event.type !== "ci")),
+            );
             expect((yield* pull)[0].type).toBe("snapshot");
             const recent = yield* nextEvent(
               first.events,
@@ -1163,3 +1179,83 @@ it("keeps bounded scalar history at both resolutions", () => {
   expect(history.minute).toHaveLength(1);
   expect(history.recent).toHaveLength(1);
 });
+
+it.effect(
+  "merges CI stream without blocking or reordering machine snapshots and releases on interrupt",
+  () =>
+    Effect.gen(function* () {
+      const ciGate = yield* Deferred.make<void>();
+      let ciViewers = 0;
+      const ciState: MonitorsCiState = {
+        state: "ok",
+        staleCause: null,
+        receivedVersion: null,
+        expectedVersion: null,
+        snapshot: {
+          version: 3,
+          updatedAtMs: 1000,
+          pollFailed: false,
+          errorCount: 0,
+          apiRequestsTotal: 5,
+          limits: null,
+          history: null,
+          pools: null,
+          jobs: null,
+          recent: null,
+          droppedRows: null,
+        },
+        lastGoodAtMs: 1000,
+      };
+      const ciLayer = Layer.succeed(CiSnapshotSource.CiSnapshotSource, {
+        subscribe: () =>
+          Stream.unwrap(
+            Effect.gen(function* () {
+              yield* Effect.acquireRelease(
+                Effect.sync(() => {
+                  ciViewers += 1;
+                }),
+                () =>
+                  Effect.sync(() => {
+                    ciViewers -= 1;
+                  }),
+              );
+              return Stream.fromEffect(Deferred.await(ciGate).pipe(Effect.as(ciState)));
+            }),
+          ),
+      });
+      const stuckBinary = Layer.succeed(ResourceMonitorBinary.ResourceMonitorBinary, {
+        resolve: Effect.never,
+      });
+      const testEnv = Layer.succeed(ServerEnvironment.ServerEnvironment, {
+        getEnvironmentId: Effect.succeed(EnvironmentId.make("test-environment")),
+        getDescriptor: Effect.succeed<
+          Effect.Success<ServerEnvironment.ServerEnvironment["Service"]["getDescriptor"]>
+        >({
+          environmentId: EnvironmentId.make("test-environment"),
+          label: "Test environment",
+          serverVersion: "1.0.0",
+          orchestrationProtocolVersion: 1,
+          capabilities: { repositoryIdentity: true },
+          platform: { os: "linux", arch: "x64" },
+        }),
+      });
+      const layer = Monitors.layer.pipe(
+        Layer.provide(Layer.mergeAll(stuckBinary, testEnv, ciLayer)),
+      );
+      yield* Effect.gen(function* () {
+        const service = yield* Monitors.MonitorsService;
+        const viewer = yield* openViewer(service);
+        // Machine snapshot arrives immediately even while CI is blocked on ciGate.
+        const first = yield* Queue.take(viewer.events);
+        expect(first.type).toBe("snapshot");
+        expect(yield* Queue.size(viewer.ciEvents)).toBe(0);
+        // CI arrives promptly even while the machine binary resolver is stuck forever.
+        yield* Deferred.succeed(ciGate, undefined);
+        expect(yield* Queue.take(viewer.ciEvents)).toEqual(ciState);
+        expect(ciViewers).toBe(1);
+        // Interrupting the viewer releases the CI subscription cleanly.
+        yield* Fiber.interrupt(viewer.fiber);
+        expect(ciViewers).toBe(0);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);

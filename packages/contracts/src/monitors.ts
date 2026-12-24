@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import { MonitorsCiState } from "./monitorsCi.ts";
 
 const number = Schema.Finite;
 const unknownNumber = Schema.NullOr(number);
@@ -173,8 +174,15 @@ const monitorsSnapshot = Schema.Struct({
 });
 export type MonitorsSnapshot = typeof monitorsSnapshot.Type;
 
+export interface MonitorsFeedState {
+  readonly type: "snapshot";
+  readonly machines: MonitorsSnapshot["machines"];
+  readonly ci: MonitorsCiState | null;
+}
+
 export const MonitorsFeedEvent = Schema.Union([
   monitorsSnapshot,
   Schema.Struct({ type: Schema.Literal("update"), machines: Schema.Array(monitorMachine) }),
+  Schema.Struct({ type: Schema.Literal("ci"), ci: MonitorsCiState }),
 ]);
 export type MonitorsFeedEvent = typeof MonitorsFeedEvent.Type;
