@@ -11,6 +11,7 @@ import {
 import { useOpenLink } from "../../browser/useOpenLink";
 import { useNowSecond } from "../../hooks/useNowSecond";
 import { useClientSettings } from "../../hooks/useSettings";
+import { formatElapsedSeconds } from "../../lib/formatElapsed";
 import { cn } from "../../lib/utils";
 import { formatDayAwareTimestamp } from "../../timestampFormat";
 import { Badge } from "../ui/badge";
@@ -26,7 +27,6 @@ import {
   ciOldestWaitSec,
   ciPrUrl,
   classifyCiJobs,
-  formatCiDuration,
   resolveCiFeedView,
   type CiConclusionKind,
 } from "./ciTab.logic";
@@ -92,39 +92,46 @@ export function MonitorCiTab({
   const fmt = useClientSettings((s) => s.timestampFormat);
   const openLink = useOpenLink(null);
   const view = resolveCiFeedView(ci, connected, failed, nowMs);
-  const age = view.ageSec === null ? null : formatCiDuration(view.ageSec);
-  const ahead = view.aheadSec === null ? null : formatCiDuration(view.aheadSec);
+  const fmtDur = (sec: number) => formatElapsedSeconds(sec, m);
+  const age = view.ageSec === null ? null : fmtDur(view.ageSec);
+  const ahead = view.aheadSec === null ? null : fmtDur(view.aheadSec);
   const na = gt`Not available`;
   const [variant, badgeMsg, fallback] = STATUS[view.kind];
   const [glyph, box] = TONE[variant];
-  const statusDetail =
-    view.kind === "ok"
-      ? age && gt`Updated ${{ age }} ago`
-      : view.kind === "unsupported_version" &&
-          view.receivedVersion !== null &&
-          view.expectedVersion !== null
-        ? gt`Unsupported CI snapshot version: received ${{ received: view.receivedVersion }}, expected ${{ expected: view.expectedVersion }}.`
-        : view.kind === "stale" && view.staleCause === "poll_failed"
-          ? gt`Last CI poll failed.`
-          : view.kind === "stale" && view.staleCause === "future"
-            ? ahead
-              ? gt`CI snapshot clock is ahead by ${{ ahead }}.`
-              : gt`CI snapshot clock is ahead of this server.`
-            : view.kind === "stale" && age
-              ? gt`CI snapshot is ${{ age }} old. This does not mean CI has failed.`
-              : fallback && m(fallback);
+  const isStale = view.kind === "stale";
+  let staticDetail: string | null = fallback ? m(fallback) : null;
+  let tickingDetail: string | null = view.kind === "ok" && age ? gt`Updated ${{ age }} ago` : null;
+  if (
+    view.kind === "unsupported_version" &&
+    view.receivedVersion !== null &&
+    view.expectedVersion !== null
+  )
+    staticDetail = gt`Unsupported CI snapshot version: received ${{ received: view.receivedVersion }}, expected ${{ expected: view.expectedVersion }}.`;
+  else if (isStale && view.staleCause === "poll_failed") staticDetail = gt`Last CI poll failed.`;
+  else if (isStale && view.staleCause === "future") {
+    staticDetail = ahead ? null : gt`CI snapshot clock is ahead of this server.`;
+    tickingDetail = ahead ? gt`CI snapshot clock is ahead by ${{ ahead }}.` : null;
+  } else if (isStale && age) {
+    staticDetail = null;
+    tickingDetail = gt`CI snapshot is ${{ age }} old. This does not mean CI has failed.`;
+  }
   const showOld =
-    view.muted && age !== null && !(view.kind === "stale" && view.staleCause === "age");
+    view.muted &&
+    age !== null &&
+    !(isStale && (view.staleCause === "age" || view.staleCause === "future"));
   const statusBar = (
-    <section role="status" className={cn("rounded-xl border px-3 py-2 text-xs", box)}>
+    <section className={cn("rounded-xl border px-3 py-2 text-xs", box)}>
       <div className="flex flex-wrap items-center gap-2">
-        <Badge variant={variant}>
-          <span aria-hidden>{glyph}</span>
-          <span>{m(badgeMsg)}</span>
-        </Badge>
-        {statusDetail && (
-          <p className={cn("min-w-0", view.kind === "ok" ? DIM : "text-foreground")}>
-            {statusDetail}
+        <span role="status" className="inline-flex flex-wrap items-center gap-2">
+          <Badge variant={variant}>
+            <span aria-hidden>{glyph}</span>
+            <span>{m(badgeMsg)}</span>
+          </Badge>
+          {staticDetail && <span className="min-w-0 text-foreground">{staticDetail}</span>}
+        </span>
+        {tickingDetail && (
+          <p className={cn("min-w-0 tabular-nums", view.kind === "ok" ? DIM : "text-foreground")}>
+            {tickingDetail}
           </p>
         )}
         {showOld && (
@@ -154,12 +161,7 @@ export function MonitorCiTab({
   const waitingLabel = gt({ context: "CI job state" })`Waiting`;
   const jobsCount = (count: number) =>
     gt`${plural({ count }, { one: part`${{ count }} job`, other: part`${{ count }} jobs` })}`;
-  const blockCount = (count: number) =>
-    jobs?.capped
-      ? gt`At least ${{ count }} (showing ${{ shown: jobs.shown }} of ${{ total: jobs.total }})`
-      : jobsCount(count);
-  const dur = (s: number | null) =>
-    s === null ? <span className={DIM}>{na}</span> : formatCiDuration(s);
+  const dur = (s: number | null) => (s === null ? <span className={DIM}>{na}</span> : fmtDur(s));
   const keyOf = (p: string, j: Pick<MonitorsCiJob, "jobId" | "repo" | "name">, i: number) =>
     j.jobId ?? `${p}:${j.repo ?? ""}:${j.name ?? ""}:${i}`;
   const link = (href: string, label: string, tone: "default" | "muted" = "default") => (
@@ -178,16 +180,16 @@ export function MonitorCiTab({
   );
   const repoEl = (j: Pick<MonitorsCiJob, "repo" | "pr" | "branch" | "workflow">) => {
     const prUrl = ciPrUrl(j.repo, j.pr);
-    const prEl = prUrl ? (
-      link(prUrl, `#${j.pr}`, view.muted ? "muted" : "default")
-    ) : (
-      <span className="shrink-0 tabular-nums">#{j.pr}</span>
-    );
     return (
       <div className="min-w-0">
         <div className="flex min-w-0 flex-wrap items-baseline gap-x-1.5 font-medium">
           {j.repo !== null && <span className="truncate">{j.repo}</span>}
-          {j.pr !== null && prEl}
+          {j.pr !== null &&
+            (prUrl ? (
+              link(prUrl, `#${j.pr}`, view.muted ? "muted" : "default")
+            ) : (
+              <span className="shrink-0 tabular-nums">#{j.pr}</span>
+            ))}
           {j.repo === null && j.pr === null && j.branch && (
             <span className="truncate">{j.branch}</span>
           )}
@@ -205,13 +207,6 @@ export function MonitorCiTab({
     const machine = job.bairHost ?? job.runner ?? job.pool;
     const elapsed = ciElapsedSec(job.sinceMs, view.clockMs);
     const est = mode === "running" ? ciJobEstimate(elapsed, job.estimateSec) : null;
-    const estText = !est
-      ? null
-      : est.kind === "none"
-        ? gt`No estimate`
-        : est.kind === "over"
-          ? gt`${{ duration: formatCiDuration(est.overSec) }} over`
-          : gt`about ${{ percent: est.percent }}%`;
     return (
       <li key={keyOf(mode[0]!, job, i)} className={cn(ROW, JOB_COLS)}>
         {repoEl(job)}
@@ -234,7 +229,13 @@ export function MonitorCiTab({
                   />
                 </div>
               )}
-              <span className={cn("text-2xs tabular-nums", DIM)}>{estText}</span>
+              <span className={cn("text-2xs tabular-nums", DIM)}>
+                {est.kind === "none"
+                  ? gt`No estimate`
+                  : est.kind === "over"
+                    ? gt`${{ duration: fmtDur(est.overSec) }} over`
+                    : gt`about ${{ percent: est.percent }}%`}
+              </span>
             </>
           ) : (
             <Badge variant="outline">
@@ -249,8 +250,16 @@ export function MonitorCiTab({
   const renderRecent = (job: MonitorsCiRecentJob, i: number) => {
     const res = ciJobConclusion(job.conclusion);
     const [Icon, iconColor, msgLabel] = CONCLUSION[res.kind];
-    const iso = job.finishedAtMs === null ? null : new Date(job.finishedAtMs).toISOString();
-    const finished = iso && formatDayAwareTimestamp(iso, fmt, nowMs, undefined, m);
+    const finished =
+      job.finishedAtMs === null
+        ? null
+        : formatDayAwareTimestamp(
+            new Date(job.finishedAtMs).toISOString(),
+            fmt,
+            nowMs,
+            undefined,
+            m,
+          );
     return (
       <li key={keyOf("x", job, i)} className={cn(ROW, REC_COLS)}>
         <div className="inline-flex min-w-0 items-center gap-1.5">
@@ -266,32 +275,45 @@ export function MonitorCiTab({
       </li>
     );
   };
+  const cardHead = (title: string, meta?: string) => (
+    <div className="mb-1 flex items-baseline justify-between gap-2">
+      <h3 className="text-sm font-semibold">{title}</h3>
+      {meta && <span className={cn("text-2xs tabular-nums", DIM)}>{meta}</span>}
+    </div>
+  );
   const cappedSub = jobs?.capped
     ? gt`List shortened: showing ${{ shown: jobs.shown }} of ${{ total: jobs.total }}`
     : null;
-  const oldestText =
-    oldestWait === null ? null : gt`Oldest ${{ duration: formatCiDuration(oldestWait) }}`;
-  const recentCount = !recent
-    ? undefined
-    : recent.total > recent.items.length
-      ? gt`Showing ${{ shown: recent.items.length }} of ${{ total: recent.total }}`
-      : jobsCount(recent.total);
+  const recentCapped = recent !== null && recent.total > recent.items.length;
   const summary = [
     [
       runningLabel,
       jobs?.running.length ?? null,
       cappedSub ?? (chart ? gt`Peak ${{ peak: chart.peakRunning }}` : null),
     ],
-    [waitingLabel, jobs?.waiting.length ?? null, cappedSub ?? oldestText],
+    [
+      waitingLabel,
+      jobs?.waiting.length ?? null,
+      cappedSub ?? (oldestWait === null ? null : gt`Oldest ${{ duration: fmtDur(oldestWait) }}`),
+    ],
   ] as const;
-
-  const jobGroups: ReadonlyArray<
-    readonly [string, readonly MonitorsCiJob[] | undefined, string, "running" | "waiting" | "other"]
-  > = [
-    [runningLabel, jobs?.running, gt`No running jobs.`, "running"],
-    [waitingLabel, jobs?.waiting, gt`No waiting jobs.`, "waiting"],
-    ...(jobs && jobs.other.length > 0 ? [[gt`Other jobs`, jobs.other, "", "other"] as const] : []),
-  ];
+  const jobGroups = [
+    [
+      runningLabel,
+      jobs?.running,
+      jobs?.capped ? gt`No running jobs in the shown list.` : gt`No running jobs.`,
+      "running" as const,
+    ],
+    [
+      waitingLabel,
+      jobs?.waiting,
+      jobs?.capped ? gt`No waiting jobs in the shown list.` : gt`No waiting jobs.`,
+      "waiting" as const,
+    ],
+    ...(jobs && jobs.other.length > 0
+      ? [[gt`Other jobs`, jobs.other, "", "other" as const] as const]
+      : []),
+  ] as const;
 
   return (
     <div className="grid gap-3">
@@ -318,14 +340,13 @@ export function MonitorCiTab({
         <section className={CARD}>
           {jobGroups.map(([title, list, emptyMsg, mode], idx) => (
             <div key={mode} className={cn(idx > 0 && "mt-4 border-t pt-3")}>
-              <div className="mb-1 flex items-baseline justify-between gap-2">
-                <h3 className="text-sm font-semibold">{title}</h3>
-                {list && (
-                  <span className={cn("text-2xs tabular-nums", DIM)}>
-                    {blockCount(list.length)}
-                  </span>
-                )}
-              </div>
+              {cardHead(
+                title,
+                list &&
+                  (jobs?.capped
+                    ? gt`At least ${{ count: list.length }} (showing ${{ shown: jobs.shown }} of ${{ total: jobs.total }})`
+                    : jobsCount(list.length)),
+              )}
               {!list || list.length === 0 ? (
                 <p className={cn("text-xs", DIM)}>{!list ? na : emptyMsg}</p>
               ) : (
@@ -335,12 +356,22 @@ export function MonitorCiTab({
           ))}
         </section>
         <section className={CARD}>
-          <div className="mb-1 flex items-baseline justify-between gap-2">
-            <h3 className="text-sm font-semibold">{gt`Recent`}</h3>
-            {recentCount && <span className={cn("text-2xs tabular-nums", DIM)}>{recentCount}</span>}
-          </div>
+          {cardHead(
+            gt`Recent`,
+            recent
+              ? recentCapped
+                ? gt`Showing ${{ shown: recent.items.length }} of ${{ total: recent.total }}`
+                : jobsCount(recent.total)
+              : undefined,
+          )}
           {!recent || recent.items.length === 0 ? (
-            <p className={cn("text-xs", DIM)}>{!recent ? na : gt`No recent jobs.`}</p>
+            <p className={cn("text-xs", DIM)}>
+              {!recent
+                ? na
+                : recentCapped
+                  ? gt`No recent jobs in the shown list.`
+                  : gt`No recent jobs.`}
+            </p>
           ) : (
             <ul>{recent.items.map(renderRecent)}</ul>
           )}

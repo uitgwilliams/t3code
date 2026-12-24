@@ -628,6 +628,7 @@ describe("Monitors CI tab", () => {
       theme?: "dark" | "light";
       tab?: string;
       mode?: "off" | "docked" | "expanded";
+      locale?: string;
     } = {},
   ) {
     await using resources = new AsyncDisposableStack();
@@ -637,6 +638,7 @@ describe("Monitors CI tab", () => {
       theme = "dark",
       tab = "ci",
       mode = "off",
+      locale = "en",
     } = options;
     fixture.monitors = true;
     const prevDark = document.documentElement.classList.contains("dark");
@@ -661,6 +663,7 @@ describe("Monitors CI tab", () => {
       await render(<AppRoot router={router} />, {
         // AppRoot brings its own router.
         router: false,
+        locale,
       }),
     );
     return resources.move();
@@ -957,5 +960,229 @@ describe("Monitors CI tab", () => {
     expect(useMonitorsUiStore.getState().tab).toBe("ci");
     await expect.element(page.getByText("about 71%", { exact: true })).toBeVisible();
     expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+  });
+
+  it("F-1/F-3: uses snapshot.updatedAtMs over lastGoodAtMs and keeps ticking age out of role=status", async () => {
+    const twoHoursAgo = CI_NOW - 7_200_000;
+    const readThreeSecAgo = CI_NOW - 3_000;
+    {
+      const staleTwoHours: MonitorsCiState = {
+        state: "stale",
+        staleCause: "age",
+        receivedVersion: null,
+        expectedVersion: 3,
+        snapshot: syntheticCiSnapshot(
+          { updatedAtMs: twoHoursAgo, history: syntheticHistory(twoHoursAgo) },
+          twoHoursAgo,
+        ),
+        lastGoodAtMs: readThreeSecAgo,
+      };
+      await using _app = await setupCi([
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: staleTwoHours },
+      ]);
+      await expect
+        .element(
+          page.getByText("CI snapshot is 2h 00m old. This does not mean CI has failed.", {
+            exact: true,
+          }),
+        )
+        .toBeVisible();
+      await expect.element(page.getByText("about 71%", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("Oldest 4m 10s", { exact: true })).toBeVisible();
+      const statusText = [...document.querySelectorAll('[role="status"]')]
+        .map((el) => el.textContent ?? "")
+        .join(" ");
+      expect(statusText).toContain("Stale");
+      expect(statusText).not.toContain("2h 00m");
+    }
+
+    {
+      const futureAt = CI_NOW + 300_000;
+      const futureCi: MonitorsCiState = {
+        state: "stale",
+        staleCause: "future",
+        receivedVersion: null,
+        expectedVersion: 3,
+        snapshot: syntheticCiSnapshot(
+          { updatedAtMs: futureAt, history: syntheticHistory(futureAt) },
+          futureAt,
+        ),
+        lastGoodAtMs: readThreeSecAgo,
+      };
+      await using _app = await setupCi([
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: futureCi },
+      ]);
+      await expect
+        .element(page.getByText("CI snapshot clock is ahead by 5m 00s.", { exact: true }))
+        .toBeVisible();
+      expect(page.getByText(/Showing last snapshot from/).query()).toBeNull();
+    }
+
+    {
+      const liveCi: MonitorsCiState = {
+        state: "ok",
+        staleCause: null,
+        receivedVersion: null,
+        expectedVersion: 3,
+        snapshot: syntheticCiSnapshot({ updatedAtMs: CI_NOW - 8_000 }),
+        lastGoodAtMs: readThreeSecAgo,
+      };
+      await using _app = await setupCi([
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: liveCi },
+      ]);
+      await expect.element(page.getByText("Updated 8s ago", { exact: true })).toBeVisible();
+      const statusText = [...document.querySelectorAll('[role="status"]')]
+        .map((el) => el.textContent ?? "")
+        .join(" ");
+      expect(statusText).toContain("Live");
+      expect(statusText).not.toContain("8s ago");
+      expect(statusText).not.toContain("Updated");
+    }
+  });
+
+  it("F-2: distinguishes gap minutes from real zeros in chart, legend, and table across both themes", async () => {
+    const baseMin = Math.floor((CI_NOW - 8_000) / 60_000) * 60_000;
+    const history: NonNullable<MonitorsCiSnapshot["history"]> = {
+      "pool-a": {
+        total: 2,
+        points: [
+          { atMs: baseMin - 2 * 60_000, running: 2, queued: 1, hosts: null },
+          { atMs: baseMin - 1 * 60_000, running: 0, queued: 0, hosts: null },
+          // baseMin (slot 59) is a gap — no reading
+        ],
+      },
+    };
+    const ci: MonitorsCiState = {
+      state: "ok",
+      staleCause: null,
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: syntheticCiSnapshot({ updatedAtMs: baseMin, history }),
+      lastGoodAtMs: CI_NOW - 2_000,
+    };
+
+    for (const theme of ["dark", "light"] as const) {
+      await using _app = await setupCi(
+        [
+          { type: "snapshot", machines: [] },
+          { type: "ci", ci },
+        ],
+        { theme },
+      );
+      await expect.element(page.getByText("No reading", { exact: true })).toBeVisible();
+      const chartImg = document.querySelector('[role="img"]')!;
+      const slots = [...chartImg.children] as HTMLElement[];
+      const realZeroSlot = slots[58]!;
+      const gapSlot = slots[59]!;
+      expect(realZeroSlot.dataset.gap).toBeUndefined();
+      expect(gapSlot.dataset.gap).toBe("true");
+      expect(getComputedStyle(gapSlot).backgroundImage).not.toBe(
+        getComputedStyle(realZeroSlot).backgroundImage,
+      );
+
+      await page.getByRole("button", { name: "Show table" }).click();
+      const gapRows = document.querySelectorAll('tbody tr[data-gap="true"]');
+      expect(gapRows.length).toBeGreaterThan(0);
+      expect(gapRows[0]!.textContent).toContain("No reading");
+      // Near-miss control: real zero row shows 0, not "No reading"
+      const rows = [...document.querySelectorAll("tbody tr")];
+      expect(rows[58]!.textContent).toContain("0");
+      expect(rows[58]!.textContent).not.toContain("No reading");
+    }
+  });
+
+  it("F-4: distinguishes capped empty lists from truly empty uncapped lists", async () => {
+    {
+      const cappedEmptyCi: MonitorsCiState = {
+        state: "ok",
+        staleCause: null,
+        receivedVersion: null,
+        expectedVersion: 3,
+        snapshot: syntheticCiSnapshot({
+          jobs: {
+            total: 250,
+            items: [
+              {
+                jobId: "700006",
+                repo: "example/app",
+                workflow: "Release",
+                name: "custom check",
+                pool: "pool-a",
+                pr: 18,
+                branch: "release",
+                runner: null,
+                status: "custom_hold",
+                sinceMs: CI_NOW - 40_000,
+                estimateSec: null,
+                bairHost: "host-a",
+              },
+            ],
+          },
+          recent: { total: 20, items: [] },
+        }),
+        lastGoodAtMs: CI_NOW - 2_000,
+      };
+      await using _app = await setupCi([
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: cappedEmptyCi },
+      ]);
+      await expect
+        .element(page.getByText("No running jobs in the shown list.", { exact: true }))
+        .toBeVisible();
+      await expect
+        .element(page.getByText("No waiting jobs in the shown list.", { exact: true }))
+        .toBeVisible();
+      await expect
+        .element(page.getByText("No recent jobs in the shown list.", { exact: true }))
+        .toBeVisible();
+      expect(page.getByText("No running jobs.", { exact: true }).query()).toBeNull();
+      expect(page.getByText("No waiting jobs.", { exact: true }).query()).toBeNull();
+      expect(page.getByText("No recent jobs.", { exact: true }).query()).toBeNull();
+    }
+
+    // Near-miss control: uncapped empty lists still say "No ... jobs."
+    {
+      const uncappedEmptyCi: MonitorsCiState = {
+        state: "ok",
+        staleCause: null,
+        receivedVersion: null,
+        expectedVersion: 3,
+        snapshot: syntheticCiSnapshot({
+          jobs: { total: 0, items: [] },
+          recent: { total: 0, items: [] },
+        }),
+        lastGoodAtMs: CI_NOW - 2_000,
+      };
+      await using _app = await setupCi([
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: uncappedEmptyCi },
+      ]);
+      await expect.element(page.getByText("No running jobs.", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("No waiting jobs.", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("No recent jobs.", { exact: true })).toBeVisible();
+    }
+  });
+
+  it("F-5: translates CI durations through the active locale catalog", async () => {
+    const ci: MonitorsCiState = {
+      state: "ok",
+      staleCause: null,
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: syntheticCiSnapshot(),
+      lastGoodAtMs: CI_NOW - 2_000,
+    };
+    await using _app = await setupCi(
+      [
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci },
+      ],
+      { locale: "ja" },
+    );
+    await expect.element(page.getByText("1分11秒", { exact: true })).toBeVisible();
+    expect(page.getByText("1m 11s", { exact: true }).query()).toBeNull();
   });
 });

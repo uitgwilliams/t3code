@@ -1,5 +1,7 @@
 import type { MonitorsCiJob, MonitorsCiSnapshot, MonitorsCiState } from "@t3tools/contracts";
+import { mSource } from "gt-react";
 import { describe, expect, it } from "vite-plus/test";
+import { formatElapsedSeconds } from "../../lib/formatElapsed";
 import {
   buildCiHistoryChart,
   CI_NEUTRAL_BAR,
@@ -13,7 +15,6 @@ import {
   ciOldestWaitSec,
   ciPrUrl,
   classifyCiJobs,
-  formatCiDuration,
   resolveCiFeedView,
 } from "./ciTab.logic";
 
@@ -43,7 +44,7 @@ function makeCiState(overrides: Partial<MonitorsCiState> = {}): MonitorsCiState 
     receivedVersion: null,
     expectedVersion: 3,
     snapshot: makeSnapshot(),
-    lastGoodAtMs: NOW - 8_000,
+    lastGoodAtMs: NOW - 2_000,
     ...overrides,
   };
 }
@@ -88,7 +89,7 @@ describe("resolveCiFeedView", () => {
     const lastGood = makeSnapshot({ updatedAtMs: NOW - 90_000 });
     expect(
       resolveCiFeedView(
-        makeCiState({ state: "ok", snapshot: lastGood, lastGoodAtMs: NOW - 90_000 }),
+        makeCiState({ state: "ok", snapshot: lastGood, lastGoodAtMs: NOW - 4_000 }),
         false,
         false,
         NOW,
@@ -113,7 +114,7 @@ describe("resolveCiFeedView", () => {
         makeCiState({
           state: "stale",
           staleCause: "age",
-          lastGoodAtMs: NOW - 240_000,
+          lastGoodAtMs: NOW - 3_000,
           snapshot: makeSnapshot({ updatedAtMs: NOW - 240_000 }),
         }),
         true,
@@ -123,7 +124,12 @@ describe("resolveCiFeedView", () => {
     ).toMatchObject({ kind: "stale", staleCause: "age", muted: true, ageSec: 240, aheadSec: null });
     expect(
       resolveCiFeedView(
-        makeCiState({ state: "stale", staleCause: "poll_failed", lastGoodAtMs: NOW - 45_000 }),
+        makeCiState({
+          state: "stale",
+          staleCause: "poll_failed",
+          snapshot: makeSnapshot({ updatedAtMs: NOW - 45_000, pollFailed: true }),
+          lastGoodAtMs: NOW - 3_000,
+        }),
         true,
         false,
         NOW,
@@ -134,7 +140,7 @@ describe("resolveCiFeedView", () => {
         makeCiState({
           state: "stale",
           staleCause: "future",
-          lastGoodAtMs: NOW + 95_000,
+          lastGoodAtMs: NOW - 3_000,
           snapshot: makeSnapshot({ updatedAtMs: NOW + 95_000 }),
         }),
         true,
@@ -172,7 +178,7 @@ describe("resolveCiFeedView", () => {
 
       const snap = makeSnapshot({ updatedAtMs: NOW - 300_000 });
       const withSnap = resolveCiFeedView(
-        makeCiState({ state, snapshot: snap, lastGoodAtMs: NOW - 300_000 }),
+        makeCiState({ state, snapshot: snap, lastGoodAtMs: NOW - 5_000 }),
         true,
         false,
         NOW,
@@ -180,6 +186,110 @@ describe("resolveCiFeedView", () => {
       expect(withSnap).toMatchObject({ kind: state, snapshot: snap, muted: true, ageSec: 300 });
     },
   );
+
+  it("uses snapshot.updatedAtMs over lastGoodAtMs for stale, future, live, and falls back without a snapshot", () => {
+    const twoHoursAgo = NOW - 7_200_000;
+    const readThreeSecAgo = NOW - 3_000;
+    const staleOld = resolveCiFeedView(
+      makeCiState({
+        state: "stale",
+        staleCause: "age",
+        snapshot: makeSnapshot({ updatedAtMs: twoHoursAgo }),
+        lastGoodAtMs: readThreeSecAgo,
+      }),
+      true,
+      false,
+      NOW,
+    );
+    expect(staleOld).toMatchObject({
+      kind: "stale",
+      staleCause: "age",
+      ageSec: 7200,
+      clockMs: twoHoursAgo,
+      live: false,
+      muted: true,
+    });
+
+    const fiveMinAhead = NOW + 300_000;
+    const futureSnap = resolveCiFeedView(
+      makeCiState({
+        state: "stale",
+        staleCause: "future",
+        snapshot: makeSnapshot({ updatedAtMs: fiveMinAhead }),
+        lastGoodAtMs: readThreeSecAgo,
+      }),
+      true,
+      false,
+      NOW,
+    );
+    expect(futureSnap).toMatchObject({
+      kind: "stale",
+      staleCause: "future",
+      aheadSec: 300,
+      ageSec: 0,
+      clockMs: fiveMinAhead,
+      live: false,
+      muted: true,
+    });
+
+    const liveWrittenOlder = resolveCiFeedView(
+      makeCiState({
+        state: "ok",
+        snapshot: makeSnapshot({ updatedAtMs: NOW - 45_000 }),
+        lastGoodAtMs: readThreeSecAgo,
+      }),
+      true,
+      false,
+      NOW,
+    );
+    expect(liveWrittenOlder).toMatchObject({
+      kind: "ok",
+      ageSec: 45,
+      clockMs: NOW,
+      live: true,
+      muted: false,
+    });
+
+    // Near-miss control: fresh snapshot with slightly newer read time
+    const freshSnap = resolveCiFeedView(
+      makeCiState({
+        state: "ok",
+        snapshot: makeSnapshot({ updatedAtMs: NOW - 8_000 }),
+        lastGoodAtMs: NOW - 2_000,
+      }),
+      true,
+      false,
+      NOW,
+    );
+    expect(freshSnap).toMatchObject({ kind: "ok", ageSec: 8, clockMs: NOW, live: true });
+
+    // Fallback when no snapshot is present
+    const noSnap = resolveCiFeedView(
+      makeCiState({ state: "missing", snapshot: null, lastGoodAtMs: NOW - 90_000 }),
+      true,
+      false,
+      NOW,
+    );
+    expect(noSnap).toMatchObject({ kind: "missing", snapshot: null, ageSec: 90, muted: false });
+  });
+
+  it("marks feed unavailable and freezes clock when failed arrives with an existing snapshot", () => {
+    const snap = makeSnapshot({ updatedAtMs: NOW - 120_000 });
+    const res = resolveCiFeedView(
+      makeCiState({ state: "ok", snapshot: snap, lastGoodAtMs: NOW - 3_000 }),
+      true,
+      true,
+      NOW,
+    );
+    expect(res).toMatchObject({
+      kind: "unavailable",
+      snapshot: snap,
+      live: false,
+      muted: true,
+      ageSec: 120,
+      clockMs: NOW - 120_000,
+    });
+  });
 
   it("drops any snapshot for unconfigured", () => {
     expect(
@@ -254,12 +364,12 @@ describe("resolveCiFeedView", () => {
 });
 
 describe("durations, estimates, jobs, conclusions, and links", () => {
-  it("formats durations cleanly", () => {
-    expect(formatCiDuration(0)).toBe("0s");
-    expect(formatCiDuration(45)).toBe("45s");
-    expect(formatCiDuration(96)).toBe("1m 36s");
-    expect(formatCiDuration(364)).toBe("6m 04s");
-    expect(formatCiDuration(3660)).toBe("1h 01m");
+  it("formats durations cleanly via the shared translated helper", () => {
+    expect(formatElapsedSeconds(0, mSource)).toBe("0s");
+    expect(formatElapsedSeconds(45, mSource)).toBe("45s");
+    expect(formatElapsedSeconds(96, mSource)).toBe("1m 36s");
+    expect(formatElapsedSeconds(364, mSource)).toBe("6m 04s");
+    expect(formatElapsedSeconds(3660, mSource)).toBe("1h 01m");
   });
 
   it("computes percent, over, and none estimates", () => {
@@ -267,6 +377,7 @@ describe("durations, estimates, jobs, conclusions, and links", () => {
     expect(ciJobEstimate(50, null)).toEqual({ kind: "none" });
     expect(ciJobEstimate(50, 0)).toEqual({ kind: "none" });
     expect(ciJobEstimate(71, 100)).toEqual({ kind: "percent", percent: 71 });
+    expect(ciJobEstimate(100, 100)).toEqual({ kind: "percent", percent: 100 });
     expect(ciJobEstimate(196, 100)).toEqual({ kind: "over", overSec: 96 });
   });
 
@@ -318,6 +429,8 @@ describe("durations, estimates, jobs, conclusions, and links", () => {
     expect(ciJobUrl(null, "712345678901")).toBeNull();
     expect(ciJobUrl("example/app", null)).toBeNull();
     expect(ciJobUrl("example/app", "abc")).toBeNull();
+    expect(ciJobUrl("example/..", "712345678901")).toBeNull();
+    expect(ciJobUrl("bad repo", "712345678901")).toBeNull();
   });
 });
 
@@ -445,5 +558,51 @@ describe("buildCiHistoryChart and ciJobBarColor", () => {
     expect(protoChart!.slots[59]!.bySeries.get("__proto__")).toBe(3);
     expect(ciJobBarColor("__proto__", protoChart)).toBe(CI_SERIES_PALETTE[0]);
     expect(ciJobBarColor("constructor", protoChart)).toBe(CI_SERIES_PALETTE[1]);
+  });
+
+  it("does not mark minutes partial when another pool only has points outside the 60-minute window", () => {
+    const baseMin = Math.floor(NOW / 60_000) * 60_000;
+    const chart = buildCiHistoryChart(
+      {
+        "pool-active": {
+          total: 2,
+          points: [
+            { atMs: baseMin - 60_000, running: 0, queued: 0, hosts: null },
+            { atMs: baseMin, running: 2, queued: 0, hosts: null },
+          ],
+        },
+        "pool-stale-old": {
+          total: 1,
+          points: [{ atMs: baseMin - 180 * 60_000, running: 1, queued: 0, hosts: null }],
+        },
+      },
+      baseMin,
+    );
+    expect(chart).not.toBeNull();
+    // Both active minutes (including real zero) are complete, not partial
+    expect(chart!.slots[58]).toMatchObject({ gap: false, partial: false, waiting: 0 });
+    expect(chart!.slots[59]).toMatchObject({ gap: false, partial: false, waiting: 0 });
+    expect(chart!.slots[57]).toMatchObject({ gap: true, partial: false, waiting: null });
+    // N-4: Other color is distinct from bg-info / blue bg-primary
+    expect(CI_OTHER_COLOR).not.toBe("bg-info");
+    expect(CI_OTHER_COLOR).not.toBe("bg-primary");
+  });
+
+  it("records axis endMs separately from lastPointAtMs when history ends early", () => {
+    const baseMin = Math.floor(NOW / 60_000) * 60_000;
+    const fourMinEarlier = baseMin - 4 * 60_000;
+    const chart = buildCiHistoryChart(
+      {
+        "pool-a": {
+          total: 1,
+          points: [{ atMs: fourMinEarlier, running: 1, queued: 0, hosts: null }],
+        },
+      },
+      baseMin,
+    );
+    expect(chart).toMatchObject({
+      lastPointAtMs: fourMinEarlier,
+      endMs: baseMin,
+    });
   });
 });
