@@ -44,6 +44,7 @@ export function monitorStatus(machine: MonitorMachine, connected: boolean) {
 }
 
 export function resolveMonitorTab(tab: string, machines: readonly Pick<MonitorMachine, "id">[]) {
+  if (tab === "ci") return "ci";
   return machines.some(({ id }) => tab === `host:${id}`) ? tab : "overview";
 }
 

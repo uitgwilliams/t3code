@@ -27,10 +27,12 @@ describe("monitors shell", () => {
     expect(threadPanelTakesEdge(open, open, true)).toBe(true);
   });
 
-  it("validates deep links against the machine list", () => {
+  it("validates deep links against the machine list and accepts the CI tab even with no machines", () => {
     const machines = [{ id: "example" }];
     expect(resolveMonitorTab("host:example", machines)).toBe("host:example");
     expect(resolveMonitorTab("host:unknown", machines)).toBe("overview");
+    expect(resolveMonitorTab("ci", machines)).toBe("ci");
+    expect(resolveMonitorTab("ci", [])).toBe("ci");
   });
 
   it.each(["starting", "live", "stale", "unavailable"] as const)(

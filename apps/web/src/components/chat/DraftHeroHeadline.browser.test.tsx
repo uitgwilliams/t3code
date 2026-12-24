@@ -3,6 +3,9 @@ import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environ
 import {
   ProjectId,
   WS_METHODS,
+  type MonitorsCiSnapshot,
+  type MonitorsCiState,
+  type MonitorsFeedEvent,
   type MonitorsSnapshot,
   type ServerConfig,
 } from "@t3tools/contracts";
@@ -418,5 +421,768 @@ describe("Monitors docking", () => {
     expect(page.getByText("Upload", { exact: true }).element().nextElementSibling).toHaveClass(
       "tabular-nums",
     );
+  });
+});
+
+describe("Monitors CI tab", () => {
+  const CI_NOW = Date.UTC(2026, 11, 23, 19, 15, 0);
+  const thread = threadWithHistory("monitors-ci-workspace", 1);
+  const threadPath = `/${ENVIRONMENT_ID}/${thread.id}`;
+
+  function syntheticHistory(endMs: number): NonNullable<MonitorsCiSnapshot["history"]> {
+    const baseMin = Math.floor(endMs / 60_000) * 60_000;
+    const poolAPoints = Array.from({ length: 56 }, (_, idx) => {
+      const offset = 59 - idx;
+      if (offset === 20 || offset === 19) return null;
+      const atMs = baseMin - offset * 60_000;
+      const hostA = (idx % 3) + 1;
+      const hostB = idx % 4 === 0 ? 2 : 1;
+      const queued = idx % 5 === 0 ? 2 : idx % 3 === 0 ? 1 : 0;
+      return {
+        atMs,
+        running: hostA + hostB,
+        queued,
+        hosts: {
+          "host-a": { running: hostA, queued: 0 },
+          "host-b": { running: hostB, queued },
+        },
+      };
+    }).filter((p): p is NonNullable<typeof p> => p !== null);
+    const poolBPoints = Array.from({ length: 50 }, (_, idx) => {
+      const offset = 49 - idx;
+      if (offset === 20 || offset === 19 || offset === 10) return null;
+      return {
+        atMs: baseMin - offset * 60_000,
+        running: idx % 2,
+        queued: idx % 7 === 0 ? 1 : 0,
+        hosts: null,
+      };
+    }).filter((p): p is NonNullable<typeof p> => p !== null);
+    return {
+      "pool-a": { points: poolAPoints, total: poolAPoints.length },
+      "pool-b": { points: poolBPoints, total: poolBPoints.length },
+    };
+  }
+
+  function syntheticCiSnapshot(
+    overrides: Partial<MonitorsCiSnapshot> = {},
+    jobRefMs: number = CI_NOW,
+  ): MonitorsCiSnapshot {
+    return {
+      version: 3,
+      updatedAtMs: CI_NOW - 8_000,
+      pollFailed: false,
+      errorCount: 0,
+      apiRequestsTotal: 155,
+      limits: null,
+      history: syntheticHistory(CI_NOW - 8_000),
+      pools: null,
+      jobs: {
+        total: 6,
+        items: [
+          {
+            jobId: "700001",
+            repo: "example/app",
+            workflow: "Checks",
+            name: "server tests",
+            pool: "pool-a",
+            pr: 12,
+            branch: "feat/ci",
+            runner: "r-1",
+            status: "in_progress",
+            sinceMs: jobRefMs - 71_000,
+            estimateSec: 100,
+            bairHost: "host-a",
+          },
+          {
+            jobId: "700002",
+            repo: "example/tool",
+            workflow: "Build",
+            name: "package",
+            pool: "pool-a",
+            pr: 31,
+            branch: "feat/pkg",
+            runner: "r-2",
+            status: "in_progress",
+            sinceMs: jobRefMs - 296_000,
+            estimateSec: 200,
+            bairHost: "host-b",
+          },
+          {
+            jobId: null,
+            repo: "example/site",
+            workflow: "Checks",
+            name: "browser tests",
+            pool: "pool-c",
+            pr: null,
+            branch: "main",
+            runner: null,
+            status: "in_progress",
+            sinceMs: jobRefMs - 131_000,
+            estimateSec: null,
+            bairHost: "host-jobs-only",
+          },
+          {
+            jobId: "700004",
+            repo: "example/app",
+            workflow: "Checks",
+            name: "web tests",
+            pool: "pool-b",
+            pr: 15,
+            branch: "feat/web",
+            runner: null,
+            status: "queued",
+            sinceMs: jobRefMs - 250_000,
+            estimateSec: null,
+            bairHost: null,
+          },
+          {
+            jobId: null,
+            repo: null,
+            workflow: "Build",
+            name: "orphan job",
+            pool: null,
+            pr: 99,
+            branch: "dev",
+            runner: null,
+            status: "queued",
+            sinceMs: null,
+            estimateSec: null,
+            bairHost: null,
+          },
+          {
+            jobId: "700006",
+            repo: "example/app",
+            workflow: "Release",
+            name: "custom check",
+            pool: "pool-a",
+            pr: 18,
+            branch: "release",
+            runner: null,
+            status: "custom_hold",
+            sinceMs: jobRefMs - 40_000,
+            estimateSec: null,
+            bairHost: "host-a",
+          },
+        ],
+      },
+      recent: {
+        total: 4,
+        items: [
+          {
+            jobId: "699901",
+            repo: "example/app",
+            workflow: "Checks",
+            name: "server tests",
+            conclusion: "success",
+            pr: 11,
+            branch: "main",
+            finishedAtMs: jobRefMs - 300_000,
+            durationSec: 941,
+          },
+          {
+            jobId: "699902",
+            repo: "example/tool",
+            workflow: "Build",
+            name: "package",
+            conclusion: "failure",
+            pr: 30,
+            branch: "main",
+            finishedAtMs: jobRefMs - 600_000,
+            durationSec: 198,
+          },
+          {
+            jobId: "699903",
+            repo: "example/app",
+            workflow: "Checks",
+            name: "lint",
+            conclusion: "skipped",
+            pr: 10,
+            branch: "main",
+            finishedAtMs: jobRefMs - 900_000,
+            durationSec: 62,
+          },
+          {
+            jobId: null,
+            repo: "example/site",
+            workflow: "Checks",
+            name: "custom step",
+            conclusion: "mystery_state",
+            pr: null,
+            branch: "main",
+            finishedAtMs: null,
+            durationSec: null,
+          },
+        ],
+      },
+      droppedRows: 2,
+      ...overrides,
+    };
+  }
+
+  async function setupCi(
+    events: readonly MonitorsFeedEvent[],
+    options: {
+      path?: string;
+      viewport?: readonly [number, number];
+      theme?: "dark" | "light";
+      tab?: string;
+      mode?: "off" | "docked" | "expanded";
+      locale?: string;
+    } = {},
+  ) {
+    await using resources = new AsyncDisposableStack();
+    const {
+      path = "/monitors?tab=ci",
+      viewport = [1280, 900],
+      theme = "dark",
+      tab = "ci",
+      mode = "off",
+      locale = "en",
+    } = options;
+    fixture.monitors = true;
+    const prevDark = document.documentElement.classList.contains("dark");
+    document.documentElement.classList.toggle("dark", theme === "dark");
+    resources.defer(() => {
+      document.documentElement.classList.toggle("dark", prevDark);
+      fixture.monitors = false;
+    });
+    resources.use(vi.spyOn(Date, "now").mockReturnValue(CI_NOW));
+    resources.use(installFakeEnvironment([thread]));
+    resources.use(answerRpc(WS_METHODS.subscribeMonitors, () => Stream.fromIterable(events)));
+    useMonitorsUiStore.setState({ mode, width: 480, tab });
+    useRightPanelStore.setState({ byThreadKey: {}, userActionRevisionByThreadKey: {} });
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
+    });
+    await page.viewport(viewport[0], viewport[1]);
+    const router = getRouter(createMemoryHistory({ initialEntries: [path] }));
+    await router.load();
+    resources.use(
+      await render(<AppRoot router={router} />, {
+        // AppRoot brings its own router.
+        router: false,
+        locale,
+      }),
+    );
+    return resources.move();
+  }
+
+  it("renders the CI tab with empty machines, estimates, links, table toggle, and footer", async () => {
+    const ci: MonitorsCiState = {
+      state: "ok",
+      staleCause: null,
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: syntheticCiSnapshot(),
+      lastGoodAtMs: CI_NOW - 8_000,
+    };
+    await using _app = await setupCi([
+      { type: "snapshot", machines: [] },
+      { type: "ci", ci },
+    ]);
+
+    await expect.element(page.getByText("Live", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("about 71%", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("1m 36s over", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("No estimate", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("custom_hold", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("mystery_state", { exact: true })).toBeVisible();
+    await expect
+      .element(page.getByText("2 rows in the CI snapshot could not be read.", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(page.getByText("155 CI status requests used.", { exact: true }))
+      .toBeVisible();
+
+    // Links only when repo + number are present
+    const prLink = page.getByRole("link", { name: "#12" });
+    await expect.element(prLink).toHaveAttribute("href", "https://github.com/example/app/pull/12");
+    const jobLink = page.getByRole("link", { name: "server tests" }).first();
+    await expect
+      .element(jobLink)
+      .toHaveAttribute("href", "https://github.com/example/app/runs/700001");
+    expect(page.getByRole("link", { name: "#99" }).query()).toBeNull();
+    expect(page.getByRole("link", { name: "browser tests" }).query()).toBeNull();
+
+    // Chart live right-edge label and Show table toggle via keyboard
+    await expect.element(page.getByText("Now", { exact: true })).toBeVisible();
+    const showTable = page.getByRole("button", { name: "Show table" });
+    showTable.element().focus();
+    await userEvent.keyboard("{Enter}");
+    await expect
+      .element(page.getByRole("table", { name: "CI jobs over the last 60 minutes" }))
+      .toBeVisible();
+    await expect.element(page.getByRole("columnheader", { name: "host-a" })).toBeVisible();
+    await expect.element(page.getByRole("columnheader", { name: "pool-b" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Show chart" })).toBeVisible();
+  });
+
+  it("shows capped at-least counts and Not available for null fields without fake zeros", async () => {
+    const cappedCi: MonitorsCiState = {
+      state: "ok",
+      staleCause: null,
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: syntheticCiSnapshot({
+        jobs: {
+          total: 250,
+          items: [
+            {
+              jobId: "700001",
+              repo: "example/app",
+              workflow: "Checks",
+              name: "server tests",
+              pool: "pool-a",
+              pr: 12,
+              branch: "main",
+              runner: null,
+              status: "in_progress",
+              sinceMs: CI_NOW - 30_000,
+              estimateSec: null,
+              bairHost: "host-a",
+            },
+          ],
+        },
+        history: null,
+        recent: null,
+        apiRequestsTotal: null,
+        droppedRows: 0,
+      }),
+      lastGoodAtMs: CI_NOW - 8_000,
+    };
+    await using _app = await setupCi([
+      { type: "snapshot", machines: [] },
+      { type: "ci", ci: cappedCi },
+    ]);
+    await expect.element(page.getByText("At least 1", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("At least 0", { exact: true })).toBeVisible();
+    await expect
+      .element(page.getByText("At least 1 (showing 1 of 250)", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(page.getByText("At least 0 (showing 1 of 250)", { exact: true }))
+      .toBeVisible();
+    await expect
+      .element(page.getByText("CI status requests used: Not available", { exact: true }))
+      .toBeVisible();
+  });
+
+  it("renders stale state with frozen job times and last-reading chart edge, and unconfigured with no numbers", async () => {
+    const staleAt = CI_NOW - 840_000;
+    const staleCi: MonitorsCiState = {
+      state: "stale",
+      staleCause: "age",
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: syntheticCiSnapshot(
+        {
+          updatedAtMs: staleAt,
+          history: syntheticHistory(staleAt),
+        },
+        staleAt,
+      ),
+      lastGoodAtMs: staleAt,
+    };
+    {
+      await using _app = await setupCi([
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: staleCi },
+      ]);
+      await expect.element(page.getByText("Stale", { exact: true })).toBeVisible();
+      await expect
+        .element(
+          page.getByText("CI snapshot is 14m 00s old. This does not mean CI has failed.", {
+            exact: true,
+          }),
+        )
+        .toBeVisible();
+      // C3: right edge does not say "Now" when stale
+      expect(page.getByText("Now", { exact: true }).query()).toBeNull();
+      // C8: elapsed, estimate, "over", and "Oldest" stay fixed at staleAt instead of growing by 14m
+      await expect.element(page.getByText("1m 11s", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("about 71%", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("1m 36s over", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("Oldest 4m 10s", { exact: true })).toBeVisible();
+    }
+
+    const pollFailedCi: MonitorsCiState = {
+      state: "stale",
+      staleCause: "poll_failed",
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: syntheticCiSnapshot(
+        {
+          updatedAtMs: staleAt,
+          pollFailed: true,
+          history: syntheticHistory(staleAt),
+        },
+        staleAt,
+      ),
+      lastGoodAtMs: staleAt,
+    };
+    {
+      await using _app = await setupCi([
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: pollFailedCi },
+      ]);
+      await expect.element(page.getByText("Last CI poll failed.", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("about 71%", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("Oldest 4m 10s", { exact: true })).toBeVisible();
+    }
+
+    const unconfiguredCi: MonitorsCiState = {
+      state: "unconfigured",
+      staleCause: null,
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: null,
+      lastGoodAtMs: null,
+    };
+    {
+      await using _app = await setupCi([
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: unconfiguredCi },
+      ]);
+      await expect.element(page.getByText("Not set up", { exact: true })).toBeVisible();
+      await expect
+        .element(page.getByText("CI monitoring is not set up on this server.", { exact: true }))
+        .toBeVisible();
+      expect(page.getByText("CI status requests used").query()).toBeNull();
+    }
+  });
+
+  it("renders snapshot names matching Object.prototype keys without crashing", async () => {
+    const baseMin = Math.floor((CI_NOW - 8_000) / 60_000) * 60_000;
+    const hosts = Object.fromEntries([
+      ["constructor", { running: 1, queued: 0 }],
+      ["__proto__", { running: 1, queued: 0 }],
+    ]);
+    const history = Object.fromEntries([
+      ["constructor", { total: 1, points: [{ atMs: baseMin, running: 2, queued: 0, hosts }] }],
+      ["__proto__", { total: 1, points: [{ atMs: baseMin, running: 1, queued: 0, hosts: null }] }],
+    ]);
+    const protoCi: MonitorsCiState = {
+      state: "ok",
+      staleCause: null,
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: syntheticCiSnapshot({
+        history,
+        jobs: {
+          total: 1,
+          items: [
+            {
+              jobId: "700010",
+              repo: "example/app",
+              workflow: "Checks",
+              name: "proto job",
+              pool: "__proto__",
+              pr: 12,
+              branch: "main",
+              runner: null,
+              status: "in_progress",
+              sinceMs: CI_NOW - 50_000,
+              estimateSec: 100,
+              bairHost: "constructor",
+            },
+          ],
+        },
+        recent: {
+          total: 2,
+          items: [
+            {
+              jobId: "699910",
+              repo: "example/app",
+              workflow: "Checks",
+              name: "ctor check",
+              conclusion: "constructor",
+              pr: 11,
+              branch: "main",
+              finishedAtMs: CI_NOW - 60_000,
+              durationSec: 45,
+            },
+            {
+              jobId: "699911",
+              repo: "example/app",
+              workflow: "Checks",
+              name: "proto check",
+              conclusion: "__proto__",
+              pr: 11,
+              branch: "main",
+              finishedAtMs: CI_NOW - 120_000,
+              durationSec: 30,
+            },
+          ],
+        },
+      }),
+      lastGoodAtMs: CI_NOW - 8_000,
+    };
+    await using _app = await setupCi([
+      { type: "snapshot", machines: [] },
+      { type: "ci", ci: protoCi },
+    ]);
+    await expect.element(page.getByText("ctor check", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("proto check", { exact: true })).toBeVisible();
+    await expect.element(page.getByText("about 50%", { exact: true })).toBeVisible();
+  });
+
+  it("switches to the CI tab in docked mode and stays within 390px viewport width", async () => {
+    const ci: MonitorsCiState = {
+      state: "ok",
+      staleCause: null,
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: syntheticCiSnapshot(),
+      lastGoodAtMs: CI_NOW - 8_000,
+    };
+    {
+      await using _app = await setupCi(
+        [
+          { type: "snapshot", machines: [] },
+          { type: "ci", ci },
+        ],
+        { path: threadPath, viewport: [1480, 900], theme: "dark", tab: "ci", mode: "docked" },
+      );
+      await expect.element(page.getByText("about 71%", { exact: true })).toBeVisible();
+    }
+    await using _app = await setupCi(
+      [
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci },
+      ],
+      { path: threadPath, viewport: [390, 844], theme: "dark", tab: "overview", mode: "docked" },
+    );
+    const ciTab = page.getByRole("button", { name: "CI", exact: true });
+    await expect.element(ciTab).toBeVisible();
+    await ciTab.click();
+    expect(useMonitorsUiStore.getState().tab).toBe("ci");
+    await expect.element(page.getByText("about 71%", { exact: true })).toBeVisible();
+    expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(390);
+  });
+
+  it("F-1/F-3: uses snapshot.updatedAtMs over lastGoodAtMs and keeps ticking age out of role=status", async () => {
+    const twoHoursAgo = CI_NOW - 7_200_000;
+    const readThreeSecAgo = CI_NOW - 3_000;
+    {
+      const staleTwoHours: MonitorsCiState = {
+        state: "stale",
+        staleCause: "age",
+        receivedVersion: null,
+        expectedVersion: 3,
+        snapshot: syntheticCiSnapshot(
+          { updatedAtMs: twoHoursAgo, history: syntheticHistory(twoHoursAgo) },
+          twoHoursAgo,
+        ),
+        lastGoodAtMs: readThreeSecAgo,
+      };
+      await using _app = await setupCi([
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: staleTwoHours },
+      ]);
+      await expect
+        .element(
+          page.getByText("CI snapshot is 2h 00m old. This does not mean CI has failed.", {
+            exact: true,
+          }),
+        )
+        .toBeVisible();
+      await expect.element(page.getByText("about 71%", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("Oldest 4m 10s", { exact: true })).toBeVisible();
+      const statusText = [...document.querySelectorAll('[role="status"]')]
+        .map((el) => el.textContent ?? "")
+        .join(" ");
+      expect(statusText).toContain("Stale");
+      expect(statusText).not.toContain("2h 00m");
+    }
+
+    {
+      const futureAt = CI_NOW + 300_000;
+      const futureCi: MonitorsCiState = {
+        state: "stale",
+        staleCause: "future",
+        receivedVersion: null,
+        expectedVersion: 3,
+        snapshot: syntheticCiSnapshot(
+          { updatedAtMs: futureAt, history: syntheticHistory(futureAt) },
+          futureAt,
+        ),
+        lastGoodAtMs: readThreeSecAgo,
+      };
+      await using _app = await setupCi([
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: futureCi },
+      ]);
+      await expect
+        .element(page.getByText("CI snapshot clock is ahead by 5m 00s.", { exact: true }))
+        .toBeVisible();
+      expect(page.getByText(/Showing last snapshot from/).query()).toBeNull();
+    }
+
+    {
+      const liveCi: MonitorsCiState = {
+        state: "ok",
+        staleCause: null,
+        receivedVersion: null,
+        expectedVersion: 3,
+        snapshot: syntheticCiSnapshot({ updatedAtMs: CI_NOW - 8_000 }),
+        lastGoodAtMs: readThreeSecAgo,
+      };
+      await using _app = await setupCi([
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: liveCi },
+      ]);
+      await expect.element(page.getByText("Updated 8s ago", { exact: true })).toBeVisible();
+      const statusText = [...document.querySelectorAll('[role="status"]')]
+        .map((el) => el.textContent ?? "")
+        .join(" ");
+      expect(statusText).toContain("Live");
+      expect(statusText).not.toContain("8s ago");
+      expect(statusText).not.toContain("Updated");
+    }
+  });
+
+  it("F-2: distinguishes gap minutes from real zeros in chart, legend, and table across both themes", async () => {
+    const baseMin = Math.floor((CI_NOW - 8_000) / 60_000) * 60_000;
+    const history: NonNullable<MonitorsCiSnapshot["history"]> = {
+      "pool-a": {
+        total: 2,
+        points: [
+          { atMs: baseMin - 2 * 60_000, running: 2, queued: 1, hosts: null },
+          { atMs: baseMin - 1 * 60_000, running: 0, queued: 0, hosts: null },
+          // baseMin (slot 59) is a gap — no reading
+        ],
+      },
+    };
+    const ci: MonitorsCiState = {
+      state: "ok",
+      staleCause: null,
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: syntheticCiSnapshot({ updatedAtMs: baseMin, history }),
+      lastGoodAtMs: CI_NOW - 2_000,
+    };
+
+    for (const theme of ["dark", "light"] as const) {
+      await using _app = await setupCi(
+        [
+          { type: "snapshot", machines: [] },
+          { type: "ci", ci },
+        ],
+        { theme },
+      );
+      await expect.element(page.getByText("No reading", { exact: true })).toBeVisible();
+      const chartImg = document.querySelector('[role="img"]')!;
+      const slots = [...chartImg.children] as HTMLElement[];
+      const realZeroSlot = slots[58]!;
+      const gapSlot = slots[59]!;
+      expect(realZeroSlot.dataset.gap).toBeUndefined();
+      expect(gapSlot.dataset.gap).toBe("true");
+      expect(getComputedStyle(gapSlot).backgroundImage).not.toBe(
+        getComputedStyle(realZeroSlot).backgroundImage,
+      );
+
+      await page.getByRole("button", { name: "Show table" }).click();
+      const gapRows = document.querySelectorAll('tbody tr[data-gap="true"]');
+      expect(gapRows.length).toBeGreaterThan(0);
+      expect(gapRows[0]!.textContent).toContain("No reading");
+      // Near-miss control: real zero row shows 0, not "No reading"
+      const rows = [...document.querySelectorAll("tbody tr")];
+      expect(rows[58]!.textContent).toContain("0");
+      expect(rows[58]!.textContent).not.toContain("No reading");
+    }
+  });
+
+  it("F-4: distinguishes capped empty lists from truly empty uncapped lists", async () => {
+    {
+      const cappedEmptyCi: MonitorsCiState = {
+        state: "ok",
+        staleCause: null,
+        receivedVersion: null,
+        expectedVersion: 3,
+        snapshot: syntheticCiSnapshot({
+          jobs: {
+            total: 250,
+            items: [
+              {
+                jobId: "700006",
+                repo: "example/app",
+                workflow: "Release",
+                name: "custom check",
+                pool: "pool-a",
+                pr: 18,
+                branch: "release",
+                runner: null,
+                status: "custom_hold",
+                sinceMs: CI_NOW - 40_000,
+                estimateSec: null,
+                bairHost: "host-a",
+              },
+            ],
+          },
+          recent: { total: 20, items: [] },
+        }),
+        lastGoodAtMs: CI_NOW - 2_000,
+      };
+      await using _app = await setupCi([
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: cappedEmptyCi },
+      ]);
+      await expect
+        .element(page.getByText("No running jobs in the shown list.", { exact: true }))
+        .toBeVisible();
+      await expect
+        .element(page.getByText("No waiting jobs in the shown list.", { exact: true }))
+        .toBeVisible();
+      await expect
+        .element(page.getByText("No recent jobs in the shown list.", { exact: true }))
+        .toBeVisible();
+      expect(page.getByText("No running jobs.", { exact: true }).query()).toBeNull();
+      expect(page.getByText("No waiting jobs.", { exact: true }).query()).toBeNull();
+      expect(page.getByText("No recent jobs.", { exact: true }).query()).toBeNull();
+    }
+
+    // Near-miss control: uncapped empty lists still say "No ... jobs."
+    {
+      const uncappedEmptyCi: MonitorsCiState = {
+        state: "ok",
+        staleCause: null,
+        receivedVersion: null,
+        expectedVersion: 3,
+        snapshot: syntheticCiSnapshot({
+          jobs: { total: 0, items: [] },
+          recent: { total: 0, items: [] },
+        }),
+        lastGoodAtMs: CI_NOW - 2_000,
+      };
+      await using _app = await setupCi([
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: uncappedEmptyCi },
+      ]);
+      await expect.element(page.getByText("No running jobs.", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("No waiting jobs.", { exact: true })).toBeVisible();
+      await expect.element(page.getByText("No recent jobs.", { exact: true })).toBeVisible();
+    }
+  });
+
+  it("F-5: translates CI durations through the active locale catalog", async () => {
+    const ci: MonitorsCiState = {
+      state: "ok",
+      staleCause: null,
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: syntheticCiSnapshot(),
+      lastGoodAtMs: CI_NOW - 2_000,
+    };
+    await using _app = await setupCi(
+      [
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci },
+      ],
+      { locale: "ja" },
+    );
+    await expect.element(page.getByText("1分11秒", { exact: true })).toBeVisible();
+    expect(page.getByText("1m 11s", { exact: true }).query()).toBeNull();
   });
 });

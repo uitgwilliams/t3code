@@ -6,28 +6,8 @@ import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
 import { deriveSubagentElapsedMs } from "@t3tools/shared/orchestrationTiming";
 import { msg, useMessages } from "gt-react";
 import type { MessageResolver } from "~/i18n/messages";
+import { formatElapsedSeconds } from "~/lib/formatElapsed";
 import { tickTextContent } from "~/lib/tickTextContent";
-
-function formatElapsedSeconds(totalSeconds: number, resolve: MessageResolver): string {
-  const seconds = Math.max(0, Math.floor(totalSeconds));
-  const minutes = Math.floor(seconds / 60);
-  if (minutes === 0) {
-    return resolve(msg({ context: "elapsed time, seconds" })`${{ seconds }}s`);
-  }
-  const hours = Math.floor(minutes / 60);
-  if (hours === 0) {
-    return resolve(
-      msg({
-        context: "elapsed time, minutes and seconds",
-      })`${{ minutes }}m ${{ seconds: String(seconds % 60).padStart(2, "0") }}s`,
-    );
-  }
-  return resolve(
-    msg({
-      context: "elapsed time, hours and minutes",
-    })`${{ hours }}h ${{ minutes: String(minutes % 60).padStart(2, "0") }}m`,
-  );
-}
 
 function formatCompactElapsedSeconds(totalSeconds: number, resolve: MessageResolver): string {
   const seconds = Math.max(0, Math.floor(totalSeconds));
