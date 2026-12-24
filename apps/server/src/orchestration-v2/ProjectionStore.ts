@@ -6865,7 +6865,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             )
             AND NOT EXISTS (
               SELECT 1 FROM orchestration_v2_projection_runtime_requests request
-              WHERE request.thread_id = t.thread_id AND request.status = 'pending'
+              WHERE request.thread_id = t.thread_id
+                AND request.status = 'pending'
+                AND NOT (
+                  request.kind = 'user_input'
+                  AND CASE WHEN json_valid(request.payload_json)
+                    THEN json_extract(request.payload_json, '$.responseCapability.type') IS 'message'
+                      AND json_extract(request.payload_json, '$.source') IS 'agent_tool'
+                    ELSE 0 END
+                )
             )`
             }
           ORDER BY t.thread_id

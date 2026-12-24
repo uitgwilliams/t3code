@@ -335,6 +335,90 @@ describe("thread execution presentation", () => {
       expected: false,
     },
     {
+      name: "a pending live question",
+      requests: [
+        {
+          ...request("live-q", "pending"),
+          kind: "user_input" as const,
+          responseCapability: {
+            type: "live" as const,
+            providerSessionId: ProviderSessionId.make("session-1"),
+          },
+        },
+      ],
+      runId: "run-stopped",
+      held: false,
+      expected: false,
+    },
+    {
+      name: "a pending provider message-mode question card (not agent_tool)",
+      requests: [
+        {
+          ...request("provider-msg-q", "pending"),
+          kind: "user_input" as const,
+          responseCapability: { type: "message" as const },
+        },
+      ],
+      runId: "run-stopped",
+      held: false,
+      expected: false,
+    },
+    {
+      name: "a pending agent_tool question card alone",
+      requests: [
+        {
+          ...request("posted-q", "pending"),
+          kind: "user_input" as const,
+          responseCapability: { type: "message" as const },
+          source: "agent_tool" as const,
+        },
+      ],
+      runId: "run-stopped",
+      held: false,
+      expected: true,
+    },
+    {
+      name: "a pending agent_tool question card alongside a pending live question",
+      requests: [
+        {
+          ...request("posted-q", "pending"),
+          kind: "user_input" as const,
+          responseCapability: { type: "message" as const },
+          source: "agent_tool" as const,
+        },
+        {
+          ...request("live-q", "pending"),
+          kind: "user_input" as const,
+          responseCapability: {
+            type: "live" as const,
+            providerSessionId: ProviderSessionId.make("session-1"),
+          },
+        },
+      ],
+      runId: "run-stopped",
+      held: false,
+      expected: false,
+    },
+    {
+      name: "a pending agent_tool question card alongside a provider message-mode question card",
+      requests: [
+        {
+          ...request("posted-q", "pending"),
+          kind: "user_input" as const,
+          responseCapability: { type: "message" as const },
+          source: "agent_tool" as const,
+        },
+        {
+          ...request("provider-msg-q", "pending"),
+          kind: "user_input" as const,
+          responseCapability: { type: "message" as const },
+        },
+      ],
+      runId: "run-stopped",
+      held: false,
+      expected: false,
+    },
+    {
       name: "only a resolved request",
       requests: [request("approval", "resolved")],
       runId: "run-stopped",

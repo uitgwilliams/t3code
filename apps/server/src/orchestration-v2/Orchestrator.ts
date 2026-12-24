@@ -32,18 +32,23 @@ import {
   legacyThreadPullRequestKey,
 } from "../sourceControl/threadPullRequests.ts";
 import {
+  askUserPostValidationError,
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
   type ChatAttachment,
   type AuthenticatedInputContext,
   CommandId,
   type GuestMessageId,
+  isBlockingPendingRuntimeRequest,
   isCompactionCommandMessage,
   isDeliveredProviderTurn,
   isDelegatedAppThread,
+  isMessageQuestionAnswer,
   isOrchestrationV2WorkActive,
+  isPendingPostedUserInputRequest,
   isProviderNativeSubagentThread,
+  MAX_OPEN_POSTED_USER_INPUT_CARDS,
   MessageId,
-  type NodeId,
+  NodeId,
   type ModelSelection,
   OrchestrationV2Command,
   type OrchestrationV2InternalCommand,
@@ -106,7 +111,6 @@ import {
   ThreadLinkedPullRequest,
   ThreadId,
   TurnItemId,
-  TrimmedNonEmptyString,
   managedRuntimeModeCeilingMessage,
 } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
@@ -306,10 +310,6 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import * as ServerSettings from "../serverSettings.ts";
 import { checkDeskPmCard, DeskPmAnswerOrigin } from "../desk/DeskPmCards.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
-
-const isMessageQuestionAnswer = Schema.is(
-  Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
-);
 
 function formatQuestionReplyText(
   question: {
@@ -812,7 +812,7 @@ type UnboundAnswerEvidence =
   | UnverifiedInput
   | Omit<Extract<AnswerEvidence, { status: "verified" }>, EvidenceBindingKeys>;
 
-function cardAnswerEvidence(input: {
+export function cardAnswerEvidence(input: {
   readonly context: AuthenticatedInputContext | undefined;
   readonly agentOriginated: boolean;
   readonly request: OrchestrationV2RuntimeRequest;
@@ -829,6 +829,7 @@ function cardAnswerEvidence(input: {
     return context ?? unverifiedInput("session-provenance-missing");
   if (answers === undefined) return unverifiedInput("answer-not-completed", context.transportClass);
   if (
+    request.source === "agent_tool" ||
     card?.type !== "user_input_request" ||
     card.requestId !== request.id ||
     sources === undefined ||
@@ -1076,6 +1077,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "delegated_task.completion-delivery.dispose":
     case "thread.created.record":
       return command.parentThreadId;
+    case "thread.user-input.post":
     case "secret_request.record":
     case "link_request.record":
     case "feedback_request.record":
@@ -1770,7 +1772,7 @@ export function hasPassiveSteerBlockers(
   projection: Pick<OrchestrationV2ThreadProjection, "runtimeRequests" | "turnItems">,
 ): boolean {
   return (
-    projection.runtimeRequests.some((request) => request.status === "pending") ||
+    projection.runtimeRequests.some(isBlockingPendingRuntimeRequest) ||
     projection.turnItems.some(
       (item) => item.type === "secret_request" && item.secretStatus === "pending",
     )
@@ -2329,6 +2331,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ThreadId,
     NonNullable<OrchestrationV2ProviderTurn["runAttemptId"]>
   >();
+  // Tracks threads that may have a pending agent_tool card so Stop avoids reading runtimeRequests when none exists and the setting is off.
+  const postedCardThreads = new Set<ThreadId>(
+    (yield* sql<{ readonly thread_id: ThreadId }>`
+      SELECT DISTINCT thread_id FROM orchestration_v2_projection_runtime_requests
+      WHERE status = 'pending' AND kind = 'user_input'
+        AND CASE WHEN json_valid(payload_json)
+          THEN json_extract(payload_json, '$.responseCapability.type') IS 'message'
+            AND json_extract(payload_json, '$.source') IS 'agent_tool'
+          ELSE 0 END
+    `.pipe(Effect.orElseSucceed(() => []))).map((row) => row.thread_id),
+  );
   const messageIntake = yield* KeyedLock.make<ThreadId>();
   const nativeImportLocks = yield* KeyedLock.make<ProviderThreadId>();
   // Read once: the policy is fixed for the server's life, and dispatch takes it as an input.
@@ -6024,8 +6037,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const pendingRequests = projection.runtimeRequests.filter(
         (request) => request.status === "pending",
       );
+      const agentOrAutoSettle =
+        origin === "auto-settle" || isAgentResponder(yield* AnsweringClient);
       const blockingRequestExists = pendingRequests.some(
-        (request) => request.kind !== "user_input" || request.responseCapability.type !== "message",
+        (request) =>
+          request.kind !== "user_input" ||
+          request.responseCapability.type !== "message" ||
+          (agentOrAutoSettle && request.source === "agent_tool"),
       );
       // Settling detaches the provider session, which ends the work running inside it. Hold for
       // the work auto-settle waits on. Delegated tasks run in their own thread and survive.
@@ -6070,6 +6088,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           },
           events,
           effects,
+          { allowPostedCardCancel: true },
         ).pipe(Effect.provideService(AnsweringClient, undefined));
       }
       for (const run of automaticQueuedRuns) {
@@ -6322,7 +6341,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         failure?.class !== "usage_limit" ||
         failure.resetAt !== command.limitRecovery.resetAt ||
         resetMs <= DateTime.toEpochMillis(run.completedAt ?? run.requestedAt) ||
-        projection.runtimeRequests.some((request) => request.status === "pending")
+        projection.runtimeRequests.some(isBlockingPendingRuntimeRequest)
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -9259,7 +9278,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         latestExecutedRun(projection.runs)?.id !== source.id ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
-        projection.runtimeRequests.some((request) => request.status === "pending")
+        projection.runtimeRequests.some(isBlockingPendingRuntimeRequest)
       ) {
         return yield* new OrchestratorDispatchError({
           commandId: command.commandId,
@@ -9286,7 +9305,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection.thread.deletedAt !== null ||
         projection.thread.settledOverride === "settled" ||
         projection.thread.providerInstanceId !== run.providerInstanceId ||
-        projection.runtimeRequests.some((request) => request.status === "pending") ||
+        projection.runtimeRequests.some(isBlockingPendingRuntimeRequest) ||
         (projection.thread.snoozedUntil != null &&
           DateTime.toEpochMillis(projection.thread.snoozedUntil) > DateTime.toEpochMillis(now))
       ) {
@@ -9303,7 +9322,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             recovery.requestId === command.usageLimitRecoveryRequestId &&
             recovery.runId === command.usageLimitContinuationOfRunId &&
             (projection.thread.providerInstanceId !== run?.providerInstanceId ||
-              projection.runtimeRequests.some((request) => request.status === "pending") ||
+              projection.runtimeRequests.some(isBlockingPendingRuntimeRequest) ||
               (projection.thread.snoozedUntil != null &&
                 DateTime.toEpochMillis(projection.thread.snoozedUntil) >
                   DateTime.toEpochMillis(now)))
@@ -13576,6 +13595,139 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     },
   );
 
+  const dispatchThreadUserInputPost = Effect.fn("orchestrationV2.dispatch.threadUserInputPost")(
+    function* (
+      command: Extract<OrchestrationV2InternalCommand, { readonly type: "thread.user-input.post" }>,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+    ) {
+      const { threadId, runId, requestId } = command;
+      const refuse = (cause: string) =>
+        new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause,
+        });
+      if (!(yield* serverSettings.getSettings.pipe(Effect.orDie)).nonBlockingQuestionCardsEnabled)
+        return yield* refuse("Non-blocking question cards are disabled on this server.");
+      const invalid = askUserPostValidationError(command.subject, command.questions);
+      if (invalid !== null) return yield* refuse(invalid);
+      const subject = command.subject.trim();
+      const projection = yield* loadProjectionForCommand(command, ["runs", "runtimeRequests"], {
+        runIds: [runId],
+        runtimeRequestStatuses: ["pending"],
+      });
+      if (projection.thread.deletedAt !== null || projection.thread.archivedAt !== null)
+        return yield* refuse(`Thread ${threadId} is not active.`);
+      if (
+        isDelegatedAppThread(projection.thread) ||
+        isProviderNativeSubagentThread(projection.thread)
+      )
+        return yield* refuse("Only top-level threads may post non-blocking question cards.");
+      const existingReq = yield* projectionStore
+        .getRuntimeRequest(threadId, requestId)
+        .pipe(mapDispatchError(command));
+      if (existingReq !== undefined) return;
+      const run = projection.runs.find((candidate) => candidate.id === runId);
+      if (run === undefined || run.rootNodeId === null || !isActiveRun(run))
+        return yield* refuse(`Run ${runId} is not active on thread ${threadId}.`);
+      if (yield* stopReachedRun(command, threadId, run.id))
+        return yield* refuse(`Run ${runId} was stopped.`);
+      const openCards = projection.runtimeRequests.filter(isPendingPostedUserInputRequest);
+      if (openCards.length >= MAX_OPEN_POSTED_USER_INPUT_CARDS) {
+        const open = openCards[0]!;
+        const detail = open.subject ? `${open.id}, subject: "${open.subject}"` : open.id;
+        return yield* refuse(
+          `Thread ${threadId} already has an open question card (${detail}). Wait for the user to answer or dismiss it before posting another.`,
+        );
+      }
+      const now = yield* DateTime.now;
+      const nodeId = NodeId.make(`node:user-input:${requestId}`);
+      const turnRecords =
+        run.activeAttemptId === null
+          ? null
+          : yield* loadProjectionForCommand(command, ["attempts", "providerTurns"], {
+              attemptIds: [run.activeAttemptId],
+              providerTurnAttemptIds: [run.activeAttemptId],
+            });
+      const providerTurnId =
+        turnRecords === null
+          ? null
+          : (providerTurnForRun(turnRecords, run)?.id ??
+            turnRecords.attempts[0]?.providerTurnId ??
+            null);
+      const ordinal = yield* nextTurnItemOrdinal(projection);
+      const common = {
+        threadId,
+        runId: run.id,
+        nodeId,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+      };
+      const shared = {
+        threadId,
+        runId: run.id,
+        providerThreadId: run.providerThreadId,
+        providerTurnId,
+        nativeItemRef: null,
+        startedAt: now,
+        completedAt: null,
+      } as const;
+      const emitEvent = emit(events, command);
+      yield* emitEvent({
+        ...common,
+        type: "node.updated",
+        payload: {
+          ...shared,
+          id: nodeId,
+          parentNodeId: run.rootNodeId,
+          rootNodeId: run.rootNodeId,
+          kind: "user_input_request",
+          status: "waiting",
+          countsForRun: false,
+          runtimeRequestId: requestId,
+          checkpointScopeId: null,
+        },
+      });
+      yield* emitEvent({
+        ...common,
+        type: "turn-item.updated",
+        payload: {
+          ...shared,
+          id: TurnItemId.make(`turn-item:user-input:${requestId}`),
+          nodeId,
+          parentItemId: null,
+          ordinal,
+          status: "waiting",
+          title: subject,
+          updatedAt: now,
+          type: "user_input_request",
+          requestId,
+          questions: command.questions,
+          responseMode: "message",
+          subject,
+        },
+      });
+      yield* emitEvent({
+        ...common,
+        type: "runtime-request.updated",
+        payload: {
+          id: requestId,
+          nodeId,
+          providerTurnId,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "message" },
+          source: "agent_tool",
+          subject,
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+      postedCardThreads.add(threadId);
+    },
+  );
+
   const dispatchSecretRequestRecord = Effect.fn("orchestrationV2.dispatch.secretRequestRecord")(
     function* (
       command: Extract<OrchestrationV2InternalCommand, { readonly type: "secret_request.record" }>,
@@ -14132,6 +14284,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command: Extract<OrchestrationV2Command, { readonly type: "runtime-request.respond" }>,
       events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
       effects: Ref.Ref<Array<PendingOrchestrationEffectV2>>,
+      options?: { readonly allowPostedCardCancel?: boolean },
     ) {
       const context = yield* projectionStore
         .getRuntimeResponseContext(command.threadId, command.requestId)
@@ -14160,6 +14313,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandId: command.commandId,
           commandType: command.type,
           cause: runtimeRequest.responseCapability.reason,
+        });
+      }
+      if (runtimeRequest.source === "agent_tool" && options?.allowPostedCardCancel !== true) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Answering or dismissing agent-posted question cards is not enabled yet.",
         });
       }
       const clientResponder = yield* AnsweringClient;
@@ -14785,6 +14945,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           commandId: command.commandId,
           commandType: command.type,
           cause: "This question needs an answer. Answer it or stop the turn.",
+        });
+      }
+      if (request.source === "agent_tool") {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: "Answering or dismissing agent-posted question cards is not enabled yet.",
         });
       }
       yield* dispatchRuntimeRequestRespond(
@@ -16268,6 +16435,102 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     return turnItems.find(isRequest)?.message;
   });
 
+  /** Shared Stop card-closing path (settleInterruptedRun and pre-commit Stop pass) so requests, nodes, and items close once. */
+  const cancelRunPendingRequestCards = Effect.fn("Orchestrator.cancelRunPendingRequestCards")(
+    function* (
+      command: OrchestrationV2ServerCommand,
+      run: Pick<OrchestrationV2Run, "id" | "threadId" | "providerInstanceId">,
+      requests: ReadonlyArray<OrchestrationV2RuntimeRequest>,
+      events: Ref.Ref<Array<OrchestrationV2DomainEvent>>,
+      now: DateTime.Utc,
+      preloadedNodes?: ReadonlyArray<OrchestrationV2ExecutionNode>,
+    ) {
+      const closed = new Set<string>();
+      for (const e of yield* Ref.get(events)) {
+        if (
+          (e.type === "runtime-request.updated" && e.payload.status !== "pending") ||
+          (e.type === "turn-item.updated" && e.payload.status !== "waiting") ||
+          (e.type === "node.updated" && !isOrchestrationV2WorkActive(e.payload.status))
+        )
+          closed.add(`${e.type}:${e.payload.id}`);
+      }
+      const nodeIds = new Set<NodeId>();
+      const requestIds = new Set<RuntimeRequestId>();
+      const open = requests.filter(
+        (r) => r.status === "pending" && !closed.has(`runtime-request.updated:${r.id}`),
+      );
+      const nodes =
+        open.length === 0
+          ? []
+          : (preloadedNodes ??
+            (yield* projectionStore
+              .getThreadRecords(run.threadId, ["nodes"], { nodeIds: open.map((r) => r.nodeId) })
+              .pipe(mapDispatchError(command))).nodes);
+      const runNodes = new Map(nodes.filter((n) => n.runId === run.id).map((n) => [n.id, n]));
+      const matching = open.filter((r) => runNodes.has(r.nodeId));
+      for (const r of matching) {
+        nodeIds.add(r.nodeId);
+        requestIds.add(r.id);
+      }
+      const cards =
+        matching.length === 0 && preloadedNodes === undefined
+          ? []
+          : (yield* projectionStore
+              .getThreadRecords(run.threadId, ["turnItems"], {
+                turnItemTypes: ["approval_request", "user_input_request"],
+                turnItemRunIds: [run.id],
+                turnItemStatuses: ["waiting"],
+              })
+              .pipe(mapDispatchError(command))).turnItems;
+      const emitEvent = emit(events, command);
+      const base = {
+        threadId: run.threadId,
+        runId: run.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+      };
+      for (const nodeId of nodeIds) {
+        const node = runNodes.get(nodeId)!;
+        if (!closed.has(`node.updated:${nodeId}`) && isOrchestrationV2WorkActive(node.status))
+          yield* emitEvent({
+            ...base,
+            nodeId,
+            type: "node.updated",
+            payload: { ...node, status: "interrupted", completedAt: now },
+          });
+      }
+      const remainingCards: Array<OrchestrationV2TurnItem> = [];
+      for (const item of cards) {
+        if (
+          (item.type === "user_input_request" || item.type === "approval_request") &&
+          requestIds.has(item.requestId) &&
+          item.status === "waiting" &&
+          !closed.has(`turn-item.updated:${item.id}`)
+        )
+          yield* emitEvent({
+            ...base,
+            ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+            type: "turn-item.updated",
+            payload: { ...item, status: "interrupted", completedAt: now, updatedAt: now },
+          });
+        else remainingCards.push(item);
+      }
+      for (const request of matching)
+        yield* emitEvent({
+          ...base,
+          nodeId: request.nodeId,
+          type: "runtime-request.updated",
+          payload: {
+            ...request,
+            status: "cancelled",
+            resolvedAt: now,
+            responseCapability: { type: "not_resumable", reason: "The run was interrupted." },
+          },
+        });
+      return { nodeIds, remainingCards };
+    },
+  );
+
   // A successful Stop may have no terminal event to ingest: the session or
   // native turn already died, or its final write failed when storage filled.
   const settleInterruptedRun = Effect.fn("Orchestrator.settleInterruptedRun")(function* (input: {
@@ -16360,14 +16623,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .filter((subagent) => subagent.origin === "app_owned")
         .map((subagent) => subagent.id),
     );
-    // Callers load only tool and message items; the request cards close with the requests below.
-    const requestCards = yield* projectionStore
-      .getThreadRecords(run.threadId, ["turnItems"], {
-        turnItemTypes: ["approval_request", "user_input_request"],
-        turnItemRunIds: [run.id],
-        turnItemStatuses: ["waiting"],
-      })
-      .pipe(mapDispatchError(input.command));
+    const closedRequests = yield* cancelRunPendingRequestCards(
+      input.command,
+      run,
+      input.projection.runtimeRequests,
+      input.events,
+      input.now,
+      input.projection.nodes,
+    );
     const cascaded = yield* RunExecutionService.cascadeTerminalizeRunOwnedSubagents({
       run,
       status: "interrupted",
@@ -16385,7 +16648,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
         nodes: new Map(
           input.projection.nodes
-            .filter((node) => node.runId === run.id && !delegatedNodeIds.has(node.id))
+            .filter(
+              (node) =>
+                node.runId === run.id &&
+                !delegatedNodeIds.has(node.id) &&
+                !closedRequests.nodeIds.has(node.id),
+            )
             .map((node) => [node.id, node]),
         ),
         turnItems: new Map(),
@@ -16396,31 +16664,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 item.runId === run.id &&
                 (item.type === "assistant_message" || item.type === "reasoning"),
             ),
-            ...requestCards.turnItems,
+            ...closedRequests.remainingCards,
           ].map((item) => [item.id, item]),
         ),
         linkedChildThreadIds: new Set([run.threadId]),
       },
     }).pipe(mapDispatchError(input.command));
     yield* Ref.update(input.events, (events) => [...events, ...cascaded]);
-    for (const request of input.projection.runtimeRequests) {
-      if (
-        request.status !== "pending" ||
-        !input.projection.nodes.some((node) => node.id === request.nodeId && node.runId === run.id)
-      )
-        continue;
-      yield* emitEvent({
-        ...base,
-        nodeId: request.nodeId,
-        type: "runtime-request.updated",
-        payload: {
-          ...request,
-          status: "cancelled",
-          resolvedAt: input.now,
-          responseCapability: { type: "not_resumable", reason: "The run was interrupted." },
-        },
-      });
-    }
     if (providerThread !== undefined) {
       yield* emitEvent({
         ...base,
@@ -20544,6 +20794,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.created.record":
         yield* dispatchCreatedThreadRecord(command, events);
         break;
+      case "thread.user-input.post":
+        yield* dispatchThreadUserInputPost(command, events);
+        break;
       case "secret_request.record":
         yield* dispatchSecretRequestRecord(command, events);
         break;
@@ -20631,6 +20884,61 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           message: `Message sent to ${leadTitle}.`,
         },
       });
+    }
+    const stoppedByThread = new Map<
+      ThreadId,
+      Map<
+        RunId,
+        Pick<OrchestrationV2Run, "id" | "threadId" | "providerInstanceId"> & {
+          readonly occurredAt: DateTime.Utc;
+        }
+      >
+    >();
+    for (const event of yield* Ref.get(events)) {
+      if (
+        event.type === "turn-item.updated" &&
+        event.payload.type === "run_interrupt_request" &&
+        event.payload.status !== "cancelled" &&
+        event.payload.runId !== null &&
+        event.providerInstanceId !== undefined
+      ) {
+        let byRun = stoppedByThread.get(event.threadId);
+        if (byRun === undefined) {
+          byRun = new Map();
+          stoppedByThread.set(event.threadId, byRun);
+        }
+        byRun.set(event.payload.runId, {
+          id: event.payload.runId,
+          threadId: event.threadId,
+          providerInstanceId: event.providerInstanceId,
+          occurredAt: event.occurredAt,
+        });
+      }
+    }
+    if (stoppedByThread.size > 0) {
+      const nonBlockingEnabled = (yield* serverSettings.getSettings.pipe(Effect.orDie))
+        .nonBlockingQuestionCardsEnabled;
+      for (const [stoppedThreadId, stoppedRuns] of stoppedByThread) {
+        if (!nonBlockingEnabled && !postedCardThreads.has(stoppedThreadId)) continue;
+        const pendingMessageCards = (yield* projectionStore
+          .getThreadRecords(stoppedThreadId, ["runtimeRequests"], {
+            runtimeRequestStatuses: ["pending"],
+          })
+          .pipe(mapDispatchError(command))).runtimeRequests.filter(isPendingPostedUserInputRequest);
+        if (pendingMessageCards.length === 0) {
+          postedCardThreads.delete(stoppedThreadId);
+          continue;
+        }
+        for (const stoppedRun of stoppedRuns.values()) {
+          yield* cancelRunPendingRequestCards(
+            command,
+            stoppedRun,
+            pendingMessageCards,
+            events,
+            stoppedRun.occurredAt,
+          );
+        }
+      }
     }
     return {
       events: yield* Ref.get(events),
@@ -20810,6 +21118,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.type === "thread.delete"
     ) {
       checkedSteers.delete(command.threadId);
+      if (command.type === "thread.delete") postedCardThreads.delete(command.threadId);
     }
     const cancelledTask = delegatedCancellation?.marker;
     const deskGuard = yield* DeskDispatchCommitGuard;
@@ -21003,6 +21312,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           // Closing a share again, or after it ended, is not an error.
           command.type === "thread.guest-share.close" ||
           command.type === "queued-run.reorder" ||
+          command.type === "thread.user-input.post" ||
           // A group the thread already has changes nothing; a launch claims its command id this way.
           command.type === "thread.group.set" ||
           (command.type === "thread.delete" && command.onlyIfUnused === true),

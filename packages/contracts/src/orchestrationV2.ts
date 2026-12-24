@@ -1738,6 +1738,8 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   ]),
   createdAt: Schema.DateTimeUtc,
   resolvedAt: Schema.NullOr(Schema.DateTimeUtc),
+  source: Schema.optional(Schema.Literal("agent_tool")),
+  subject: Schema.optional(TrimmedNonEmptyString),
   decision: Schema.optional(ProviderApprovalDecision),
   feedback: Schema.optional(Schema.String),
   answers: Schema.optional(ProviderUserInputAnswers),
@@ -1745,6 +1747,75 @@ export const OrchestrationV2RuntimeRequest = Schema.Struct({
   authenticatedEvidence: Schema.optionalKey(AnswerInputEvidence),
 });
 export type OrchestrationV2RuntimeRequest = typeof OrchestrationV2RuntimeRequest.Type;
+
+export const MAX_OPEN_POSTED_USER_INPUT_CARDS = 1;
+const ASK_USER_MIN_QUESTIONS = 1;
+const ASK_USER_MAX_QUESTIONS = 4;
+const ASK_USER_MAX_OPTIONS = 8;
+const ASK_USER_SUBJECT_MAX_LENGTH = 120;
+const ASK_USER_SUBJECT_DISALLOWED_RE = /[\p{Cc}\u2028\u2029]/u;
+
+export const isMessageQuestionAnswer = Schema.is(
+  Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
+);
+
+/** Shared validation for thread.user-input.post, matching client-runtime's pendingUserInput resolver and server message-card answer rules. */
+export function askUserPostValidationError(
+  rawSubject: string,
+  questions: ReadonlyArray<OrchestrationV2UserInputQuestion>,
+): string | null {
+  if (ASK_USER_SUBJECT_DISALLOWED_RE.test(rawSubject))
+    return "Question card subject must be a short single line without control characters.";
+  const subject = rawSubject.trim();
+  if (subject.length === 0 || subject.length > ASK_USER_SUBJECT_MAX_LENGTH)
+    return "Question card subject must be a short single line without control characters.";
+  if (
+    questions.length < ASK_USER_MIN_QUESTIONS ||
+    questions.length > ASK_USER_MAX_QUESTIONS ||
+    new Set(questions.map((q) => q.id)).size !== questions.length
+  )
+    return "Provide 1 to 4 questions with unique ids.";
+  for (const q of questions) {
+    if (q.initialAnswer !== undefined)
+      return `Question "${q.id}" cannot set initialAnswer on a posted question card.`;
+    if (q.options.length > ASK_USER_MAX_OPTIONS)
+      return `Question "${q.id}" cannot have more than ${ASK_USER_MAX_OPTIONS} options.`;
+    const optionValues = new Set<string>();
+    for (const o of q.options) {
+      const value = o.value ?? o.label.trim();
+      if (!isMessageQuestionAnswer(value))
+        return `Question "${q.id}" has an option with an empty or blank value.`;
+      optionValues.add(value);
+    }
+    if (
+      q.multiSelect === true &&
+      q.required === true &&
+      q.minSelections !== undefined &&
+      q.minSelections > optionValues.size
+    )
+      return `Question "${q.id}" requires ${q.minSelections} selections, but only ${optionValues.size} distinct option(s) are available.`;
+    if (optionValues.size === 0 && q.allowCustomAnswer === false)
+      return `Question "${q.id}" offers no usable options and disables custom answers.`;
+  }
+  return null;
+}
+
+export function isPendingPostedUserInputRequest(
+  r: Pick<OrchestrationV2RuntimeRequest, "status" | "kind" | "responseCapability" | "source">,
+): boolean {
+  return (
+    r.status === "pending" &&
+    r.kind === "user_input" &&
+    r.responseCapability.type === "message" &&
+    r.source === "agent_tool"
+  );
+}
+
+export function isBlockingPendingRuntimeRequest(
+  r: Pick<OrchestrationV2RuntimeRequest, "status" | "kind" | "responseCapability" | "source">,
+): boolean {
+  return r.status === "pending" && !isPendingPostedUserInputRequest(r);
+}
 
 /** Live questions a running provider turn waits on. A message steered into that turn never reaches them. */
 export function liveQuestionRequestIds(projection: {
@@ -2418,6 +2489,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       questions: Schema.Array(OrchestrationV2UserInputQuestion),
       questionAnswer: Schema.optional(UserInputAttachmentAnswerPayload),
       responseMode: Schema.optional(Schema.Literal("message")),
+      subject: Schema.optional(TrimmedNonEmptyString),
     }),
     Schema.Struct({
       ...base,
@@ -4565,6 +4637,16 @@ const OrchestrationV2InternalCommand = Schema.Union([
         }),
       }),
     ),
+  }),
+  /** Internal so only the server's own tool can post a card as the agent. */
+  Schema.Struct({
+    type: Schema.Literal("thread.user-input.post"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runId: RunId,
+    requestId: RuntimeRequestId,
+    subject: TrimmedNonEmptyString,
+    questions: Schema.Array(OrchestrationV2UserInputQuestion),
   }),
   /**
    * Internal so no client can mark a request saved without the value being

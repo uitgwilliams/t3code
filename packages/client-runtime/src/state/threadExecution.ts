@@ -7,6 +7,7 @@ import {
   usageLimitRunPresentedAsLatest,
 } from "@t3tools/shared/orchestrationV2ThreadError";
 import {
+  isBlockingPendingRuntimeRequest,
   isOrchestrationV2WorkActive,
   isProviderNativeSubagentThread,
   latestProviderTurnForAttempt,
@@ -495,7 +496,8 @@ function runProviderSession(
 
 /**
  * Whether Resume can start: the run's continuation, else the held queue. The server refuses that
- * continuation while any request is pending, so the queue must not be released in its place.
+ * continuation while any blocking request is pending (open agent-posted question cards do not
+ * block), so the queue must not be released in its place.
  */
 export function canResumeThread(
   projection: Pick<ThreadStructure, "runtimeRequests">,
@@ -503,7 +505,7 @@ export function canResumeThread(
   queueHeld: boolean,
 ): boolean {
   if (resumableRunId === null) return queueHeld;
-  return !projection.runtimeRequests.some((request) => request.status === "pending");
+  return !projection.runtimeRequests.some(isBlockingPendingRuntimeRequest);
 }
 
 export function deriveThreadRuntime(
