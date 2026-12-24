@@ -11,6 +11,7 @@ import * as DateTime from "effect/DateTime";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 
+import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import type { EnvironmentShellState } from "./environmentShells.ts";
 import { parseThreadKey, threadKey } from "./entities.ts";
 import type { EnvironmentThreadShell } from "./models.ts";
@@ -38,7 +39,7 @@ export interface DeskPmRequestLink {
   readonly kind: "secret" | "approval" | "question" | "other";
 }
 
-/** A PM whose open requests are not known right now. */
+/** A PM whose open requests are not known right now, so none of them are listed. */
 export interface DeskPmUnknown {
   readonly threadId: ThreadId;
   readonly reason: "loading" | "disconnected" | "failed";
@@ -62,6 +63,15 @@ const FINISHED_RUN_STATUSES: ReadonlySet<string> = new Set([
   "failed",
   "cancelled",
   "rolled_back",
+]);
+
+/** Without a connection and none being made for the first time. "reconnecting" counts. */
+const DISCONNECTED_PHASES: ReadonlySet<EnvironmentConnectionPhase> = new Set([
+  "available",
+  "offline",
+  "reconnecting",
+  "error",
+  "unsupported",
 ]);
 
 /** Secret and link cards are not runtime requests; these mirror the server's rules for them. */
@@ -150,6 +160,9 @@ export function createDeskPmQuestionsAtom(input: {
   readonly shellStateAtom: (environmentId: EnvironmentId) => Atom.Atom<EnvironmentShellState>;
   readonly threadShellAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadShell | null>;
   readonly threadStateAtom: (ref: ScopedThreadRef) => Atom.Atom<EnvironmentThreadState>;
+  readonly connectionPhaseAtom: (
+    environmentId: EnvironmentId,
+  ) => Atom.Atom<EnvironmentConnectionPhase | undefined>;
 }) {
   const family = Atom.family((key: string) => {
     const viewed = parseThreadKey(key);
@@ -167,13 +180,17 @@ export function createDeskPmQuestionsAtom(input: {
         return EMPTY;
       }
       const shellState = get(input.shellStateAtom(environmentId));
+      const phase = get(input.connectionPhaseAtom(environmentId));
+      // Before the first snapshot the shell is "empty" whether or not anything is loading it.
       const shellReason: DeskPmUnknown["reason"] | null = Option.isSome(shellState.error)
         ? "failed"
-        : shellState.status === "cached"
-          ? "disconnected"
-          : shellState.status !== "live"
-            ? "loading"
-            : null;
+        : shellState.status === "live"
+          ? null
+          : shellState.status === "cached" ||
+              (phase !== undefined && DISCONNECTED_PHASES.has(phase))
+            ? "disconnected"
+            : "loading";
+      const hasSnapshot = Option.isSome(shellState.snapshot);
       const questions: Array<DeskPmQuestion> = [];
       const links: Array<DeskPmRequestLink> = [];
       const unknown: Array<DeskPmUnknown> = [];
@@ -181,22 +198,23 @@ export function createDeskPmQuestionsAtom(input: {
       for (const threadId of desk.eligiblePmThreadIds) {
         const ref = { environmentId, threadId };
         const shell = get(input.threadShellAtom(ref));
+        // Archiving or deleting takes a thread out of the snapshot; a PM known gone is left out.
+        if (shell === null ? hasSnapshot : shell.archivedAt !== null || shell.deletedAt !== null) {
+          continue;
+        }
         let reason = shellReason;
-        if (shell !== null) names[threadId] = shell.title;
-        if (
-          shell !== null &&
-          shell.archivedAt === null &&
-          shell.deletedAt === null &&
-          shell.source.pendingRuntimeRequest !== null
-        ) {
+        if (shell !== null && shell.source.pendingRuntimeRequest !== null) {
           const state = get(input.threadStateAtom(ref));
-          if (state.status !== "deleted") {
-            const pm = readPmRequests(shell, state);
+          if (state.status === "deleted") continue;
+          const pm = readPmRequests(shell, state);
+          reason ??= pm.reason;
+          // Only a live read is current: a cached one can still hold an answered question.
+          if (reason === null) {
             questions.push(...pm.questions);
             for (const kind of [...pm.kinds].sort()) links.push({ threadId, kind });
-            reason ??= pm.reason;
           }
         }
+        if (shell !== null) names[threadId] = shell.title;
         if (reason !== null) unknown.push({ threadId, reason });
       }
       questions.sort(

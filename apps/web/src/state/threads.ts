@@ -99,6 +99,7 @@ export const deskPmQuestionsAtom = createDeskPmQuestionsAtom({
   shellStateAtom: environmentShell.stateValueAtom,
   threadShellAtom: environmentThreadShells.threadShellAtom,
   threadStateAtom: environmentThreadDetails.stateAtom,
+  connectionPhaseAtom: environmentPresentations.connectionPhaseAtom,
 });
 
 const EMPTY_THREAD_STATE_ATOM = Atom.make(AsyncResult.success(EMPTY_ENVIRONMENT_THREAD_STATE)).pipe(

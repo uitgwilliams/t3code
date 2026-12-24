@@ -13,6 +13,7 @@ import * as Option from "effect/Option";
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { expect, it } from "vite-plus/test";
 
+import type { EnvironmentConnectionPhase } from "../connection/presentation.ts";
 import { createDeskPmQuestionsAtom } from "./deskPmQuestions.ts";
 import { threadKey } from "./entities.ts";
 import { EMPTY_SHELL_STATE, type EnvironmentShellState } from "./environmentShells.ts";
@@ -111,6 +112,9 @@ function setup() {
     ...EMPTY_SHELL_STATE,
     status: "live",
   }).pipe(Atom.keepAlive);
+  const connectionPhaseAtom = Atom.make<EnvironmentConnectionPhase | undefined>("connected").pipe(
+    Atom.keepAlive,
+  );
   const shells = Atom.family((id: ThreadId) =>
     Atom.make<EnvironmentThreadShell | null>(shellFor(id)).pipe(Atom.keepAlive),
   );
@@ -129,6 +133,7 @@ function setup() {
   const questionsAtom = createDeskPmQuestionsAtom({
     serverConfigAtom: () => configAtom,
     shellStateAtom: () => shellStateAtom,
+    connectionPhaseAtom: () => connectionPhaseAtom,
     threadShellAtom: (ref: ScopedThreadRef) => {
       shellReads.add(threadKey(ref));
       return shells(ref.threadId);
@@ -155,6 +160,7 @@ function setup() {
     settle,
     configAtom,
     shellStateAtom,
+    connectionPhaseAtom,
     shells,
     states,
     shellReads,
@@ -396,4 +402,97 @@ it("V-8 turns a pending question whose text is missing into a link, not endless 
   const view = app.watch();
   expect(view.read().links).toEqual([{ threadId: first, kind: "question" }]);
   expect(view.read().unknown).toEqual([]);
+});
+
+const askingTwice = projection({
+  runtimeRequests: [request("answered"), request("open")],
+  turnItems: [card("answered"), card("open"), item("secret_request")],
+});
+
+it("F-1 takes questions and links only from a live read without error", () => {
+  const app = setup();
+  const view = app.watch();
+  const from = (threadId: ThreadId) => [
+    ...view.read().questions.filter((entry) => entry.threadId === threadId),
+    ...view.read().links.filter((entry) => entry.threadId === threadId),
+  ];
+  for (const [value, reason] of [
+    [state(askingTwice, { status: "cached" }), "disconnected"],
+    [state(askingTwice, { status: "synchronizing" }), "loading"],
+    [state(askingTwice, { status: "empty" }), "loading"],
+    [state(askingTwice, { error: Option.some({} as never) }), "failed"],
+  ] as const) {
+    app.registry.set(app.states(first), value);
+    expect(from(first)).toEqual([]);
+    expect(view.read().unknown).toEqual([{ threadId: first, reason }]);
+    expect(from(second)).toHaveLength(1);
+  }
+  app.registry.set(app.states(first), state(askingTwice));
+  expect(from(first)).toHaveLength(3);
+  // A thread that still says live under a shell that is not adds nothing either.
+  app.registry.set(app.shellStateAtom, { ...EMPTY_SHELL_STATE, status: "cached" });
+  expect([...view.read().questions, ...view.read().links]).toEqual([]);
+  expect([...app.subscribed].toSorted()).toEqual([first, second]);
+});
+
+const offShell = { ...EMPTY_SHELL_STATE, snapshot: Option.some({} as never) };
+
+it("F-2 never lists a PM known to be archived or deleted, in any connection state", () => {
+  for (const status of ["live", "cached", "synchronizing", "empty"] as const) {
+    for (const shell of [
+      shellFor(first, { archivedAt: v2Now }),
+      shellFor(first, { deletedAt: v2Now }),
+      // Archiving and deleting both take the row out of the shell snapshot.
+      null,
+    ]) {
+      const app = setup();
+      app.registry.set(app.shellStateAtom, { ...offShell, status });
+      app.registry.set(app.shells(first), shell);
+      const result = app.watch().read();
+      expect(Object.keys(result.names)).not.toContain(first);
+      expect(
+        [...result.questions, ...result.links, ...result.unknown].map((entry) => entry.threadId),
+      ).not.toContain(first);
+    }
+    const app = setup();
+    app.registry.set(app.states(first), state(null, { status: "deleted" }));
+    app.registry.set(app.shellStateAtom, { ...offShell, status });
+    expect(
+      app
+        .watch()
+        .read()
+        .unknown.map((entry) => entry.threadId),
+    ).not.toContain(first);
+  }
+});
+
+it("F-2 gives no notice for a live PM with nothing pending", () => {
+  const app = setup();
+  app.registry.set(app.shellStateAtom, { ...offShell, status: "live" });
+  app.registry.set(app.shells(first), shellFor(first, { pendingRuntimeRequest: null }));
+  const result = app.watch().read();
+  expect(result.unknown).toEqual([]);
+  expect(result.names[first]).toBeUndefined();
+});
+
+it("F-6 says disconnected, not loading, before the first shell snapshot", () => {
+  const app = setup();
+  app.registry.set(app.shells(first), null);
+  app.registry.set(app.shells(second), null);
+  const view = app.watch();
+  const reasons = () => view.read().unknown.map((entry) => entry.reason);
+  for (const status of ["empty", "synchronizing"] as const) {
+    app.registry.set(app.shellStateAtom, { ...EMPTY_SHELL_STATE, status });
+    for (const phase of ["available", "offline", "reconnecting", "error", "unsupported"] as const) {
+      app.registry.set(app.connectionPhaseAtom, phase);
+      expect(reasons()).toEqual(["disconnected", "disconnected"]);
+    }
+    for (const phase of ["connecting", "connected", undefined] as const) {
+      app.registry.set(app.connectionPhaseAtom, phase);
+      expect(reasons()).toEqual(["loading", "loading"]);
+    }
+  }
+  app.registry.set(app.connectionPhaseAtom, "offline");
+  app.registry.set(app.shellStateAtom, { ...EMPTY_SHELL_STATE, error: Option.some({} as never) });
+  expect(reasons()).toEqual(["failed", "failed"]);
 });

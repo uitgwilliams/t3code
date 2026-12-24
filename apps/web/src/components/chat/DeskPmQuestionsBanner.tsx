@@ -4,7 +4,7 @@ import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
 import { T, useGT, Var } from "gt-react";
 import { ArrowUpRightIcon, LockIcon } from "lucide-react";
-import { type ComponentProps, useRef, useState } from "react";
+import { type ComponentProps, useLayoutEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 
 import { deskPmQuestionsAtom } from "../../state/threads";
@@ -54,15 +54,16 @@ function PmNotice(props: { pm: Pm; kind: LinkOnly }) {
   return (
     <li className="flex flex-wrap items-center gap-x-2 gap-y-1 px-2 py-0.5">
       {props.kind === "secret" ? <LockIcon aria-hidden className="size-3 text-warning" /> : null}
-      <span className="min-w-0 flex-1 wrap-anywhere">
+      <span className="min-w-0 flex-1 basis-32 wrap-anywhere">
         <strong className="font-medium">{name}</strong> · {label[props.kind]}
         {notRead ? null : (
           <span className="ms-2 text-muted-foreground">{gt`Handled only in the PM thread`}</span>
         )}
       </span>
       <Button
-        size="xs"
+        size="xs-multiline"
         variant="link"
+        className="max-w-full shrink text-start wrap-anywhere"
         render={<PmLink threadRef={ref} label={gt`Open ${{ pm: name }}`} />}
       />
     </li>
@@ -101,7 +102,7 @@ function QuestionCard({ pm, entry }: { pm: Pm; entry: DeskPmQuestion }) {
         }
       >
         <ComposerBanner.Content className="flex-wrap">
-          <strong className="font-medium">{name}</strong>
+          <strong className="min-w-0 font-medium wrap-anywhere">{name}</strong>
           <QuestionState blocking={entry.blocking} />
           {entry.subject ? <span className="wrap-anywhere">· {entry.subject}</span> : null}
         </ComposerBanner.Content>
@@ -153,6 +154,7 @@ function QuestionCard({ pm, entry }: { pm: Pm; entry: DeskPmQuestion }) {
                             text={option.preview}
                             cwd={undefined}
                             threadRef={ref}
+                            lineBreaks
                             className="mt-1 text-xs"
                           />
                         ) : null}
@@ -164,7 +166,7 @@ function QuestionCard({ pm, entry }: { pm: Pm; entry: DeskPmQuestion }) {
             );
           })}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2">
-            <p className="text-muted-foreground">
+            <p className="min-w-0 text-muted-foreground wrap-anywhere">
               <T>
                 Read only here. Answer this question in the <Var>{name}</Var> thread.
               </T>
@@ -186,7 +188,8 @@ function QuestionTab(props: {
   const gt = useGT();
   return (
     <Button
-      size="xs"
+      size="xs-multiline"
+      className="max-w-full shrink text-start wrap-anywhere"
       variant={props.open ? "secondary" : "ghost"}
       aria-pressed={props.open}
       onClick={props.onShow}
@@ -230,25 +233,46 @@ export function DeskPmQuestionsCard(props: {
   const gt = useGT();
   const { environmentId } = props;
   const { questions, links, unknown, names } = props.data;
-  const [openKey, setOpenKey] = useState<string | null>(null);
+  const [pinned, setPinned] = useState<DeskPmQuestion | null>(null);
   const openRef = useRef<HTMLDivElement>(null);
-  const open = questions.find((entry) => questionKey(entry) === openKey) ?? questions[0];
+  const focused = useRef<Element | null>(null);
+  const pinnedKey = pinned && questionKey(pinned);
+  const found = questions.find((entry) => questionKey(entry) === pinnedKey);
+  const open = found ?? questions[0];
+  const pin = (entry: DeskPmQuestion) => {
+    if (questionKey(entry) !== pinnedKey) setPinned(entry);
+  };
   // While a PM is still loading, the oldest so far stays unpinned: an older one may yet arrive.
-  // Once pinned, or chosen with `show`, a later arrival does not take its place.
+  // While the pinned question's PM cannot be read, its pin waits and another shows unpinned.
+  // Once pinned, or chosen with `show` or by focus, a later arrival does not take its place.
   const loading = unknown.some((entry) => entry.reason === "loading");
-  if (!loading && open && questionKey(open) !== openKey) setOpenKey(questionKey(open));
+  const held = !found && unknown.some((entry) => entry.threadId === pinned?.threadId);
+  if (!loading && !held && open) pin(open);
+  // A tab or Show button can go away under focus; the open card takes it over.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps DOM focus on the card when the list removes the focused button
+  useLayoutEffect(() => {
+    if (focused.current === null || focused.current.isConnected) return;
+    focused.current = null;
+    if (document.activeElement === document.body) openRef.current?.focus();
+  });
   const pm = (threadId: DeskPmQuestion["threadId"]): Pm => ({
     ref: { environmentId, threadId },
     name: names[threadId] ?? gt`PM`,
   });
   // The button that was pressed may go away, so focus follows the card it opened.
   const show = (entry: DeskPmQuestion) => {
-    flushSync(() => setOpenKey(questionKey(entry)));
+    flushSync(() => setPinned(entry));
     openRef.current?.focus();
   };
   if (questions.length + links.length + unknown.length === 0) return null;
   return (
-    <ComposerBanner.Attachment role="region" aria-label={gt`PM questions`}>
+    <ComposerBanner.Attachment
+      role="region"
+      aria-label={gt`PM questions`}
+      onFocus={(event) => {
+        focused.current = event.target;
+      }}
+    >
       <ComposerBanner.Root>
         {links.length + unknown.length > 0 ? (
           <ComposerBanner.Scroll className="max-h-[min(8rem,20dvh)]">
@@ -282,7 +306,15 @@ export function DeskPmQuestionsCard(props: {
                 ))}
               </div>
             ) : null}
-            <div ref={openRef} tabIndex={-1} className="outline-none">
+            <div
+              ref={openRef}
+              tabIndex={-1}
+              className="outline-none"
+              onFocus={(event) => {
+                // Going into the card chooses it. The wrapper itself is only focused from here.
+                if (event.target !== event.currentTarget) pin(open);
+              }}
+            >
               <QuestionCard key={questionKey(open)} pm={pm(open.threadId)} entry={open} />
             </div>
             <ul>
