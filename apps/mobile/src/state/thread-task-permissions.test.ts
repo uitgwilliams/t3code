@@ -1,3 +1,6 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { PendingApprovalCardProps } from "../features/threads/PendingApprovalCard";
 import * as Cause from "effect/Cause";
 import { userInputDraftKey } from "@t3tools/client-runtime/state/thread-requests";
 import {
@@ -61,6 +64,7 @@ const state = vi.hoisted(() => ({
     { text: string; attachments: DraftComposerImageAttachment[] }
   >,
   approve: vi.fn(),
+  parentApproval: null as PendingApprovalCardProps | null,
   answer: vi.fn(),
   dismiss: vi.fn(),
   feedback: vi.fn(),
@@ -97,7 +101,8 @@ const state = vi.hoisted(() => ({
   remoteRuntimes: new Map<string, { connectionState: string; serverConfig: ServerConfig | null }>(),
 }));
 
-vi.mock("react", () => ({
+vi.mock("react", async (original) => ({
+  ...(await original<typeof import("react")>()),
   useCallback: <A>(callback: A) => callback,
   useEffect: () => {},
   useLayoutEffect: () => {},
@@ -167,7 +172,22 @@ vi.mock("./preferences", async () => {
   const { Atom, AsyncResult } = await import("effect/reactivity");
   return { mobilePreferencesAtom: Atom.make(AsyncResult.success({})) };
 });
-vi.mock("react-native", () => ({ Alert: { alert: vi.fn() } }));
+vi.mock("react-native", () => ({
+  Alert: { alert: vi.fn() },
+  ScrollView: ({ children }: { children: import("react").ReactNode }) => children,
+  View: "div",
+}));
+vi.mock("react-native-reanimated", () => ({
+  default: { View: "div" },
+  useAnimatedStyle: () => ({}),
+}));
+vi.mock("../components/ui/AppText", () => ({ AppText: "span" }));
+vi.mock("../features/threads/PendingApprovalCard", () => ({
+  PendingApprovalCard: (props: PendingApprovalCardProps) => {
+    state.parentApproval = props;
+    return null;
+  },
+}));
 vi.mock("@effect/atom-react", async () => {
   const { appAtomRegistry } = await import("./atom-registry");
   return { useAtomValue: <A>(atom: Atom.Atom<A>) => appAtomRegistry.get(atom) };
@@ -184,6 +204,7 @@ vi.mock("./entities", () => ({
 vi.mock("./orchestration", () => ({ orchestrationEnvironment: {} }));
 vi.mock("./query", () => ({ useEnvironmentQuery: () => ({ data: undefined }) }));
 vi.mock("./session", () => ({
+  useEnvironmentScope: () => true,
   readEnvironmentScope: (environmentId: string, scope: string) =>
     scope === AuthOrchestrationOperateScope && state.grantedEnvironments.has(environmentId),
 }));
@@ -230,6 +251,14 @@ vi.mock("./threads", async () => {
       sequenceAtom: () => Atom.make(0),
       pendingRequestsAtom: () => Atom.make(state.pendingRequests),
     },
+    childThreadApprovalsAtom: () =>
+      Atom.make([
+        {
+          thread: { environmentId: state.thread.environmentId, threadId: state.thread.id },
+          title: state.thread.title,
+          approval: state.pendingRequests.approvals[0],
+        },
+      ]),
     threadEnvironment: {
       respondToApproval: state.approve,
       respondToUserInput: state.answer,
@@ -313,6 +342,7 @@ vi.mock("./use-remote-environment-registry", async () => {
   };
 });
 
+import { ChildThreadApprovals } from "../features/threads/ChildThreadApprovals";
 import { Alert } from "react-native";
 import { clearThreadComposerError, threadComposerErrorsAtom } from "./thread-composer-error";
 import { useThreadComposerState } from "./use-thread-composer-state";
@@ -687,6 +717,36 @@ describe("mobile task permissions", () => {
       environmentId: "secondary",
       input: { threadId: "thread", requestId: "approval", decision: "accept" },
     });
+  });
+
+  it("shares the child approval refusal with the parent and clears it on interrupted retry", async () => {
+    state.grantedEnvironments.add("secondary");
+    const requestId = RuntimeRequestId.make("approval");
+    const key = userInputDraftKey("secondary", "thread", requestId);
+    state.approve.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Refused"))));
+    await useSelectedThreadRequests().onRespondToApproval(requestId, "accept");
+    expect(appAtomRegistry.get(pendingRequestErrorsAtom)[key]).toBe("Refused");
+
+    renderToStaticMarkup(
+      createElement(ChildThreadApprovals, {
+        threadRef: {
+          environmentId: EnvironmentId.make("secondary"),
+          threadId: ThreadId.make("parent"),
+        },
+        maxHeight: { value: 400 } as Parameters<typeof ChildThreadApprovals>[0]["maxHeight"],
+      }),
+    );
+    expect(state.parentApproval?.threadId).toBe("thread");
+    const reply = Promise.withResolvers<ReturnType<typeof AsyncResult.failure>>();
+    state.approve.mockReturnValueOnce(reply.promise);
+    const retry = state.parentApproval!.onRespond(requestId, "accept");
+    expect(appAtomRegistry.get(pendingRequestErrorsAtom)[key]).toBeUndefined();
+    reply.resolve(AsyncResult.failure(Cause.interrupt()));
+    await retry;
+    expect(appAtomRegistry.get(pendingRequestErrorsAtom)[key]).toBeUndefined();
+    state.approve.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Offline"))));
+    await state.parentApproval!.onRespond(requestId, "accept");
+    expect(appAtomRegistry.get(pendingRequestErrorsAtom)[key]).toBe("Offline");
   });
 
   it.each(["approval", "live", "message", "dismiss"] as const)(

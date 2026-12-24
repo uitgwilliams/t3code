@@ -69,10 +69,11 @@ const EMPTY_PENDING_REQUESTS: PendingThreadRequests = { approvals: [], userInput
 
 export const pendingRequestErrorsAtom = Atom.make<Record<string, string>>({}).pipe(Atom.keepAlive);
 
-function pendingRequestResponse(
+export function pendingRequestResponse(
   environmentId: EnvironmentId,
   threadId: ThreadId,
   requestId: RuntimeRequestId,
+  fallback?: string,
 ) {
   const key = userInputDraftKey(environmentId, threadId, requestId);
   const current = appAtomRegistry.get(pendingRequestErrorsAtom);
@@ -81,7 +82,7 @@ function pendingRequestResponse(
     appAtomRegistry.set(pendingRequestErrorsAtom, remaining);
   }
   return (result: AtomCommandResult<unknown, unknown>) => {
-    const error = pendingRequestResponseError(result, threadId);
+    const error = pendingRequestResponseError(result, threadId, undefined, fallback);
     if (error !== null) {
       appAtomRegistry.set(pendingRequestErrorsAtom, {
         ...appAtomRegistry.get(pendingRequestErrorsAtom),

@@ -1,3 +1,4 @@
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import { deriveThreadTitleSeed } from "@t3tools/client-runtime/operations";
 import { replaceComposerContextReferences } from "@t3tools/shared/composerContextReferences";
@@ -47,6 +48,7 @@ import {
   type ProviderInstanceId,
   type ProviderThreadId,
   type ServerProvider,
+  type RuntimeRequestId,
   type ScopedThreadRef,
   type ThreadContextRecord,
   type EnvironmentContextRecord,
@@ -1304,12 +1306,15 @@ export function isCompactCommandMessage(message: ChatMessage): boolean {
   return message.role === "user" && text === "/compact" && !message.attachments?.length;
 }
 
+export type RequestErrorOwner = ScopedThreadRef & { readonly requestId: RuntimeRequestId };
+
 // Errors surface through two maps (draft-keyed and thread-keyed) whose entries
 // can race around promotion, so each write carries its time to let the latest
 // one win when they collide.
 export type LocalThreadErrorEntry = {
   readonly message: string | null;
   readonly at: number;
+  readonly requestOwner?: RequestErrorOwner;
 };
 
 export function chatActionErrorMessage(error: unknown, resolve: MessageResolver = mSource): string {
@@ -1389,10 +1394,28 @@ export function makeThreadErrorSetter(input: {
     update: SetStateAction<Record<string, LocalThreadErrorEntry>>,
   ) => void;
 }) {
-  return (targetThreadId: ThreadId | null, error: string | null) => {
+  return (
+    targetThreadId: ThreadId | null,
+    error: string | null,
+    requestOwner?: RequestErrorOwner,
+  ) => {
     if (!targetThreadId) return;
     const nextError = sanitizeThreadErrorMessage(error);
     const nextEntry: LocalThreadErrorEntry = { message: nextError, at: Date.now() };
+    if (requestOwner !== undefined) {
+      const key = scopedThreadKey(requestOwner);
+      input.setLocalServerErrorsByThreadKey((existing) => {
+        const current = existing[key];
+        if (nextError === null && current?.requestOwner !== requestOwner) return existing;
+        if (current?.requestOwner === requestOwner && current.message === nextError)
+          return existing;
+        return {
+          ...existing,
+          [key]: nextError === null ? nextEntry : { ...nextEntry, requestOwner },
+        };
+      });
+      return;
+    }
     const { routeThreadRef, serverThreadRef } = input;
     if (
       serverThreadRef &&
@@ -1401,7 +1424,8 @@ export function makeThreadErrorSetter(input: {
       serverThreadRef.threadId === targetThreadId
     ) {
       input.setLocalServerErrorsByThreadKey((existing) => {
-        if ((existing[input.routeThreadKey]?.message ?? null) === nextError) {
+        const current = existing[input.routeThreadKey];
+        if (current?.requestOwner === undefined && (current?.message ?? null) === nextError) {
           return existing;
         }
         return { ...existing, [input.routeThreadKey]: nextEntry };

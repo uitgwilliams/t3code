@@ -1,7 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
 import type { ChildThreadApproval } from "@t3tools/client-runtime/state/thread-requests";
-import { pendingRequestResponseError } from "@t3tools/client-runtime/errors";
 import { T, useGT, Var } from "gt-react-native";
 import { useState } from "react";
 import { useEnvironmentScope } from "../../state/session";
@@ -10,6 +9,7 @@ import Animated, { useAnimatedStyle, type DerivedValue } from "react-native-rean
 import { AppText } from "../../components/ui/AppText";
 import { childThreadApprovalsAtom, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
+import { pendingRequestResponse } from "../../state/use-selected-thread-requests";
 import { PendingApprovalCard } from "./PendingApprovalCard";
 
 function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
@@ -17,7 +17,6 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
   const canRespond = useEnvironmentScope(entry.thread.environmentId, AuthOrchestrationOperateScope);
   const respond = useAtomCommand(threadEnvironment.respondToApproval, { reportFailure: false });
   const [responding, setResponding] = useState(false);
-  const [error, setError] = useState<string | null>(null);
   return (
     <View className="mx-3.5 my-2 gap-2">
       <AppText className="font-t3-bold text-sm text-foreground">
@@ -34,32 +33,21 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
         onRespond={async (requestId, decision) => {
           if (!canRespond || responding) return;
           setResponding(true);
-          setError(null);
+          const finishResponse = pendingRequestResponse(
+            entry.thread.environmentId,
+            entry.thread.threadId,
+            requestId,
+            gt`Failed to submit approval decision.`,
+          );
           const result = await respond({
             environmentId: entry.thread.environmentId,
             input: { threadId: entry.thread.threadId, requestId, decision },
           });
-          setError(
-            pendingRequestResponseError(
-              result,
-              entry.thread.threadId,
-              undefined,
-              gt`Failed to submit approval decision.`,
-            ),
-          );
+          finishResponse(result);
           setResponding(false);
           return result;
         }}
       />
-      {error !== null ? (
-        <AppText
-          accessibilityRole="alert"
-          accessibilityLiveRegion="polite"
-          className="font-sans text-sm text-danger-foreground"
-        >
-          {error}
-        </AppText>
-      ) : null}
     </View>
   );
 }

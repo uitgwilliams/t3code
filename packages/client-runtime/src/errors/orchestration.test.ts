@@ -1,6 +1,11 @@
 import * as Cause from "effect/Cause";
 import { AsyncResult } from "effect/reactivity";
-import { CommandId, OrchestrationV2ThreadLaunchError, ProjectId } from "@t3tools/contracts";
+import {
+  CommandId,
+  OrchestrationV2ThreadLaunchError,
+  ProjectId,
+  orchestratorMcpQuestionAnswerRefused,
+} from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -28,21 +33,31 @@ describe("wasLaunchThreadIdTaken", () => {
 
 describe("pending request response errors", () => {
   const threadId = "thread:owner";
-  const question = `Refused: the question card in thread "Waiting" (${threadId}) is still open. Only the user, or the thread's direct parent when it is a delegated child, can answer it. Do not retry.`;
+  const question = orchestratorMcpQuestionAnswerRefused({ id: threadId, title: "Waiting" });
+  const multilineQuestion = orchestratorMcpQuestionAnswerRefused({
+    id: threadId,
+    title: "Waiting\nfor your answer",
+  });
+  // The server constructs this message inline in Orchestrator.ts.
   const approval = `Refused: the approval request in thread ${threadId} is still open. Only the user can approve or decline it. Do not retry.`;
   const guidance =
     "This device can't answer this request. Open this thread on another device where you're signed in and answer it there.";
   const failure = (message: string) => AsyncResult.failure(Cause.fail(new Error(message)));
 
-  it.each([question, approval])("explains the owner refusal for this thread", (message) => {
-    expect(pendingRequestResponseError(failure(message), threadId)).toBe(guidance);
-    expect(pendingRequestResponseError(failure(message), "other-thread")).toBe(message);
-  });
+  it.each([question, multilineQuestion, approval])(
+    "explains the owner refusal for this thread",
+    (message) => {
+      expect(pendingRequestResponseError(failure(message), threadId)).toBe(guidance);
+      expect(pendingRequestResponseError(failure(message), "other-thread")).toBe(message);
+    },
+  );
 
   it("preserves other failures and supplies copy for an empty failure", () => {
     expect(pendingRequestResponseError(failure(question + " More detail."), threadId)).toBe(
       question + " More detail.",
     );
+    const mismatched = question.replace("the question card", "the approval request");
+    expect(pendingRequestResponseError(failure(mismatched), threadId)).toBe(mismatched);
     expect(pendingRequestResponseError(failure(" "), threadId)).toBe(
       "Couldn't submit the response. Try again.",
     );
