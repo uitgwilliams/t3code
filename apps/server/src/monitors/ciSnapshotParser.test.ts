@@ -80,7 +80,7 @@ describe("parseCiSnapshot", () => {
         "id": 712345678901,
         "repo": "org-a/app",
         "workflow": "CI\\u001f",
-        "name": "${"x".repeat(300)}",
+        "name": "${"build-step ".repeat(25)}",
         "pool": "bair",
         "pr": 42,
         "branch": "feat/demo",
@@ -751,16 +751,14 @@ describe("parseCiSnapshot", () => {
       overflowMode: null,
       g3OverflowReason: null,
     });
-    expect(host.holdReason).toBe(
-      "cannot stat [removed] or [removed] or [removed] and [removed] [removed] [removed]",
-    );
+    expect(host.holdReason).toBe("[removed]");
     expect(host.slotHolds.holds.items).toEqual([
       {
         code: "cooldown_ok",
         slots: null,
         repo: null,
         jobId: null,
-        detail: "cannot open [removed] for a/b on g3/some-name ref [removed]",
+        detail: "[removed]",
         cooldownSec: null,
         retrySec: null,
       },
@@ -769,8 +767,8 @@ describe("parseCiSnapshot", () => {
       {
         jobId: "700000000001",
         repo: null,
-        workflow: "CI a/b from [removed]",
-        name: "build [removed] [removed]",
+        workflow: "[removed]",
+        name: "[removed]",
         pr: null,
         branch: "g3/some-name",
         pool: null,
@@ -786,7 +784,7 @@ describe("parseCiSnapshot", () => {
         jobId: "700000000003",
         repo: null,
         workflow: "deploy a/b",
-        name: "check [removed]",
+        name: "[removed]",
         pr: null,
         branch: "g3/some-name",
         conclusion: "success",
@@ -1093,16 +1091,14 @@ describe("parseCiSnapshot", () => {
     const host = snap.pools!.bair!.items[0]!;
     expect(host.host).toBe("host-a");
     expect(host.g3OverflowReason).toBeNull();
-    expect(host.holdReason).toBe(
-      "failed on `[removed] and '[removed] and <[removed] and |[removed] and ;[removed]",
-    );
+    expect(host.holdReason).toBe("[removed]");
     expect(host.slotHolds.holds.items).toEqual([
       {
         code: "cooldown",
         slots: null,
         repo: null,
         jobId: null,
-        detail: "cannot open `[removed] for token=[removed] or prefix_[removed]_sfx",
+        detail: "[removed]",
         cooldownSec: null,
         retrySec: null,
       },
@@ -1188,8 +1184,8 @@ describe("parseCiSnapshot", () => {
       }),
     );
     expect(wire).not.toContain("/tmp/secret");
-    expect(cutSnap.jobs!.items[1]!.name).not.toContain("[rem");
-    expect(cutSnap.jobs!.items[1]!.name!.length).toBeLessThanOrEqual(120);
+    expect(cutSnap.jobs!.items[0]!.name).toBe("[removed]");
+    expect(cutSnap.jobs!.items[1]!.name).toBe("[removed]");
   });
 
   it("F-7: accepts systemd \\xNN escapes for unit fields only and treats job runner as redacted free text", () => {
@@ -1244,10 +1240,7 @@ describe("parseCiSnapshot", () => {
     expect(snap.pools!.bair!.items.map((h) => ({ host: h.host, unit: h.unit }))).toEqual([
       { host: "host-a", unit: escapedBairUnit },
     ]);
-    expect(snap.jobs!.items.map((j) => j.runner)).toEqual([
-      "Linux Runner 01",
-      "Runner at [removed]",
-    ]);
+    expect(snap.jobs!.items.map((j) => j.runner)).toEqual(["Linux Runner 01", "[removed]"]);
     // Dropped: 4 bad linux units + 1 bad bair host (escapes not allowed on host) = 5
     expect(snap.droppedRows).toBe(5);
   });
@@ -1306,5 +1299,483 @@ describe("parseCiSnapshot", () => {
       name: "build profile:linux-x64 10/12 and/or owner/some.repo",
       branch: "feature/release-1.2",
     });
+  });
+
+  it("D-1 (recheck 2): blocks spaced Windows paths, @/var, -I/var, and runner display name across wire encoding", () => {
+    const cases: ReadonlyArray<readonly [string, string]> = [
+      ['open "C:\\Program Files\\SyntheticPrivate\\signing-key.pem" now', "SyntheticPrivate"],
+      ["open C:/Program Files/SyntheticPrivate/signing-key.pem now", "SyntheticPrivate"],
+      ["read response file @/var/SyntheticPrivate/input.rsp", "SyntheticPrivate"],
+      ["compile -I/var/SyntheticPrivate/include", "SyntheticPrivate"],
+    ];
+    const leaks: string[] = [];
+    for (const [input, marker] of cases) {
+      const snap = parseOk({
+        version: 3,
+        updated_at: 1000,
+        jobs: [{ id: 700000000901, status: "in_progress", name: input }],
+      });
+      const wire = JSON.stringify(
+        encodeFeed({
+          type: "ci",
+          ci: {
+            state: "ok",
+            staleCause: null,
+            receivedVersion: null,
+            expectedVersion: null,
+            snapshot: snap,
+            lastGoodAtMs: 1_000_000,
+          },
+        }),
+      );
+      if (wire.includes(marker) || snap.jobs!.items[0]!.name !== "[removed]") {
+        leaks.push(`${input} => ${snap.jobs!.items[0]!.name}`);
+      }
+    }
+    const runnerSnap = parseOk({
+      version: 3,
+      updated_at: 1000,
+      jobs: [
+        {
+          id: 700000000902,
+          status: "in_progress",
+          name: "build",
+          runner: "C:/Program Files/SyntheticPrivate/runner",
+        },
+      ],
+    });
+    const runnerWire = JSON.stringify(
+      encodeFeed({
+        type: "ci",
+        ci: {
+          state: "ok",
+          staleCause: null,
+          receivedVersion: null,
+          expectedVersion: null,
+          snapshot: runnerSnap,
+          lastGoodAtMs: 1_000_000,
+        },
+      }),
+    );
+    if (
+      runnerWire.includes("SyntheticPrivate") ||
+      runnerSnap.jobs!.items[0]!.runner !== "[removed]"
+    ) {
+      leaks.push(`runner => ${runnerSnap.jobs!.items[0]!.runner}`);
+    }
+    expect(leaks).toEqual([]);
+  });
+
+  it("S-1..S-4: keeps every plainly safe example whole across all applicable free-text fields through wire encoding", () => {
+    const parseSixFields = (value: unknown) => {
+      const snap = parseOk({
+        version: 3,
+        updated_at: 1000,
+        pools: {
+          bair: [
+            {
+              host: "host-a",
+              hold_reason: value,
+              slot_holds: {
+                version: 1,
+                updated_at: 1000,
+                scope: "host",
+                holds: [{ code: "cooldown", detail: value }],
+              },
+            },
+          ],
+        },
+        jobs: [
+          {
+            id: 700000001001,
+            status: "in_progress",
+            name: value,
+            workflow: value,
+            branch: value,
+            runner: value,
+          },
+        ],
+        recent: [
+          {
+            id: 700000001002,
+            conclusion: "success",
+            name: value,
+            workflow: value,
+            branch: value,
+          },
+        ],
+      });
+      const encoded = encodeFeed({
+        type: "ci",
+        ci: {
+          state: "ok",
+          staleCause: null,
+          receivedVersion: null,
+          expectedVersion: null,
+          snapshot: snap,
+          lastGoodAtMs: 1_000_000,
+        },
+      });
+      return {
+        wire: JSON.stringify(encoded),
+        holdReason: snap.pools!.bair!.items[0]!.holdReason,
+        detail: snap.pools!.bair!.items[0]!.slotHolds.holds.items[0]!.detail,
+        jobName: snap.jobs!.items[0]!.name,
+        jobWorkflow: snap.jobs!.items[0]!.workflow,
+        jobBranch: snap.jobs!.items[0]!.branch,
+        runner: snap.jobs!.items[0]!.runner,
+        recentName: snap.recent!.items[0]!.name,
+        recentWorkflow: snap.recent!.items[0]!.workflow,
+        recentBranch: snap.recent!.items[0]!.branch,
+      };
+    };
+
+    const allSixSafe = [
+      "profile:linux-x64",
+      "a/b",
+      "and/or",
+      "I/O",
+      "10/12",
+      "owner/some.repo",
+      "feature/release-1.2",
+      "@acme/app",
+      "a".repeat(31),
+    ];
+    for (const sample of allSixSafe) {
+      const got = parseSixFields(sample);
+      expect(got.holdReason).toBe(sample);
+      expect(got.detail).toBe(sample);
+      expect(got.jobName).toBe(sample);
+      expect(got.jobWorkflow).toBe(sample);
+      expect(got.jobBranch).toBe(sample);
+      expect(got.runner).toBe(sample);
+      expect(got.recentName).toBe(sample);
+      expect(got.recentWorkflow).toBe(sample);
+      expect(got.recentBranch).toBe(sample);
+    }
+
+    // Multi-part branch stays whole in branch only; non-branch fields refuse 3+ slash parts.
+    const branchMulti = parseSixFields("g3/a/b");
+    expect(branchMulti.jobBranch).toBe("g3/a/b");
+    expect(branchMulti.recentBranch).toBe("g3/a/b");
+    expect(branchMulti.holdReason).toBe("[removed]");
+    expect(branchMulti.detail).toBe("[removed]");
+    expect(branchMulti.jobName).toBe("[removed]");
+    expect(branchMulti.jobWorkflow).toBe("[removed]");
+    expect(branchMulti.runner).toBe("[removed]");
+    expect(branchMulti.recentName).toBe("[removed]");
+    expect(branchMulti.recentWorkflow).toBe("[removed]");
+
+    // Spaced display strings stay whole in the 5 non-branch fields; branch refuses spaces.
+    const spacedSafe = [
+      "build / linux",
+      "Check (linux, 2/4)",
+      "test @acme/app",
+      "Mac mini 1",
+      'Check [linux · 2/4] — ok, "owner/some.repo".',
+      "café · build – étape",
+    ];
+    for (const sample of spacedSafe) {
+      const got = parseSixFields(sample);
+      expect(got.holdReason).toBe(sample);
+      expect(got.detail).toBe(sample);
+      expect(got.jobName).toBe(sample);
+      expect(got.jobWorkflow).toBe(sample);
+      expect(got.runner).toBe(sample);
+      expect(got.recentName).toBe(sample);
+      expect(got.recentWorkflow).toBe(sample);
+      expect(got.jobBranch).toBe("[removed]");
+      expect(got.recentBranch).toBe("[removed]");
+    }
+
+    // Missing/empty/control-only values stay null across all six fields.
+    for (const empty of [null, undefined, "", "   ", "\t\n\u0000"]) {
+      const got = parseSixFields(empty);
+      expect(got.holdReason).toBeNull();
+      expect(got.detail).toBeNull();
+      expect(got.jobName).toBeNull();
+      expect(got.jobWorkflow).toBeNull();
+      expect(got.jobBranch).toBeNull();
+      expect(got.runner).toBeNull();
+      expect(got.recentName).toBeNull();
+      expect(got.recentWorkflow).toBeNull();
+      expect(got.recentBranch).toBeNull();
+    }
+  });
+
+  it("S-1..S-4: refuses leaking and unsafe forms as whole [removed] with zero private fragments across all six free-text fields", () => {
+    const hex32 = "0123456789abcdef0123456789abcdef";
+    const alnum32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345";
+    const cases: ReadonlyArray<readonly [string, ReadonlyArray<string>]> = [
+      // Previously leaking forms on 568967f5 (spaced Windows paths, @/, -I/, runner display name)
+      [
+        'open "C:\\Program Files\\SyntheticPrivate\\k.pem" now',
+        ["SyntheticPrivate", "Program", "k.pem"],
+      ],
+      [
+        "open C:\\Program Files\\SyntheticPrivate\\k.pem now",
+        ["SyntheticPrivate", "Program", "k.pem"],
+      ],
+      [
+        'open "C:/Program Files/SyntheticPrivate/k.pem" now',
+        ["SyntheticPrivate", "Program", "k.pem"],
+      ],
+      [
+        "open C:/Program Files/SyntheticPrivate/k.pem now",
+        ["SyntheticPrivate", "Program", "k.pem"],
+      ],
+      ["open [D:/Build Queue/SyntheticPrivate/k.pem] now", ["SyntheticPrivate", "Build", "k.pem"]],
+      ["C:/Program Files/SyntheticPrivate/runner", ["SyntheticPrivate", "Program", "Files"]],
+      [
+        "read response file @/var/SyntheticPrivate/input.rsp",
+        ["SyntheticPrivate", "input.rsp", "@/var"],
+      ],
+      ["@/var/x", ["@/var", "/var/x"]],
+      ["compile -I/var/SyntheticPrivate/include now", ["SyntheticPrivate", "-I/var", "include"]],
+      ["-I/var/x", ["-I/var", "/var/x"]],
+      ["build --out=/var/SyntheticPrivate/out.bin", ["SyntheticPrivate", "--out", "out.bin"]],
+      ["--out=/var/x", ["--out", "/var/x"]],
+      // Bare, quoted, bracketed, backticked POSIX paths
+      ["open /var/SyntheticPrivate/key now", ["SyntheticPrivate", "/var"]],
+      ['open "/var/SyntheticPrivate/key" now', ["SyntheticPrivate", "/var"]],
+      ["open '/var/SyntheticPrivate/key' now", ["SyntheticPrivate", "/var"]],
+      ["open [/var/SyntheticPrivate/key] now", ["SyntheticPrivate", "/var"]],
+      ["open (/var/SyntheticPrivate/key) now", ["SyntheticPrivate", "/var"]],
+      ["open </var/SyntheticPrivate/key> now", ["SyntheticPrivate", "/var"]],
+      ["open `/var/SyntheticPrivate/key` now", ["SyntheticPrivate", "/var"]],
+      // UNC, tilde, file:, scheme://
+      [
+        "copy \\\\synthhost\\share\\SyntheticPrivate\\x",
+        ["synthhost", "SyntheticPrivate", "share"],
+      ],
+      ["load ~/SyntheticPrivate/key", ["SyntheticPrivate", "~/"]],
+      ["load ~synthuser/SyntheticPrivate/key", ["synthuser", "SyntheticPrivate"]],
+      ["read file:/var/SyntheticPrivate/x", ["SyntheticPrivate", "file:"]],
+      ["file:/x", ["file:/x"]],
+      [
+        "see https://synthhost.invalid/SyntheticPrivate/tok",
+        ["synthhost", "SyntheticPrivate", "https:"],
+      ],
+      ["http://synthhost.invalid/x", ["synthhost", "http:"]],
+      ["ssh://synthhost.invalid/repo", ["synthhost", "ssh:"]],
+      // 32-character ASCII keys (hex & non-hex, with prefixes/suffixes)
+      [hex32, [hex32.slice(0, 12)]],
+      [`sha256:${hex32}`, ["sha256", hex32.slice(0, 12)]],
+      [`ghp_${alnum32}`, ["ghp_", alnum32.slice(0, 12)]],
+      [`token=${alnum32}_tail`, ["token=", alnum32.slice(0, 12)]],
+      ["x".repeat(300), ["xxxx"]],
+      // Path past the output limit (both under and over the raw input limit)
+      [`${"ok ".repeat(50)}/var/SyntheticPrivate/tail`, ["SyntheticPrivate", "/var", "ok ok"]],
+      [`${"ok ".repeat(170)}/var/SyntheticPrivate/tail`, ["SyntheticPrivate", "/var", "ok ok"]],
+      [`${"ok ".repeat(330)}/var/SyntheticPrivate/tail`, ["SyntheticPrivate", "/var", "ok ok"]],
+    ];
+
+    for (const [input, fragments] of cases) {
+      const snap = parseOk({
+        version: 3,
+        updated_at: 1000,
+        pools: {
+          bair: [
+            {
+              host: "host-a",
+              hold_reason: input,
+              slot_holds: {
+                version: 1,
+                updated_at: 1000,
+                scope: "host",
+                holds: [{ code: "cooldown", detail: input }],
+              },
+            },
+          ],
+        },
+        jobs: [
+          {
+            id: 700000002001,
+            status: "in_progress",
+            name: input,
+            workflow: input,
+            branch: input,
+            runner: input,
+          },
+        ],
+        recent: [
+          {
+            id: 700000002002,
+            conclusion: "success",
+            name: input,
+            workflow: input,
+            branch: input,
+          },
+        ],
+      });
+      const encoded = encodeFeed({
+        type: "ci",
+        ci: {
+          state: "ok",
+          staleCause: null,
+          receivedVersion: null,
+          expectedVersion: null,
+          snapshot: snap,
+          lastGoodAtMs: 1_000_000,
+        },
+      });
+      const wire = JSON.stringify(encoded);
+      expect(snap.pools!.bair!.items[0]!.holdReason, input).toBe("[removed]");
+      expect(snap.pools!.bair!.items[0]!.slotHolds.holds.items[0]!.detail, input).toBe("[removed]");
+      expect(snap.jobs!.items[0]!.name, input).toBe("[removed]");
+      expect(snap.jobs!.items[0]!.workflow, input).toBe("[removed]");
+      expect(snap.jobs!.items[0]!.branch, input).toBe("[removed]");
+      expect(snap.jobs!.items[0]!.runner, input).toBe("[removed]");
+      expect(snap.recent!.items[0]!.name, input).toBe("[removed]");
+      expect(snap.recent!.items[0]!.workflow, input).toBe("[removed]");
+      expect(snap.recent!.items[0]!.branch, input).toBe("[removed]");
+      for (const fragment of fragments) {
+        expect(wire, `${input} leaked ${fragment}`).not.toContain(fragment);
+      }
+    }
+  });
+
+  it("S-1..S-4 bypasses: blocks Unicode look-alikes, NFKC forms, disappearing control chars, empty/dot path parts, and safe output-limit cuts", () => {
+    const refusedBypasses: ReadonlyArray<readonly [string, string]> = [
+      // Unicode slash / backslash / colon / tilde / backtick look-alikes
+      ["\u2215var\u2215SyntheticPrivate\u2215k", "SyntheticPrivate"],
+      ["\u2044var\u2044SyntheticPrivate\u2044k", "SyntheticPrivate"],
+      ["\uFF0Fvar\uFF0FSyntheticPrivate\uFF0Fk", "SyntheticPrivate"],
+      ["\u29F8var\u29F8SyntheticPrivate\u29F8k", "SyntheticPrivate"],
+      ["C:\uFF3CSyntheticPrivate", "SyntheticPrivate"],
+      ["C:\u2216SyntheticPrivate", "SyntheticPrivate"],
+      ["C\uFF1A/SyntheticPrivate", "SyntheticPrivate"],
+      ["file\u2236/SyntheticPrivate", "SyntheticPrivate"],
+      ["C\uA789/SyntheticPrivate", "SyntheticPrivate"],
+      ["C\u02D0/SyntheticPrivate", "SyntheticPrivate"],
+      ["file\u02D0/SyntheticPrivate", "SyntheticPrivate"],
+      ["\uFF5E/SyntheticPrivate", "SyntheticPrivate"],
+      ["\u02CBa/SyntheticPrivate\u02CB", "SyntheticPrivate"],
+      // NFKC forms: fullwidth / math-bold / ligature 32-char keys, two-dot leader, combining-mark split, invisible/NBSP
+      ["\uFF41\uFF42\uFF43\uFF44\uFF45\uFF46\uFF10\uFF11".repeat(4), "\uFF41\uFF42"],
+      [
+        "\u{1D41A}\u{1D41B}\u{1D41C}\u{1D41D}\u{1D41E}\u{1D41F}\u{1D7CE}\u{1D7CF}".repeat(4),
+        "\u{1D41A}",
+      ],
+      ["\uFB01".repeat(16), "\uFB01"],
+      ["\u2025/SyntheticPrivate", "SyntheticPrivate"],
+      ["0123456789abcdef\u03010123456789abcdef", "0123456789"],
+      ["0123456789abcdef\u200B0123456789abcdef", "0123456789"],
+      ["open\u00A0/var/SyntheticPrivate", "SyntheticPrivate"],
+      // Disappearing control characters joining or splitting halves
+      ["cmd\u0000/SyntheticPrivate", "SyntheticPrivate"],
+      ["/\u0000SyntheticPrivate", "SyntheticPrivate"],
+      ["0123456789abcdef\u00000123456789abcdef", "0123456789"],
+      ["file\u0000:/SyntheticPrivate", "SyntheticPrivate"],
+      [".\u0000./SyntheticPrivate", "SyntheticPrivate"],
+      // Empty and dot path parts
+      ["/SyntheticPrivate", "SyntheticPrivate"],
+      ["SyntheticPrivate/", "SyntheticPrivate"],
+      ["a//SyntheticPrivate", "SyntheticPrivate"],
+      ["./SyntheticPrivate", "SyntheticPrivate"],
+      ["../SyntheticPrivate", "SyntheticPrivate"],
+      ["SyntheticPrivate/.", "SyntheticPrivate"],
+      ["SyntheticPrivate/..", "SyntheticPrivate"],
+      ["SyntheticPrivate/a..b", "SyntheticPrivate"],
+      ["(/)", "(/)"],
+      ["@/SyntheticPrivate", "SyntheticPrivate"],
+    ];
+
+    for (const [input, fragment] of refusedBypasses) {
+      const snap = parseOk({
+        version: 3,
+        updated_at: 1000,
+        pools: {
+          bair: [
+            {
+              host: "host-a",
+              hold_reason: input,
+              slot_holds: {
+                version: 1,
+                updated_at: 1000,
+                scope: "host",
+                holds: [{ code: "cooldown", detail: input }],
+              },
+            },
+          ],
+        },
+        jobs: [
+          {
+            id: 700000003001,
+            status: "in_progress",
+            name: input,
+            workflow: input,
+            branch: input,
+            runner: input,
+          },
+        ],
+      });
+      const wire = JSON.stringify(
+        encodeFeed({
+          type: "ci",
+          ci: {
+            state: "ok",
+            staleCause: null,
+            receivedVersion: null,
+            expectedVersion: null,
+            snapshot: snap,
+            lastGoodAtMs: 1_000_000,
+          },
+        }),
+      );
+      expect(snap.pools!.bair!.items[0]!.holdReason, input).toBe("[removed]");
+      expect(snap.pools!.bair!.items[0]!.slotHolds.holds.items[0]!.detail, input).toBe("[removed]");
+      expect(snap.jobs!.items[0]!.name, input).toBe("[removed]");
+      expect(snap.jobs!.items[0]!.workflow, input).toBe("[removed]");
+      expect(snap.jobs!.items[0]!.branch, input).toBe("[removed]");
+      expect(snap.jobs!.items[0]!.runner, input).toBe("[removed]");
+      expect(wire, `${input} leaked ${fragment}`).not.toContain(fragment);
+    }
+
+    // Branch-specific empty/dot/control-split parts
+    for (const badBranch of ["g3//b", "g3/b/", "g3/./b", "g3/../b", "g3/a..b/c", "g3/a\u0000b"]) {
+      const snap = parseOk({
+        version: 3,
+        updated_at: 1000,
+        jobs: [{ id: 700000003002, status: "in_progress", branch: badBranch }],
+      });
+      expect(snap.jobs!.items[0]!.branch, badBranch).toBe("[removed]");
+    }
+
+    // Output-limit truncation must never leave a dangling slash (empty path part) or lone surrogate.
+    const slashAt119 = `${"ok ".repeat(38)}abcde/repo`; // index 119 is '/'
+    const branchSlashAt119 = `g3/${"seg-1/".repeat(19)}ab/tail`; // index 119 is '/'
+    const surrogateAt119 = `${"ok ".repeat(39)}ab\u{20000}end`; // high surrogate at 119, low at 120
+    const cutSnap = parseOk({
+      version: 3,
+      updated_at: 1000,
+      jobs: [
+        {
+          id: 700000003003,
+          status: "in_progress",
+          name: slashAt119,
+          branch: branchSlashAt119,
+          workflow: surrogateAt119,
+        },
+      ],
+    });
+    encodeFeed({
+      type: "ci",
+      ci: {
+        state: "ok",
+        staleCause: null,
+        receivedVersion: null,
+        expectedVersion: null,
+        snapshot: cutSnap,
+        lastGoodAtMs: 1_000_000,
+      },
+    });
+    const job = cutSnap.jobs!.items[0]!;
+    expect(job.name).toBe(`${"ok ".repeat(38)}abcde`);
+    expect(job.name!.endsWith("/")).toBe(false);
+    expect(job.branch).toBe(`g3/${"seg-1/".repeat(19)}ab`);
+    expect(job.branch!.endsWith("/")).toBe(false);
+    expect(job.workflow!.length).toBeLessThanOrEqual(120);
+    expect(job.workflow!.isWellFormed()).toBe(true);
   });
 });

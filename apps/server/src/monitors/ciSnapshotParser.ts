@@ -18,11 +18,16 @@ const HEX_RUN_MIN = 32;
 const REDACTED = "[removed]";
 const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
+const SAFE_FREE_CHARS_RE = /^[\p{L}\p{M}\p{Nd} .,_\-+#()[\]&'"!?%=*:;@<>|/\u00B7\u2010-\u2015]+$/u;
+const LOOKALIKE_RE = /[\u02CB\u02CE-\u02D1\u0337\u0338\u20E5]/;
+const ASCII_KEY_RUN_RE = /[A-Za-z0-9]{32}/;
+const SLASH_PART_RE = /^[\p{L}\p{Nd}][\p{L}\p{M}\p{Nd}._-]*$/u;
+const OPEN_WRAP = "([<'\"";
+const CLOSE_WRAP = ")]>'\",;:!?";
+
 const isAsciiLetter = (c: number) => (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
 const isHexCode = (c: number) =>
   (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
-const isWsCode = (c: number) =>
-  c === 32 || (c >= 9 && c <= 13) || c === 160 || c === 0x2028 || c === 0x2029;
 const isIdentChar = (c: number) =>
   (c >= 48 && c <= 57) ||
   isAsciiLetter(c) ||
@@ -31,18 +36,6 @@ const isIdentChar = (c: number) =>
   c === 58 ||
   c === 64 ||
   c === 45;
-const isSchemeChar = (c: number) =>
-  (c >= 48 && c <= 57) || isAsciiLetter(c) || c === 43 || c === 46 || c === 45;
-const isTildeUserChar = (c: number) =>
-  (c >= 48 && c <= 57) || isAsciiLetter(c) || c === 46 || c === 95 || c === 45;
-const isBoundaryBlocker = (c: number) =>
-  (c >= 48 && c <= 57) ||
-  isAsciiLetter(c) ||
-  c === 46 ||
-  c === 95 ||
-  c === 45 ||
-  c === 126 ||
-  c === 64;
 
 const isValidIdent = (s: string, allowSystemdEscape: boolean): boolean => {
   let hexRun = 0;
@@ -70,113 +63,97 @@ const isValidIdent = (s: string, allowSystemdEscape: boolean): boolean => {
   return true;
 };
 
-const redactHexRuns = (w: string): string => {
-  let out = "";
-  let last = 0;
-  let i = 0;
-  while (i < w.length) {
-    if (!isHexCode(w.charCodeAt(i))) {
-      i += 1;
-      continue;
-    }
-    const start = i;
-    while (i < w.length && isHexCode(w.charCodeAt(i))) i += 1;
-    if (i - start >= HEX_RUN_MIN) {
-      out += w.slice(last, start) + REDACTED;
-      last = i;
-    }
-  }
-  return last === 0 ? w : out + w.slice(last);
-};
+const isSafeSlashPart = (part: string): boolean => SLASH_PART_RE.test(part) && !part.includes("..");
 
-const redactWord = (w: string): string => {
-  let schemeFailEnd = 0;
-  let tildeFailEnd = 0;
-  for (let i = 0; i < w.length; i += 1) {
-    if (i > 0 && isBoundaryBlocker(w.charCodeAt(i - 1))) continue;
-    const c = w.charCodeAt(i);
-    if (c === 47 && i + 1 < w.length) return redactHexRuns(w.slice(0, i)) + REDACTED;
-    if (c === 126 && i >= tildeFailEnd) {
-      let j = i + 1;
-      while (j < w.length && isTildeUserChar(w.charCodeAt(j))) j += 1;
-      if (j + 1 < w.length && w.charCodeAt(j) === 47) {
-        return redactHexRuns(w.slice(0, i)) + REDACTED;
-      }
-      tildeFailEnd = j;
-    }
-    if (c === 92 && i + 2 < w.length && w.charCodeAt(i + 1) === 92) {
-      return redactHexRuns(w.slice(0, i)) + REDACTED;
-    }
-    if (
-      isAsciiLetter(c) &&
-      i + 2 < w.length &&
-      w.charCodeAt(i + 1) === 58 &&
-      (w.charCodeAt(i + 2) === 92 || w.charCodeAt(i + 2) === 47)
-    ) {
-      return redactHexRuns(w.slice(0, i)) + REDACTED;
-    }
-    if (
-      (c === 102 || c === 70) &&
-      i + 5 < w.length &&
-      w.slice(i, i + 5).toLowerCase() === "file:"
-    ) {
-      return redactHexRuns(w.slice(0, i)) + REDACTED;
-    }
-    if (isAsciiLetter(c) && i >= schemeFailEnd) {
-      let j = i + 1;
-      while (j < w.length && isSchemeChar(w.charCodeAt(j))) j += 1;
-      if (
-        j + 2 < w.length &&
-        w.charCodeAt(j) === 58 &&
-        w.charCodeAt(j + 1) === 47 &&
-        w.charCodeAt(j + 2) === 47
+const isSafeSlashWord = (word: string, isBranch: boolean): boolean => {
+  if (!isBranch && word === "/") return true;
+  let start = 0;
+  let end = word.length;
+  if (!isBranch) {
+    while (start < end && OPEN_WRAP.includes(word[start]!)) start += 1;
+    let strippedDot = false;
+    while (end > start) {
+      const ch = word[end - 1]!;
+      if (CLOSE_WRAP.includes(ch)) {
+        end -= 1;
+      } else if (
+        !strippedDot &&
+        ch === "." &&
+        end - 1 > start &&
+        word[end - 2] !== "." &&
+        word[end - 2] !== "/"
       ) {
-        return redactHexRuns(w.slice(0, i)) + REDACTED;
+        strippedDot = true;
+        end -= 1;
+      } else {
+        break;
       }
-      schemeFailEnd = j;
     }
   }
-  return redactHexRuns(w);
+  const core = word.slice(start, end);
+  const body = core.startsWith("@") ? core.slice(1) : core;
+  const parts = body.split("/");
+  return (isBranch ? parts.length >= 2 : parts.length === 2) && parts.every(isSafeSlashPart);
 };
 
-const truncateKeepingRedacted = (s: string, max: number): string => {
+const isSafeFreeForm = (s: string, isBranch: boolean): boolean => {
+  if (isBranch && (s.includes(" ") || s === "." || s === "..")) return false;
+  if (!SAFE_FREE_CHARS_RE.test(s) || LOOKALIKE_RE.test(s)) return false;
+  if (ASCII_KEY_RUN_RE.test(s.replace(/\p{M}/gu, ""))) return false;
+  if (!s.includes("/")) return true;
+  if (isBranch) return isSafeSlashWord(s, true);
+  return s.split(" ").every((w) => !w.includes("/") || isSafeSlashWord(w, false));
+};
+
+const isSafeFreeText = (s: string, isBranch: boolean): boolean => {
+  if (!isSafeFreeForm(s, isBranch)) return false;
+  const nfkc = s.normalize("NFKC");
+  return nfkc === s || isSafeFreeForm(nfkc, isBranch);
+};
+
+const collapseSpaces = (s: string) => s.replace(/ {2,}/g, " ").replace(/^ +| +$/g, "");
+
+const truncateSafe = (s: string, max: number, isBranch: boolean): string => {
   if (s.length <= max) return s;
   let cut = max;
-  const markerIdx = s.lastIndexOf(REDACTED, max - 1);
-  if (markerIdx !== -1 && markerIdx + REDACTED.length > max) {
-    cut = markerIdx;
+  const prev = s.charCodeAt(cut - 1);
+  if (prev >= 0xd800 && prev <= 0xdbff) cut -= 1;
+  let out = s.slice(0, cut).replace(/ +$/g, "");
+  if (out.length > 0 && isSafeFreeText(out, isBranch)) return out;
+  const lastSlash = out.lastIndexOf("/");
+  if (lastSlash > 0) {
+    out = out.slice(0, lastSlash).replace(/ +$/g, "");
+    if (out.length > 0 && isSafeFreeText(out, isBranch)) return out;
   }
-  return s.slice(0, cut).trimEnd();
+  return REDACTED;
 };
 
-const parseText = (v: unknown, max: number, kind: "ident" | "unit" | "free"): string | null => {
+const parseText = (
+  v: unknown,
+  max: number,
+  kind: "ident" | "unit" | "free" | "branch",
+): string | null => {
   if (typeof v !== "string" || v.length === 0) return null;
-  if (kind !== "free") {
+  if (kind === "ident" || kind === "unit") {
     if (v.length > max + IDENT_RAW_PAD) return null;
     const clean = v.replace(/\p{Cc}/gu, "").trim();
     return clean.length === 0 || clean.length > max || !isValidIdent(clean, kind === "unit")
       ? null
       : clean;
   }
-  const rawLimit = max * FREE_TEXT_INPUT_MULT;
-  let raw = v;
-  if (raw.length > rawLimit) {
-    const splitMidWord = !isWsCode(raw.charCodeAt(rawLimit));
-    raw = raw.slice(0, rawLimit);
-    if (splitMidWord) {
-      let lastWs = raw.length - 1;
-      while (lastWs >= 0 && !isWsCode(raw.charCodeAt(lastWs))) lastWs -= 1;
-      if (lastWs < 0) return null;
-      raw = raw.slice(0, lastWs);
-    }
-  }
-  const clean = raw
-    .replace(/[\t\n\r\v\f]/g, " ")
-    .replace(/\p{Cc}/gu, "")
-    .trim();
+  if (v.length > max * FREE_TEXT_INPUT_MULT) return REDACTED;
+  const isBranch = kind === "branch";
+  const wsNorm = v.replace(/[\t\n\r\v\f]/g, " ");
+  const hasCtrl = /\p{Cc}/u.test(wsNorm);
+  const clean = collapseSpaces(hasCtrl ? wsNorm.replace(/\p{Cc}/gu, " ") : wsNorm);
   if (clean.length === 0) return null;
-  const out = truncateKeepingRedacted(clean.split(/\s+/).map(redactWord).join(" "), max);
-  return out.length === 0 ? null : out;
+  if (!isSafeFreeText(clean, isBranch)) return REDACTED;
+  if (hasCtrl) {
+    const joined = collapseSpaces(wsNorm.replace(/\p{Cc}/gu, ""));
+    if (joined.length === 0) return null;
+    if (joined !== clean && !isSafeFreeText(joined, isBranch)) return REDACTED;
+  }
+  return truncateSafe(clean, max, isBranch);
 };
 
 const lenient = <A>(schema: Schema.Decoder<A>) => {
@@ -205,6 +182,7 @@ const epochMs = (v: unknown) => {
 const ident = (v: unknown, max: number) => parseText(v, max, "ident");
 const unitName = (v: unknown, max: number) => parseText(v, max, "unit");
 const freeText = (v: unknown, max = 120) => parseText(v, max, "free");
+const branchText = (v: unknown, max = 120) => parseText(v, max, "branch");
 const repo = (v: unknown): string | null => {
   if (typeof v !== "string" || v.length > 140) return null;
   const m = /^([A-Za-z0-9][A-Za-z0-9._-]{0,63})\/([A-Za-z0-9._-]{1,100})$/.exec(v);
@@ -459,7 +437,7 @@ const jobBase = (o: Record<string, unknown>) => ({
   workflow: freeText(o.workflow, 120),
   name: freeText(o.name, 120),
   pr: pr(o.pr),
-  branch: freeText(o.branch, 120),
+  branch: branchText(o.branch, 120),
 });
 
 export function parseCiSnapshot(bytes: Uint8Array) {
