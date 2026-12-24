@@ -15,6 +15,7 @@ import {
   type ModelSelection,
   type OrchestrationV2DelegatedFrom,
   type OrchestrationV2DomainEvent,
+  type OrchestrationV2RuntimeRequest,
   type OrchestrationV2TurnItem,
   type OrchestrationV2ThreadHistoryPage,
   type OrchestrationV2ThreadShell,
@@ -32,6 +33,7 @@ import {
   RunId,
   ThreadId,
   TurnItemId,
+  isBlockingPendingRuntimeRequest,
   isLiveSubagentShell,
   isListedThreadLineage,
 } from "@t3tools/contracts";
@@ -18337,6 +18339,232 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           ),
           1,
         );
+      }),
+  );
+
+  it.effect(
+    "CA-2 Part A (A-2/F-15): getLimitRecoveryCandidates pending-request SQL matches isBlockingPendingRuntimeRequest for every kind, capability, source, and malformed JSON",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const sql = yield* SqlClient.SqlClient;
+        const now = DateTime.makeUnsafe("2026-12-23T15:00:00.000Z");
+        const failedAt = DateTime.subtract(now, { hours: 1 });
+        const resetAt = DateTime.formatIso(DateTime.add(now, { hours: 1 }));
+        const threadId = ThreadId.make("thread:limit-parity");
+        const runId = RunId.make("run:limit-parity");
+        const nodeId = NodeId.make("node:limit-parity");
+        const driver = ProviderDriverKind.make("codex");
+        const instanceId = ProviderInstanceId.make("codex");
+
+        yield* store.apply({
+          id: EventId.make("lp:thread"),
+          type: "thread.created",
+          threadId,
+          occurredAt: failedAt,
+          payload: {
+            id: threadId,
+            projectId: ProjectId.make("project:limit-parity"),
+            title: "Limit parity",
+            modelSelection: { instanceId, model: "gpt-5.1-codex" },
+            providerInstanceId: instanceId,
+            activeProviderThreadId: null,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+            forkedFrom: null,
+            createdBy: "user",
+            creationSource: "web",
+            createdAt: failedAt,
+            updatedAt: failedAt,
+            archivedAt: null,
+            deletedAt: null,
+            pinnedAt: null,
+            lastVisitedAt: null,
+            settledAt: null,
+            settledOverride: null,
+            snoozedUntil: null,
+            snoozedAt: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("lp:run"),
+          type: "run.created",
+          threadId,
+          runId,
+          nodeId,
+          driver,
+          providerInstanceId: instanceId,
+          occurredAt: failedAt,
+          payload: {
+            id: runId,
+            threadId,
+            ordinal: 1,
+            providerInstanceId: instanceId,
+            modelSelection: { instanceId, model: "gpt-5.1-codex" },
+            providerThreadId: null,
+            userMessageId: MessageId.make("msg:lp"),
+            rootNodeId: nodeId,
+            activeAttemptId: null,
+            status: "failed",
+            requestedAt: DateTime.subtract(failedAt, { minutes: 1 }),
+            startedAt: DateTime.subtract(failedAt, { minutes: 1 }),
+            completedAt: failedAt,
+            checkpointId: null,
+            contextHandoffId: null,
+          },
+        });
+        yield* store.apply({
+          id: EventId.make("lp:err"),
+          type: "turn-item.updated",
+          threadId,
+          runId,
+          nodeId,
+          driver,
+          providerInstanceId: instanceId,
+          occurredAt: failedAt,
+          payload: {
+            id: TurnItemId.make("item:lp:err"),
+            threadId,
+            runId,
+            nodeId,
+            providerThreadId: null,
+            providerTurnId: null,
+            nativeItemRef: null,
+            parentItemId: null,
+            ordinal: 1,
+            status: "failed",
+            title: null,
+            startedAt: failedAt,
+            completedAt: failedAt,
+            updatedAt: failedAt,
+            type: "error",
+            failure: {
+              class: "usage_limit",
+              message: "Rate limit hit.",
+              code: null,
+              retryable: true,
+              resetAt,
+            },
+          },
+        });
+
+        const kinds: ReadonlyArray<OrchestrationV2RuntimeRequest["kind"]> = [
+          "command",
+          "file-read",
+          "file-change",
+          "mcp-elicitation",
+          "permission",
+          "dynamic_tool_call",
+          "user_input",
+          "auth_refresh",
+        ];
+        const capabilities: ReadonlyArray<OrchestrationV2RuntimeRequest["responseCapability"]> = [
+          { type: "live", providerSessionId: ProviderSessionId.make("session:lp") },
+          { type: "message" },
+          { type: "not_resumable", reason: "Session ended." },
+        ];
+        const sources: ReadonlyArray<OrchestrationV2RuntimeRequest["source"]> = [
+          undefined,
+          "agent_tool",
+        ];
+
+        let index = 0;
+        for (const kind of kinds) {
+          for (const responseCapability of capabilities) {
+            for (const source of sources) {
+              index += 1;
+              const requestId = RuntimeRequestId.make(`req:lp:${index}`);
+              const request: OrchestrationV2RuntimeRequest = {
+                id: requestId,
+                nodeId,
+                providerTurnId: null,
+                nativeRequestRef: null,
+                kind,
+                status: "pending",
+                responseCapability,
+                ...(source === undefined ? {} : { source }),
+                createdAt: failedAt,
+                resolvedAt: null,
+              };
+              yield* sql`DELETE FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ${threadId}`;
+              yield* store.apply({
+                id: EventId.make(`lp:req:${index}`),
+                type: "runtime-request.updated",
+                threadId,
+                occurredAt: failedAt,
+                payload: request,
+              });
+              const candidates = yield* store.getLimitRecoveryCandidates({
+                threadId,
+                now,
+                autoResume: true,
+                snooze: false,
+              });
+              const sqlIncluded = candidates.some((row) => row.id === threadId);
+              const expectedIncluded = !isBlockingPendingRuntimeRequest(request);
+              assert.strictEqual(
+                sqlIncluded,
+                expectedIncluded,
+                `SQL/TS mismatch for kind=${kind}, capability=${responseCapability.type}, source=${source ?? "none"}`,
+              );
+              if (kind === "user_input" && responseCapability.type === "message") {
+                assert.strictEqual(sqlIncluded, source === "agent_tool");
+              }
+            }
+          }
+        }
+
+        // Missing, null, non-agent_tool source, or malformed JSON in SQLite MUST fail closed (block).
+        for (const [label, payloadJson] of [
+          [
+            "missing capability",
+            JSON.stringify({
+              id: "req:missing",
+              kind: "user_input",
+              status: "pending",
+              source: "agent_tool",
+            }),
+          ],
+          [
+            "null capability",
+            JSON.stringify({
+              id: "req:null",
+              kind: "user_input",
+              status: "pending",
+              source: "agent_tool",
+              responseCapability: null,
+            }),
+          ],
+          [
+            "other source",
+            JSON.stringify({
+              id: "req:other",
+              kind: "user_input",
+              status: "pending",
+              source: "provider",
+              responseCapability: { type: "message" },
+            }),
+          ],
+          ["malformed json", "{broken"],
+        ] as const) {
+          yield* sql`DELETE FROM orchestration_v2_projection_runtime_requests WHERE thread_id = ${threadId}`;
+          yield* sql`INSERT INTO orchestration_v2_projection_runtime_requests
+            (runtime_request_id, thread_id, node_id, provider_turn_id, kind, status, created_at, resolved_at, payload_json)
+            VALUES (${`req:lp:${label}`}, ${threadId}, ${nodeId}, NULL, 'user_input', 'pending', ${DateTime.formatIso(failedAt)}, NULL, ${payloadJson})`;
+          const candidates = yield* store.getLimitRecoveryCandidates({
+            threadId,
+            now,
+            autoResume: true,
+            snooze: false,
+          });
+          assert.isFalse(
+            candidates.some((row) => row.id === threadId),
+            `${label} must block limit recovery`,
+          );
+        }
       }),
   );
 });

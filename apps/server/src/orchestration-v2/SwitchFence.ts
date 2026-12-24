@@ -1,5 +1,6 @@
 import {
   canonicalSwitchSelectionsEqual,
+  isBlockingPendingRuntimeRequest,
   isOrchestrationV2WorkActive,
   type OrchestrationV2AppThread,
   type OrchestrationV2ThreadProjection,
@@ -306,7 +307,8 @@ const make = Effect.gen(function* () {
       if (!sourceMatches) return { generation, reason: "source_mismatch" };
       if (runs.some(isActiveRun)) return { generation, reason: "run_active" };
       if (runs.some((run) => run.status === "queued")) return { generation, reason: "run_queued" };
-      if (runtimeRequests.length > 0) return { generation, reason: "request_pending" };
+      if (runtimeRequests.some(isBlockingPendingRuntimeRequest))
+        return { generation, reason: "request_pending" };
       // Provider probes run inside the write transaction and must stay in memory.
       if (
         providerThreads.some((thread) => (thread.pendingBackgroundTasks?.length ?? 0) > 0) ||

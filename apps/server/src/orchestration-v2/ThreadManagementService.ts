@@ -17,6 +17,7 @@ import {
   isDelegatedAppThread,
   isListedThreadLineage,
   isOrchestrationV2WorkActive,
+  isPendingPostedUserInputRequest,
   MessageId,
   type OrchestrationV2ProjectedTurnItem,
   OrchestrationV2StopWorkflowError,
@@ -94,8 +95,20 @@ import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
-import { HumanMessageEnvironment, isHumanTurn } from "./UserInputProvenance.ts";
+import {
+  AnsweringClient,
+  type AnsweringClientContext,
+  HumanMessageEnvironment,
+  isHumanTurn,
+} from "./UserInputProvenance.ts";
 import { routineSpan } from "@t3tools/shared/observability";
+
+const agentSettleResponder = (threadId: ThreadId): AnsweringClientContext => ({
+  authKind: "agentThread",
+  sessionId: "mcp-settle",
+  threadId,
+  agentOriginated: true,
+});
 
 export type ThreadManagementSendMode = "auto" | "queue" | "steer" | "restart";
 
@@ -1777,6 +1790,7 @@ const make = Effect.gen(function* () {
         threadId: input.threadId,
         expectedLatestRunId: latest.id,
       }).pipe(
+        Effect.provideService(AnsweringClient, agentSettleResponder(input.threadId)),
         Effect.as(true),
         // A notification can start between the projection read and the guarded dispatch.
         Effect.catchTags({
@@ -1804,8 +1818,21 @@ const make = Effect.gen(function* () {
   const settleThread: ThreadManagementServiceShape["settleThread"] = Effect.fn(
     "orchestrationV2.threadManagement.settleThread",
   )(function* (input) {
+    const responder = (yield* AnsweringClient) ?? agentSettleResponder(input.threadId);
     const shell = input.byOwnAgent ? yield* orchestrator.getThreadShell(input.threadId) : null;
     if (shell != null && shell.activeRunId !== null) {
+      const { runtimeRequests } = yield* orchestrator.getThreadRecords(
+        input.threadId,
+        ["runtimeRequests"],
+        { runtimeRequestStatuses: ["pending"] },
+      );
+      if (runtimeRequests.some(isPendingPostedUserInputRequest)) {
+        return yield* new Orchestrator.OrchestratorDispatchError({
+          commandId: input.commandId,
+          commandType: "thread.settle",
+          cause: `Thread ${input.threadId} has an open question card. Wait for it to be answered or dismissed before settling.`,
+        });
+      }
       yield* settleAfterRun({
         projectId: shell.projectId,
         threadId: shell.id,
@@ -1817,7 +1844,7 @@ const make = Effect.gen(function* () {
       type: "thread.settle",
       commandId: input.commandId,
       threadId: input.threadId,
-    });
+    }).pipe(Effect.provideService(AnsweringClient, responder));
     return { sequence: result.sequence };
   });
 

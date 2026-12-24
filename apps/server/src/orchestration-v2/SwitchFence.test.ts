@@ -1128,3 +1128,130 @@ it.effect.each([
       assert.deepEqual(yield* outbox.listByCommandId(CommandId.make(`switch:${requestId}`)), []);
     }).pipe(Effect.provide(makeFullSwitchLayer())),
 );
+
+it.effect(
+  "CA-2 Part A (A-2/F-15): only agent_tool message cards bypass the switch fence; provider message cards and live requests still return request_pending",
+  () =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const now = DateTime.makeUnsafe("2026-12-23T15:00:00.000Z");
+      const threadId = ThreadId.make("thread:switch:posted-card");
+      const { orchestrator, worker, selectionSequence } = yield* createFencedThread(
+        threadId,
+        astraMedium,
+      );
+
+      // An agent_tool message card alone must NOT trigger request_pending.
+      yield* projections.apply({
+        id: EventId.make("request:posted-card"),
+        type: "runtime-request.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make("request:posted-card"),
+          nodeId: NodeId.make("node:switch:posted-card"),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "message" },
+          source: "agent_tool",
+          subject: "Release target",
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+      const allowed = yield* orchestrator.applySwitch(
+        yield* decodeApply({
+          requestId: "allow:posted-card",
+          threadId,
+          expected: astraMedium,
+          expectedSelectionSequence: selectionSequence,
+          generation: 0,
+          target: neonMedium,
+        }),
+      );
+      yield* worker.drain();
+      assert.strictEqual(allowed.state, "applied");
+
+      // A provider-native message card (no source) MUST still return request_pending (A-2 / F-15).
+      const nextSelectionSequence = yield* readThreadSelectionSequence(threadId);
+      yield* projections.apply({
+        id: EventId.make("request:provider-message-card"),
+        type: "runtime-request.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make("request:provider-message-card"),
+          nodeId: NodeId.make("node:switch:provider-message-card"),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "message" },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+      const blockedByProviderCard = yield* orchestrator.applySwitch(
+        yield* decodeApply({
+          requestId: "deny:provider-message-card",
+          threadId,
+          expected: neonMedium,
+          expectedSelectionSequence: nextSelectionSequence,
+          generation: 0,
+          target: astraHigh,
+        }),
+      );
+      yield* worker.drain();
+      assert.include(blockedByProviderCard, { state: "rejected", reason: "request_pending" });
+
+      // Resolving the provider card and adding a live card MUST still return request_pending.
+      yield* projections.apply({
+        id: EventId.make("request:provider-message-card:resolved"),
+        type: "runtime-request.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make("request:provider-message-card"),
+          nodeId: NodeId.make("node:switch:provider-message-card"),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "resolved",
+          responseCapability: { type: "message" },
+          createdAt: now,
+          resolvedAt: now,
+        },
+      });
+      yield* projections.apply({
+        id: EventId.make("request:live-card"),
+        type: "runtime-request.updated",
+        threadId,
+        occurredAt: now,
+        payload: {
+          id: RuntimeRequestId.make("request:live-card"),
+          nodeId: NodeId.make("node:switch:live-card"),
+          providerTurnId: null,
+          nativeRequestRef: null,
+          kind: "user_input",
+          status: "pending",
+          responseCapability: { type: "live", providerSessionId: "session:live" as never },
+          createdAt: now,
+          resolvedAt: null,
+        },
+      });
+      const blockedByLive = yield* orchestrator.applySwitch(
+        yield* decodeApply({
+          requestId: "deny:live-card",
+          threadId,
+          expected: neonMedium,
+          expectedSelectionSequence: nextSelectionSequence,
+          generation: 0,
+          target: astraHigh,
+        }),
+      );
+      yield* worker.drain();
+      assert.include(blockedByLive, { state: "rejected", reason: "request_pending" });
+    }).pipe(Effect.provide(makeFullSwitchLayer())),
+);
