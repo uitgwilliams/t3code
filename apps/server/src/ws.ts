@@ -3350,6 +3350,18 @@ export function authenticatedInputContext(
   };
 }
 
+function answeringClient(session: EnvironmentAuth.AuthenticatedSession) {
+  const { linkedClientNotKnownAgent, ...provenance }: NonNullable<typeof session.provenance> =
+    session.provenance ?? { authKind: "unknown", agentOriginated: null };
+  return {
+    sessionId: session.sessionId,
+    sessionMethod: session.method,
+    ...provenance,
+    // A linked machine's person answers as not known to be an agent.
+    ...(linkedClientNotKnownAgent ? { agentOriginated: null } : {}),
+  };
+}
+
 /** The connection's owner identity, and the evidence its typed input carries. */
 const makeConnectionInputContext = Effect.fn("ws.makeConnectionInputContext")(function* (
   currentSession: EnvironmentAuth.AuthenticatedSession,
@@ -3494,14 +3506,7 @@ export const layerOrchestrationDispatchWsRpc = (options: {
                           options.directOwnerTransport === undefined ? undefined : currentSession,
                         )
                       : (effect) => effect,
-                    Effect.provideService(AnsweringClient, {
-                      sessionId: currentSession.sessionId,
-                      sessionMethod: currentSession.method,
-                      ...(currentSession.provenance ?? {
-                        authKind: "unknown",
-                        agentOriginated: null,
-                      }),
-                    }),
+                    Effect.provideService(AnsweringClient, answeringClient(currentSession)),
                     command.type === "message.dispatch" ||
                       command.type === "runtime-request.respond" ||
                       command.type === "thread.user-input.dismiss"

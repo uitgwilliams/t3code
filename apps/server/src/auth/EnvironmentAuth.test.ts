@@ -1,6 +1,12 @@
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { AuthAdministrativeClientScopes, connectDeviceVerificationCode } from "@t3tools/contracts";
+import {
+  AuthAdministrativeClientScopes,
+  type AuthClientSessionProvenance,
+  AuthSessionId,
+  AuthStandardClientScopes,
+  connectDeviceVerificationCode,
+} from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -19,6 +25,8 @@ import * as PairingGrantStore from "./PairingGrantStore.ts";
 
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
+import * as TailscaleOwnerIngress from "./TailscaleOwnerIngress.ts";
+import * as EnvironmentAuthPolicy from "./EnvironmentAuthPolicy.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
 const TEST_SERVER_PORT = 13_773;
@@ -44,6 +52,37 @@ const layerEnvironmentAuth = (overrides?: Partial<ServerConfig.ServerConfig["Ser
     Layer.provide(ServerEnvironment.layerIdentity),
     Layer.provide(layerServerConfig(overrides)),
   );
+
+/** A server where every request comes from the owner's own tailnet device. */
+const layerOwnerOnTailnet = Layer.effect(
+  EnvironmentAuth.EnvironmentAuth,
+  EnvironmentAuth.make,
+).pipe(
+  Layer.provide(
+    Layer.succeed(TailscaleOwnerIngress.TailscaleOwnerIngress, {
+      hasAllowlist: true,
+      acceptUnixSocket: () => false,
+      isVerifiedUnixRequest: () => false,
+      verifyRequest: () => Effect.undefined,
+      verifyAllowlistedOwner: () =>
+        Effect.succeed({
+          ipAddress: "100.100.20.10",
+          nodeId: "node",
+          userLogin: "owner@example.test",
+          allowlistedOwner: true,
+        }),
+    }),
+  ),
+  Layer.provide(PairingGrantStore.layer),
+  Layer.provide(SessionStore.layer),
+  Layer.provide(EnvironmentAuthPolicy.layer),
+  Layer.provide(ManagedPolicy.layerTest()),
+  Layer.provide(SqlitePersistence.layerMemory),
+  Layer.provide(ServerSecretStore.layer),
+  Layer.provide(ServerEnvironment.layerIdentity),
+  Layer.provide(layerServerConfig()),
+  Layer.provide(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer)),
+);
 
 const makeCookieRequest = (
   cookieName: string,
@@ -1395,4 +1434,49 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       ),
     );
   },
+);
+
+it.effect("never makes the owner of a session that came from a linked machine", () =>
+  Effect.gen(function* () {
+    const auth = yield* EnvironmentAuth.EnvironmentAuth;
+    const request = { request: {} as never };
+    const upgraded = (provenance: AuthClientSessionProvenance) =>
+      Effect.gen(function* () {
+        const pair = auth.createPairingLink({ scopes: AuthStandardClientScopes, provenance });
+        const bearer = yield* auth.exchangeBootstrapCredentialForAccessToken(
+          (yield* pair).credential,
+          undefined,
+          requestMetadata,
+          request,
+        );
+        const browser = yield* auth.createBrowserSession(
+          (yield* pair).credential,
+          requestMetadata,
+          undefined,
+          request,
+        );
+        return yield* Effect.forEach([bearer.access_token, browser.sessionToken], (token) =>
+          Effect.map(
+            auth.authenticateHttpRequest(makeBearerRequest(token)),
+            (session) => session.provenance?.rootAuthKind === "ownerUi",
+          ),
+        );
+      });
+    const sessionId = AuthSessionId.make("linked");
+    // What the box stores for a linked person's session.
+    const linked = {
+      ...EnvironmentAuth.pairedClientProvenance({
+        sessionId,
+        provenance: { authKind: "mcpClient", agentOriginated: true },
+      }),
+      linkedClientNotKnownAgent: true,
+    };
+    // What that session then pairs carries the link forward.
+    const relinked = EnvironmentAuth.pairedClientProvenance({ sessionId, provenance: linked });
+
+    expect(yield* upgraded(linked)).toEqual([false, false]);
+    expect(yield* upgraded(relinked)).toEqual([false, false]);
+    // The fake ingress does upgrade a grant that may be.
+    expect(yield* upgraded(EnvironmentAuth.cliPairingProvenance)).toEqual([true, true]);
+  }).pipe(Effect.provide(layerOwnerOnTailnet)),
 );

@@ -43,6 +43,8 @@ export const AuthClientSessionProvenance = Schema.Struct({
   agentOriginated: Schema.NullOr(Schema.Boolean),
   rootAuthKind: Schema.optionalKey(AuthClientSessionOrigin),
   ownerAncestryVerified: Schema.optionalKey(Schema.Boolean),
+  // The linking machine did not call its client an agent. Only answering reads it.
+  linkedClientNotKnownAgent: Schema.optionalKey(Schema.Boolean),
   pairedBy: Schema.optionalKey(
     Schema.Struct({ sessionId: AuthSessionId, authKind: AuthClientSessionOrigin }),
   ),

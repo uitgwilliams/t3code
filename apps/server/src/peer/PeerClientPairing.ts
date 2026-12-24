@@ -1,4 +1,5 @@
 import {
+  type AuthClientSessionProvenance,
   type AuthEnvironmentScope,
   type AuthSessionId,
   AuthStandardClientScopes,
@@ -29,6 +30,12 @@ import * as PeerLinks from "./PeerLinks.ts";
 /** Long enough for the client to reach the linked environment and redeem it, and no longer. */
 const CLIENT_PAIRING_TTL = Duration.minutes(3);
 const CLIENT_LABEL_MAX_LENGTH = 80;
+// Recorded origins that show a person. Anything else, or none, may be an agent's old token.
+const PERSON_ORIGINS = new Set<AuthClientSessionProvenance["authKind"] | undefined>([
+  "ownerUi",
+  "connectDevice",
+  "cliPairing",
+]);
 
 const ClientPairingApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .add(EnvironmentHttpApi.groups.peerLink)
@@ -72,6 +79,7 @@ export class PeerClientPairing extends Context.Service<
       client: {
         readonly sessionId: AuthSessionId;
         readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+        readonly provenance?: AuthClientSessionProvenance;
       },
     ) => Effect.Effect<PeerLinkClientPairingResult, PeerLinkError>;
     /**
@@ -115,6 +123,7 @@ const makeIssuer = Effect.gen(function* () {
       : caller.label;
     const refusedByPolicy = (error: { readonly message: string }) =>
       Effect.fail(new PeerClientPairingRefused({ reason: "policy", message: error.message }));
+    // Stored as an agent's: this server cannot vouch for a person there.
     const issuer = {
       sessionId: caller.sessionId,
       provenance: { authKind: "mcpClient", agentOriginated: true },
@@ -148,7 +157,10 @@ const makeIssuer = Effect.gen(function* () {
         scopes,
         ttl: CLIENT_PAIRING_TTL,
         label: `${clientLabel} · via ${via}`,
-        provenance: EnvironmentAuth.pairedClientProvenance(issuer),
+        provenance: {
+          ...EnvironmentAuth.pairedClientProvenance(issuer),
+          ...(request.agentOriginated === false ? { linkedClientNotKnownAgent: true } : {}),
+        },
       })
       .pipe(Effect.catchTags({ ManagedPolicyRefusedError: refusedByPolicy }));
     return { credential: issued.credential, expiresAt: issued.expiresAt };
@@ -249,7 +261,13 @@ const make = Effect.gen(function* () {
   });
 
   const request: PeerClientPairing["Service"]["request"] = (input, client) =>
-    ask(input, client.sessionId, (clientLabel) => ({ scopes: client.scopes, clientLabel }));
+    ask(input, client.sessionId, (clientLabel) => ({
+      scopes: client.scopes,
+      clientLabel,
+      agentOriginated:
+        client.provenance?.agentOriginated === true ||
+        !PERSON_ORIGINS.has(client.provenance?.rootAuthKind ?? client.provenance?.authKind),
+    }));
 
   const requestForLink: PeerClientPairing["Service"]["requestForLink"] = (input, client) =>
     ask(input, client.sessionId, (clientLabel) => ({
