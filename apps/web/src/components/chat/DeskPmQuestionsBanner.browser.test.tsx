@@ -111,6 +111,8 @@ it("V-5 goes to the PM thread with one click", async () => {
     "Read only here. Answer this question in the Router PM thread.",
   );
   const link = screen.getByRole("link", { name: "Go to this question" });
+  // Looks like a button: the arrow sits beside the words, not below them.
+  expect(link.element().getAttribute("data-slot")).toBe("button");
   await link.click();
   await expect.poll(() => screen.router!.state.location.pathname).toBe("/env/pm-a");
 });
@@ -171,4 +173,17 @@ it("V-10 V-11 renders agent text without live HTML inside a labelled region", as
   });
   await expect.element(screen.getByRole("region", { name: "PM questions" })).toBeInTheDocument();
   expect(screen.container.querySelector("script, [onerror]")).toBeNull();
+});
+
+it("V-1 is itself the banner attachment, so the composer column can keep it clear", async () => {
+  await using screen = await mount({
+    questions: [asked("pm-a", "1", "First question")],
+    links: [{ threadId: ThreadId.make("pm-c"), kind: "secret" }],
+  });
+  // ComposerBanner.Column drops the composer overlap only for a direct child of this kind.
+  const region = screen.getByRole("region", { name: "PM questions" }).element();
+  expect(region.getAttribute("data-slot")).toBe("composer-banner-attachment");
+  expect(
+    screen.container.querySelectorAll('[data-slot="composer-banner-attachment"]'),
+  ).toHaveLength(1);
 });

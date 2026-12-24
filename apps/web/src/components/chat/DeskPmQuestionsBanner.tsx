@@ -4,7 +4,7 @@ import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { Link } from "@tanstack/react-router";
 import { T, useGT, Var } from "gt-react";
 import { ArrowUpRightIcon, LockIcon } from "lucide-react";
-import { useRef, useState } from "react";
+import { type ComponentProps, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 
 import { deskPmQuestionsAtom } from "../../state/threads";
@@ -22,9 +22,14 @@ const questionKey = (entry: DeskPmQuestion) => `${entry.threadId}:${entry.reques
 
 type Pm = { readonly ref: ScopedThreadRef; readonly name: string };
 
-function PmLink({ threadRef, label }: { threadRef: ScopedThreadRef; label: string }) {
+function PmLink({
+  threadRef,
+  label,
+  ...props
+}: Omit<ComponentProps<"a">, "href" | "target"> & { threadRef: ScopedThreadRef; label: string }) {
+  // The rest is the button styling that `Button render` passes in.
   return (
-    <Link to="/$environmentId/$threadId" params={buildThreadRouteParams(threadRef)}>
+    <Link {...props} to="/$environmentId/$threadId" params={buildThreadRouteParams(threadRef)}>
       {label}
       <ArrowUpRightIcon aria-hidden />
     </Link>
@@ -223,64 +228,58 @@ export function DeskPmQuestionsCard(props: {
   };
   if (questions.length + links.length + unknown.length === 0) return null;
   return (
-    <section aria-label={gt`PM questions`}>
-      {links.length + unknown.length > 0 ? (
-        <ComposerBanner.Attachment>
-          <ComposerBanner.Root variant="warning">
-            <ComposerBanner.Scroll className="max-h-[min(8rem,20dvh)]">
-              <ul>
-                {links.map((link) => (
-                  <PmNotice
-                    key={`${link.threadId}:${link.kind}`}
-                    pm={pm(link.threadId)}
-                    kind={link.kind}
+    <ComposerBanner.Attachment role="region" aria-label={gt`PM questions`}>
+      <ComposerBanner.Root>
+        {links.length + unknown.length > 0 ? (
+          <ComposerBanner.Scroll className="max-h-[min(8rem,20dvh)]">
+            <ul className="rounded-lg bg-warning/8">
+              {links.map((link) => (
+                <PmNotice
+                  key={`${link.threadId}:${link.kind}`}
+                  pm={pm(link.threadId)}
+                  kind={link.kind}
+                />
+              ))}
+              {unknown.map((entry) => (
+                <PmNotice key={entry.threadId} pm={pm(entry.threadId)} kind={entry.reason} />
+              ))}
+            </ul>
+          </ComposerBanner.Scroll>
+        ) : null}
+        {open ? (
+          <ComposerBanner.Scroll>
+            {questions.length > 1 ? (
+              <div className="flex flex-wrap items-center gap-1 px-2 py-1">
+                <span className="me-1 font-medium">{gt`PM Questions (${{ count: questions.length }})`}</span>
+                {questions.map((entry) => (
+                  <QuestionTab
+                    key={questionKey(entry)}
+                    name={pm(entry.threadId).name}
+                    entry={entry}
+                    open={entry === open}
+                    onShow={() => show(entry)}
                   />
                 ))}
-                {unknown.map((entry) => (
-                  <PmNotice key={entry.threadId} pm={pm(entry.threadId)} kind={entry.reason} />
-                ))}
-              </ul>
-            </ComposerBanner.Scroll>
-          </ComposerBanner.Root>
-        </ComposerBanner.Attachment>
-      ) : null}
-      {open ? (
-        <ComposerBanner.Attachment>
-          <ComposerBanner.Root>
-            <ComposerBanner.Scroll>
-              {questions.length > 1 ? (
-                <div className="flex flex-wrap items-center gap-1 px-2 py-1">
-                  <span className="me-1 font-medium">{gt`PM Questions (${{ count: questions.length }})`}</span>
-                  {questions.map((entry) => (
-                    <QuestionTab
-                      key={questionKey(entry)}
-                      name={pm(entry.threadId).name}
-                      entry={entry}
-                      open={entry === open}
-                      onShow={() => show(entry)}
-                    />
-                  ))}
-                </div>
-              ) : null}
-              <div ref={openRef} tabIndex={-1} className="outline-none">
-                <QuestionCard key={questionKey(open)} pm={pm(open.threadId)} entry={open} />
               </div>
-              <ul>
-                {questions
-                  .filter((entry) => entry !== open)
-                  .map((entry) => (
-                    <QuestionPreview
-                      key={questionKey(entry)}
-                      name={pm(entry.threadId).name}
-                      entry={entry}
-                      onShow={() => show(entry)}
-                    />
-                  ))}
-              </ul>
-            </ComposerBanner.Scroll>
-          </ComposerBanner.Root>
-        </ComposerBanner.Attachment>
-      ) : null}
-    </section>
+            ) : null}
+            <div ref={openRef} tabIndex={-1} className="outline-none">
+              <QuestionCard key={questionKey(open)} pm={pm(open.threadId)} entry={open} />
+            </div>
+            <ul>
+              {questions
+                .filter((entry) => entry !== open)
+                .map((entry) => (
+                  <QuestionPreview
+                    key={questionKey(entry)}
+                    name={pm(entry.threadId).name}
+                    entry={entry}
+                    onShow={() => show(entry)}
+                  />
+                ))}
+            </ul>
+          </ComposerBanner.Scroll>
+        ) : null}
+      </ComposerBanner.Root>
+    </ComposerBanner.Attachment>
   );
 }
