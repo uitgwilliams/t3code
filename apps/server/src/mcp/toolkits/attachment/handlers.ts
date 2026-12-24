@@ -153,6 +153,7 @@ export const layer = McpToolAccess.toLayer(
               requestScope: McpInvocationContext.McpInvocationScope,
               requestKey: string | undefined,
               storedAttachments?: ReadonlyArray<ChatAttachment>,
+              allowArchivedReplay = false,
             ) {
               const { commandId, messageId } = yield* attachmentSendIds(
                 requestScope,
@@ -161,16 +162,18 @@ export const layer = McpToolAccess.toLayer(
                 input,
                 mode,
               );
-              const isAcceptedReplay =
-                requestKey !== undefined &&
-                (logicalRequests !== undefined
-                  ? !(yield* logicalRequests.commandDidNotCommit(commandId))
-                  : yield* threads.hasReceipt(commandId));
-              if (projection.thread.archivedAt !== null && !isAcceptedReplay)
-                return yield* new OrchestratorMcpFailure({
-                  code: "invalid_request",
-                  message: "Unarchive the target thread before sending attachments.",
-                });
+              if (projection.thread.archivedAt !== null) {
+                const isAcceptedLogicalReplay =
+                  allowArchivedReplay &&
+                  requestKey !== undefined &&
+                  logicalRequests !== undefined &&
+                  (yield* logicalRequests.commandReceiptStatus(commandId)) === "accepted";
+                if (!isAcceptedLogicalReplay)
+                  return yield* new OrchestratorMcpFailure({
+                    code: "invalid_request",
+                    message: "Unarchive the target thread before sending attachments.",
+                  });
+              }
               const ownedAttachments =
                 storedAttachments ??
                 (input.attachments.every(Claims.attachmentIsPendingUpload)
@@ -208,6 +211,7 @@ export const layer = McpToolAccess.toLayer(
                         message: error.message,
                       });
                     case "AttachmentClaimError":
+                    case "AttachmentSendReplayError":
                       return new OrchestratorMcpFailure({
                         code: "orchestration_error",
                         message: error.message,
@@ -233,6 +237,11 @@ export const layer = McpToolAccess.toLayer(
             });
 
             if (input.logicalRequestId === undefined) {
+              if (projection.thread.archivedAt !== null)
+                return yield* new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message: "Unarchive the target thread before sending attachments.",
+                });
               return yield* dispatch(
                 scope,
                 input.clientRequestId,
@@ -263,7 +272,7 @@ export const layer = McpToolAccess.toLayer(
                 mode,
               },
               AttachmentToolkit.tools.t3_thread_send_attachments.successSchema,
-              (key) => dispatch(logicalScope, key),
+              (key) => dispatch(logicalScope, key, undefined, true),
               {
                 canReleaseOnFailure: (key) =>
                   logicalRequests.commandDidNotCommit(
@@ -274,13 +283,15 @@ export const layer = McpToolAccess.toLayer(
                     }),
                   ),
                 canRotateRejected: (key) =>
-                  logicalRequests.commandWasRejected(
-                    stableCommandId({
-                      scope: logicalScope,
-                      requestKey: key,
-                      operation: "thread-send-attachments",
-                    }),
-                  ),
+                  logicalRequests
+                    .commandReceiptStatus(
+                      stableCommandId({
+                        scope: logicalScope,
+                        requestKey: key,
+                        operation: "thread-send-attachments",
+                      }),
+                    )
+                    .pipe(Effect.map((status) => status === "rejected")),
               },
             );
           }),

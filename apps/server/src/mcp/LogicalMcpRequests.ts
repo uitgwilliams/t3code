@@ -8,8 +8,10 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 
 // Allow a week for interrupted work to resume and cap storage without evicting unexpired keys.
 const retentionMs = Duration.toMillis(Duration.days(7));
@@ -28,7 +30,7 @@ function canonicalContent(value: unknown): unknown {
 
 interface ReceiptPolicy<A> {
   readonly canReleaseOnFailure?: (key: string, replay: boolean) => Effect.Effect<boolean>;
-  readonly canRotateRejected?: (key: string) => Effect.Effect<boolean>;
+  readonly canRotateRejected?: (key: string) => Effect.Effect<boolean, OrchestratorMcpFailure>;
   readonly shouldCache?: (result: A) => boolean;
 }
 
@@ -43,7 +45,9 @@ export class LogicalMcpRequests extends Context.Service<
       policy?: ReceiptPolicy<A>,
     ) => Effect.Effect<A, OrchestratorMcpFailure, R>;
     readonly commandDidNotCommit: (commandId: CommandId) => Effect.Effect<boolean>;
-    readonly commandWasRejected: (commandId: CommandId) => Effect.Effect<boolean>;
+    readonly commandReceiptStatus: (
+      commandId: CommandId,
+    ) => Effect.Effect<"none" | "accepted" | "rejected", OrchestratorMcpFailure>;
   }
 >()("t3/mcp/LogicalMcpRequests") {}
 
@@ -55,28 +59,38 @@ const storageFailure = () =>
 
 export const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const receiptRepo = yield* Effect.serviceOption(
+    OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository,
+  );
   const random = yield* SecureRandom.SecureRandom;
   const crypto = yield* Digest.Digest;
   const locks = yield* KeyedLock.make<string>();
 
-  const commandDidNotCommit = Effect.fn("LogicalMcpRequests.commandDidNotCommit")(
+  const commandReceiptStatus = Effect.fn("LogicalMcpRequests.commandReceiptStatus")(
     (commandId: CommandId) =>
-      sql<{ readonly status: string }>`
-        SELECT status FROM orchestration_command_receipts
-        WHERE command_id = ${commandId}
-      `.pipe(
-        Effect.map((rows) => rows.length === 0 || rows[0]!.status === "rejected"),
-        Effect.orElseSucceed(() => false),
-      ),
+      Option.isSome(receiptRepo)
+        ? receiptRepo.value.getByCommandId({ commandId }).pipe(
+            Effect.map(
+              Option.match({
+                onNone: () => "none" as const,
+                onSome: (receipt) => receipt.status,
+              }),
+            ),
+            Effect.mapError(storageFailure),
+          )
+        : sql<{ readonly status: "accepted" | "rejected" }>`
+            SELECT status FROM orchestration_command_receipts
+            WHERE command_id = ${commandId}
+          `.pipe(
+            Effect.map((rows) => rows[0]?.status ?? ("none" as const)),
+            Effect.mapError(storageFailure),
+          ),
   );
 
-  const commandWasRejected = Effect.fn("LogicalMcpRequests.commandWasRejected")(
+  const commandDidNotCommit = Effect.fn("LogicalMcpRequests.commandDidNotCommit")(
     (commandId: CommandId) =>
-      sql<{ readonly status: string }>`
-        SELECT status FROM orchestration_command_receipts
-        WHERE command_id = ${commandId}
-      `.pipe(
-        Effect.map((rows) => rows.length > 0 && rows[0]!.status === "rejected"),
+      commandReceiptStatus(commandId).pipe(
+        Effect.map((status) => status === "none" || status === "rejected"),
         Effect.orElseSucceed(() => false),
       ),
   );
@@ -195,7 +209,7 @@ export const make = Effect.gen(function* () {
     );
   });
 
-  return LogicalMcpRequests.of({ run, commandDidNotCommit, commandWasRejected });
+  return LogicalMcpRequests.of({ run, commandDidNotCommit, commandReceiptStatus });
 });
 
 export const layer = Layer.effect(LogicalMcpRequests, make);

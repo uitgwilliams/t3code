@@ -28,6 +28,7 @@ import {
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
+import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -37,6 +38,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { McpSchema, McpServer } from "effect/ai";
 
@@ -44,8 +46,10 @@ import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
 import * as AssetSigner from "../../assets/AssetSigner.ts";
 import * as ServerConfig from "../../config.ts";
 import { CodexProviderCapabilities } from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as EffectWorker from "../../orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../../orchestration-v2/EventSink.ts";
+import * as EventStore from "../../orchestration-v2/EventStore.ts";
 import {
   OrchestratorCommandRejectedError,
   OrchestratorDispatchError,
@@ -56,6 +60,8 @@ import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapter
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as ThreadViewers from "../../orchestration-v2/ThreadViewers.ts";
 import { AnsweringClient } from "../../orchestration-v2/UserInputProvenance.ts";
+import * as OrchestrationCommandReceipts from "../../persistence/OrchestrationCommandReceipts.ts";
+import * as OrchestrationEventStore from "../../persistence/OrchestrationEventStore.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as PreviewBrowser from "../../preview/PreviewBrowser.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
@@ -2681,6 +2687,590 @@ it.effect(
               }),
             }),
           ),
+        ),
+      ),
+    );
+  },
+);
+
+/**
+ * Strips testkit-only EventStoreV2/CommandReceiptStoreV2 and LogicalMcpRequests from the
+ * attachment registration layer so it sees the exact services production provides at
+ * server.ts:1044 + runtimeLayer.ts:466 (OrchestrationEventStore, OrchestrationCommandReceipts, SqlClient).
+ */
+const layerProductionAttachmentToolkit = (
+  support: ReturnType<typeof layerCoreSupport>,
+  overrides?: {
+    readonly receiptRepo?: Layer.Layer<
+      OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository,
+      never,
+      SqlClient.SqlClient
+    >;
+    readonly eventStore?: Layer.Layer<
+      OrchestrationEventStore.OrchestrationEventStore,
+      never,
+      SqlClient.SqlClient
+    >;
+  },
+) => {
+  const productionInfrastructure = Layer.mergeAll(
+    overrides?.receiptRepo ?? OrchestrationCommandReceipts.layer,
+    overrides?.eventStore ?? OrchestrationEventStore.layer,
+  );
+  const productionEnv = Layer.effectContext(
+    Layer.build(support).pipe(
+      Effect.map((ctx) => {
+        const next = new Map(ctx.mapUnsafe);
+        next.delete(EventStore.EventStoreV2.key);
+        next.delete(CommandReceiptStore.CommandReceiptStoreV2.key);
+        next.delete("t3/mcp/LogicalMcpRequests");
+        return Context.makeUnsafe(next) as typeof ctx;
+      }),
+    ),
+  );
+  return McpHttpServer.layerAttachmentToolkit.pipe(
+    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+    Layer.provide(AssetSigner.layer),
+    Layer.provide(productionInfrastructure),
+    Layer.provideMerge(productionEnv),
+  );
+};
+
+it.effect(
+  "t3_thread_send_attachments preserves queued receipt under production services without EventStoreV2",
+  () => {
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    const steers: Array<string> = [];
+    const baseAdapter = McpToolkitSupport.makeScriptedProviderAdapter({
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      model: "gpt-5",
+      cwd: process.cwd(),
+      capabilities: CodexProviderCapabilities,
+      turns,
+    });
+    const adapter = {
+      ...baseAdapter,
+      openSession: (input: Parameters<typeof baseAdapter.openSession>[0]) =>
+        baseAdapter.openSession(input).pipe(
+          Effect.map((session) => ({
+            ...session,
+            steerTurn: (steerInput: Parameters<typeof session.steerTurn>[0]) =>
+              Effect.sync(() => {
+                steers.push(steerInput.message.text);
+              }),
+          })),
+        ),
+    };
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const sql = yield* SqlClient.SqlClient;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const callerScope = clientScope("full-access");
+      const call = (name: string, args: Record<string, unknown>) =>
+        server
+          .callTool({ name, arguments: args })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, callerScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      const stageUpload = (name: string) =>
+        Effect.gen(function* () {
+          const upload = { type: "image", name, mimeType: "image/png", sizeBytes: 4 };
+          const prepared = yield* call("t3_attachment_prepare_upload", { upload });
+          const { attachmentId } = prepared.structuredContent as { readonly attachmentId: string };
+          yield* fs.writeFile(
+            path.join(config.attachmentsDir, `${attachmentId}.png`),
+            new Uint8Array(4),
+          );
+          return { ...upload, id: attachmentId };
+        });
+
+      const activeFile = yield* stageUpload("prod-active.png");
+      const started = yield* call("t3_thread_send_attachments", {
+        threadId,
+        mode: "queue",
+        message: "Active turn",
+        attachments: [activeFile],
+      });
+      expect(started.isError).toBe(false);
+      yield* worker.drain();
+      expect(turns).toHaveLength(1);
+      const activeRunId = (started.structuredContent as { readonly runId: RunId }).runId;
+
+      // 1. Queued attachment cancelled after lost reply replays as original `queued`.
+      const queuedFile = yield* stageUpload("prod-cancel.png");
+      const queuedArgs = {
+        threadId,
+        mode: "queue" as const,
+        logicalRequestId: "prod-lost-then-cancelled",
+        message: "Queued under prod services",
+        attachments: [queuedFile],
+      };
+      const queuedFirst = (yield* call("t3_thread_send_attachments", queuedArgs))
+        .structuredContent as {
+        readonly threadId: ThreadId;
+        readonly messageId: MessageId;
+        readonly runId: RunId;
+        readonly status: string;
+      };
+      expect(queuedFirst.status).toBe("queued");
+
+      // 2. Auto steer also replays its original running receipt after lost reply.
+      const steerFile = yield* stageUpload("prod-steer.png");
+      const steerArgs = {
+        threadId,
+        mode: "auto" as const,
+        logicalRequestId: "prod-lost-steer",
+        message: "Steered under prod services",
+        attachments: [steerFile],
+      };
+      const steerFirst = (yield* call("t3_thread_send_attachments", steerArgs))
+        .structuredContent as {
+        readonly threadId: ThreadId;
+        readonly messageId: MessageId;
+        readonly runId: RunId;
+        readonly status: string;
+      };
+      expect(steerFirst).toMatchObject({ runId: activeRunId, status: "running" });
+
+      yield* sql`UPDATE g3_mcp_logical_requests SET receipt = NULL`;
+      yield* threads.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make("prod-cancel-queued"),
+        threadId,
+        runId: queuedFirst.runId,
+      });
+
+      const queuedRetry = yield* call("t3_thread_send_attachments", queuedArgs);
+      expect(queuedRetry.isError).toBe(false);
+      expect(queuedRetry.structuredContent).toEqual(queuedFirst);
+
+      const steerRetry = yield* call("t3_thread_send_attachments", steerArgs);
+      expect(steerRetry.isError).toBe(false);
+      expect(steerRetry.structuredContent).toEqual(steerFirst);
+    }).pipe(
+      Effect.provide(
+        layerProductionAttachmentToolkit(
+          layerCoreSupport({
+            seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId, { activeRunId: null })],
+            adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
+          }),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_send_attachments preserves original queued runId and status after promote-to-steer",
+  () => {
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    const steers: Array<string> = [];
+    const baseAdapter = McpToolkitSupport.makeScriptedProviderAdapter({
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      model: "gpt-5",
+      cwd: process.cwd(),
+      capabilities: CodexProviderCapabilities,
+      turns,
+    });
+    const adapter = {
+      ...baseAdapter,
+      openSession: (input: Parameters<typeof baseAdapter.openSession>[0]) =>
+        baseAdapter.openSession(input).pipe(
+          Effect.map((session) => ({
+            ...session,
+            steerTurn: (steerInput: Parameters<typeof session.steerTurn>[0]) =>
+              Effect.sync(() => {
+                steers.push(steerInput.message.text);
+              }),
+          })),
+        ),
+    };
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const sql = yield* SqlClient.SqlClient;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const callerScope = clientScope("full-access");
+      const call = (name: string, args: Record<string, unknown>) =>
+        server
+          .callTool({ name, arguments: args })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, callerScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      const stageUpload = (name: string) =>
+        Effect.gen(function* () {
+          const upload = { type: "image", name, mimeType: "image/png", sizeBytes: 4 };
+          const prepared = yield* call("t3_attachment_prepare_upload", { upload });
+          const { attachmentId } = prepared.structuredContent as { readonly attachmentId: string };
+          yield* fs.writeFile(
+            path.join(config.attachmentsDir, `${attachmentId}.png`),
+            new Uint8Array(4),
+          );
+          return { ...upload, id: attachmentId };
+        });
+
+      const activeFile = yield* stageUpload("promote-active.png");
+      const started = yield* call("t3_thread_send_attachments", {
+        threadId,
+        mode: "queue",
+        message: "Active turn",
+        attachments: [activeFile],
+      });
+      expect(started.isError).toBe(false);
+      yield* worker.drain();
+      const activeRunId = (started.structuredContent as { readonly runId: RunId }).runId;
+
+      const queuedFile = yield* stageUpload("promote-queued.png");
+      const queuedArgs = {
+        threadId,
+        mode: "queue" as const,
+        logicalRequestId: "lost-then-promoted",
+        message: "Promoted later",
+        attachments: [queuedFile],
+      };
+      const queuedSend = yield* call("t3_thread_send_attachments", queuedArgs);
+      expect(queuedSend.isError).toBe(false);
+      const queuedFirst = queuedSend.structuredContent as {
+        readonly threadId: ThreadId;
+        readonly messageId: MessageId;
+        readonly runId: RunId;
+        readonly status: string;
+      };
+      expect(queuedFirst.runId).not.toBe(activeRunId);
+      expect(queuedFirst.status).toBe("queued");
+
+      // Clear saved logical receipt and promote the queued message into the active run.
+      yield* sql`UPDATE g3_mcp_logical_requests SET receipt = NULL`;
+      yield* threads.dispatch({
+        type: "queued-message.promote-to-steer",
+        commandId: CommandId.make("promote-queued-attachment"),
+        threadId,
+        queuedRunId: queuedFirst.runId,
+        targetRunId: activeRunId,
+        unattended: true,
+      });
+
+      // Confirm live projection moved the message to the active run.
+      const projected = yield* threads.getThreadRecords(threadId, ["messages"], {
+        messageIds: [queuedFirst.messageId],
+      });
+      expect(projected.messages[0]?.runId).toBe(activeRunId);
+
+      // Retry must still return the original queued runId and `queued` status.
+      const retry = yield* call("t3_thread_send_attachments", queuedArgs);
+      expect(retry.isError).toBe(false);
+      expect(retry.structuredContent).toEqual(queuedFirst);
+      const saved = yield* sql<{ readonly receipt: string | null }>`
+        SELECT receipt FROM g3_mcp_logical_requests
+      `;
+      expect(JSON.parse(saved[0]!.receipt!)).toEqual(queuedFirst);
+    }).pipe(
+      Effect.provide(
+        layerProductionAttachmentToolkit(
+          layerCoreSupport({
+            seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId, { activeRunId: null })],
+            adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
+          }),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_send_attachments refuses archived target for clientRequestId-only retries and unkeyed sends",
+  () => {
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const call = (name: string, args: Record<string, unknown>) =>
+        server
+          .callTool({ name, arguments: args })
+          .pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              clientScope("full-access"),
+            ),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      const stageUpload = (name: string) =>
+        Effect.gen(function* () {
+          const upload = { type: "image", name, mimeType: "image/png", sizeBytes: 4 };
+          const prepared = yield* call("t3_attachment_prepare_upload", { upload });
+          const { attachmentId } = prepared.structuredContent as { readonly attachmentId: string };
+          yield* fs.writeFile(
+            path.join(config.attachmentsDir, `${attachmentId}.png`),
+            new Uint8Array(4),
+          );
+          return { ...upload, id: attachmentId };
+        });
+
+      const legacyFile = yield* stageUpload("legacy-archive.png");
+      const legacyArgs = {
+        threadId,
+        clientRequestId: "legacy-before-archive",
+        message: "Before archive",
+        attachments: [legacyFile],
+      };
+      expect((yield* call("t3_thread_send_attachments", legacyArgs)).isError).toBe(false);
+
+      yield* threads.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("archive-for-legacy-refusal"),
+        threadId,
+      });
+
+      // Both legacy clientRequestId retry and unkeyed send must be refused identically to base.
+      const unkeyedFile = yield* stageUpload("unkeyed-archive.png");
+      for (const args of [
+        legacyArgs,
+        { threadId, message: "Unkeyed after archive", attachments: [unkeyedFile] },
+      ]) {
+        expect(declaredFailure(yield* call("t3_thread_send_attachments", args))).toMatchObject({
+          code: "invalid_request",
+          message: "Unarchive the target thread before sending attachments.",
+        });
+      }
+      expect((yield* threads.getThreadRecords(threadId, ["messages"])).messages).toHaveLength(1);
+    }).pipe(
+      Effect.provide(
+        layerProductionAttachmentToolkit(
+          layerCoreSupport({
+            seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId, { activeRunId: null })],
+            adapterRegistry: ProviderAdapterRegistry.layerSingle(
+              McpToolkitSupport.makeScriptedProviderAdapter({
+                instanceId: ProviderInstanceId.make("codex"),
+                driver: ProviderDriverKind.make("codex"),
+                model: "gpt-5",
+                cwd: process.cwd(),
+                capabilities: CodexProviderCapabilities,
+                turns,
+              }),
+            ),
+          }),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_send_attachments fails closed on replay read errors without caching live status or duplicating sends",
+  () => {
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    let receiptReadCall = 0;
+    let failReceiptReadAt: number | null = null;
+    let failEventReadOnce = false;
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const sql = yield* SqlClient.SqlClient;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const call = (name: string, args: Record<string, unknown>) =>
+        server
+          .callTool({ name, arguments: args })
+          .pipe(
+            Effect.provideService(
+              McpInvocationContext.McpInvocationContext,
+              clientScope("full-access"),
+            ),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      const stageUpload = (name: string) =>
+        Effect.gen(function* () {
+          const upload = { type: "image", name, mimeType: "image/png", sizeBytes: 4 };
+          const prepared = yield* call("t3_attachment_prepare_upload", { upload });
+          const { attachmentId } = prepared.structuredContent as { readonly attachmentId: string };
+          yield* fs.writeFile(
+            path.join(config.attachmentsDir, `${attachmentId}.png`),
+            new Uint8Array(4),
+          );
+          return { ...upload, id: attachmentId };
+        });
+
+      const activeFile = yield* stageUpload("fault-active.png");
+      expect(
+        (yield* call("t3_thread_send_attachments", {
+          threadId,
+          mode: "queue",
+          message: "Active turn",
+          attachments: [activeFile],
+        })).isError,
+      ).toBe(false);
+      yield* worker.drain();
+
+      const queuedFile = yield* stageUpload("fault-queued.png");
+      const queuedArgs = {
+        threadId,
+        mode: "queue" as const,
+        logicalRequestId: "fault-recovery-key",
+        message: "Faulted recovery",
+        attachments: [queuedFile],
+      };
+      const first = (yield* call("t3_thread_send_attachments", queuedArgs)).structuredContent as {
+        readonly threadId: ThreadId;
+        readonly messageId: MessageId;
+        readonly runId: RunId;
+        readonly status: string;
+      };
+      expect(first.status).toBe("queued");
+
+      // Cancel the queued run so any live-status fallback would wrongly return `cancelled`.
+      yield* threads.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make("fault-cancel-queued"),
+        threadId,
+        runId: first.runId,
+      });
+
+      const assertNoSavedReceiptAndTwoMessages = Effect.gen(function* () {
+        const rows = yield* sql<{ readonly receipt: string | null }>`
+          SELECT receipt FROM g3_mcp_logical_requests
+        `;
+        expect(rows).toEqual([{ receipt: null }]);
+        expect((yield* threads.getThreadRecords(threadId, ["messages"])).messages).toHaveLength(2);
+      });
+
+      const failReceiptOnCall = (callIndex: number) =>
+        Effect.sync(() => {
+          receiptReadCall = 0;
+          failReceiptReadAt = callIndex;
+        });
+
+      // 1. Unarchived: each receipt read on the replay path (rotation check, then sender receipt read) fails closed.
+      for (const callIndex of [1, 2]) {
+        yield* sql`UPDATE g3_mcp_logical_requests SET receipt = NULL`;
+        yield* failReceiptOnCall(callIndex);
+        expect(
+          declaredFailure(yield* call("t3_thread_send_attachments", queuedArgs)),
+        ).toMatchObject({ code: "orchestration_error" });
+        yield* assertNoSavedReceiptAndTwoMessages;
+        const recovered = yield* call("t3_thread_send_attachments", queuedArgs);
+        expect(recovered.isError).toBe(false);
+        expect(recovered.structuredContent).toEqual(first);
+      }
+
+      // 2. Unarchived: event read fails once -> error, no receipt saved, no second message; recovers cleanly.
+      yield* sql`UPDATE g3_mcp_logical_requests SET receipt = NULL`;
+      failEventReadOnce = true;
+      expect(declaredFailure(yield* call("t3_thread_send_attachments", queuedArgs))).toMatchObject({
+        code: "orchestration_error",
+      });
+      yield* assertNoSavedReceiptAndTwoMessages;
+      const afterEventRecovery = yield* call("t3_thread_send_attachments", queuedArgs);
+      expect(afterEventRecovery.isError).toBe(false);
+      expect(afterEventRecovery.structuredContent).toEqual(first);
+
+      // Archive the target thread and fail each replay read independently.
+      yield* threads.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("fault-archive-target"),
+        threadId,
+      });
+
+      // 3. Archived: rotation check (1), archive decision (2), and sender receipt read (3) each fail closed.
+      for (const callIndex of [1, 2, 3]) {
+        yield* sql`UPDATE g3_mcp_logical_requests SET receipt = NULL`;
+        yield* failReceiptOnCall(callIndex);
+        expect(
+          declaredFailure(yield* call("t3_thread_send_attachments", queuedArgs)),
+        ).toMatchObject({ code: "orchestration_error" });
+        yield* assertNoSavedReceiptAndTwoMessages;
+        const recovered = yield* call("t3_thread_send_attachments", queuedArgs);
+        expect(recovered.isError).toBe(false);
+        expect(recovered.structuredContent).toEqual(first);
+      }
+
+      // 4. Archived: event read fails once -> error, no receipt saved, no second message; recovers cleanly.
+      yield* sql`UPDATE g3_mcp_logical_requests SET receipt = NULL`;
+      failEventReadOnce = true;
+      expect(declaredFailure(yield* call("t3_thread_send_attachments", queuedArgs))).toMatchObject({
+        code: "orchestration_error",
+      });
+      yield* assertNoSavedReceiptAndTwoMessages;
+      const afterArchivedEventRecovery = yield* call("t3_thread_send_attachments", queuedArgs);
+      expect(afterArchivedEventRecovery.isError).toBe(false);
+      expect(afterArchivedEventRecovery.structuredContent).toEqual(first);
+      expect((yield* threads.getThreadRecords(threadId, ["messages"])).messages).toHaveLength(2);
+    }).pipe(
+      Effect.provide(
+        layerProductionAttachmentToolkit(
+          layerCoreSupport({
+            seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId, { activeRunId: null })],
+            adapterRegistry: ProviderAdapterRegistry.layerSingle(
+              McpToolkitSupport.makeScriptedProviderAdapter({
+                instanceId: ProviderInstanceId.make("codex"),
+                driver: ProviderDriverKind.make("codex"),
+                model: "gpt-5",
+                cwd: process.cwd(),
+                capabilities: CodexProviderCapabilities,
+                turns,
+              }),
+            ),
+          }),
+          {
+            receiptRepo: Layer.effect(
+              OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository,
+              Effect.map(
+                OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository,
+                (real) =>
+                  OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository.of({
+                    ...real,
+                    getByCommandId: (input) => {
+                      if (failReceiptReadAt !== null) {
+                        receiptReadCall += 1;
+                        if (receiptReadCall === failReceiptReadAt) {
+                          failReceiptReadAt = null;
+                          return Effect.fail({
+                            _tag: "PersistenceSqlError",
+                            operation: "test.receiptRead",
+                            detail: "simulated receipt read failure",
+                          } as never);
+                        }
+                      }
+                      return real.getByCommandId(input);
+                    },
+                  }),
+              ),
+            ).pipe(Layer.provide(OrchestrationCommandReceipts.layer)),
+            eventStore: Layer.effect(
+              OrchestrationEventStore.OrchestrationEventStore,
+              Effect.map(OrchestrationEventStore.OrchestrationEventStore, (real) =>
+                OrchestrationEventStore.OrchestrationEventStore.of({
+                  ...real,
+                  readAgentEvents: (input) => {
+                    if (failEventReadOnce) {
+                      failEventReadOnce = false;
+                      return Stream.fail({
+                        _tag: "PersistenceSqlError",
+                        operation: "test.eventRead",
+                        detail: "simulated event read failure",
+                      } as never);
+                    }
+                    return real.readAgentEvents(input);
+                  },
+                }),
+              ),
+            ).pipe(Layer.provide(OrchestrationEventStore.layer)),
+          },
         ),
       ),
     );
