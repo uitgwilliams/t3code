@@ -19,11 +19,13 @@ import { useTheme } from "../../ui/theme.ts";
 import { type TextRole, useTextRoles } from "../../ui/typography.ts";
 import {
   currentDeskPmQuestions,
+  type DeskPmHeld,
   type DeskPmNoticeKind,
   type DeskPmPress,
   deskPmCardModel,
   deskPmCardMaxHeight,
   openDeskPmQuestion,
+  pressDeskPmCard,
   showsDeskPmQuestions,
 } from "./deskPmQuestions.logic.ts";
 import { useScreenSize } from "./embedWidth.ts";
@@ -81,10 +83,10 @@ function DeskPmQuestions(props: { readonly threadRef: ScopedThreadRef }) {
   });
   const theme = useTheme();
   const m = useMessages();
-  const [collapsed, setCollapsed] = useState(false);
-  const [pinned, setPinned] = useState<Parameters<typeof openDeskPmQuestion>[1]>(null);
-  const selection = openDeskPmQuestion(data, pinned);
-  if (selection.pinned !== pinned) setPinned(selection.pinned);
+  const [held, setHeld] = useState<DeskPmHeld>({ pinned: null, collapsed: false });
+  const { collapsed } = held;
+  const selection = openDeskPmQuestion(data, held.pinned, focused);
+  if (selection.pinned !== held.pinned) setHeld({ ...held, pinned: selection.pinned });
   const { notices, card, previews } = deskPmCardModel(
     data,
     selection.open,
@@ -95,13 +97,11 @@ function DeskPmQuestions(props: { readonly threadRef: ScopedThreadRef }) {
   // Null, not unmounted: with no room there is no gap either, and the choice and fold stay.
   if (maxHeight === 0 || (notices.length === 0 && !card)) return null;
   const press = (action: DeskPmPress) => {
-    if (action.type === "toggle") {
-      setCollapsed((value) => !value);
-    } else if (action.type === "show") {
-      setPinned(action.entry);
-    } else {
+    if (action.type === "open") {
       const { threadId, name: title } = action;
       navigation.push("Thread", { environmentId, threadId, title, subtitle: "" });
+    } else {
+      setHeld((current) => pressDeskPmCard(current, action));
     }
   };
   const eyebrow =

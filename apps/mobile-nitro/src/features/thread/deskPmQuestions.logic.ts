@@ -47,17 +47,25 @@ export function currentDeskPmQuestions(
 
 /**
  * Touch gives no sign that someone is reading, so a question shown counts as chosen. While its PM
- * cannot be read, or nothing at all is listed (Desk covered, or reading again), the choice stays and
- * no other question opens. Once it is gone, the oldest one opens.
+ * cannot be read, or lists it without its text, the choice stays and no other question opens by
+ * itself. Once it is closed it is forgotten and the oldest one opens. A covered Desk reads nothing,
+ * so it changes nothing.
  */
-export function openDeskPmQuestion(data: DeskPmQuestions, chosen: DeskPmQuestion | null) {
-  if (chosen === null) return { open: data.questions[0], pinned: data.questions[0] ?? null };
-  const kept = data.questions.find((entry) => questionKey(entry) === questionKey(chosen));
-  if (kept) return { open: kept, pinned: chosen };
-  const open = data.unknown.some((pm) => pm.threadId === chosen.threadId)
-    ? undefined
-    : data.questions[0];
-  return { open, pinned: open ?? chosen };
+export function openDeskPmQuestion(
+  data: DeskPmQuestions,
+  chosen: DeskPmQuestion | null,
+  focused: boolean,
+) {
+  if (!focused) return { open: undefined, pinned: chosen };
+  if (chosen !== null) {
+    const kept = data.questions.find((entry) => questionKey(entry) === questionKey(chosen));
+    const unread =
+      data.unknown.some((pm) => pm.threadId === chosen.threadId) ||
+      data.links.some((link) => link.threadId === chosen.threadId && link.kind === "question");
+    if (kept || unread) return { open: kept, pinned: chosen };
+  }
+  const open = data.questions[0];
+  return { open, pinned: open ?? null };
 }
 
 /** apps/mobile-nitro's composer at its tallest: a 140 pt draft, its controls and its padding. */
@@ -111,6 +119,21 @@ export type DeskPmPress =
   | { readonly type: "open"; readonly threadId: DeskPmQuestion["threadId"]; readonly name: string }
   | { readonly type: "show"; readonly entry: DeskPmQuestion }
   | { readonly type: "toggle" };
+
+/** What the card keeps from one read to the next. */
+export interface DeskPmHeld {
+  readonly pinned: DeskPmQuestion | null;
+  readonly collapsed: boolean;
+}
+
+export function pressDeskPmCard(
+  held: DeskPmHeld,
+  action: Exclude<DeskPmPress, { readonly type: "open" }>,
+): DeskPmHeld {
+  return action.type === "toggle"
+    ? { ...held, collapsed: !held.collapsed }
+    : { pinned: action.entry, collapsed: false };
+}
 
 export type DeskPmNoticeKind =
   | DeskPmQuestions["links"][number]["kind"]

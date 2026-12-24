@@ -17,6 +17,7 @@ import {
   deskPmCardModel,
   deskPmCardMaxHeight,
   openDeskPmQuestion,
+  pressDeskPmCard,
   questionKey,
   showsDeskPmQuestions,
 } from "./deskPmQuestions.logic.ts";
@@ -26,6 +27,19 @@ const desk = ThreadId.make("desk");
 const first = ThreadId.make("pm-a");
 const second = ThreadId.make("pm-b");
 const at = DateTime.makeUnsafe("2026-01-01T00:00:00Z");
+const later = DateTime.makeUnsafe("2026-01-02T00:00:00Z");
+
+type PmState =
+  | "live"
+  | "loading"
+  | "disconnected"
+  | "failed"
+  | "textless"
+  | "answered"
+  | "replaced"
+  | "approval"
+  | "secret"
+  | "archived";
 
 const question = (id: string) => ({
   id,
@@ -39,24 +53,24 @@ const question = (id: string) => ({
 });
 
 /** A PM thread read with one pending request of the given kind. */
-const threadState = (id: ThreadId, kind: string) => ({
+const threadState = (id: ThreadId, kind: string, requestId = `request-${id}`, createdAt = at) => ({
   data: Option.some({
     runs: [],
     messages: [],
     runtimeRequests: [
       {
-        id: RuntimeRequestId.make(`request-${id}`),
+        id: RuntimeRequestId.make(requestId),
         nodeId: NodeId.make("node"),
         kind,
         status: "pending",
         responseCapability: { type: "live" },
-        createdAt: at,
+        createdAt,
       },
     ],
     turnItems: [
       {
         type: "user_input_request",
-        requestId: RuntimeRequestId.make(`request-${id}`),
+        requestId: RuntimeRequestId.make(requestId),
         runId: "run",
         status: "waiting",
         questions: [question(id)],
@@ -133,18 +147,37 @@ function phone(input: {
       });
       registry.set(connection, online ? "connected" : "reconnecting");
     },
-    /** One PM: caught up, resubscribed and not yet caught up, dropped, answered or archived. */
-    pm(id: ThreadId, state: "live" | "loading" | "disconnected" | "answered" | "archived") {
+    /** One PM, as its shell and confirmed thread read would be in that state. */
+    pm(id: ThreadId, state: PmState) {
       const atoms = pms.get(id)!;
       registry.set(atoms.shell, state === "archived" ? null : shellOf(id, state !== "answered"));
-      const live = threadState(id, "user_input");
+      const live =
+        state === "replaced"
+          ? threadState(id, "user_input", `next-${id}`, later)
+          : threadState(id, state === "approval" ? "command" : "user_input");
+      const projection = Option.getOrThrow(live.data);
+      const data =
+        // The request is pending but the bounded snapshot left its text out.
+        state === "textless"
+          ? { ...projection, turnItems: [] }
+          : state === "secret"
+            ? {
+                ...projection,
+                runs: [{ id: "run", status: "running", requestedAt: at }],
+                runtimeRequests: [],
+                turnItems: [{ type: "secret_request", status: "waiting", runId: "run" }],
+              }
+            : projection;
       registry.set(
         atoms.confirmed,
         state === "loading"
           ? AsyncResult.initial()
-          : AsyncResult.success(
-              state === "disconnected" ? { ...live, status: "cached" as const } : live,
-            ),
+          : AsyncResult.success({
+              ...live,
+              data: Option.some(data),
+              ...(state === "disconnected" ? { status: "cached" } : {}),
+              ...(state === "failed" ? { error: Option.some(new Error("failed")) } : {}),
+            }),
       );
     },
   };
@@ -212,106 +245,222 @@ describe("Desk PM questions on the phone", () => {
     );
   });
 
-  /** Desk as the card holds it: the choice carried from each read to the next. */
+  const [B, A] = [first, second];
+  const unreadable = ["loading", "disconnected", "failed", "textless"] as const;
+
+  /** Desk as the component holds it: the choice and fold carried from each read and press. */
   function card() {
     const app = phone({ pms: [first, second] });
-    let pinned: Parameters<typeof openDeskPmQuestion>[1] = null;
-    const show = (viewed?: ThreadId | null) => {
-      const data = app.read(viewed);
-      const selection = openDeskPmQuestion(data, pinned);
-      pinned = selection.pinned;
+    let held: Parameters<typeof pressDeskPmCard>[0] = { pinned: null, collapsed: false };
+    const see = (focused = true) => {
+      const data = app.read(focused ? desk : null);
+      const selection = openDeskPmQuestion(data, held.pinned, focused);
+      held = { ...held, pinned: selection.pinned };
+      const model = deskPmCardModel(data, selection.open, held.collapsed, "PM");
       return {
         open: selection.open?.threadId,
-        ...deskPmCardModel(data, selection.open, false, "PM"),
+        request: selection.open?.requestId,
+        folded: held.collapsed,
+        previews: model.previews.map((preview) =>
+          preview.press.type === "show" ? preview.press.entry.threadId : undefined,
+        ),
+        notices: model.notices.map((notice) => notice.kind),
       };
     };
-    /** The person presses Show on the later PM's preview. */
-    const choose = () => {
-      const press = show().previews[0]!.press;
-      if (press.type !== "show") throw new Error("not a Show press");
-      pinned = press.entry;
-      return show();
+    const show = (id: ThreadId) => {
+      const data = app.read();
+      const { open } = openDeskPmQuestion(data, held.pinned, true);
+      const press = deskPmCardModel(data, open, false, "PM")
+        .previews.map((preview) => preview.press)
+        .find((press) => press.type === "show" && press.entry.threadId === id);
+      if (press?.type !== "show") throw new Error("no Show press");
+      held = pressDeskPmCard(held, press);
+      return see();
     };
-    return { app, show, choose };
+    const fold = () => {
+      held = pressDeskPmCard(held, { type: "toggle" });
+    };
+    /** A's question chosen over B's older one. */
+    const chosen = () => {
+      see();
+      show(A);
+    };
+    return { app, see, show, fold, chosen };
   }
-  const names = (rows: ReadonlyArray<{ readonly name: string }>) => rows.map((row) => row.name);
 
-  it("keeps the chosen question through Go and back while another PM loads first", () => {
-    const { app, show, choose } = card();
-    expect(choose().open).toBe(second);
-    expect(show(null).open).toBeUndefined();
-    app.pm(second, "loading");
-    const returned = show();
-    expect(returned.open).toBeUndefined();
-    expect(returned.notices).toMatchObject([{ name: "Setup PM", kind: "loading" }]);
-    expect(names(returned.previews)).toEqual(["Router PM"]);
-    app.pm(second, "live");
-    expect(show().open).toBe(second);
+  it("1: keeps the first question to load when an older one arrives", () => {
+    const { app, see } = card();
+    app.pm(B, "loading");
+    expect(see().open).toBe(A);
+    app.pm(B, "live");
+    expect(see()).toMatchObject({ open: A, previews: [B] });
   });
 
-  it("keeps the chosen question through a full drop, whichever PM returns first", () => {
-    for (const order of [
-      [first, second],
-      [second, first],
-    ]) {
-      const { app, show, choose } = card();
-      choose();
-      app.connect(false);
-      expect(show().open).toBeUndefined();
-      app.pm(first, "loading");
-      app.pm(second, "loading");
-      app.connect(true);
-      expect(show().open).toBeUndefined();
-      app.pm(order[0]!, "live");
-      expect(show().open).toBe(order[0] === second ? second : undefined);
-      app.pm(order[1]!, "live");
-      expect(show().open).toBe(second);
-    }
+  it.each(unreadable)("2: opens nothing while the chosen PM is %s, B readable", (state) => {
+    const { app, see, chosen } = card();
+    chosen();
+    app.pm(A, state);
+    expect(see()).toMatchObject({
+      open: undefined,
+      previews: [B],
+      notices: [state === "textless" ? "question" : state],
+    });
+    app.pm(A, "live");
+    expect(see()).toMatchObject({ open: A, request: `request-${A}` });
   });
 
-  it("opens no other question while the chosen PM is disconnected", () => {
-    const { app, show, choose } = card();
-    choose();
-    app.pm(second, "disconnected");
-    const dropped = show();
-    expect(dropped.open).toBeUndefined();
-    expect(dropped.notices).toMatchObject([{ name: "Setup PM", kind: "disconnected" }]);
-    expect(names(dropped.previews)).toEqual(["Router PM"]);
-    app.pm(second, "live");
-    expect(show().open).toBe(second);
+  it.each(unreadable)("3: opens nothing when B returns while the chosen PM is %s", (state) => {
+    const { app, see, chosen } = card();
+    chosen();
+    app.pm(B, "loading");
+    app.pm(A, state);
+    expect(see().open).toBeUndefined();
+    app.pm(B, "live");
+    expect(see()).toMatchObject({ open: undefined, previews: [B] });
+    app.pm(A, "live");
+    expect(see().open).toBe(A);
   });
 
-  it("opens the oldest once the chosen question was answered while Desk was covered", () => {
-    const { app, show, choose } = card();
-    choose();
-    show(null);
-    app.pm(second, "answered");
-    app.pm(first, "loading");
-    expect(show().open).toBeUndefined();
-    app.pm(first, "live");
-    expect(show().open).toBe(first);
+  it.each([
+    [A, B],
+    [B, A],
+  ])("4: reopens the choice after a full drop, %s returning first", (one, two) => {
+    const { app, see, chosen } = card();
+    chosen();
+    app.connect(false);
+    expect(see().open).toBeUndefined();
+    app.pm(A, "loading");
+    app.pm(B, "loading");
+    app.connect(true);
+    expect(see().open).toBeUndefined();
+    app.pm(one, "live");
+    expect(see().open).toBe(one === A ? A : undefined);
+    app.pm(two, "live");
+    expect(see().open).toBe(A);
   });
 
-  it("opens the oldest when the chosen PM is archived", () => {
-    const { app, show, choose } = card();
-    choose();
-    app.pm(second, "archived");
-    expect(show().open).toBe(first);
+  it.each([
+    [A, B],
+    [B, A],
+  ])("5: keeps the choice through Go and back, %s returning first", (one, two) => {
+    const { app, see, chosen } = card();
+    chosen();
+    see(false);
+    app.pm(A, "loading");
+    app.pm(B, "loading");
+    expect(see().open).toBeUndefined();
+    app.pm(one, "live");
+    expect(see().open).toBe(one === A ? A : undefined);
+    app.pm(two, "live");
+    expect(see().open).toBe(A);
   });
 
-  it("switches on Show while the chosen PM cannot be read", () => {
-    const { app, show, choose } = card();
-    choose();
-    app.pm(second, "disconnected");
-    expect(choose().open).toBe(first);
-    app.pm(second, "live");
-    expect(show().open).toBe(first);
+  it("5: opens the oldest when the choice was answered while Desk was covered", () => {
+    const { app, see, chosen } = card();
+    chosen();
+    see(false);
+    app.pm(A, "answered");
+    expect(see().open).toBe(B);
+  });
+
+  it("6: opens B once the choice is closed", () => {
+    const { app, see, chosen } = card();
+    chosen();
+    app.pm(A, "answered");
+    expect(see().open).toBe(B);
+  });
+
+  it("7: forgets a choice closed while nothing else can be read, then keeps B", () => {
+    const { app, see, chosen } = card();
+    chosen();
+    app.pm(B, "loading");
+    app.pm(A, "answered");
+    expect(see().open).toBeUndefined();
+    app.pm(B, "live");
+    expect(see().open).toBe(B);
+    app.pm(A, "replaced");
+    expect(see()).toMatchObject({ open: B, previews: [A] });
+  });
+
+  it("7: opens B while the closed choice's PM loads a new request", () => {
+    const { app, see, chosen } = card();
+    chosen();
+    app.pm(B, "loading");
+    app.pm(A, "answered");
+    expect(see().open).toBeUndefined();
+    app.pm(A, "loading");
+    expect(see().open).toBeUndefined();
+    app.pm(B, "live");
+    expect(see().open).toBe(B);
+  });
+
+  it("8: opens the oldest when the choice is replaced at once", () => {
+    const { app, see, chosen } = card();
+    chosen();
+    app.pm(A, "replaced");
+    expect(see()).toMatchObject({ open: B, previews: [A] });
+  });
+
+  it("9: opens B once the chosen PM is archived", () => {
+    const { app, see, chosen } = card();
+    chosen();
+    app.pm(A, "archived");
+    expect(see().open).toBe(B);
+  });
+
+  it("9: forgets an archived choice while B cannot be read", () => {
+    const { app, see, chosen } = card();
+    chosen();
+    app.pm(B, "loading");
+    app.pm(A, "archived");
+    expect(see().open).toBeUndefined();
+    app.pm(B, "live");
+    expect(see().open).toBe(B);
+  });
+
+  it.each(["approval", "secret"] as const)("10: does not hold a closed choice for a %s", (kind) => {
+    const { app, see, chosen } = card();
+    chosen();
+    app.pm(A, kind);
+    expect(see()).toMatchObject({ open: B, notices: [kind] });
+  });
+
+  it("11: switches on Show while the chosen PM is readable", () => {
+    const { app, see, show, chosen } = card();
+    chosen();
+    expect(show(B)).toMatchObject({ open: B, folded: false });
+    app.pm(A, "loading");
+    app.pm(A, "live");
+    expect(see().open).toBe(B);
+  });
+
+  it.each([false, true])("11: opens B unfolded on Show, card folded: %s", (folded) => {
+    const { app, see, show, fold, chosen } = card();
+    chosen();
+    if (folded) fold();
+    app.pm(A, "disconnected");
+    expect(show(B)).toMatchObject({ open: B, folded: false });
+    app.pm(A, "live");
+    expect(see().open).toBe(B);
+  });
+
+  it("12: keeps the choice and the fold through an update and Go and back", () => {
+    const { app, see, fold, chosen } = card();
+    chosen();
+    fold();
+    app.pm(B, "replaced");
+    expect(see()).toMatchObject({ open: A, folded: true });
+    see(false);
+    app.pm(A, "loading");
+    see();
+    app.pm(A, "live");
+    expect(see()).toMatchObject({ open: A, folded: true });
   });
 
   it("opens the oldest at first, and keeps previews oldest first", () => {
     const newest = { ...entry(second), requestId: RuntimeRequestId.make("newest") };
     const all = data({ questions: [entry(first), entry(second), newest] });
-    const { open } = openDeskPmQuestion(all, null);
+    const { open } = openDeskPmQuestion(all, null, true);
     expect(open).toBe(all.questions[0]);
     expect(deskPmCardModel(all, open, false, "PM").previews.map((preview) => preview.key)).toEqual([
       questionKey(all.questions[1]!),
