@@ -1,3 +1,6 @@
+import { useAtomValue } from "@effect/atom-react";
+import { userInputDraftKey } from "@t3tools/client-runtime/state/thread-requests";
+import { pendingRequestErrorsAtom } from "../../state/use-selected-thread-requests";
 import { Button } from "../../components/ui/Button";
 import {
   AuthSettingsWriteScope,
@@ -5,6 +8,7 @@ import {
   type ProviderApprovalDecision,
   type ProviderApprovalOption,
   type RuntimeRequestId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import {
   type ApprovalTextPart,
@@ -26,6 +30,7 @@ import { useEnvironmentScope } from "../../state/session";
 
 export interface PendingApprovalCardProps {
   readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
   readonly canOperateThread: boolean;
   readonly approval: PendingApproval;
   readonly respondingApprovalId: RuntimeRequestId | null;
@@ -36,6 +41,10 @@ export interface PendingApprovalCardProps {
 }
 
 export function PendingApprovalCard(props: PendingApprovalCardProps) {
+  const error =
+    useAtomValue(pendingRequestErrorsAtom)[
+      userInputDraftKey(props.environmentId, props.threadId, props.approval.requestId)
+    ];
   const gt = useGT();
   const m = useMessages();
   const canRememberApproval = useEnvironmentScope(props.environmentId, AuthSettingsWriteScope);
@@ -150,6 +159,15 @@ export function PendingApprovalCard(props: PendingApprovalCardProps) {
             />
           ))}
       </View>
+      {error ? (
+        <Text
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+          className="font-sans text-sm text-danger-foreground"
+        >
+          {error}
+        </Text>
+      ) : null}
       {!props.canOperateThread ? (
         <Text className="font-sans text-xs text-foreground-muted">
           <T>This connection cannot respond to approvals.</T>

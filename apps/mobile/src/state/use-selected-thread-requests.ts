@@ -1,3 +1,5 @@
+import { pendingRequestResponseError } from "@t3tools/client-runtime/errors";
+import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import * as Dialog from "../components/ui/Dialog";
 import { useMessages, msg } from "gt-react-native";
 
@@ -64,6 +66,31 @@ import { useAtomCommand } from "./use-atom-command";
 import { readEnvironmentScope } from "./session";
 
 const EMPTY_PENDING_REQUESTS: PendingThreadRequests = { approvals: [], userInputs: [] };
+
+export const pendingRequestErrorsAtom = Atom.make<Record<string, string>>({}).pipe(Atom.keepAlive);
+
+export function pendingRequestResponse(
+  environmentId: EnvironmentId,
+  threadId: ThreadId,
+  requestId: RuntimeRequestId,
+  fallback?: string,
+) {
+  const key = userInputDraftKey(environmentId, threadId, requestId);
+  const current = appAtomRegistry.get(pendingRequestErrorsAtom);
+  if (current[key] !== undefined) {
+    const { [key]: _cleared, ...remaining } = current;
+    appAtomRegistry.set(pendingRequestErrorsAtom, remaining);
+  }
+  return (result: AtomCommandResult<unknown, unknown>) => {
+    const error = pendingRequestResponseError(result, threadId, undefined, fallback);
+    if (error !== null) {
+      appAtomRegistry.set(pendingRequestErrorsAtom, {
+        ...appAtomRegistry.get(pendingRequestErrorsAtom),
+        [key]: error,
+      });
+    }
+  };
+}
 
 const userInputDraftsByRequestKeyAtom = Atom.make<
   Record<string, Record<string, PendingUserInputDraftAnswer>>
@@ -191,6 +218,14 @@ function returnUnsentAnswersToThreadDraft(
 // Resolution can come from anywhere: another device, an interrupt, the turn
 // ending, or a reload over drafts for requests that resolved meanwhile.
 onThreadRequestsResolved(({ environmentId, threadId, pendingRequestIds, unansweredRequestIds }) => {
+  const errors = appAtomRegistry.get(pendingRequestErrorsAtom);
+  const remaining = pruneResolvedUserInputDrafts(
+    errors,
+    environmentId,
+    threadId,
+    pendingRequestIds,
+  );
+  if (remaining !== errors) appAtomRegistry.set(pendingRequestErrorsAtom, remaining);
   returnUnsentAnswersToThreadDraft(environmentId, threadId, unansweredRequestIds);
   pruneResolvedRequestDrafts(environmentId, threadId, pendingRequestIds, unansweredRequestIds);
 });
@@ -391,6 +426,11 @@ export function useSelectedThreadRequests() {
     }
 
     setRespondingApprovalId(requestId);
+    const showError = pendingRequestResponse(
+      selectedThreadShell.environmentId,
+      selectedThreadShell.id,
+      requestId,
+    );
     const result = await respondToApproval({
       environmentId: selectedThreadShell.environmentId,
       input: {
@@ -400,6 +440,7 @@ export function useSelectedThreadRequests() {
         ...(feedback === undefined ? {} : { feedback }),
       },
     });
+    showError(result);
     setRespondingApprovalId((current) => (current === requestId ? null : current));
     return result;
   };
@@ -464,6 +505,11 @@ export function useSelectedThreadRequests() {
     const pick = appAtomRegistry.get(composerDraftsAtom)[threadKey]?.modelSelection;
     userInputResponsesInFlight.current.add(responseKey);
     setRespondingUserInputId(activePendingUserInput.requestId);
+    const showError = pendingRequestResponse(
+      selectedThreadShell.environmentId,
+      selectedThreadShell.id,
+      activePendingUserInput.requestId,
+    );
     const result = await respondToUserInput({
       environmentId: selectedThreadShell.environmentId,
       input: {
@@ -481,6 +527,7 @@ export function useSelectedThreadRequests() {
           : {}),
       },
     });
+    showError(result);
     userInputResponsesInFlight.current.delete(responseKey);
     setRespondingUserInputId((current) =>
       current === activePendingUserInput.requestId ? null : current,
@@ -505,6 +552,11 @@ export function useSelectedThreadRequests() {
     }
 
     setRespondingUserInputId(activePendingUserInput.requestId);
+    const showError = pendingRequestResponse(
+      selectedThreadShell.environmentId,
+      selectedThreadShell.id,
+      activePendingUserInput.requestId,
+    );
     const result = await dismissUserInput({
       environmentId: selectedThreadShell.environmentId,
       input: {
@@ -512,6 +564,7 @@ export function useSelectedThreadRequests() {
         requestId: activePendingUserInput.requestId,
       },
     });
+    showError(result);
     setRespondingUserInputId((current) =>
       current === activePendingUserInput.requestId ? null : current,
     );

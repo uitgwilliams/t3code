@@ -20,10 +20,10 @@ vi.mock("../../state/threads", () => ({
 
 import { ChildThreadApprovals } from "./ChildThreadApprovals";
 
-function setup() {
+function setup(message: string) {
   state.respond.mockReset();
   state.respond
-    .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Child environment offline"))))
+    .mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error(message))))
     .mockResolvedValueOnce(AsyncResult.success(undefined));
   const thread = {
     environmentId: EnvironmentId.make("child-env"),
@@ -45,11 +45,21 @@ function setup() {
   return thread;
 }
 
-it("shows a failed decision and clears the error when the user retries", async () => {
-  const thread = setup();
-  await using screen = await render(<ChildThreadApprovals threadRef={thread} />);
-  await screen.getByRole("button", { name: "Approve", exact: true }).click();
-  await expect.element(screen.getByRole("alert")).toHaveTextContent("Child environment offline");
-  await screen.getByRole("button", { name: "Approve", exact: true }).click();
-  await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
-});
+it.each([
+  ["Child environment offline", "Child environment offline"],
+  ["", "Failed to submit approval decision."],
+  [
+    'Refused: the approval request in thread "Compile task" (child) is still open. Only the user can approve or decline it. Do not retry.',
+    "This device can't answer this request. Open this thread on another device where you're signed in and answer it there.",
+  ],
+])(
+  "shows the decision error and clears it when the user retries (%s)",
+  async (message, expected) => {
+    const thread = setup(message);
+    await using screen = await render(<ChildThreadApprovals threadRef={thread} />);
+    await screen.getByRole("button", { name: "Approve", exact: true }).click();
+    await expect.element(screen.getByRole("alert")).toHaveTextContent(expected);
+    await screen.getByRole("button", { name: "Approve", exact: true }).click();
+    await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
+  },
+);

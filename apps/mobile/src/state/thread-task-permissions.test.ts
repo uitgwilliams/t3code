@@ -1,3 +1,8 @@
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { PendingApprovalCardProps } from "../features/threads/PendingApprovalCard";
+import * as Cause from "effect/Cause";
+import { userInputDraftKey } from "@t3tools/client-runtime/state/thread-requests";
 import {
   AuthOrchestrationOperateScope,
   DEFAULT_SERVER_SETTINGS,
@@ -59,7 +64,9 @@ const state = vi.hoisted(() => ({
     { text: string; attachments: DraftComposerImageAttachment[] }
   >,
   approve: vi.fn(),
+  parentApproval: null as PendingApprovalCardProps | null,
   answer: vi.fn(),
+  dismiss: vi.fn(),
   feedback: vi.fn(),
   startTurn: vi.fn(),
   updateSettings: vi.fn(),
@@ -94,7 +101,8 @@ const state = vi.hoisted(() => ({
   remoteRuntimes: new Map<string, { connectionState: string; serverConfig: ServerConfig | null }>(),
 }));
 
-vi.mock("react", () => ({
+vi.mock("react", async (original) => ({
+  ...(await original<typeof import("react")>()),
   useCallback: <A>(callback: A) => callback,
   useEffect: () => {},
   useLayoutEffect: () => {},
@@ -164,7 +172,22 @@ vi.mock("./preferences", async () => {
   const { Atom, AsyncResult } = await import("effect/reactivity");
   return { mobilePreferencesAtom: Atom.make(AsyncResult.success({})) };
 });
-vi.mock("react-native", () => ({ Alert: { alert: vi.fn() } }));
+vi.mock("react-native", () => ({
+  Alert: { alert: vi.fn() },
+  ScrollView: ({ children }: { children: import("react").ReactNode }) => children,
+  View: "div",
+}));
+vi.mock("react-native-reanimated", () => ({
+  default: { View: "div" },
+  useAnimatedStyle: () => ({}),
+}));
+vi.mock("../components/ui/AppText", () => ({ AppText: "span" }));
+vi.mock("../features/threads/PendingApprovalCard", () => ({
+  PendingApprovalCard: (props: PendingApprovalCardProps) => {
+    state.parentApproval = props;
+    return null;
+  },
+}));
 vi.mock("@effect/atom-react", async () => {
   const { appAtomRegistry } = await import("./atom-registry");
   return { useAtomValue: <A>(atom: Atom.Atom<A>) => appAtomRegistry.get(atom) };
@@ -181,6 +204,7 @@ vi.mock("./entities", () => ({
 vi.mock("./orchestration", () => ({ orchestrationEnvironment: {} }));
 vi.mock("./query", () => ({ useEnvironmentQuery: () => ({ data: undefined }) }));
 vi.mock("./session", () => ({
+  useEnvironmentScope: () => true,
   readEnvironmentScope: (environmentId: string, scope: string) =>
     scope === AuthOrchestrationOperateScope && state.grantedEnvironments.has(environmentId),
 }));
@@ -227,9 +251,18 @@ vi.mock("./threads", async () => {
       sequenceAtom: () => Atom.make(0),
       pendingRequestsAtom: () => Atom.make(state.pendingRequests),
     },
+    childThreadApprovalsAtom: () =>
+      Atom.make([
+        {
+          thread: { environmentId: state.thread.environmentId, threadId: state.thread.id },
+          title: state.thread.title,
+          approval: state.pendingRequests.approvals[0],
+        },
+      ]),
     threadEnvironment: {
       respondToApproval: state.approve,
       respondToUserInput: state.answer,
+      dismissUserInput: state.dismiss,
       uploadFeedback: state.feedback,
       startTurn: state.startTurn,
       editQueuedRun: state.editQueuedRun,
@@ -309,10 +342,14 @@ vi.mock("./use-remote-environment-registry", async () => {
   };
 });
 
+import { ChildThreadApprovals } from "../features/threads/ChildThreadApprovals";
 import { Alert } from "react-native";
 import { clearThreadComposerError, threadComposerErrorsAtom } from "./thread-composer-error";
 import { useThreadComposerState } from "./use-thread-composer-state";
-import { useSelectedThreadRequests } from "./use-selected-thread-requests";
+import {
+  pendingRequestErrorsAtom,
+  useSelectedThreadRequests,
+} from "./use-selected-thread-requests";
 import { appAtomRegistry } from "./atom-registry";
 import {
   questionAttachmentDraftKey,
@@ -343,6 +380,7 @@ beforeEach(() => {
   state.projectsById.clear();
   state.remoteRuntimes.clear();
   appAtomRegistry.set(threadComposerErrorsAtom, {});
+  appAtomRegistry.set(pendingRequestErrorsAtom, {});
   state.projection = null;
   state.serverConfig = {
     providers: [{ instanceId: "codex", driver: "codex", enabled: true }],
@@ -680,6 +718,84 @@ describe("mobile task permissions", () => {
       input: { threadId: "thread", requestId: "approval", decision: "accept" },
     });
   });
+
+  it("shares the child approval refusal with the parent and clears it on interrupted retry", async () => {
+    state.grantedEnvironments.add("secondary");
+    const requestId = RuntimeRequestId.make("approval");
+    const key = userInputDraftKey("secondary", "thread", requestId);
+    state.approve.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Refused"))));
+    await useSelectedThreadRequests().onRespondToApproval(requestId, "accept");
+    expect(appAtomRegistry.get(pendingRequestErrorsAtom)[key]).toBe("Refused");
+
+    renderToStaticMarkup(
+      createElement(ChildThreadApprovals, {
+        threadRef: {
+          environmentId: EnvironmentId.make("secondary"),
+          threadId: ThreadId.make("parent"),
+        },
+        maxHeight: { value: 400 } as Parameters<typeof ChildThreadApprovals>[0]["maxHeight"],
+      }),
+    );
+    expect(state.parentApproval?.threadId).toBe("thread");
+    const reply = Promise.withResolvers<ReturnType<typeof AsyncResult.failure>>();
+    state.approve.mockReturnValueOnce(reply.promise);
+    const retry = state.parentApproval!.onRespond(requestId, "accept");
+    expect(appAtomRegistry.get(pendingRequestErrorsAtom)[key]).toBeUndefined();
+    reply.resolve(AsyncResult.failure(Cause.interrupt()));
+    await retry;
+    expect(appAtomRegistry.get(pendingRequestErrorsAtom)[key]).toBeUndefined();
+    state.approve.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error("Offline"))));
+    await state.parentApproval!.onRespond(requestId, "accept");
+    expect(appAtomRegistry.get(pendingRequestErrorsAtom)[key]).toBe("Offline");
+  });
+
+  it.each(["approval", "live", "message", "dismiss"] as const)(
+    "scopes a refused %s response and clears it on retry",
+    async (action) => {
+      state.grantedEnvironments.add("secondary");
+      const approval = action === "approval";
+      const requestId = RuntimeRequestId.make(approval ? "approval" : "input");
+      const key = userInputDraftKey("secondary", "thread", requestId);
+      state.pendingRequests = {
+        ...state.pendingRequests,
+        userInputs: [
+          {
+            requestId,
+            responseCapability: action === "live" ? "live" : "message",
+            dismissible: action === "dismiss",
+            createdAt: "2026-09-05T00:00:00.000Z",
+            questions: [{ ...state.question, initialAnswer: "TypeScript" }],
+          },
+        ],
+      };
+      const requests = useSelectedThreadRequests();
+      const [command, respond] = approval
+        ? [state.approve, () => requests.onRespondToApproval(requestId, "accept")]
+        : action === "dismiss"
+          ? [state.dismiss, requests.onDismissUserInput]
+          : [state.answer, requests.onSubmitUserInput];
+      const reason = approval
+        ? "Only the user can approve or decline it."
+        : "Only the user, or the thread's direct parent when it is a delegated child, can answer it.";
+      const kind = approval ? "approval request" : "question card";
+      const message = `Refused: the ${kind} in thread "Task" (thread) is still open. ${reason} Do not retry.`;
+      command.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error(message))));
+      await respond();
+      expect(appAtomRegistry.get(pendingRequestErrorsAtom)).toEqual({
+        [key]:
+          "This device can't answer this request. Open this thread on another device where you're signed in and answer it there.",
+      });
+      if (!approval)
+        expect(useSelectedThreadRequests().activePendingUserInputAnswers).toEqual({
+          language: "TypeScript",
+        });
+      command.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+      const retry = respond();
+      expect(appAtomRegistry.get(pendingRequestErrorsAtom)[key]).toBeUndefined();
+      await retry;
+      expect(appAtomRegistry.get(pendingRequestErrorsAtom)[key]).toBeUndefined();
+    },
+  );
 
   it.each([
     ["a typed", "Maybe this shade"],

@@ -26,7 +26,12 @@ import {
 } from "./chat/threadSubagentsPanel.logic";
 import { NodeId, TurnItemId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
-import { resolveThreadErrorBanner } from "./ChatView.logic";
+import {
+  makeThreadErrorSetter,
+  resolveThreadErrorBanner,
+  type LocalThreadErrorEntry,
+} from "./ChatView.logic";
+import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
 import { deriveProviderInstanceEntries } from "../providerInstances";
 import { ensureInlineContextReferences } from "@t3tools/client-runtime/composer-editor/inline-context-references";
@@ -43,6 +48,7 @@ import {
   ProviderThreadId,
   ThreadId,
   RunId,
+  RuntimeRequestId,
 } from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -1001,6 +1007,43 @@ describe("deriveAvailableRevertTurnCounts", () => {
     );
     expect([...available.values()].toSorted()).toEqual([0, 1, 3]);
   });
+});
+
+it("clears only the owning request after same-text writes and route changes", () => {
+  const route = { environmentId, threadId };
+  const other = { environmentId: EnvironmentId.make("other"), threadId };
+  const owner = { ...other, requestId: RuntimeRequestId.make("first") };
+  const newer = { ...other, requestId: RuntimeRequestId.make("second") };
+  let entries: Record<string, LocalThreadErrorEntry> = {};
+  const makeSetter = (ref: typeof route) =>
+    makeThreadErrorSetter({
+      routeThreadRef: ref,
+      routeThreadKey: scopedThreadKey(ref),
+      serverThreadRef: ref,
+      draftId: null,
+      setLocalServerErrorsByThreadKey: (update) => {
+        entries = typeof update === "function" ? update(entries) : update;
+      },
+      setLocalDraftErrorsByDraftId: () => {
+        throw new Error("Request wrote a draft error");
+      },
+    });
+  const setError = makeSetter(route);
+  setError(threadId, "Current route error");
+  setError(threadId, "Refused", owner);
+  setError(threadId, "Refused", newer);
+  setError(threadId, null, owner);
+  expect(entries[scopedThreadKey(other)]?.requestOwner).toBe(newer);
+
+  makeSetter(other)(threadId, "Refused");
+  setError(threadId, null, newer);
+  expect(entries[scopedThreadKey(other)]?.message).toBe("Refused");
+  expect(entries[scopedThreadKey(other)]?.requestOwner).toBeUndefined();
+
+  setError(threadId, "Refused", owner);
+  setError(threadId, null, owner);
+  expect(entries[scopedThreadKey(other)]?.message).toBeNull();
+  expect(entries[scopedThreadKey(route)]?.message).toBe("Current route error");
 });
 
 describe("resolveThreadErrorBanner", () => {
