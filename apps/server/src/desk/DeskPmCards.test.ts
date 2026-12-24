@@ -1,6 +1,18 @@
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import { WebSocket } from "@effect/platform-node/NodeWS";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Bind the real route to an isolated test socket.
+import * as NodeHttp from "node:http";
 import { assert, it } from "@effect/vitest";
+import { vi } from "vite-plus/test";
+import * as Context from "effect/Context";
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
+  ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+  ORCHESTRATION_PROTOCOL_VERSION,
+  ORCHESTRATION_V2_WS_METHODS,
+  WS_METHODS,
+  WsRpcGroup,
   AuthSessionId,
   CommandId,
   DEFAULT_SERVER_SETTINGS,
@@ -26,12 +38,34 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import { HttpRouter, HttpServer } from "effect/http";
+import { RpcServer } from "effect/rpc";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
-import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
+import {
+  layerRpcTestBase,
+  layerUnusedRpcServices,
+  unusedService,
+} from "../../testkit/WsRpcServices.ts";
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import { pairedClientProvenance, type AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
+import * as SessionStore from "../auth/SessionStore.ts";
+import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import * as RemoteOpenTargets from "../environment/RemoteOpenTargets.ts";
+import * as DirectEndpoints from "../environment/DirectEndpoints.ts";
+import * as ExternalLauncher from "../process/externalLauncher.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
+import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
+import * as Ws from "../ws.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
@@ -68,7 +102,12 @@ const directSession: AuthenticatedSession = {
   method: "browser-session-cookie",
   subject: "desktop-bootstrap",
   scopes: [AuthOrchestrationOperateScope],
-  provenance: { authKind: "ownerUi", agentOriginated: false },
+  provenance: {
+    authKind: "ownerUi",
+    agentOriginated: false,
+    rootAuthKind: "ownerUi",
+    ownerAncestryVerified: true,
+  },
 };
 const responder: AnsweringClientContext = {
   sessionId: directSession.sessionId,
@@ -88,13 +127,18 @@ const questions: ReadonlyArray<OrchestrationV2UserInputQuestion> = [
     ],
   },
 ];
-const fallback = { deskPmQuestionCardsEnabled: true, deskProjectId };
+const fallback = {
+  deskPmQuestionCardsEnabled: true,
+  deskPmQuestionAnsweringEnabled: true,
+  deskProjectId,
+};
 
 const layer = (
   enabled = true,
   wrapProjectionStore?: (
     store: ProjectionStore.ProjectionStoreV2Shape,
   ) => ProjectionStore.ProjectionStoreV2Shape,
+  answering = enabled,
 ) =>
   Layer.mergeAll(
     Sqlite.layerMemory,
@@ -112,7 +156,11 @@ const layer = (
       {
         databaseLayer: Sqlite.layerMemory,
         runEffectWorker: false,
-        serverSettings: { ...fallback, deskPmQuestionCardsEnabled: enabled },
+        serverSettings: {
+          ...fallback,
+          deskPmQuestionCardsEnabled: enabled,
+          deskPmQuestionAnsweringEnabled: answering,
+        },
         ...(wrapProjectionStore === undefined ? {} : { wrapProjectionStore }),
       },
     ),
@@ -337,6 +385,7 @@ it.effect("feature off refuses Desk and preserves ordinary PM answers", () =>
   Effect.gen(function* () {
     const { answer, binding, dispatch, refuse, snapshot } = yield* seed();
     assert.isFalse(DEFAULT_SERVER_SETTINGS.deskPmQuestionCardsEnabled);
+    assert.isFalse(DEFAULT_SERVER_SETTINGS.deskPmQuestionAnsweringEnabled);
     yield* refuse(dispatch({ ...answer, deskBinding: binding }), "disabled");
     yield* dispatch(answer);
     assert.equal((yield* snapshot)?.status, "resolved");
@@ -349,6 +398,7 @@ it.effect("discovers only stored active project leads and reports session availa
     const { sql } = yield* seed();
     assert.deepEqual(yield* readDeskPmCards(fallback, directSession), {
       enabled: true,
+      answeringEnabled: true,
       deskThreadId,
       eligiblePmThreadIds: [pmId],
       canAnswer: true,
@@ -744,4 +794,332 @@ it.effect.each([
       "Open the PM thread",
     );
   }).pipe(Effect.provide(layer())),
+);
+
+const pairedFrom = (issuer: AuthenticatedSession, issuedOverDirectTransport = true) => ({
+  ...directSession,
+  provenance: pairedClientProvenance(issuer, { issuedOverDirectTransport }),
+});
+const relayPaired = pairedFrom(directSession, false);
+const pairOrigin = (authKind: "cliPairing" | "connectDevice" | "agentToken" | "mcpClient") =>
+  pairedFrom({
+    ...directSession,
+    provenance: {
+      authKind,
+      agentOriginated: authKind === "agentToken" || authKind === "mcpClient",
+    },
+  });
+
+it.effect.each([
+  { name: "direct owner pairing", device: pairedFrom(directSession), allowed: true },
+  { name: "relay pairing, first hop", device: relayPaired, allowed: false },
+  { name: "relay pairing, second hop", device: pairedFrom(relayPaired), allowed: false },
+  { name: "CLI pairing", device: pairOrigin("cliPairing"), allowed: false },
+  { name: "Connect pairing", device: pairOrigin("connectDevice"), allowed: false },
+  { name: "agent pairing", device: pairOrigin("agentToken"), allowed: false },
+  { name: "linked machine pairing", device: pairOrigin("mcpClient"), allowed: false },
+  {
+    name: "legacy owner without verified ancestry",
+    device: {
+      ...directSession,
+      provenance: { authKind: "ownerUi", agentOriginated: false },
+    } as const,
+    allowed: false,
+  },
+] as const)("requires verified ancestry for $name", ({ device, allowed }) =>
+  Effect.gen(function* () {
+    const f = yield* seed();
+    const { canAnswer } = yield* readDeskPmCards(fallback, device);
+    const command = { ...f.answer, deskBinding: f.binding };
+    const response = yield* Effect.result(
+      f.dispatch(command, device, { ...responder, ...device.provenance }),
+    );
+    assert.deepEqual(
+      { canAnswer, accepted: Result.isSuccess(response) },
+      { canAnswer: allowed, accepted: allowed },
+    );
+    if (Result.isFailure(response)) {
+      assert.include(userFacingDispatchErrorMessage(response.failure), "session cannot answer");
+      assert.equal((yield* f.snapshot)?.status, "pending");
+      assert.deepEqual(yield* f.outbox.listByCommandId(command.commandId), []);
+    }
+  }).pipe(Effect.provide(layer())),
+);
+
+it.effect.each([
+  { showing: false, answering: false },
+  { showing: false, answering: true },
+  { showing: true, answering: false },
+  { showing: true, answering: true },
+])("Desk display $showing and answering $answering", ({ showing, answering }) =>
+  Effect.gen(function* () {
+    const f = yield* seed();
+    const config = yield* readDeskPmCards(
+      {
+        ...fallback,
+        deskPmQuestionCardsEnabled: showing,
+        deskPmQuestionAnsweringEnabled: answering,
+      },
+      directSession,
+    );
+    const command = { ...f.answer, deskBinding: f.binding };
+    const allowed = showing && answering;
+    if (allowed) yield* f.dispatch(command);
+    else yield* f.refuse(f.dispatch(command), "disabled");
+    assert.deepInclude(config, {
+      enabled: showing,
+      answeringEnabled: answering,
+      canAnswer: allowed,
+      deskThreadId: showing ? deskThreadId : null,
+      eligiblePmThreadIds: showing ? [pmId] : [],
+    });
+  }).pipe(Effect.provide(layer(showing, undefined, answering))),
+);
+
+it.effect("refuses when answering is turned off after Desk answer planning starts", () =>
+  Effect.gen(function* () {
+    const planning = yield* Deferred.make<void>();
+    const resume = yield* Deferred.make<void>();
+    const settings = yield* Deferred.make<ServerSettingsService["Service"]>();
+    const original = ServerSettings.layerTest;
+    yield* Effect.acquireRelease(
+      Effect.sync(() =>
+        vi
+          .spyOn(ServerSettings, "layerTest")
+          .mockImplementation((...args) =>
+            original(...args).pipe(
+              Layer.tap((context) =>
+                Deferred.succeed(settings, Context.get(context, ServerSettingsService)),
+              ),
+            ),
+          ),
+      ),
+      (mock) =>
+        Effect.sync(() => {
+          mock.mockRestore();
+        }),
+    );
+    let reads = 0;
+    yield* Effect.gen(function* () {
+      const f = yield* seed();
+      const service = yield* Deferred.await(settings);
+      const response = yield* f
+        .dispatch({ ...f.answer, deskBinding: f.binding })
+        .pipe(Effect.result, Effect.forkChild);
+      yield* Deferred.await(planning);
+      const patch = { deskPmQuestionAnsweringEnabled: false, deskPmQuestionCardsEnabled: true };
+      yield* service.updateSettings(patch);
+      yield* Deferred.succeed(resume, undefined);
+      const result = yield* Fiber.join(response);
+      assert.isTrue(Result.isFailure(result));
+      if (Result.isFailure(result))
+        assert.include(userFacingDispatchErrorMessage(result.failure), "disabled");
+      assert.equal((yield* f.snapshot)?.status, "pending");
+      assert.deepEqual(yield* f.outbox.listByCommandId(f.answer.commandId), []);
+    }).pipe(
+      Effect.provide(
+        layer(true, (store) => ({
+          ...store,
+          getRuntimeResponseContext: (...args) =>
+            Effect.suspend(() =>
+              ++reads === 2
+                ? Deferred.succeed(planning, undefined).pipe(
+                    Effect.andThen(Deferred.await(resume)),
+                    Effect.andThen(store.getRuntimeResponseContext(...args)),
+                  )
+                : store.getRuntimeResponseContext(...args),
+            ),
+        })),
+      ),
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("refuses retry after a Desk answer committed and its reply was lost", () =>
+  Effect.gen(function* () {
+    const f = yield* seed();
+    const command = { ...f.answer, deskBinding: f.binding };
+    yield* f.dispatch(command);
+    yield* f.refuse(f.dispatch(command), "This question is no longer pending.");
+  }).pipe(Effect.provide(layer())),
+);
+
+const deskRpcs = WsRpcGroup.omit(
+  ...[...WsRpcGroup.requests.keys()].filter(
+    (
+      tag,
+    ): tag is Exclude<
+      keyof typeof RpcAuthorization.RPC_REQUIRED_SCOPES,
+      typeof WS_METHODS.serverGetConfig | typeof ORCHESTRATION_V2_WS_METHODS.dispatchCommand
+    > => tag !== WS_METHODS.serverGetConfig && tag !== ORCHESTRATION_V2_WS_METHODS.dispatchCommand,
+  ),
+);
+const wsEnvironmentId = EnvironmentId.make("desk-ws-fixture");
+const socketRequest = (socket: WebSocket, tag: string, payload: unknown) =>
+  Effect.promise(
+    () =>
+      new Promise<string>((resolve, reject) => {
+        socket.once("message", (data) => resolve(data.toString()));
+        socket.once("error", reject);
+        socket.send(JSON.stringify({ _tag: "Request", id: tag, tag, headers: [], payload }));
+      }),
+  );
+
+const deskSocket = Effect.fn("DeskPmCards.test.socket")(function* (
+  headers: Record<string, string>,
+  sql: SqlClient.SqlClient,
+) {
+  const graph = yield* Orchestrator.OrchestratorV2;
+  const services = Layer.mergeAll(
+    layerUnusedRpcServices,
+    ServerSettingsService.layerTest(fallback),
+    Layer.succeed(SqlClient.SqlClient, sql),
+    unusedService(ServerRuntimeStartup.ServerRuntimeStartup, {
+      awaitCommandReady: Effect.void,
+      enqueueCommand: (effect) => effect,
+    }),
+    Layer.succeed(Orchestrator.OrchestratorV2, graph),
+    unusedService(ThreadManagement.ThreadManagementService, { dispatch: graph.dispatch }),
+    unusedService(EnvironmentAuth.EnvironmentAuth, {
+      resolveDirectOwnerTransport: (request) =>
+        Effect.succeed(EnvironmentAuth.directOwnerTransport(request)),
+      resolveAuthenticatedInputTransport: (request) =>
+        Effect.succeed(EnvironmentAuth.authenticatedInputTransport(request)),
+      authenticateWebSocketUpgrade: () =>
+        Effect.succeed({
+          ...directSession,
+          scopes: [AuthOrchestrationReadScope, AuthOrchestrationOperateScope],
+        }),
+      canAttestInput: () => Effect.succeed(false),
+      getDescriptor: () =>
+        Effect.succeed({
+          policy: "loopback-browser",
+          bootstrapMethods: [],
+          sessionMethods: [],
+          sessionCookieName: "fixture",
+        }),
+    }),
+    unusedService(SessionStore.SessionStore, {
+      markConnected: () => Effect.void,
+      markDisconnected: () => Effect.void,
+      awaitInvalidation: () => Effect.never,
+    }),
+    unusedService(AnalyticsService.AnalyticsService, { recordOwners: () => Effect.void }),
+    Layer.succeed(ServerEnvironment.ServerEnvironment, {
+      getEnvironmentId: Effect.succeed(wsEnvironmentId),
+      getDescriptor: Effect.succeed({
+        environmentId: wsEnvironmentId,
+        label: "Fixture",
+        platform: { os: "linux", arch: "x64" } as const,
+        serverVersion: "0.0.0",
+        capabilities: { repositoryIdentity: false },
+      }),
+    }),
+    unusedService(ProviderRegistry.ProviderRegistry, { getProviders: Effect.succeed([]) }),
+    unusedService(ExternalLauncher.ExternalLauncher, {
+      resolveAvailableEditors: () => Effect.succeed([]),
+      resolveFileManagerRevealKind: () => Effect.undefined,
+    }),
+    unusedService(RemoteOpenTargets.RemoteOpenTargets, {
+      resolveTargets: () => Effect.succeed([]),
+    }),
+    unusedService(DirectEndpoints.DirectEndpoints, { resolve: () => Effect.succeed([]) }),
+    unusedService(ManagedProjectFolders.ManagedProjectFolders, {
+      scratchRoot: Effect.succeedNone,
+      namedProjectsRoot: "/fixture",
+    }),
+  );
+  const route = Ws.makeWsRoute((connection) =>
+    RpcServer.make(deskRpcs, Ws.WS_RPC_SERVER_OPTIONS).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          connection.middleware,
+          Ws.layerOrchestrationDispatchWsRpc({
+            currentSession: connection.session,
+            clientAnalyticsProps: connection.clientAnalyticsProps,
+            directOwnerTransport: connection.directOwnerTransport,
+          }),
+          Ws.layerServerConfigWsRpc({
+            currentSession: connection.session,
+            settingsClient: connection.settingsClient,
+            directOwnerTransport: connection.directOwnerTransport,
+          }),
+        ),
+      ),
+    ),
+  );
+  const context = yield* Layer.build(
+    HttpRouter.serve(route, { disableListenLog: true }).pipe(
+      Layer.provideMerge(
+        NodeHttpServer.layer(NodeHttp.createServer, { host: "127.0.0.1", port: 0 }),
+      ),
+      Layer.provide(services),
+      Layer.provide(Layer.fresh(layerRpcTestBase)),
+    ),
+  );
+  const server = Context.get(context, HttpServer.HttpServer);
+  const origin = HttpServer.formatAddress(server.address).replace(/^http/, "ws");
+  const socket = yield* Effect.acquireRelease(
+    Effect.sync(
+      () =>
+        new WebSocket(
+          `${origin}/ws?${ORCHESTRATION_PROTOCOL_QUERY_PARAM}=${ORCHESTRATION_PROTOCOL_VERSION}`,
+          { headers: { "user-agent": "Mozilla/5.0 Chrome/132.0", ...headers } },
+        ),
+    ),
+    (socket) => Effect.sync(() => socket.terminate()),
+  );
+  yield* Effect.promise(
+    () =>
+      new Promise<void>((resolve, reject) => {
+        socket.once("open", resolve);
+        socket.once("error", reject);
+        socket.once("unexpected-response", (_req, response) =>
+          reject(new Error(`Unexpected WebSocket status ${response.statusCode}`)),
+        );
+      }),
+  );
+  return socket;
+});
+
+it.live.each([
+  { name: "direct", headers: {}, allowed: true },
+  { name: "relay header", headers: { "x-t3-relay-route": "fixture" }, allowed: false },
+  { name: "Cloudflare header", headers: { "cf-ray": "fixture" }, allowed: false },
+  { name: "x-forwarded-for", headers: { "x-forwarded-for": "127.0.0.1" }, allowed: false },
+  { name: "forwarded", headers: { forwarded: "for=127.0.0.1" }, allowed: false },
+  { name: "via", headers: { via: "1.1 fixture" }, allowed: false },
+] as const)(
+  "applies $name transport to config and Desk dispatch on a real WebSocket",
+  ({ headers, allowed }) =>
+    Effect.gen(function* () {
+      const f = yield* seed();
+      const socket = yield* deskSocket(headers, f.sql);
+      const config = yield* socketRequest(socket, WS_METHODS.serverGetConfig, {});
+      const result = yield* socketRequest(socket, ORCHESTRATION_V2_WS_METHODS.dispatchCommand, {
+        ...f.answer,
+        deskBinding: { ...f.binding, expiresAt: DateTime.formatIso(f.binding.expiresAt) },
+      });
+      assert.include(config, `"canAnswer":${allowed}`, config);
+      assert.include(
+        result,
+        allowed ? '"sequence":' : "This session cannot answer PM questions from Desk",
+      );
+      assert.equal((yield* f.snapshot)?.status, allowed ? "resolved" : "pending");
+      assert.lengthOf(yield* f.outbox.listByCommandId(f.answer.commandId), allowed ? 1 : 0);
+      assert.include(config, '"answeringEnabled":true');
+    }).pipe(Effect.scoped, Effect.provide(layer())),
+);
+
+it.live("loads config with Desk unavailable when the SQL client fails", () =>
+  Effect.gen(function* () {
+    const f = yield* seed();
+    yield* f.sql`DROP TABLE g3_desk_generation_fence`;
+    const socket = yield* deskSocket({}, f.sql);
+    const config = yield* socketRequest(socket, WS_METHODS.serverGetConfig, {});
+    assert.include(config, '"environment":', config);
+    assert.include(config, '"deskThreadId":null');
+    assert.include(config, '"eligiblePmThreadIds":[]');
+    assert.include(config, '"canAnswer":false');
+  }).pipe(Effect.scoped, Effect.provide(layer())),
 );

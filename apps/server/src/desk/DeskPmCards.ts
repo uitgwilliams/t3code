@@ -6,12 +6,13 @@ import {
   type ServerSettings,
   type ThreadId,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
-import type { AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
+import { verifiedOwnerAuthKind, type AuthenticatedSession } from "../auth/EnvironmentAuth.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { AnsweringClient } from "../orchestration-v2/UserInputProvenance.ts";
 import { PEER_LINK_PAIRING_SUBJECT_PREFIX } from "../persistence/AuthPairingLinks.ts";
@@ -28,15 +29,9 @@ export const DeskPmAnswerOrigin = Context.Reference<
 >("t3/desk/DeskPmAnswerOrigin", { defaultValue: () => undefined });
 
 function canAnswerDeskPmCards(session: AuthenticatedSession | undefined): boolean {
-  const provenance = session?.provenance;
   return (
     session !== undefined &&
-    provenance?.agentOriginated === false &&
-    (provenance.authKind === "ownerUi" ||
-      (provenance.authKind === "pairedDevice" &&
-        provenance.rootAuthKind === "ownerUi" &&
-        (provenance.pairedBy?.authKind === "ownerUi" ||
-          provenance.pairedBy?.authKind === "pairedDevice"))) &&
+    verifiedOwnerAuthKind(session.provenance) !== undefined &&
     session.scopes.includes(AuthOrchestrationOperateScope) &&
     !session.subject.startsWith(PEER_LINK_PAIRING_SUBJECT_PREFIX) &&
     !session.subject.startsWith("guest:")
@@ -44,18 +39,25 @@ function canAnswerDeskPmCards(session: AuthenticatedSession | undefined): boolea
 }
 
 type DeskPmCardConfig = NonNullable<ServerConfig["deskPmQuestionCards"]>;
-const disabled: DeskPmCardConfig = {
-  enabled: false,
+type DeskPmCardSettings = Pick<
+  ServerSettings,
+  "deskPmQuestionCardsEnabled" | "deskPmQuestionAnsweringEnabled" | "deskProjectId"
+>;
+
+const noDeskPmCards = (settings: DeskPmCardSettings): DeskPmCardConfig => ({
+  enabled: settings.deskPmQuestionCardsEnabled,
+  answeringEnabled: settings.deskPmQuestionAnsweringEnabled,
   deskThreadId: null,
   eligiblePmThreadIds: [],
   canAnswer: false,
-};
+});
 
-export const readDeskPmCards = Effect.fn("DeskPmCards.read")(function* (
-  settings: Pick<ServerSettings, "deskPmQuestionCardsEnabled" | "deskProjectId">,
+const resolveDeskPmCards = Effect.fn("DeskPmCards.resolve")(function* (
+  settings: DeskPmCardSettings,
   session?: AuthenticatedSession,
 ) {
-  if (!settings.deskPmQuestionCardsEnabled) return disabled;
+  const unavailable = noDeskPmCards(settings);
+  if (!settings.deskPmQuestionCardsEnabled) return unavailable;
   const sql = yield* SqlClient.SqlClient;
   const rows = yield* sql<{ deskThreadId: ThreadId; pmThreadId: ThreadId | null }>`
     WITH live_roots AS (
@@ -80,14 +82,28 @@ export const readDeskPmCards = Effect.fn("DeskPmCards.read")(function* (
     ORDER BY pm.thread_id
   `;
   return {
-    enabled: true,
+    ...unavailable,
     deskThreadId: rows[0]?.deskThreadId ?? null,
     eligiblePmThreadIds: rows.flatMap(({ pmThreadId }) =>
       pmThreadId === null ? [] : [pmThreadId],
     ),
-    canAnswer: canAnswerDeskPmCards(session),
+    canAnswer:
+      rows.length > 0 && settings.deskPmQuestionAnsweringEnabled && canAnswerDeskPmCards(session),
   } satisfies DeskPmCardConfig;
 });
+
+export const readDeskPmCards = Effect.fn("DeskPmCards.read")(
+  (settings: DeskPmCardSettings, session?: AuthenticatedSession) =>
+    resolveDeskPmCards(settings, session).pipe(
+      NodeSqliteClient.readOnly,
+      Effect.catchTags({
+        SqlError: (error) =>
+          Effect.logWarning("Failed to load Desk PM question cards", {
+            reason: error.reason._tag,
+          }).pipe(Effect.as(noDeskPmCards(settings))),
+      }),
+    ),
+);
 
 export type DeskPmCardCommand = Extract<
   OrchestrationV2Command,
@@ -96,11 +112,12 @@ export type DeskPmCardCommand = Extract<
 
 export const checkDeskPmCard = Effect.fn("DeskPmCards.check")(function* (
   command: DeskPmCardCommand,
-  settings: Pick<ServerSettings, "deskPmQuestionCardsEnabled" | "deskProjectId">,
+  settings: DeskPmCardSettings,
 ) {
   const binding = command.deskBinding;
   if (binding === undefined) return "This submission has no Desk binding.";
-  if (!settings.deskPmQuestionCardsEnabled) return "Answering PM questions from Desk is disabled.";
+  if (!settings.deskPmQuestionCardsEnabled || !settings.deskPmQuestionAnsweringEnabled)
+    return "Answering PM questions from Desk is disabled.";
   const responder = yield* AnsweringClient;
   const session = yield* DeskPmCardSession;
   if (
@@ -108,12 +125,12 @@ export const checkDeskPmCard = Effect.fn("DeskPmCards.check")(function* (
     responder === undefined ||
     responder.sessionId !== session?.sessionId ||
     responder.authKind !== session.provenance?.authKind ||
-    responder.agentOriginated !== false ||
+    responder.agentOriginated !== session.provenance?.agentOriginated ||
     responder.linked !== undefined
   ) {
     return "This session cannot answer PM questions from Desk.";
   }
-  const desk = yield* readDeskPmCards(settings);
+  const desk = yield* resolveDeskPmCards(settings);
   if (desk.deskThreadId !== binding.deskThreadId) return "This Desk is no longer active.";
   if (!desk.eligiblePmThreadIds.includes(command.threadId))
     return "This thread is no longer an active project lead.";

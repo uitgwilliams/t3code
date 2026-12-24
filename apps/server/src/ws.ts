@@ -2504,7 +2504,7 @@ export const layerServerConfigWsRpc = (options: {
           deskPmQuestionCards: yield* readDeskPmCards(
             currentSettings,
             options.directOwnerTransport === undefined ? undefined : currentSession,
-          ).pipe(Effect.provideService(SqlClient.SqlClient, sql), Effect.orDie),
+          ).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
           environment:
             directFileAttachments && environment.capabilities.fileAttachments !== undefined
               ? {

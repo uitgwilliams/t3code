@@ -1138,6 +1138,7 @@ export const ServerConfig = Schema.Struct({
   deskPmQuestionCards: Schema.optionalKey(
     Schema.Struct({
       enabled: Schema.Boolean,
+      answeringEnabled: Schema.Boolean,
       deskThreadId: Schema.NullOr(ThreadId),
       eligiblePmThreadIds: Schema.Array(ThreadId),
       canAnswer: Schema.Boolean,
