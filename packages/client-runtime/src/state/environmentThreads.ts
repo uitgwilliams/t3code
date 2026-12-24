@@ -282,17 +282,38 @@ function onlyOpenStatsChanged(
   );
 }
 
-function cachedThreadState(value: EnvironmentThreadState): EnvironmentThreadState {
+/** `unconfirmed` marks a "live" status kept from an earlier subscription until this one catches up. */
+interface SyncedThreadState extends EnvironmentThreadState {
+  readonly unconfirmed?: true;
+}
+
+function confirmedThreadState(value: SyncedThreadState): SyncedThreadState {
+  const { unconfirmed: _, ...state } = value;
+  return state;
+}
+
+function cachedThreadState(value: SyncedThreadState): SyncedThreadState {
+  const keepsLive = value.status === "live" && Option.isSome(value.data);
   return {
-    ...value,
+    ...confirmedThreadState(value),
     data: Option.map(value.data, restoreCachedProjectionVisibility),
     status:
-      value.status === "deleted" || (value.status === "live" && Option.isSome(value.data))
-        ? value.status
-        : statusWithoutLiveData(value.data),
+      value.status === "deleted" || keepsLive ? value.status : statusWithoutLiveData(value.data),
     error: Option.none(),
     history: { ...value.history, loading: false, error: null },
+    ...(keepsLive ? { unconfirmed: true } : {}),
   };
+}
+
+function onlyConfirmationChanged(left: SyncedThreadState, right: SyncedThreadState): boolean {
+  return (
+    left.unconfirmed !== right.unconfirmed &&
+    left.data === right.data &&
+    left.status === right.status &&
+    left.error === right.error &&
+    left.history === right.history &&
+    left.sequence === right.sequence
+  );
 }
 
 function hasMissingPendingQuestionCard(projection: OrchestrationV2ThreadProjection): boolean {
@@ -372,7 +393,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
   const initialSequence =
     retained?.sequence ??
     Option.match(cached, { onNone: () => 0, onSome: (snapshot) => snapshot.snapshotSequence });
-  const initialState: EnvironmentThreadState = retained
+  const initialState: SyncedThreadState = retained
     ? cachedThreadState(retained.state)
     : {
         data: cachedThread,
@@ -971,7 +992,7 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
               history: current.history,
             },
             {
-              ...current,
+              ...(completeCatchUp ? confirmedThreadState(current) : current),
               status: liveAfterBatch ? ("live" as const) : ("synchronizing" as const),
               sequence: committedSequence,
             },
@@ -1060,9 +1081,9 @@ export const makeEnvironmentThreadState = Effect.fn("EnvironmentThreadState.make
       yield* SubscriptionRef.updateSome(state, (current) =>
         Option.isSome(current.data) &&
         current.status !== "deleted" &&
-        current.status !== "live" &&
+        (current.status !== "live" || current.unconfirmed === true) &&
         Option.isNone(current.error)
-          ? Option.some({ ...current, status: "live" as const })
+          ? Option.some({ ...confirmedThreadState(current), status: "live" as const })
           : Option.none(),
       );
       return;
@@ -1902,6 +1923,8 @@ export class EnvironmentThreads extends Context.Service<
   {
     /** The thread's state, then each change, for as long as the stream runs. */
     readonly changes: (ref: ScopedThreadRef) => Stream.Stream<EnvironmentThreadState>;
+    /** Like `changes`, but a warm return is "synchronizing" until this subscription catches up. */
+    readonly confirmedChanges: (ref: ScopedThreadRef) => Stream.Stream<EnvironmentThreadState>;
     /**
      * Loads the open thread's earlier history, or with `workAnchorId` that fold's deferred work
      * pages; through `throughEntryId`, loads until that entry. `detach` takes a far-back target's
@@ -1981,7 +2004,7 @@ const make = Effect.gen(function* () {
           activeStateKeys.delete(key);
         }),
       );
-      const state = yield* SubscriptionRef.make(
+      const state = yield* SubscriptionRef.make<SyncedThreadState>(
         resume.snapshot === undefined
           ? EMPTY_ENVIRONMENT_THREAD_STATE
           : cachedThreadState(resume.snapshot.state),
@@ -2009,9 +2032,19 @@ const make = Effect.gen(function* () {
     // A thread's subscription and its large projection go when its last reader leaves.
     idleTimeToLive: 0,
   });
+  const syncedChanges = (ref: ScopedThreadRef) =>
+    Stream.unwrap(Effect.map(RcMap.get(states, threadKey(ref)), SubscriptionRef.changes));
   return EnvironmentThreads.of({
-    changes: (ref) =>
-      Stream.unwrap(Effect.map(RcMap.get(states, threadKey(ref)), SubscriptionRef.changes)),
+    // Confirming a warm state alters nothing these readers see, so they do not re-render for it.
+    changes: (ref) => syncedChanges(ref).pipe(Stream.changesWith(onlyConfirmationChanged)),
+    confirmedChanges: (ref) =>
+      syncedChanges(ref).pipe(
+        Stream.map((state) =>
+          state.unconfirmed === true && state.status === "live"
+            ? { ...state, status: "synchronizing" as const }
+            : state,
+        ),
+      ),
     loadEarlier: Effect.fn("EnvironmentThreads.loadEarlier")(function* (ref, options) {
       if (Option.isNone(historyController)) return { _tag: "noop" } as const;
       return yield* historyController.value.loadEarlier(
