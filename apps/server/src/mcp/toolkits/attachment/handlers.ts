@@ -40,9 +40,14 @@ const attachmentSendIds = Effect.fn("mcp.attachmentSendIds")(function* (
     operation: "thread-send-attachments",
   });
   // A key identifies one command. Hash the request into its message id before claims replace the upload ids.
+  const mode = input.mode ?? "auto";
   const crypto = yield* Digest.Digest;
   const bytes = new TextEncoder().encode(
-    stableStringify([commandId, threadId, input.message ?? "", input.attachments]),
+    stableStringify(
+      mode === "auto"
+        ? [commandId, threadId, input.message ?? "", input.attachments]
+        : [commandId, threadId, input.message ?? "", input.attachments, mode],
+    ),
   );
   const digest = yield* crypto.digest(Digest.sha256, bytes).pipe(Effect.mapError(unavailable));
   return { commandId, messageId: MessageId.make(`message:mcp:attachments:${Hex.encode(digest)}`) };
@@ -149,7 +154,7 @@ export const layer = McpToolAccess.toLayer(
               ...(caller === undefined ? {} : { senderThreadId: caller.id }),
               text: input.message ?? "",
               attachments,
-              mode: "auto",
+              mode: input.mode ?? "auto",
               createdBy: "agent",
               creationSource: "mcp",
             }).pipe(
