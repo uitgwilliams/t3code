@@ -14,6 +14,7 @@ import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 import { useMonitorUptime } from "./machineDetail.logic";
+import { MonitorCiOverviewCard } from "./MonitorCiOverviewCard";
 import { MonitorCiTab } from "./MonitorCiTab";
 import { MonitorMachineDetail } from "./MonitorMachineDetail";
 import { monitorStatus, resolveMonitorTab } from "./monitors.logic";
@@ -183,24 +184,34 @@ function MonitorReadings({
               header={<MachineHeading machine={machine} connected={connected} />}
               stale={monitorStatus(machine, connected) !== "live"}
             />
-          ) : machines.length ? (
-            <div className="grid gap-3 @[820px]:grid-cols-2">
-              {machines.map((machine) => (
-                <MachineCard key={machine.id} machine={machine} connected={connected} />
-              ))}
-            </div>
-          ) : !connected || feed._tag === "Failure" ? (
-            <p className="text-sm text-muted-foreground">
-              {connected ? gt`Monitor readings are unavailable.` : gt`Server disconnected`}
-            </p>
-          ) : feed._tag === "Initial" ? (
-            <div aria-label={gt`Starting`} aria-busy="true">
-              <ReadingSkeleton />
-            </div>
           ) : (
-            <p className="text-sm text-muted-foreground">
-              <T>No machines reported.</T>
-            </p>
+            <div className="grid gap-3">
+              <MonitorCiOverviewCard
+                ci={snapshot?.ci ?? null}
+                connected={connected}
+                failed={feed._tag === "Failure"}
+                onOpen={() => onTab("ci")}
+              />
+              {machines.length ? (
+                <div className="grid gap-3 @[820px]:grid-cols-2">
+                  {machines.map((machine) => (
+                    <MachineCard key={machine.id} machine={machine} connected={connected} />
+                  ))}
+                </div>
+              ) : !connected || feed._tag === "Failure" ? (
+                <p className="text-sm text-muted-foreground">
+                  {connected ? gt`Monitor readings are unavailable.` : gt`Server disconnected`}
+                </p>
+              ) : feed._tag === "Initial" ? (
+                <div aria-label={gt`Starting`} aria-busy="true">
+                  <ReadingSkeleton />
+                </div>
+              ) : (
+                <p className="text-sm text-muted-foreground">
+                  <T>No machines reported.</T>
+                </p>
+              )}
+            </div>
           )}
         </div>
       </div>

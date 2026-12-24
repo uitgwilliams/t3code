@@ -39,11 +39,6 @@ export const CiFreeSlots = memo(function CiFreeSlots({
   const gt = useGT();
   const slots = summarizeCiSlots(pools, live);
   const free = slots ? slots.ready + slots.held + slots.unreported : null;
-  const breakdown =
-    slots &&
-    (slots.atLeast
-      ? gt`${{ ready: slots.ready }} ready, at least ${{ held: slots.held }} not taking jobs, ${{ unreported: slots.unreported }} reason not reported`
-      : gt`${{ ready: slots.ready }} ready, ${{ held: slots.held }} not taking jobs, ${{ unreported: slots.unreported }} reason not reported`);
   return (
     <>
       <div className="mt-1 text-xl font-semibold tabular-nums">
@@ -55,15 +50,32 @@ export const CiFreeSlots = memo(function CiFreeSlots({
           free
         )}
       </div>
-      {slots && <div className={cn("text-2xs tabular-nums", DIM)}>{breakdown}</div>}
-      {slots && slots.uncounted > 0 && (
+      {slots && <CiSlotBreakdown slots={slots} />}
+    </>
+  );
+});
+
+export function CiSlotBreakdown({
+  slots,
+}: {
+  slots: NonNullable<ReturnType<typeof summarizeCiSlots>>;
+}) {
+  const gt = useGT();
+  return (
+    <>
+      <div className={cn("text-2xs tabular-nums", DIM)}>
+        {slots.atLeast
+          ? gt`${{ ready: slots.ready }} ready, at least ${{ held: slots.held }} not taking jobs, ${{ unreported: slots.unreported }} reason not reported`
+          : gt`${{ ready: slots.ready }} ready, ${{ held: slots.held }} not taking jobs, ${{ unreported: slots.unreported }} reason not reported`}
+      </div>
+      {slots.uncounted > 0 && (
         <div className={cn("text-2xs tabular-nums", DIM)}>
           {gt`${plural({ count: slots.uncounted }, { one: part`${{ count: slots.uncounted }} machine not counted`, other: part`${{ count: slots.uncounted }} machines not counted` })}`}
         </div>
       )}
     </>
   );
-});
+}
 
 export const MonitorCiRunners = memo(function MonitorCiRunners({
   snapshot,

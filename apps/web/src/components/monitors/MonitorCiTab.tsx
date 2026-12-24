@@ -31,6 +31,7 @@ import {
   type CiConclusionKind,
 } from "./ciTab.logic";
 import { MonitorCiChart } from "./MonitorCiChart";
+import { CiControllers, CiOverflow, CiVmMemory } from "./MonitorCiDetails";
 import { CiFreeSlots, MonitorCiRunners } from "./MonitorCiRunners";
 
 const CARD = "min-w-0 rounded-xl border bg-card p-3";
@@ -40,14 +41,14 @@ const ROW =
   "grid grid-cols-[minmax(0,1fr)_auto] gap-x-3 gap-y-1 border-t py-2 text-xs first:border-t-0 @[640px]:items-center";
 const JOB_COLS = "@[640px]:grid-cols-[minmax(0,1.4fr)_minmax(0,1fr)_minmax(0,0.7fr)_5.5rem_7rem]";
 const REC_COLS = "@[640px]:grid-cols-[6.5rem_minmax(0,1.3fr)_minmax(0,1fr)_5.5rem_5.5rem]";
-const TONE = {
+export const CI_TONE = {
   success: ["●", "bg-card"],
   outline: ["○", "bg-card"],
   secondary: ["○", "bg-card"],
   warning: ["◐", "border-warning/30 bg-warning-surface"],
   error: ["✕", "border-error/30 bg-error-surface"],
 } as const;
-const STATUS = {
+export const CI_STATUS = {
   ok: ["success", msg("Live"), null],
   loading: ["outline", msg("Loading"), msg("Waiting for the first CI snapshot.")],
   disconnected: ["secondary", msg("Server disconnected"), null],
@@ -97,8 +98,8 @@ export function MonitorCiTab({
   const age = view.ageSec === null ? null : fmtDur(view.ageSec);
   const ahead = view.aheadSec === null ? null : fmtDur(view.aheadSec);
   const na = gt`Not available`;
-  const [variant, badgeMsg, fallback] = STATUS[view.kind];
-  const [glyph, box] = TONE[variant];
+  const [variant, badgeMsg, fallback] = CI_STATUS[view.kind];
+  const [glyph, box] = CI_TONE[variant];
   const isStale = view.kind === "stale";
   let staticDetail: string | null = fallback ? m(fallback) : null;
   let tickingDetail: string | null = view.kind === "ok" && age ? gt`Updated ${{ age }} ago` : null;
@@ -369,8 +370,11 @@ export function MonitorCiTab({
               </div>
             ))}
           </section>
-          <div className="min-w-0 @[900px]:col-start-2 @[900px]:row-span-3 @[900px]:row-start-1">
+          <div className="grid min-w-0 gap-3 @[900px]:col-start-2 @[900px]:row-span-3 @[900px]:row-start-1">
             <MonitorCiRunners snapshot={snapshot} live={view.live} />
+            <CiOverflow pools={snapshot.pools} />
+            <CiVmMemory />
+            <CiControllers pools={snapshot.pools} asOfMs={view.live ? null : view.clockMs} />
           </div>
           <section className={CARD}>
             {cardHead(

@@ -1429,7 +1429,7 @@ describe("Monitors CI tab", () => {
       });
       await expect.element(runners()).toBeVisible();
       for (const name of [...names, unit]) {
-        const element = page.getByText(name, { exact: true }).element() as HTMLElement;
+        const element = runners().getByText(name, { exact: true }).element() as HTMLElement;
         expect(element.scrollWidth, name).toBeLessThanOrEqual(element.clientWidth);
       }
       expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(viewport[0]);
@@ -1441,7 +1441,10 @@ describe("Monitors CI tab", () => {
     const reading = (updatedAtMs: number) => {
       const ci = runnersCi((row) => ({ items: [{ ...row }], total: 1 }));
       const reads = vi.fn(() => 6);
-      Object.defineProperty(ci.snapshot!.pools!.bair!.items[0]!, "slots", { get: reads });
+      // One field each for the runner, overflow and controller sections.
+      for (const field of ["slots", "overflowActiveJobs", "lastSuccessfulPollAtMs"]) {
+        Object.defineProperty(ci.snapshot!.pools!.bair!.items[0]!, field, { get: reads });
+      }
       return { ci: { ...ci, snapshot: { ...ci.snapshot!, updatedAtMs } }, reads };
     };
     let now = CI_NOW;
@@ -1475,6 +1478,193 @@ describe("Monitors CI tab", () => {
     }
     expect(document.activeElement).toBe(link.element());
   });
+
+  const overview = { path: "/monitors?tab=overview", tab: "overview" } as const;
+  const healthCard = () => page.getByRole("region", { name: "CI health" });
+  const controller = (host: string) =>
+    document.querySelector(`[data-controller="${host}"]`)!.textContent;
+
+  function detailsCi(
+    state: MonitorsCiState["state"] = "ok",
+    names: readonly string[] = ["host-a", "host-b", "host-c", "constructor"],
+  ): MonitorsCiState {
+    const base = runnersCi((row) => {
+      const configured = (value: number) => ({ value, source: "installed_config" as const });
+      const overrides: Partial<typeof row>[] = [
+        {
+          state: "active",
+          measuredAtMs: CI_NOW - 40_000,
+          lastSuccessfulPollAtMs: CI_NOW - 90_000,
+          overflowMode: "auto",
+          overflowActiveJobs: 0,
+          effectiveLimits: {
+            ...row.effectiveLimits,
+            overflowAfterSec: configured(300),
+            overflowMaxParallel: { value: 2, source: "limits" },
+          },
+          g3OverflowReason: "overflow_image_mismatch",
+        },
+        {
+          state: "__proto__",
+          measuredAtMs: CI_NOW + 60_000,
+          g3OverflowReason: "toString",
+        },
+        { state: null, g3OverflowConfigured: false },
+        {},
+      ];
+      return {
+        items: names.map((host, index) => ({ ...row, ...overrides[index], host, unit: host })),
+        total: names.length,
+      };
+    });
+    return { ...base, state, staleCause: state === "stale" ? "age" : null };
+  }
+
+  it("leads the Overview CI card with ready slots and opens the CI tab by keyboard", async () => {
+    await using _app = await setupCi(runnersEvents(), overview);
+    await expect.element(healthCard()).toBeVisible();
+    const text = healthCard().element().textContent!;
+    expect(text).toContain("Slots ready2");
+    expect(text).toContain("2 ready, at least 1 not taking jobs, 100002 reason not reported");
+    expect(text).toContain("Waiting2");
+    expect(text).toContain("Live");
+    expect(text).toContain("Updated 8s ago");
+    expect(text.indexOf("Slots ready")).toBeLessThan(text.indexOf("Waiting"));
+    expect(text.indexOf("Waiting")).toBeLessThan(text.indexOf("Live"));
+    const open = page.getByRole("button", { name: "Open CI" });
+    open.element().focus();
+    await userEvent.keyboard("{Enter}");
+    expect(useMonitorsUiStore.getState().tab).toBe("ci");
+    await expect.element(runners()).toBeVisible();
+  });
+
+  it("marks old figures on the Overview card and counts no slot as ready", async () => {
+    await using _app = await setupCi(runnersEvents("stale"), overview);
+    await expect.element(healthCard()).toBeVisible();
+    const text = healthCard().element().textContent!;
+    expect(text).toContain("Slots ready0");
+    expect(text).toContain("Stale");
+    expect(text).toContain("Showing last snapshot from 8s ago.");
+    expect(text).toContain("Last known figures. No slot is counted as ready.");
+  });
+
+  it("shows Not available, not zero, for unreported figures and no figures without a snapshot", async () => {
+    const empty = runnersCi(() => null);
+    const nulls: MonitorsCiState = {
+      ...empty,
+      snapshot: { ...empty.snapshot!, pools: null, jobs: null },
+    };
+    {
+      await using _app = await setupCi([{ type: "ci", ci: nulls }], overview);
+      await expect.element(healthCard()).toBeVisible();
+      const text = healthCard().element().textContent!;
+      expect(text).toContain("Slots readyNot available");
+      expect(text).toContain("WaitingNot available");
+    }
+    const unconfigured: MonitorsCiState = {
+      state: "unconfigured",
+      staleCause: null,
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: null,
+      lastGoodAtMs: null,
+    };
+    await using _app = await setupCi([{ type: "ci", ci: unconfigured }], overview);
+    await expect
+      .element(healthCard().getByText("CI monitoring is not set up on this server."))
+      .toBeVisible();
+    const text = healthCard().element().textContent!;
+    expect(text).not.toContain("Slots ready");
+    expect(text).not.toContain("Waiting");
+  });
+
+  it("recounts the Overview card only when the CI reading changes", async () => {
+    const { MonitorCiOverviewCard } = await import("../monitors/MonitorCiOverviewCard");
+    const ci = runnersCi((row) => ({ items: [{ ...row }], total: 1 }));
+    const reads = vi.fn(() => 6);
+    Object.defineProperty(ci.snapshot!.pools!.bair!.items[0]!, "slots", { get: reads });
+    let now = CI_NOW;
+    using _clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const card = () => <MonitorCiOverviewCard ci={ci} connected failed={false} onOpen={() => {}} />;
+    await using screen = await render(card());
+    await expect.element(healthCard()).toBeVisible();
+    expect(reads).toHaveBeenCalled();
+    reads.mockClear();
+    await screen.rerender(card());
+    now += 1_000;
+    await expect.element(page.getByText("Updated 9s ago")).toBeVisible();
+    expect(reads).not.toHaveBeenCalled();
+  });
+
+  it("reports overflow, VM memory and controllers as given", async () => {
+    await using _app = await setupCi([{ type: "ci", ci: detailsCi() }]);
+    const overflow = page.getByRole("region", { name: "Overflow" });
+    await expect.element(overflow).toBeVisible();
+    const text = overflow.element().textContent!;
+    for (const words of [
+      "Modeauto",
+      "Starts after a wait of5m 00s (configured)",
+      "Overflow job limit2Overflow",
+      "Overflow jobs running0",
+      "Separately switched repositoryThe overflow image does not match.",
+      "Separately switched repositorytoString",
+      "Separately switched repositorySwitched off",
+      "ModeNot reported",
+    ]) {
+      expect(text).toContain(words);
+    }
+    // A machine with no overflow value has no overflow row.
+    expect(overflow.getByRole("heading", { name: "constructor" }).query()).toBeNull();
+    expect(page.getByRole("region", { name: "VM memory" }).element().textContent).toBe(
+      "VM memoryNot available",
+    );
+    expect(controller("host-a")).toBe("host-aactiveLast successful poll1m 30s agoMeasured40s ago");
+    expect(controller("host-b")).toBe(
+      "host-b__proto__Last successful pollNot reportedMeasuredTime is ahead of the clock",
+    );
+    expect(controller("host-c")).toBe(
+      "host-cNot reportedLast successful pollNot reportedMeasuredNot reported",
+    );
+  });
+
+  it("freezes controller ages at the snapshot when the feed is stale", async () => {
+    let now = CI_NOW + 3_600_000;
+    await using _app = await setupCi([{ type: "ci", ci: detailsCi("stale") }]);
+    using _clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    await expect.element(page.getByText("Ages are as of the last snapshot.")).toBeVisible();
+    expect(controller("host-a")).toContain("Last successful poll1m 22s ago");
+    expect(controller("host-a")).toContain("Measured32s ago");
+  });
+
+  it.each([
+    ["expanded", "dark", [1480, 900]],
+    ["expanded", "light", [1480, 900]],
+    ["docked", "dark", [1480, 900]],
+    ["docked", "dark", [390, 844]],
+    ["docked", "light", [390, 844]],
+  ] as const)(
+    "wraps long names in the card and CI details when %s, %s, %j",
+    async (mode, theme, viewport) => {
+      const prefix = "ci-regional-runner-with-a-long-shared-prefix-";
+      const names = [`${prefix}east`, `${prefix}west`];
+      const events: readonly MonitorsFeedEvent[] = [
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci: detailsCi("ok", names) },
+      ];
+      const shared = { ...(mode === "docked" ? { path: threadPath, mode } : {}), theme, viewport };
+      await using _app = await setupCi(events, shared);
+      for (const region of ["Overflow", "Controllers"]) {
+        const locator = page.getByRole("region", { name: region });
+        await expect.element(locator).toBeVisible();
+        for (const name of names) {
+          const heading = locator.getByRole("heading", { name }).element() as HTMLElement;
+          expect(heading.scrollWidth, name).toBeLessThanOrEqual(heading.clientWidth);
+        }
+        expect(locator.element().getBoundingClientRect().right).toBeLessThanOrEqual(viewport[0]);
+      }
+      expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(viewport[0]);
+    },
+  );
 
   it("F-5: translates CI durations through the active locale catalog", async () => {
     const ci: MonitorsCiState = {

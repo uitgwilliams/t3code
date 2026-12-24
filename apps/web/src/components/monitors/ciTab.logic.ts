@@ -314,3 +314,30 @@ export function summarizeCiSlots(
   const capped = bair.total > bair.items.length;
   return known === 0 && sum.uncounted > 0 ? null : { ...sum, capped, atLeast };
 }
+
+const OVERFLOW_REASONS = new Map([
+  ["ready", msg("Ready to take overflow jobs.")],
+  ["overflow_disabled", msg("Overflow is turned off.")],
+  ["overflow_base_unready", HOLD_SENTENCES.get("overflow_base_unready")!],
+  ["overflow_image_unknown", msg("The overflow image could not be checked.")],
+  ["overflow_image_mismatch", msg("The overflow image does not match.")],
+]);
+export const ciOverflowReason = (code: string) => OVERFLOW_REASONS.get(code) ?? null;
+
+export const ciReportsOverflow = (row: MonitorsCiBairHost) =>
+  [
+    row.overflowMode,
+    row.overflowActiveJobs,
+    row.effectiveLimits.overflowAfterSec,
+    row.effectiveLimits.overflowMaxParallel,
+    row.g3OverflowConfigured,
+    row.g3OverflowEligible,
+    row.g3OverflowReason,
+  ].some((value) => value !== null);
+
+/** Compares whole seconds, the clock's own precision. */
+export function ciAge(atMs: number | null, clockMs: number) {
+  if (atMs === null) return { kind: "missing" } as const;
+  if (Math.floor(atMs / 1000) > Math.floor(clockMs / 1000)) return { kind: "ahead" } as const;
+  return { kind: "age", sec: ciElapsedSec(atMs, clockMs)! } as const;
+}
