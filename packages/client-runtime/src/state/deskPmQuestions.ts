@@ -34,7 +34,8 @@ export interface DeskPmQuestion {
 /** Something only the PM thread can show. It carries no content. */
 export interface DeskPmRequestLink {
   readonly threadId: ThreadId;
-  readonly kind: "secret" | "approval" | "other";
+  /** "question" is a pending question whose text is not in the snapshot. */
+  readonly kind: "secret" | "approval" | "question" | "other";
 }
 
 /** A PM whose open requests are not known right now. */
@@ -48,9 +49,11 @@ export interface DeskPmQuestions {
   readonly questions: ReadonlyArray<DeskPmQuestion>;
   readonly links: ReadonlyArray<DeskPmRequestLink>;
   readonly unknown: ReadonlyArray<DeskPmUnknown>;
+  /** Thread titles of the PMs listed above, where the shell has one. */
+  readonly names: Readonly<Record<string, string>>;
 }
 
-const EMPTY: DeskPmQuestions = Object.freeze({ questions: [], links: [], unknown: [] });
+const EMPTY: DeskPmQuestions = Object.freeze({ questions: [], links: [], unknown: [], names: {} });
 const EMPTY_ATOM = Atom.make(EMPTY);
 
 const FINISHED_RUN_STATUSES: ReadonlySet<string> = new Set([
@@ -86,7 +89,6 @@ function waitingCardKinds(projection: OrchestrationV2ThreadProjection) {
 function readPmRequests(shell: EnvironmentThreadShell, state: EnvironmentThreadState) {
   const questions: Array<DeskPmQuestion> = [];
   const kinds = new Set<DeskPmRequestLink["kind"]>();
-  let cardMissing = false;
   const projection = Option.getOrNull(state.data);
   if (projection !== null) {
     for (const request of projection.runtimeRequests) {
@@ -106,7 +108,8 @@ function readPmRequests(shell: EnvironmentThreadShell, state: EnvironmentThreadS
           candidate.type === "user_input_request" && candidate.requestId === request.id,
       );
       if (item === undefined) {
-        cardMissing = true;
+        // A bounded snapshot can leave the text out, and waiting will not bring it.
+        kinds.add("question");
         continue;
       }
       if (runStopRequested(projection, item.runId)) continue;
@@ -132,7 +135,7 @@ function readPmRequests(shell: EnvironmentThreadShell, state: EnvironmentThreadS
     ? "failed"
     : state.status === "cached"
       ? "disconnected"
-      : state.status !== "live" || cardMissing
+      : state.status !== "live"
         ? "loading"
         : null;
   return { questions, kinds, reason };
@@ -174,10 +177,12 @@ export function createDeskPmQuestionsAtom(input: {
       const questions: Array<DeskPmQuestion> = [];
       const links: Array<DeskPmRequestLink> = [];
       const unknown: Array<DeskPmUnknown> = [];
+      const names: Record<string, string> = {};
       for (const threadId of desk.eligiblePmThreadIds) {
         const ref = { environmentId, threadId };
         const shell = get(input.threadShellAtom(ref));
         let reason = shellReason;
+        if (shell !== null) names[threadId] = shell.title;
         if (
           shell !== null &&
           shell.archivedAt === null &&
@@ -199,7 +204,11 @@ export function createDeskPmQuestionsAtom(input: {
           DateTime.toEpochMillis(left.createdAt) - DateTime.toEpochMillis(right.createdAt) ||
           left.requestId.localeCompare(right.requestId),
       );
-      const next = { questions, links, unknown };
+      const listed = new Set([...questions, ...links, ...unknown].map((entry) => entry.threadId));
+      for (const threadId of Object.keys(names)) {
+        if (!listed.has(threadId as ThreadId)) delete names[threadId];
+      }
+      const next = { questions, links, unknown, names };
       if (!sameData(previous, next)) previous = next;
       return previous;
     }).pipe(Atom.setIdleTTL(0), Atom.withLabel(`desk-pm-questions:${key}`));

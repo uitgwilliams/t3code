@@ -6,6 +6,7 @@ import {
 } from "@t3tools/client-runtime/state/connections";
 import { arrayElementsEqual } from "@t3tools/client-runtime/state/entities";
 import {
+  createDeskPmQuestionsAtom,
   createEnvironmentThreadDetailAtoms,
   createEnvironmentThreadShellAtoms,
   createEnvironmentThreadStateAtoms,
@@ -92,6 +93,12 @@ export const environmentThreadShells = createEnvironmentThreadShellAtoms({
 export const childThreadApprovalsAtom = createChildThreadApprovalsAtom({
   childThreadInputsAtom: environmentThreadShells.childThreadInputsAtom,
   pendingRequestsAtom: environmentThreadDetails.pendingRequestsAtom,
+});
+export const deskPmQuestionsAtom = createDeskPmQuestionsAtom({
+  serverConfigAtom: serverEnvironment.configValueAtom,
+  shellStateAtom: environmentShell.stateValueAtom,
+  threadShellAtom: environmentThreadShells.threadShellAtom,
+  threadStateAtom: environmentThreadDetails.stateAtom,
 });
 
 const EMPTY_THREAD_STATE_ATOM = Atom.make(AsyncResult.success(EMPTY_ENVIRONMENT_THREAD_STATE)).pipe(

@@ -208,7 +208,7 @@ it("R-2 reads nothing unless the config names the viewed thread as Desk", () => 
   ]) {
     const app = setup();
     app.registry.set(app.configAtom, value);
-    expect(app.watch().read()).toEqual({ questions: [], links: [], unknown: [] });
+    expect(app.watch().read()).toEqual({ questions: [], links: [], unknown: [], names: {} });
     expect([...app.shellReads, ...app.subscribed]).toEqual([]);
   }
   const app = setup();
@@ -354,9 +354,11 @@ it("R-7 orders by time then id, and keeps its value through unrelated PM updates
   const before = view.read();
   expect(before.questions.map((entry) => entry.requestId)).toEqual(["b", "c", "a"]);
   app.registry.set(app.states(first), state({ ...two, updatedAt: at("2026-06-22T00:00:00Z") }));
-  app.registry.set(app.shells(first), shellFor(first, { title: "Renamed" }));
+  app.registry.set(app.shells(first), shellFor(first, { updatedAt: at("2026-06-22T00:00:00Z") }));
   app.registry.set(app.shellStateAtom, { ...EMPTY_SHELL_STATE, status: "live" });
   expect(view.read()).toBe(before);
+  app.registry.set(app.shells(first), shellFor(first, { title: "Renamed" }));
+  expect(view.read().names[first]).toBe("Renamed");
 });
 
 it("R-8 tells unknown apart from none, one PM at a time", () => {
@@ -368,7 +370,6 @@ it("R-8 tells unknown apart from none, one PM at a time", () => {
   for (const [value, reason] of [
     [state(null), "loading"],
     [state(asking("x"), { status: "synchronizing" }), "loading"],
-    [state(projection({ runtimeRequests: [request("x")] })), "loading"],
     [state(asking("x"), { status: "cached" }), "disconnected"],
   ] as const) {
     app.registry.set(app.states(first), value);
@@ -387,4 +388,12 @@ it("R-8 tells unknown apart from none, one PM at a time", () => {
       { threadId: second, reason },
     ]);
   }
+});
+
+it("V-8 turns a pending question whose text is missing into a link, not endless loading", () => {
+  const app = setup();
+  app.registry.set(app.states(first), state(projection({ runtimeRequests: [request("x")] })));
+  const view = app.watch();
+  expect(view.read().links).toEqual([{ threadId: first, kind: "question" }]);
+  expect(view.read().unknown).toEqual([]);
 });
