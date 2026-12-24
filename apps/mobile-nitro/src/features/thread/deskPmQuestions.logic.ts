@@ -141,34 +141,10 @@ export function deskPmScreenModel(data: DeskPmQuestions, fallbackName: string) {
   return { notices, cards, empty: notices.length === 0 && cards.length === 0 };
 }
 
-export interface DeskPmHeldScreen {
-  readonly data: DeskPmQuestions | undefined;
-  /** Covered, or back and still reading the PMs again. */
-  readonly returning: boolean;
-}
-
 /**
- * A covered screen lets the PMs go and reads them afresh on the way back. What it last showed
- * stands in until then: an emptied page would lose its place. While someone reads, the page
- * follows every read.
+ * What the screen may draw: the current read, and only while focused. Nothing from the PMs is kept
+ * from one read to the next, so what closed or could not be confirmed is never drawn again.
  */
-export function holdDeskPmScreen(
-  held: DeskPmHeldScreen,
-  read: DeskPmQuestions,
-  focused: boolean,
-): DeskPmHeldScreen {
-  if (!focused) {
-    return held.data === undefined || held.returning ? held : { ...held, returning: true };
-  }
-  const shown = held.data;
-  const rereading =
-    held.returning &&
-    shown !== undefined &&
-    read.unknown.some(
-      (pm) =>
-        pm.reason !== "failed" &&
-        [...shown.questions, ...shown.links].some((entry) => entry.threadId === pm.threadId),
-    );
-  if (rereading || (shown === read && !held.returning)) return held;
-  return { data: read, returning: false };
+export function deskPmScreenData(read: DeskPmQuestions, unconfirmed: boolean, focused: boolean) {
+  return focused ? currentDeskPmQuestions(read, unconfirmed) : undefined;
 }

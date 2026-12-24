@@ -19,8 +19,8 @@ import {
   currentDeskPmQuestions,
   deskPmOpenParams,
   deskPmRow,
+  deskPmScreenData,
   deskPmScreenModel,
-  holdDeskPmScreen,
 } from "./deskPmQuestions.logic.ts";
 
 const environmentId = EnvironmentId.make("local");
@@ -407,73 +407,68 @@ describe("Desk PM questions on the phone", () => {
     },
   );
 
-  /** The screen as it holds its page from one read to the next. */
+  /** What the screen draws from one read to the next. */
   function screen() {
     const app = phone({ pms: [first, second] });
-    let held: Parameters<typeof holdDeskPmScreen>[0] = { data: undefined, returning: false };
-    const see = (focused = true) => {
-      held = holdDeskPmScreen(held, app.read(focused ? desk : null), focused);
-      return held;
-    };
-    const listed = () => held.data?.questions.map((question) => question.threadId);
+    const see = ({ focused = true, unconfirmed = false } = {}) =>
+      deskPmScreenData(app.read(focused ? desk : null), unconfirmed, focused);
+    const listed = () => see()!.questions.map((question) => question.threadId);
     return { app, see, listed };
   }
 
-  it("holds nothing before it has read anything", () => {
-    expect(screen().see(false).data).toBeUndefined();
+  it("yields no PM content while covered", () => {
+    const { see } = screen();
+    expect(see()!.questions).toHaveLength(2);
+    expect(see({ focused: false })).toBeUndefined();
   });
 
-  it("keeps its page while covered and while the PMs are read again", () => {
-    const { app, see, listed } = screen();
+  it("drops a question closed while covered, though another PM is still loading", () => {
+    const { app, see } = screen();
     see();
-    see(false);
-    expect(listed()).toEqual([first, second]);
-    app.pm(first, "loading");
-    app.pm(second, "disconnected");
-    see();
-    expect(listed()).toEqual([first, second]);
-    app.pm(first, "live");
-    see();
-    expect(listed()).toEqual([first, second]);
-    app.pm(second, "live");
-    expect(see().returning).toBe(false);
-    expect(listed()).toEqual([first, second]);
-  });
-
-  it("shows what was answered while covered", () => {
-    const { app, see, listed } = screen();
-    see();
-    see(false);
+    see({ focused: false });
     app.pm(first, "answered");
-    see();
-    expect(listed()).toEqual([second]);
+    app.pm(second, "loading");
+    const shown = see()!;
+    expect(shown.questions).toEqual([]);
+    expect(shown.links).toEqual([]);
+    expect(shown.unknown).toEqual([{ threadId: second, reason: "loading" }]);
   });
 
-  it.each(["loading", "disconnected", "failed"] as const)(
-    "shows a PM that turns %s while someone reads",
+  it("draws no question text over a connection unconfirmed on return", () => {
+    const { see } = screen();
+    see();
+    see({ focused: false });
+    const shown = see({ unconfirmed: true })!;
+    expect(shown.questions).toEqual([]);
+    expect(shown.unknown.map((pm) => pm.reason)).toEqual(["disconnected", "disconnected"]);
+  });
+
+  it("says loading, not that nothing is open, until a returned screen's PMs are read", () => {
+    const { app, see } = screen();
+    see();
+    see({ focused: false });
+    app.pm(first, "loading");
+    app.pm(second, "loading");
+    const model = deskPmScreenModel(see()!, "PM");
+    expect(model.empty).toBe(false);
+    expect(model.notices.map((notice) => notice.kind)).toEqual(["loading", "loading"]);
+    expect(model.cards).toEqual([]);
+  });
+
+  it("shows a still open question again after a return", () => {
+    const { see, listed } = screen();
+    see();
+    see({ focused: false });
+    expect(listed()).toEqual([first, second]);
+  });
+
+  it.each(["answered", "loading", "disconnected", "failed"] as const)(
+    "follows a PM that turns %s while someone reads",
     (state) => {
       const { app, see, listed } = screen();
       see();
       app.pm(first, state);
-      see();
       expect(listed()).toEqual([second]);
     },
   );
-
-  it("does not wait for a PM that failed", () => {
-    const { app, see, listed } = screen();
-    see();
-    see(false);
-    app.pm(first, "failed");
-    see();
-    expect(listed()).toEqual([second]);
-  });
-
-  it("returns the same held value while nothing changes", () => {
-    const { see } = screen();
-    const shown = see();
-    expect(see()).toBe(shown);
-    const covered = see(false);
-    expect(see(false)).toBe(covered);
-  });
 });

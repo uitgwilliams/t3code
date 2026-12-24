@@ -3,7 +3,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts";
 import { msg } from "gt-i18n";
 import { type StackNavigationProp, useNavigation, useRoute } from "nitro-ui-navigation";
 import { Text, View } from "nitro-ui-renderer";
-import { useEffect, useMemo, useState } from "react";
+import { useState } from "react";
 
 import { useMessages } from "../../i18n/messages.ts";
 import { useIsFocused } from "../../lib/screenState.ts";
@@ -18,13 +18,11 @@ import { useTheme } from "../../ui/theme.ts";
 import { type TextRole, useTextRoles } from "../../ui/typography.ts";
 import { DeskPmTap } from "./DeskPmTap.tsx";
 import {
-  currentDeskPmQuestions,
   type DeskPmGo,
-  type DeskPmHeldScreen,
   type DeskPmNoticeKind,
   deskPmOpenParams,
+  deskPmScreenData,
   deskPmScreenModel,
-  holdDeskPmScreen,
 } from "./deskPmQuestions.logic.ts";
 import { MessageMarkdown } from "./MessageMarkdown.tsx";
 import { Card } from "./RequestCards.tsx";
@@ -38,9 +36,6 @@ const LINK_LABELS = {
   disconnected: msg("Disconnected"),
   failed: msg("Questions could not be loaded"),
 } satisfies Record<DeskPmNoticeKind, string>;
-
-/** The longest the page shown before stands in for PMs that are being read again. */
-const REREAD_MS = 2000;
 
 /** The PMs' open questions for one environment's Desk. Read only. */
 export function DeskPmQuestionsScreen() {
@@ -63,23 +58,11 @@ export function DeskPmQuestionsScreen() {
 
 function Page(props: { readonly threadRef: ScopedThreadRef }) {
   const { environmentId } = props.threadRef;
-  // A covered screen lets the PM threads go.
+  // A covered screen draws nothing from the PMs: mounted Markdown alone keeps their threads open.
   const focused = useIsFocused();
   const read = useAtomValue(deskPmQuestionsAtom(focused ? props.threadRef : null));
   const unconfirmed = useAtomValue(unconfirmedEnvironmentAtom(environmentId));
-  const current = useMemo(() => currentDeskPmQuestions(read, unconfirmed), [read, unconfirmed]);
-  const [held, setHeld] = useState<DeskPmHeldScreen>({ data: undefined, returning: false });
-  const next = holdDeskPmScreen(held, current, focused);
-  if (next !== held) setHeld(next);
-  const rereading = focused && next.returning;
-  useEffect(() => {
-    if (!rereading) return;
-    const timer = setTimeout(
-      () => setHeld((latest) => ({ ...latest, returning: false })),
-      REREAD_MS,
-    );
-    return () => clearTimeout(timer);
-  }, [rereading]);
+  const data = deskPmScreenData(read, unconfirmed, focused);
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
   const size = useTextRoles();
   // Every line follows the Appearance text size.
@@ -89,8 +72,8 @@ function Page(props: { readonly threadRef: ScopedThreadRef }) {
   });
   const theme = useTheme();
   const m = useMessages();
-  if (next.data === undefined) return null;
-  const model = deskPmScreenModel(next.data, m(msg("PM")));
+  if (data === undefined) return null;
+  const model = deskPmScreenModel(data, m(msg("PM")));
   const open = (go: DeskPmGo) => navigation.push("Thread", deskPmOpenParams(environmentId, go));
   return (
     <ScrollPage gap={8} paddingHorizontal={16} paddingTop={8} paddingBottom={24}>
