@@ -76,9 +76,18 @@ export function deskPmShown(focused: boolean, keyboard: number): boolean {
 /** What stays readable of the conversation below the navigation bar. */
 const CONVERSATION_HEIGHT = 72;
 
-/** From there to the screen's edge. None with the keyboard up, where the card takes no room. */
-export function deskPmStackRoom(screen: number, top: number, keyboard: number) {
-  return keyboard === 0 ? screen - top - CONVERSATION_HEIGHT : undefined;
+/**
+ * From there to the screen's edge. None where the card does not render: with the keyboard up, or
+ * with nothing to show.
+ */
+export function deskPmStackRoom(
+  screen: number,
+  top: number,
+  keyboard: number,
+  model: { readonly notices: ReadonlyArray<unknown>; readonly card: unknown },
+) {
+  const renders = keyboard === 0 && (model.notices.length > 0 || model.card !== undefined);
+  return renders ? screen - top - CONVERSATION_HEIGHT : undefined;
 }
 
 /**

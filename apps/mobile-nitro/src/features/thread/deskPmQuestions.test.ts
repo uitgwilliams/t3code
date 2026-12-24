@@ -519,9 +519,13 @@ describe("Desk PM questions on the phone", () => {
   const CHIPS = 162;
   const COMPOSER = 274;
   const GAP = 6;
+  const shownCard = { notices: [], card: {} };
 
   it("bounds the composer's stack so 72 pt of conversation stays", () => {
-    const stack = deskPmStackLayout(deskPmStackRoom(tall.screen, tall.top, 0), tall.bottom);
+    const stack = deskPmStackLayout(
+      deskPmStackRoom(tall.screen, tall.top, 0, shownCard),
+      tall.bottom,
+    );
     expect(stack).toEqual({ maxHeight: 714, justifyContent: "flex-end" });
     expect(tall.screen - tall.top - tall.bottom - stack.maxHeight!).toBe(72);
     // The card alone gives up height: what is left of the stack is between its floor and cap.
@@ -535,13 +539,31 @@ describe("Desk PM questions on the phone", () => {
 
   it("leaves the stack unbounded while the keyboard is up", () => {
     expect(deskPmShown(true, 302)).toBe(false);
-    expect(deskPmStackLayout(deskPmStackRoom(tall.screen, tall.top, 302), tall.bottom)).toEqual({});
+    expect(
+      deskPmStackLayout(deskPmStackRoom(tall.screen, tall.top, 302, shownCard), tall.bottom),
+    ).toEqual({});
   });
 
   it("keeps the 35% cap with nothing stacked, and a 44 pt floor on a small phone", () => {
-    const stack = deskPmStackLayout(deskPmStackRoom(tall.screen, tall.top, 0), tall.bottom);
+    const stack = deskPmStackLayout(
+      deskPmStackRoom(tall.screen, tall.top, 0, shownCard),
+      tall.bottom,
+    );
     expect(stack.maxHeight! - COMPOSER - GAP).toBeGreaterThan(deskPmCardLayout(932).maxHeight);
     expect(deskPmCardLayout(667)).toMatchObject({ minHeight: 44, maxHeight: 233 });
+  });
+
+  it("gives no bound while the card has nothing to show", () => {
+    const room = (of: Data, collapsed = false) =>
+      deskPmStackRoom(
+        tall.screen,
+        tall.top,
+        0,
+        deskPmCardModel(of, of.questions[0], collapsed, "PM"),
+      );
+    expect(room(data())).toBeUndefined();
+    expect(room(data({ links: [{ threadId: first, kind: "secret" }] }))).toBe(754);
+    expect(room(data({ questions: [entry(first)] }), true)).toBe(754);
   });
 
   it("changes no layout on any other thread", () => {

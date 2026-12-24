@@ -83,12 +83,6 @@ function DeskPmQuestions(props: Props) {
   const { height } = useScreenSize();
   const { top } = useSafeArea("top");
   const keyboard = useKeyboardInset();
-  const room = deskPmStackRoom(height, top, keyboard);
-  const { onStackRoom } = props;
-  useLayoutEffect(() => {
-    onStackRoom(room);
-    return () => onStackRoom(undefined);
-  }, [onStackRoom, room]);
   const size = useTextRoles();
   // Every line of the card follows the Appearance text size.
   const type = (role: TextRole) => ({
@@ -102,15 +96,18 @@ function DeskPmQuestions(props: Props) {
   const shown = deskPmShown(focused, keyboard);
   const selection = openDeskPmQuestion(data, held.pinned, shown);
   if (selection.pinned !== held.pinned) setHeld({ ...held, pinned: selection.pinned });
-  const { notices, card, previews } = deskPmCardModel(
-    data,
-    selection.open,
-    collapsed,
-    m(msg("PM")),
-  );
+  const model = deskPmCardModel(data, selection.open, collapsed, m(msg("PM")));
+  const { notices, card, previews } = model;
+  // Undefined exactly when the card renders nothing, so the stack is bounded only around it.
+  const room = deskPmStackRoom(height, top, keyboard, model);
+  const { onStackRoom } = props;
+  useLayoutEffect(() => {
+    onStackRoom(room);
+    return () => onStackRoom(undefined);
+  }, [onStackRoom, room]);
   // Null, not unmounted: behind the keyboard there is no gap either, the choice and fold stay, and
   // the PM threads stay read, so the card is back at once.
-  if (keyboard > 0 || (notices.length === 0 && !card)) return null;
+  if (room === undefined) return null;
   const press = (action: DeskPmPress) => {
     if (action.type === "open") {
       const { threadId, name: title } = action;
