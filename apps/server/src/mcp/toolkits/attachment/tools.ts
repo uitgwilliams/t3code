@@ -9,7 +9,6 @@ import {
   OrchestrationV2RunStatus,
   OrchestratorMcpClientRequestId,
   OrchestratorMcpFailure,
-  OrchestratorMcpLogicalRequestId,
 } from "@t3tools/contracts";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -54,11 +53,10 @@ const AttachmentSendTool = Tool.make("t3_thread_send_attachments", {
   ...shared,
   dependencies: [...shared.dependencies, DocumentText.DocumentText, Digest.Digest],
   description:
-    "Send attachments within mode limits. `mode`: `auto` (default) or `queue` (never steers). Success confirms T3 accepted it.",
+    "Send attachments within mode limits. `mode`: `auto` (default) or `queue` (never steers). Retry with `clientRequestId`.",
   parameters: Schema.Struct({
     threadId: Schema.optional(ThreadId),
     clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
-    logicalRequestId: OrchestratorMcpLogicalRequestId,
     mode: Schema.optional(Schema.Literals(["auto", "queue"])),
     message: Schema.optional(Schema.String.check(Schema.isMaxLength(120000))),
     attachments: Schema.Array(McpAttachmentInput).check(

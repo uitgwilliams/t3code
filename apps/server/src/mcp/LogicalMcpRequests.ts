@@ -1,4 +1,4 @@
-import { type CommandId, OrchestratorMcpFailure } from "@t3tools/contracts";
+import { OrchestratorMcpFailure } from "@t3tools/contracts";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -8,15 +8,12 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
 
 // Allow a week for interrupted work to resume and cap storage without evicting unexpired keys.
 const retentionMs = Duration.toMillis(Duration.days(7));
 const maxReceipts = 50_000;
-export const LOGICAL_REQUEST_NAMESPACE = "logical-mcp";
 
 const encodeScope = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 const encodeContent = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
@@ -30,7 +27,6 @@ function canonicalContent(value: unknown): unknown {
 
 interface ReceiptPolicy<A> {
   readonly canReleaseOnFailure?: (key: string, replay: boolean) => Effect.Effect<boolean>;
-  readonly canRotateRejected?: (key: string) => Effect.Effect<boolean, OrchestratorMcpFailure>;
   readonly shouldCache?: (result: A) => boolean;
 }
 
@@ -44,10 +40,6 @@ export class LogicalMcpRequests extends Context.Service<
       execute: (key: string, replay: boolean) => Effect.Effect<A, OrchestratorMcpFailure, R>,
       policy?: ReceiptPolicy<A>,
     ) => Effect.Effect<A, OrchestratorMcpFailure, R>;
-    readonly commandDidNotCommit: (commandId: CommandId) => Effect.Effect<boolean>;
-    readonly commandReceiptStatus: (
-      commandId: CommandId,
-    ) => Effect.Effect<"none" | "accepted" | "rejected", OrchestratorMcpFailure>;
   }
 >()("t3/mcp/LogicalMcpRequests") {}
 
@@ -57,43 +49,11 @@ const storageFailure = () =>
     message: "Unable to access the logical MCP request receipt.",
   });
 
-export const make = Effect.gen(function* () {
+const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
-  const receiptRepo = yield* Effect.serviceOption(
-    OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository,
-  );
   const random = yield* SecureRandom.SecureRandom;
   const crypto = yield* Digest.Digest;
   const locks = yield* KeyedLock.make<string>();
-
-  const commandReceiptStatus = Effect.fn("LogicalMcpRequests.commandReceiptStatus")(
-    (commandId: CommandId) =>
-      Option.isSome(receiptRepo)
-        ? receiptRepo.value.getByCommandId({ commandId }).pipe(
-            Effect.map(
-              Option.match({
-                onNone: () => "none" as const,
-                onSome: (receipt) => receipt.status,
-              }),
-            ),
-            Effect.mapError(storageFailure),
-          )
-        : sql<{ readonly status: "accepted" | "rejected" }>`
-            SELECT status FROM orchestration_command_receipts
-            WHERE command_id = ${commandId}
-          `.pipe(
-            Effect.map((rows) => rows[0]?.status ?? ("none" as const)),
-            Effect.mapError(storageFailure),
-          ),
-  );
-
-  const commandDidNotCommit = Effect.fn("LogicalMcpRequests.commandDidNotCommit")(
-    (commandId: CommandId) =>
-      commandReceiptStatus(commandId).pipe(
-        Effect.map((status) => status === "none" || status === "rejected"),
-        Effect.orElseSucceed(() => false),
-      ),
-  );
 
   const run = Effect.fn("LogicalMcpRequests.run")(function* <A, I, R>(
     scope: ReadonlyArray<string>,
@@ -160,32 +120,16 @@ export const make = Effect.gen(function* () {
             Effect.mapError(storageFailure),
           );
         }
-        // A rejected command never wrote a message; rotate past it if its prior release was lost.
-        let generation = claim.generation;
-        let replay = claim.replay;
-        if (
-          replay &&
-          policy?.canRotateRejected !== undefined &&
-          (yield* policy.canRotateRejected(generation))
-        ) {
-          const next = yield* random.uuidV4();
-          yield* sql`
-            UPDATE g3_mcp_logical_requests SET generation = ${next}
-            WHERE request_scope = ${requestScope} AND generation = ${generation}
-              AND receipt IS NULL
-          `.pipe(Effect.mapError(storageFailure));
-          generation = next;
-          replay = false;
-        }
         // The reserved generation also keys the orchestration commit, including after a crash.
-        const value = yield* execute(generation, replay).pipe(
+        const value = yield* execute(claim.generation, claim.replay).pipe(
           Effect.tapError(() =>
             Effect.gen(function* () {
               const canRelease = policy?.canReleaseOnFailure;
-              if (canRelease === undefined || !(yield* canRelease(generation, replay))) return;
+              if (canRelease === undefined || !(yield* canRelease(claim.generation, claim.replay)))
+                return;
               yield* sql`
                 DELETE FROM g3_mcp_logical_requests
-                WHERE request_scope = ${requestScope} AND generation = ${generation}
+                WHERE request_scope = ${requestScope} AND generation = ${claim.generation}
                   AND receipt IS NULL
               `.pipe(
                 Effect.tapError(() =>
@@ -202,14 +146,14 @@ export const make = Effect.gen(function* () {
         );
         yield* sql`
             UPDATE g3_mcp_logical_requests SET receipt = ${receipt}
-            WHERE request_scope = ${requestScope} AND generation = ${generation}
+            WHERE request_scope = ${requestScope} AND generation = ${claim.generation}
           `.pipe(Effect.mapError(storageFailure));
         return value;
       }),
     );
   });
 
-  return LogicalMcpRequests.of({ run, commandDidNotCommit, commandReceiptStatus });
+  return LogicalMcpRequests.of({ run });
 });
 
 export const layer = Layer.effect(LogicalMcpRequests, make);

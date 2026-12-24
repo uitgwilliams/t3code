@@ -8,16 +8,10 @@ import {
   type ChatAttachment,
   type CommandId,
   type OrchestrationV2Command,
-  type OrchestrationV2RunStatus,
-  type RunId,
 } from "@t3tools/contracts";
-import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
-import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import * as SqlClient from "effect/sql/SqlClient";
 import { extractedTextPath } from "../attachmentPaths.ts";
 import * as Stream from "effect/Stream";
 import {
@@ -27,10 +21,6 @@ import {
 } from "../attachmentStore.ts";
 import { rpcAuthorizationError } from "../auth/RpcAuthorization.ts";
 import * as ServerConfig from "../config.ts";
-import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
-import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
-import * as CommandReceiptStore from "./CommandReceiptStore.ts";
-import * as EventStore from "./EventStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 
 import * as AttachmentClaims from "./AttachmentClaims.ts";
@@ -382,14 +372,6 @@ class AttachmentSendConflictError extends Schema.TaggedError<AttachmentSendConfl
   }
 }
 
-class AttachmentSendReplayError extends Schema.TaggedError<AttachmentSendReplayError>()(
-  "AttachmentSendReplayError",
-  {
-    message: Schema.String,
-    cause: Schema.optional(Schema.Defect()),
-  },
-) {}
-
 const sendToThread = Effect.fn("ThreadMessageIntake.sendToThread")(function* (
   input: ThreadManagement.ThreadManagementSendInput,
 ) {
@@ -407,94 +389,6 @@ const sendToThread = Effect.fn("ThreadMessageIntake.sendToThread")(function* (
 
 export const makeAttachmentSender = Effect.gen(function* () {
   const sends = yield* KeyedLock.make<CommandId>();
-  const receiptRepoOption = yield* Effect.serviceOption(
-    OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository,
-  );
-  const receiptStoreOption = yield* Effect.serviceOption(CommandReceiptStore.CommandReceiptStoreV2);
-  const orchestrationEventStoreOption = yield* Effect.serviceOption(
-    OrchestrationEventStore.OrchestrationEventStore,
-  );
-  const eventStoreOption = yield* Effect.serviceOption(EventStore.EventStoreV2);
-  const sqlOption = yield* Effect.serviceOption(SqlClient.SqlClient);
-
-  // Production exports OrchestrationCommandReceipts and OrchestrationEventStore via layerEventInfrastructure;
-  // fall back to building them over SqlClient for isolated layers that provide neither wrapper.
-  const receiptRepo = Option.isSome(receiptRepoOption)
-    ? receiptRepoOption.value
-    : Option.isNone(receiptStoreOption) && Option.isSome(sqlOption)
-      ? Context.get(
-          yield* Layer.build(OrchestrationCommandReceipts.layer).pipe(
-            Effect.provideService(SqlClient.SqlClient, sqlOption.value),
-          ),
-          OrchestrationCommandReceipts.OrchestrationCommandReceiptRepository,
-        )
-      : undefined;
-
-  const orchestrationEventStore = Option.isSome(orchestrationEventStoreOption)
-    ? orchestrationEventStoreOption.value
-    : Option.isNone(eventStoreOption) && Option.isSome(sqlOption)
-      ? Context.get(
-          yield* Layer.build(OrchestrationEventStore.layer).pipe(
-            Effect.provideService(SqlClient.SqlClient, sqlOption.value),
-          ),
-          OrchestrationEventStore.OrchestrationEventStore,
-        )
-      : undefined;
-
-  const readReceipt = Effect.fn("ThreadMessageIntake.readAttachmentReceipt")(function* (
-    commandId: CommandId,
-  ) {
-    const failed = (cause: unknown) =>
-      new AttachmentSendReplayError({
-        message: "Unable to read the attachment send receipt.",
-        cause,
-      });
-    if (receiptRepo !== undefined) {
-      return yield* receiptRepo.getByCommandId({ commandId }).pipe(
-        Effect.map(
-          Option.map((receipt) => ({
-            status: receipt.status,
-            error: receipt.error,
-          })),
-        ),
-        Effect.mapError(failed),
-      );
-    }
-    if (Option.isSome(receiptStoreOption)) {
-      return yield* receiptStoreOption.value.getByCommandId(commandId).pipe(
-        Effect.map(
-          Option.map((receipt) => ({
-            status: receipt.status,
-            error: receipt.error,
-          })),
-        ),
-        Effect.mapError(failed),
-      );
-    }
-    return yield* failed("Receipt storage is unavailable.");
-  });
-
-  const readCommandEvents = Effect.fn("ThreadMessageIntake.readAttachmentCommandEvents")(function* (
-    commandId: CommandId,
-  ) {
-    const failed = (cause: unknown) =>
-      new AttachmentSendReplayError({
-        message: "Unable to read the accepted attachment send events.",
-        cause,
-      });
-    if (orchestrationEventStore !== undefined) {
-      return yield* orchestrationEventStore
-        .readAgentEvents({ commandId })
-        .pipe(Stream.runCollect, Effect.mapError(failed));
-    }
-    if (Option.isSome(eventStoreOption)) {
-      return yield* eventStoreOption.value
-        .readByCommandId({ commandId })
-        .pipe(Stream.runCollect, Effect.mapError(failed));
-    }
-    return yield* failed("Command event storage is unavailable.");
-  });
-
   return Effect.fn("ThreadMessageIntake.sendAttachments")(function* ({
     retryable,
     ...input
@@ -504,62 +398,14 @@ export const makeAttachmentSender = Effect.gen(function* () {
     return yield* sends.withLock(
       input.commandId,
       Effect.gen(function* () {
-        const receipt = yield* readReceipt(input.commandId);
-        if (Option.isNone(receipt)) return yield* sendToThread(input);
-        if (receipt.value.status === "rejected") {
-          return yield* new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
-            commandId: input.commandId,
-            commandType: "message.dispatch",
-            detail: receipt.value.error ?? "Previously rejected.",
-          });
-        }
-        const stored = yield* readCommandEvents(input.commandId);
-        if (stored.length === 0) {
-          return yield* new AttachmentSendReplayError({
-            message: "Unable to reconstruct the accepted attachment send receipt.",
-          });
-        }
-        let messageRunId: RunId | null | undefined;
-        for (const { event } of stored) {
-          if (
-            event.type === "message.updated" &&
-            event.threadId === input.threadId &&
-            event.payload.id === input.messageId
-          ) {
-            messageRunId = event.payload.runId;
-          }
-        }
-        if (messageRunId === undefined) return yield* new AttachmentSendConflictError();
-        if (messageRunId === null) {
-          return yield* new AttachmentSendReplayError({
-            message: "Unable to reconstruct the accepted attachment send receipt.",
-          });
-        }
-        let status: OrchestrationV2RunStatus | undefined;
-        for (const { event } of stored) {
-          if (
-            (event.type === "run.created" || event.type === "run.updated") &&
-            event.payload.id === messageRunId
-          ) {
-            status = event.payload.status;
-          }
-        }
-        if (status === undefined) {
-          const steered = stored.some(
-            ({ event }) =>
-              event.type === "turn-item.updated" &&
-              event.payload.type === "user_message" &&
-              event.payload.messageId === input.messageId &&
-              event.payload.inputIntent === "steer",
-          );
-          if (steered) status = "running";
-        }
-        if (status === undefined) {
-          return yield* new AttachmentSendReplayError({
-            message: "Unable to reconstruct the accepted attachment send receipt.",
-          });
-        }
-        return { run: { id: messageRunId, status } };
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        if (!(yield* threads.hasReceipt(input.commandId))) return yield* sendToThread(input);
+        const { runs } = yield* threads.getProjectThreadRecords(input, ["runs"], {
+          runForMessageId: input.messageId,
+        });
+        const run = runs[0];
+        if (run === undefined) return yield* new AttachmentSendConflictError();
+        return { run };
       }),
     );
   });
