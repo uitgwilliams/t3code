@@ -1,6 +1,7 @@
 import { useMessages, msg } from "gt-react";
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { pendingRequestResponseError } from "@t3tools/client-runtime/errors";
 
+import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import {
   AuthOrchestrationOperateScope,
@@ -18,10 +19,6 @@ import {
   seedUserInputDraftAnswers,
   userInputDraftKey,
 } from "@t3tools/client-runtime/state/thread-requests";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
 import { useRef, useState, type RefObject, type SetStateAction } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -366,6 +363,15 @@ export function usePendingThreadRequests(input: {
     : false;
   const activePendingApproval = pendingApprovals[0] ?? null;
 
+  function showResponseError(
+    result: AtomCommandResult<unknown, unknown>,
+    threadId: ThreadId,
+    fallback: string,
+  ) {
+    const error = pendingRequestResponseError(result, threadId, m, fallback);
+    if (error !== null) setThreadError(threadId, error);
+  }
+
   const onRespondToApproval = async (
     requestId: RuntimeRequestId,
     decision: ProviderApprovalDecision,
@@ -391,13 +397,7 @@ export function usePendingThreadRequests(input: {
         ...(feedback === undefined ? {} : { feedback }),
       },
     });
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      setThreadError(
-        activeThreadId,
-        thrownErrorMessage(error, m) ?? m(msg("Failed to submit approval decision.")),
-      );
-    }
+    showResponseError(result, activeThreadId, m(msg("Failed to submit approval decision.")));
     setRespondingRequestIds((existing) => existing.filter((id) => id !== requestId));
     return result;
   };
@@ -509,13 +509,7 @@ export function usePendingThreadRequests(input: {
             : {}),
         },
       });
-      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-        const error = squashAtomCommandFailure(result);
-        setThreadError(
-          activeThreadId,
-          thrownErrorMessage(error, m) ?? m(msg("Failed to submit user input.")),
-        );
-      }
+      showResponseError(result, activeThreadId, m(msg("Failed to submit user input.")));
       return result;
     };
     return prepareAndRespond().finally(() => {
@@ -534,13 +528,7 @@ export function usePendingThreadRequests(input: {
       environmentId,
       input: { threadId: activeThreadId, requestId },
     });
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      setThreadError(
-        activeThreadId,
-        thrownErrorMessage(error, m) ?? m(msg("Failed to dismiss the question.")),
-      );
-    }
+    showResponseError(result, activeThreadId, m(msg("Failed to dismiss the question.")));
     setRespondingUserInputRequestIds((existing) => existing.filter((id) => id !== requestId));
     return result;
   };

@@ -1,3 +1,5 @@
+import * as Cause from "effect/Cause";
+import { userInputDraftKey } from "@t3tools/client-runtime/state/thread-requests";
 import {
   AuthOrchestrationOperateScope,
   DEFAULT_SERVER_SETTINGS,
@@ -60,6 +62,7 @@ const state = vi.hoisted(() => ({
   >,
   approve: vi.fn(),
   answer: vi.fn(),
+  dismiss: vi.fn(),
   feedback: vi.fn(),
   startTurn: vi.fn(),
   updateSettings: vi.fn(),
@@ -230,6 +233,7 @@ vi.mock("./threads", async () => {
     threadEnvironment: {
       respondToApproval: state.approve,
       respondToUserInput: state.answer,
+      dismissUserInput: state.dismiss,
       uploadFeedback: state.feedback,
       startTurn: state.startTurn,
       editQueuedRun: state.editQueuedRun,
@@ -312,7 +316,10 @@ vi.mock("./use-remote-environment-registry", async () => {
 import { Alert } from "react-native";
 import { clearThreadComposerError, threadComposerErrorsAtom } from "./thread-composer-error";
 import { useThreadComposerState } from "./use-thread-composer-state";
-import { useSelectedThreadRequests } from "./use-selected-thread-requests";
+import {
+  pendingRequestErrorsAtom,
+  useSelectedThreadRequests,
+} from "./use-selected-thread-requests";
 import { appAtomRegistry } from "./atom-registry";
 import {
   questionAttachmentDraftKey,
@@ -343,6 +350,7 @@ beforeEach(() => {
   state.projectsById.clear();
   state.remoteRuntimes.clear();
   appAtomRegistry.set(threadComposerErrorsAtom, {});
+  appAtomRegistry.set(pendingRequestErrorsAtom, {});
   state.projection = null;
   state.serverConfig = {
     providers: [{ instanceId: "codex", driver: "codex", enabled: true }],
@@ -680,6 +688,54 @@ describe("mobile task permissions", () => {
       input: { threadId: "thread", requestId: "approval", decision: "accept" },
     });
   });
+
+  it.each(["approval", "live", "message", "dismiss"] as const)(
+    "scopes a refused %s response and clears it on retry",
+    async (action) => {
+      state.grantedEnvironments.add("secondary");
+      const approval = action === "approval";
+      const requestId = RuntimeRequestId.make(approval ? "approval" : "input");
+      const key = userInputDraftKey("secondary", "thread", requestId);
+      state.pendingRequests = {
+        ...state.pendingRequests,
+        userInputs: [
+          {
+            requestId,
+            responseCapability: action === "live" ? "live" : "message",
+            dismissible: action === "dismiss",
+            createdAt: "2026-09-05T00:00:00.000Z",
+            questions: [{ ...state.question, initialAnswer: "TypeScript" }],
+          },
+        ],
+      };
+      const requests = useSelectedThreadRequests();
+      const [command, respond] = approval
+        ? [state.approve, () => requests.onRespondToApproval(requestId, "accept")]
+        : action === "dismiss"
+          ? [state.dismiss, requests.onDismissUserInput]
+          : [state.answer, requests.onSubmitUserInput];
+      const reason = approval
+        ? "Only the user can approve or decline it."
+        : "Only the user, or the thread's direct parent when it is a delegated child, can answer it.";
+      const kind = approval ? "approval request" : "question card";
+      const message = `Refused: the ${kind} in thread "Task" (thread) is still open. ${reason} Do not retry.`;
+      command.mockResolvedValueOnce(AsyncResult.failure(Cause.fail(new Error(message))));
+      await respond();
+      expect(appAtomRegistry.get(pendingRequestErrorsAtom)).toEqual({
+        [key]:
+          "This device can't answer this request. Open this thread on another device where you're signed in and answer it there.",
+      });
+      if (!approval)
+        expect(useSelectedThreadRequests().activePendingUserInputAnswers).toEqual({
+          language: "TypeScript",
+        });
+      command.mockResolvedValueOnce(AsyncResult.failure(Cause.interrupt()));
+      const retry = respond();
+      expect(appAtomRegistry.get(pendingRequestErrorsAtom)[key]).toBeUndefined();
+      await retry;
+      expect(appAtomRegistry.get(pendingRequestErrorsAtom)[key]).toBeUndefined();
+    },
+  );
 
   it.each([
     ["a typed", "Maybe this shade"],

@@ -1,10 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { AuthOrchestrationOperateScope, type ScopedThreadRef } from "@t3tools/contracts";
 import type { ChildThreadApproval } from "@t3tools/client-runtime/state/thread-requests";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
+import { pendingRequestResponseError } from "@t3tools/client-runtime/errors";
 import { T, useGT, Var } from "gt-react-native";
 import { useState } from "react";
 import { useEnvironmentScope } from "../../state/session";
@@ -30,6 +27,7 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
       </AppText>
       <PendingApprovalCard
         environmentId={entry.thread.environmentId}
+        threadId={entry.thread.threadId}
         canOperateThread={canRespond}
         approval={entry.approval}
         respondingApprovalId={responding ? entry.approval.requestId : null}
@@ -41,12 +39,14 @@ function ChildApproval({ entry }: { entry: ChildThreadApproval }) {
             environmentId: entry.thread.environmentId,
             input: { threadId: entry.thread.threadId, requestId, decision },
           });
-          if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-            const failure = squashAtomCommandFailure(result);
-            setError(
-              failure instanceof Error ? failure.message : gt`Failed to submit approval decision.`,
-            );
-          }
+          setError(
+            pendingRequestResponseError(
+              result,
+              entry.thread.threadId,
+              undefined,
+              gt`Failed to submit approval decision.`,
+            ),
+          );
           setResponding(false);
           return result;
         }}

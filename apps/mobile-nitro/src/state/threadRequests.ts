@@ -1,10 +1,11 @@
+import { pendingRequestResponseError } from "@t3tools/client-runtime/errors";
 import {
   buildPendingUserInputAnswers,
   type PendingUserInputDraftAnswer,
   setPendingUserInputCustomAnswer,
   togglePendingUserInputOptionSelection,
 } from "@t3tools/client-runtime/state/pending-user-input";
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { runAtomCommand, type AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import {
   appendUnsentAnswers,
   declinePendingApprovals,
@@ -44,6 +45,8 @@ export const userInputDraftsAtom = Atom.make<
   Record<string, Record<string, PendingUserInputDraftAnswer>>
 >({}).pipe(Atom.keepAlive);
 
+export const pendingRequestErrorsAtom = Atom.make<Record<string, string>>({}).pipe(Atom.keepAlive);
+
 /** The request a response is in flight for, so its buttons disable until the server answers. */
 export const respondingRequestsAtom = Atom.make<Readonly<Record<string, true>>>({}).pipe(
   Atom.keepAlive,
@@ -52,6 +55,14 @@ export const respondingRequestsAtom = Atom.make<Readonly<Record<string, true>>>(
 // Another device, an interrupt or the turn ending can resolve a request; its drafts go with it.
 // Stop or expiry sent nothing, so typed answers move to the thread's composer first.
 onThreadRequestsResolved(({ environmentId, threadId, pendingRequestIds, unansweredRequestIds }) => {
+  const errors = appAtomRegistry.get(pendingRequestErrorsAtom);
+  const remaining = pruneResolvedUserInputDrafts(
+    errors,
+    environmentId,
+    threadId,
+    pendingRequestIds,
+  );
+  if (remaining !== errors) appAtomRegistry.set(pendingRequestErrorsAtom, remaining);
   const drafts = appAtomRegistry.get(userInputDraftsAtom);
   const unsentAnswers = unsentCustomAnswers(drafts, environmentId, threadId, unansweredRequestIds);
   if (unsentAnswers.length > 0) {
@@ -117,14 +128,32 @@ export function setUserInputCustomAnswer(
   );
 }
 
-async function whileResponding<A>(requestId: RuntimeRequestId, run: () => Promise<A>) {
+async function whileResponding<A, E>(
+  ref: ThreadRef,
+  requestId: RuntimeRequestId,
+  run: () => Promise<AtomCommandResult<A, E>>,
+) {
+  const key = userInputDraftKey(ref.environmentId, ref.threadId, requestId);
   const current = appAtomRegistry.get(respondingRequestsAtom);
-  if (current[requestId]) return undefined;
-  appAtomRegistry.set(respondingRequestsAtom, { ...current, [requestId]: true });
+  if (current[key]) return undefined;
+  appAtomRegistry.set(respondingRequestsAtom, { ...current, [key]: true });
+  const errors = appAtomRegistry.get(pendingRequestErrorsAtom);
+  if (errors[key] !== undefined) {
+    const { [key]: _cleared, ...remaining } = errors;
+    appAtomRegistry.set(pendingRequestErrorsAtom, remaining);
+  }
   try {
-    return await run();
+    const result = await run();
+    const error = pendingRequestResponseError(result, ref.threadId);
+    if (error !== null) {
+      appAtomRegistry.set(pendingRequestErrorsAtom, {
+        ...appAtomRegistry.get(pendingRequestErrorsAtom),
+        [key]: error,
+      });
+    }
+    return result;
   } finally {
-    const { [requestId]: _done, ...rest } = appAtomRegistry.get(respondingRequestsAtom);
+    const { [key]: _done, ...rest } = appAtomRegistry.get(respondingRequestsAtom);
     appAtomRegistry.set(respondingRequestsAtom, rest);
   }
 }
@@ -139,7 +168,7 @@ export function respondToApproval(
     .get(environmentThreadDetails.pendingRequestsAtom(ref))
     ?.approvals.find((entry) => entry.requestId === requestId);
   if (approval?.responseCapability !== "live") return Promise.resolve(undefined);
-  return whileResponding(requestId, () =>
+  return whileResponding(ref, requestId, () =>
     runAtomCommand(appAtomRegistry, threadEnvironment.respondToApproval, {
       environmentId: ref.environmentId,
       input: {
@@ -185,7 +214,7 @@ export function submitUserInput(ref: ThreadRef, request: ThreadPendingUserInput)
   const thread = appAtomRegistry.get(environmentThreadDetails.threadAtom(ref));
   const pick = appAtomRegistry.get(composerSettingsAtom(ref)).modelSelection;
   const selection = questionAnswerModel(request, thread?.projection.thread.modelSelection, pick);
-  return whileResponding(request.requestId, async () => {
+  return whileResponding(ref, request.requestId, async () => {
     const result = await runAtomCommand(appAtomRegistry, threadEnvironment.respondToUserInput, {
       environmentId: ref.environmentId,
       input: {
@@ -203,7 +232,7 @@ export function submitUserInput(ref: ThreadRef, request: ThreadPendingUserInput)
 }
 
 export function dismissUserInput(ref: ThreadRef, request: ThreadPendingUserInput) {
-  return whileResponding(request.requestId, () =>
+  return whileResponding(ref, request.requestId, () =>
     runAtomCommand(appAtomRegistry, threadEnvironment.dismissUserInput, {
       environmentId: ref.environmentId,
       input: { threadId: ref.threadId, requestId: request.requestId },

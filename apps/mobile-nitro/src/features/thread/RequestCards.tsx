@@ -9,6 +9,7 @@ import {
   pushHooksApprovalRows,
   type ThreadPendingApproval,
   type ThreadPendingUserInput,
+  userInputDraftKey,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { buildPendingUserInputAnswers } from "@t3tools/client-runtime/state/pending-user-input";
 import {
@@ -25,6 +26,7 @@ import { useFormattingLocale, useMessages } from "../../i18n/messages.ts";
 import { useEnvironmentScope } from "../../state/server.ts";
 import {
   dismissUserInput,
+  pendingRequestErrorsAtom,
   respondingRequestsAtom,
   respondToApproval,
   selectUserInputOption,
@@ -184,7 +186,13 @@ export function PendingApprovalCard(props: {
     props.threadRef.environmentId,
     AuthSettingsWriteScope,
   );
-  const responding = useAtomValue(respondingRequestsAtom)[approval.requestId] === true;
+  const requestKey = userInputDraftKey(
+    props.threadRef.environmentId,
+    props.threadRef.threadId,
+    approval.requestId,
+  );
+  const responding = useAtomValue(respondingRequestsAtom)[requestKey] === true;
+  const error = useAtomValue(pendingRequestErrorsAtom)[requestKey] ?? null;
   const [explanationOpen, setExplanationOpen] = useState(false);
   const options: ReadonlyArray<ProviderApprovalOption> = approval.options ?? [
     { decision: "accept", label: m(msg("Allow once")) },
@@ -283,6 +291,7 @@ export function PendingApprovalCard(props: {
             />
           ))}
       </View>
+      <RequestError message={error} />
       {props.canOperate ? null : (
         <Text fontSize={12} color={theme.muted}>
           {m(msg("This connection cannot respond to approvals."))}
@@ -337,7 +346,13 @@ export function PendingUserInputCard(props: {
   const { request } = props;
   const [collapsed, setCollapsed] = useState(false);
   const drafts = userInputDrafts(useAtomValue(userInputDraftsAtom), props.threadRef, request);
-  const responding = useAtomValue(respondingRequestsAtom)[request.requestId] === true;
+  const requestKey = userInputDraftKey(
+    props.threadRef.environmentId,
+    props.threadRef.threadId,
+    request.requestId,
+  );
+  const responding = useAtomValue(respondingRequestsAtom)[requestKey] === true;
+  const error = useAtomValue(pendingRequestErrorsAtom)[requestKey] ?? null;
   const answers = buildPendingUserInputAnswers(request.questions, drafts);
   const canRespond = request.responseCapability !== "not_resumable";
   const disabled = !canRespond || responding;
@@ -558,6 +573,7 @@ export function PendingUserInputCard(props: {
           onPress={() => void dismissUserInput(props.threadRef, request)}
         />
       ) : null}
+      <RequestError message={error} />
       {props.canOperate ? null : (
         <Text fontSize={12} color={theme.tertiary}>
           {m(msg("This connection cannot submit answers."))}

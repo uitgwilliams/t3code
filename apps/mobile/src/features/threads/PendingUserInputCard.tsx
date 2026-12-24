@@ -1,3 +1,6 @@
+import { useAtomValue } from "@effect/atom-react";
+import { userInputDraftKey } from "@t3tools/client-runtime/state/thread-requests";
+import { pendingRequestErrorsAtom } from "../../state/use-selected-thread-requests";
 import { Button } from "../../components/ui/Button";
 import { QuestionAttachments } from "./QuestionAttachments";
 import type { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
@@ -131,6 +134,10 @@ function QuestionText(props: {
 }
 
 export function PendingUserInputCard(props: PendingUserInputCardProps) {
+  const error =
+    useAtomValue(pendingRequestErrorsAtom)[
+      userInputDraftKey(props.environmentId, props.threadId, props.pendingUserInput.requestId)
+    ];
   const gt = useGT();
   const { colorScheme } = useControlTheme();
   const count = props.pendingUserInput.questions.length;
@@ -399,6 +406,15 @@ export function PendingUserInputCard(props: PendingUserInputCardProps) {
           disabled={isResponding}
           onPress={() => void props.onDismiss()}
         />
+      ) : null}
+      {error ? (
+        <Text
+          accessibilityRole="alert"
+          accessibilityLiveRegion="polite"
+          className="font-sans text-sm text-danger-foreground"
+        >
+          {error}
+        </Text>
       ) : null}
       {!props.canOperateThread ? (
         <Text className="font-sans text-xs text-foreground-tertiary">
