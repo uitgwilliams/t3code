@@ -15,8 +15,10 @@ import {
   createPhoneDeskPmQuestionsAtom,
   currentDeskPmQuestions,
   deskPmCardModel,
+  deskPmCardMaxHeight,
   openDeskPmQuestion,
-  pinQuestion,
+  questionKey,
+  showsDeskPmQuestions,
 } from "./deskPmQuestions.logic.ts";
 
 const environmentId = EnvironmentId.make("local");
@@ -166,21 +168,87 @@ describe("Desk PM questions on the phone", () => {
     );
   });
 
-  it("keeps the open card through an update and while its PM cannot be read", () => {
-    const older = entry(first);
-    const later = entry(second);
-    const pinned = pinQuestion(later);
-    expect(openDeskPmQuestion(data({ questions: [older, later] }), pinned).open).toBe(later);
-    const failed = data({ questions: [older], unknown: [{ threadId: second, reason: "failed" }] });
-    expect(openDeskPmQuestion(failed, pinned)).toEqual({ open: older, pinned });
-    expect(openDeskPmQuestion(data({ questions: [older] }), pinned).pinned).toEqual(
-      pinQuestion(older),
-    );
-    const loading = data({
-      questions: [older],
-      unknown: [{ threadId: second, reason: "loading" }],
+  const older = entry(first);
+  const later = entry(second);
+  const unread = (threadId: ThreadId, reason: "loading" | "disconnected" | "failed") => ({
+    threadId,
+    reason,
+  });
+  /** Each read in turn, carrying the choice across as the card does. */
+  const openThrough = (...reads: ReadonlyArray<Data>) =>
+    reads.reduce<ReturnType<typeof openDeskPmQuestion>>(
+      (shown, next) => openDeskPmQuestion(next, shown.pinned),
+      { open: undefined, pinned: null },
+    ).open;
+
+  it("never replaces the open card when another PM finishes loading or comes back", () => {
+    for (const reason of ["loading", "disconnected", "failed"] as const) {
+      const before = data({ questions: [later], unknown: [unread(first, reason)] });
+      expect(openThrough(before, data({ questions: [older, later] }))).toBe(later);
+    }
+  });
+
+  it("opens the oldest readable question, which then stays, when its PM cannot be read", () => {
+    const both = data({ questions: [older, later] });
+    const without = data({ questions: [later], unknown: [unread(first, "failed")] });
+    expect(openThrough(both, without)).toBe(later);
+    expect(openThrough(both, without, both)).toBe(later);
+  });
+
+  it("returns to the same question after nothing could be read", () => {
+    const both = data({ questions: [older, later] });
+    const dropped = data({
+      unknown: [unread(first, "disconnected"), unread(second, "disconnected")],
     });
-    expect(openDeskPmQuestion(loading, null).pinned).toBeNull();
+    const chosen = openDeskPmQuestion(both, questionKey(later)).pinned;
+    expect(openDeskPmQuestion(dropped, chosen)).toEqual({ open: undefined, pinned: chosen });
+    expect(openDeskPmQuestion(both, chosen).open).toBe(later);
+  });
+
+  it("opens the oldest one left when the open question closes", () => {
+    const newest = { ...entry(second), requestId: RuntimeRequestId.make("newest") };
+    const all = data({ questions: [older, later, newest] });
+    const chosen = openDeskPmQuestion(all, questionKey(newest)).pinned;
+    expect(openDeskPmQuestion(data({ questions: [older, later] }), chosen).open).toBe(older);
+  });
+
+  it("switches on Show and keeps previews oldest first", () => {
+    const newest = { ...entry(second), requestId: RuntimeRequestId.make("newest") };
+    const all = data({ questions: [older, later, newest] });
+    const { open } = openDeskPmQuestion(all, questionKey(later));
+    expect(open).toBe(later);
+    expect(deskPmCardModel(all, open, false, "PM").previews.map((preview) => preview.key)).toEqual([
+      questionKey(older),
+      questionKey(newest),
+    ]);
+  });
+
+  it("mounts the card only on Desk with the setting on", () => {
+    const config = (setting: boolean, enabled = true) =>
+      ({
+        settings: { deskPmQuestionCardsEnabled: setting },
+        deskPmQuestionCards: { enabled, deskThreadId: desk, eligiblePmThreadIds: [first] },
+      }) as unknown as ServerConfig;
+    expect(showsDeskPmQuestions(config(true), desk)).toBe(true);
+    expect(showsDeskPmQuestions(config(true), first)).toBe(false);
+    expect(showsDeskPmQuestions(config(false), desk)).toBe(false);
+    expect(showsDeskPmQuestions(config(true, false), desk)).toBe(false);
+    expect(showsDeskPmQuestions({ settings: {} } as unknown as ServerConfig, desk)).toBe(false);
+    expect(showsDeskPmQuestions(null, desk)).toBe(false);
+  });
+
+  it("caps the card by the space the keyboard and composer leave", () => {
+    // A 667 pt phone with the keyboard up and the longest draft.
+    const small = deskPmCardMaxHeight({ screen: 667, top: 64, bottom: 0, keyboard: 250 });
+    expect(small).toBeGreaterThanOrEqual(44);
+    // 24 pt bottom margin, 140 pt editor and 44 pt controls: the conversation keeps some room.
+    expect(667 - 64 - 250 - 24 - 140 - 44 - small).toBeGreaterThanOrEqual(72);
+    const tall = { screen: 932, top: 106, bottom: 34 };
+    expect(deskPmCardMaxHeight({ ...tall, keyboard: 302 })).toBe(190);
+    expect(deskPmCardMaxHeight({ ...tall, keyboard: 0 })).toBe(326);
+    expect(deskPmCardMaxHeight({ screen: 667, top: 64, bottom: 0, keyboard: 0 })).toBe(233);
+    // Too short for both: the card stays tall enough to scroll.
+    expect(deskPmCardMaxHeight({ screen: 375, top: 44, bottom: 21, keyboard: 200 })).toBe(44);
   });
 
   it("holds every question and option in full, and offers no way to answer", () => {

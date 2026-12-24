@@ -2,27 +2,30 @@ import { useAtomValue } from "@effect/atom-react";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { msg } from "gt-i18n";
 import { type StackNavigationProp, useNavigation } from "nitro-ui-navigation";
-import { ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
+import { ScrollView, ScrollViewContent, Text, useKeyboardInset, View } from "nitro-ui-renderer";
 import { useState } from "react";
 
 import { useMessages } from "../../i18n/messages.ts";
 import { useIsFocused } from "../../lib/screenState.ts";
 import type { DetailRoutes } from "../../routes.ts";
 import { deskPmQuestionsAtom } from "../../state/deskPmQuestions.ts";
+import { serverEnvironment } from "../../state/server.ts";
 import { unconfirmedEnvironmentAtom } from "../../state/threads.ts";
-import { Button } from "../../ui/Button.tsx";
 import { GroupedSection } from "../../ui/Grouped.tsx";
 import { Icon } from "../../ui/Icon.tsx";
 import { MenuOverlay } from "../../ui/MenuButton.tsx";
+import { useSafeArea } from "../../ui/safeArea.ts";
 import { useTheme } from "../../ui/theme.ts";
+import { type TextRole, useTextRoles } from "../../ui/typography.ts";
 import {
   currentDeskPmQuestions,
   type DeskPmNoticeKind,
   type DeskPmPress,
   deskPmCardModel,
+  deskPmCardMaxHeight,
   openDeskPmQuestion,
-  type PinnedQuestion,
-  pinQuestion,
+  questionKey,
+  showsDeskPmQuestions,
 } from "./deskPmQuestions.logic.ts";
 import { useScreenSize } from "./embedWidth.ts";
 import { MessageMarkdown } from "./MessageMarkdown.tsx";
@@ -54,6 +57,13 @@ function Tap(props: { readonly label: string; readonly onPress: () => void }) {
 
 /** The PMs' open questions, above Desk's message box. Read only; nothing on any other thread. */
 export function DeskPmQuestionsCard(props: { readonly threadRef: ScopedThreadRef }) {
+  const config = useAtomValue(serverEnvironment.configValueAtom(props.threadRef.environmentId));
+  return showsDeskPmQuestions(config, props.threadRef.threadId) ? (
+    <DeskPmQuestions threadRef={props.threadRef} />
+  ) : null;
+}
+
+function DeskPmQuestions(props: { readonly threadRef: ScopedThreadRef }) {
   const { environmentId } = props.threadRef;
   // A covered Desk lets the PM threads go.
   const focused = useIsFocused();
@@ -62,10 +72,18 @@ export function DeskPmQuestionsCard(props: { readonly threadRef: ScopedThreadRef
   const data = currentDeskPmQuestions(read, unconfirmed);
   const navigation = useNavigation<StackNavigationProp<DetailRoutes>>();
   const { height } = useScreenSize();
+  const { top, bottom } = useSafeArea("top", "bottom");
+  const keyboard = useKeyboardInset();
+  const size = useTextRoles();
+  // Every line of the card follows the Appearance text size.
+  const type = (role: TextRole) => ({
+    fontSize: size(role),
+    lineHeight: Math.round(size(role) * 1.4),
+  });
   const theme = useTheme();
   const m = useMessages();
   const [collapsed, setCollapsed] = useState(false);
-  const [pinned, setPinned] = useState<PinnedQuestion | null>(null);
+  const [pinned, setPinned] = useState<string | null>(null);
   const selection = openDeskPmQuestion(data, pinned);
   if (selection.pinned !== pinned) setPinned(selection.pinned);
   const { notices, card, previews } = deskPmCardModel(
@@ -79,7 +97,7 @@ export function DeskPmQuestionsCard(props: { readonly threadRef: ScopedThreadRef
     if (action.type === "toggle") {
       setCollapsed((value) => !value);
     } else if (action.type === "show") {
-      setPinned(pinQuestion(action.entry));
+      setPinned(questionKey(action.entry));
     } else {
       const { threadId, name: title } = action;
       navigation.push("Thread", { environmentId, threadId, title, subtitle: "" });
@@ -97,8 +115,10 @@ export function DeskPmQuestionsCard(props: { readonly threadRef: ScopedThreadRef
     <ScrollView
       contentInsetAdjustmentBehavior="never"
       isNestedScrollingEnabled
-      // About a third of the screen, so the end of the conversation stays in view.
-      layout={{ flex: undefined, maxHeight: Math.round(height * 0.35) }}
+      layout={{
+        flex: undefined,
+        maxHeight: deskPmCardMaxHeight({ screen: height, top, bottom, keyboard }),
+      }}
     >
       <ScrollViewContent layout={{ gap: 8 }}>
         {notices.map((notice) => {
@@ -124,11 +144,11 @@ export function DeskPmQuestionsCard(props: { readonly threadRef: ScopedThreadRef
                 <Icon name="lock.fill" size={14} color={theme.warningForeground} />
               ) : null}
               <View layout={{ flex: 1, gap: 2 }}>
-                <Text fontSize={14} color={theme.foreground} numberOfLines={0}>
+                <Text {...type("footnote")} color={theme.foreground} numberOfLines={0}>
                   {label}
                 </Text>
                 {notice.read ? (
-                  <Text fontSize={12} color={theme.muted} numberOfLines={0}>
+                  <Text {...type("caption")} color={theme.muted} numberOfLines={0}>
                     {m(msg("Handled only in the PM thread"))}
                   </Text>
                 ) : null}
@@ -145,7 +165,7 @@ export function DeskPmQuestionsCard(props: { readonly threadRef: ScopedThreadRef
           <Card>
             <View layout={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 32 }}>
               <Text
-                fontSize={11}
+                {...type("micro")}
                 fontWeight="bold"
                 color={theme.primaryText}
                 numberOfLines={0}
@@ -164,29 +184,29 @@ export function DeskPmQuestionsCard(props: { readonly threadRef: ScopedThreadRef
               return (
                 <View key={question.id} layout={{ gap: 8 }}>
                   {question.header ? (
-                    <Text fontSize={12} fontWeight="medium" color={theme.muted} numberOfLines={0}>
+                    <Text
+                      {...type("caption")}
+                      fontWeight="medium"
+                      color={theme.muted}
+                      numberOfLines={0}
+                    >
                       {question.header}
                     </Text>
                   ) : null}
                   <MessageMarkdown threadRef={threadRef} text={question.text} lineBreaks />
                   {question.multiSelect ? (
-                    <Text fontSize={12} color={theme.muted}>
+                    <Text {...type("caption")} color={theme.muted} numberOfLines={0}>
                       {m(msg("Select all that apply"))}
                     </Text>
                   ) : null}
                   <GroupedSection>
                     {question.options.map((option) => (
                       <View key={option.key} layout={{ gap: 2, padding: 12 }}>
-                        <Text fontSize={16} color={theme.foreground} numberOfLines={0}>
+                        <Text {...type("body")} color={theme.foreground} numberOfLines={0}>
                           {option.label}
                         </Text>
                         {option.description ? (
-                          <Text
-                            fontSize={14}
-                            lineHeight={20}
-                            color={theme.secondary}
-                            numberOfLines={0}
-                          >
+                          <Text {...type("footnote")} color={theme.secondary} numberOfLines={0}>
                             {option.description}
                           </Text>
                         ) : null}
@@ -201,16 +221,37 @@ export function DeskPmQuestionsCard(props: { readonly threadRef: ScopedThreadRef
             })}
             {body ? (
               <>
-                <Text fontSize={13} color={theme.muted} numberOfLines={0}>
+                <Text {...type("label")} color={theme.muted} numberOfLines={0}>
                   {m(msg`Read only here. Answer this question in the ${{ pm: card.name }} thread.`)}
                 </Text>
-                <Button
-                  label={m(msg("Go to this question"))}
-                  tone="primary"
-                  icon="arrow.up.right"
-                  fullWidth
-                  onPress={() => press(body.go)}
-                />
+                {/* Not the shared Button: a screen reader cannot activate it. */}
+                <View
+                  layout={{
+                    flexDirection: "row",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    gap: 8,
+                    minHeight: 44,
+                    padding: 8,
+                  }}
+                  style={{ background: theme.primary, cornerRadius: 22 }}
+                >
+                  <Icon name="arrow.up.right" size={18} color={theme.primaryForeground} />
+                  <Text
+                    {...type("body")}
+                    fontWeight="medium"
+                    color={theme.primaryForeground}
+                    textAlign="center"
+                    numberOfLines={0}
+                    layout={{ flexShrink: 1 }}
+                  >
+                    {m(msg("Go to this question"))}
+                  </Text>
+                  <Tap
+                    label={`${m(msg("Go to this question"))}. ${m(msg`Open ${{ pm: card.name }}`)}`}
+                    onPress={() => press(body.go)}
+                  />
+                </View>
               </>
             ) : null}
           </Card>
@@ -220,10 +261,15 @@ export function DeskPmQuestionsCard(props: { readonly threadRef: ScopedThreadRef
             key={preview.key}
             layout={{ flexDirection: "row", alignItems: "center", gap: 8, minHeight: 44 }}
           >
-            <Text fontSize={14} color={theme.secondary} numberOfLines={1} layout={{ flex: 1 }}>
+            <Text
+              {...type("footnote")}
+              color={theme.secondary}
+              numberOfLines={1}
+              layout={{ flex: 1 }}
+            >
               {`${preview.name} · ${preview.text}`}
             </Text>
-            <Text fontSize={14} fontWeight="medium" color={theme.primaryText}>
+            <Text {...type("footnote")} fontWeight="medium" color={theme.primaryText}>
               {m(msg("Show"))}
             </Text>
             <Tap

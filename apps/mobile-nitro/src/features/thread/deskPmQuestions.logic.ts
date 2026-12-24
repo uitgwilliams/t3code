@@ -4,6 +4,7 @@ import {
   type DeskPmQuestion,
   type DeskPmQuestions,
 } from "@t3tools/client-runtime/state/threads";
+import type { ServerConfig } from "@t3tools/contracts";
 
 type Sources = Parameters<typeof createDeskPmQuestionsAtom>[0];
 
@@ -44,27 +45,56 @@ export function currentDeskPmQuestions(
   };
 }
 
-/** The question whose card is open: it keeps its place while it can be read. */
-export interface PinnedQuestion {
-  readonly key: string;
-  readonly threadId: DeskPmQuestion["threadId"];
+/**
+ * Touch gives no sign that someone is reading, so a question shown counts as chosen: a PM that
+ * loads or comes back later only adds previews. The choice moves when its question can no longer
+ * be read, and waits while nothing can be.
+ */
+export function openDeskPmQuestion(data: DeskPmQuestions, chosen: string | null) {
+  const open = data.questions.find((entry) => questionKey(entry) === chosen) ?? data.questions[0];
+  return { open, pinned: open ? questionKey(open) : chosen };
 }
 
-export const pinQuestion = (entry: DeskPmQuestion): PinnedQuestion => ({
-  key: questionKey(entry),
-  threadId: entry.threadId,
-});
+/** apps/mobile-nitro's composer at its tallest: a 140 pt draft, its controls and its padding. */
+const COMPOSER_HEIGHT = 204;
+/** The composer's gap above the screen's edge or the keyboard. */
+const COMPOSER_GAP = 24;
+/** What stays readable of the conversation. */
+const CONVERSATION_HEIGHT = 72;
 
 /**
- * While a PM is still loading, the oldest so far stays unpinned: an older one may yet arrive.
- * While the pinned question's PM cannot be read, its pin waits and another shows unpinned.
+ * About a third of the screen, or less where the keyboard and composer leave less. The card
+ * scrolls, so it never goes below one control's height. `keyboard` is what it covers above the
+ * bottom safe area.
  */
-export function openDeskPmQuestion(data: DeskPmQuestions, pinned: PinnedQuestion | null) {
-  const found = data.questions.find((entry) => questionKey(entry) === pinned?.key);
-  const open = found ?? data.questions[0];
-  const loading = data.unknown.some((entry) => entry.reason === "loading");
-  const held = !found && data.unknown.some((entry) => entry.threadId === pinned?.threadId);
-  return { open, pinned: found || loading || held || !open ? pinned : pinQuestion(open) };
+export function deskPmCardMaxHeight(space: {
+  readonly screen: number;
+  readonly top: number;
+  readonly bottom: number;
+  readonly keyboard: number;
+}): number {
+  const left =
+    space.screen -
+    space.top -
+    space.bottom -
+    space.keyboard -
+    COMPOSER_GAP -
+    COMPOSER_HEIGHT -
+    CONVERSATION_HEIGHT;
+  return Math.max(44, Math.min(Math.round(space.screen * 0.35), Math.round(left)));
+}
+
+/** client-runtime's own test for reading PM questions, so the card mounts only where it can show. */
+export function showsDeskPmQuestions(
+  config: ServerConfig | null,
+  threadId: DeskPmQuestion["threadId"],
+): boolean {
+  const desk = config?.deskPmQuestionCards;
+  return (
+    desk?.enabled === true &&
+    config?.settings.deskPmQuestionCardsEnabled !== false &&
+    desk.deskThreadId === threadId
+  );
 }
 
 /** The only things a press can do. None of them answers. */
