@@ -69,46 +69,90 @@ const threadState = (id: ThreadId, kind: string) => ({
 
 type Sources = Parameters<typeof createPhoneDeskPmQuestionsAtom>;
 
-/** The phone's wiring over made-up state, saying which PM threads it read. */
-function read(input: { enabled?: boolean; viewed?: ThreadId; kind?: string }) {
+/** The phone's wiring over made-up state that a test can change, saying which PM threads it read. */
+function phone(input: {
+  readonly pms: ReadonlyArray<ThreadId>;
+  readonly enabled?: boolean;
+  readonly kind?: string;
+}) {
   const value = <A>(a: A) => Atom.make(a).pipe(Atom.keepAlive);
   const subscribed: Array<ThreadId> = [];
   const config = value({
     settings: { deskPmQuestionCardsEnabled: input.enabled ?? true },
-    deskPmQuestionCards: { enabled: true, deskThreadId: desk, eligiblePmThreadIds: [first] },
+    deskPmQuestionCards: { enabled: true, deskThreadId: desk, eligiblePmThreadIds: input.pms },
   } as unknown as ServerConfig);
   const shellState = value({ status: "live", error: Option.none(), snapshot: Option.some({}) });
-  const phase = value("connected");
-  const shell = value({
-    id: first,
+  const connection = value("connected");
+  const shellOf = (id: ThreadId, waiting: boolean) => ({
+    id,
     projectId: ProjectId.make("project"),
-    title: "Router PM",
+    title: id === first ? "Router PM" : "Setup PM",
     archivedAt: null,
     deletedAt: null,
-    source: { pendingRuntimeRequest: {} },
+    source: { pendingRuntimeRequest: waiting ? {} : null },
   });
-  const confirmed = value(AsyncResult.success(threadState(first, input.kind ?? "user_input")));
+  const pms = new Map(
+    input.pms.map((id) => [
+      id,
+      {
+        shell: value<ReturnType<typeof shellOf> | null>(shellOf(id, true)),
+        confirmed: value<AsyncResult.AsyncResult<unknown>>(
+          AsyncResult.success(threadState(id, input.kind ?? "user_input")),
+        ),
+      },
+    ]),
+  );
   const retained = value(AsyncResult.success(threadState(second, "user_input")));
   const atom = createPhoneDeskPmQuestionsAtom(
     {
       serverConfigAtom: () => config,
       shellStateAtom: () => shellState,
-      threadShellAtom: () => shell,
-      connectionPhaseAtom: () => phase,
+      threadShellAtom: (ref: { threadId: ThreadId }) => pms.get(ref.threadId)!.shell,
+      connectionPhaseAtom: () => connection,
     } as unknown as Sources[0],
     {
       confirmedStateAtom: (_environment: EnvironmentId, threadId: ThreadId) => {
         subscribed.push(threadId);
-        return confirmed;
+        return pms.get(threadId)!.confirmed;
       },
       // The retained read still shows another question: reading it would be the bug.
       stateAtom: () => retained,
     } as unknown as Sources[1],
   );
   const registry = AtomRegistry.make();
-  const data = registry.get(atom({ environmentId, threadId: input.viewed ?? desk }));
-  registry.dispose();
-  return { data, subscribed };
+  return {
+    subscribed,
+    /** What Desk reads now. `null` is what a covered Desk passes. */
+    read: (viewed: ThreadId | null = desk) =>
+      registry.get(atom(viewed === null ? null : { environmentId, threadId: viewed })),
+    connect(online: boolean) {
+      registry.set(shellState, {
+        status: online ? "live" : "cached",
+        error: Option.none(),
+        snapshot: Option.some({}),
+      });
+      registry.set(connection, online ? "connected" : "reconnecting");
+    },
+    /** One PM: caught up, resubscribed and not yet caught up, dropped, answered or archived. */
+    pm(id: ThreadId, state: "live" | "loading" | "disconnected" | "answered" | "archived") {
+      const atoms = pms.get(id)!;
+      registry.set(atoms.shell, state === "archived" ? null : shellOf(id, state !== "answered"));
+      const live = threadState(id, "user_input");
+      registry.set(
+        atoms.confirmed,
+        state === "loading"
+          ? AsyncResult.initial()
+          : AsyncResult.success(
+              state === "disconnected" ? { ...live, status: "cached" as const } : live,
+            ),
+      );
+    },
+  };
+}
+
+function read(input: { enabled?: boolean; viewed?: ThreadId; kind?: string }) {
+  const app = phone({ ...input, pms: [first] });
+  return { data: app.read(input.viewed ?? desk), subscribed: app.subscribed };
 }
 
 type Data = ReturnType<typeof read>["data"];
@@ -168,57 +212,109 @@ describe("Desk PM questions on the phone", () => {
     );
   });
 
-  const older = entry(first);
-  const later = entry(second);
-  const unread = (threadId: ThreadId, reason: "loading" | "disconnected" | "failed") => ({
-    threadId,
-    reason,
-  });
-  /** Each read in turn, carrying the choice across as the card does. */
-  const openThrough = (...reads: ReadonlyArray<Data>) =>
-    reads.reduce<ReturnType<typeof openDeskPmQuestion>>(
-      (shown, next) => openDeskPmQuestion(next, shown.pinned),
-      { open: undefined, pinned: null },
-    ).open;
+  /** Desk as the card holds it: the choice carried from each read to the next. */
+  function card() {
+    const app = phone({ pms: [first, second] });
+    let pinned: Parameters<typeof openDeskPmQuestion>[1] = null;
+    const show = (viewed?: ThreadId | null) => {
+      const data = app.read(viewed);
+      const selection = openDeskPmQuestion(data, pinned);
+      pinned = selection.pinned;
+      return {
+        open: selection.open?.threadId,
+        ...deskPmCardModel(data, selection.open, false, "PM"),
+      };
+    };
+    /** The person presses Show on the later PM's preview. */
+    const choose = () => {
+      const press = show().previews[0]!.press;
+      if (press.type !== "show") throw new Error("not a Show press");
+      pinned = press.entry;
+      return show();
+    };
+    return { app, show, choose };
+  }
+  const names = (rows: ReadonlyArray<{ readonly name: string }>) => rows.map((row) => row.name);
 
-  it("never replaces the open card when another PM finishes loading or comes back", () => {
-    for (const reason of ["loading", "disconnected", "failed"] as const) {
-      const before = data({ questions: [later], unknown: [unread(first, reason)] });
-      expect(openThrough(before, data({ questions: [older, later] }))).toBe(later);
+  it("keeps the chosen question through Go and back while another PM loads first", () => {
+    const { app, show, choose } = card();
+    expect(choose().open).toBe(second);
+    expect(show(null).open).toBeUndefined();
+    app.pm(second, "loading");
+    const returned = show();
+    expect(returned.open).toBeUndefined();
+    expect(returned.notices).toMatchObject([{ name: "Setup PM", kind: "loading" }]);
+    expect(names(returned.previews)).toEqual(["Router PM"]);
+    app.pm(second, "live");
+    expect(show().open).toBe(second);
+  });
+
+  it("keeps the chosen question through a full drop, whichever PM returns first", () => {
+    for (const order of [
+      [first, second],
+      [second, first],
+    ]) {
+      const { app, show, choose } = card();
+      choose();
+      app.connect(false);
+      expect(show().open).toBeUndefined();
+      app.pm(first, "loading");
+      app.pm(second, "loading");
+      app.connect(true);
+      expect(show().open).toBeUndefined();
+      app.pm(order[0]!, "live");
+      expect(show().open).toBe(order[0] === second ? second : undefined);
+      app.pm(order[1]!, "live");
+      expect(show().open).toBe(second);
     }
   });
 
-  it("opens the oldest readable question, which then stays, when its PM cannot be read", () => {
-    const both = data({ questions: [older, later] });
-    const without = data({ questions: [later], unknown: [unread(first, "failed")] });
-    expect(openThrough(both, without)).toBe(later);
-    expect(openThrough(both, without, both)).toBe(later);
+  it("opens no other question while the chosen PM is disconnected", () => {
+    const { app, show, choose } = card();
+    choose();
+    app.pm(second, "disconnected");
+    const dropped = show();
+    expect(dropped.open).toBeUndefined();
+    expect(dropped.notices).toMatchObject([{ name: "Setup PM", kind: "disconnected" }]);
+    expect(names(dropped.previews)).toEqual(["Router PM"]);
+    app.pm(second, "live");
+    expect(show().open).toBe(second);
   });
 
-  it("returns to the same question after nothing could be read", () => {
-    const both = data({ questions: [older, later] });
-    const dropped = data({
-      unknown: [unread(first, "disconnected"), unread(second, "disconnected")],
-    });
-    const chosen = openDeskPmQuestion(both, questionKey(later)).pinned;
-    expect(openDeskPmQuestion(dropped, chosen)).toEqual({ open: undefined, pinned: chosen });
-    expect(openDeskPmQuestion(both, chosen).open).toBe(later);
+  it("opens the oldest once the chosen question was answered while Desk was covered", () => {
+    const { app, show, choose } = card();
+    choose();
+    show(null);
+    app.pm(second, "answered");
+    app.pm(first, "loading");
+    expect(show().open).toBeUndefined();
+    app.pm(first, "live");
+    expect(show().open).toBe(first);
   });
 
-  it("opens the oldest one left when the open question closes", () => {
+  it("opens the oldest when the chosen PM is archived", () => {
+    const { app, show, choose } = card();
+    choose();
+    app.pm(second, "archived");
+    expect(show().open).toBe(first);
+  });
+
+  it("switches on Show while the chosen PM cannot be read", () => {
+    const { app, show, choose } = card();
+    choose();
+    app.pm(second, "disconnected");
+    expect(choose().open).toBe(first);
+    app.pm(second, "live");
+    expect(show().open).toBe(first);
+  });
+
+  it("opens the oldest at first, and keeps previews oldest first", () => {
     const newest = { ...entry(second), requestId: RuntimeRequestId.make("newest") };
-    const all = data({ questions: [older, later, newest] });
-    const chosen = openDeskPmQuestion(all, questionKey(newest)).pinned;
-    expect(openDeskPmQuestion(data({ questions: [older, later] }), chosen).open).toBe(older);
-  });
-
-  it("switches on Show and keeps previews oldest first", () => {
-    const newest = { ...entry(second), requestId: RuntimeRequestId.make("newest") };
-    const all = data({ questions: [older, later, newest] });
-    const { open } = openDeskPmQuestion(all, questionKey(later));
-    expect(open).toBe(later);
+    const all = data({ questions: [entry(first), entry(second), newest] });
+    const { open } = openDeskPmQuestion(all, null);
+    expect(open).toBe(all.questions[0]);
     expect(deskPmCardModel(all, open, false, "PM").previews.map((preview) => preview.key)).toEqual([
-      questionKey(older),
+      questionKey(all.questions[1]!),
       questionKey(newest),
     ]);
   });
@@ -238,17 +334,18 @@ describe("Desk PM questions on the phone", () => {
   });
 
   it("caps the card by the space the keyboard and composer leave", () => {
-    // A 667 pt phone with the keyboard up and the longest draft.
-    const small = deskPmCardMaxHeight({ screen: 667, top: 64, bottom: 0, keyboard: 250 });
-    expect(small).toBeGreaterThanOrEqual(44);
-    // 24 pt bottom margin, 140 pt editor and 44 pt controls: the conversation keeps some room.
-    expect(667 - 64 - 250 - 24 - 140 - 44 - small).toBeGreaterThanOrEqual(72);
+    const small = { screen: 667, top: 64, bottom: 0 };
+    // A long draft with an attachment leaves nothing: no card while the keyboard is up.
+    expect(deskPmCardMaxHeight({ ...small, keyboard: 270 })).toBe(0);
+    expect(deskPmCardMaxHeight({ ...small, keyboard: 0 })).toBe(217);
     const tall = { screen: 932, top: 106, bottom: 34 };
-    expect(deskPmCardMaxHeight({ ...tall, keyboard: 302 })).toBe(190);
+    expect(deskPmCardMaxHeight({ ...tall, keyboard: 302 })).toBe(104);
     expect(deskPmCardMaxHeight({ ...tall, keyboard: 0 })).toBe(326);
-    expect(deskPmCardMaxHeight({ screen: 667, top: 64, bottom: 0, keyboard: 0 })).toBe(233);
-    // Too short for both: the card stays tall enough to scroll.
-    expect(deskPmCardMaxHeight({ screen: 375, top: 44, bottom: 21, keyboard: 200 })).toBe(44);
+    // One control's height left, and one point less.
+    expect(deskPmCardMaxHeight({ ...tall, screen: 872, keyboard: 302 })).toBe(44);
+    expect(deskPmCardMaxHeight({ ...tall, screen: 871, keyboard: 302 })).toBe(0);
+    // With no keyboard the card stays tall enough to scroll, however short the screen.
+    expect(deskPmCardMaxHeight({ screen: 375, top: 44, bottom: 21, keyboard: 0 })).toBe(44);
   });
 
   it("holds every question and option in full, and offers no way to answer", () => {
@@ -317,6 +414,8 @@ describe("Desk PM questions on the phone", () => {
     const waiting = data({ questions: [entry(first), entry(second)] });
     const folded = deskPmCardModel(waiting, waiting.questions[0], true, "PM");
     expect([folded.card?.body, folded.previews]).toEqual([null, []]);
+    // With nothing open there is no fold to reopen, so Show stays reachable.
+    expect(deskPmCardModel(waiting, undefined, true, "PM").previews).toHaveLength(2);
     expect(deskPmCardModel(data(), undefined, false, "PM")).toEqual({
       notices: [],
       card: undefined,

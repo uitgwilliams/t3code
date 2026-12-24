@@ -24,7 +24,6 @@ import {
   deskPmCardModel,
   deskPmCardMaxHeight,
   openDeskPmQuestion,
-  questionKey,
   showsDeskPmQuestions,
 } from "./deskPmQuestions.logic.ts";
 import { useScreenSize } from "./embedWidth.ts";
@@ -83,7 +82,7 @@ function DeskPmQuestions(props: { readonly threadRef: ScopedThreadRef }) {
   const theme = useTheme();
   const m = useMessages();
   const [collapsed, setCollapsed] = useState(false);
-  const [pinned, setPinned] = useState<string | null>(null);
+  const [pinned, setPinned] = useState<Parameters<typeof openDeskPmQuestion>[1]>(null);
   const selection = openDeskPmQuestion(data, pinned);
   if (selection.pinned !== pinned) setPinned(selection.pinned);
   const { notices, card, previews } = deskPmCardModel(
@@ -92,12 +91,14 @@ function DeskPmQuestions(props: { readonly threadRef: ScopedThreadRef }) {
     collapsed,
     m(msg("PM")),
   );
-  if (notices.length === 0 && !card) return null;
+  const maxHeight = deskPmCardMaxHeight({ screen: height, top, bottom, keyboard });
+  // Null, not unmounted: with no room there is no gap either, and the choice and fold stay.
+  if (maxHeight === 0 || (notices.length === 0 && !card)) return null;
   const press = (action: DeskPmPress) => {
     if (action.type === "toggle") {
       setCollapsed((value) => !value);
     } else if (action.type === "show") {
-      setPinned(questionKey(action.entry));
+      setPinned(action.entry);
     } else {
       const { threadId, name: title } = action;
       navigation.push("Thread", { environmentId, threadId, title, subtitle: "" });
@@ -115,10 +116,7 @@ function DeskPmQuestions(props: { readonly threadRef: ScopedThreadRef }) {
     <ScrollView
       contentInsetAdjustmentBehavior="never"
       isNestedScrollingEnabled
-      layout={{
-        flex: undefined,
-        maxHeight: deskPmCardMaxHeight({ screen: height, top, bottom, keyboard }),
-      }}
+      layout={{ flex: undefined, maxHeight }}
     >
       <ScrollViewContent layout={{ gap: 8 }}>
         {notices.map((notice) => {

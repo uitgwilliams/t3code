@@ -46,26 +46,33 @@ export function currentDeskPmQuestions(
 }
 
 /**
- * Touch gives no sign that someone is reading, so a question shown counts as chosen: a PM that
- * loads or comes back later only adds previews. The choice moves when its question can no longer
- * be read, and waits while nothing can be.
+ * Touch gives no sign that someone is reading, so a question shown counts as chosen. While its PM
+ * cannot be read, or nothing at all is listed (Desk covered, or reading again), the choice stays and
+ * no other question opens. Once it is gone, the oldest one opens.
  */
-export function openDeskPmQuestion(data: DeskPmQuestions, chosen: string | null) {
-  const open = data.questions.find((entry) => questionKey(entry) === chosen) ?? data.questions[0];
-  return { open, pinned: open ? questionKey(open) : chosen };
+export function openDeskPmQuestion(data: DeskPmQuestions, chosen: DeskPmQuestion | null) {
+  if (chosen === null) return { open: data.questions[0], pinned: data.questions[0] ?? null };
+  const kept = data.questions.find((entry) => questionKey(entry) === questionKey(chosen));
+  if (kept) return { open: kept, pinned: chosen };
+  const open = data.unknown.some((pm) => pm.threadId === chosen.threadId)
+    ? undefined
+    : data.questions[0];
+  return { open, pinned: open ?? chosen };
 }
 
 /** apps/mobile-nitro's composer at its tallest: a 140 pt draft, its controls and its padding. */
 const COMPOSER_HEIGHT = 204;
 /** The composer's gap above the screen's edge or the keyboard. */
 const COMPOSER_GAP = 24;
+/** The composer's row of attachments, and what parts it from the card. */
+const ATTACHMENT_ROW_HEIGHT = 86;
 /** What stays readable of the conversation. */
 const CONVERSATION_HEIGHT = 72;
 
 /**
  * About a third of the screen, or less where the keyboard and composer leave less. The card
- * scrolls, so it never goes below one control's height. `keyboard` is what it covers above the
- * bottom safe area.
+ * scrolls, so it keeps one control's height, except that with the keyboard up and less than that
+ * left it takes none. `keyboard` is what it covers above the bottom safe area.
  */
 export function deskPmCardMaxHeight(space: {
   readonly screen: number;
@@ -80,7 +87,9 @@ export function deskPmCardMaxHeight(space: {
     space.keyboard -
     COMPOSER_GAP -
     COMPOSER_HEIGHT -
+    ATTACHMENT_ROW_HEIGHT -
     CONVERSATION_HEIGHT;
+  if (space.keyboard > 0 && left < 44) return 0;
   return Math.max(44, Math.min(Math.round(space.screen * 0.35), Math.round(left)));
 }
 
@@ -156,15 +165,16 @@ export function deskPmCardModel(
           })),
         },
   };
-  const previews = collapsed
-    ? []
-    : data.questions
-        .filter((entry) => entry !== open)
-        .map((entry) => ({
-          key: questionKey(entry),
-          name: nameOf(entry.threadId),
-          text: entry.questions[0]?.question ?? "",
-          press: { type: "show", entry } as DeskPmPress,
-        }));
+  const previews =
+    collapsed && open
+      ? []
+      : data.questions
+          .filter((entry) => entry !== open)
+          .map((entry) => ({
+            key: questionKey(entry),
+            name: nameOf(entry.threadId),
+            text: entry.questions[0]?.question ?? "",
+            press: { type: "show", entry } as DeskPmPress,
+          }));
   return { notices, card, previews };
 }
