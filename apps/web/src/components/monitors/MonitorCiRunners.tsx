@@ -1,16 +1,19 @@
 import type { MonitorsCiBairHost, MonitorsCiSnapshot } from "@t3tools/contracts";
 import { part, plural, useGT, useMessages } from "gt-react";
+import { memo } from "react";
 import { useOpenLink } from "../../browser/useOpenLink";
+import { formatElapsedSeconds } from "../../lib/formatElapsed";
 import { cn } from "../../lib/utils";
 import { InlineButton } from "../ui/button";
 import {
+  buildCiHistoryChart,
   ciHoldSentence,
   ciJobBarColor,
   ciJobUrl,
   ciSlotReportNote,
   ciSlotSegments,
   resolveCiHostSlots,
-  type CiHistoryChart,
+  summarizeCiSlots,
 } from "./ciTab.logic";
 
 const DIM = "text-muted-foreground";
@@ -25,19 +28,55 @@ const HATCH = (share: number) =>
   `repeating-linear-gradient(135deg, color-mix(in srgb, var(--muted-foreground) ${share}%, transparent) 0 1.5px, transparent 1.5px 4px)`;
 const SLOT_HATCH = { used: null, ready: null, held: HATCH(100), unreported: HATCH(35) } as const;
 
-export function MonitorCiRunners({
+// Memoized, so the tab's one-second tick redraws neither these figures nor the runners.
+export const CiFreeSlots = memo(function CiFreeSlots({
   pools,
-  chart,
   live,
-  fmtDur,
 }: {
   pools: MonitorsCiSnapshot["pools"];
-  chart: CiHistoryChart | null;
   live: boolean;
-  fmtDur: (sec: number) => string;
+}) {
+  const gt = useGT();
+  const slots = summarizeCiSlots(pools, live);
+  const free = slots ? slots.ready + slots.held + slots.unreported : null;
+  const breakdown =
+    slots &&
+    (slots.atLeast
+      ? gt`${{ ready: slots.ready }} ready, at least ${{ held: slots.held }} not taking jobs, ${{ unreported: slots.unreported }} reason not reported`
+      : gt`${{ ready: slots.ready }} ready, ${{ held: slots.held }} not taking jobs, ${{ unreported: slots.unreported }} reason not reported`);
+  return (
+    <>
+      <div className="mt-1 text-xl font-semibold tabular-nums">
+        {free === null ? (
+          <span className={cn("text-sm font-normal", DIM)}>{gt`Not available`}</span>
+        ) : slots?.capped ? (
+          <span className="text-base">{gt`At least ${{ count: free }}`}</span>
+        ) : (
+          free
+        )}
+      </div>
+      {slots && <div className={cn("text-2xs tabular-nums", DIM)}>{breakdown}</div>}
+      {slots && slots.uncounted > 0 && (
+        <div className={cn("text-2xs tabular-nums", DIM)}>
+          {gt`${plural({ count: slots.uncounted }, { one: part`${{ count: slots.uncounted }} machine not counted`, other: part`${{ count: slots.uncounted }} machines not counted` })}`}
+        </div>
+      )}
+    </>
+  );
+});
+
+export const MonitorCiRunners = memo(function MonitorCiRunners({
+  snapshot,
+  live,
+}: {
+  snapshot: MonitorsCiSnapshot;
+  live: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
+  const { pools } = snapshot;
+  const chart = buildCiHistoryChart(snapshot.history, snapshot.updatedAtMs);
+  const fmtDur = (sec: number) => formatElapsedSeconds(sec, m);
   const openLink = useOpenLink(null);
   const na = gt`Not available`;
   const notReported = gt`Not reported`;
@@ -114,9 +153,12 @@ export function MonitorCiRunners({
     const note = ciSlotReportNote(row.slotHolds);
     const report = row.slotHolds;
     const label =
-      host.kind === "known"
-        ? gt`${{ host: row.host }}: ${{ used: host.inUse }} of ${{ slots: host.slots }} slots in use, ${{ ready: host.ready }} ready, ${{ held: host.held }} not taking jobs, ${{ unreported: host.unreported }} reason not reported`
-        : gt`${{ host: row.host }}: jobs in use not reported`;
+      host.kind !== "known"
+        ? undefined
+        : host.atLeast
+          ? gt`${{ host: row.host }}: ${{ used: host.inUse }} of ${{ slots: host.slots }} slots in use, ${{ ready: host.ready }} ready, at least ${{ held: host.held }} not taking jobs, ${{ unreported: host.unreported }} reason not reported`
+          : gt`${{ host: row.host }}: ${{ used: host.inUse }} of ${{ slots: host.slots }} slots in use, ${{ ready: host.ready }} ready, ${{ held: host.held }} not taking jobs, ${{ unreported: host.unreported }} reason not reported`;
+    const minimumHeld = host.kind === "known" && host.atLeast ? host.held : 0;
     const counts =
       host.kind === "closed"
         ? null
@@ -136,7 +178,7 @@ export function MonitorCiRunners({
     return (
       <li key={`${row.host}:${row.unit ?? index}`} data-host={row.host} className="border-t py-2">
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <span className="w-24 min-w-0 truncate font-medium">{row.host}</span>
+          <span className="max-w-full min-w-24 font-medium wrap-anywhere">{row.host}</span>
           {segments.length > 0 && (
             <span role="img" aria-label={label} className="flex min-w-16 flex-1 gap-0.5">
               {segments.map((segment) => (
@@ -157,7 +199,9 @@ export function MonitorCiRunners({
             </span>
           )}
           {counts && <span className="tabular-nums">{counts}</span>}
-          <span className={cn("ms-auto min-w-0 truncate", DIM)}>{row.state ?? notReported}</span>
+          <span className={cn("ms-auto min-w-0 wrap-anywhere", DIM)}>
+            {row.state ?? notReported}
+          </span>
         </div>
         <ul className="mt-1 grid gap-1">
           {host.kind === "closed" &&
@@ -177,6 +221,12 @@ export function MonitorCiRunners({
               "ready",
               "●",
               gt`${plural({ count: ready }, { one: part`${{ count: ready }} slot is ready.`, other: part`${{ count: ready }} slots are ready.` })}`,
+            )}
+          {minimumHeld > 0 &&
+            line(
+              "held",
+              "○",
+              gt`${plural({ count: minimumHeld }, { one: part`At least ${{ count: minimumHeld }} slot not taking jobs.`, other: part`At least ${{ count: minimumHeld }} slots not taking jobs.` })}`,
             )}
           {unreported > 0 &&
             line(
@@ -248,7 +298,7 @@ export function MonitorCiRunners({
                 <ul className={cn(!live && DIM)}>
                   {pool.items.map((runner) => (
                     <li key={runner.unit} className="flex flex-wrap justify-between gap-x-3">
-                      <span className="min-w-0 truncate">{runner.unit}</span>
+                      <span className="min-w-0 wrap-anywhere">{runner.unit}</span>
                       <span className={cn("tabular-nums", DIM)}>
                         {runner.state ?? notReported}
                         {" · "}
@@ -267,4 +317,4 @@ export function MonitorCiRunners({
       )}
     </section>
   );
-}
+});

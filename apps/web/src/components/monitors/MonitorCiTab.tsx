@@ -28,11 +28,10 @@ import {
   ciPrUrl,
   classifyCiJobs,
   resolveCiFeedView,
-  summarizeCiSlots,
   type CiConclusionKind,
 } from "./ciTab.logic";
 import { MonitorCiChart } from "./MonitorCiChart";
-import { MonitorCiRunners } from "./MonitorCiRunners";
+import { CiFreeSlots, MonitorCiRunners } from "./MonitorCiRunners";
 
 const CARD = "min-w-0 rounded-xl border bg-card p-3";
 const DIM = "text-muted-foreground";
@@ -159,8 +158,6 @@ export function MonitorCiTab({
   const oldestWait = jobs ? ciOldestWaitSec(jobs.waiting, view.clockMs) : null;
   const { recent, apiRequestsTotal } = snapshot;
   const dropped = snapshot.droppedRows ?? 0;
-  const slots = summarizeCiSlots(snapshot.pools, view.live);
-  const free = slots ? slots.ready + slots.held + slots.unreported : null;
   const runningLabel = gt({ context: "CI job state" })`Running`;
   const waitingLabel = gt({ context: "CI job state" })`Waiting`;
   const jobsCount = (count: number) =>
@@ -349,25 +346,7 @@ export function MonitorCiTab({
             )}
           >
             <div className={cn("text-xs", DIM)}>{gt`Free slots`}</div>
-            <div className="mt-1 text-xl font-semibold tabular-nums">
-              {free === null ? (
-                <span className={cn("text-sm font-normal", DIM)}>{na}</span>
-              ) : slots?.capped ? (
-                <span className="text-base">{gt`At least ${{ count: free }}`}</span>
-              ) : (
-                free
-              )}
-            </div>
-            {slots && (
-              <div className={cn("text-2xs tabular-nums", DIM)}>
-                {gt`${{ ready: slots.ready }} ready, ${{ held: slots.held }} not taking jobs, ${{ unreported: slots.unreported }} reason not reported`}
-              </div>
-            )}
-            {slots && slots.uncounted > 0 && (
-              <div className={cn("text-2xs tabular-nums", DIM)}>
-                {gt`${plural({ count: slots.uncounted }, { one: part`${{ count: slots.uncounted }} machine not counted`, other: part`${{ count: slots.uncounted }} machines not counted` })}`}
-              </div>
-            )}
+            <CiFreeSlots pools={snapshot.pools} live={view.live} />
           </div>
         </section>
         <div className="grid min-w-0 gap-3 @[900px]:grid-cols-[minmax(0,1.6fr)_minmax(0,1fr)] @[900px]:grid-rows-[auto_auto_1fr] @[900px]:items-start">
@@ -391,12 +370,7 @@ export function MonitorCiTab({
             ))}
           </section>
           <div className="min-w-0 @[900px]:col-start-2 @[900px]:row-span-3 @[900px]:row-start-1">
-            <MonitorCiRunners
-              pools={snapshot.pools}
-              chart={chart}
-              live={view.live}
-              fmtDur={fmtDur}
-            />
+            <MonitorCiRunners snapshot={snapshot} live={view.live} />
           </div>
           <section className={CARD}>
             {cardHead(

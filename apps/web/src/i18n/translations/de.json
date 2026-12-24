@@ -17243,6 +17243,14 @@
   "22f257d19888e1d5": "Jetzt",
   "27a4384311575e06": "Diagrammlegende",
   "1c662a5b7b74b8a9": "Unvollständige Minute",
+  "159e842df87d3410": [
+    ["ready"],
+    " bereit, mindestens ",
+    ["held"],
+    " nehmen keine Jobs an, ",
+    ["unreported"],
+    " ohne gemeldeten Grund"
+  ],
   "8ae150f20a4cea63": ["Job #", ["job"]],
   "3d9d88910b278526": "Grund nicht gemeldet",
   "b188b0edc08b4c07": [
@@ -17258,6 +17266,20 @@
   "9a5b037c32a14dcb": ["Neuer Versuch in ", ["duration"], "."],
   "086014d50966a7db": ["Abklingzeit ", ["duration"], "."],
   "1b2e21bec97ad2ae": ["Repository: ", ["repo"], "."],
+  "37a12c198239b4cf": [
+    ["host"],
+    ": ",
+    ["used"],
+    " von ",
+    ["slots"],
+    " Slots belegt, ",
+    ["ready"],
+    " bereit, mindestens ",
+    ["held"],
+    " nehmen keine Jobs an, ",
+    ["unreported"],
+    " ohne gemeldeten Grund"
+  ],
   "8b564e4634d894b1": [
     ["host"],
     ": ",
@@ -17272,7 +17294,6 @@
     ["unreported"],
     " ohne gemeldeten Grund"
   ],
-  "574a0819fae61ce3": [["host"], ": belegte Jobs nicht gemeldet"],
   "0b11022afde81428": "Der Slot-Bericht ist veraltet.",
   "7721c94f1fe63bda": "Der Slot-Bericht konnte nicht gelesen werden.",
   "687823570e602843": "Der Slot-Bericht verwendet eine nicht unterstützte Version.",
@@ -17290,6 +17311,16 @@
       {
         "one": [["count"], " Slot ist bereit."],
         "other": [["count"], " Slots sind bereit."]
+      }
+    ]
+  ],
+  "17bf1e6096097247": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Mindestens ", ["count"], " Slot nimmt keine Jobs an."],
+        "other": ["Mindestens ", ["count"], " Slots nehmen keine Jobs an."]
       }
     ]
   ],

@@ -18599,6 +18599,14 @@
   "22f257d19888e1d5": "Teraz",
   "27a4384311575e06": "Legenda wykresu",
   "1c662a5b7b74b8a9": "Niepełna minuta",
+  "159e842df87d3410": [
+    "gotowe: ",
+    ["ready"],
+    ", bez przyjmowania zadań: co najmniej ",
+    ["held"],
+    ", bez podanego powodu: ",
+    ["unreported"]
+  ],
   "8ae150f20a4cea63": ["Zadanie nr ", ["job"]],
   "3d9d88910b278526": "Nie podano powodu",
   "b188b0edc08b4c07": [
@@ -18616,6 +18624,19 @@
   "9a5b037c32a14dcb": ["Ponowna próba za ", ["duration"], "."],
   "086014d50966a7db": ["Czas wstrzymania ", ["duration"], "."],
   "1b2e21bec97ad2ae": ["Repozytorium: ", ["repo"], "."],
+  "37a12c198239b4cf": [
+    ["host"],
+    ": zajęte miejsca: ",
+    ["used"],
+    " z ",
+    ["slots"],
+    ", gotowe: ",
+    ["ready"],
+    ", bez przyjmowania zadań: co najmniej ",
+    ["held"],
+    ", bez podanego powodu: ",
+    ["unreported"]
+  ],
   "8b564e4634d894b1": [
     ["host"],
     ": zajęte miejsca: ",
@@ -18629,7 +18650,6 @@
     ", bez podanego powodu: ",
     ["unreported"]
   ],
-  "574a0819fae61ce3": [["host"], ": nie podano liczby zajętych zadań"],
   "0b11022afde81428": "Raport o miejscach jest nieaktualny.",
   "7721c94f1fe63bda": "Nie udało się odczytać raportu o miejscach.",
   "687823570e602843": "Raport o miejscach ma nieobsługiwaną wersję.",
@@ -18649,6 +18669,18 @@
         "few": [["count"], " miejsca są gotowe."],
         "many": [["count"], " miejsc jest gotowych."],
         "other": [["count"], " miejsca jest gotowe."]
+      }
+    ]
+  ],
+  "17bf1e6096097247": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Bez przyjmowania zadań: co najmniej ", ["count"], " miejsce."],
+        "few": ["Bez przyjmowania zadań: co najmniej ", ["count"], " miejsca."],
+        "many": ["Bez przyjmowania zadań: co najmniej ", ["count"], " miejsc."],
+        "other": ["Bez przyjmowania zadań: co najmniej ", ["count"], " miejsca."]
       }
     ]
   ],

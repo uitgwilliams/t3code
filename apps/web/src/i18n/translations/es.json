@@ -17161,6 +17161,14 @@
   "22f257d19888e1d5": "Ahora",
   "27a4384311575e06": "Leyenda del gráfico",
   "1c662a5b7b74b8a9": "Minuto parcial",
+  "159e842df87d3410": [
+    ["ready"],
+    " listas, al menos ",
+    ["held"],
+    " sin aceptar trabajos, ",
+    ["unreported"],
+    " sin motivo informado"
+  ],
   "8ae150f20a4cea63": ["Trabajo n.º ", ["job"]],
   "3d9d88910b278526": "Motivo no informado",
   "b188b0edc08b4c07": [
@@ -17176,6 +17184,20 @@
   "9a5b037c32a14dcb": ["Reintento en ", ["duration"], "."],
   "086014d50966a7db": ["Espera ", ["duration"], "."],
   "1b2e21bec97ad2ae": ["Repositorio: ", ["repo"], "."],
+  "37a12c198239b4cf": [
+    ["host"],
+    ": ",
+    ["used"],
+    " de ",
+    ["slots"],
+    " ranuras en uso, ",
+    ["ready"],
+    " listas, al menos ",
+    ["held"],
+    " sin aceptar trabajos, ",
+    ["unreported"],
+    " sin motivo informado"
+  ],
   "8b564e4634d894b1": [
     ["host"],
     ": ",
@@ -17190,7 +17212,6 @@
     ["unreported"],
     " sin motivo informado"
   ],
-  "574a0819fae61ce3": [["host"], ": trabajos en uso no informados"],
   "0b11022afde81428": "El informe de ranuras está desactualizado.",
   "7721c94f1fe63bda": "No se pudo leer el informe de ranuras.",
   "687823570e602843": "El informe de ranuras usa una versión no compatible.",
@@ -17208,6 +17229,16 @@
       {
         "one": [["count"], " ranura está lista."],
         "other": [["count"], " ranuras están listas."]
+      }
+    ]
+  ],
+  "17bf1e6096097247": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Al menos ", ["count"], " ranura sin aceptar trabajos."],
+        "other": ["Al menos ", ["count"], " ranuras sin aceptar trabajos."]
       }
     ]
   ],

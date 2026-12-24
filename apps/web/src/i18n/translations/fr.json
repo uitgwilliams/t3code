@@ -17264,6 +17264,14 @@
   "22f257d19888e1d5": "Maintenant",
   "27a4384311575e06": "Légende du graphique",
   "1c662a5b7b74b8a9": "Minute partielle",
+  "159e842df87d3410": [
+    ["ready"],
+    " prêts, au moins ",
+    ["held"],
+    " n’acceptent pas de tâches, ",
+    ["unreported"],
+    " sans motif signalé"
+  ],
   "8ae150f20a4cea63": ["Tâche n° ", ["job"]],
   "3d9d88910b278526": "Motif non signalé",
   "b188b0edc08b4c07": [
@@ -17279,6 +17287,20 @@
   "9a5b037c32a14dcb": ["Nouvel essai dans ", ["duration"], "."],
   "086014d50966a7db": ["Temporisation ", ["duration"], "."],
   "1b2e21bec97ad2ae": ["Dépôt : ", ["repo"], "."],
+  "37a12c198239b4cf": [
+    ["host"],
+    " : ",
+    ["used"],
+    " emplacements sur ",
+    ["slots"],
+    " occupés, ",
+    ["ready"],
+    " prêts, au moins ",
+    ["held"],
+    " n’acceptent pas de tâches, ",
+    ["unreported"],
+    " sans motif signalé"
+  ],
   "8b564e4634d894b1": [
     ["host"],
     " : ",
@@ -17293,7 +17315,6 @@
     ["unreported"],
     " sans motif signalé"
   ],
-  "574a0819fae61ce3": [["host"], " : tâches en cours non signalées"],
   "0b11022afde81428": "Le rapport des emplacements est périmé.",
   "7721c94f1fe63bda": "Le rapport des emplacements est illisible.",
   "687823570e602843": "Le rapport des emplacements utilise une version non prise en charge.",
@@ -17311,6 +17332,16 @@
       {
         "one": [["count"], " emplacement est prêt."],
         "other": [["count"], " emplacements sont prêts."]
+      }
+    ]
+  ],
+  "17bf1e6096097247": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Au moins ", ["count"], " emplacement n’accepte pas de tâches."],
+        "other": ["Au moins ", ["count"], " emplacements n’acceptent pas de tâches."]
       }
     ]
   ],

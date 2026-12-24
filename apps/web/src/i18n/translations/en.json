@@ -16947,6 +16947,14 @@
   "22f257d19888e1d5": "Now",
   "27a4384311575e06": "Chart legend",
   "1c662a5b7b74b8a9": "Partial minute",
+  "159e842df87d3410": [
+    ["ready"],
+    " ready, at least ",
+    ["held"],
+    " not taking jobs, ",
+    ["unreported"],
+    " reason not reported"
+  ],
   "8ae150f20a4cea63": ["Job #", ["job"]],
   "3d9d88910b278526": "Reason not reported",
   "b188b0edc08b4c07": [
@@ -16962,6 +16970,20 @@
   "9a5b037c32a14dcb": ["Retry in ", ["duration"], "."],
   "086014d50966a7db": ["Cooldown ", ["duration"], "."],
   "1b2e21bec97ad2ae": ["Repository: ", ["repo"], "."],
+  "37a12c198239b4cf": [
+    ["host"],
+    ": ",
+    ["used"],
+    " of ",
+    ["slots"],
+    " slots in use, ",
+    ["ready"],
+    " ready, at least ",
+    ["held"],
+    " not taking jobs, ",
+    ["unreported"],
+    " reason not reported"
+  ],
   "8b564e4634d894b1": [
     ["host"],
     ": ",
@@ -16976,7 +16998,6 @@
     ["unreported"],
     " reason not reported"
   ],
-  "574a0819fae61ce3": [["host"], ": jobs in use not reported"],
   "0b11022afde81428": "The slot report is out of date.",
   "7721c94f1fe63bda": "The slot report could not be read.",
   "687823570e602843": "The slot report uses an unsupported version.",
@@ -16994,6 +17015,16 @@
       {
         "one": [["count"], " slot is ready."],
         "other": [["count"], " slots are ready."]
+      }
+    ]
+  ],
+  "17bf1e6096097247": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["At least ", ["count"], " slot not taking jobs."],
+        "other": ["At least ", ["count"], " slots not taking jobs."]
       }
     ]
   ],

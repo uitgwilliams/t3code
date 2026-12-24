@@ -770,6 +770,42 @@ describe("CI slot counting", () => {
   });
 
   it.each([
+    ["one hold", [2], { held: 2, unreported: 1, atLeast: false }],
+    ["two holds that may cover one slot", [1, 1], { held: 1, unreported: 2, atLeast: true }],
+    ["holds of 1 and 2", [1, 2], { held: 2, unreported: 1, atLeast: true }],
+    ["one counted and one uncounted hold", [1, null], { held: 1, unreported: 2, atLeast: false }],
+    ["a hold larger than the free slots", [9], { held: 3, unreported: 0, atLeast: false }],
+  ] as const)("F-9: takes the largest hold from %s", (_name, counts, expected) => {
+    const items = counts.map((slots) => makeHold(slots));
+    const slotHolds = makeReport({ status: "reported", holds: { items, total: items.length } });
+    expect(resolveCiHostSlots(makeHost({ slotHolds }), true)).toMatchObject(expected);
+  });
+
+  it("F-9: has no minimum to announce when no slot is free", () => {
+    const items = [makeHold(1), makeHold(1)];
+    const slotHolds = makeReport({ status: "reported", holds: { items, total: 2 } });
+    expect(resolveCiHostSlots(makeHost({ slotHolds, activeJobs: 4 }), true)).toMatchObject({
+      held: 0,
+      atLeast: false,
+    });
+  });
+
+  it("F-9: carries one host's minimum into the total", () => {
+    const report = (items: ReturnType<typeof makeHold>[]) =>
+      makeReport({ status: "reported", holds: { items, total: items.length } });
+    const single = makeHost({ slotHolds: report([makeHold(1)]) });
+    const double = makeHost({ slotHolds: report([makeHold(1), makeHold(1)]) });
+    expect(summarizeCiSlots(poolsWith([single, single]), true)).toMatchObject({
+      held: 2,
+      atLeast: false,
+    });
+    expect(summarizeCiSlots(poolsWith([single, double]), true)).toMatchObject({
+      held: 2,
+      atLeast: true,
+    });
+  });
+
+  it.each([
     [{ slots: null }, "unknown"],
     [{ activeJobs: null }, "unknown"],
     [{ slots: -1 }, "unknown"],
@@ -785,12 +821,9 @@ describe("CI slot counting", () => {
       ciSlotSegments(resolveCiHostSlots(makeHost(overrides), true)).map((s) => s.kind);
     expect(kinds({})).toEqual(["used", "ready", "ready", "ready"]);
     expect(kinds({ slots: 100_000, activeJobs: 2 })).toEqual(["used", "ready"]);
-    expect(kinds({ slots: 3, activeJobs: null })).toEqual([
-      "unreported",
-      "unreported",
-      "unreported",
-    ]);
-    expect(kinds({ slots: 100_000, activeJobs: null })).toEqual(["unreported"]);
+    // F-10: unknown occupancy must not look like free slots.
+    expect(kinds({ slots: 3, activeJobs: null })).toEqual([]);
+    expect(kinds({ slots: 100_000, activeJobs: null })).toEqual([]);
     expect(kinds({ slots: null })).toEqual([]);
     expect(kinds({ slots: 0 })).toEqual([]);
     expect(kinds({ state: "standby" })).toEqual([]);
@@ -818,6 +851,6 @@ describe("CI slot counting", () => {
         poolsWith([makeHost(), makeHost({ activeJobs: null }), makeHost({ slots: 0 })], 5),
         true,
       ),
-    ).toEqual({ ready: 3, held: 0, unreported: 0, uncounted: 1, capped: true });
+    ).toEqual({ ready: 3, held: 0, unreported: 0, uncounted: 1, capped: true, atLeast: false });
   });
 });

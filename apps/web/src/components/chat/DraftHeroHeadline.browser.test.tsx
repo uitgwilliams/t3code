@@ -1311,16 +1311,23 @@ describe("Monitors CI tab", () => {
     });
     await expect.element(runners()).toBeVisible();
     await expect
-      .element(page.getByText("2 ready, 2 not taking jobs, 100001 reason not reported"))
+      .element(page.getByText("2 ready, at least 1 not taking jobs, 100002 reason not reported"))
       .toBeVisible();
     await expect
       .element(
         page.getByRole("img", {
-          name: "host-a: 3 of 6 slots in use, 0 ready, 2 not taking jobs, 1 reason not reported",
+          name: "host-a: 3 of 6 slots in use, 0 ready, at least 1 not taking jobs, 2 reason not reported",
         }),
       )
       .toBeVisible();
-    expect(slotKinds("host-a")).toEqual(["used", "used", "used", "held", "held", "unreported"]);
+    expect(slotKinds("host-a")).toEqual([
+      "used",
+      "used",
+      "used",
+      "held",
+      "unreported",
+      "unreported",
+    ]);
     expect(slotKinds("host-b")).toEqual(["used", "ready", "ready"]);
     expect(slotKinds("host-c")).toEqual(["unreported", "unreported"]);
     expect(slotKinds("host-d")).toEqual([]);
@@ -1332,7 +1339,8 @@ describe("Monitors CI tab", () => {
       "Retry in 2m 00s.",
       "Repository: example/app.",
       "2 slots are ready.",
-      "1 free slot: reason not reported",
+      "2 free slots: reason not reported",
+      "At least 1 slot not taking jobs.",
       "The slot report covers only a separately switched repository.",
       "The slot report could not be read.",
       "Standby. No slots are open.",
@@ -1358,9 +1366,101 @@ describe("Monitors CI tab", () => {
       .element(page.getByText("Last known figures. No slot is counted as ready."))
       .toBeVisible();
     await expect
-      .element(page.getByText("0 ready, 2 not taking jobs, 100003 reason not reported"))
+      .element(page.getByText("0 ready, at least 1 not taking jobs, 100004 reason not reported"))
       .toBeVisible();
     expect(slotKinds("host-b")).toEqual(["used", "unreported", "unreported"]);
+  });
+
+  const runnersCi = (
+    hosts: (
+      host: NonNullable<ReturnType<typeof syntheticPools>["bair"]>["items"][number],
+    ) => ReturnType<typeof syntheticPools>["bair"],
+  ): MonitorsCiState => {
+    const pools = syntheticPools();
+    return {
+      state: "ok",
+      staleCause: null,
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: syntheticCiSnapshot({ pools: { ...pools, bair: hosts(pools.bair!.items[0]!) } }),
+      lastGoodAtMs: CI_NOW,
+    };
+  };
+
+  it("F-10: draws no slot blocks when jobs in use are not reported", async () => {
+    const ci = runnersCi((row) => ({ items: [{ ...row, slots: 4, activeJobs: null }], total: 1 }));
+    await using _app = await setupCi([{ type: "ci", ci }]);
+    await expect.element(page.getByText("Jobs in use: not reported")).toBeVisible();
+    expect(slotKinds("host-a")).toEqual([]);
+    expect(document.querySelector('[data-host="host-a"] [role="img"]')).toBeNull();
+    expect(document.querySelector('[data-host="host-a"]')!.textContent).toContain(
+      "Not reported / 4",
+    );
+  });
+
+  it.each([
+    ["docked", [390, 844]],
+    ["docked", [1480, 900]],
+    ["off", [1480, 900]],
+    ["off", [390, 844]],
+  ] as const)(
+    "F-11: shows long host and unit names whole when %s at %j",
+    async (mode, viewport) => {
+      const prefix = "ci-regional-runner-with-a-long-shared-prefix-";
+      const names = [`${prefix}east`, `${prefix}west`];
+      const unit = `${prefix}linux-unit`;
+      const base = runnersCi((row) => ({
+        items: names.map((host) => ({ ...row, host, unit: host })),
+        total: 2,
+      }));
+      const ci: MonitorsCiState = {
+        ...base,
+        snapshot: {
+          ...base.snapshot!,
+          pools: {
+            ...base.snapshot!.pools!,
+            linux: { items: [{ unit, state: "active", vms: 2 }], total: 1 },
+          },
+        },
+      };
+      await using _app = await setupCi([{ type: "ci", ci }], {
+        ...(mode === "docked" ? { path: threadPath, mode } : {}),
+        viewport,
+      });
+      await expect.element(runners()).toBeVisible();
+      for (const name of [...names, unit]) {
+        const element = page.getByText(name, { exact: true }).element() as HTMLElement;
+        expect(element.scrollWidth, name).toBeLessThanOrEqual(element.clientWidth);
+      }
+      expect(document.documentElement.scrollWidth).toBeLessThanOrEqual(viewport[0]);
+    },
+  );
+
+  it("F-12: leaves the slot figures alone until the CI reading changes", async () => {
+    const { MonitorCiTab } = await import("../monitors/MonitorCiTab");
+    const reading = (updatedAtMs: number) => {
+      const ci = runnersCi((row) => ({ items: [{ ...row }], total: 1 }));
+      const reads = vi.fn(() => 6);
+      Object.defineProperty(ci.snapshot!.pools!.bair!.items[0]!, "slots", { get: reads });
+      return { ci: { ...ci, snapshot: { ...ci.snapshot!, updatedAtMs } }, reads };
+    };
+    let now = CI_NOW;
+    using _clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    const first = reading(CI_NOW - 8_000);
+    await using screen = await render(<MonitorCiTab ci={first.ci} connected failed={false} />);
+    await expect.element(runners()).toBeVisible();
+    expect(first.reads).toHaveBeenCalled();
+    first.reads.mockClear();
+    // A hardware-only frame re-renders the parent with the same CI reading.
+    await screen.rerender(<MonitorCiTab ci={first.ci} connected failed={false} />);
+    const age = () => document.body.textContent!.match(/Updated (.+?) ago/)?.[1];
+    const before = age();
+    now += 1_000;
+    await expect.poll(age, { timeout: 4_000 }).not.toBe(before);
+    expect(first.reads).not.toHaveBeenCalled();
+    const next = reading(CI_NOW);
+    await screen.rerender(<MonitorCiTab ci={next.ci} connected failed={false} />);
+    await expect.poll(() => next.reads.mock.calls.length).toBeGreaterThan(0);
   });
 
   it("reaches a held job's link by keyboard", async () => {

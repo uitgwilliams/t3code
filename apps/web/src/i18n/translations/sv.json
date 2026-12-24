@@ -17078,6 +17078,14 @@
   "22f257d19888e1d5": "Nu",
   "27a4384311575e06": "Diagramförklaring",
   "1c662a5b7b74b8a9": "Delvis minut",
+  "159e842df87d3410": [
+    ["ready"],
+    " redo, minst ",
+    ["held"],
+    " tar inte emot jobb, ",
+    ["unreported"],
+    " utan rapporterad orsak"
+  ],
   "8ae150f20a4cea63": ["Jobb nr ", ["job"]],
   "3d9d88910b278526": "Orsak inte rapporterad",
   "b188b0edc08b4c07": [
@@ -17093,6 +17101,20 @@
   "9a5b037c32a14dcb": ["Nytt försök om ", ["duration"], "."],
   "086014d50966a7db": ["Spärrtid ", ["duration"], "."],
   "1b2e21bec97ad2ae": ["Repository: ", ["repo"], "."],
+  "37a12c198239b4cf": [
+    ["host"],
+    ": ",
+    ["used"],
+    " av ",
+    ["slots"],
+    " platser används, ",
+    ["ready"],
+    " redo, minst ",
+    ["held"],
+    " tar inte emot jobb, ",
+    ["unreported"],
+    " utan rapporterad orsak"
+  ],
   "8b564e4634d894b1": [
     ["host"],
     ": ",
@@ -17107,7 +17129,6 @@
     ["unreported"],
     " utan rapporterad orsak"
   ],
-  "574a0819fae61ce3": [["host"], ": pågående jobb inte rapporterade"],
   "0b11022afde81428": "Platsrapporten är inaktuell.",
   "7721c94f1fe63bda": "Platsrapporten kunde inte läsas.",
   "687823570e602843": "Platsrapporten använder en version som inte stöds.",
@@ -17125,6 +17146,16 @@
       {
         "one": [["count"], " plats är redo."],
         "other": [["count"], " platser är redo."]
+      }
+    ]
+  ],
+  "17bf1e6096097247": [
+    [
+      "count",
+      "plural",
+      {
+        "one": ["Minst ", ["count"], " plats tar inte emot jobb."],
+        "other": ["Minst ", ["count"], " platser tar inte emot jobb."]
       }
     ]
   ],
