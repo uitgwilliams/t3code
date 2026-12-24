@@ -30,6 +30,12 @@ import * as PeerLinks from "./PeerLinks.ts";
 /** Long enough for the client to reach the linked environment and redeem it, and no longer. */
 const CLIENT_PAIRING_TTL = Duration.minutes(3);
 const CLIENT_LABEL_MAX_LENGTH = 80;
+// Recorded origins that show a person. Anything else, or none, may be an agent's old token.
+const PERSON_ORIGINS = new Set<AuthClientSessionProvenance["authKind"] | undefined>([
+  "ownerUi",
+  "connectDevice",
+  "cliPairing",
+]);
 
 const ClientPairingApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .add(EnvironmentHttpApi.groups.peerLink)
@@ -117,13 +123,10 @@ const makeIssuer = Effect.gen(function* () {
       : caller.label;
     const refusedByPolicy = (error: { readonly message: string }) =>
       Effect.fail(new PeerClientPairingRefused({ reason: "policy", message: error.message }));
-    // The linking server says whether its client is a known agent. Unsaid counts as one, and so
-    // does a code for another link. Never `false`: this server cannot vouch for a person there.
-    const agentOriginated =
-      request.link === undefined && request.agentOriginated === false ? null : true;
+    // Stored as an agent's: this server cannot vouch for a person there.
     const issuer = {
       sessionId: caller.sessionId,
-      provenance: { authKind: "mcpClient", agentOriginated },
+      provenance: { authKind: "mcpClient", agentOriginated: true },
     } as const;
     if (request.link !== undefined) {
       // A link pairing code, as this machine's own Sharing & access would mint: the full-access
@@ -154,7 +157,10 @@ const makeIssuer = Effect.gen(function* () {
         scopes,
         ttl: CLIENT_PAIRING_TTL,
         label: `${clientLabel} · via ${via}`,
-        provenance: EnvironmentAuth.pairedClientProvenance(issuer),
+        provenance: {
+          ...EnvironmentAuth.pairedClientProvenance(issuer),
+          ...(request.agentOriginated === false ? { linkedClientNotKnownAgent: true } : {}),
+        },
       })
       .pipe(Effect.catchTags({ ManagedPolicyRefusedError: refusedByPolicy }));
     return { credential: issued.credential, expiresAt: issued.expiresAt };
@@ -258,7 +264,9 @@ const make = Effect.gen(function* () {
     ask(input, client.sessionId, (clientLabel) => ({
       scopes: client.scopes,
       clientLabel,
-      agentOriginated: client.provenance?.agentOriginated === true,
+      agentOriginated:
+        client.provenance?.agentOriginated === true ||
+        !PERSON_ORIGINS.has(client.provenance?.rootAuthKind ?? client.provenance?.authKind),
     }));
 
   const requestForLink: PeerClientPairing["Service"]["requestForLink"] = (input, client) =>

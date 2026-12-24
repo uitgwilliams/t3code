@@ -1463,11 +1463,15 @@ it.effect("never makes the owner of a session that came from a linked machine", 
         );
       });
     const sessionId = AuthSessionId.make("linked");
-    const linked = EnvironmentAuth.pairedClientProvenance({
-      sessionId,
-      provenance: { authKind: "mcpClient", agentOriginated: null },
-    });
-    // What a linked person's session then pairs carries the link forward.
+    // What the box stores for a linked person's session.
+    const linked = {
+      ...EnvironmentAuth.pairedClientProvenance({
+        sessionId,
+        provenance: { authKind: "mcpClient", agentOriginated: true },
+      }),
+      linkedClientNotKnownAgent: true,
+    };
+    // What that session then pairs carries the link forward.
     const relinked = EnvironmentAuth.pairedClientProvenance({ sessionId, provenance: linked });
 
     expect(yield* upgraded(linked)).toEqual([false, false]);
