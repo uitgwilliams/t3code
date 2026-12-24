@@ -144,7 +144,7 @@ import { ThreadTerminalScreen } from "../terminal/ThreadTerminalScreen.tsx";
 import { useThreadTerminalMenu } from "../terminal/useThreadTerminalMenu.ts";
 import { ChildThreadApprovals } from "./ChildThreadApprovals.tsx";
 import { Composer, insertComposerCitation, useComposerQuoteLocked } from "./Composer.tsx";
-import { DeskPmQuestionsCard } from "./DeskPmQuestionsCard.tsx";
+import { DeskPmQuestionsRow } from "./DeskPmQuestionsRow.tsx";
 import { useThreadContentInsets, useTimelineEmbedWidth } from "./embedWidth.ts";
 import { GitOverviewScreen } from "./git/GitOverviewScreen.tsx";
 import { useThreadGitMenu } from "./git/useThreadGitMenu.ts";
@@ -1232,8 +1232,6 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
       userInput,
     ],
   );
-  // Set by Desk's question card alone, so it stays undefined on every other thread.
-  const [deskStackRoom, setDeskStackRoom] = useState<number>();
   const composerAccessory = useMemo(
     () => (
       <>
@@ -1273,7 +1271,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
           onOpenAgents={canUseInspectorColumn ? toggleAgentsInspector : undefined}
         />
         <PendingReviewComments threadRef={threadRef} onOpenReview={openThreadReview} />
-        <DeskPmQuestionsCard threadRef={threadRef} onStackRoom={setDeskStackRoom} />
+        <DeskPmQuestionsRow threadRef={threadRef} />
         {approval ? (
           <PendingApprovalCard
             key={approval.requestId}
@@ -1460,7 +1458,6 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
             workspaceMissing={missingWorkspace !== null}
             run={composerRun}
             accessory={composerAccessory}
-            stackRoom={deskStackRoom}
           />
         )}
       </KeyboardInset>

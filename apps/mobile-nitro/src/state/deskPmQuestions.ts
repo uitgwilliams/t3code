@@ -1,4 +1,7 @@
-import { createPhoneDeskPmQuestionsAtom } from "../features/thread/deskPmQuestions.logic.ts";
+import {
+  createDeskPmThreadAtom,
+  createPhoneDeskPmQuestionsAtom,
+} from "../features/thread/deskPmQuestions.logic.ts";
 import { environmentPresentations, environmentShell } from "./environments.ts";
 import { serverEnvironment } from "./server.ts";
 import { environmentThreads, environmentThreadShells } from "./threads.ts";
@@ -12,3 +15,5 @@ export const deskPmQuestionsAtom = createPhoneDeskPmQuestionsAtom(
   },
   environmentThreads,
 );
+
+export const deskPmThreadAtom = createDeskPmThreadAtom(serverEnvironment.configValueAtom);

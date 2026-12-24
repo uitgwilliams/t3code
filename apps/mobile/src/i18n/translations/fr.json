@@ -61,6 +61,7 @@
   "7ff599ce2f4147af": "Branches et worktrees",
   "32fc3d65c651252d": "Confirmer l’action",
   "ee4d104c54e60bd3": "Agents",
+  "820da7f447c1da21": "Questions des PM",
   "a3a757da09429992": "Travail en arrière-plan",
   "ee013911cb499b1e": "Pull requests associées",
   "ee6c5844f9bfa854": "Partager avec un invité",
@@ -3772,7 +3773,6 @@
   "65ad422d24f5314e": "Sélectionnez toutes les réponses qui s’appliquent",
   "822ab4b47830ae30": ["Lecture seule ici. Répondez à cette question dans le fil ", ["pm"], "."],
   "0bf3e61b3f12b77d": "Aller à cette question",
-  "e0ba023d2eefe008": ["Afficher la question de ", ["pm"]],
   "ae12c2b2be63ee1b": "Ou saisissez une réponse personnalisée",
   "3e6dabf84db3ba18": "Envoyer les réponses",
   "fab1b6c87b210073": "Ignorer sans répondre",
@@ -4067,6 +4067,17 @@
   "e83195b8efce45d6": "La discussion annexe n’est plus disponible.",
   "9f2c6d51d49ab51c": "Impossible de définir le mode d’autorisation de la discussion annexe.",
   "ca4a81232e0343af": "Impossible d’envoyer le message de la discussion annexe.",
+  "93dbeb668a3ba9cb": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " PM a besoin de vous"],
+        "other": [["count"], " PM ont besoin de vous"]
+      }
+    ]
+  ],
+  "ba3aa612f8fba1a8": "Questions des PM non chargées",
   "f79e35cb72c72980": "Mettre en file d’attente",
   "106be1e8dc6f2be8": "Réorienter",
   "c09ec4b564598a2f": "Redémarrer",
@@ -14616,6 +14627,7 @@
   "60c30249e2f08911": "quota",
   "d3763974939986f2": "pourcentage",
   "0f31682a17c49180": [["used"], " % utilisé"],
+  "47cb37877f66fcde": "Ouvrir les questions des PM",
   "8749e39296a549a2": "Saisie d’un secret en attente",
   "0625d22e1c6cc072": "Approbation en attente",
   "1e87bda69b6f79d8": "Question en attente",
@@ -14624,6 +14636,7 @@
   "c4955b010c0c6a0a": "Déconnecté",
   "9e201d42fef0380a": "Impossible de charger les questions",
   "b20087033a290a82": "PM",
+  "59cf0440e2e72094": "Aucune question en attente",
   "c65291bfb532a4a7": "Publiée · le PM continue de travailler",
   "360239229afd5a17": "À traiter uniquement dans le fil du PM",
   "0c8bc6bb26fed40e": ["Ouvrir ", ["pm"]],

@@ -61,6 +61,7 @@
   "7ff599ce2f4147af": "Grenar och worktrees",
   "32fc3d65c651252d": "Bekräfta åtgärd",
   "ee4d104c54e60bd3": "Agenter",
+  "820da7f447c1da21": "PM-frågor",
   "a3a757da09429992": "Bakgrundsarbete",
   "ee013911cb499b1e": "Länkade pull requests",
   "ee6c5844f9bfa854": "Dela med en gäst",
@@ -3728,7 +3729,6 @@
   "65ad422d24f5314e": "Välj alla som stämmer",
   "822ab4b47830ae30": ["Skrivskyddat här. Svara på frågan i tråden ", ["pm"], "."],
   "0bf3e61b3f12b77d": "Gå till den här frågan",
-  "e0ba023d2eefe008": ["Visa frågan från ", ["pm"]],
   "ae12c2b2be63ee1b": "Eller skriv ett eget svar",
   "3e6dabf84db3ba18": "Skicka svar",
   "fab1b6c87b210073": "Stäng utan att svara",
@@ -4019,6 +4019,17 @@
   "e83195b8efce45d6": "Sidochatten är inte längre tillgänglig.",
   "9f2c6d51d49ab51c": "Kunde inte ange sidochattens behörighetsläge.",
   "ca4a81232e0343af": "Kunde inte skicka sidochattens meddelande.",
+  "93dbeb668a3ba9cb": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " PM behöver dig"],
+        "other": [["count"], " PM behöver dig"]
+      }
+    ]
+  ],
+  "ba3aa612f8fba1a8": "PM-frågor har inte lästs in",
   "f79e35cb72c72980": "Köa",
   "106be1e8dc6f2be8": "Styr om",
   "c09ec4b564598a2f": "Starta om",
@@ -14418,6 +14429,7 @@
   "60c30249e2f08911": "kvot",
   "d3763974939986f2": "procent",
   "0f31682a17c49180": [["used"], " % använt"],
+  "47cb37877f66fcde": "Öppna PM-frågor",
   "8749e39296a549a2": "Väntar på en hemlighet",
   "0625d22e1c6cc072": "Väntar på godkännande",
   "1e87bda69b6f79d8": "En fråga väntar",
@@ -14426,6 +14438,7 @@
   "c4955b010c0c6a0a": "Frånkopplad",
   "9e201d42fef0380a": "Det gick inte att läsa in frågorna",
   "b20087033a290a82": "PM",
+  "59cf0440e2e72094": "Inga öppna frågor",
   "c65291bfb532a4a7": "Publicerad · PM fortsätter arbeta",
   "360239229afd5a17": "Hanteras bara i PM-tråden",
   "0c8bc6bb26fed40e": ["Öppna ", ["pm"]],

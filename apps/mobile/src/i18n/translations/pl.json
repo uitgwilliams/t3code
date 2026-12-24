@@ -61,6 +61,7 @@
   "7ff599ce2f4147af": "Gałęzie i worktree",
   "32fc3d65c651252d": "Potwierdź działanie",
   "ee4d104c54e60bd3": "Agenci",
+  "820da7f447c1da21": "Pytania od PM",
   "a3a757da09429992": "Praca w tle",
   "ee013911cb499b1e": "Powiązano pull requesty",
   "ee6c5844f9bfa854": "Udostępnij gościowi",
@@ -3878,7 +3879,6 @@
   "65ad422d24f5314e": "Zaznacz wszystkie pasujące odpowiedzi",
   "822ab4b47830ae30": ["Tutaj tylko do odczytu. Odpowiedz na to pytanie w wątku ", ["pm"], "."],
   "0bf3e61b3f12b77d": "Przejdź do tego pytania",
-  "e0ba023d2eefe008": ["Pokaż pytanie od ", ["pm"]],
   "ae12c2b2be63ee1b": "Albo wpisz własną odpowiedź",
   "3e6dabf84db3ba18": "Prześlij odpowiedzi",
   "fab1b6c87b210073": "Odrzuć bez odpowiadania",
@@ -4173,6 +4173,19 @@
   "e83195b8efce45d6": "Czat boczny nie jest już dostępny.",
   "9f2c6d51d49ab51c": "Nie udało się ustawić trybu uprawnień czatu bocznego.",
   "ca4a81232e0343af": "Nie udało się wysłać wiadomości czatu bocznego.",
+  "93dbeb668a3ba9cb": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " PM czeka na Ciebie"],
+        "few": [["count"], " PM czekają na Ciebie"],
+        "many": [["count"], " PM czeka na Ciebie"],
+        "other": [["count"], " PM czeka na Ciebie"]
+      }
+    ]
+  ],
+  "ba3aa612f8fba1a8": "Nie wczytano pytań od PM",
   "f79e35cb72c72980": "Kolejka",
   "106be1e8dc6f2be8": "Steruj",
   "c09ec4b564598a2f": "Uruchom ponownie",
@@ -15672,6 +15685,7 @@
   "60c30249e2f08911": "limit",
   "d3763974939986f2": "procent",
   "0f31682a17c49180": ["wykorzystano ", ["used"], "%"],
+  "47cb37877f66fcde": "Otwórz pytania od PM",
   "8749e39296a549a2": "Oczekiwanie na sekret",
   "0625d22e1c6cc072": "Oczekuje na zatwierdzenie",
   "1e87bda69b6f79d8": "Pytanie czeka",
@@ -15680,6 +15694,7 @@
   "c4955b010c0c6a0a": "Rozłączono",
   "9e201d42fef0380a": "Nie udało się wczytać pytań",
   "b20087033a290a82": "PM",
+  "59cf0440e2e72094": "Brak otwartych pytań",
   "c65291bfb532a4a7": "Opublikowane · PM pracuje dalej",
   "360239229afd5a17": "Obsługa tylko w wątku PM",
   "0c8bc6bb26fed40e": ["Otwórz ", ["pm"]],

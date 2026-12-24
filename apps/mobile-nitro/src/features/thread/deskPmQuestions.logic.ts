@@ -4,7 +4,11 @@ import {
   type DeskPmQuestion,
   type DeskPmQuestions,
 } from "@t3tools/client-runtime/state/threads";
-import type { ServerConfig } from "@t3tools/contracts";
+import type { EnvironmentId, ServerConfig } from "@t3tools/contracts";
+import { Atom } from "effect/reactivity";
+import { msg, part, plural } from "gt-i18n";
+
+import type { MessageResolver } from "../../i18n/messages.ts";
 
 type Sources = Parameters<typeof createDeskPmQuestionsAtom>[0];
 
@@ -23,7 +27,7 @@ export function createPhoneDeskPmQuestionsAtom<E>(
   });
 }
 
-export const questionKey = (entry: DeskPmQuestion) => `${entry.threadId}:${entry.requestId}`;
+const questionKey = (entry: DeskPmQuestion) => `${entry.threadId}:${entry.requestId}`;
 
 /**
  * A socket that has not answered since the app came back may be dead while it still reads "live",
@@ -46,162 +50,125 @@ export function currentDeskPmQuestions(
 }
 
 /**
- * Touch gives no sign that someone is reading, so a question shown counts as chosen. While its PM
- * cannot be read, or lists it without its text, the choice stays and no other question opens by
- * itself. Once it is closed it is forgotten and the oldest one opens. A card not shown, covered or
- * behind the keyboard, changes nothing.
+ * Desk's thread while its PM questions are on. A row or screen reads this and not the config, so
+ * an unrelated config change wakes no thread.
  */
-export function openDeskPmQuestion(
-  data: DeskPmQuestions,
-  chosen: DeskPmQuestion | null,
-  shown: boolean,
+export function createDeskPmThreadAtom(
+  serverConfigAtom: (environmentId: EnvironmentId) => Atom.Atom<ServerConfig | null>,
 ) {
-  if (!shown) return { open: undefined, pinned: chosen };
-  if (chosen !== null) {
-    const kept = data.questions.find((entry) => questionKey(entry) === questionKey(chosen));
-    const unread =
-      data.unknown.some((pm) => pm.threadId === chosen.threadId) ||
-      data.links.some((link) => link.threadId === chosen.threadId && link.kind === "question");
-    if (kept || unread) return { open: kept, pinned: chosen };
-  }
-  const open = data.questions[0];
-  return { open, pinned: open ?? null };
-}
-
-/** The keyboard hides the card: nothing fits between the conversation and the message box. */
-export function deskPmShown(focused: boolean, keyboard: number): boolean {
-  return focused && keyboard === 0;
-}
-
-/** What stays readable of the conversation below the navigation bar. */
-const CONVERSATION_HEIGHT = 72;
-
-/**
- * From there to the screen's edge. None where the card does not render: with the keyboard up, or
- * with nothing to show.
- */
-export function deskPmStackRoom(
-  screen: number,
-  top: number,
-  keyboard: number,
-  model: { readonly notices: ReadonlyArray<unknown>; readonly card: unknown },
-) {
-  const renders = keyboard === 0 && (model.notices.length > 0 || model.card !== undefined);
-  return renders ? screen - top - CONVERSATION_HEIGHT : undefined;
-}
-
-/**
- * Bounds the composer's stack, which sits `bottom` above the screen's edge. What does not fit
- * grows upward, so the message box stays on screen. Nothing changes where there is no room to hold.
- */
-export function deskPmStackLayout(room: number | undefined, bottom: number) {
-  return room === undefined
-    ? {}
-    : { maxHeight: room - bottom, justifyContent: "flex-end" as const };
-}
-
-/** The card is the only row of the stack that gives up height; it scrolls inside what it gets. */
-export function deskPmCardLayout(screen: number) {
-  return { flex: undefined, flexShrink: 1, minHeight: 44, maxHeight: Math.round(screen * 0.35) };
-}
-
-/** client-runtime's own test for reading PM questions, so the card mounts only where it can show. */
-export function showsDeskPmQuestions(
-  config: ServerConfig | null,
-  threadId: DeskPmQuestion["threadId"],
-): boolean {
-  const desk = config?.deskPmQuestionCards;
-  return (
-    desk?.enabled === true &&
-    config?.settings.deskPmQuestionCardsEnabled !== false &&
-    desk.deskThreadId === threadId
+  return Atom.family((environmentId: EnvironmentId) =>
+    Atom.map(serverConfigAtom(environmentId), (config) => {
+      // client-runtime's own test for reading PM questions.
+      const desk = config?.deskPmQuestionCards;
+      return desk?.enabled === true && config?.settings.deskPmQuestionCardsEnabled !== false
+        ? (desk.deskThreadId ?? undefined)
+        : undefined;
+    }),
   );
 }
 
-/** The only things a press can do. None of them answers. */
-export type DeskPmPress =
-  | { readonly type: "open"; readonly threadId: DeskPmQuestion["threadId"]; readonly name: string }
-  | { readonly type: "show"; readonly entry: DeskPmQuestion }
-  | { readonly type: "toggle" };
-
-/** What the card keeps from one read to the next. */
-export interface DeskPmHeld {
-  readonly pinned: DeskPmQuestion | null;
-  readonly collapsed: boolean;
+/** The one line above Desk's message box; undefined when there is nothing to open. */
+export function deskPmRow(data: DeskPmQuestions, m: MessageResolver) {
+  const waiting = [...data.questions, ...data.links];
+  const listed = waiting.length > 0 ? waiting : data.unknown;
+  if (listed.length === 0) return undefined;
+  const ids = [...new Set(listed.map((entry) => entry.threadId))];
+  const count = ids.length;
+  return {
+    title:
+      waiting.length > 0
+        ? m(
+            msg`${plural({ count }, { one: part`${{ count }} PM needs you`, other: part`${{ count }} PMs need you` })}`,
+          )
+        : // Nothing is known to be waiting on a PM that could not be read.
+          m(msg("PM questions not loaded")),
+    names: ids.map((id) => data.names[id] ?? m(msg("PM"))).join(", "),
+  };
 }
 
-export function pressDeskPmCard(
-  held: DeskPmHeld,
-  action: Exclude<DeskPmPress, { readonly type: "open" }>,
-): DeskPmHeld {
-  return action.type === "toggle"
-    ? { ...held, collapsed: !held.collapsed }
-    : { pinned: action.entry, collapsed: false };
+/** The only thing a press can do: open the PM. None of them answers. */
+export interface DeskPmGo {
+  readonly threadId: DeskPmQuestion["threadId"];
+  readonly name: string;
+}
+
+export function deskPmOpenParams(environmentId: EnvironmentId, go: DeskPmGo) {
+  return { environmentId, threadId: go.threadId, title: go.name, subtitle: "" };
 }
 
 export type DeskPmNoticeKind =
   | DeskPmQuestions["links"][number]["kind"]
   | DeskPmQuestions["unknown"][number]["reason"];
 
-/** Everything the card draws. A press exists only where this names one. */
-export function deskPmCardModel(
-  data: DeskPmQuestions,
-  open: DeskPmQuestion | undefined,
-  collapsed: boolean,
-  fallbackName: string,
-) {
-  const nameOf = (threadId: DeskPmQuestion["threadId"]) => data.names[threadId] ?? fallbackName;
-  const openThread = (threadId: DeskPmQuestion["threadId"]): DeskPmPress => ({
-    type: "open",
+/** Everything the screen draws from the PMs. */
+export function deskPmScreenModel(data: DeskPmQuestions, fallbackName: string) {
+  const go = (threadId: DeskPmQuestion["threadId"]): DeskPmGo => ({
     threadId,
-    name: nameOf(threadId),
+    name: data.names[threadId] ?? fallbackName,
   });
-  const toggle: DeskPmPress = { type: "toggle" };
   const notices = [
     ...data.links,
     ...data.unknown.map((entry) => ({ threadId: entry.threadId, kind: entry.reason })),
   ].map(({ threadId, kind }: { threadId: DeskPmQuestion["threadId"]; kind: DeskPmNoticeKind }) => ({
     key: `${threadId}:${kind}`,
-    name: nameOf(threadId),
+    name: go(threadId).name,
     kind,
     /** False where the PM could not be read, so nothing is known to be waiting there. */
     read: kind !== "loading" && kind !== "disconnected" && kind !== "failed",
-    press: openThread(threadId),
+    go: go(threadId),
   }));
-  const card = open && {
-    name: nameOf(open.threadId),
-    blocking: open.blocking,
-    subject: open.subject,
-    fold: toggle,
-    body: collapsed
-      ? null
-      : {
-          go: openThread(open.threadId),
-          questions: open.questions.map((question) => ({
-            id: question.id,
-            header: question.header,
-            text: question.question,
-            multiSelect: question.multiSelect,
-            options: question.options.map((option, index) => ({
-              // Two options may share a label.
-              key: `${index}:${option.label}`,
-              label: option.label,
-              description: option.description === option.label ? "" : option.description,
-              preview: option.preview,
-            })),
-          })),
-        },
-  };
-  const previews =
-    collapsed && open
-      ? []
-      : data.questions
-          .filter((entry) => entry !== open)
-          .map((entry) => ({
-            key: questionKey(entry),
-            name: nameOf(entry.threadId),
-            text: entry.questions[0]?.question ?? "",
-            press: { type: "show", entry } as DeskPmPress,
-          }));
-  return { notices, card, previews };
+  // Already oldest first.
+  const cards = data.questions.map((entry) => ({
+    key: questionKey(entry),
+    name: go(entry.threadId).name,
+    blocking: entry.blocking,
+    subject: entry.subject,
+    go: go(entry.threadId),
+    questions: entry.questions.map((question) => ({
+      id: question.id,
+      header: question.header,
+      text: question.question,
+      multiSelect: question.multiSelect,
+      options: question.options.map((option, index) => ({
+        // Two options may share a label.
+        key: `${index}:${option.label}`,
+        label: option.label,
+        description: option.description === option.label ? "" : option.description,
+        preview: option.preview,
+      })),
+    })),
+  }));
+  return { notices, cards, empty: notices.length === 0 && cards.length === 0 };
+}
+
+export interface DeskPmHeldScreen {
+  readonly data: DeskPmQuestions | undefined;
+  /** Covered, or back and still reading the PMs again. */
+  readonly returning: boolean;
+}
+
+/**
+ * A covered screen lets the PMs go and reads them afresh on the way back. What it last showed
+ * stands in until then: an emptied page would lose its place. While someone reads, the page
+ * follows every read.
+ */
+export function holdDeskPmScreen(
+  held: DeskPmHeldScreen,
+  read: DeskPmQuestions,
+  focused: boolean,
+): DeskPmHeldScreen {
+  if (!focused) {
+    return held.data === undefined || held.returning ? held : { ...held, returning: true };
+  }
+  const shown = held.data;
+  const rereading =
+    held.returning &&
+    shown !== undefined &&
+    read.unknown.some(
+      (pm) =>
+        pm.reason !== "failed" &&
+        [...shown.questions, ...shown.links].some((entry) => entry.threadId === pm.threadId),
+    );
+  if (rereading || (shown === read && !held.returning)) return held;
+  return { data: read, returning: false };
 }
