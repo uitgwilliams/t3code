@@ -148,17 +148,29 @@ export const layer = McpToolAccess.toLayer(
                 : undefined,
             );
             yield* assertSendableThread(projection.thread, caller?.id);
-            if (projection.thread.archivedAt !== null)
-              return yield* new OrchestratorMcpFailure({
-                code: "invalid_request",
-                message: "Unarchive the target thread before sending attachments.",
-              });
 
             const dispatch = Effect.fn("mcp.dispatchAttachmentSend")(function* (
               requestScope: McpInvocationContext.McpInvocationScope,
               requestKey: string | undefined,
               storedAttachments?: ReadonlyArray<ChatAttachment>,
             ) {
+              const { commandId, messageId } = yield* attachmentSendIds(
+                requestScope,
+                projection.thread.id,
+                requestKey,
+                input,
+                mode,
+              );
+              const isAcceptedReplay =
+                requestKey !== undefined &&
+                (logicalRequests !== undefined
+                  ? !(yield* logicalRequests.commandDidNotCommit(commandId))
+                  : yield* threads.hasReceipt(commandId));
+              if (projection.thread.archivedAt !== null && !isAcceptedReplay)
+                return yield* new OrchestratorMcpFailure({
+                  code: "invalid_request",
+                  message: "Unarchive the target thread before sending attachments.",
+                });
               const ownedAttachments =
                 storedAttachments ??
                 (input.attachments.every(Claims.attachmentIsPendingUpload)
@@ -174,13 +186,6 @@ export const layer = McpToolAccess.toLayer(
               const attachments = yield* resolveAttachmentReferences(
                 input.attachments,
                 ownedAttachments,
-              );
-              const { commandId, messageId } = yield* attachmentSendIds(
-                requestScope,
-                projection.thread.id,
-                requestKey,
-                input,
-                mode,
               );
               const result = yield* sendToThread({
                 retryable: requestKey !== undefined,
@@ -206,6 +211,11 @@ export const layer = McpToolAccess.toLayer(
                       return new OrchestratorMcpFailure({
                         code: "orchestration_error",
                         message: error.message,
+                      });
+                    case "OrchestratorCommandPreviouslyRejectedError":
+                      return new OrchestratorMcpFailure({
+                        code: "orchestration_error",
+                        message: error.detail,
                       });
                     default:
                       return isThreadManagementError(error)
@@ -257,6 +267,14 @@ export const layer = McpToolAccess.toLayer(
               {
                 canReleaseOnFailure: (key) =>
                   logicalRequests.commandDidNotCommit(
+                    stableCommandId({
+                      scope: logicalScope,
+                      requestKey: key,
+                      operation: "thread-send-attachments",
+                    }),
+                  ),
+                canRotateRejected: (key) =>
+                  logicalRequests.commandWasRejected(
                     stableCommandId({
                       scope: logicalScope,
                       requestKey: key,

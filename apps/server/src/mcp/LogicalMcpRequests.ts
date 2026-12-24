@@ -28,6 +28,7 @@ function canonicalContent(value: unknown): unknown {
 
 interface ReceiptPolicy<A> {
   readonly canReleaseOnFailure?: (key: string, replay: boolean) => Effect.Effect<boolean>;
+  readonly canRotateRejected?: (key: string) => Effect.Effect<boolean>;
   readonly shouldCache?: (result: A) => boolean;
 }
 
@@ -42,6 +43,7 @@ export class LogicalMcpRequests extends Context.Service<
       policy?: ReceiptPolicy<A>,
     ) => Effect.Effect<A, OrchestratorMcpFailure, R>;
     readonly commandDidNotCommit: (commandId: CommandId) => Effect.Effect<boolean>;
+    readonly commandWasRejected: (commandId: CommandId) => Effect.Effect<boolean>;
   }
 >()("t3/mcp/LogicalMcpRequests") {}
 
@@ -64,6 +66,17 @@ export const make = Effect.gen(function* () {
         WHERE command_id = ${commandId}
       `.pipe(
         Effect.map((rows) => rows.length === 0 || rows[0]!.status === "rejected"),
+        Effect.orElseSucceed(() => false),
+      ),
+  );
+
+  const commandWasRejected = Effect.fn("LogicalMcpRequests.commandWasRejected")(
+    (commandId: CommandId) =>
+      sql<{ readonly status: string }>`
+        SELECT status FROM orchestration_command_receipts
+        WHERE command_id = ${commandId}
+      `.pipe(
+        Effect.map((rows) => rows.length > 0 && rows[0]!.status === "rejected"),
         Effect.orElseSucceed(() => false),
       ),
   );
@@ -133,16 +146,32 @@ export const make = Effect.gen(function* () {
             Effect.mapError(storageFailure),
           );
         }
+        // A rejected command never wrote a message; rotate past it if its prior release was lost.
+        let generation = claim.generation;
+        let replay = claim.replay;
+        if (
+          replay &&
+          policy?.canRotateRejected !== undefined &&
+          (yield* policy.canRotateRejected(generation))
+        ) {
+          const next = yield* random.uuidV4();
+          yield* sql`
+            UPDATE g3_mcp_logical_requests SET generation = ${next}
+            WHERE request_scope = ${requestScope} AND generation = ${generation}
+              AND receipt IS NULL
+          `.pipe(Effect.mapError(storageFailure));
+          generation = next;
+          replay = false;
+        }
         // The reserved generation also keys the orchestration commit, including after a crash.
-        const value = yield* execute(claim.generation, claim.replay).pipe(
+        const value = yield* execute(generation, replay).pipe(
           Effect.tapError(() =>
             Effect.gen(function* () {
               const canRelease = policy?.canReleaseOnFailure;
-              if (canRelease === undefined || !(yield* canRelease(claim.generation, claim.replay)))
-                return;
+              if (canRelease === undefined || !(yield* canRelease(generation, replay))) return;
               yield* sql`
                 DELETE FROM g3_mcp_logical_requests
-                WHERE request_scope = ${requestScope} AND generation = ${claim.generation}
+                WHERE request_scope = ${requestScope} AND generation = ${generation}
                   AND receipt IS NULL
               `.pipe(
                 Effect.tapError(() =>
@@ -159,14 +188,14 @@ export const make = Effect.gen(function* () {
         );
         yield* sql`
             UPDATE g3_mcp_logical_requests SET receipt = ${receipt}
-            WHERE request_scope = ${requestScope} AND generation = ${claim.generation}
+            WHERE request_scope = ${requestScope} AND generation = ${generation}
           `.pipe(Effect.mapError(storageFailure));
         return value;
       }),
     );
   });
 
-  return LogicalMcpRequests.of({ run, commandDidNotCommit });
+  return LogicalMcpRequests.of({ run, commandDidNotCommit, commandWasRejected });
 });
 
 export const layer = Layer.effect(LogicalMcpRequests, make);

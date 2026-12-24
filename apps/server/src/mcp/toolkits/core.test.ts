@@ -2305,3 +2305,384 @@ it.effect(
       }).pipe(Effect.provide(bootLayer(false), { local: true }));
     }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
+
+it.effect(
+  "t3_thread_send_attachments preserves the accepted receipt status on lost-reply recovery after queued run cancellation",
+  () => {
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
+      instanceId: ProviderInstanceId.make("codex"),
+      driver: ProviderDriverKind.make("codex"),
+      model: "gpt-5",
+      cwd: process.cwd(),
+      capabilities: CodexProviderCapabilities,
+      turns,
+    });
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const sql = yield* SqlClient.SqlClient;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const callerScope = clientScope("full-access");
+      const call = (name: string, args: Record<string, unknown>) =>
+        server
+          .callTool({ name, arguments: args })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, callerScope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      const stageUpload = (name: string) =>
+        Effect.gen(function* () {
+          const upload = { type: "image", name, mimeType: "image/png", sizeBytes: 4 };
+          const prepared = yield* call("t3_attachment_prepare_upload", { upload });
+          const { attachmentId } = prepared.structuredContent as { readonly attachmentId: string };
+          yield* fs.writeFile(
+            path.join(config.attachmentsDir, `${attachmentId}.png`),
+            new Uint8Array(4),
+          );
+          return { ...upload, id: attachmentId };
+        });
+
+      // Start an active turn so the queued attachment stays queued until cancelled.
+      const firstFile = yield* stageUpload("active.png");
+      const started = yield* call("t3_thread_send_attachments", {
+        threadId,
+        mode: "queue",
+        message: "Active turn",
+        attachments: [firstFile],
+      });
+      expect(started.isError).toBe(false);
+      yield* worker.drain();
+      expect(turns).toHaveLength(1);
+
+      const queuedFile = yield* stageUpload("cancel.png");
+      const attachArgs = {
+        threadId,
+        mode: "queue" as const,
+        logicalRequestId: "lost-then-cancelled-attach",
+        message: "Queued attachment",
+        attachments: [queuedFile],
+      };
+      const attachSend = yield* call("t3_thread_send_attachments", attachArgs);
+      expect(attachSend.isError).toBe(false);
+      const attachFirst = attachSend.structuredContent as {
+        readonly threadId: ThreadId;
+        readonly messageId: MessageId;
+        readonly runId: RunId;
+        readonly status: string;
+      };
+      expect(attachFirst.status).toBe("queued");
+
+      // Simulate a lost reply before saving the MCP receipt, then cancel the queued run.
+      yield* sql`UPDATE g3_mcp_logical_requests SET receipt = NULL`;
+      yield* threads.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make("cancel-queued-attach"),
+        threadId,
+        runId: attachFirst.runId,
+      });
+
+      const attachRetry = yield* call("t3_thread_send_attachments", attachArgs);
+      expect(attachRetry.isError).toBe(false);
+      expect(attachRetry.structuredContent).toEqual(attachFirst);
+
+      // The persisted logical receipt must also retain the original queued status.
+      const saved = yield* sql<{ readonly receipt: string | null }>`
+        SELECT receipt FROM g3_mcp_logical_requests
+      `;
+      expect(JSON.parse(saved[0]!.receipt!)).toEqual(attachFirst);
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerAttachmentToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(AssetSigner.layer),
+          Layer.provideMerge(
+            layerCoreSupport({
+              seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId, { activeRunId: null })],
+              adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_send_attachments replays saved and lost-reply receipts after target archiving while refusing new sends",
+  () => {
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const sql = yield* SqlClient.SqlClient;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const call = (
+        name: string,
+        args: Record<string, unknown>,
+        invocation = clientScope("full-access"),
+      ) =>
+        server
+          .callTool({ name, arguments: args })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      const stageUpload = (name: string) =>
+        Effect.gen(function* () {
+          const upload = { type: "image", name, mimeType: "image/png", sizeBytes: 4 };
+          const prepared = yield* call("t3_attachment_prepare_upload", { upload });
+          const { attachmentId } = prepared.structuredContent as { readonly attachmentId: string };
+          yield* fs.writeFile(
+            path.join(config.attachmentsDir, `${attachmentId}.png`),
+            new Uint8Array(4),
+          );
+          return { ...upload, id: attachmentId };
+        });
+
+      const file1 = yield* stageUpload("archived-1.png");
+      const firstArgs = {
+        threadId,
+        logicalRequestId: "replay-after-archive",
+        mode: "queue" as const,
+        message: "Before archive",
+        attachments: [file1],
+      };
+      const first = yield* call("t3_thread_send_attachments", firstArgs);
+      expect(first.isError).toBe(false);
+
+      // Archive the target thread via the real orchestration command.
+      yield* threads.dispatch({
+        type: "thread.archive",
+        commandId: CommandId.make("archive-attachment-target"),
+        threadId,
+      });
+
+      // Authorized retry with saved receipt succeeds.
+      const savedReplay = yield* call("t3_thread_send_attachments", firstArgs);
+      expect(savedReplay.isError).toBe(false);
+      expect(savedReplay.structuredContent).toEqual(first.structuredContent);
+
+      // Access/mode checks still run before replay on an archived target.
+      expect(
+        declaredFailure(
+          yield* call("t3_thread_send_attachments", firstArgs, clientScope("approval-required")),
+        ),
+      ).toMatchObject({ code: "runtime_mode_escalation_denied" });
+
+      // Lost-reply recovery (receipt cleared) also replays the accepted send after archiving.
+      yield* sql`UPDATE g3_mcp_logical_requests SET receipt = NULL`;
+      const lostReplay = yield* call("t3_thread_send_attachments", firstArgs);
+      expect(lostReplay.isError).toBe(false);
+      expect(lostReplay.structuredContent).toEqual(first.structuredContent);
+
+      // A NEW send to the archived thread is still refused with today's exact message.
+      const file2 = yield* stageUpload("archived-2.png");
+      for (const newArgs of [
+        { threadId, message: "New unkeyed", attachments: [file2] },
+        {
+          threadId,
+          logicalRequestId: "new-on-archived",
+          message: "New logical",
+          attachments: [file2],
+        },
+      ]) {
+        expect(declaredFailure(yield* call("t3_thread_send_attachments", newArgs))).toMatchObject({
+          code: "invalid_request",
+          message: "Unarchive the target thread before sending attachments.",
+        });
+      }
+      expect((yield* threads.getThreadRecords(threadId, ["messages"])).messages).toHaveLength(1);
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerAttachmentToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(AssetSigner.layer),
+          Layer.provideMerge(
+            layerCoreSupport({
+              seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId, { activeRunId: null })],
+              adapterRegistry: ProviderAdapterRegistry.layerSingle(
+                McpToolkitSupport.makeScriptedProviderAdapter({
+                  instanceId: ProviderInstanceId.make("codex"),
+                  driver: ProviderDriverKind.make("codex"),
+                  model: "gpt-5",
+                  cwd: process.cwd(),
+                  capabilities: CodexProviderCapabilities,
+                  turns,
+                }),
+              ),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);
+
+it.effect(
+  "t3_thread_send_attachments recovers after a rejected command without false key conflicts",
+  () => {
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    let forceRejectedDispatch = false;
+    return Effect.gen(function* () {
+      const server = yield* McpServer.McpServer;
+      const threads = yield* ThreadManagement.ThreadManagementService;
+      const sql = yield* SqlClient.SqlClient;
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const call = (
+        name: string,
+        args: Record<string, unknown>,
+        invocation = clientScope("full-access"),
+      ) =>
+        server
+          .callTool({ name, arguments: args })
+          .pipe(
+            Effect.provideService(McpInvocationContext.McpInvocationContext, invocation),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      const stageUpload = (name: string) =>
+        Effect.gen(function* () {
+          const upload = { type: "image", name, mimeType: "image/png", sizeBytes: 4 };
+          const prepared = yield* call("t3_attachment_prepare_upload", { upload });
+          const { attachmentId } = prepared.structuredContent as { readonly attachmentId: string };
+          yield* fs.writeFile(
+            path.join(config.attachmentsDir, `${attachmentId}.png`),
+            new Uint8Array(4),
+          );
+          return { ...upload, id: attachmentId };
+        });
+
+      // 1. Crash-window retained logical reservation after a stored rejected command.
+      const logicalFile = yield* stageUpload("rejected-logical.png");
+      const logicalArgs = {
+        threadId,
+        logicalRequestId: "rejected-then-retried",
+        mode: "queue" as const,
+        message: "Retry after rejection",
+        attachments: [logicalFile],
+      };
+      yield* sql`
+        CREATE TRIGGER block_logical_delete
+        BEFORE DELETE ON g3_mcp_logical_requests
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated crash before release');
+        END
+      `;
+      forceRejectedDispatch = true;
+      const firstFailed = yield* call("t3_thread_send_attachments", logicalArgs);
+      expect(firstFailed.isError).toBe(true);
+      forceRejectedDispatch = false;
+      yield* sql`DROP TRIGGER block_logical_delete`;
+
+      // Verify the rejected orchestration receipt and retained logical reservation exist with no message.
+      const rejectedRows = yield* sql<{ readonly status: string }>`
+        SELECT status FROM orchestration_command_receipts
+      `;
+      expect(rejectedRows).toEqual([{ status: "rejected" }]);
+      const retainedLogical = yield* sql<{ readonly receipt: string | null }>`
+        SELECT receipt FROM g3_mcp_logical_requests
+      `;
+      expect(retainedLogical).toEqual([{ receipt: null }]);
+      expect((yield* threads.getThreadRecords(threadId, ["messages"])).messages).toHaveLength(0);
+
+      // Two concurrent retries must rotate past the rejected command and create exactly one message.
+      const [retryA, retryB] = yield* Effect.all(
+        [
+          call("t3_thread_send_attachments", logicalArgs),
+          call("t3_thread_send_attachments", logicalArgs),
+        ],
+        { concurrency: 2 },
+      );
+      expect(retryA.isError).toBe(false);
+      expect(retryB.isError).toBe(false);
+      expect(retryB.structuredContent).toEqual(retryA.structuredContent);
+      expect((yield* threads.getThreadRecords(threadId, ["messages"])).messages).toHaveLength(1);
+
+      // 2. Legacy clientRequestId-only retry after a stored rejection returns the real rejection reason, not false conflict.
+      const clientFile = yield* stageUpload("rejected-client.png");
+      const clientArgs = {
+        threadId,
+        clientRequestId: "rejected-client-key",
+        message: "Client rejected",
+        attachments: [clientFile],
+      };
+      forceRejectedDispatch = true;
+      const clientFirst = yield* call("t3_thread_send_attachments", clientArgs);
+      expect(clientFirst.isError).toBe(true);
+      forceRejectedDispatch = false;
+      const clientRetry = yield* call("t3_thread_send_attachments", clientArgs);
+      const clientFailure = declaredFailure(clientRetry);
+      expect(clientFailure).toMatchObject({ code: "orchestration_error" });
+      expect(clientFailure.message).not.toContain("already used for another send");
+
+      // 3. Real key conflict on an accepted clientRequestId still returns the conflict text.
+      const conflictFile = yield* stageUpload("accepted-client.png");
+      const acceptedArgs = {
+        threadId,
+        clientRequestId: "accepted-client-key",
+        message: "Original",
+        attachments: [conflictFile],
+      };
+      expect((yield* call("t3_thread_send_attachments", acceptedArgs)).isError).toBe(false);
+      expect(
+        declaredFailure(
+          yield* call("t3_thread_send_attachments", { ...acceptedArgs, message: "Different" }),
+        ),
+      ).toMatchObject({
+        code: "invalid_request",
+        message:
+          "This clientRequestId was already used for another send. Use a new key for a new message.",
+      });
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerAttachmentToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(AssetSigner.layer),
+          Layer.provideMerge(
+            layerCoreSupport({
+              seedThreads: [McpToolAccessTestkit.liveThreadShell(threadId, { activeRunId: null })],
+              adapterRegistry: ProviderAdapterRegistry.layerSingle(
+                McpToolkitSupport.makeScriptedProviderAdapter({
+                  instanceId: ProviderInstanceId.make("codex"),
+                  driver: ProviderDriverKind.make("codex"),
+                  model: "gpt-5",
+                  cwd: process.cwd(),
+                  capabilities: CodexProviderCapabilities,
+                  turns,
+                }),
+              ),
+              wrapThreads: (real) => ({
+                sendToThread: (input) =>
+                  forceRejectedDispatch
+                    ? real
+                        .dispatch({
+                          type: "message.dispatch",
+                          commandId: input.commandId,
+                          threadId: input.threadId,
+                          messageId: input.messageId,
+                          text: input.text,
+                          attachments: input.attachments,
+                          dispatchMode: {
+                            type: "steer_active",
+                            targetRunId: RunId.make("run:nonexistent-target"),
+                          },
+                          createdBy: input.createdBy,
+                          creationSource: input.creationSource,
+                        })
+                        .pipe(Effect.as(undefined as never))
+                    : real.sendToThread(input),
+              }),
+            }),
+          ),
+        ),
+      ),
+    );
+  },
+);

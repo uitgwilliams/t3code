@@ -7,11 +7,16 @@ import {
   AuthProvidersManageScope,
   type ChatAttachment,
   type CommandId,
+  type MessageId,
   type OrchestrationV2Command,
+  type OrchestrationV2RunStatus,
+  type RunId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import { extractedTextPath } from "../attachmentPaths.ts";
 import * as Stream from "effect/Stream";
 import {
@@ -21,6 +26,8 @@ import {
 } from "../attachmentStore.ts";
 import { rpcAuthorizationError } from "../auth/RpcAuthorization.ts";
 import * as ServerConfig from "../config.ts";
+import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as EventStore from "./EventStore.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 
 import * as AttachmentClaims from "./AttachmentClaims.ts";
@@ -389,6 +396,64 @@ const sendToThread = Effect.fn("ThreadMessageIntake.sendToThread")(function* (
 
 export const makeAttachmentSender = Effect.gen(function* () {
   const sends = yield* KeyedLock.make<CommandId>();
+  const receiptStore = yield* Effect.serviceOption(CommandReceiptStore.CommandReceiptStoreV2);
+  const sql = yield* Effect.serviceOption(SqlClient.SqlClient);
+  const eventStore = yield* Effect.serviceOption(EventStore.EventStoreV2);
+
+  const readReceipt = (commandId: CommandId) =>
+    Option.isSome(receiptStore)
+      ? receiptStore.value.getByCommandId(commandId).pipe(
+          Effect.map(
+            Option.map((receipt) => ({
+              status: receipt.status,
+              error: receipt.error,
+            })),
+          ),
+          Effect.orElseSucceed(() => Option.none()),
+        )
+      : Option.isSome(sql)
+        ? sql.value<{
+            readonly status: "accepted" | "rejected";
+            readonly error: string | null;
+          }>`
+            SELECT status, error FROM orchestration_command_receipts
+            WHERE command_id = ${commandId}
+          `.pipe(
+            Effect.map((rows) => Option.fromNullishOr(rows[0])),
+            Effect.orElseSucceed(() => Option.none()),
+          )
+        : Effect.succeedNone;
+
+  const acceptedRunStatus = Effect.fn("ThreadMessageIntake.acceptedRunStatus")(function* (
+    commandId: CommandId,
+    run: { readonly id: RunId; readonly status: OrchestrationV2RunStatus },
+    messageId: MessageId,
+  ) {
+    if (Option.isNone(eventStore)) return run.status;
+    const stored = yield* eventStore.value.readByCommandId({ commandId }).pipe(
+      Stream.runCollect,
+      Effect.orElseSucceed(() => []),
+    );
+    let status: OrchestrationV2RunStatus | undefined;
+    for (const { event } of stored) {
+      if (
+        (event.type === "run.created" || event.type === "run.updated") &&
+        event.payload.id === run.id
+      ) {
+        status = event.payload.status;
+      }
+    }
+    if (status !== undefined) return status;
+    const steered = stored.some(
+      ({ event }) =>
+        event.type === "turn-item.updated" &&
+        event.payload.type === "user_message" &&
+        event.payload.messageId === messageId &&
+        event.payload.inputIntent === "steer",
+    );
+    return steered ? ("running" as const) : run.status;
+  });
+
   return Effect.fn("ThreadMessageIntake.sendAttachments")(function* ({
     retryable,
     ...input
@@ -400,12 +465,21 @@ export const makeAttachmentSender = Effect.gen(function* () {
       Effect.gen(function* () {
         const threads = yield* ThreadManagement.ThreadManagementService;
         if (!(yield* threads.hasReceipt(input.commandId))) return yield* sendToThread(input);
+        const receipt = yield* readReceipt(input.commandId);
+        if (Option.isSome(receipt) && receipt.value.status === "rejected") {
+          return yield* new Orchestrator.OrchestratorCommandPreviouslyRejectedError({
+            commandId: input.commandId,
+            commandType: "message.dispatch",
+            detail: receipt.value.error ?? "Previously rejected.",
+          });
+        }
         const { runs } = yield* threads.getProjectThreadRecords(input, ["runs"], {
           runForMessageId: input.messageId,
         });
         const run = runs[0];
         if (run === undefined) return yield* new AttachmentSendConflictError();
-        return { run };
+        const status = yield* acceptedRunStatus(input.commandId, run, input.messageId);
+        return { run: status === run.status ? run : { ...run, status } };
       }),
     );
   });
