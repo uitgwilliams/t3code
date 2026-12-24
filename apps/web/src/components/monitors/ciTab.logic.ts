@@ -28,6 +28,16 @@ const CONCLUSION_MAP = {
 export type CiConclusionKind = (typeof CONCLUSION_MAP)[keyof typeof CONCLUSION_MAP] | "unknown";
 const CONCLUSIONS = new Map<string, CiConclusionKind>(Object.entries(CONCLUSION_MAP));
 
+// Any reported list, even an empty one, is a reading.
+function hasCiReadings({ jobs, recent, pools, history }: MonitorsCiSnapshot) {
+  return (
+    jobs !== null ||
+    recent !== null ||
+    Object.values(pools ?? {}).some((pool) => pool !== null) ||
+    Object.values(history ?? {}).some((series) => series.points.length > 0)
+  );
+}
+
 export function resolveCiFeedView(
   ci: MonitorsCiState | null,
   connected: boolean,
@@ -46,15 +56,11 @@ export function resolveCiFeedView(
   const delta = refMs === null ? null : Math.floor((nowMs - refMs) / 1000);
   const staleCause = kind === "stale" ? (ci?.staleCause ?? "age") : null;
   const live = kind === "ok" && !snapshot?.pollFailed;
-  // A current file that reports nothing at all. An empty queue or pool list is a reading.
-  const noReadings =
-    kind === "ok" &&
-    snapshot !== null &&
-    snapshot.jobs === null &&
-    snapshot.pools === null &&
-    snapshot.history === null;
   return {
-    kind: noReadings ? ("no_readings" as const) : kind,
+    kind:
+      kind === "ok" && snapshot !== null && !hasCiReadings(snapshot)
+        ? ("no_readings" as const)
+        : kind,
     staleCause,
     snapshot,
     live,

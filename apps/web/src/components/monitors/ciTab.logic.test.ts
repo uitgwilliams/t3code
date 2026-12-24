@@ -126,22 +126,37 @@ describe("resolveCiFeedView", () => {
     });
   });
 
-  it("names a current snapshot with no readings without making it stale", () => {
-    const snapshot = makeSnapshot({ jobs: null });
-    expect(resolveCiFeedView(makeCiState({ snapshot }), true, false, NOW)).toMatchObject({
+  // What the server parser returns for `"pools": {}`.
+  const unreportedPools = { linux: null, win: null, g3: null, bair: null };
+  const emptyList = { items: [], total: 0 };
+  const unread = { history: null, pools: null, jobs: null, recent: null };
+  const liveKind = (readings: Partial<MonitorsCiSnapshot>) => {
+    const state = makeCiState({ snapshot: makeSnapshot({ ...unread, ...readings }) });
+    return resolveCiFeedView(state, true, false, NOW);
+  };
+
+  it.each<[string, Partial<MonitorsCiSnapshot>]>([
+    ["nothing", {}],
+    ["all-null pools", { pools: unreportedPools }],
+    ["an empty history", { history: {} }],
+    ["only empty series", { history: { "pool-a": { points: [], total: 0 } } }],
+  ])("names a current snapshot with %s as having no readings", (_name, readings) => {
+    expect(liveKind(readings)).toMatchObject({
       kind: "no_readings",
       live: true,
       muted: false,
       ageSec: 8,
     });
-    const readings: Partial<MonitorsCiSnapshot>[] = [
-      { jobs: { items: [], total: 0 } },
-      { history: {} },
-    ];
-    for (const reading of readings) {
-      const state = makeCiState({ snapshot: makeSnapshot({ jobs: null, ...reading }) });
-      expect(resolveCiFeedView(state, true, false, NOW).kind).toBe("ok");
-    }
+  });
+
+  const point = { atMs: NOW - 60_000, running: 0, queued: 0, hosts: null };
+  it.each<[string, Partial<MonitorsCiSnapshot>]>([
+    ["recent jobs only", { recent: emptyList }],
+    ["one empty reported pool", { pools: { ...unreportedPools, linux: emptyList } }],
+    ["an empty jobs list", { jobs: emptyList }],
+    ["a history point", { history: { "pool-a": { points: [point], total: 1 } } }],
+  ])("keeps a snapshot reporting %s ok", (_name, readings) => {
+    expect(liveKind(readings).kind).toBe("ok");
   });
 
   it("resolves ok and all three stale causes without negative age", () => {

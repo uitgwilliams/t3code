@@ -1650,10 +1650,13 @@ describe("Monitors CI tab", () => {
     lastGoodAtMs: CI_NOW,
   });
 
+  // What the server parser returns for `"pools": {}`.
+  const unreportedPools = { linux: null, win: null, g3: null, bair: null };
+
   it.each(["overview", "ci"])(
     "F-1: does not call a snapshot without readings Live on the %s tab",
     async (tab) => {
-      await using _app = await setupCi([{ type: "ci", ci: unreadCi() }], {
+      await using _app = await setupCi([{ type: "ci", ci: unreadCi({ pools: unreportedPools }) }], {
         path: `/monitors?tab=${tab}`,
         tab,
       });
@@ -1676,7 +1679,7 @@ describe("Monitors CI tab", () => {
 
   it.each([
     ["an empty queue", { jobs: { items: [], total: 0 } }],
-    ["empty pool lists", { pools: { linux: null, win: null, g3: null, bair: null } }],
+    ["an empty pool list", { pools: { ...unreportedPools, linux: { items: [], total: 0 } } }],
   ])("F-1: keeps a snapshot reporting %s Live", async (_name, readings) => {
     await using _app = await setupCi([{ type: "ci", ci: unreadCi(readings) }], overview);
     await expect.element(healthCard().getByText("Live", { exact: true })).toBeVisible();
