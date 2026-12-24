@@ -1,4 +1,5 @@
 import {
+  type AuthClientSessionProvenance,
   type AuthEnvironmentScope,
   type AuthSessionId,
   AuthStandardClientScopes,
@@ -72,6 +73,7 @@ export class PeerClientPairing extends Context.Service<
       client: {
         readonly sessionId: AuthSessionId;
         readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+        readonly provenance?: AuthClientSessionProvenance;
       },
     ) => Effect.Effect<PeerLinkClientPairingResult, PeerLinkError>;
     /**
@@ -115,9 +117,13 @@ const makeIssuer = Effect.gen(function* () {
       : caller.label;
     const refusedByPolicy = (error: { readonly message: string }) =>
       Effect.fail(new PeerClientPairingRefused({ reason: "policy", message: error.message }));
+    // The linking server says whether its client is a known agent. Unsaid counts as one, and so
+    // does a code for another link. Never `false`: this server cannot vouch for a person there.
+    const agentOriginated =
+      request.link === undefined && request.agentOriginated === false ? null : true;
     const issuer = {
       sessionId: caller.sessionId,
-      provenance: { authKind: "mcpClient", agentOriginated: true },
+      provenance: { authKind: "mcpClient", agentOriginated },
     } as const;
     if (request.link !== undefined) {
       // A link pairing code, as this machine's own Sharing & access would mint: the full-access
@@ -249,7 +255,11 @@ const make = Effect.gen(function* () {
   });
 
   const request: PeerClientPairing["Service"]["request"] = (input, client) =>
-    ask(input, client.sessionId, (clientLabel) => ({ scopes: client.scopes, clientLabel }));
+    ask(input, client.sessionId, (clientLabel) => ({
+      scopes: client.scopes,
+      clientLabel,
+      agentOriginated: client.provenance?.agentOriginated === true,
+    }));
 
   const requestForLink: PeerClientPairing["Service"]["requestForLink"] = (input, client) =>
     ask(input, client.sessionId, (clientLabel) => ({

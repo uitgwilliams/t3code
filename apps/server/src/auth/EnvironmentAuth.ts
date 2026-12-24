@@ -1206,6 +1206,8 @@ export const make = Effect.gen(function* () {
   }) =>
     grant.method !== "desktop-bootstrap" &&
     grant.provenance?.agentOriginated !== true &&
+    // A linked machine's client may be unlabelled, and still must not become the owner here.
+    grant.provenance?.rootAuthKind !== "mcpClient" &&
     grant.subject !== CLOUD_CONNECT_SUBJECT &&
     grant.subject !== MCP_CLIENT_SUBJECT &&
     !grant.subject.startsWith(MCP_APPROVAL_SUBJECT_PREFIX) &&
