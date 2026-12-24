@@ -135,10 +135,10 @@ const ciRecentJob = Schema.Struct({
   durationSec: optN,
 });
 const ciPools = Schema.Struct({
-  linux: capped(ciRunnerRow),
-  win: capped(ciRunnerRow),
-  g3: capped(ciRunnerRow),
-  bair: capped(ciBairHost),
+  linux: Schema.NullOr(capped(ciRunnerRow)),
+  win: Schema.NullOr(capped(ciRunnerRow)),
+  g3: Schema.NullOr(capped(ciRunnerRow)),
+  bair: Schema.NullOr(capped(ciBairHost)),
 });
 const ciSnapshot = Schema.Struct({
   version: Schema.Literal(MONITORS_CI_EXPECTED_VERSION),

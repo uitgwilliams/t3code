@@ -243,10 +243,10 @@ describe("CiSnapshotSource", () => {
             apiRequestsTotal: 42,
             limits: null,
             history: null,
-            pools: null,
-            jobs: null,
+            pools: { linux: null, win: null, g3: null, bair: { items: [], total: 0 } },
+            jobs: { items: [], total: 0 },
             recent: null,
-            droppedRows: null,
+            droppedRows: 0,
           },
         });
         const serialized = JSON.stringify(state);
@@ -340,6 +340,35 @@ describe("CiSnapshotSource", () => {
           staleCause: "age",
           snapshot: { updatedAtMs: 1_060_000 },
         });
+
+        // Host slot_holds turns stale when its own updated_at ages past 180 s while snapshot stays ok.
+        yield* Effect.promise(() =>
+          writeAtomic(
+            file,
+            validPayload({
+              updated_at: 1271,
+              poll_failed: false,
+              pools: {
+                bair: [
+                  {
+                    host: "host-a",
+                    slot_holds: { version: 1, updated_at: 1092, holds: [{ code: "cooldown" }] },
+                  },
+                ],
+              },
+            }),
+          ),
+        );
+        yield* TestClock.adjust("30 seconds");
+        yield* Queue.take(readsDone);
+        const freshHold = yield* Queue.take(viewer.events);
+        expect(freshHold.state).toBe("ok");
+        expect(freshHold.snapshot?.pools?.bair?.items[0]?.slotHolds.status).toBe("reported");
+        yield* TestClock.adjust("2 seconds");
+        yield* Queue.take(readsDone);
+        const staleHold = yield* Queue.take(viewer.events);
+        expect(staleHold.state).toBe("ok");
+        expect(staleHold.snapshot?.pools?.bair?.items[0]?.slotHolds.status).toBe("stale");
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.provide(NodeServices.layer)),
   );
@@ -1469,6 +1498,101 @@ describe("CiSnapshotSource", () => {
           const updated = yield* Queue.take(viewer.events);
           expect(updated).toMatchObject({ state: "ok", snapshot: { updatedAtMs: 1_005_000 } });
         }).pipe(Effect.provide(envLayer(file).pipe(Layer.provide(observedNativeWatch))));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "D-2: preserves stale hold status across failure states and ages retained holds while reads keep failing",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-d2-holds-" });
+        const file = NodePath.join(dir, "snapshot.json");
+        const { layer, readsDone } = yield* deterministicEnvLayer(file);
+        yield* Effect.promise(() =>
+          writeAtomic(
+            file,
+            validPayload({
+              updated_at: 1000,
+              pools: {
+                bair: [
+                  {
+                    host: "host-stale",
+                    slot_holds: {
+                      version: 1,
+                      updated_at: 819,
+                      scope: "host",
+                      holds: [{ code: "cooldown" }],
+                    },
+                  },
+                  {
+                    host: "host-aging",
+                    slot_holds: {
+                      version: 1,
+                      updated_at: 980,
+                      scope: "host",
+                      holds: [{ code: "rate_limit" }],
+                    },
+                  },
+                ],
+              },
+            }),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const source = yield* CiSnapshot.CiSnapshotSource;
+          const viewer = yield* openViewer(source);
+          yield* Queue.take(readsDone);
+          const first = yield* Queue.take(viewer.events);
+          expect(first.state).toBe("ok");
+          expect(first.snapshot?.pools?.bair?.items.map((h) => h.slotHolds.status)).toEqual([
+            "stale",
+            "reported",
+          ]);
+          yield* encodeFeed({ type: "ci", ci: first });
+
+          // Missing file must NOT revive host-stale from stale back to reported.
+          yield* Effect.promise(() => NodeFSP.rm(file, { force: true }));
+          yield* TestClock.adjust("30 seconds");
+          yield* Queue.take(readsDone);
+          const onMissing = yield* Queue.take(viewer.events);
+          expect(onMissing.state).toBe("missing");
+          expect(onMissing.snapshot?.pools?.bair?.items.map((h) => h.slotHolds.status)).toEqual([
+            "stale",
+            "reported",
+          ]);
+          yield* encodeFeed({ type: "ci", ci: onMissing });
+
+          // While reads keep failing (parse_error), host-aging ages from reported to stale past 980 + 180 = 1160 s.
+          yield* Effect.promise(() => writeAtomic(file, "{corrupt"));
+          yield* TestClock.adjust("30 seconds");
+          yield* Queue.take(readsDone);
+          const onParseErr = yield* Queue.take(viewer.events);
+          expect(onParseErr.state).toBe("parse_error");
+          expect(onParseErr.snapshot?.pools?.bair?.items.map((h) => h.slotHolds.status)).toEqual([
+            "stale",
+            "reported",
+          ]);
+          yield* encodeFeed({ type: "ci", ci: onParseErr });
+
+          // Advance from 1060 s past 1160 s while the file stays corrupt (step per 30 s check + exact stale wake).
+          for (let i = 0; i < 3; i += 1) {
+            yield* TestClock.adjust("30 seconds");
+            yield* Queue.take(readsDone);
+          }
+          expect(yield* Queue.size(viewer.events)).toBe(0);
+          yield* TestClock.adjust("11 seconds");
+          yield* Queue.take(readsDone);
+          const aged = yield* Queue.take(viewer.events);
+          expect(aged.state).toBe("parse_error");
+          expect(aged.snapshot?.pools?.bair?.items.map((h) => h.slotHolds.status)).toEqual([
+            "stale",
+            "stale",
+          ]);
+          yield* encodeFeed({ type: "ci", ci: aged });
+        }).pipe(Effect.provide(layer));
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
