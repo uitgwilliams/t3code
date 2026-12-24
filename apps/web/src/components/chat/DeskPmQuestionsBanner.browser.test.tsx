@@ -54,7 +54,7 @@ async function mount(part: Partial<DeskPmQuestions>) {
 
 it("V-2 renders nothing when there is nothing to show", async () => {
   await using screen = await mount({});
-  expect(screen.container.querySelector("section, a, button")).toBeNull();
+  expect(screen.container.querySelector("[data-slot], [role=region], a, button")).toBeNull();
 });
 
 it("V-3 shows who asks, the state, the subject and every question and option in full", async () => {
