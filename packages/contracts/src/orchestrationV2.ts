@@ -1670,6 +1670,16 @@ const MessageInputEvidence = Schema.Union([
     attachmentSha256: Schema.Array(EvidenceSha256),
   }),
 ]);
+const ViaDesk = Schema.Struct({
+  deskThreadId: ThreadId,
+  cardDigest: EvidenceSha256,
+});
+
+const DeskPmCardBinding = Schema.Struct({
+  ...ViaDesk.fields,
+  expiresAt: Schema.DateTimeUtc,
+});
+
 const AnswerInputEvidence = Schema.Union([
   UnverifiedInputEvidence,
   Schema.Struct({
@@ -1678,6 +1688,8 @@ const AnswerInputEvidence = Schema.Union([
     cardItemId: TurnItemId,
     cardVersion: EvidenceSha256,
     answerSha256: EvidenceSha256,
+    answeredVia: Schema.optionalKey(Schema.Literal("desk")),
+    deskThreadId: Schema.optionalKey(ThreadId),
     selections: Schema.Array(
       Schema.Struct({
         questionId: Schema.String,
@@ -1700,6 +1712,7 @@ export type UserInputResponder = typeof UserInputResponder.Type;
 
 export const UserInputAnswerProvenance = Schema.Struct({
   responder: Schema.optional(UserInputResponder),
+  viaDesk: Schema.optionalKey(ViaDesk),
   // Absent sources are unknown, including tool answers and responses from older clients.
   sources: Schema.optional(UserInputAnswerSources),
 });
@@ -4195,6 +4208,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("runtime-request.respond"),
+    deskBinding: Schema.optionalKey(DeskPmCardBinding),
     shownDeskGeneration: Schema.optional(Schema.Json),
     commandId: CommandId,
     threadId: ThreadId,
@@ -4212,6 +4226,7 @@ export const OrchestrationV2Command = Schema.Union([
   }),
   Schema.Struct({
     type: Schema.Literal("thread.user-input.dismiss"),
+    deskBinding: Schema.optionalKey(DeskPmCardBinding),
     shownDeskGeneration: Schema.optional(Schema.Json),
     deskIntakeUnexpectedFields: Schema.optional(Schema.Json),
     commandId: CommandId,
