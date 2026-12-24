@@ -187,3 +187,66 @@ it("V-1 is itself the banner attachment, so the composer column can keep it clea
     screen.container.querySelectorAll('[data-slot="composer-banner-attachment"]'),
   ).toHaveLength(1);
 });
+
+const olderThan = asked("pm-a", "1", "Older question");
+const newerThan = asked("pm-b", "2", "Newer question", {
+  createdAt: DateTime.makeUnsafe("2026-11-02T00:00:00.000Z"),
+});
+const openCard = (container: HTMLElement) =>
+  container.querySelector("[aria-expanded]")?.textContent ?? "";
+
+it("V-4 opens the oldest when a newer PM loads first", async () => {
+  await using screen = await mount({
+    questions: [newerThan],
+    unknown: [{ threadId: olderThan.threadId, reason: "loading" }],
+  });
+  await screen.update({ questions: [olderThan, newerThan] });
+  expect(openCard(screen.container)).toContain("Router PM");
+});
+
+it("V-4 keeps the user's choice made while a PM is still loading", async () => {
+  const third = asked("pm-c", "3", "Third question", {
+    createdAt: DateTime.makeUnsafe("2026-11-03T00:00:00.000Z"),
+  });
+  const loading = [{ threadId: olderThan.threadId, reason: "loading" }] as const;
+  await using screen = await mount({ questions: [newerThan, third], unknown: loading });
+  await screen.getByRole("button", { name: "Show the question from Billing PM" }).click();
+  await screen.update({ questions: [olderThan, newerThan, third] });
+  expect(openCard(screen.container)).toContain("Billing PM");
+});
+
+it("V-4 does not wait for a disconnected or failed PM", async () => {
+  for (const reason of ["disconnected", "failed"] as const) {
+    const unknown = [{ threadId: olderThan.threadId, reason }];
+    await using screen = await mount({ questions: [newerThan], unknown });
+    await screen.update({ questions: [olderThan, newerThan] });
+    expect(openCard(screen.container)).toContain("Setup PM");
+  }
+});
+
+it("V-3 keeps both of two options that share a label, and always shows the header", async () => {
+  const entry = asked("pm-a", "1", "Which one?");
+  const question = (options: ReadonlyArray<{ label: string; description: string }>) => ({
+    ...entry,
+    questions: [{ ...entry.questions[0]!, options }],
+  });
+  const first = { label: "Same", description: "First meaning" };
+  const second = { label: "Same", description: "Second meaning" };
+  await using screen = await mount({ questions: [question([first, second])] });
+  await screen.update({
+    questions: [question([{ label: "Other", description: "Other" }, first, second])],
+  });
+  const options = [...screen.container.querySelectorAll("ol > li")].map((li) => li.textContent);
+  expect(options).toEqual(["1Other", "2SameFirst meaning", "3SameSecond meaning"]);
+  expect(screen.container.textContent).toContain("Header");
+});
+
+it("V-3 V-6 says when several options can be chosen, in words only", async () => {
+  const entry = asked("pm-a", "1", "Which ones?");
+  const multi = { ...entry, questions: [{ ...entry.questions[0]!, multiSelect: true }] };
+  await using screen = await mount({ questions: [multi] });
+  expect(screen.container.textContent).toContain("Select all that apply");
+  expect(screen.container.querySelector("input, [role=checkbox]")).toBeNull();
+  await screen.update({ questions: [entry] });
+  expect(screen.container.textContent).not.toContain("Select all that apply");
+});

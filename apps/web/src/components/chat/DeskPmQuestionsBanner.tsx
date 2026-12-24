@@ -78,6 +78,16 @@ function QuestionState({ blocking }: { blocking: boolean }) {
   );
 }
 
+/** Two options may share a label, so each repeat of one gets its own key. */
+function labelKeys() {
+  const seen = new Map<string, number>();
+  return (label: string) => {
+    const count = seen.get(label) ?? 0;
+    seen.set(label, count + 1);
+    return `${count}:${label}`;
+  };
+}
+
 /** One request in full. Everything here is for reading: there is no way to answer from it. */
 function QuestionCard({ pm, entry }: { pm: Pm; entry: DeskPmQuestion }) {
   const gt = useGT();
@@ -101,50 +111,58 @@ function QuestionCard({ pm, entry }: { pm: Pm; entry: DeskPmQuestion }) {
       </ComposerBanner.Row>
       {expanded ? (
         <div className="space-y-3 px-2 pt-1 pb-1.5">
-          {entry.questions.map((question) => (
-            <div key={question.id} className="space-y-1.5">
-              {entry.questions.length > 1 ? (
-                <p className="text-2xs font-medium text-muted-foreground">{question.header}</p>
-              ) : null}
-              <ChatMarkdown
-                text={question.question}
-                cwd={undefined}
-                threadRef={ref}
-                lineBreaks
-                className="text-sm wrap-anywhere"
-              />
-              <ol className="space-y-1">
-                {question.options.map((option, index) => (
-                  <li key={option.label} className="flex gap-2 wrap-anywhere">
-                    <span aria-hidden className="w-3 flex-none text-muted-foreground">
-                      {index + 1}
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium" dir={textDirection(option.label)}>
-                        {option.label}
-                      </p>
-                      {option.description !== option.label ? (
-                        <p
-                          className="text-2xs text-secondary-label"
-                          dir={textDirection(option.description)}
-                        >
-                          {option.description}
+          {entry.questions.map((question) => {
+            const optionKey = labelKeys();
+            return (
+              <div key={question.id} className="space-y-1.5">
+                {question.header ? (
+                  <p className="text-2xs font-medium text-muted-foreground">{question.header}</p>
+                ) : null}
+                <ChatMarkdown
+                  text={question.question}
+                  cwd={undefined}
+                  threadRef={ref}
+                  lineBreaks
+                  className="text-sm wrap-anywhere"
+                />
+                {question.multiSelect ? (
+                  <p className="text-2xs text-muted-foreground">
+                    <T>Select all that apply</T>
+                  </p>
+                ) : null}
+                <ol className="space-y-1">
+                  {question.options.map((option, index) => (
+                    <li key={optionKey(option.label)} className="flex gap-2 wrap-anywhere">
+                      <span aria-hidden className="w-3 flex-none text-muted-foreground">
+                        {index + 1}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="text-sm font-medium" dir={textDirection(option.label)}>
+                          {option.label}
                         </p>
-                      ) : null}
-                      {option.preview ? (
-                        <ChatMarkdown
-                          text={option.preview}
-                          cwd={undefined}
-                          threadRef={ref}
-                          className="mt-1 text-xs"
-                        />
-                      ) : null}
-                    </div>
-                  </li>
-                ))}
-              </ol>
-            </div>
-          ))}
+                        {option.description !== option.label ? (
+                          <p
+                            className="text-2xs text-secondary-label"
+                            dir={textDirection(option.description)}
+                          >
+                            {option.description}
+                          </p>
+                        ) : null}
+                        {option.preview ? (
+                          <ChatMarkdown
+                            text={option.preview}
+                            cwd={undefined}
+                            threadRef={ref}
+                            className="mt-1 text-xs"
+                          />
+                        ) : null}
+                      </div>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            );
+          })}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t pt-2">
             <p className="text-muted-foreground">
               <T>
@@ -215,8 +233,10 @@ export function DeskPmQuestionsCard(props: {
   const [openKey, setOpenKey] = useState<string | null>(null);
   const openRef = useRef<HTMLDivElement>(null);
   const open = questions.find((entry) => questionKey(entry) === openKey) ?? questions[0];
-  // Pinned once shown, so an older question arriving later does not take its place.
-  if (open && questionKey(open) !== openKey) setOpenKey(questionKey(open));
+  // While a PM is still loading, the oldest so far stays unpinned: an older one may yet arrive.
+  // Once pinned, or chosen with `show`, a later arrival does not take its place.
+  const loading = unknown.some((entry) => entry.reason === "loading");
+  if (!loading && open && questionKey(open) !== openKey) setOpenKey(questionKey(open));
   const pm = (threadId: DeskPmQuestion["threadId"]): Pm => ({
     ref: { environmentId, threadId },
     name: names[threadId] ?? gt`PM`,
