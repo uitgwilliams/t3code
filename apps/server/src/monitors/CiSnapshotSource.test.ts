@@ -1100,6 +1100,7 @@ describe("CiSnapshotSource", () => {
         );
         const settled1 = Promise.withResolvers<void>();
         const settled2 = Promise.withResolvers<void>();
+        const read4Done = Promise.withResolvers<void>();
         let watchListener: ((event: string, filename: string | null) => void) | null = null;
         let readCalls = 0;
 
@@ -1124,7 +1125,9 @@ describe("CiSnapshotSource", () => {
                     bytes: Buffer.from(validPayload({ updated_at: 1006 }), "utf8"),
                   };
                 }
-                return CiSnapshot.readBoundedSnapshotFile(p);
+                const res = await CiSnapshot.readBoundedSnapshotFile(p);
+                if (n === 4) read4Done.resolve();
+                return res;
               }),
               Layer.succeed(DirectoryWatchBackend, {
                 watch: (_, cb) => {
@@ -1169,28 +1172,257 @@ describe("CiSnapshotSource", () => {
           expect(readCalls).toBe(3);
           yield* TestClock.adjust("10 seconds");
 
-          // At the 2-stuck limit, neither change trigger nor fallback starts a 3rd stuck read.
-          watchListener?.("rename", "snapshot.json");
-          yield* TestClock.adjust("200 millis");
-          yield* TestClock.adjust("30 seconds");
-          expect(readCalls).toBe(3);
-
-          // Settling abandoned read #1 publishes NOTHING (late result ignored) and frees a slot.
-          gate1.resolve();
-          yield* Effect.promise(() => settled1.promise);
-          yield* TestClock.adjust("100 millis");
-          expect(yield* Queue.size(viewer.events)).toBe(0);
-
-          // Now a fresh read can start and deliver the healthy replacement.
+          // Write a healthy replacement and notify while saturated (no later notification will follow).
           yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1050 })));
           watchListener?.("rename", "snapshot.json");
           yield* TestClock.adjust("200 millis");
+          // Still capped at 2 outstanding stuck reads.
+          expect(readCalls).toBe(3);
+
+          // Settling abandoned read #1 ignores its 1005 result, frees a slot, and runs the pending refresh before fallback.
+          gate1.resolve();
+          yield* Effect.promise(() => settled1.promise);
+          yield* TestClock.adjust("500 millis");
+          expect(readCalls).toBe(4);
+          yield* Effect.promise(() => read4Done.promise);
           const recovered = yield* Queue.take(viewer.events);
           expect(recovered).toMatchObject({ state: "ok", snapshot: { updatedAtMs: 1_050_000 } });
-          expect(readCalls).toBe(4);
+          yield* encodeFeed({ type: "ci", ci: recovered });
 
+          // Settling abandoned read #2 ignores its 1006 result and starts no extra read.
           gate2.resolve();
           yield* Effect.promise(() => settled2.promise);
+          yield* TestClock.adjust("100 millis");
+          expect(readCalls).toBe(4);
+          expect(yield* Queue.size(viewer.events)).toBe(0);
+        }).pipe(Effect.provide(testLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "F-6.1: pending refresh does not fire, publish, or reopen a watch after the viewer leaves and slots free",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-f6-leave-" });
+        const file = NodePath.join(dir, "snapshot.json");
+        yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1000 })));
+
+        const gate1 = Promise.withResolvers<void>();
+        const gate2 = Promise.withResolvers<void>();
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            gate1.resolve();
+            gate2.resolve();
+          }),
+        );
+        const settled1 = Promise.withResolvers<void>();
+        const settled2 = Promise.withResolvers<void>();
+        let watchListener: ((event: string, filename: string | null) => void) | null = null;
+        let watchOpens = 0;
+        let watchCloses = 0;
+        let readCalls = 0;
+
+        const testLayer = envLayer(file).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(CiSnapshot.CiSnapshotReader, async (p) => {
+                const n = ++readCalls;
+                if (n === 2) {
+                  await gate1.promise;
+                  settled1.resolve();
+                  return {
+                    kind: "ok",
+                    bytes: Buffer.from(validPayload({ updated_at: 1005 }), "utf8"),
+                  };
+                }
+                if (n === 3) {
+                  await gate2.promise;
+                  settled2.resolve();
+                  return {
+                    kind: "ok",
+                    bytes: Buffer.from(validPayload({ updated_at: 1006 }), "utf8"),
+                  };
+                }
+                return CiSnapshot.readBoundedSnapshotFile(p);
+              }),
+              Layer.succeed(DirectoryWatchBackend, {
+                watch: (_, cb) => {
+                  watchOpens += 1;
+                  watchListener = cb;
+                  return {
+                    on: () => {},
+                    close: () => {
+                      watchCloses += 1;
+                      watchListener = null;
+                    },
+                  };
+                },
+                statIdentity: () => "1:1",
+                realPath: (p) => Effect.succeed(p),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const source = yield* CiSnapshot.CiSnapshotSource;
+          const v1 = yield* openViewer(source);
+          expect((yield* Queue.take(v1.events)).state).toBe("ok");
+
+          watchListener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("200 millis");
+          yield* TestClock.adjust("10 seconds");
+          expect((yield* Queue.take(v1.events)).state).toBe("read_error");
+
+          watchListener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("200 millis");
+          yield* TestClock.adjust("10 seconds");
+
+          // Record a pending refresh while saturated, then let the viewer leave and idle-stop.
+          yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1060 })));
+          watchListener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("200 millis");
+          expect(readCalls).toBe(3);
+
+          yield* Fiber.interrupt(v1.fiber);
+          yield* TestClock.adjust("6 seconds");
+          expect(watchOpens).toBe(1);
+          expect(watchCloses).toBe(1);
+
+          // Freeing both slots after idle-stop must start NO read, publish NO event, and keep watch closed.
+          gate1.resolve();
+          gate2.resolve();
+          yield* Effect.promise(() => Promise.all([settled1.promise, settled2.promise]));
+          yield* TestClock.adjust("500 millis");
+          yield* TestClock.adjust("30 seconds");
+          expect(readCalls).toBe(3);
+          expect(watchOpens).toBe(1);
+          expect(watchCloses).toBe(1);
+          expect(yield* Queue.size(v1.events)).toBe(0);
+
+          // A later viewer starts its own single initial read and receives the replacement cleanly.
+          const v2 = yield* openViewer(source);
+          const fresh = yield* Queue.take(v2.events);
+          expect(fresh).toMatchObject({ state: "ok", snapshot: { updatedAtMs: 1_060_000 } });
+          expect(readCalls).toBe(4);
+          expect(watchOpens).toBe(2);
+          yield* encodeFeed({ type: "ci", ci: fresh });
+        }).pipe(Effect.provide(testLayer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "F-6.2: when both stuck slots free at the same moment, exactly one pending refresh read runs",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000_000);
+        const fs = yield* FileSystem.FileSystem;
+        const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-f6-both-" });
+        const file = NodePath.join(dir, "snapshot.json");
+        yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1000 })));
+
+        const gate1 = Promise.withResolvers<void>();
+        const gate2 = Promise.withResolvers<void>();
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            gate1.resolve();
+            gate2.resolve();
+          }),
+        );
+        const settled1 = Promise.withResolvers<void>();
+        const settled2 = Promise.withResolvers<void>();
+        const read4Done = Promise.withResolvers<void>();
+        let watchListener: ((event: string, filename: string | null) => void) | null = null;
+        let readCalls = 0;
+        let liveReads = 0;
+        let peakLiveReads = 0;
+
+        const testLayer = envLayer(file).pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              Layer.succeed(CiSnapshot.CiSnapshotReader, async (p) => {
+                const n = ++readCalls;
+                peakLiveReads = Math.max(peakLiveReads, ++liveReads);
+                try {
+                  if (n === 2) {
+                    await gate1.promise;
+                    return {
+                      kind: "ok",
+                      bytes: Buffer.from(validPayload({ updated_at: 1005 }), "utf8"),
+                    };
+                  }
+                  if (n === 3) {
+                    await gate2.promise;
+                    return {
+                      kind: "ok",
+                      bytes: Buffer.from(validPayload({ updated_at: 1006 }), "utf8"),
+                    };
+                  }
+                  const res = await CiSnapshot.readBoundedSnapshotFile(p);
+                  if (n === 4) read4Done.resolve();
+                  return res;
+                } finally {
+                  liveReads -= 1;
+                  if (n === 2) settled1.resolve();
+                  if (n === 3) settled2.resolve();
+                }
+              }),
+              Layer.succeed(DirectoryWatchBackend, {
+                watch: (_, cb) => {
+                  watchListener = cb;
+                  return {
+                    on: () => {},
+                    close: () => {
+                      watchListener = null;
+                    },
+                  };
+                },
+                statIdentity: () => "1:1",
+                realPath: (p) => Effect.succeed(p),
+              }),
+            ),
+          ),
+        );
+
+        yield* Effect.gen(function* () {
+          const source = yield* CiSnapshot.CiSnapshotSource;
+          const viewer = yield* openViewer(source);
+          expect((yield* Queue.take(viewer.events)).state).toBe("ok");
+
+          watchListener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("200 millis");
+          yield* TestClock.adjust("10 seconds");
+          expect((yield* Queue.take(viewer.events)).state).toBe("read_error");
+
+          watchListener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("200 millis");
+          yield* TestClock.adjust("10 seconds");
+
+          // Replacement arrives at cap; no further notification will be sent.
+          yield* Effect.promise(() => writeAtomic(file, validPayload({ updated_at: 1080 })));
+          watchListener?.("rename", "snapshot.json");
+          yield* TestClock.adjust("200 millis");
+          expect(readCalls).toBe(3);
+
+          // Free both slots at the exact same moment.
+          gate2.resolve();
+          gate1.resolve();
+          yield* Effect.promise(() => Promise.all([settled1.promise, settled2.promise]));
+          yield* TestClock.adjust("500 millis");
+          expect(readCalls).toBe(4);
+          yield* Effect.promise(() => read4Done.promise);
+
+          const recovered = yield* Queue.take(viewer.events);
+          expect(recovered).toMatchObject({ state: "ok", snapshot: { updatedAtMs: 1_080_000 } });
+          yield* encodeFeed({ type: "ci", ci: recovered });
+
+          // Advance well short of the 30 s fallback: still exactly one refresh read, peak <= 2.
+          yield* TestClock.adjust("5 seconds");
+          expect(readCalls).toBe(4);
+          expect(peakLiveReads).toBeLessThanOrEqual(2);
+          expect(liveReads).toBe(0);
           expect(yield* Queue.size(viewer.events)).toBe(0);
         }).pipe(Effect.provide(testLayer));
       }).pipe(Effect.provide(NodeServices.layer)),
