@@ -144,6 +144,7 @@ import { ThreadTerminalScreen } from "../terminal/ThreadTerminalScreen.tsx";
 import { useThreadTerminalMenu } from "../terminal/useThreadTerminalMenu.ts";
 import { ChildThreadApprovals } from "./ChildThreadApprovals.tsx";
 import { Composer, insertComposerCitation, useComposerQuoteLocked } from "./Composer.tsx";
+import { DeskPmQuestionsRow } from "./DeskPmQuestionsRow.tsx";
 import { useThreadContentInsets, useTimelineEmbedWidth } from "./embedWidth.ts";
 import { GitOverviewScreen } from "./git/GitOverviewScreen.tsx";
 import { useThreadGitMenu } from "./git/useThreadGitMenu.ts";
@@ -1270,6 +1271,7 @@ export function ThreadScreen(props?: { readonly inspectorPreview?: ThreadInspect
           onOpenAgents={canUseInspectorColumn ? toggleAgentsInspector : undefined}
         />
         <PendingReviewComments threadRef={threadRef} onOpenReview={openThreadReview} />
+        <DeskPmQuestionsRow threadRef={threadRef} />
         {approval ? (
           <PendingApprovalCard
             key={approval.requestId}

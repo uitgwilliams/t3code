@@ -61,6 +61,7 @@
   "7ff599ce2f4147af": "Branches & worktrees",
   "32fc3d65c651252d": "Confirm action",
   "ee4d104c54e60bd3": "Agents",
+  "820da7f447c1da21": "PM questions",
   "a3a757da09429992": "Background work",
   "ee013911cb499b1e": "Linked pull requests",
   "ee6c5844f9bfa854": "Share with guest",
@@ -3691,6 +3692,8 @@
     ]
   ],
   "65ad422d24f5314e": "Select all that apply",
+  "822ab4b47830ae30": ["Read only here. Answer this question in the ", ["pm"], " thread."],
+  "0bf3e61b3f12b77d": "Go to this question",
   "ae12c2b2be63ee1b": "Or type a custom answer",
   "3e6dabf84db3ba18": "Submit answers",
   "fab1b6c87b210073": "Dismiss without answering",
@@ -3979,6 +3982,17 @@
   "e83195b8efce45d6": "The side chat is no longer available.",
   "9f2c6d51d49ab51c": "Could not set the side chat's permission mode.",
   "ca4a81232e0343af": "Could not send the side chat message.",
+  "93dbeb668a3ba9cb": [
+    [
+      "count",
+      "plural",
+      {
+        "one": [["count"], " PM needs you"],
+        "other": [["count"], " PMs need you"]
+      }
+    ]
+  ],
+  "ba3aa612f8fba1a8": "PM questions not loaded",
   "f79e35cb72c72980": "Queue",
   "106be1e8dc6f2be8": "Steer",
   "c09ec4b564598a2f": "Restart",
@@ -14311,6 +14325,19 @@
   "60c30249e2f08911": "quota",
   "d3763974939986f2": "percent",
   "0f31682a17c49180": [["used"], "% used"],
+  "47cb37877f66fcde": "Open PM questions",
+  "8749e39296a549a2": "Secret entry waiting",
+  "0625d22e1c6cc072": "Approval waiting",
+  "1e87bda69b6f79d8": "Question waiting",
+  "26ea1bc60a71e117": "Waiting on you",
+  "967a7a60a76e0fca": "Loading questions",
+  "c4955b010c0c6a0a": "Disconnected",
+  "9e201d42fef0380a": "Questions could not be loaded",
+  "b20087033a290a82": "PM",
+  "59cf0440e2e72094": "No open questions",
+  "c65291bfb532a4a7": "Posted · PM keeps working",
+  "360239229afd5a17": "Handled only in the PM thread",
+  "0c8bc6bb26fed40e": ["Open ", ["pm"]],
   "c7f781342da64658": ["Even pace: ", ["elapsed"], "% used by now"],
   "e38451cf750023a4": [
     "Even pace: ",

@@ -127,6 +127,8 @@ export interface MarkdownProps {
   readonly linksJson?: string;
   /** Where the text is drawn, when not on the thread's canvas. */
   readonly variant?: MarkdownStyleVariant;
+  /** Keep single line breaks, as a user's message does. */
+  readonly lineBreaks?: boolean | undefined;
   /** The host's `windowsDrivePaths` capability; `false` leaves inline `C:\x` as code. */
   readonly windowsDrivePaths?: boolean;
   /** An image drawn inside the native renderer tapped; falls back to `onLinkPress`. */
@@ -159,6 +161,7 @@ export const Markdown = memo(function Markdown(props: MarkdownProps) {
         onLinkMenuAction={props.onLinkMenuAction}
         linksJson={props.linksJson}
         variant={props.variant}
+        lineBreaks={props.lineBreaks}
         windowsDrivePaths={props.windowsDrivePaths}
         onImagePress={props.onImagePress}
         onTaskListItemPress={props.onTaskListItemPress}
@@ -185,6 +188,7 @@ export const Markdown = memo(function Markdown(props: MarkdownProps) {
             onLinkMenuAction={props.onLinkMenuAction}
             linksJson={props.linksJson}
             variant={props.variant}
+            lineBreaks={props.lineBreaks}
             windowsDrivePaths={props.windowsDrivePaths}
             onImagePress={props.onImagePress}
             onTaskListItemPress={props.onTaskListItemPress}
@@ -205,6 +209,7 @@ const MarkdownText = memo(function MarkdownText(props: {
   readonly onLinkMenuAction?: ((url: string, id: string) => void) | undefined;
   readonly linksJson?: string | undefined;
   readonly variant?: MarkdownStyleVariant | undefined;
+  readonly lineBreaks?: boolean | undefined;
   readonly windowsDrivePaths?: boolean | undefined;
   readonly onImagePress?: ((url: string) => void) | undefined;
   readonly onTaskListItemPress?:
@@ -260,7 +265,7 @@ const MarkdownText = memo(function MarkdownText(props: {
       linkMenusJson={props.linkMenusJson ?? ""}
       hugsContent={props.variant === "userBubble"}
       // apps/mobile's `preserveSoftBreaks`: a line break the user typed stays a line break.
-      preserveSoftBreaks={props.variant === "userBubble"}
+      preserveSoftBreaks={props.lineBreaks === true || props.variant === "userBubble"}
       literalMath={props.variant === "userBubble"}
       blockSlotsJson={props.blockSlotsJson ?? ""}
       markdown={preparedText}
