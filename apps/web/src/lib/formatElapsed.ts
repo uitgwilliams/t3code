@@ -25,11 +25,18 @@ export function formatElapsedSeconds(totalSeconds: number, resolve: MessageResol
 /** A configured duration in full: nothing is rounded away, unlike an elapsed age. */
 export function formatExactSeconds(totalSeconds: number, resolve: MessageResolver): string {
   const whole = Math.max(0, Math.floor(totalSeconds));
-  const fraction = /\.\d+$/.exec(String(totalSeconds))?.[0] ?? "";
+  const text = String(totalSeconds);
+  // Exponent form has no decimal fraction to carry over, so it is shown as written.
+  const exponent = text.includes("e");
+  const fraction = /\.\d+$/.exec(text)?.[0] ?? "";
   const hours = Math.floor(whole / 3600);
   const minutes = Math.floor(whole / 60) % 60;
-  if (whole < 60) {
-    return resolve(msg({ context: "elapsed time, seconds" })`${{ seconds: whole + fraction }}s`);
+  if (exponent || whole < 60) {
+    return resolve(
+      msg({
+        context: "elapsed time, seconds",
+      })`${{ seconds: exponent ? text : whole + fraction }}s`,
+    );
   }
   const seconds = String(whole % 60).padStart(2, "0") + fraction;
   if (hours === 0) {
