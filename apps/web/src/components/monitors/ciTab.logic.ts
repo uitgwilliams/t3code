@@ -46,8 +46,15 @@ export function resolveCiFeedView(
   const delta = refMs === null ? null : Math.floor((nowMs - refMs) / 1000);
   const staleCause = kind === "stale" ? (ci?.staleCause ?? "age") : null;
   const live = kind === "ok" && !snapshot?.pollFailed;
+  // A current file that reports nothing at all. An empty queue or pool list is a reading.
+  const noReadings =
+    kind === "ok" &&
+    snapshot !== null &&
+    snapshot.jobs === null &&
+    snapshot.pools === null &&
+    snapshot.history === null;
   return {
-    kind,
+    kind: noReadings ? ("no_readings" as const) : kind,
     staleCause,
     snapshot,
     live,

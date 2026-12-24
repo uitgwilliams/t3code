@@ -50,6 +50,11 @@ export const CI_TONE = {
 } as const;
 export const CI_STATUS = {
   ok: ["success", msg("Live"), null],
+  no_readings: [
+    "outline",
+    msg("No readings"),
+    msg("The CI feed is current but has no CI readings."),
+  ],
   loading: ["outline", msg("Loading"), msg("Waiting for the first CI snapshot.")],
   disconnected: ["secondary", msg("Server disconnected"), null],
   unavailable: ["error", msg("Unavailable"), msg("CI readings are unavailable.")],
@@ -102,7 +107,8 @@ export function MonitorCiTab({
   const [glyph, box] = CI_TONE[variant];
   const isStale = view.kind === "stale";
   let staticDetail: string | null = fallback ? m(fallback) : null;
-  let tickingDetail: string | null = view.kind === "ok" && age ? gt`Updated ${{ age }} ago` : null;
+  const current = view.kind === "ok" || view.kind === "no_readings";
+  let tickingDetail: string | null = current && age ? gt`Updated ${{ age }} ago` : null;
   if (
     view.kind === "unsupported_version" &&
     view.receivedVersion !== null &&
@@ -132,7 +138,7 @@ export function MonitorCiTab({
           {staticDetail && <span className="min-w-0 text-foreground">{staticDetail}</span>}
         </span>
         {tickingDetail && (
-          <p className={cn("min-w-0 tabular-nums", view.kind === "ok" ? DIM : "text-foreground")}>
+          <p className={cn("min-w-0 tabular-nums", current ? DIM : "text-foreground")}>
             {tickingDetail}
           </p>
         )}

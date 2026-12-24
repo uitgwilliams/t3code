@@ -45,7 +45,7 @@ function makeSnapshot(overrides: Partial<MonitorsCiSnapshot> = {}): MonitorsCiSn
     limits: null,
     history: null,
     pools: null,
-    jobs: null,
+    jobs: { items: [], total: 0 },
     recent: null,
     droppedRows: 0,
     ...overrides,
@@ -124,6 +124,24 @@ describe("resolveCiFeedView", () => {
       muted: true,
       ageSec: 90,
     });
+  });
+
+  it("names a current snapshot with no readings without making it stale", () => {
+    const snapshot = makeSnapshot({ jobs: null });
+    expect(resolveCiFeedView(makeCiState({ snapshot }), true, false, NOW)).toMatchObject({
+      kind: "no_readings",
+      live: true,
+      muted: false,
+      ageSec: 8,
+    });
+    const readings: Partial<MonitorsCiSnapshot>[] = [
+      { jobs: { items: [], total: 0 } },
+      { history: {} },
+    ];
+    for (const reading of readings) {
+      const state = makeCiState({ snapshot: makeSnapshot({ jobs: null, ...reading }) });
+      expect(resolveCiFeedView(state, true, false, NOW).kind).toBe("ok");
+    }
   });
 
   it("resolves ok and all three stale causes without negative age", () => {

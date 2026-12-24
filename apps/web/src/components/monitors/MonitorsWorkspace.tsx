@@ -3,7 +3,7 @@ import { type EnvironmentId, type MonitorMachine, type MonitorsSnapshot } from "
 import { AsyncResult } from "effect/reactivity";
 import { T, useGT } from "gt-react";
 import { ActivityIcon, ArrowLeftIcon, Maximize2Icon, PanelRightIcon, XIcon } from "lucide-react";
-import type { ReactNode } from "react";
+import { useRef, type ReactNode } from "react";
 import { useNowSecond } from "../../hooks/useNowSecond";
 import { formatBytes } from "../../lib/formatBytes";
 import { cn } from "../../lib/utils";
@@ -142,6 +142,7 @@ function MonitorReadings({
   connected: boolean;
 }) {
   const gt = useGT();
+  const ciTabRef = useRef<HTMLButtonElement>(null);
   const feed = useAtomValue(serverEnvironment.monitorsFeed({ environmentId, input: {} }));
   const snapshot = AsyncResult.getOrElse(feed, () => null);
   const machines = snapshot?.machines ?? EMPTY_MACHINES;
@@ -164,7 +165,7 @@ function MonitorReadings({
               {label}
             </ToggleGroupItem>
           ))}
-          <ToggleGroupItem value="ci">
+          <ToggleGroupItem ref={ciTabRef} value="ci">
             <T>CI</T>
           </ToggleGroupItem>
         </ToggleGroup>
@@ -190,7 +191,11 @@ function MonitorReadings({
                 ci={snapshot?.ci ?? null}
                 connected={connected}
                 failed={feed._tag === "Failure"}
-                onOpen={() => onTab("ci")}
+                onOpen={() => {
+                  // The card unmounts with this tab, so focus moves to the CI tab first.
+                  ciTabRef.current?.focus();
+                  onTab("ci");
+                }}
               />
               {machines.length ? (
                 <div className="grid gap-3 @[820px]:grid-cols-2">

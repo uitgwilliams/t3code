@@ -2,7 +2,7 @@ import type { MonitorsCiSnapshot, MonitorsCiSourcedNumber } from "@t3tools/contr
 import { useGT, useMessages } from "gt-react";
 import { memo, type ReactNode } from "react";
 import { useNowSecond } from "../../hooks/useNowSecond";
-import { formatElapsedSeconds } from "../../lib/formatElapsed";
+import { formatElapsedSeconds, formatExactSeconds } from "../../lib/formatElapsed";
 import { cn } from "../../lib/utils";
 import { ciAge, ciOverflowReason, ciReportsOverflow } from "./ciTab.logic";
 
@@ -71,7 +71,7 @@ export const CiOverflow = memo(function CiOverflow({
               <dl className="mt-1 grid gap-0.5">
                 <Value label={gt`Mode`}>{row.overflowMode ?? notReported}</Value>
                 <Value label={gt`Starts after a wait of`}>
-                  {sourced(row.effectiveLimits.overflowAfterSec, (s) => formatElapsedSeconds(s, m))}
+                  {sourced(row.effectiveLimits.overflowAfterSec, (s) => formatExactSeconds(s, m))}
                 </Value>
                 <Value label={gt`Overflow job limit`}>
                   {sourced(row.effectiveLimits.overflowMaxParallel, String)}
@@ -142,7 +142,11 @@ export const CiControllers = memo(function CiControllers({
               <div className="flex flex-wrap justify-between gap-x-3">
                 <h4 className="min-w-0 font-medium wrap-anywhere">{row.host}</h4>
                 <span className={cn("ms-auto min-w-0 wrap-anywhere", DIM)}>
-                  {row.state ?? gt`Not reported`}
+                  {row.state === null
+                    ? gt`Not reported`
+                    : row.lastSuccessfulPollAtMs === null
+                      ? gt`Unconfirmed report: ${{ state: row.state }}`
+                      : row.state}
                 </span>
               </div>
               <dl className="mt-1 grid gap-0.5">

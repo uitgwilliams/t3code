@@ -1594,6 +1594,167 @@ describe("Monitors CI tab", () => {
     now += 1_000;
     await expect.element(page.getByText("Updated 9s ago")).toBeVisible();
     expect(reads).not.toHaveBeenCalled();
+    const next = runnersCi((row) => ({ items: [{ ...row, slots: 9, activeJobs: 1 }], total: 1 }));
+    await screen.rerender(
+      <MonitorCiOverviewCard
+        ci={{ ...next, snapshot: { ...next.snapshot!, jobs: { items: [], total: 0 } } }}
+        connected
+        failed={false}
+        onOpen={() => {}}
+      />,
+    );
+    await expect.poll(() => healthCard().element().textContent).toContain("Waiting0");
+    expect(healthCard().element().textContent).toContain("7 reason not reported");
+  });
+
+  it.each(["docked", "off"] as const)(
+    "F-5: keeps the Overview card inside 390px with long names when %s",
+    async (mode) => {
+      const prefix = "ci-regional-runner-with-a-long-shared-prefix-";
+      const ci = detailsCi("ok", [`${prefix}east`, `${prefix}west`]);
+      await using _app = await setupCi(
+        [
+          { type: "snapshot", machines: [] },
+          { type: "ci", ci },
+        ],
+        {
+          ...overview,
+          ...(mode === "docked" ? { path: threadPath, mode } : {}),
+          viewport: [390, 844],
+        },
+      );
+      await expect.element(healthCard()).toBeVisible();
+      const card = healthCard().element();
+      const bounds = card.getBoundingClientRect();
+      expect(bounds.right).toBeLessThanOrEqual(390);
+      for (const element of card.querySelectorAll("*")) {
+        expect(element.getBoundingClientRect().right, element.outerHTML).toBeLessThanOrEqual(
+          bounds.right,
+        );
+      }
+    },
+  );
+
+  const unreadCi = (readings: Partial<MonitorsCiSnapshot> = {}): MonitorsCiState => ({
+    state: "ok",
+    staleCause: null,
+    receivedVersion: null,
+    expectedVersion: 3,
+    snapshot: syntheticCiSnapshot({
+      history: null,
+      pools: null,
+      jobs: null,
+      recent: null,
+      ...readings,
+    }),
+    lastGoodAtMs: CI_NOW,
+  });
+
+  it.each(["overview", "ci"])(
+    "F-1: does not call a snapshot without readings Live on the %s tab",
+    async (tab) => {
+      await using _app = await setupCi([{ type: "ci", ci: unreadCi() }], {
+        path: `/monitors?tab=${tab}`,
+        tab,
+      });
+      await expect
+        .element(page.getByText("The CI feed is current but has no CI readings."))
+        .toBeVisible();
+      await expect.element(page.getByText("No readings", { exact: true })).toBeVisible();
+      expect(page.getByText("Live", { exact: true }).query()).toBeNull();
+      expect(
+        page
+          .getByText("No readings", { exact: true })
+          .element()
+          .closest('[data-slot="badge"]')!
+          .className.includes("success"),
+      ).toBe(false);
+      expect(document.body.textContent).toContain("Updated 8s ago");
+      expect(document.body.textContent).not.toContain("Last known figures");
+    },
+  );
+
+  it.each([
+    ["an empty queue", { jobs: { items: [], total: 0 } }],
+    ["empty pool lists", { pools: { linux: null, win: null, g3: null, bair: null } }],
+  ])("F-1: keeps a snapshot reporting %s Live", async (_name, readings) => {
+    await using _app = await setupCi([{ type: "ci", ci: unreadCi(readings) }], overview);
+    await expect.element(healthCard().getByText("Live", { exact: true })).toBeVisible();
+  });
+
+  it("F-2: marks a controller state without a successful poll as unconfirmed", async () => {
+    const ci = runnersCi((row) => ({
+      items: ["healthy", "active", "anything else"].map((state, index) => ({
+        ...row,
+        host: `host-${index}`,
+        state,
+        lastSuccessfulPollAtMs: index === 1 ? CI_NOW - 90_000 : null,
+      })),
+      total: 3,
+    }));
+    await using _app = await setupCi([{ type: "ci", ci }]);
+    await expect.element(page.getByRole("region", { name: "Controllers" })).toBeVisible();
+    expect(controller("host-0")).toContain("host-0Unconfirmed report: healthyLast");
+    expect(controller("host-1")).toContain("host-1activeLast");
+    expect(controller("host-2")).toContain("host-2Unconfirmed report: anything elseLast");
+    // The Runners list is unchanged.
+    expect(document.querySelector('[data-host="host-0"]')!.textContent).not.toContain(
+      "Unconfirmed",
+    );
+  });
+
+  it.each([
+    ["docked", "keyboard"],
+    ["docked", "pointer"],
+    ["off", "keyboard"],
+    ["off", "pointer"],
+  ] as const)("F-3: focuses the CI tab after Open CI when %s, by %s", async (mode, input) => {
+    await using _app = await setupCi(runnersEvents(), {
+      ...overview,
+      ...(mode === "docked" ? { path: threadPath, mode } : {}),
+    });
+    const open = page.getByRole("button", { name: "Open CI" });
+    await expect.element(open).toBeVisible();
+    if (input === "pointer") await open.click();
+    else {
+      open.element().focus();
+      await userEvent.keyboard("{Enter}");
+    }
+    await expect.element(runners()).toBeVisible();
+    const tab = page.getByRole("button", { name: "CI", exact: true });
+    await expect.poll(() => document.activeElement).toBe(tab.element());
+    // Choosing a tab directly leaves focus on the chosen tab.
+    const back = page.getByRole("button", { name: "Overview", exact: true });
+    await back.click();
+    await expect.element(healthCard()).toBeVisible();
+    expect(document.activeElement).toBe(back.element());
+  });
+
+  it.each([
+    [0, "0s"],
+    [59, "59s"],
+    [300, "5m 00s"],
+    [3600, "1h 00m 00s"],
+    [3661, "1h 01m 01s"],
+    [90.5, "1m 30.5s"],
+    [3661.25, "1h 01m 01.25s"],
+  ])("F-4: shows an overflow wait of %s seconds in full", async (value, text) => {
+    const ci = runnersCi((row) => ({
+      items: [
+        {
+          ...row,
+          effectiveLimits: {
+            ...row.effectiveLimits,
+            overflowAfterSec: { value, source: "limits" },
+          },
+        },
+      ],
+      total: 1,
+    }));
+    await using _app = await setupCi([{ type: "ci", ci }]);
+    const overflow = page.getByRole("region", { name: "Overflow" });
+    await expect.element(overflow).toBeVisible();
+    expect(overflow.element().textContent).toContain(`Starts after a wait of${text}Overflow`);
   });
 
   it("reports overflow, VM memory and controllers as given", async () => {
@@ -1620,7 +1781,7 @@ describe("Monitors CI tab", () => {
     );
     expect(controller("host-a")).toBe("host-aactiveLast successful poll1m 30s agoMeasured40s ago");
     expect(controller("host-b")).toBe(
-      "host-b__proto__Last successful pollNot reportedMeasuredTime is ahead of the clock",
+      "host-bUnconfirmed report: __proto__Last successful pollNot reportedMeasuredTime is ahead of the clock",
     );
     expect(controller("host-c")).toBe(
       "host-cNot reportedLast successful pollNot reportedMeasuredNot reported",
