@@ -5,6 +5,7 @@ import { useEffect, useState } from "react";
 import { useResizeDrag } from "../../hooks/useResizeDrag";
 import { requestWorkspaceContentFocus } from "../../lib/workspaceFocus";
 import { observeResize } from "../../lib/observeResize";
+import { useMonitorsPopoutStore } from "../../monitorsPopoutStore";
 import { rememberMonitorsTab, toggleMonitorsDock, useMonitorsUiStore } from "../../monitorsUiStore";
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
 import { registerCommands } from "../../shortcuts/dispatcher";
@@ -12,6 +13,7 @@ import { isThreadPoppedOut, useThreadPopout } from "../../threadPopoutStore";
 import { resolveThreadRouteRef } from "../../threadRoutes";
 import { RightPanelResizeHandle } from "../preview/RightPanelResizeHandle";
 import { Sheet, SheetPopup, SheetTitle } from "../ui/sheet";
+import { usePopOutMonitors } from "./MonitorsPopout";
 import { MonitorsWorkspace } from "./MonitorsWorkspace";
 import { monitorsDockBounds, threadPanelTakesEdge, useMonitorsAccess } from "./monitors.logic";
 
@@ -20,6 +22,8 @@ export function MonitorsDock({ viewport }: { viewport: number }) {
   const router = useRouter();
   const access = useMonitorsAccess();
   const enabled = access.environmentId !== null;
+  const poppedOut = useMonitorsPopoutStore((state) => state.popout !== null);
+  const popOut = usePopOutMonitors();
   const ref = resolveThreadRouteRef(
     useMatches({ select: (matches) => matches.at(-1)?.params }) ?? {},
   );
@@ -79,7 +83,8 @@ export function MonitorsDock({ viewport }: { viewport: number }) {
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers shell commands and listens for thread panel actions
   useEffect(() => {
-    if (!enabled || expanded) return;
+    // With a window of its own the key raises it, from any page and through a dropped connection.
+    if (!poppedOut && (!enabled || expanded)) return;
     const currentThread = () => resolveThreadRouteRef(router.state.matches.at(-1)?.params ?? {});
     const unregister = registerCommands({
       "monitors.toggle": (event) => {
@@ -103,7 +108,7 @@ export function MonitorsDock({ viewport }: { viewport: number }) {
       unregister();
       unsubscribe();
     };
-  }, [enabled, expanded, router]);
+  }, [enabled, expanded, poppedOut, router]);
 
   if (!enabled || mode !== "docked" || expanded) return null;
   const content = (
@@ -113,6 +118,7 @@ export function MonitorsDock({ viewport }: { viewport: number }) {
       onTab={rememberMonitorsTab}
       expanded={false}
       onClose={close}
+      onPopOut={popOut && (() => popOut())}
       onSwitch={
         full
           ? undefined

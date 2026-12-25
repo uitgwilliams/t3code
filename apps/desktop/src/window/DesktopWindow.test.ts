@@ -1107,6 +1107,48 @@ describe("DesktopWindow", () => {
     }),
   );
 
+  it.effect("opens the Monitors pop-out once per allow, and sends its links outside", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      const popout = makeFakeBrowserWindow();
+      const openedExternalUrls: unknown[] = [];
+      const layer = layerTest({
+        window: fakeWindow.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+        openedExternalUrls,
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+        const openHandler = vi.mocked(fakeWindow.window.webContents.setWindowOpenHandler).mock
+          .lastCall?.[0];
+        const didCreateWindow = fakeWindow.webContentsListeners.get("did-create-window");
+        if (!openHandler || !didCreateWindow) {
+          return yield* Effect.die("window open handlers were not registered");
+        }
+        const request = {
+          url: "about:blank",
+          frameName: "t3-monitors-popout:1",
+        } as Electron.HandlerDetails;
+        assert.strictEqual(openHandler(request).action, "deny");
+        yield* desktopWindow.allowThreadPopout(request.frameName);
+        assert.strictEqual(openHandler(request).action, "allow");
+        assert.strictEqual(openHandler(request).action, "deny");
+
+        didCreateWindow(popout.window, { frameName: request.frameName });
+        const linkHandler = vi.mocked(popout.window.webContents.setWindowOpenHandler).mock
+          .lastCall?.[0];
+        if (!linkHandler) return yield* Effect.die("pop-out link handler was not registered");
+        const url = "https://example.com/runs/1";
+        assert.deepEqual(linkHandler({ url } as Electron.HandlerDetails), { action: "deny" });
+        yield* Effect.promise(() => Promise.resolve());
+        assert.deepEqual(openedExternalUrls, [url]);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("handles the quit shortcut only from a focused Browser page", () =>
     Effect.gen(function* () {
       const fakeWindow = makeFakeBrowserWindow();

@@ -1,11 +1,9 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import type { AssistantCitation, ScopedThreadRef } from "@t3tools/contracts";
-import { isMacPlatform } from "@t3tools/shared/keybindings";
 import { create } from "zustand";
 
 import { isElectron } from "./env";
-import { readAppliedThemeCss, subscribeThemeCss } from "./themeCss";
-import { trackPenPresses } from "./lib/pressPointer";
+import { createPopoutContainer, openPopoutWindow } from "./lib/popoutWindow";
 
 export interface ThreadPopout {
   readonly key: string;
@@ -128,133 +126,9 @@ export function revealThreadPopout(threadRef: ScopedThreadRef): boolean {
   return popout !== undefined;
 }
 
-interface WindowControlsOverlay extends EventTarget {
-  readonly visible: boolean;
-}
-
-function windowControlsOverlayOf(view: Window | null): WindowControlsOverlay | undefined {
-  const navigator: (Navigator & { windowControlsOverlay?: WindowControlsOverlay }) | undefined =
-    view?.navigator;
-  return navigator?.windowControlsOverlay;
-}
-
-/**
- * Copies this page's styles and root attributes into `child`, and keeps them current. The `wco`
- * class is the child's own: each window reports whether its native buttons cover its page.
- */
-function mirrorDocumentStyles(child: Document): () => void {
-  const copies = new Map<Node, Node>();
-  const overlay = windowControlsOverlayOf(child.defaultView);
-  const syncHead = () => {
-    const sources = document.head.querySelectorAll('style, link[rel="stylesheet"]');
-    const live = new Set<Node>(sources);
-    for (const [source, copy] of copies) {
-      if (live.has(source)) continue;
-      copy.parentNode?.removeChild(copy);
-      copies.delete(source);
-    }
-    for (const source of sources) {
-      const previous = copies.get(source);
-      if (previous?.textContent === source.textContent) continue;
-      const copy = child.importNode(source, true);
-      if (previous) previous.parentNode?.replaceChild(copy, previous);
-      else child.head.appendChild(copy);
-      copies.set(source, copy);
-    }
-  };
-  const syncRoot = () => {
-    const source = document.documentElement;
-    for (const name of child.documentElement.getAttributeNames()) {
-      if (!source.hasAttribute(name)) child.documentElement.removeAttribute(name);
-    }
-    for (const name of source.getAttributeNames()) {
-      child.documentElement.setAttribute(name, source.getAttribute(name) ?? "");
-    }
-    child.documentElement.classList.toggle("wco", overlay?.visible === true);
-  };
-  syncHead();
-  syncRoot();
-  // A theme's own CSS is a constructed sheet, which only the document that made it can use.
-  const view = child.defaultView;
-  const themeCopy = view ? new view.CSSStyleSheet() : null;
-  const syncThemeCss = () => themeCopy?.replaceSync(readAppliedThemeCss());
-  if (themeCopy) child.adoptedStyleSheets = [themeCopy];
-  syncThemeCss();
-  const stopThemeCss = subscribeThemeCss(syncThemeCss);
-  const headObserver = new MutationObserver(syncHead);
-  headObserver.observe(document.head, { childList: true, subtree: true, characterData: true });
-  const rootObserver = new MutationObserver(syncRoot);
-  rootObserver.observe(document.documentElement, { attributes: true });
-  overlay?.addEventListener("geometrychange", syncRoot);
-  return () => {
-    headObserver.disconnect();
-    rootObserver.disconnect();
-    overlay?.removeEventListener("geometrychange", syncRoot);
-    stopThemeCss();
-  };
-}
-
-/**
- * Marks the pop-out's body while macOS draws its window buttons over the page, which it does
- * except in full screen. A new pop-out starts windowed unless it opens from a full screen window;
- * then the desktop app sends its state once at creation. The root's attributes are this page's,
- * which `mirrorDocumentStyles` copies over.
- */
-function trackWindowButtons(child: Document, name: string): () => void {
-  if (!isMacPlatform(navigator.platform)) return () => {};
-  child.body.toggleAttribute("data-popout-window-buttons", true);
-  const onChange = window.desktopBridge?.onWindowFullscreenStateChange;
-  if (typeof onChange !== "function") return () => {};
-  return onChange((fullscreen) => {
-    child.body.toggleAttribute("data-popout-window-buttons", !fullscreen);
-    child.body.toggleAttribute("data-window-fullscreen", fullscreen);
-  }, name);
-}
-
-/**
- * A node made by another window's document is not an instance of this page's `Element`, which
- * breaks `instanceof` checks across the app and its libraries. React, and libraries that portal
- * into a node of their own, make nodes with the document they draw in. The pop-out's document
- * makes them with this page's document instead, and adopts them when they are inserted.
- */
-function makeNodesWithThisDocument(child: Document): void {
-  Object.defineProperties(child, {
-    createElement: { value: document.createElement.bind(document) },
-    createElementNS: { value: document.createElementNS.bind(document) },
-    createTextNode: { value: document.createTextNode.bind(document) },
-    createComment: { value: document.createComment.bind(document) },
-    createDocumentFragment: { value: document.createDocumentFragment.bind(document) },
-  });
-}
-
-function createPopoutContainer(child: Document): HTMLElement {
-  const container = document.createElement("div");
-  child.body.appendChild(container);
-  return container;
-}
-
-/**
- * The packaged app loads its styles from files. A chat drawn before they arrive is measured
- * unstyled, and the timeline keeps the widest width it has measured.
- */
-function stylesLoaded(child: Document): Promise<unknown> {
-  const pending = [
-    ...child.head.querySelectorAll<HTMLLinkElement>('link[rel="stylesheet"]'),
-  ].filter((link) => link.sheet === null);
-  return Promise.all(
-    pending.map(
-      (link) =>
-        new Promise((resolve) => {
-          link.addEventListener("load", resolve, { once: true });
-          link.addEventListener("error", resolve, { once: true });
-        }),
-    ),
-  );
-}
-
 const opening = new Set<string>();
-// One entry for each open that is still waiting. `closeAllThreadPopouts` calls them.
-const cancelPendingOpens = new Set<() => void>();
+// One controller for each open that is still waiting. `closeAllThreadPopouts` aborts them.
+const pendingOpens = new Set<AbortController>();
 
 /**
  * Opens the thread in its own window, or raises the one it already has. False when the window
@@ -272,79 +146,53 @@ export async function openThreadPopout(
   // A second request for the same thread can arrive while the first one waits.
   if (opening.has(key)) return true;
   opening.add(key);
-  let cancelled = false;
-  // The window and its style mirror until the store lists them. An open that stops before then
-  // closes both.
-  let pending: { readonly window: Window; readonly stopMirroringStyles: () => void } | null = null;
-  const cancel = () => {
-    cancelled = true;
-    pending?.window.close();
-  };
-  cancelPendingOpens.add(cancel);
+  const pending = new AbortController();
+  pendingOpens.add(pending);
   try {
     openedPopouts += 1;
     const name = `t3-thread-popout:${openedPopouts}`;
-    await window.desktopBridge?.allowThreadPopout(name);
-    if (cancelled) return true;
-    const child = window.open("about:blank", name, "popup");
-    if (child === null) return false;
-    makeNodesWithThisDocument(child.document);
-    trackPenPresses(child.document);
-    const stopMirroringDocument = mirrorDocumentStyles(child.document);
-    const stopTrackingWindowButtons = trackWindowButtons(child.document, name);
-    const stopMirroringStyles = () => {
-      stopMirroringDocument();
-      stopTrackingWindowButtons();
-    };
-    pending = { window: child, stopMirroringStyles };
-    // A window closed while it gets ready never reports its styles as loaded.
-    const closed = new Promise<"closed">((resolve) => {
-      child.addEventListener("pagehide", () => resolve("closed"), { once: true });
-    });
-    // The chat loads here, with the first pop-out, so pages without one do not download it. It
-    // must not load under Suspense instead: React holds a suspended tree back for a moment before
-    // it shows it, and the composer's editor is destroyed when its first render is not shown at
-    // once.
-    const ready = await Promise.race([
-      Promise.all([loadChat(), stylesLoaded(child.document)]),
-      closed,
-    ]);
-    if (ready === "closed" || cancelled || child.closed) return true;
-    // The chat's file icons point at a sprite, which they find only in their own document.
-    ready[0].ensurePierreIconSprite(child.document);
-    const popout: ThreadPopout = {
-      key,
+    const result = await openPopoutWindow({
       name,
-      threadRef,
-      window: child,
-      chat: createPopoutContainer(child.document),
-      popups: createPopoutContainer(child.document),
-      ChatView: ready[0].ChatView,
-      stopMirroringStyles,
-    };
-    // The user closing the window returns the thread to the main window.
-    child.addEventListener("pagehide", () => closeThreadPopout(threadRef));
-    watchMainWindowFocus();
-    child.addEventListener("focus", () => useThreadPopoutStore.setState({ workingKey: key }));
-    // A new window opens in front, but the user can leave it while the chat loads.
-    useThreadPopoutStore.setState((state) => ({
-      popouts: [...state.popouts, popout],
-      workingKey: child.document.hasFocus() ? key : state.workingKey,
-    }));
-    pending = null;
-    return true;
+      signal: pending.signal,
+      // The chat loads here, with the first pop-out, so pages without one do not download it. It
+      // must not load under Suspense instead: React holds a suspended tree back for a moment before
+      // it shows it, and the composer's editor is destroyed when its first render is not shown at
+      // once.
+      load: loadChat,
+      commit: ({ window: child, stopMirroringStyles }, chat) => {
+        // The chat's file icons point at a sprite, which they find only in their own document.
+        chat.ensurePierreIconSprite(child.document);
+        const popout: ThreadPopout = {
+          key,
+          name,
+          threadRef,
+          window: child,
+          chat: createPopoutContainer(child.document),
+          popups: createPopoutContainer(child.document),
+          ChatView: chat.ChatView,
+          stopMirroringStyles,
+        };
+        // The user closing the window returns the thread to the main window.
+        child.addEventListener("pagehide", () => closeThreadPopout(threadRef));
+        watchMainWindowFocus();
+        child.addEventListener("focus", () => useThreadPopoutStore.setState({ workingKey: key }));
+        // A new window opens in front, but the user can leave it while the chat loads.
+        useThreadPopoutStore.setState((state) => ({
+          popouts: [...state.popouts, popout],
+          workingKey: child.document.hasFocus() ? key : state.workingKey,
+        }));
+      },
+    });
+    return result !== "blocked";
   } finally {
-    // Also when the chat fails to load, which `popOutThread` reports.
-    pending?.stopMirroringStyles();
-    pending?.window.close();
     opening.delete(key);
-    cancelPendingOpens.delete(cancel);
+    pendingOpens.delete(pending);
   }
 }
 
 /** Closes every pop-out. Nothing draws into them once the part of the app that does is gone. */
 export function closeAllThreadPopouts(): void {
-  for (const cancel of cancelPendingOpens) cancel();
+  for (const pending of pendingOpens) pending.abort();
   for (const popout of useThreadPopoutStore.getState().popouts) closeThreadPopout(popout.threadRef);
 }
 

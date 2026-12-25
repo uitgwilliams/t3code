@@ -73,3 +73,13 @@ it("retains width and tab from an older persisted expanded view", async () => {
   );
   expect(store.getState()).toEqual({ mode: "off", width: 520, tab: "host:example" });
 });
+
+it("starts with Monitors off and no window after it was popped out", async () => {
+  // What the desktop app saves while Monitors is in its own window.
+  const { store } = await setup(
+    JSON.stringify({ version: 1, state: { mode: "off", width: 520, tab: "host:example" } }),
+  );
+  const { useMonitorsPopoutStore } = await import("./monitorsPopoutStore");
+  expect(store.getState()).toEqual({ mode: "off", width: 520, tab: "host:example" });
+  expect(useMonitorsPopoutStore.getState().popout).toBeNull();
+});
