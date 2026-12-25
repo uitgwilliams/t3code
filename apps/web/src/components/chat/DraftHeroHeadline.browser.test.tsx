@@ -544,6 +544,38 @@ describe("Monitors docking", () => {
     await vi.waitFor(() => expect(feeds).toBe(1));
   });
 
+  it.each([
+    { button: "Dock Monitors", outcome: "resolves late" },
+    { button: "Dock Monitors", outcome: "fails" },
+    { button: "Expand Monitors", outcome: "resolves late" },
+    { button: "Expand Monitors", outcome: "fails" },
+  ])("$button closes its window only after a reveal that $outcome", async ({ button, outcome }) => {
+    await using app = await setupDesktop();
+    await popOutDocked();
+    const view = popoutView();
+    const reveal = Promise.withResolvers<void>();
+    app.bridge.revealWindow.mockReturnValue(reveal.promise);
+
+    await clickInPopout(button);
+    await clickInPopout(button);
+    // Closing now could destroy a hidden main window before it is shown.
+    expect(view.closed).toBe(false);
+    expect(useMonitorsUiStore.getState().mode).toBe("off");
+    expect(app.router.state.location.pathname).toBe(threadPath);
+    expect(app.bridge.revealWindow).toHaveBeenCalledTimes(1);
+
+    if (outcome === "fails") reveal.reject(new Error("no window"));
+    else reveal.resolve();
+
+    await vi.waitFor(() => expect(view.closed).toBe(true));
+    if (button === "Dock Monitors") {
+      await expect.element(monitors()).toBeVisible();
+      expect(useMonitorsUiStore.getState().mode).toBe("docked");
+    } else {
+      await vi.waitFor(() => expect(app.router.state.location.pathname).toBe("/monitors"));
+    }
+  });
+
   it("brings its window forward instead of opening a second view", async () => {
     await using app = await setupDesktop();
     await popOutDocked();

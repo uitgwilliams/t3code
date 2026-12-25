@@ -1,6 +1,6 @@
 import { RouterContextProvider, useRouter } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
-import { type CSSProperties, useEffect, useState } from "react";
+import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 
 import { APP_DISPLAY_NAME } from "~/branding";
@@ -117,23 +117,39 @@ function MonitorsPopoutWindow({ popout }: { readonly popout: MonitorsPopout }) {
   const panelAnimations = usePanelAnimationSettings();
   const broadcasting = useBroadcastMode(popout.window);
 
-  const dock = () => {
-    void window.desktopBridge?.revealWindow();
-    useMonitorsUiStore.setState({ mode: "docked" });
-    closeMonitorsPopout();
-    leaveMonitorsPage();
+  const revealing = useRef(false);
+  // The main window comes forward before this one closes: on macOS, closing this one while
+  // the main window is hidden destroys it.
+  const afterReveal = (move: () => void) => {
+    if (!window.desktopBridge) return move();
+    if (revealing.current) return;
+    revealing.current = true;
+    void window.desktopBridge
+      .revealWindow()
+      .catch(() => {})
+      .then(() => {
+        revealing.current = false;
+        // Closed while waiting: there is nothing left to move.
+        if (useMonitorsPopoutStore.getState().popout === popout) move();
+      });
   };
-  const expand = () => {
-    void window.desktopBridge?.revealWindow();
-    closeMonitorsPopout();
-    const onPage = isMonitorsPath(router.state.location.pathname);
-    void router.navigate({
-      to: "/monitors",
-      search: { tab },
-      state: onPage ? (previous) => previous : { monitorsReturn: true },
-      replace: onPage,
+  const dock = () =>
+    afterReveal(() => {
+      useMonitorsUiStore.setState({ mode: "docked" });
+      closeMonitorsPopout();
+      leaveMonitorsPage();
     });
-  };
+  const expand = () =>
+    afterReveal(() => {
+      closeMonitorsPopout();
+      const onPage = isMonitorsPath(router.state.location.pathname);
+      void router.navigate({
+        to: "/monitors",
+        search: { tab },
+        state: onPage ? (previous) => previous : { monitorsReturn: true },
+        replace: onPage,
+      });
+    });
 
   return createPortal(
     <div

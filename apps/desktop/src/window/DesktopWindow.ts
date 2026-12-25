@@ -733,6 +733,13 @@ export const make = Effect.gen(function* () {
 
     pendingMainReveals.set(window, Effect.void);
     let mainHidden = false;
+    // Every reveal ends in focus(), whoever asks. A window still leaving full screen is
+    // visible, so it gets no `show` event: focus() is what cancels the pending hide.
+    const focusWindow = window.focus.bind(window);
+    window.focus = () => {
+      mainHidden = false;
+      focusWindow();
+    };
     yield* rendererHistory.register(window.webContents, { surface: "main" });
     if (environment.platform === "darwin") {
       window.setAutoHideCursor(false);

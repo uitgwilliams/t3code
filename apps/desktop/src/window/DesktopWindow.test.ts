@@ -49,6 +49,7 @@ import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { QUIT_SHORTCUT_CHANNEL, SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
+import { revealWindow } from "../ipc/methods/window.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
 import { QUIT_HOLD_DURATION_MS } from "./QuitHold.ts";
@@ -360,7 +361,7 @@ function layerTest(input: {
           ),
   } satisfies ElectronWindow.ElectronWindow["Service"]);
 
-  return DesktopWindow.layer.pipe(
+  const layerDesktopWindow = DesktopWindow.layer.pipe(
     Layer.provide(
       Layer.mergeAll(
         layerDesktopAssets,
@@ -419,6 +420,8 @@ function layerTest(input: {
     ),
     Layer.merge(DesktopState.layer),
   );
+  // The IPC reveal asks ElectronWindow itself, not DesktopWindow.
+  return Layer.merge(layerDesktopWindow, layerElectronWindow);
 }
 
 const captureOne = DesktopSnapShotId.make("11111111-1111-4111-8111-111111111111");
@@ -1277,6 +1280,11 @@ const monitorsScenario = Effect.fnUntraced(function* (
     onMonitorsSettings: (settings) => {
       stored = settings;
     },
+    // As ElectronWindow.reveal does: show() only when hidden, then always focus().
+    onReveal: (window) => {
+      if (!window.isVisible()) window.show();
+      window.focus();
+    },
     ...(options.platform ? { platform: options.platform } : {}),
   });
 
@@ -1530,7 +1538,7 @@ describe("DesktopWindow Monitors pop-out", () => {
       yield* desktopWindow.allowThreadPopout("t3-monitors-popout:1");
       const monitors = scenario.open("t3-monitors-popout:1").popout;
       yield* desktopWindow.allowThreadPopout("thread:1");
-      return { monitors, thread: scenario.open("thread:1").popout };
+      return { desktopWindow, monitors, thread: scenario.open("thread:1").popout };
     });
     return { ...scenario, openBoth };
   });
@@ -1577,6 +1585,35 @@ describe("DesktopWindow Monitors pop-out", () => {
         assert.equal(main.hide.mock.calls.length, 1);
       }).pipe(Effect.provide(layer));
     }),
+  );
+
+  it.effect.each(["the Dock icon", "a page's reveal request"] as const)(
+    "keeps a main window revealed by %s while it was still leaving full screen",
+    (path) =>
+      Effect.gen(function* () {
+        const { main, layer, emit, openBoth } = yield* withMonitorsAndThread();
+        yield* Effect.gen(function* () {
+          const { desktopWindow, monitors } = yield* openBoth;
+          // The launch's first reveal; until then the Dock icon waits for the page.
+          emit(main, "ready-to-show");
+          yield* settle;
+          main.isFullScreen.mockReturnValue(true);
+          emit(main, "close");
+
+          // Still visible, so the reveal shows nothing and no `show` event follows.
+          if (path === "the Dock icon") yield* desktopWindow.activate;
+          else {
+            yield* revealWindow.handler(undefined, {
+              sender: { id: main.window.webContents.id },
+            } as Electron.IpcMainInvokeEvent);
+          }
+          emit(main, "leave-full-screen");
+          emitClosed(monitors);
+
+          assert.equal(main.hide.mock.calls.length, 0);
+          assert.equal(main.destroy.mock.calls.length, 0);
+        }).pipe(Effect.provide(layer));
+      }),
   );
 
   it.effect.each(["did-navigate", "render-process-gone"])(
