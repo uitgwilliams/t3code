@@ -4,6 +4,8 @@ import { createPopoutContainer, openPopoutWindow, type PopoutShell } from "./lib
 import { useThreadPopoutStore } from "./threadPopoutStore";
 
 export interface MonitorsPopout extends PopoutShell {
+  /** The window's name, which is how the desktop app finds it. */
+  readonly name: string;
   /** Where React draws Monitors. */
   readonly content: HTMLElement;
   /** Where its menus, tooltips and dialogs mount. */
@@ -15,8 +17,12 @@ export const useMonitorsPopoutStore = create<{ readonly popout: MonitorsPopout |
   popout: null,
 }));
 
-// Names the one Monitors window to the desktop app.
-const NAME = "t3-monitors-popout";
+/** Every name of the Monitors window starts with this, which tells it from other pop-outs. */
+export const MONITORS_POPOUT_NAME_PREFIX = "t3-monitors-popout:";
+
+// `window.open` can hand back a closing window that has the same name. A fresh name for each
+// open always makes a new window.
+let openedPopouts = 0;
 
 let pending: { readonly result: Promise<boolean>; readonly abort: AbortController } | null = null;
 
@@ -28,13 +34,16 @@ export function openMonitorsPopout(onOpened: () => void): Promise<boolean> {
   if (revealMonitorsPopout()) return Promise.resolve(true);
   if (pending) return pending.result;
   const abort = new AbortController();
+  openedPopouts += 1;
+  const name = `${MONITORS_POPOUT_NAME_PREFIX}${openedPopouts}`;
   const result = openPopoutWindow({
-    name: NAME,
+    name,
     signal: abort.signal,
     load: () => Promise.resolve(),
     commit: (shell) => {
       const popout: MonitorsPopout = {
         ...shell,
+        name,
         content: createPopoutContainer(shell.window.document),
         popups: createPopoutContainer(shell.window.document),
       };
@@ -75,6 +84,6 @@ export function closeMonitorsPopout(): void {
 /** Raises the Monitors window, and says whether there is one. */
 export function revealMonitorsPopout(): boolean {
   const { popout } = useMonitorsPopoutStore.getState();
-  if (popout) void window.desktopBridge?.revealThreadPopout(NAME);
+  if (popout) void window.desktopBridge?.revealThreadPopout(popout.name);
   return popout !== null;
 }

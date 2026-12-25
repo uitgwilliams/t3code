@@ -259,7 +259,8 @@ export function MonitorsWorkspace({
     <div className="flex h-full min-h-0 min-w-0 flex-col bg-background text-foreground">
       <header
         className={cn(
-          "flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-3",
+          // Every place this header is drawn reaches the window's top right corner.
+          "flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-3 wco:pr-(--workspace-native-controls-inset)",
           (expanded || onDock) && COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
           // The pop-out has no title bar of its own, so this header moves the window.
           onDock && "drag-region",

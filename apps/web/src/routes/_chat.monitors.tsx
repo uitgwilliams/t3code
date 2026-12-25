@@ -53,7 +53,7 @@ function MonitorsPage() {
           void navigate({ search: { tab }, state: (previous) => previous, replace: true })
         }
         onClose={back}
-        onPopOut={popOut && (() => popOut(back))}
+        onPopOut={access.environmentId && popOut ? () => popOut(back) : undefined}
         onSwitch={
           access.environmentId
             ? () => {

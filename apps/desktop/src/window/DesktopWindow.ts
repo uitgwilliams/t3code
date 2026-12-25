@@ -953,9 +953,7 @@ export const make = Effect.gen(function* () {
         }
       });
       popout.once("closed", () => {
-        // The Monitors window keeps one name, so its next window can be listed before this one
-        // reports that it closed.
-        if (threadPopouts.get(frameName) === popout) threadPopouts.delete(frameName);
+        threadPopouts.delete(frameName);
         if (threadPopouts.size === 0 && !window.isDestroyed()) {
           holdBackgroundThrottlingOff(window.webContents, "thread-popouts", false);
         }

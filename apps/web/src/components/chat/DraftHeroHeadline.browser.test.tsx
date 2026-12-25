@@ -24,6 +24,7 @@ import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import "~/index.css";
 import {
+  MONITORS_POPOUT_NAME_PREFIX,
   closeMonitorsPopout,
   openMonitorsPopout,
   useMonitorsPopoutStore,
@@ -552,7 +553,9 @@ describe("Monitors docking", () => {
     await act(() => openMonitorMachine());
     expect(revealed()).toBe(4);
     expect(useMonitorsUiStore.getState()).toMatchObject({ mode: "off", tab: "host:local" });
-    expect(app.bridge.revealThreadPopout).toHaveBeenCalledWith("t3-monitors-popout");
+    expect(app.bridge.revealThreadPopout).toHaveBeenCalledWith(
+      expect.stringMatching(/^t3-monitors-popout:\d+$/),
+    );
     await expect.element(monitors()).not.toBeInTheDocument();
     expect(app.router.state.location.pathname).toBe(threadPath);
     expect(popoutView()).toBe(view);
@@ -729,9 +732,107 @@ describe("Monitors docking", () => {
     );
   });
 
-  // Last: the connection keeps the revoked config.
-  it("closes once the server takes Monitors away", async () => {
+  /** Stands in for Windows and Linux, where the window's own buttons cover its top right. */
+  function drawNativeButtons(doc: Document) {
+    doc.documentElement.style.setProperty("--workspace-native-controls-inset", "150px");
+    doc.documentElement.classList.add("wco");
+    return {
+      [Symbol.dispose]() {
+        doc.documentElement.style.removeProperty("--workspace-native-controls-inset");
+        doc.documentElement.classList.remove("wco");
+      },
+    };
+  }
+
+  /** How far the header's controls end from its right edge. */
+  const clearOfCorner = (header: Element) =>
+    header.getBoundingClientRect().right -
+    Math.max(
+      ...Array.from(header.querySelectorAll("button"), (b) => b.getBoundingClientRect().right),
+    );
+
+  it.each([
+    {
+      place: "docked panel",
+      show: async () => {
+        await toggleMonitors().click();
+        await expect.element(monitors()).toBeVisible();
+        return document;
+      },
+    },
+    {
+      place: "docked sheet",
+      show: async () => {
+        await page.viewport(900, 900);
+        await toggleMonitors().click();
+        await expect.element(page.getByRole("dialog", { name: "Monitors" })).toBeVisible();
+        return document;
+      },
+    },
+    {
+      place: "Monitors page",
+      show: async () => {
+        await act(() => currentRouter!.history.push("/monitors"));
+        await expect.element(page.getByTitle("Back")).toBeVisible();
+        return document;
+      },
+    },
+    {
+      place: "Monitors window",
+      show: async () => {
+        await popOutDocked();
+        return popoutView().document;
+      },
+    },
+  ])("keeps the $place header clear of the native window buttons", async ({ show }) => {
     await using _app = await setupDesktop();
+    const doc = await show();
+    const gap = () => {
+      const control = doc.querySelector('[aria-label="Close Monitors"], [title="Back"]');
+      return clearOfCorner(control!.closest("header")!);
+    };
+    // Nothing is reserved where the window has no buttons over the page.
+    await vi.waitFor(() => expect(gap()).toBeLessThan(20));
+    using _buttons = drawNativeButtons(doc);
+    await vi.waitFor(() => expect(gap()).toBeGreaterThanOrEqual(150));
+  });
+
+  it("gives each window its own name, and acts on the current one", async () => {
+    await using app = await setupDesktop();
+    using open = vi.spyOn(window, "open");
+    const current = () => useMonitorsPopoutStore.getState().popout!;
+    await act(() => openMonitorsPopout(() => {}));
+    const first = current();
+    await act(async () => {
+      closeMonitorsPopout();
+      await openMonitorsPopout(() => {});
+    });
+    const second = current();
+    // The desktop app knows a window by its name, so a closing one must not share it.
+    const names = open.mock.calls.map(([, name]) => name!);
+    expect(names[0]).not.toBe(names[1]);
+    expect(names.every((name) => name.startsWith(MONITORS_POPOUT_NAME_PREFIX))).toBe(true);
+    expect(app.bridge.allowThreadPopout.mock.calls).toEqual(names.map((name) => [name]));
+
+    // A late event from the closed window leaves the new one alone.
+    await act(() => void first.window.dispatchEvent(new Event("pagehide")));
+    expect(current() === second).toBe(true);
+    expect(second.window.closed).toBe(false);
+    await act(() => openMonitorsPopout(() => {}));
+    expect(app.bridge.revealThreadPopout).toHaveBeenLastCalledWith(names[1]);
+    expect(open).toHaveBeenCalledTimes(2);
+
+    // The current window's own close still counts.
+    await act(() => void second.window.dispatchEvent(new Event("pagehide")));
+    expect(useMonitorsPopoutStore.getState().popout).toBeNull();
+  });
+
+  // Last: the connection keeps the revoked config.
+  it("closes once the server takes Monitors away, and offers no other window", async () => {
+    await using app = await setupDesktop();
+    await act(() => app.router.history.push("/monitors"));
+    await expect.element(popOutButton()).toBeVisible();
+    await act(() => app.router.history.push(threadPath));
     await popOutDocked();
     const view = popoutView();
     await act(() => {
@@ -739,6 +840,12 @@ describe("Monitors docking", () => {
     });
     await vi.waitFor(() => expect(useMonitorsPopoutStore.getState().popout).toBeNull());
     expect(view.closed).toBe(true);
+
+    await act(() => app.router.history.push("/monitors"));
+    await expect
+      .element(page.getByText("Monitors are unavailable for this connection."))
+      .toBeVisible();
+    expect(popOutButton().query()).toBeNull();
   });
 });
 
