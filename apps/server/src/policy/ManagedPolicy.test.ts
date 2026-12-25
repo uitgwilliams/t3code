@@ -1,9 +1,12 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
+import { vi } from "vite-plus/test";
 
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -16,7 +19,7 @@ import {
   ServerSettings,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { ManagedPolicyFileError } from "@t3tools/shared/managedPolicyFile";
+import { ManagedPolicyFileError, managedPolicyPath } from "@t3tools/shared/managedPolicyFile";
 
 import { BUILT_IN_DRIVERS } from "../provider/builtInDrivers.ts";
 import * as ManagedPolicy from "./ManagedPolicy.ts";
@@ -606,5 +609,62 @@ it.layer(NodeServices.layer)("ManagedPolicy.load", (it) => {
           "Cover every limits.providers.instances field in apps/server/src/policy/fixtures/current.json.",
         );
       }),
+  );
+});
+
+it.layer(NodeServices.layer)("ManagedPolicy.layer development override", (it) => {
+  const policyOf = (organization: string) => JSON.stringify({ schemaVersion: 1, organization });
+  const installedPath = managedPolicyPath("linux");
+  const overridePath = "/override/policy.json";
+
+  // Both files are served from memory, so the host's own policy location is never touched.
+  const startWithOverride = (installed: string) =>
+    Effect.gen(function* () {
+      const policy = yield* ManagedPolicy.ManagedPolicy;
+      return { path: policy.path, organization: policy.summary?.organization };
+    }).pipe(
+      Effect.provide(
+        ManagedPolicy.layer.pipe(
+          Layer.provide(
+            Layer.mergeAll(
+              FileSystem.layerNoop({
+                exists: () => Effect.succeed(true),
+                readFileString: (file) =>
+                  Effect.succeed(file === overridePath ? policyOf("Override Corp") : installed),
+              }),
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({ env: { T3CODE_DEV_MANAGED_POLICY_PATH: overridePath } }),
+              ),
+              Layer.succeed(HostProcess.Platform, "linux"),
+            ),
+          ),
+        ),
+      ),
+    );
+
+  const asBuiltBundle = Effect.acquireRelease(
+    Effect.sync(() => vi.stubGlobal("__T3CODE_BUILD_CHANNEL__", "latest")),
+    () => Effect.sync(() => vi.unstubAllGlobals()),
+  );
+
+  it.effect("honours the override when running from source", () =>
+    Effect.gen(function* () {
+      assert.deepEqual(yield* startWithOverride(policyOf("Installed Corp")), {
+        path: overridePath,
+        organization: "Override Corp",
+      });
+    }),
+  );
+
+  it.effect("ignores the override in a built bundle and reads the installed policy", () =>
+    Effect.gen(function* () {
+      yield* asBuiltBundle;
+      assert.deepEqual(yield* startWithOverride(policyOf("Installed Corp")), {
+        path: installedPath,
+        organization: "Installed Corp",
+      });
+      const error = yield* startWithOverride("not json").pipe(Effect.flip);
+      assert.include(String(error), installedPath);
+    }).pipe(Effect.scoped),
   );
 });
