@@ -1,0 +1,188 @@
+import * as Schema from "effect/Schema";
+import { MonitorsCiState } from "./monitorsCi.ts";
+
+const number = Schema.Finite;
+const unknownNumber = Schema.NullOr(number);
+const unknownString = Schema.NullOr(Schema.String);
+const utilization = Schema.NullOr(number.check(Schema.isBetween({ minimum: 0, maximum: 1 })));
+
+export const HostMonitorSample = Schema.Struct({
+  version: Schema.Literal(1),
+  type: Schema.Literal("sample"),
+  sampledAtMs: number,
+  intervalMs: number,
+  os: Schema.Literals(["linux", "darwin", "other"]),
+  arch: Schema.Literals(["x64", "arm64", "other"]),
+  cpuModel: unknownString,
+  uptimeSec: unknownNumber,
+  loadAvg: Schema.NullOr(Schema.Tuple([number, number, number])),
+  cpu: Schema.Struct({
+    utilization,
+    packageTempC: unknownNumber,
+    clockMhz: unknownNumber,
+    throttled: Schema.NullOr(Schema.Boolean),
+    cores: Schema.Array(
+      Schema.Struct({
+        id: number,
+        utilization,
+        tempC: unknownNumber,
+        clockMhz: unknownNumber,
+      }),
+    ),
+  }),
+  memory: Schema.Struct({
+    totalBytes: number,
+    usedBytes: number,
+    availableBytes: number,
+    cachedBytes: unknownNumber,
+    freeBytes: unknownNumber,
+    swapTotalBytes: unknownNumber,
+    swapUsedBytes: unknownNumber,
+  }),
+  pressure: Schema.Struct({
+    cpu: Schema.NullOr(Schema.Struct({ someAvg10: number, someAvg60: number })),
+    memory: Schema.NullOr(Schema.Struct({ someAvg10: number, fullAvg10: number })),
+    io: Schema.NullOr(Schema.Struct({ someAvg10: number, fullAvg10: number })),
+    darwinMemoryLevel: unknownNumber,
+  }),
+  disks: Schema.Array(
+    Schema.Struct({
+      mount: Schema.String,
+      device: unknownString,
+      totalBytes: number,
+      usedBytes: number,
+      freeBytes: number,
+      readBytesPerSec: unknownNumber,
+      writeBytesPerSec: unknownNumber,
+    }),
+  ),
+  network: Schema.NullOr(
+    Schema.Struct({
+      interface: Schema.String,
+      rxBytesPerSec: unknownNumber,
+      txBytesPerSec: unknownNumber,
+      rxTotalBytes: number,
+      txTotalBytes: number,
+    }),
+  ),
+  processes: Schema.NullOr(
+    Schema.Array(
+      Schema.Struct({
+        pid: number,
+        name: Schema.String,
+        user: unknownString,
+        threads: unknownNumber,
+        cpuPercent: unknownNumber,
+        rssBytes: unknownNumber,
+      }),
+    ),
+  ),
+});
+export type HostMonitorSample = typeof HostMonitorSample.Type;
+
+const historyPoint = Schema.Struct({
+  sampledAtMs: number,
+  cpuUtilization: utilization,
+  cpuTempC: unknownNumber,
+  cpuClockMhz: unknownNumber,
+  memoryUsedBytes: number,
+  memoryTotalBytes: number,
+  swapUsedBytes: unknownNumber,
+  networkRxBytesPerSec: unknownNumber,
+  networkTxBytesPerSec: unknownNumber,
+  diskReadBytesPerSec: unknownNumber,
+  diskWriteBytesPerSec: unknownNumber,
+});
+const monitorHistory = Schema.Struct({
+  recent: Schema.Array(historyPoint),
+  minute: Schema.Array(historyPoint),
+});
+export type MonitorHistory = typeof monitorHistory.Type;
+
+function totalDiskRate(sample: HostMonitorSample, key: "readBytesPerSec" | "writeBytesPerSec") {
+  if (sample.disks.length === 0) return null;
+  let total = 0;
+  for (const disk of sample.disks) {
+    const rate = disk[key];
+    if (rate === null) return null;
+    total += rate;
+  }
+  return Number.isFinite(total) ? total : null;
+}
+
+export function appendMonitorHistory(
+  history: MonitorHistory,
+  sample: HostMonitorSample,
+): MonitorHistory {
+  const time = sample.sampledAtMs;
+  const lastRecent = history.recent.at(-1);
+  if (lastRecent?.sampledAtMs === time) return history;
+  const point = {
+    sampledAtMs: time,
+    cpuUtilization: sample.cpu.utilization,
+    cpuTempC: sample.cpu.packageTempC,
+    cpuClockMhz: sample.cpu.clockMhz,
+    memoryUsedBytes: sample.memory.usedBytes,
+    memoryTotalBytes: sample.memory.totalBytes,
+    swapUsedBytes: sample.memory.swapUsedBytes,
+    networkRxBytesPerSec: sample.network?.rxBytesPerSec ?? null,
+    networkTxBytesPerSec: sample.network?.txBytesPerSec ?? null,
+    diskReadBytesPerSec: totalDiskRate(sample, "readBytesPerSec"),
+    diskWriteBytesPerSec: totalDiskRate(sample, "writeBytesPerSec"),
+  };
+  const minuteMs = 60_000;
+  const bucket = Math.floor(time / minuteMs);
+  return {
+    recent: [
+      ...history.recent
+        .filter(({ sampledAtMs }) => sampledAtMs > time - 15 * minuteMs && sampledAtMs < time)
+        .slice(-449),
+      point,
+    ],
+    minute: [
+      ...history.minute.filter(({ sampledAtMs }) => {
+        const previousBucket = Math.floor(sampledAtMs / minuteMs);
+        return previousBucket > bucket - 60 && previousBucket < bucket;
+      }),
+      point,
+    ],
+  };
+}
+
+const monitorMachine = Schema.Struct({
+  id: Schema.String,
+  label: Schema.String,
+  status: Schema.Literals(["starting", "live", "stale", "unavailable"]),
+  reason: Schema.NullOr(
+    Schema.Literals([
+      "binary-unavailable",
+      "spawn-failed",
+      "collector-exited",
+      "invalid-sample",
+      "unsupported-version",
+      "sample-timeout",
+    ]),
+  ),
+  ageMs: unknownNumber,
+  latest: Schema.NullOr(HostMonitorSample),
+});
+export type MonitorMachine = typeof monitorMachine.Type;
+
+const monitorsSnapshot = Schema.Struct({
+  type: Schema.Literal("snapshot"),
+  machines: Schema.Array(Schema.Struct({ ...monitorMachine.fields, history: monitorHistory })),
+});
+export type MonitorsSnapshot = typeof monitorsSnapshot.Type;
+
+export interface MonitorsFeedState {
+  readonly type: "snapshot";
+  readonly machines: MonitorsSnapshot["machines"];
+  readonly ci: MonitorsCiState | null;
+}
+
+export const MonitorsFeedEvent = Schema.Union([
+  monitorsSnapshot,
+  Schema.Struct({ type: Schema.Literal("update"), machines: Schema.Array(monitorMachine) }),
+  Schema.Struct({ type: Schema.Literal("ci"), ci: MonitorsCiState }),
+]);
+export type MonitorsFeedEvent = typeof MonitorsFeedEvent.Type;

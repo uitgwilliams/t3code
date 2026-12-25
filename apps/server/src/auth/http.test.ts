@@ -1,9 +1,11 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AuthTokenExchangeGrantType,
   AuthEnvironmentBootstrapTokenType,
   AuthAccessTokenType,
+  AuthPairingCredentialResult,
   EnvironmentHttpApi,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
@@ -14,11 +16,16 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import * as TestClock from "effect/testing/TestClock";
 import * as Etag from "effect/http/Etag";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
 import * as HttpPlatform from "effect/http/HttpPlatform";
 import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as HttpApi from "effect/http-api/HttpApi";
 import * as HttpRouter from "effect/http/HttpRouter";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
+import * as HttpServerResponse from "effect/http/HttpServerResponse";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -30,6 +37,7 @@ import * as AuthHttp from "./http.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
 const DEV_TOKEN = "reusable-dev-auth-token-that-is-long-enough";
+const DESKTOP_TOKEN = "desktop-bootstrap-token";
 class AuthTestApi extends HttpApi.make("environment").add(EnvironmentHttpApi.groups.auth) {}
 
 const layerConfig = Layer.effect(
@@ -41,6 +49,7 @@ const layerConfig = Layer.effect(
       mode: "web",
       devUrl: new URL("http://127.0.0.1:5173"),
       devAuthToken: Redacted.make(DEV_TOKEN),
+      desktopBootstrapToken: DESKTOP_TOKEN,
     } satisfies ServerConfig.ServerConfig["Service"];
   }),
 ).pipe(Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-auth-http-test-" })));
@@ -48,14 +57,13 @@ const layerConfig = Layer.effect(
 const layerEnvironmentAuth = EnvironmentAuth.layer.pipe(
   Layer.provide(ManagedPolicy.layerTest()),
   Layer.provide(SqlitePersistence.layerMemory),
-  Layer.provide(ServerSecretStore.layer),
+  Layer.provideMerge(ServerSecretStore.layer),
   Layer.provide(ServerEnvironment.layerIdentity),
   Layer.provide(layerConfig),
 );
-const layerRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
+const layerAuthRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
   Layer.provide(AuthHttp.layer),
   Layer.provide(AuthHttp.layerAuthenticatedAuth),
-  Layer.provideMerge(layerEnvironmentAuth),
   Layer.provide(layerConfig),
   Layer.provideMerge(
     HttpPlatform.layer.pipe(
@@ -65,8 +73,15 @@ const layerRoutes = HttpApiBuilder.layer(AuthTestApi).pipe(
   ),
   Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
+const layerRoutes = layerAuthRoutes.pipe(
+  Layer.provideMerge(layerEnvironmentAuth),
+  Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+);
 
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+const decodePairingResult = Schema.decodeUnknownEffect(
+  Schema.toCodecJson(AuthPairingCredentialResult),
+);
 const postJson = (path: string, body: unknown, headers?: Readonly<Record<string, string>>) =>
   new Request(`http://127.0.0.1${path}`, {
     method: "POST",
@@ -74,18 +89,83 @@ const postJson = (path: string, body: unknown, headers?: Readonly<Record<string,
     body: encodeJson(body),
   });
 
+const pairingRoutes: ReadonlyArray<{
+  readonly name: string;
+  readonly peer: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly verified: boolean;
+}> = [
+  { name: "loopback", peer: "127.0.0.1", headers: {}, verified: true },
+  { name: "forwarded loopback", peer: "127.0.0.1", headers: { via: "proxy" }, verified: false },
+  { name: "tailnet peer", peer: "100.64.0.1", headers: {}, verified: true },
+  { name: "Cloudflare", peer: "127.0.0.1", headers: { "cf-ray": "test" }, verified: false },
+  { name: "LAN", peer: "192.168.1.2", headers: {}, verified: false },
+];
+
+it.effect.each(pairingRoutes)(
+  "records the pairing route in the issued credential over $name",
+  ({ peer, headers, verified }) =>
+    Effect.gen(function* () {
+      const auth = yield* EnvironmentAuth.EnvironmentAuth;
+      const metadata = { deviceType: "desktop" } as const;
+      const owner = yield* auth.exchangeBootstrapCredentialForAccessToken(
+        DESKTOP_TOKEN,
+        undefined,
+        metadata,
+      );
+      const route = yield* HttpRouter.toHttpEffect(layerAuthRoutes);
+      const request = HttpServerRequest.fromWeb(
+        Object.assign(
+          postJson(
+            "/api/auth/pairing-token",
+            { scopes: ["orchestration:read"] },
+            {
+              ...headers,
+              authorization: `Bearer ${owner.access_token}`,
+            },
+          ),
+          { remoteAddress: peer },
+        ),
+      );
+      const response = yield* route.pipe(
+        Effect.provideService(HttpServerRequest.HttpServerRequest, request),
+      );
+      expect(response.status).toBe(200);
+      const pairing = yield* decodePairingResult(
+        yield* Effect.promise(() => HttpServerResponse.toWeb(response).json()),
+      );
+      const paired = yield* auth.exchangeBootstrapCredentialForAccessToken(
+        pairing.credential,
+        undefined,
+        metadata,
+      );
+      const session = yield* auth.authenticateHttpRequest(
+        HttpServerRequest.fromWeb(
+          new Request("http://localhost", {
+            headers: { authorization: `Bearer ${paired.access_token}` },
+          }),
+        ),
+      );
+      expect(session.provenance).toMatchObject({
+        authKind: "pairedDevice",
+        ownerAncestryVerified: verified,
+      });
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        layerEnvironmentAuth.pipe(
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        ),
+      ),
+    ),
+);
+
 it.effect("sets the selected browser session cookies through the HTTP route", () =>
   Effect.gen(function* () {
     const random = yield* SecureRandom.SecureRandom;
-    const unusedSecretStore = ServerSecretStore.ServerSecretStore.of({
-      get: () => Effect.succeedNone,
-      set: () => Effect.void,
-      create: () => Effect.void,
-      getOrCreateRandom: () => Effect.die("Not used by these routes."),
-      remove: () => Effect.void,
-    });
+    const secretStore = yield* ServerSecretStore.ServerSecretStore;
     const requestContext = Context.make(SecureRandom.SecureRandom, random).pipe(
-      Context.add(ServerSecretStore.ServerSecretStore, unusedSecretStore),
+      Context.add(ServerSecretStore.ServerSecretStore, secretStore),
     );
     return yield* Effect.acquireUseRelease(
       Effect.sync(
@@ -156,6 +236,17 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
             requestContext,
           );
           expect(pairingResponse.status).toBe(200);
+          // Only a session with a proof key can bind a code to it.
+          const unboundKeyResponse = await environmentA.handler(
+            postJson(
+              "/api/auth/pairing-token",
+              { bindToSessionKey: true },
+              { cookie: devCookieHeader },
+            ),
+            requestContext,
+          );
+          expect(unboundKeyResponse.status).toBe(400);
+          expect(await unboundKeyResponse.json()).toMatchObject({ reason: "session_key_required" });
           const pairing = (await pairingResponse.json()) as { credential: string };
           const restrictedResponse = await environmentA.handler(
             postJson("/api/auth/browser-session", { credential: pairing.credential }),
@@ -170,20 +261,28 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
       ([environmentA, environmentB]) =>
         Effect.promise(() => Promise.all([environmentA.dispose(), environmentB.dispose()])),
     );
-  }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  }).pipe(
+    Effect.provide(
+      ServerSecretStore.layer.pipe(
+        Layer.provide(layerConfig),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
 );
 
 // The web handler runs on its own runtime, so proofs need wall-clock time.
 it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
   Effect.gen(function* () {
     const random = yield* SecureRandom.SecureRandom;
+    const baseSecretStore = yield* ServerSecretStore.ServerSecretStore;
     const written: Array<string> = [];
     const recordingSecretStore = ServerSecretStore.ServerSecretStore.of({
-      get: () => Effect.succeedNone,
-      set: () => Effect.void,
-      create: (name) => Effect.sync(() => void written.push(name)),
-      getOrCreateRandom: () => Effect.die("Not used by these routes."),
-      remove: () => Effect.void,
+      ...baseSecretStore,
+      create: (name, value) =>
+        Effect.sync(() => void written.push(name)).pipe(
+          Effect.andThen(baseSecretStore.create(name, value)),
+        ),
     });
     const requestContext = Context.make(SecureRandom.SecureRandom, random).pipe(
       Context.add(ServerSecretStore.ServerSecretStore, recordingSecretStore),
@@ -230,5 +329,68 @@ it.live("checks token-endpoint DPoP proofs without writing replay state", () =>
         }),
       (environment) => Effect.promise(() => environment.dispose()),
     );
+  }).pipe(
+    Effect.provide(
+      ServerSecretStore.layer.pipe(
+        Layer.provide(layerConfig),
+        Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
+
+it.effect("reports expired and revoked sessions on 401 without revealing unverified tokens", () =>
+  Effect.gen(function* () {
+    const services = yield* Layer.build(
+      HttpRouter.serve(layerRoutes, { disableListenLog: true, disableLogger: true }).pipe(
+        Layer.provideMerge(layerEnvironmentAuth),
+        Layer.provide(ServerSecretStore.layer.pipe(Layer.provide(layerConfig))),
+        Layer.provideMerge(NodeHttpServer.layerTest),
+      ),
+    );
+    const serverAuth = Context.get(services, EnvironmentAuth.EnvironmentAuth);
+    const client = Context.get(services, HttpClient.HttpClient);
+
+    const expired = yield* serverAuth.issueSession();
+    const revoked = yield* serverAuth.issueSession();
+    yield* serverAuth.revokeSession(revoked.sessionId);
+
+    const ticket = (authorization: string) =>
+      client
+        .execute(
+          HttpClientRequest.post("/api/auth/websocket-ticket/rpc").pipe(
+            HttpClientRequest.setHeader("authorization", authorization),
+          ),
+        )
+        .pipe(
+          Effect.flatMap((response) =>
+            response.json.pipe(Effect.map((body) => ({ status: response.status, body }))),
+          ),
+        );
+
+    const revokedReply = yield* ticket(`Bearer ${revoked.token}`);
+    expect(revokedReply.status).toBe(401);
+    expect(revokedReply.body).toMatchObject({
+      code: "auth_invalid",
+      reason: "invalid_credential",
+      credentialFailureReason: "session_revoked",
+    });
+
+    yield* TestClock.adjust("31 days");
+    const expiredReply = yield* ticket(`Bearer ${expired.token}`);
+    expect(expiredReply.status).toBe(401);
+    expect(expiredReply.body).toMatchObject({
+      code: "auth_invalid",
+      reason: "invalid_credential",
+      credentialFailureReason: "session_expired",
+    });
+
+    const forgedReply = yield* ticket("Bearer forged.token");
+    expect(forgedReply.status).toBe(401);
+    expect(forgedReply.body).toMatchObject({
+      code: "auth_invalid",
+      reason: "invalid_credential",
+    });
+    expect(forgedReply.body).not.toHaveProperty("credentialFailureReason");
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );

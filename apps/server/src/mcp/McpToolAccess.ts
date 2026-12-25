@@ -5,6 +5,7 @@ import {
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   type ProviderInteractionMode,
+  type RunId,
   type RuntimeMode,
   type ThreadId,
 } from "@t3tools/contracts";
@@ -167,12 +168,14 @@ export const readsHistory = <P, A, E, R>(handle: (params: P) => Effect.Effect<A,
 export const readsAsCaller = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>) =>
   declare((params: P) => requireThreadCaller.pipe(Effect.flatMap(() => handle(params))), undefined);
 
-export const actsAsCaller = <P, A, E, R>(handle: (params: P) => Effect.Effect<A, E, R>) =>
+export const actsAsCaller = <P, A, E, R>(
+  handle: (params: P, activeRunId: RunId | null) => Effect.Effect<A, E, R>,
+) =>
   declare(
     (params: P) =>
       requireThreadCaller.pipe(
         Effect.andThen(writingCaller),
-        Effect.flatMap(() => handle(params)),
+        Effect.flatMap(({ caller }) => handle(params, caller?.activeRunId ?? null)),
       ),
     undefined,
   );
@@ -186,7 +189,7 @@ export const writes = <P, A, E, R>(
   handle: (params: P) => Effect.Effect<A, E, R>,
   options?: {
     /** Whether a linked caller may make it, as for uploads its own sends need. */
-    readonly linkedCallers?: "allowed";
+    readonly linkedCallers?: "allowed" | { readonly refused: string };
   },
 ) =>
   declare(
@@ -195,7 +198,10 @@ export const writes = <P, A, E, R>(
         Effect.tap((caller) =>
           options?.linkedCallers === "allowed"
             ? Effect.void
-            : assertNotLinked(caller, "change this environment's scheduled tasks"),
+            : assertNotLinked(
+                caller,
+                options?.linkedCallers?.refused ?? "change this environment's scheduled tasks",
+              ),
         ),
         Effect.flatMap(() => handle(params)),
       ),
@@ -242,7 +248,7 @@ const isDelegatedCaller = ({ scope, caller }: Caller) =>
 export const writesThreads = <P, A, E, R>(
   threads: (params: P) => ReadonlyArray<ThreadId | undefined>,
   handle: (params: P) => Effect.Effect<A, E, R>,
-  options?: { readonly subagents?: "own-thread" },
+  options?: { readonly subagents?: "own-thread"; readonly outsideLinkNote?: string },
 ) =>
   declare(
     (params: P) =>
@@ -258,7 +264,7 @@ export const writesThreads = <P, A, E, R>(
             .pipe(Effect.mapError(unavailable));
           if (target !== null && target.deletedAt === null) {
             yield* assertTargetWithinLimits(caller.limits, target, caller.scope.client);
-            yield* assertSameLink(caller, target);
+            yield* assertSameLink(caller, target, options?.outsideLinkNote);
           }
         }
         // Modes can rise after this check; the orchestrator rechecks under lock and records refusal before handlers wrap errors.

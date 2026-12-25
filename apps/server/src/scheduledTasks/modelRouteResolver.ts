@@ -1,4 +1,5 @@
 import {
+  ANTIGRAVITY_DEFAULT_MODEL,
   type ModelSelection,
   type ProjectId,
   ProviderInstanceId,
@@ -6,7 +7,11 @@ import {
   ProviderOptionSelections,
   type ScheduledTaskId,
   type ScheduledTaskModelRoute,
+  type ScheduledTaskModelRouteHoldReason,
+  type ServerProvider,
+  type ThreadId,
   TrimmedNonEmptyString,
+  isProviderAvailable,
   resolveProjectProviderInstanceEnabled,
 } from "@t3tools/contracts";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
@@ -42,6 +47,7 @@ export interface ScheduledTaskModelRouteResolution {
   readonly resolvedModelSelection: ModelSelection | null;
   readonly modelRouteFallback: boolean;
   readonly modelRouteError: string | null;
+  readonly holdReason?: ScheduledTaskModelRouteHoldReason;
 }
 
 export const NO_MODEL_ROUTE_RESOLUTION: ScheduledTaskModelRouteResolution = {
@@ -55,35 +61,98 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+function echoFieldsMatch(
+  parsed: Record<string, unknown>,
+  input: {
+    readonly taskId: ScheduledTaskId;
+    readonly fireKey: string;
+    readonly projectId: ProjectId;
+    readonly threadId: ThreadId | null;
+    readonly modelRoute: ScheduledTaskModelRoute;
+  },
+): boolean {
+  return (
+    parsed.scheduled_task === input.taskId &&
+    parsed.run === input.fireKey &&
+    parsed.role === input.modelRoute.role &&
+    (input.modelRoute.class === undefined || parsed.class === input.modelRoute.class) &&
+    (parsed.project === undefined || parsed.project === input.projectId) &&
+    (parsed.thread === undefined || parsed.thread === input.threadId)
+  );
+}
+
+type ParsedResolverOutput =
+  | { readonly kind: "run"; readonly modelSelection: ModelSelection }
+  | { readonly kind: "hold" }
+  | { readonly kind: "hold_mismatch" }
+  | { readonly kind: "error"; readonly error: string; readonly targetUnverifiable?: true };
+
 function parseModelRouteResolverOutput(
   stdout: string,
-):
-  | { readonly ok: true; readonly modelSelection: ModelSelection }
-  | { readonly ok: false; readonly error: string } {
+  input: {
+    readonly taskId: ScheduledTaskId;
+    readonly fireKey: string;
+    readonly projectId: ProjectId;
+    readonly threadId: ThreadId | null;
+    readonly modelRoute: ScheduledTaskModelRoute;
+  },
+): ParsedResolverOutput {
   const trimmed = stdout.trim();
   if (trimmed.length === 0) {
-    return { ok: false, error: "resolver produced empty output" };
+    return { kind: "error", error: "resolver produced empty output" };
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
-    return { ok: false, error: "resolver returned invalid JSON" };
+    return { kind: "error", error: "resolver returned invalid JSON" };
   }
   if (!isPlainObject(parsed)) {
-    return { ok: false, error: "resolver output must be a JSON object" };
+    return { kind: "error", error: "resolver output must be a JSON object" };
   }
+
+  const strict = input.modelRoute.strict === true;
+  if (strict) {
+    const action = parsed.action;
+    const isHold =
+      (action !== undefined && action !== "run") || parsed.allow === false || parsed.ok === false;
+    if (isHold) {
+      if (!echoFieldsMatch(parsed, input)) {
+        return { kind: "hold_mismatch" };
+      }
+      return { kind: "hold" };
+    }
+  }
+
   const target = parsed.target;
   if (!isPlainObject(target)) {
-    return { ok: false, error: "resolver output missing target" };
+    return { kind: "error", error: "resolver output missing target" };
+  }
+  if (
+    strict &&
+    (!echoFieldsMatch(parsed, input) ||
+      (target.projectId !== undefined && target.projectId !== input.projectId))
+  ) {
+    return {
+      kind: "error",
+      error: "resolver target does not match this occurrence",
+      targetUnverifiable: true,
+    };
   }
   const instanceId = decodeProviderInstanceId(target.providerInstanceId);
   if (Option.isNone(instanceId)) {
-    return { ok: false, error: "resolver target missing providerInstanceId" };
+    return { kind: "error", error: "resolver target missing providerInstanceId" };
   }
   const model = decodeModel(target.model);
   if (Option.isNone(model)) {
-    return { ok: false, error: "resolver target missing model" };
+    return { kind: "error", error: "resolver target missing model" };
+  }
+  if (strict && (target.providerInstanceId !== instanceId.value || target.model !== model.value)) {
+    return {
+      kind: "error",
+      error: "resolver target is not canonical",
+      targetUnverifiable: true,
+    };
   }
   const rawOptions = target.options;
   let options: ReadonlyArray<ProviderOptionSelection> | undefined;
@@ -92,28 +161,63 @@ function parseModelRouteResolverOutput(
   } else if (Array.isArray(rawOptions)) {
     const decoded = decodeOptionSelectionArray(rawOptions);
     if (Option.isNone(decoded)) {
-      return { ok: false, error: "resolver target has invalid options" };
+      return { kind: "error", error: "resolver target has invalid options" };
     }
     options = decoded.value;
   } else if (isPlainObject(rawOptions)) {
     const decoded = decodeOptionSelectionRecord(rawOptions);
     if (Option.isNone(decoded)) {
-      return { ok: false, error: "resolver target has invalid options" };
+      return { kind: "error", error: "resolver target has invalid options" };
     }
     options = decoded.value;
   } else {
-    return { ok: false, error: "resolver target has invalid options" };
+    return { kind: "error", error: "resolver target has invalid options" };
+  }
+  if (strict && options !== undefined) {
+    const exactOptions = Array.isArray(rawOptions)
+      ? rawOptions.every((option, index) => {
+          const decoded = options?.[index];
+          return (
+            decoded !== undefined &&
+            isPlainObject(option) &&
+            option.id === decoded.id &&
+            option.value === decoded.value
+          );
+        })
+      : isPlainObject(rawOptions) &&
+        Object.keys(rawOptions).length === options.length &&
+        options.every(({ id, value }) => Object.hasOwn(rawOptions, id) && rawOptions[id] === value);
+    if (!exactOptions || new Set(options.map(({ id }) => id)).size !== options.length) {
+      return { kind: "error", error: "resolver target has invalid options" };
+    }
   }
   return {
-    ok: true,
+    kind: "run",
     modelSelection: createModelSelection(instanceId.value, model.value, options),
   };
 }
 
-function fallbackResolution(
+export function modelRouteHold(
   modelRoute: ScheduledTaskModelRoute,
+  holdReason: ScheduledTaskModelRouteHoldReason,
+): ScheduledTaskModelRouteResolution {
+  return {
+    modelRoute,
+    resolvedModelSelection: null,
+    modelRouteFallback: false,
+    modelRouteError: holdReason,
+    holdReason,
+  };
+}
+
+function unresolvedRoute(
+  modelRoute: ScheduledTaskModelRoute,
+  reason: ScheduledTaskModelRouteHoldReason,
   error: string,
 ): ScheduledTaskModelRouteResolution {
+  if (modelRoute.strict === true) {
+    return modelRouteHold(modelRoute, reason);
+  }
   return {
     modelRoute,
     resolvedModelSelection: null,
@@ -122,11 +226,39 @@ function fallbackResolution(
   };
 }
 
+function advertisesExactSelection(provider: ServerProvider, selection: ModelSelection): boolean {
+  if (
+    selection.model === "default" ||
+    selection.model === ANTIGRAVITY_DEFAULT_MODEL ||
+    !provider.installed ||
+    provider.status !== "ready" ||
+    !isProviderAvailable(provider) ||
+    provider.auth.status === "unauthenticated" ||
+    provider.modelsRetained === true ||
+    provider.modelsIncomplete === true
+  )
+    return false;
+  const model = provider.models.find(({ slug }) => slug === selection.model);
+  if (
+    model === undefined ||
+    provider.updateRequiredModels?.some(({ slug }) => slug === model.slug)
+  ) {
+    return false;
+  }
+  return (selection.options ?? []).every(({ id, value }) => {
+    const descriptor = model.capabilities?.optionDescriptors?.find((option) => option.id === id);
+    return descriptor?.type === "boolean"
+      ? typeof value === "boolean"
+      : descriptor?.options.some((option) => option.id === value) === true;
+  });
+}
+
 export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.resolveModelRoute")(
   function* (input: {
     readonly taskId: ScheduledTaskId;
     readonly fireKey: string;
     readonly projectId: ProjectId;
+    readonly threadId?: ThreadId | null | undefined;
     readonly modelRoute: ScheduledTaskModelRoute;
     readonly timeoutMs?: number | undefined;
   }): Effect.fn.Return<
@@ -142,15 +274,17 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
 
     const settingsResult = yield* serverSettings.getSettings.pipe(Effect.result);
     if (settingsResult._tag === "Failure") {
-      return fallbackResolution(input.modelRoute, "failed to read server settings");
+      return unresolvedRoute(input.modelRoute, "resolver_failed", "failed to read server settings");
     }
     const settings = settingsResult.success;
     const command = settings.scheduledTaskModelRouteCommand;
     const executable = command?.[0];
     if (command === undefined || command.length === 0 || executable === undefined) {
-      return fallbackResolution(input.modelRoute, "resolver not configured");
+      return unresolvedRoute(input.modelRoute, "resolver_unconfigured", "resolver not configured");
     }
 
+    const strict = input.modelRoute.strict === true;
+    const threadId = input.threadId ?? null;
     const args = [
       ...command.slice(1),
       "--scheduled-task",
@@ -160,6 +294,9 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
       "--role",
       input.modelRoute.role,
       ...(input.modelRoute.class === undefined ? [] : ["--class", input.modelRoute.class]),
+      ...(strict
+        ? ["--project", input.projectId, ...(threadId === null ? [] : ["--thread", threadId])]
+        : []),
       "--json",
     ];
     const timeoutMs = input.timeoutMs ?? MODEL_ROUTE_RESOLVER_TIMEOUT_MS;
@@ -191,43 +328,86 @@ export const resolveScheduledTaskModelRoute = Effect.fn("ScheduledTaskService.re
     ).pipe(Effect.timeoutOption(Duration.millis(timeoutMs)), Effect.result);
 
     if (execution._tag === "Failure") {
-      return fallbackResolution(input.modelRoute, "resolver failed to run");
+      return unresolvedRoute(input.modelRoute, "resolver_failed", "resolver failed to run");
     }
     if (Option.isNone(execution.success)) {
-      return fallbackResolution(
+      return unresolvedRoute(
         input.modelRoute,
+        "resolver_timeout",
         `resolver timed out after ${Math.round(timeoutMs / 1000)}s`,
       );
     }
 
     const { stdout, exitCode } = execution.success.value;
     if (exitCode !== 0) {
-      return fallbackResolution(input.modelRoute, `resolver exited with code ${exitCode}`);
+      return unresolvedRoute(
+        input.modelRoute,
+        "resolver_failed",
+        `resolver exited with code ${exitCode}`,
+      );
     }
     if (stdout.truncated) {
-      return fallbackResolution(
+      return unresolvedRoute(
         input.modelRoute,
+        "resolver_invalid_output",
         `resolver output exceeded ${MODEL_ROUTE_MAX_OUTPUT_BYTES} byte limit`,
       );
     }
 
-    const parsed = parseModelRouteResolverOutput(stdout.text);
-    if (!parsed.ok) {
-      return fallbackResolution(input.modelRoute, parsed.error);
+    const parsed = parseModelRouteResolverOutput(stdout.text, {
+      taskId: input.taskId,
+      fireKey: input.fireKey,
+      projectId: input.projectId,
+      threadId,
+      modelRoute: input.modelRoute,
+    });
+    if (parsed.kind === "hold_mismatch") {
+      return modelRouteHold(input.modelRoute, "target_unverifiable");
+    }
+    if (parsed.kind === "hold") {
+      return modelRouteHold(input.modelRoute, "coordinator_hold");
+    }
+    if (parsed.kind === "error") {
+      return unresolvedRoute(
+        input.modelRoute,
+        parsed.targetUnverifiable ? "target_unverifiable" : "resolver_invalid_output",
+        parsed.error,
+      );
     }
 
+    const currentSettings = strict
+      ? yield* serverSettings.getSettings.pipe(Effect.option)
+      : Option.some(settings);
+    if (Option.isNone(currentSettings)) {
+      return modelRouteHold(input.modelRoute, "target_unverifiable");
+    }
     const providers = yield* providerRegistry.getProviders;
     const provider = providers.find(
       (candidate) => candidate.instanceId === parsed.modelSelection.instanceId,
     );
     if (provider === undefined) {
-      return fallbackResolution(input.modelRoute, "provider instance is unknown");
+      return unresolvedRoute(
+        input.modelRoute,
+        "target_unverifiable",
+        "provider instance is unknown",
+      );
     }
     if (
       !provider.enabled ||
-      !resolveProjectProviderInstanceEnabled(settings, input.projectId, provider.instanceId)
+      !resolveProjectProviderInstanceEnabled(
+        currentSettings.value,
+        input.projectId,
+        provider.instanceId,
+      )
     ) {
-      return fallbackResolution(input.modelRoute, "provider instance is disabled");
+      return unresolvedRoute(
+        input.modelRoute,
+        "target_unverifiable",
+        "provider instance is disabled",
+      );
+    }
+    if (strict && !advertisesExactSelection(provider, parsed.modelSelection)) {
+      return modelRouteHold(input.modelRoute, "target_unverifiable");
     }
 
     return {

@@ -1,14 +1,23 @@
+import type { EnvironmentId } from "@t3tools/contracts";
 import { useLocation, useNavigate } from "@tanstack/react-router";
-import { mFallback, useGT, useMessages } from "gt-react";
+import { composerRequiresModifier } from "@t3tools/client-runtime/composer-shortcut-context";
+import { useAtomValue } from "@effect/atom-react";
+import { mSource, useMessages } from "gt-react";
 import { SettingsIcon } from "lucide-react";
 
+import { useClientSettings } from "../hooks/useSettings";
+import { shortcutContextForCommand } from "../keybindings";
+import { primaryServerKeybindingsAtom } from "../state/server";
 import { ITEM_ICON_CLASS, type CommandPaletteActionItem } from "./CommandPalette.logic";
 import {
   settingsForThisPlatform,
   SETTINGS_NAV_LABELS,
   SETTINGS_SECTION_LABELS,
 } from "./settings/settingsSearch";
-import { useAvailableSettingsSearchItems } from "./settings/useAvailableSettingsSearchItems";
+import {
+  useAvailableSettingsSearchItems,
+  useRolesDestination,
+} from "./settings/useAvailableSettingsSearchItems";
 
 const NO_SETTINGS_ITEMS: ReadonlyArray<CommandPaletteActionItem> = [];
 
@@ -19,12 +28,17 @@ const NO_SETTINGS_ITEMS: ReadonlyArray<CommandPaletteActionItem> = [];
  */
 export function useCommandPaletteSettingsItems(
   searching: boolean,
+  activeEnvironmentId?: EnvironmentId,
 ): ReadonlyArray<CommandPaletteActionItem> {
-  const gt = useGT();
   const messages = useMessages();
   const navigate = useNavigate();
   const pathname = useLocation({ select: (location) => location.pathname });
-  const availableSettingsSearchItems = useAvailableSettingsSearchItems();
+  const roles = useRolesDestination(activeEnvironmentId);
+  const availableSettingsSearchItems = useAvailableSettingsSearchItems(roles.supported);
+  const keybindings = useAtomValue(primaryServerKeybindingsAtom);
+  const requiresModifier = useClientSettings((settings) =>
+    composerRequiresModifier(settings.sendShortcut, ""),
+  );
   if (!searching) return NO_SETTINGS_ITEMS;
   return settingsForThisPlatform(availableSettingsSearchItems).map((item) => ({
     kind: "action",
@@ -35,14 +49,24 @@ export function useCommandPaletteSettingsItems(
       SETTINGS_SECTION_LABELS[item.to],
       SETTINGS_NAV_LABELS[item.to],
       ...(item.searchTerms ?? []),
-    ].flatMap((term) => [messages(term), mFallback(term)]),
+    ].flatMap((term) => [messages(term), mSource(term)]),
     title: messages(item.title),
-    description: gt`Settings · ${{ section: messages(SETTINGS_SECTION_LABELS[item.to]) }}`,
+    // The group is already headed "Settings"; the row names only its section.
+    description: messages(SETTINGS_SECTION_LABELS[item.to]),
     ...(item.secondary ? { secondary: true } : {}),
+    ...(item.keybindingCommand
+      ? {
+          shortcutCommand: item.keybindingCommand,
+          shortcutContext: shortcutContextForCommand(keybindings, item.keybindingCommand, {
+            context: { composerRequiresModifier: requiresModifier },
+          }),
+        }
+      : {}),
     icon: <SettingsIcon className={ITEM_ICON_CLASS} />,
     run: async () => {
       await navigate({
         to: item.to,
+        ...(item.to === "/settings/roles" ? { search: roles.search } : {}),
         hash: item.targetId ?? item.id,
         replace: pathname === item.to,
         hashScrollIntoView: false,

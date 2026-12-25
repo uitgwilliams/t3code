@@ -51,6 +51,8 @@ vi.mock("../../lib/openPullRequestLink", { spy: true });
 vi.mock("../../state/environments", { spy: true });
 vi.mock("../../state/session", { spy: true });
 
+// The filled check has no lucide class; its cut-out glyph identifies it.
+const DONE_ICON = 'svg:has(> mask > path[d="m7.5 12 3 3 6-6"])';
 const NOW_MINUTE = "2026-11-30T19:12";
 const LOCAL_ENV = EnvironmentId.make("env-local");
 const REMOTE_ENV = EnvironmentId.make("env-remote");
@@ -106,6 +108,7 @@ function makeRowProps(thread: SidebarThreadSummary) {
     variant: "card" as const,
     layout: DEFAULT_SIDEBAR_ROW_LAYOUT,
     variantAction: "settle" as const,
+    snoozedUntil: null,
     settlementSupported: true,
     snoozeSupported: true,
     multiplePullRequestsSupported: true,
@@ -119,7 +122,7 @@ function makeRowProps(thread: SidebarThreadSummary) {
     readOpensPullRequestsInRightPanel: () => false,
     jumpLabel: null,
     environmentLabel: "uit-gwmbp",
-    environmentMachine: "laptop" as const,
+    environmentMachine: "desktop" as const,
     project: {
       id: thread.projectId,
       environmentId: thread.environmentId,
@@ -206,8 +209,15 @@ function centerY(element: Element) {
   return rect.top + rect.height / 2;
 }
 
+async function useDesktopViewport() {
+  const viewport = { width: window.innerWidth, height: window.innerHeight };
+  await page.viewport(1280, 800);
+  return { [Symbol.asyncDispose]: () => page.viewport(viewport.width, viewport.height) };
+}
+
 describe("SidebarThreadRow PM lead single-line layout", () => {
   it("renders a single-line PM row matching single-line thread height with corner provider badge, no duplicate provider icon, all summary counts, no subtitle line, and project in hover tooltip", async () => {
+    await using _viewport = await useDesktopViewport();
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -259,7 +269,7 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
           <ul className="w-80">
             <SidebarThreadRow
               {...makeRowProps(idlePm)}
-              leadDetails={makeLeadDetails()}
+              leadDetails={makeLeadDetails({ hasLiveSubthreads: false })}
               leadRelated
             />
             <SidebarThreadRow
@@ -313,8 +323,11 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     const hostIcon = idleRow.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwmbp"]')!;
     const age = idleRow.querySelector<HTMLElement>(".min-w-7.text-right")!;
 
-    expect(title.className).toContain("font-semibold");
-    expect(idleRow.getAttribute("data-lead-idle")).toBeNull();
+    expect(title.className).toContain("font-normal");
+    expect(idleRow.getAttribute("data-lead-idle")).toBe("true");
+    expect(idleRow.classList.contains("opacity-50")).toBe(true);
+    expect(workingRow.classList.contains("opacity-50")).toBe(false);
+    expect(normalRowEl.classList.contains("opacity-50")).toBe(true);
     expect(leadMarker.querySelector("[data-lead-status-dot]")).toBeNull();
     expect(providerBadge.querySelector("svg")).not.toBeNull();
     // Provider icon is not shown a second time on the right side of the PM row.
@@ -364,6 +377,52 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     await userEvent.hover(idleRow);
     await expect.element(page.getByText("t3code", { exact: true })).toBeVisible();
   });
+
+  it.each(["lead", "regular", "nested"] as const)(
+    "restores the %s row during a sortable drag or file drag",
+    async (kind) => {
+      const thread = makeThreadFixture({
+        environmentId: LOCAL_ENV,
+        id: ThreadId.make("drag-idle"),
+        title: "Idle thread",
+      });
+      const renderRow = (isDragging: boolean) => (
+        <ul>
+          <SidebarThreadRow
+            {...makeRowProps(thread)}
+            leadDetails={
+              kind === "lead" ? makeLeadDetails({ hasLiveSubthreads: false }) : undefined
+            }
+            nested={kind === "nested"}
+            nestedHub={kind === "nested" ? { kind: "subagent", depth: 1 } : undefined}
+            sortable={{
+              isDragging,
+              listeners: undefined,
+              setNodeRef: vi.fn(),
+              transform: null,
+              transition: undefined,
+            }}
+            onFileDropThreads={vi.fn()}
+          />
+        </ul>
+      );
+      await using screen = await render(renderRow(false));
+      const row = screen.container.querySelector<HTMLElement>("[data-sidebar-row]")!;
+      expect(row).toHaveClass("opacity-50");
+
+      await screen.rerender(renderRow(true));
+      expect(row).toHaveClass("opacity-100");
+      expect(row).not.toHaveClass("opacity-50");
+
+      await screen.rerender(renderRow(false));
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File(["fixture"], "fixture.txt"));
+      row.dispatchEvent(new DragEvent("dragenter", { bubbles: true, dataTransfer }));
+      await vi.waitFor(() => expect(row).not.toHaveClass("opacity-50"));
+      window.dispatchEvent(new DragEvent("dragend"));
+      await vi.waitFor(() => expect(row).toHaveClass("opacity-50"));
+    },
+  );
 
   it("truncates long PM titles before dropping summary counts, hides host icon on local PM, and shows jump kbd", async () => {
     using stack = new DisposableStack();
@@ -734,11 +793,22 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       modelSelection: { instanceId: CLAUDE_ID, model: "claude-opus-4-6" },
       hasPendingApprovals: true,
     });
+    const selectedIdlePm = {
+      ...activeIdlePm,
+      id: ThreadId.make("pm-ring-selected-idle"),
+      title: "Selected Idle PM",
+    };
+    const idleLeadDetails = makeLeadDetails({ hasLiveSubthreads: false });
 
     useThreadSelectionStore
       .getState()
       .toggleThread(
         scopedThreadKey(scopeThreadRef(selectedAttentionPm.environmentId, selectedAttentionPm.id)),
+      );
+    useThreadSelectionStore
+      .getState()
+      .toggleThread(
+        scopedThreadKey(scopeThreadRef(selectedIdlePm.environmentId, selectedIdlePm.id)),
       );
     stack.defer(() => useThreadSelectionStore.getState().clearSelection());
 
@@ -746,13 +816,13 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       <ul className="w-80">
         <SidebarThreadRow
           {...makeRowProps(inactiveAttentionPm)}
-          leadDetails={makeLeadDetails()}
+          leadDetails={idleLeadDetails}
           leadRelated
         />
         <SidebarThreadRow
           {...makeRowProps(activeIdlePm)}
           isActive
-          leadDetails={makeLeadDetails()}
+          leadDetails={idleLeadDetails}
           leadRelated
         />
         <SidebarThreadRow
@@ -764,6 +834,11 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
         <SidebarThreadRow
           {...makeRowProps(selectedAttentionPm)}
           leadDetails={makeLeadDetails()}
+          leadRelated
+        />
+        <SidebarThreadRow
+          {...makeRowProps(selectedIdlePm)}
+          leadDetails={idleLeadDetails}
           leadRelated
         />
       </ul>,
@@ -778,6 +853,9 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
     const activeIdleRow = rowFor(activeIdlePm.id);
     const activeAttentionRow = rowFor(activeAttentionPm.id);
     const selectedAttentionRow = rowFor(selectedAttentionPm.id);
+    expect(inactiveAttentionRow).not.toHaveClass("opacity-50");
+    expect(activeIdleRow).not.toHaveClass("opacity-50");
+    expect(rowFor(selectedIdlePm.id)).not.toHaveClass("opacity-50");
 
     for (const dark of [false, true]) {
       document.documentElement.classList.toggle("dark", dark);
@@ -894,9 +972,7 @@ describe("SidebarThreadRow PM lead single-line layout", () => {
       ),
     ).not.toBeNull();
     expect(
-      screen.container.querySelector(
-        `[data-thread-item$=":${workerThread.id}"] svg.lucide-circle-check`,
-      ),
+      screen.container.querySelector(`[data-thread-item$=":${workerThread.id}"] ${DONE_ICON}`),
     ).not.toBeNull();
     expect(usePrimaryEnvironmentId).not.toHaveBeenCalled();
 
@@ -1012,6 +1088,7 @@ describe("SidebarThreadRow project folder rows", () => {
         </ul>
       );
 
+      await using _viewport = await useDesktopViewport();
       await using screen = await render(renderRows(doneThread));
 
       const idleRow = screen.container.querySelector<HTMLElement>(
@@ -1023,21 +1100,22 @@ describe("SidebarThreadRow project folder rows", () => {
         .getBoundingClientRect().left;
 
       for (const [thread, expectedLabel, icon, color] of [
-        [doneThread, "Done", "circle-check", "text-success-foreground"],
-        [workingThread, "Working", "circle-dashed", "text-info-foreground"],
+        [doneThread, "Done", DONE_ICON, "text-success-foreground"],
+        [workingThread, "Working", "svg.lucide-circle-dashed", "text-info-foreground"],
       ] as const) {
         const li = screen.container.querySelector<HTMLElement>(
           `li[data-thread-item$=":${thread.id}"]`,
         )!;
         const row = li.querySelector<HTMLElement>('[data-testid="sidebar-row-folder"]')!;
+        expect(row).not.toHaveClass("opacity-50");
         const badges = row.querySelectorAll<HTMLElement>(
           `[role="img"][aria-label="${expectedLabel}"]`,
         );
         expect(badges).toHaveLength(1);
         const badge = badges[0]!;
         expect(badge).toHaveClass(color);
-        expect(row.querySelectorAll(`svg.lucide-${icon}`)).toHaveLength(1);
-        expect(badge.querySelector(`svg.lucide-${icon}`)).not.toBeNull();
+        expect(row.querySelectorAll(icon)).toHaveLength(1);
+        expect(badge.querySelector(icon)).not.toBeNull();
         const title = screen.getByText(thread.title, { exact: true }).element();
         const badgeRect = badge.getBoundingClientRect();
         const titleRect = title.getBoundingClientRect();
@@ -1056,7 +1134,7 @@ describe("SidebarThreadRow project folder rows", () => {
         expect(li.getBoundingClientRect().bottom - rowRect.bottom).toBeLessThanOrEqual(1);
         // Right slot shows relative time rather than duplicating status text.
         expect(row.textContent).not.toContain(expectedLabel);
-        expect(row.textContent).toContain("m");
+        expect(row.querySelector(".min-w-7")?.textContent).toBeTruthy();
       }
       expect(idleRow.querySelector('[role="img"]')).toBeNull();
       expect(idleRow.querySelector("svg.lucide-message-circle")).not.toBeNull();
@@ -1247,6 +1325,7 @@ describe("SidebarThreadRow project folder rows", () => {
     const wokeRow = screen.container.querySelector<HTMLElement>(
       `li[data-thread-item$=":${wokeThread.id}"] [data-testid="sidebar-row-folder"]`,
     )!;
+    expect(wokeRow).not.toHaveClass("opacity-50");
     const dismissButton = wokeRow.querySelector<HTMLButtonElement>(
       'button[aria-label="Dismiss Woke notification"]',
     );
@@ -1277,7 +1356,7 @@ describe("SidebarThreadRow project folder rows", () => {
     expect(wokeProps.onThreadClick).not.toHaveBeenCalled();
   });
 
-  it("hides the duplicate inline host icon when hideHostIcon is set, keeps it in the hover tooltip, and keeps it visible otherwise", async () => {
+  it("hides laptop host icons on folder rows while keeping the host label in the tooltip", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -1339,7 +1418,7 @@ describe("SidebarThreadRow project folder rows", () => {
     )!;
 
     expect(hiddenRow.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
-    expect(visibleRow.querySelector('[role="img"][aria-label="uit-gwmbp"]')).not.toBeNull();
+    expect(visibleRow.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
 
     await userEvent.hover(hiddenRow);
     await expect.element(page.getByText("uit-gwmbp", { exact: true })).toBeVisible();
@@ -1721,7 +1800,7 @@ describe("SidebarThreadRow host icon placement and default host", () => {
                 layout={DEFAULT_THREAD_CARD_LAYOUT}
                 isPinned={isPinned}
                 environmentLabel="uit-gwmbp"
-                environmentMachine="laptop"
+                environmentMachine="desktop"
               />
             </ul>
           </SharedTooltipProvider>
@@ -1809,7 +1888,7 @@ describe("SidebarThreadRow host icon placement and default host", () => {
               {...makeRowProps(macThread)}
               variant="folder"
               environmentLabel="uit-gwmbp"
-              environmentMachine="laptop"
+              environmentMachine="desktop"
             />
           </ul>
         </SharedTooltipProvider>
@@ -1956,4 +2035,45 @@ it("flashes a General folder thread again after a viewed guest request clears", 
   await expect.element(guest).not.toHaveClass("sidebar-row-attention");
   await screen.rerender(row(1));
   await expect.element(guest).toHaveAttribute("data-input-flash", "true");
+});
+
+it("hides a PM-folder thread's own working status while expanded with subagents", async () => {
+  const workingThread = makeThreadFixture({
+    id: ThreadId.make("pm-folder-parent"),
+    title: "PM folder parent",
+    runtime: {
+      status: "running",
+      activeRunId: null,
+      providerInstanceId: CLAUDE_ID,
+      providerName: "Claude",
+      lastError: null,
+      updatedAt: "2026-11-30T19:00:00.000Z",
+    },
+  });
+  const renderRow = (expandedWithVisibleSubagents: boolean) => (
+    <TooltipProvider>
+      <SharedTooltipProvider>
+        <ul>
+          <SidebarThreadRow
+            {...makeRowProps(workingThread)}
+            variant="folder"
+            nested
+            nestedHub={{
+              kind: "project_thread",
+              depth: 1,
+              expandedWithVisibleSubagents,
+            }}
+            leadRelated
+            hideHostIcon
+          />
+        </ul>
+      </SharedTooltipProvider>
+    </TooltipProvider>
+  );
+
+  await using screen = await render(renderRow(false));
+  expect(screen.container.querySelector('[role="img"][aria-label="Working"]')).not.toBeNull();
+
+  await screen.rerender(renderRow(true));
+  expect(screen.container.querySelector('[role="img"][aria-label="Working"]')).toBeNull();
 });

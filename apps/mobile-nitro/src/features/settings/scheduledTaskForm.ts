@@ -1,14 +1,19 @@
 import {
   parseMaxDeliveryAge,
   parseWebhookFilterDrafts,
+  webhookDedupeDraft,
+  webhookDedupeDraftChanged,
   webhookFilterDrafts,
   webhookFilterDraftsChanged,
+  type WebhookDedupeDraft,
   type WebhookFilterDraft,
 } from "@t3tools/client-runtime/scheduled-task-webhook";
 import { scheduleTimeZoneLabel } from "@t3tools/client-runtime/scheduled-task-time-zone";
+import { weekdayShortLabel } from "@t3tools/client-runtime/weekday-label";
 import {
   isWebhookDedupeTemplate,
   type ScheduledTask,
+  type ScheduledTaskModelRouteHoldReason,
   type ScheduledTaskUpsertSchedule,
   type ScheduledTaskWebhookSignature,
 } from "@t3tools/contracts";
@@ -17,7 +22,7 @@ import { msg, part, plural, select } from "gt-i18n";
 import type { MessageResolver } from "../../i18n/messages.ts";
 
 /** apps/mobile's scheduledTaskDraft ScheduleDraft: every mode's fields, so switching modes keeps them. */
-export type ScheduleDraft = {
+export type ScheduleDraft = WebhookDedupeDraft & {
   readonly mode: "fixed_time" | "once" | "interval" | "webhook";
   readonly timeOfDay: string;
   /** ISO time for a one-time run. Empty until the user picks the "Once" mode. */
@@ -26,9 +31,6 @@ export type ScheduleDraft = {
   readonly intervalMinutes: string;
   readonly signature: ScheduledTaskWebhookSignature | null;
   readonly maxDeliveryAgeMinutes: string;
-  readonly replayKey: string;
-  readonly coalesceKey: string;
-  readonly coalesceWindowSeconds: string;
   readonly filters: ReadonlyArray<WebhookFilterDraft>;
   /** The filter rows the form opened with. */
   readonly savedFilters: ReadonlyArray<WebhookFilterDraft>;
@@ -72,12 +74,7 @@ export function scheduleDraftForTask(task: Pick<ScheduledTask, "schedule">): Sch
         ...DEFAULT_SCHEDULE,
         mode: "webhook",
         signature: task.schedule.signature,
-        replayKey: task.schedule.dedupe?.replayKey ?? "",
-        coalesceKey: task.schedule.dedupe?.coalesceKey ?? "",
-        coalesceWindowSeconds:
-          task.schedule.dedupe?.coalesceWindowSeconds === undefined
-            ? ""
-            : String(task.schedule.dedupe.coalesceWindowSeconds),
+        ...webhookDedupeDraft(task.schedule.dedupe),
         maxDeliveryAgeMinutes:
           task.schedule.maxDeliveryAgeMinutes == null
             ? ""
@@ -93,7 +90,10 @@ export function parseIntervalMinutes(value: string): number {
 }
 
 /** The schedule to save, or null when the draft is not a valid schedule. */
-export function scheduleFromDraft(draft: ScheduleDraft): ScheduledTaskUpsertSchedule | null {
+export function scheduleFromDraft(
+  draft: ScheduleDraft,
+  sendWebhookSettings = false,
+): ScheduledTaskUpsertSchedule | null {
   if (draft.mode === "webhook") {
     const maxDeliveryAgeMinutes = parseMaxDeliveryAge(draft.maxDeliveryAgeMinutes);
     if (maxDeliveryAgeMinutes === undefined) return null;
@@ -124,7 +124,7 @@ export function scheduleFromDraft(draft: ScheduleDraft): ScheduledTaskUpsertSche
               prefix: draft.signature.prefix,
             },
       maxDeliveryAgeMinutes,
-      ...(replayKey || coalesceKey || coalesceWindowSeconds !== undefined
+      ...(sendWebhookSettings || webhookDedupeDraftChanged(draft)
         ? {
             dedupe: {
               ...(replayKey ? { replayKey } : {}),
@@ -132,9 +132,9 @@ export function scheduleFromDraft(draft: ScheduleDraft): ScheduledTaskUpsertSche
               ...(coalesceWindowSeconds === undefined ? {} : { coalesceWindowSeconds }),
             },
           }
-        : { dedupe: {} }),
+        : {}),
       // Only edited filters are sent; the server keeps the stored ones otherwise.
-      ...(webhookFilterDraftsChanged(draft.savedFilters, draft.filters)
+      ...(sendWebhookSettings || webhookFilterDraftsChanged(draft.savedFilters, draft.filters)
         ? { filters: parsedFilters.filters }
         : {}),
     };
@@ -166,13 +166,6 @@ export function scheduleFromDraft(draft: ScheduleDraft): ScheduledTaskUpsertSche
 /** Monday first, as apps/mobile lists them. */
 export const DAYS: ReadonlyArray<number> = [1, 2, 3, 4, 5, 6, 0];
 
-// 2024-01-07 was a Sunday, so day index 0 to 6 maps onto Sunday to Saturday.
-export function weekdayLabel(index: number, locale: string): string {
-  return new Intl.DateTimeFormat(locale, { weekday: "short", timeZone: "UTC" }).format(
-    Date.UTC(2024, 0, 7 + index),
-  );
-}
-
 function isWeekdays(weekdays: ReadonlyArray<number>): boolean {
   const days = new Set(weekdays);
   return days.size === 5 && [1, 2, 3, 4, 5].every((day) => days.has(day));
@@ -188,7 +181,7 @@ export function repeatLabel(
   if (isWeekdays(weekdays)) return resolve(msg("Weekdays"));
   return (
     DAYS.filter((day) => days.has(day))
-      .map((day) => weekdayLabel(day, locale))
+      .map((day) => weekdayShortLabel(day, locale))
       .join(", ") || resolve(msg("Choose days"))
   );
 }
@@ -216,11 +209,6 @@ export function formatRunAtDate(value: Date): string {
 
 export function formatRunAtTime(value: Date): string {
   return value.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-}
-
-/** The next whole hour, where a one-time run starts when the user picks "Once". */
-export function nextWholeHour(now: number): string {
-  return new Date(Math.ceil(now / 3_600_000) * 3_600_000).toISOString();
 }
 
 export function describeSchedule(
@@ -357,4 +345,49 @@ export function formatNextScheduledTaskRun(
     ...(next.getFullYear() !== current.getFullYear() ? { year: "numeric" as const } : {}),
   });
   return resolve(msg`Next run ${{ date }} at ${{ time }}`);
+}
+
+const MODEL_ROUTE_HOLD_REASON_LABELS: Record<ScheduledTaskModelRouteHoldReason, string> = {
+  coordinator_hold: msg("Waiting for coordinator"),
+  resolver_unconfigured: msg("Model router not configured"),
+  resolver_failed: msg("Model router failed"),
+  resolver_timeout: msg("Model router timed out"),
+  resolver_invalid_output: msg("Invalid model router output"),
+  target_unverifiable: msg("Target model unavailable"),
+};
+
+export function modelRouteErrorLabel(error: string, resolve: MessageResolver): string {
+  if (!Object.hasOwn(MODEL_ROUTE_HOLD_REASON_LABELS, error)) return error;
+  return resolve(MODEL_ROUTE_HOLD_REASON_LABELS[error as ScheduledTaskModelRouteHoldReason]);
+}
+
+export interface ScheduledTaskRunNotice {
+  readonly tone: "warning" | "danger";
+  readonly text: string;
+}
+
+export function scheduledTaskRunNotices(
+  task: Pick<ScheduledTask, "lastRunStatus" | "lastRunError" | "modelRouteError">,
+  resolve: MessageResolver,
+): ReadonlyArray<ScheduledTaskRunNotice> {
+  const notices: ScheduledTaskRunNotice[] = [];
+  if (task.lastRunStatus === "held") {
+    const heldLabel = resolve(msg({ context: "scheduled task run status" })`Held`);
+    const reason = task.modelRouteError
+      ? modelRouteErrorLabel(task.modelRouteError, resolve)
+      : null;
+    notices.push({
+      tone: "warning",
+      text: reason ? resolve(msg`${{ label: heldLabel }}: ${{ value: reason }}`) : heldLabel,
+    });
+  }
+  if (task.lastRunError) {
+    notices.push({
+      tone: "danger",
+      text: resolve(
+        msg`Last run failed: ${{ error: modelRouteErrorLabel(task.lastRunError, resolve) }}`,
+      ),
+    });
+  }
+  return notices;
 }

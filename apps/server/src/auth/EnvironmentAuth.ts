@@ -1,3 +1,5 @@
+import * as NodeNet from "node:net";
+
 import {
   AuthAccessTokenType,
   AuthAccessWriteScope,
@@ -24,9 +26,15 @@ import {
   type AuthWebSocketTicketUse,
   DpopFailureReason,
   type DpopFailureReason as DpopFailureReasonType,
+  EnvironmentAuthCredentialFailureReason,
+  type EnvironmentAuthCredentialFailureReason as EnvironmentAuthCredentialFailureReasonType,
   mcpClientScopes,
 } from "@t3tools/contracts";
-import { isLocalLoopbackHost } from "@t3tools/shared/hostClassification";
+import {
+  isLocalLoopbackHost,
+  isSharedAddressSpaceHost,
+  isTailnetHost,
+} from "@t3tools/shared/hostClassification";
 import { encodeOAuthScope } from "@t3tools/shared/oauthScope";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -47,6 +55,7 @@ import * as EnvironmentAuthPolicy from "./EnvironmentAuthPolicy.ts";
 import * as PairingGrantStore from "./PairingGrantStore.ts";
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
+import * as TailscaleOwnerIngress from "./TailscaleOwnerIngress.ts";
 import { REUSABLE_DEV_SESSION_EXPIRES_AT, resolveReusableDevAuth } from "./ReusableDevAuth.ts";
 import { verifyRequestDpopProof } from "./dpop.ts";
 import { DESKTOP_RENDERER_ORIGINS } from "../httpCors.ts";
@@ -58,11 +67,14 @@ import {
   PEER_LINK_PAIRING_SUBJECT_PREFIX,
 } from "../persistence/AuthPairingLinks.ts";
 import { requestUrl } from "../requestUrl.ts";
+import { deriveAuthClientMetadata, isDirectRouteRequest } from "./utils.ts";
 
 const DEFAULT_SESSION_SUBJECT = "cli-issued-session";
 export const INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT = "administrative-bootstrap";
 /** Sessions and pairing links T3 Connect minted for a device signed in to the linked account. */
 export const CLOUD_CONNECT_SUBJECT = "cloud-connect";
+const TAILSCALE_OWNER_SUBJECT = "tailscale-owner";
+const DEFAULT_TAILSCALE_OWNER_LABEL = "Tailscale owner";
 
 export interface IssuedPairingLink {
   readonly id: string;
@@ -96,8 +108,18 @@ const PEER_LINK_RENEWAL_STEP = Duration.days(1);
 const RENEWABLE_ACCESS_TOKEN_TTL = Duration.hours(1);
 const RENEWABLE_SESSION_WINDOW = Duration.days(30);
 const PAIRING_LINK_SUBJECT = "one-time-token";
-const desktopProvenance = { authKind: "ownerUi", agentOriginated: false } as const;
-export const cliPairingProvenance = { authKind: "cliPairing", agentOriginated: null } as const;
+const desktopProvenance = {
+  authKind: "ownerUi",
+  agentOriginated: false,
+  rootAuthKind: "ownerUi",
+  ownerAncestryVerified: true,
+} as const;
+export const cliPairingProvenance = {
+  authKind: "cliPairing",
+  agentOriginated: null,
+  rootAuthKind: "cliPairing",
+  ownerAncestryVerified: false,
+} as const;
 
 export interface McpClientSession {
   readonly sessionId: AuthSessionId;
@@ -127,14 +149,104 @@ export interface AuthenticatedSession {
 
 type PairingIssuer = Pick<AuthenticatedSession, "sessionId" | "provenance">;
 
-export function pairedClientProvenance(issuer: PairingIssuer): AuthClientSessionProvenance {
+export function verifiedOwnerAuthKind(
+  provenance: AuthClientSessionProvenance | undefined,
+): "ownerUi" | "pairedDevice" | undefined {
+  if (
+    provenance?.agentOriginated !== false ||
+    provenance.ownerAncestryVerified !== true ||
+    provenance.rootAuthKind !== "ownerUi"
+  )
+    return undefined;
+  if (provenance.authKind === "ownerUi") return "ownerUi";
+  if (
+    provenance.authKind === "pairedDevice" &&
+    (provenance.pairedBy?.authKind === "ownerUi" ||
+      provenance.pairedBy?.authKind === "pairedDevice")
+  )
+    return "pairedDevice";
+  return undefined;
+}
+
+export function directOwnerTransport(
+  request: HttpServerRequest.HttpServerRequest,
+): "direct_local" | "direct_tailscale" | undefined {
+  const headers = request.headers;
+  if (
+    headers["cf-ray"] !== undefined ||
+    headers["cf-connecting-ip"] !== undefined ||
+    headers["cf-visitor"] !== undefined ||
+    Object.keys(headers).some((name) => name.startsWith("x-t3-relay-")) ||
+    headers.forwarded !== undefined ||
+    !isDirectRouteRequest(request)
+  )
+    return undefined;
+
+  const { ipAddress, deviceType } = deriveAuthClientMetadata({ request });
+  if (deviceType === "bot" || ipAddress === undefined || NodeNet.isIP(ipAddress) === 0)
+    return undefined;
+  if (headers["x-forwarded-for"] !== undefined && !headers["tailscale-user-login"]?.trim())
+    return undefined;
+  if (isLocalLoopbackHost(ipAddress) && headers["x-forwarded-for"] === undefined)
+    return "direct_local";
+  if (isSharedAddressSpaceHost(ipAddress) || isTailnetHost(ipAddress)) return "direct_tailscale";
+  return undefined;
+}
+
+export type AuthenticatedInputTransport =
+  | "direct_local"
+  | "direct_tailscale"
+  | "tailscale_verified";
+
+export function authenticatedInputTransport(
+  request: HttpServerRequest.HttpServerRequest,
+  options?: { readonly verifiedTailscaleIngress?: boolean },
+): AuthenticatedInputTransport | undefined {
+  if (options?.verifiedTailscaleIngress === true) {
+    const headers = request.headers;
+    if (
+      headers["cf-ray"] !== undefined ||
+      headers["cf-connecting-ip"] !== undefined ||
+      headers["cf-visitor"] !== undefined ||
+      headers.forwarded !== undefined ||
+      headers.via !== undefined ||
+      Object.keys(headers).some((name) => name.startsWith("x-t3-relay-")) ||
+      deriveAuthClientMetadata({ request }).deviceType === "bot"
+    ) {
+      return undefined;
+    }
+    return "tailscale_verified";
+  }
+  // Forwarding headers do not authenticate the ingress peer.
+  if (
+    Object.keys(request.headers).some(
+      (header) => header.startsWith("x-forwarded-") || header === "via",
+    )
+  ) {
+    return undefined;
+  }
+  return directOwnerTransport(request);
+}
+
+interface PairingTransport {
+  readonly issuedOverDirectTransport: boolean;
+}
+
+export function pairedClientProvenance(
+  issuer: PairingIssuer,
+  transport?: PairingTransport,
+): AuthClientSessionProvenance {
+  const { provenance } = issuer;
   return {
     authKind: "pairedDevice",
-    // Preserve the issuer's trust classification even if later pairings outlive its session.
-    agentOriginated: issuer.provenance?.agentOriginated ?? null,
+    agentOriginated: provenance?.agentOriginated ?? null,
+    rootAuthKind: provenance?.rootAuthKind ?? provenance?.authKind ?? "unknown",
+    ownerAncestryVerified:
+      transport?.issuedOverDirectTransport === true &&
+      verifiedOwnerAuthKind(provenance) !== undefined,
     pairedBy: {
       sessionId: issuer.sessionId,
-      authKind: issuer.provenance?.authKind ?? "unknown",
+      authKind: provenance?.authKind ?? "unknown",
     },
   };
 }
@@ -441,6 +553,7 @@ export class ServerAuthInvalidCredentialError extends Schema.TaggedError<ServerA
   "ServerAuthInvalidCredentialError",
   {
     diagnostic: Schema.optional(Schema.String),
+    credentialFailureReason: Schema.optionalKey(EnvironmentAuthCredentialFailureReason),
     dpopFailureReason: Schema.optionalKey(DpopFailureReason),
     cause: Schema.optional(Schema.Defect()),
   },
@@ -460,6 +573,11 @@ export const serverAuthCredentialReason = (
   error: ServerAuthCredentialError,
 ): "missing_credential" | "invalid_credential" =>
   error._tag === "ServerAuthMissingCredentialError" ? "missing_credential" : "invalid_credential";
+
+export const serverAuthCredentialFailureReason = (
+  error: ServerAuthCredentialError,
+): EnvironmentAuthCredentialFailureReasonType | undefined =>
+  error._tag === "ServerAuthInvalidCredentialError" ? error.credentialFailureReason : undefined;
 
 export const serverAuthDpopFailureReason = (
   error: ServerAuthCredentialError,
@@ -531,6 +649,13 @@ export class EnvironmentAuth extends Context.Service<
   EnvironmentAuth,
   {
     readonly getDescriptor: () => Effect.Effect<ServerAuthDescriptor>;
+    readonly canAttestInput: (sessionId: AuthSessionId) => Effect.Effect<boolean>;
+    readonly resolveDirectOwnerTransport: (
+      request: HttpServerRequest.HttpServerRequest,
+    ) => Effect.Effect<AuthenticatedInputTransport | undefined>;
+    readonly resolveAuthenticatedInputTransport: (
+      request: HttpServerRequest.HttpServerRequest,
+    ) => Effect.Effect<AuthenticatedInputTransport | undefined>;
     readonly getSessionState: (
       request: HttpServerRequest.HttpServerRequest,
     ) => Effect.Effect<AuthSessionState, ServerAuthInternalError>;
@@ -538,6 +663,25 @@ export class EnvironmentAuth extends Context.Service<
       credential: string,
       requestMetadata: AuthClientMetadata,
       previousSessionToken?: string,
+      options?: {
+        readonly request?: HttpServerRequest.HttpServerRequest;
+      },
+    ) => Effect.Effect<
+      {
+        readonly response: AuthBrowserSessionResult;
+        readonly sessionToken: string;
+        readonly cookieName?: string;
+        readonly expireNormalCookie?: boolean;
+      },
+      ServerAuthInvalidCredentialError | ServerAuthInternalError
+    >;
+    readonly createTailscaleOwnerBrowserSession: (
+      request: HttpServerRequest.HttpServerRequest,
+      requestMetadata: AuthClientMetadata,
+      input?: {
+        readonly label?: string;
+        readonly previousSessionToken?: string;
+      },
     ) => Effect.Effect<
       {
         readonly response: AuthBrowserSessionResult;
@@ -553,6 +697,11 @@ export class EnvironmentAuth extends Context.Service<
       requestMetadata: AuthClientMetadata,
       input?: {
         readonly proofKeyThumbprint?: string;
+        readonly consumeProof?: Effect.Effect<
+          void,
+          ServerAuthInvalidCredentialError | ServerAuthInternalError
+        >;
+        readonly request?: HttpServerRequest.HttpServerRequest;
       },
     ) => Effect.Effect<
       AuthAccessTokenResult,
@@ -615,7 +764,11 @@ export class EnvironmentAuth extends Context.Service<
     ) => Effect.Effect<boolean, ServerAuthInternalError>;
     readonly issuePairingCredential: (
       input?: AuthCreatePairingCredentialInput,
-      issuer?: PairingIssuer,
+      /** Issuing session (for provenance) or a proof key thumbprint that must redeem the code. */
+      issuerOrProofKeyThumbprint?: PairingIssuer | string,
+      /** Only a proof from this key redeems the code (when the second argument is an issuer). */
+      proofKeyThumbprint?: string,
+      transport?: PairingTransport,
     ) => Effect.Effect<
       AuthPairingCredentialResult,
       ServerAuthInternalError | ManagedLimits.ManagedPolicyRefusedError
@@ -759,10 +912,31 @@ const rejectMcpClientAudience = <S extends { readonly subject: string }>(session
       ).pipe(Effect.tap(() => Effect.logWarning("Rejected an MCP client session outside /mcp.")))
     : Effect.succeed(session);
 
-const toSessionVerificationError = (cause: SessionStore.SessionCredentialError) =>
-  SessionStore.isSessionCredentialInvalidError(cause)
-    ? new ServerAuthInvalidCredentialError({ cause })
-    : new ServerAuthSessionCredentialValidationError({ cause });
+const sessionCredentialFailureReason = (
+  cause: SessionStore.SessionCredentialInvalidError,
+): EnvironmentAuthCredentialFailureReasonType | undefined => {
+  switch (cause._tag) {
+    case "SessionTokenExpiredError":
+    case "WebSocketSessionExpiredError":
+      return "session_expired";
+    case "SessionTokenRevokedError":
+    case "WebSocketSessionRevokedError":
+      return "session_revoked";
+    default:
+      return undefined;
+  }
+};
+
+const toSessionVerificationError = (cause: SessionStore.SessionCredentialError) => {
+  if (!SessionStore.isSessionCredentialInvalidError(cause)) {
+    return new ServerAuthSessionCredentialValidationError({ cause });
+  }
+  const credentialFailureReason = sessionCredentialFailureReason(cause);
+  return new ServerAuthInvalidCredentialError({
+    ...(credentialFailureReason === undefined ? {} : { credentialFailureReason }),
+    cause,
+  });
+};
 
 const mapSessionVerificationErrors = <A, R>(
   effect: Effect.Effect<A, SessionStore.SessionCredentialError, R>,
@@ -854,6 +1028,7 @@ export const make = Effect.gen(function* () {
   const bootstrapCredentials = yield* PairingGrantStore.PairingGrantStore;
   const sessions = yield* SessionStore.SessionStore;
   const secretStore = yield* ServerSecretStore.ServerSecretStore;
+  const tailscaleOwnerIngress = yield* TailscaleOwnerIngress.TailscaleOwnerIngress;
   const digest = yield* Digest.Digest;
   const descriptor = yield* policy.getDescriptor();
   const config = yield* ServerConfig.ServerConfig;
@@ -937,6 +1112,7 @@ export const make = Effect.gen(function* () {
             request,
             expectedThumbprint: session.proofKeyThumbprint,
             expectedAccessToken: dpopToken,
+            trustForwardedHost: tailscaleOwnerIngress.isVerifiedUnixRequest(request),
           }).pipe(
             Effect.provideService(ServerSecretStore.ServerSecretStore, secretStore),
             Effect.provideService(Digest.Digest, digest),
@@ -956,19 +1132,41 @@ export const make = Effect.gen(function* () {
     );
   };
 
+  const resolveDirectOwnerTransport: EnvironmentAuth["Service"]["resolveDirectOwnerTransport"] =
+    Effect.fn("EnvironmentAuth.resolveDirectOwnerTransport")(function* (request) {
+      const verified = yield* tailscaleOwnerIngress.verifyRequest(request);
+      if (verified !== undefined) {
+        return authenticatedInputTransport(request, { verifiedTailscaleIngress: true });
+      }
+      return directOwnerTransport(request);
+    });
+
+  const resolveAuthenticatedInputTransport: EnvironmentAuth["Service"]["resolveAuthenticatedInputTransport"] =
+    Effect.fn("EnvironmentAuth.resolveAuthenticatedInputTransport")(function* (request) {
+      const verified = yield* tailscaleOwnerIngress.verifyRequest(request);
+      if (verified !== undefined) {
+        return authenticatedInputTransport(request, { verifiedTailscaleIngress: true });
+      }
+      return authenticatedInputTransport(request);
+    });
+
   const getSessionState: EnvironmentAuth["Service"]["getSessionState"] = (request) =>
-    authenticateRequest(request).pipe(
-      Effect.map(
-        (session) =>
-          ({
-            authenticated: true,
-            auth: descriptor,
-            ...authScopeResponse(session.scopes),
-            sessionMethod: session.method,
-            sessionId: session.sessionId,
-            ...(session.expiresAt ? { expiresAt: DateTime.toUtc(session.expiresAt) } : {}),
-          }) satisfies AuthSessionState,
-      ),
+    Effect.zipWith(
+      authenticateRequest(request),
+      resolveDirectOwnerTransport(request),
+      (session, transport) =>
+        ({
+          authenticated: true,
+          auth: descriptor,
+          ...authScopeResponse(session.scopes),
+          sessionMethod: session.method,
+          sessionId: session.sessionId,
+          ...(verifiedOwnerAuthKind(session.provenance) !== undefined && transport !== undefined
+            ? { roleRoutingWrite: true as const }
+            : {}),
+          ...(session.expiresAt ? { expiresAt: DateTime.toUtc(session.expiresAt) } : {}),
+        }) satisfies AuthSessionState,
+    ).pipe(
       Effect.catchIf(isServerAuthCredentialError, () =>
         Effect.succeed({
           authenticated: false,
@@ -994,35 +1192,45 @@ export const make = Effect.gen(function* () {
           : Effect.fail(
               new ServerAuthInvalidCredentialError({
                 diagnostic: "All other sessions were revoked before this one was issued.",
+                credentialFailureReason: "session_revoked",
               }),
             ),
       ),
       connectTrustLock.withPermits(1),
     );
 
+  const isEligibleForTailscaleOwnerUpgrade = (grant: {
+    readonly method: string;
+    readonly subject: string;
+    readonly provenance?: AuthClientSessionProvenance;
+  }) =>
+    grant.method !== "desktop-bootstrap" &&
+    grant.provenance?.agentOriginated !== true &&
+    grant.subject !== CLOUD_CONNECT_SUBJECT &&
+    grant.subject !== MCP_CLIENT_SUBJECT &&
+    !grant.subject.startsWith(MCP_APPROVAL_SUBJECT_PREFIX) &&
+    !grant.subject.startsWith(PEER_LINK_PAIRING_SUBJECT_PREFIX);
+
   const createBrowserSession: EnvironmentAuth["Service"]["createBrowserSession"] = Effect.fn(
     "EnvironmentAuth.createBrowserSession",
-  )(function* (credential, requestMetadata, previousSessionToken) {
+  )(function* (credential, requestMetadata, previousSessionToken, options) {
     if (devAuth?.matches(credential)) {
       return yield* sessions.verify(credential).pipe(
         mapSessionVerificationErrors,
-        Effect.flatMap((session) =>
-          DateTime.now.pipe(
-            Effect.map(
-              (now) =>
-                ({
-                  response: {
-                    authenticated: true,
-                    ...authScopeResponse(session.scopes),
-                    sessionMethod: session.method,
-                    expiresAt: DateTime.toUtc(DateTime.add(now, { days: 30 })),
-                  } satisfies AuthBrowserSessionResult,
-                  sessionToken: credential,
-                  cookieName: devAuth.cookieName,
-                  expireNormalCookie: true,
-                }) satisfies BootstrapExchangeResult,
-            ),
-          ),
+        Effect.zipWith(
+          DateTime.now,
+          (session, now) =>
+            ({
+              response: {
+                authenticated: true,
+                ...authScopeResponse(session.scopes),
+                sessionMethod: session.method,
+                expiresAt: DateTime.toUtc(DateTime.add(now, { days: 30 })),
+              } satisfies AuthBrowserSessionResult,
+              sessionToken: credential,
+              cookieName: devAuth.cookieName,
+              expireNormalCookie: true,
+            }) satisfies BootstrapExchangeResult,
         ),
         Effect.withSpan("EnvironmentAuth.createBrowserSession"),
       );
@@ -1038,20 +1246,43 @@ export const make = Effect.gen(function* () {
     const grant = yield* bootstrapCredentials
       .consume(credential)
       .pipe(Effect.mapError(toBootstrapExchangeError));
-    const provenance = grant.method === "desktop-bootstrap" ? desktopProvenance : grant.provenance;
+    const isVerifiedTailscaleUnix =
+      options?.request !== undefined &&
+      tailscaleOwnerIngress.isVerifiedUnixRequest(options.request);
+    const tailscaleOwner =
+      ManagedLimits.allowsRemoteClients(managedPolicy) &&
+      isEligibleForTailscaleOwnerUpgrade(grant) &&
+      options?.request !== undefined
+        ? yield* tailscaleOwnerIngress.verifyAllowlistedOwner(options.request)
+        : undefined;
+    const provenance =
+      grant.method === "desktop-bootstrap" || tailscaleOwner !== undefined
+        ? desktopProvenance
+        : grant.provenance;
+    const sessionSubject =
+      tailscaleOwner !== undefined
+        ? TAILSCALE_OWNER_SUBJECT
+        : isVerifiedTailscaleUnix && grant.subject === INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT
+          ? PAIRING_LINK_SUBJECT
+          : grant.subject;
+    const { ipAddress: _tailscaleIp, ...clientMetadataWithoutIp } = requestMetadata;
+    const clientBase =
+      tailscaleOwner !== undefined || isVerifiedTailscaleUnix
+        ? clientMetadataWithoutIp
+        : requestMetadata;
     const session = yield* issueUnlessOthersRevokedSince(
       revocationsAtStart,
       sessions
         .issue({
           method: "browser-session-cookie",
-          subject: grant.subject,
+          subject: sessionSubject,
           ...(provenance ? { provenance } : {}),
           scopes: grant.scopes,
           ...(previousSession?.method === "browser-session-cookie"
             ? { replaceSessionId: previousSession.sessionId }
             : {}),
           client: {
-            ...requestMetadata,
+            ...clientBase,
             ...(grant.label ? { label: grant.label } : {}),
           },
         })
@@ -1067,6 +1298,71 @@ export const make = Effect.gen(function* () {
       sessionToken: session.token,
     } satisfies BootstrapExchangeResult;
   });
+
+  const createTailscaleOwnerBrowserSession: EnvironmentAuth["Service"]["createTailscaleOwnerBrowserSession"] =
+    Effect.fn("EnvironmentAuth.createTailscaleOwnerBrowserSession")(
+      function* (request, requestMetadata, input) {
+        if (!ManagedLimits.allowsRemoteClients(managedPolicy)) {
+          return yield* new ServerAuthInvalidCredentialError({
+            diagnostic: "Managed policy does not allow remote Tailscale owner sessions.",
+          });
+        }
+        if (!isBrowserOriginAllowed(request, trustedBrowserOrigins)) {
+          return yield* new ServerAuthInvalidCredentialError({
+            diagnostic:
+              "Tailscale owner browser sessions are only accepted from the app's own origin.",
+          });
+        }
+        const verified = yield* tailscaleOwnerIngress.verifyAllowlistedOwner(request);
+        if (verified === undefined) {
+          return yield* new ServerAuthInvalidCredentialError({
+            diagnostic:
+              "Request did not match an allowlisted Tailscale owner over a verified ingress.",
+          });
+        }
+        const revocationsAtStart = yield* Ref.get(otherSessionRevocations);
+        const previousSession =
+          input?.previousSessionToken === undefined
+            ? undefined
+            : yield* sessions.verify(input.previousSessionToken).pipe(
+                Effect.catchIf(SessionStore.isSessionCredentialInvalidError, () => Effect.void),
+                Effect.mapError(
+                  (cause) => new ServerAuthSessionCredentialValidationError({ cause }),
+                ),
+              );
+        const label = input?.label ?? verified.matchedLabel ?? DEFAULT_TAILSCALE_OWNER_LABEL;
+        const { ipAddress: _verifiedIp, ...clientMetadataWithoutIp } = requestMetadata;
+        const session = yield* issueUnlessOthersRevokedSince(
+          revocationsAtStart,
+          sessions
+            .issue({
+              method: "browser-session-cookie",
+              subject: TAILSCALE_OWNER_SUBJECT,
+              provenance: desktopProvenance,
+              scopes: AuthAdministrativeClientScopes,
+              ...(previousSession?.method === "browser-session-cookie"
+                ? { replaceSessionId: previousSession.sessionId }
+                : {}),
+              client: {
+                ...clientMetadataWithoutIp,
+                label,
+              },
+            })
+            .pipe(
+              Effect.mapError((cause) => new ServerAuthAuthenticatedSessionIssueError({ cause })),
+            ),
+        );
+        return {
+          response: {
+            authenticated: true,
+            ...authScopeResponse(session.scopes),
+            sessionMethod: session.method,
+            expiresAt: DateTime.toUtc(session.expiresAt),
+          } satisfies AuthBrowserSessionResult,
+          sessionToken: session.token,
+        } satisfies BootstrapExchangeResult;
+      },
+    );
 
   type ResolvedBootstrapGrant = Pick<
     PairingGrantStore.BootstrapGrant,
@@ -1197,18 +1493,47 @@ export const make = Effect.gen(function* () {
                 input?.proofKeyThumbprint !== undefined &&
                 grant.method === "one-time-token" &&
                 grant.subject === PAIRING_LINK_SUBJECT;
+              if (renewable && input?.consumeProof !== undefined) {
+                yield* input.consumeProof;
+              }
+              const isVerifiedTailscaleUnix =
+                input?.request !== undefined &&
+                tailscaleOwnerIngress.isVerifiedUnixRequest(input.request);
+              const tailscaleOwner =
+                ManagedLimits.allowsRemoteClients(managedPolicy) &&
+                isEligibleForTailscaleOwnerUpgrade(grant) &&
+                input?.request !== undefined
+                  ? yield* tailscaleOwnerIngress.verifyAllowlistedOwner(input.request)
+                  : undefined;
               const provenance =
-                grant.method === "desktop-bootstrap"
+                grant.method === "desktop-bootstrap" || tailscaleOwner !== undefined
                   ? desktopProvenance
                   : grant.subject === CLOUD_CONNECT_SUBJECT &&
                       grant.proofKeyThumbprint &&
                       grant.proofKeyThumbprint === input?.proofKeyThumbprint
-                    ? ({ authKind: "connectDevice", agentOriginated: false } as const)
+                    ? ({
+                        authKind: "connectDevice",
+                        agentOriginated: false,
+                        rootAuthKind: "connectDevice",
+                        ownerAncestryVerified: false,
+                      } as const)
                     : grant.provenance;
+              const sessionSubject =
+                tailscaleOwner !== undefined
+                  ? TAILSCALE_OWNER_SUBJECT
+                  : isVerifiedTailscaleUnix &&
+                      grant.subject === INTERNAL_ADMINISTRATIVE_BOOTSTRAP_SUBJECT
+                    ? PAIRING_LINK_SUBJECT
+                    : grant.subject;
+              const { ipAddress: _tailscaleIp, ...clientMetadataWithoutIp } = requestMetadata;
+              const clientBase =
+                tailscaleOwner !== undefined || isVerifiedTailscaleUnix
+                  ? clientMetadataWithoutIp
+                  : requestMetadata;
               const issue = sessions
                 .issue({
                   method: input?.proofKeyThumbprint ? "dpop-access-token" : "bearer-access-token",
-                  subject: grant.subject,
+                  subject: sessionSubject,
                   ...(provenance ? { provenance } : {}),
                   scopes: grantedScopes,
                   ...(input?.proofKeyThumbprint
@@ -1220,7 +1545,7 @@ export const make = Effect.gen(function* () {
                   ...(renewable ? { renewalWindow: RENEWABLE_SESSION_WINDOW } : {}),
                   replaceActiveForSubjectAndMethod: grant.method === "desktop-bootstrap",
                   client: {
-                    ...requestMetadata,
+                    ...clientBase,
                     ...(grant.label ? { label: grant.label } : {}),
                   },
                 })
@@ -1315,6 +1640,7 @@ export const make = Effect.gen(function* () {
 
   const revokePairingLink: EnvironmentAuth["Service"]["revokePairingLink"] = (id) =>
     bootstrapCredentials.revoke(id).pipe(
+      connectTrustLock.withPermits(1),
       Effect.mapError((cause) => new ServerAuthPairingLinkRevocationError({ cause })),
       Effect.withSpan("EnvironmentAuth.revokePairingLink"),
     );
@@ -1367,6 +1693,7 @@ export const make = Effect.gen(function* () {
     pairingLinkId,
   ) =>
     bootstrapCredentials.approveConnectRequest(pairingLinkId).pipe(
+      connectTrustLock.withPermits(1),
       Effect.mapError((cause) => new ServerAuthConnectDevicesError({ cause })),
       Effect.withSpan("EnvironmentAuth.approveConnectDevice"),
     );
@@ -1418,7 +1745,12 @@ export const make = Effect.gen(function* () {
       .issue({
         subject: input?.subject ?? DEFAULT_SESSION_SUBJECT,
         method: "bearer-access-token",
-        provenance: { authKind: "agentToken", agentOriginated: true },
+        provenance: {
+          authKind: "agentToken",
+          agentOriginated: true,
+          rootAuthKind: "agentToken",
+          ownerAncestryVerified: false,
+        },
         scopes: input?.scopes ?? AuthStandardClientScopes,
         client: {
           ...(input?.label ? { label: input.label } : {}),
@@ -1464,9 +1796,18 @@ export const make = Effect.gen(function* () {
 
   const issuePairingCredential: EnvironmentAuth["Service"]["issuePairingCredential"] = (
     input,
-    issuer,
-  ) =>
-    createPairingLink({
+    issuerOrProofKeyThumbprint,
+    explicitProofKeyThumbprint,
+    transport,
+  ) => {
+    const issuer =
+      typeof issuerOrProofKeyThumbprint === "string" ? undefined : issuerOrProofKeyThumbprint;
+    const proofKeyThumbprint =
+      typeof issuerOrProofKeyThumbprint === "string"
+        ? issuerOrProofKeyThumbprint
+        : explicitProofKeyThumbprint;
+    return createPairingLink({
+      ...(proofKeyThumbprint ? { proofKeyThumbprint } : {}),
       scopes: input?.access
         ? mcpClientScopes(input.access)
         : (input?.scopes ?? AuthStandardClientScopes),
@@ -1475,7 +1816,7 @@ export const make = Effect.gen(function* () {
           ? `${PEER_LINK_PAIRING_SUBJECT_PREFIX}${input.access}`
           : "one-time-token",
       ...(input?.label ? { label: input.label } : {}),
-      ...(issuer ? { provenance: pairedClientProvenance(issuer) } : {}),
+      ...(issuer ? { provenance: pairedClientProvenance(issuer, transport) } : {}),
       ...(input?.access && input.purpose !== "peer-link" ? { mcpApproval: input.access } : {}),
     }).pipe(
       Effect.map((issued) => ({
@@ -1485,6 +1826,7 @@ export const make = Effect.gen(function* () {
       })),
       Effect.withSpan("EnvironmentAuth.issuePairingCredential"),
     );
+  };
 
   const issueStartupPairingCredential: EnvironmentAuth["Service"]["issueStartupPairingCredential"] =
     () => {
@@ -1655,6 +1997,7 @@ export const make = Effect.gen(function* () {
               proof,
               expectedThumbprint: session.proofKeyThumbprint,
               expectedAccessToken: websocketTicket,
+              trustForwardedHost: tailscaleOwnerIngress.isVerifiedUnixRequest(request),
             }).pipe(
               Effect.provideService(ServerSecretStore.ServerSecretStore, secretStore),
               Effect.provideService(Digest.Digest, digest),
@@ -1745,6 +2088,12 @@ export const make = Effect.gen(function* () {
       .issue({
         subject: MCP_CLIENT_SUBJECT,
         method: "bearer-access-token",
+        provenance: {
+          authKind: "mcpClient",
+          agentOriginated: true,
+          rootAuthKind: "mcpClient",
+          ownerAncestryVerified: false,
+        },
         scopes: mcpClientScopes(input.access),
         ttl: MCP_CLIENT_SESSION_TTL,
         ...(input.access === "read-only" ? {} : { runtimeModeCeiling: input.access }),
@@ -1797,11 +2146,15 @@ export const make = Effect.gen(function* () {
   });
 
   return EnvironmentAuth.of({
+    canAttestInput: sessions.canAttestInput,
+    resolveDirectOwnerTransport,
+    resolveAuthenticatedInputTransport,
     getDescriptor: Effect.fn("EnvironmentAuth.getDescriptor")(function () {
       return Effect.succeed(descriptor);
     }),
     getSessionState,
     createBrowserSession,
+    createTailscaleOwnerBrowserSession,
     exchangeBootstrapCredentialForAccessToken,
     renewAccessToken,
     createPairingLink,
@@ -1864,7 +2217,10 @@ const revokePairedClientsThePolicyDisallows = Effect.fn(
 ) {
   const remoteAllowed = ManagedLimits.allowsRemoteClients(policy);
   const disallowed = new Set<string>();
-  if (!remoteAllowed) disallowed.add(LINK_PAIRED_SUBJECTS.link);
+  if (!remoteAllowed) {
+    disallowed.add(LINK_PAIRED_SUBJECTS.link);
+    disallowed.add(TAILSCALE_OWNER_SUBJECT);
+  }
   if (!ManagedLimits.allowsConnect(policy)) disallowed.add(LINK_PAIRED_SUBJECTS.connect);
   if (disallowed.size === 0) return;
   const sessions = (yield* stores.sessions.listActive()).filter(
@@ -1895,6 +2251,7 @@ const revokePairedClientsThePolicyDisallows = Effect.fn(
 });
 
 export const layer = Layer.effect(EnvironmentAuth, make).pipe(
+  Layer.provideMerge(TailscaleOwnerIngress.layer),
   Layer.provideMerge(PairingGrantStore.layer),
   Layer.provideMerge(SessionStore.layer),
   Layer.provideMerge(EnvironmentAuthPolicy.layer),

@@ -3,6 +3,7 @@ import {
   ProjectId,
   ProviderInstanceId,
   ScheduledTaskId,
+  ThreadId,
   type ScheduledTask,
 } from "@t3tools/contracts";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
@@ -13,9 +14,12 @@ import type {
 } from "../../sidebarProjectGrouping";
 import { resolveSettingsScope, type SettingsScopeSearch } from "./settingsScope";
 import {
+  changeDraftProject,
   matchesScheduledTaskScope,
+  modelRouteErrorLabel,
   scheduleFromDraft,
   taskToDraft,
+  webhookDeliveryLabel,
 } from "./scheduledTasksSettings.logic";
 
 const laptopId = EnvironmentId.make("laptop");
@@ -102,6 +106,7 @@ const legacyTask: ScheduledTask = {
   schedule: { type: "interval", everyMs: 60_000 },
   projectId: ProjectId.make("project"),
   threadId: null,
+  sendMode: "queue",
   workspaceStrategy: { type: "worktree", baseRef: "release" },
   modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
   runtimeMode: "full-access",
@@ -118,6 +123,23 @@ const legacyTask: ScheduledTask = {
 };
 
 describe("fixed-time scheduled tasks", () => {
+  it("restores the saved thread and checkout when the project changes back", () => {
+    const task: ScheduledTask = {
+      ...legacyTask,
+      threadId: ThreadId.make("thread:bound"),
+      threadMode: "continue",
+      workspaceStrategy: { type: "existing_worktree", worktreePath: "/repos/checkout" },
+    };
+    const moved = changeDraftProject(taskToDraft(task), "project:other", task);
+    expect(moved.threadId).toBe("");
+    const restored = changeDraftProject(moved, task.projectId, task);
+    expect(restored.threadId).toBe("thread:bound");
+    expect(restored.existingWorktreePath).toBe("/repos/checkout");
+    expect(
+      changeDraftProject({ ...moved, threadMode: "new_thread" }, task.projectId, task),
+    ).toMatchObject({ threadId: "", existingWorktreePath: "/repos/checkout" });
+  });
+
   it("keeps a fixed run time and rejects a cleared one", () => {
     const draft = taskToDraft({
       ...legacyTask,
@@ -181,14 +203,35 @@ describe("webhook scheduled tasks", () => {
       type: "webhook",
       signature,
       maxDeliveryAgeMinutes: null,
-      dedupe: {},
     });
     expect(scheduleFromDraft({ ...draft, signatureSecret: " new " })).toEqual({
       type: "webhook",
       signature: { ...signature, secret: "new" },
       maxDeliveryAgeMinutes: null,
-      dedupe: {},
     });
+  });
+
+  it("omits untouched dedupe settings when renaming a webhook", () => {
+    const dedupe = {
+      replayKey: "{{headers.delivery-id}}",
+      coalesceKey: "{{body.id}}",
+      coalesceWindowSeconds: 120,
+    };
+    const draft = taskToDraft({
+      ...webhookTask,
+      schedule: { type: "webhook", signature, dedupe },
+    });
+    expect(scheduleFromDraft({ ...draft, title: "Renamed" })).toStrictEqual({
+      type: "webhook",
+      signature,
+      maxDeliveryAgeMinutes: null,
+    });
+    expect(scheduleFromDraft({ ...draft, coalesceWindowSeconds: "240" })).toMatchObject({
+      dedupe: { ...dedupe, coalesceWindowSeconds: 240 },
+    });
+    expect(
+      scheduleFromDraft({ ...draft, replayKey: "", coalesceKey: "", coalesceWindowSeconds: "" }),
+    ).toStrictEqual({ type: "webhook", signature, maxDeliveryAgeMinutes: null, dedupe: {} });
   });
 
   it("sends filters only when the form changed them", () => {
@@ -214,5 +257,29 @@ describe("webhook scheduled tasks", () => {
         filters: [{ id: "f1", path: "body.action", op: "in", value: " , " }],
       }),
     ).toBeNull();
+  });
+
+  it("labels coordinator-held webhook deliveries as Held rather than Opened window", () => {
+    expect(webhookDeliveryLabel({ outcome: "accepted", pendingWindow: true, held: true })).toBe(
+      "Held",
+    );
+    expect(webhookDeliveryLabel({ outcome: "accepted", held: true })).toBe("Held");
+    expect(webhookDeliveryLabel({ outcome: "accepted", pendingWindow: true, held: false })).toBe(
+      "Opened window",
+    );
+    expect(webhookDeliveryLabel({ outcome: "accepted", pendingWindow: false, held: false })).toBe(
+      "Ran",
+    );
+  });
+
+  it("maps known strict model-route hold reason codes to user-facing labels", () => {
+    expect(modelRouteErrorLabel("coordinator_hold")).toBe("Waiting for coordinator");
+    expect(modelRouteErrorLabel("resolver_unconfigured")).toBe("Model router not configured");
+    expect(modelRouteErrorLabel("resolver_failed")).toBe("Model router failed");
+    expect(modelRouteErrorLabel("resolver_timeout")).toBe("Model router timed out");
+    expect(modelRouteErrorLabel("resolver_invalid_output")).toBe("Invalid model router output");
+    expect(modelRouteErrorLabel("target_unverifiable")).toBe("Target model unavailable");
+    expect(modelRouteErrorLabel("custom legacy error")).toBe("custom legacy error");
+    expect(modelRouteErrorLabel("toString")).toBe("toString");
   });
 });

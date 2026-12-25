@@ -1,5 +1,11 @@
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
-import { DEFAULT_CLIENT_SETTINGS, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  DEFAULT_SERVER_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
@@ -63,7 +69,8 @@ vi.mock("../state/entities", async (original) => ({
     entities.projects.find(
       (project) => project.environmentId === ref.environmentId && project.id === ref.projectId,
     ) ?? null,
-  useVisibleThreadShells: () => entities.threads,
+  usePaletteThreadShells: () => entities.threads,
+  readVisibleThreadShells: () => entities.threads,
 }));
 
 function setup(state: Partial<typeof entities> = {}) {
@@ -172,7 +179,7 @@ describe("CommandPalette open intents", () => {
     openCommandPalette({ open: "new-thread-in" });
     await userEvent.fill(page.getByPlaceholder("Search..."), "li");
     await expect.element(page.getByRole("option", { name: /server/ })).not.toBeInTheDocument();
-    await expect.element(page.getByRole("option", { name: /lima/ })).toMatchTextContent("Ctrl+1");
+    await expect.element(page.getByRole("option", { name: /lima/ })).toMatchTextContent("Ctrl1");
     await userEvent.keyboard("{Control>}1{/Control}");
 
     await vi.waitFor(() =>
@@ -181,6 +188,25 @@ describe("CommandPalette open intents", () => {
         projectId: ProjectId.make("lima"),
       }),
     );
+  });
+
+  it("lets Shift+Home and Shift+End select text in the search input", async () => {
+    setup({ projects: [makeProject("server"), makeProject("lima")] });
+    await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+
+    openCommandPalette({ query: "lima" });
+    const input = page.getByRole("combobox");
+    await expect.element(input).toHaveValue("lima");
+    await expect.element(page.getByRole("option", { name: /lima/ }).first()).toBeVisible();
+    const element = input.element() as HTMLInputElement;
+    element.setSelectionRange(4, 4);
+
+    await userEvent.keyboard("{Shift>}{Home}{/Shift}");
+    expect([element.selectionStart, element.selectionEnd]).toEqual([0, 4]);
+
+    element.setSelectionRange(0, 0);
+    await userEvent.keyboard("{Shift>}{End}{/Shift}");
+    expect([element.selectionStart, element.selectionEnd]).toEqual([0, 4]);
   });
 
   it("shows the environment label on scratch threads without a project", async () => {
@@ -254,7 +280,7 @@ describe("CommandPalette open intents", () => {
         serverConfig: {
           scratchWorkspaceRoot: "/Users/gwilliams/general",
           environment: { platform: { os: "darwin", machine: "laptop" }, capabilities: {} },
-          settings: {},
+          settings: DEFAULT_SERVER_SETTINGS,
         } as never,
         refusedRouteIds: [],
       },
@@ -272,7 +298,7 @@ describe("CommandPalette open intents", () => {
         serverConfig: {
           scratchWorkspaceRoot: "/home/gwilliams/general",
           environment: { platform: { os: "linux", machine: "server" }, capabilities: {} },
-          settings: {},
+          settings: DEFAULT_SERVER_SETTINGS,
         } as never,
         refusedRouteIds: [],
       },
@@ -376,7 +402,7 @@ describe("CommandPalette open intents", () => {
         serverConfig: {
           scratchWorkspaceRoot: "/Users/gwilliams/general",
           environment: { platform: { os: "darwin", machine: "laptop" }, capabilities: {} },
-          settings: {},
+          settings: DEFAULT_SERVER_SETTINGS,
         } as never,
         refusedRouteIds: [],
       },
@@ -394,7 +420,7 @@ describe("CommandPalette open intents", () => {
         serverConfig: {
           scratchWorkspaceRoot: "/home/gwilliams/general",
           environment: { platform: { os: "linux", machine: "server" }, capabilities: {} },
-          settings: {},
+          settings: DEFAULT_SERVER_SETTINGS,
         } as never,
         refusedRouteIds: [],
       },

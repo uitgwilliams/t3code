@@ -3,6 +3,7 @@ import {
   AuthAdministrativeClientScopes,
   AuthStandardClientScopes,
   AuthEnvironmentScopes,
+  AuthOrchestrationOperateScope,
   type AuthClientMetadata,
   type AuthClientSession,
   type AuthClientSessionProvenance,
@@ -437,6 +438,7 @@ export class SessionStore extends Context.Service<
       SessionCredentialError | ServerAuthInvalidCredentialError | ServerAuthInternalError
     >;
     readonly verify: (token: string) => Effect.Effect<VerifiedSession, SessionCredentialError>;
+    readonly canAttestInput: (sessionId: AuthSessionId) => Effect.Effect<boolean>;
     /**
      * Moves a live session's expiry to `expiresAt` unless it is already within `step` of it, and
      * returns the expiry it now has. None when it is revoked, expired or missing.
@@ -683,6 +685,20 @@ const make = Effect.gen(function* () {
       Effect.withSpan("SessionStore.markConnected"),
     );
 
+  const canAttestInput = Effect.fn("SessionStore.canAttestInput")(function* (
+    sessionId: AuthSessionId,
+  ) {
+    const row = yield* authSessions.getById({ sessionId }).pipe(Effect.option);
+    const now = yield* DateTime.now;
+    if (Option.isNone(row) || Option.isNone(row.value)) return false;
+    const session = row.value.value;
+    return (
+      session.revokedAt === null &&
+      session.expiresAt.epochMilliseconds > now.epochMilliseconds &&
+      session.scopes.includes(AuthOrchestrationOperateScope)
+    );
+  });
+
   const markDisconnected: SessionStore["Service"]["markDisconnected"] = (sessionId) =>
     Ref.update(connectedSessionsRef, (current) => {
       const next = new Map(current);
@@ -864,8 +880,8 @@ const make = Effect.gen(function* () {
           scopes: row.value.scopes,
         } satisfies VerifiedSession;
       }
-      const [encodedPayload, signature] = token.split(".");
-      if (!encodedPayload || !signature) {
+      const [encodedPayload, signature, extra] = token.split(".");
+      if (!encodedPayload || !signature || extra !== undefined) {
         return yield* new MalformedSessionTokenError({});
       }
 
@@ -888,13 +904,6 @@ const make = Effect.gen(function* () {
       // A peer link's session renews while it is used and its token is never
       // reissued, so the session row holds its deadline, not the token.
       const rowHoldsDeadline = claims.plk === 1;
-      if (!rowHoldsDeadline && claims.exp <= observedAt.epochMilliseconds) {
-        return yield* new SessionTokenExpiredError({
-          sessionId: claims.sid,
-          expiresAt: expiresAt.value,
-          observedAt,
-        });
-      }
 
       const row = yield* authSessions
         .getById({ sessionId: claims.sid })
@@ -912,10 +921,14 @@ const make = Effect.gen(function* () {
           revokedAt: row.value.revokedAt,
         });
       }
-      if (
-        rowHoldsDeadline &&
-        row.value.expiresAt.epochMilliseconds <= observedAt.epochMilliseconds
-      ) {
+      if (!rowHoldsDeadline && claims.exp <= observedAt.epochMilliseconds) {
+        return yield* new SessionTokenExpiredError({
+          sessionId: claims.sid,
+          expiresAt: expiresAt.value,
+          observedAt,
+        });
+      }
+      if (row.value.expiresAt.epochMilliseconds <= observedAt.epochMilliseconds) {
         return yield* new SessionTokenExpiredError({
           sessionId: claims.sid,
           expiresAt: row.value.expiresAt,
@@ -971,8 +984,8 @@ const make = Effect.gen(function* () {
 
   const renew: SessionStore["Service"]["renew"] = Effect.fn("SessionStore.renew")(
     function* (token, input) {
-      const [encodedPayload, signature] = token.split(".");
-      if (!encodedPayload || !signature) {
+      const [encodedPayload, signature, extra] = token.split(".");
+      if (!encodedPayload || !signature || extra !== undefined) {
         return yield* new MalformedSessionTokenError({});
       }
       if (!(yield* signer.verify(encodedPayload, signature))) {
@@ -1090,8 +1103,8 @@ const make = Effect.gen(function* () {
   const verifyWebSocketToken: SessionStore["Service"]["verifyWebSocketToken"] = Effect.fn(
     "SessionStore.verifyWebSocketToken",
   )(function* (token) {
-    const [encodedPayload, signature] = token.split(".");
-    if (!encodedPayload || !signature) {
+    const [encodedPayload, signature, extra] = token.split(".");
+    if (!encodedPayload || !signature || extra !== undefined) {
       return yield* new MalformedWebSocketTokenError({});
     }
 
@@ -1132,17 +1145,17 @@ const make = Effect.gen(function* () {
     if (Option.isNone(row)) {
       return yield* new UnknownWebSocketSessionError({ sessionId: claims.sid });
     }
+    if (row.value.revokedAt !== null) {
+      return yield* new WebSocketSessionRevokedError({
+        sessionId: claims.sid,
+        revokedAt: row.value.revokedAt,
+      });
+    }
     if (row.value.expiresAt.epochMilliseconds <= observedAt.epochMilliseconds) {
       return yield* new WebSocketSessionExpiredError({
         sessionId: claims.sid,
         expiresAt: row.value.expiresAt,
         observedAt,
-      });
-    }
-    if (row.value.revokedAt !== null) {
-      return yield* new WebSocketSessionRevokedError({
-        sessionId: claims.sid,
-        revokedAt: row.value.revokedAt,
       });
     }
 
@@ -1350,6 +1363,7 @@ const make = Effect.gen(function* () {
     renew,
     extend,
     verify,
+    canAttestInput,
     issueWebSocketToken,
     verifyWebSocketToken,
     listActive,

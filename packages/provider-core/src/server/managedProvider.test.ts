@@ -7,6 +7,7 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import { createModelCapabilities } from "@t3tools/shared/model";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -19,6 +20,7 @@ import * as TestClock from "effect/testing/TestClock";
 
 import * as ProviderHost from "./ProviderHost.ts";
 import { makeManagedServerProvider } from "./managedProvider.ts";
+import { usageProbeTime } from "./usageLimits.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 const fastModeCapabilities = createModelCapabilities({
@@ -640,17 +642,20 @@ describe("makeManagedServerProvider", () => {
     ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
 
-  it.effect("applies runtime usage updates onto the published snapshot", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const provider = yield* makeManagedServerProvider<TestSettings>({
-          resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
-          getSettings: Effect.succeed({ enabled: true }),
-          streamSettings: Stream.empty,
-          haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
-          initialSnapshot: () => Effect.succeed(initialSnapshot),
-          checkProvider: Effect.succeed({
+  it.effect.each(["codex", "cursor"] as const)(
+    "applies runtime usage updates and handles a signed-out status (%s)",
+    (driverKind) =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const driver = ProviderDriverKind.make(driverKind);
+          const signOutLimits = {
+            checkedAt: "2026-04-10T00:07:00.000Z",
+            windows: [],
+            unavailable: { reason: "probeFailed" as const },
+          };
+          const probes = yield* Ref.make<ServerProvider>({
             ...refreshedSnapshot,
+            driver,
             usageLimits: {
               checkedAt: "2026-04-10T00:00:01.000Z",
               windows: [
@@ -664,46 +669,65 @@ describe("makeManagedServerProvider", () => {
                 },
               ],
             },
-          } satisfies ServerProvider),
-          refreshInterval: "1 hour",
-        });
-        yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
+          });
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: (previous, next) => previous.enabled !== next.enabled,
+            initialSnapshot: () => Effect.succeed({ ...initialSnapshot, driver }),
+            checkProvider: Ref.get(probes),
+            refreshInterval: "1 hour",
+          });
+          yield* Stream.take(provider.streamChanges, 1).pipe(Stream.runDrain);
 
-        const updatesFiber = yield* Stream.take(provider.streamChanges, 1).pipe(
-          Stream.runCollect,
-          Effect.forkChild,
-        );
-        yield* Effect.yieldNow;
+          const updatesFiber = yield* Stream.take(provider.streamChanges, 1).pipe(
+            Stream.runCollect,
+            Effect.forkChild,
+          );
+          yield* Effect.yieldNow;
 
-        yield* provider.applyUsageLimits({
-          checkedAt: "2026-04-10T00:05:00.000Z",
-          windows: [{ id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 25 }],
-          authLabel: "tier-1",
-        });
-        yield* provider.applyUsageLimits({
-          checkedAt: "2026-04-10T00:06:00.000Z",
-          windows: [],
-          authLabel: "tier-2",
-        });
+          yield* provider.applyUsageLimits({
+            checkedAt: "2026-04-10T00:05:00.000Z",
+            windows: [{ id: "seven_day", kind: "weekly", label: "Weekly", usedPercent: 25 }],
+            authLabel: "tier-1",
+          });
+          yield* provider.applyUsageLimits({
+            checkedAt: "2026-04-10T00:06:00.000Z",
+            windows: [],
+            authLabel: "tier-2",
+          });
 
-        const [update] = Array.from(yield* Fiber.join(updatesFiber));
-        assert.strictEqual(update?.auth.label, "tier-1");
-        assert.deepStrictEqual(update?.usageLimits, {
-          checkedAt: "2026-04-10T00:05:00.000Z",
-          windows: [
-            { id: "five_hour", kind: "session", label: "Session", usedPercent: 10 },
-            {
-              id: "seven_day",
-              kind: "weekly",
-              label: "Weekly",
-              usedPercent: 25,
-              resetsAt: "2026-04-17T00:00:00.000Z",
-            },
-          ],
-        });
-        assert.deepStrictEqual(yield* provider.getSnapshot, update);
-      }),
-    ).pipe(Effect.provide(layerAlwaysRunTest)),
+          const [update] = Array.from(yield* Fiber.join(updatesFiber));
+          assert.strictEqual(update?.auth.label, "tier-1");
+          assert.deepStrictEqual(update?.usageLimits, {
+            checkedAt: "2026-04-10T00:05:00.000Z",
+            windows: [
+              { id: "five_hour", kind: "session", label: "Session", usedPercent: 10 },
+              {
+                id: "seven_day",
+                kind: "weekly",
+                label: "Weekly",
+                usedPercent: 25,
+                resetsAt: "2026-04-17T00:00:00.000Z",
+              },
+            ],
+          });
+          assert.deepStrictEqual(yield* provider.getSnapshot, update);
+
+          yield* Ref.set(probes, {
+            ...refreshedSnapshot,
+            driver,
+            auth: { status: "unauthenticated" },
+            usageLimits: signOutLimits,
+          });
+          const signedOut = yield* provider.refresh;
+          assert.deepStrictEqual(
+            signedOut.usageLimits,
+            driverKind === "codex" ? signOutLimits : update?.usageLimits,
+          );
+        }),
+      ).pipe(Effect.provide(layerAlwaysRunTest)),
   );
 
   it.effect(
@@ -713,10 +737,24 @@ describe("makeManagedServerProvider", () => {
         Effect.gen(function* () {
           const providerChecks = yield* Ref.make(0);
           const usageChecks = yield* Ref.make(0);
+          const session = {
+            id: "five_hour",
+            kind: "session",
+            label: "Session",
+            usedPercent: 42,
+          } as const;
+          const weekly = {
+            id: "weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: 50,
+          } as const;
           const updatedLimits = {
             checkedAt: "2026-04-10T00:05:00.000Z",
-            windows: [{ id: "five_hour", kind: "session", label: "Session", usedPercent: 42 }],
+            windows: [session, weekly],
           } as const;
+          const partialRead = yield* Deferred.make<void>();
+          const finishPartialRead = yield* Deferred.make<void>();
           const switchedFailure = {
             checkedAt: "2026-04-10T00:06:00.000Z",
             windows: [],
@@ -729,6 +767,10 @@ describe("makeManagedServerProvider", () => {
             }>
           >([
             { usageLimits: updatedLimits, auth: { email: "a@example.com", label: "Pro" } },
+            {
+              usageLimits: { checkedAt: "2026-04-10T00:05:01.000Z", windows: [session] },
+              auth: { email: "a@example.com" },
+            },
             { usageLimits: switchedFailure, auth: { email: "b@example.com" } },
           ]);
           const staleEnrichment = yield* Deferred.make<() => Effect.Effect<void>>();
@@ -749,7 +791,14 @@ describe("makeManagedServerProvider", () => {
                 },
               }),
             ),
-            checkUsageLimits: Ref.update(usageChecks, (count) => count + 1).pipe(
+            checkUsageLimits: Ref.updateAndGet(usageChecks, (count) => count + 1).pipe(
+              Effect.flatMap((count) =>
+                count === 2
+                  ? Deferred.succeed(partialRead, undefined).pipe(
+                      Effect.andThen(Deferred.await(finishPartialRead)),
+                    )
+                  : Effect.void,
+              ),
               Effect.andThen(Ref.modify(probeResults, ([head, ...rest]) => [head, rest] as const)),
             ),
             enrichSnapshot: ({ snapshot, publishSnapshot }) =>
@@ -763,6 +812,19 @@ describe("makeManagedServerProvider", () => {
           const sameAccount = yield* provider.getSnapshot;
           assert.deepStrictEqual(sameAccount.usageLimits, updatedLimits);
           assert.strictEqual(sameAccount.auth.label, "Pro");
+          const inFlight = yield* Effect.forkChild(provider.refreshUsage!());
+          yield* Deferred.await(partialRead);
+          const turnUpdate = { ...session, usedPercent: 55 };
+          yield* provider.applyUsageLimits({
+            checkedAt: "2026-04-10T00:05:02.000Z",
+            windows: [turnUpdate],
+          });
+          yield* Deferred.succeed(finishPartialRead, undefined);
+          yield* Fiber.join(inFlight);
+          const afterPartial = yield* provider.getSnapshot;
+          assert.deepStrictEqual(afterPartial.usageLimits?.windows, [turnUpdate, weekly]);
+          assert.strictEqual(usageProbeTime(afterPartial), updatedLimits.checkedAt);
+
           yield* provider.refreshUsage!();
           const switched = yield* provider.getSnapshot;
           assert.strictEqual(switched.auth.email, "b@example.com");
@@ -1123,5 +1185,148 @@ describe("makeManagedServerProvider", () => {
           assert.deepStrictEqual(refreshed.versionAdvisory, behindAdvisory);
         }),
       ).pipe(Effect.provide(layerAlwaysRunTest)),
+  );
+
+  it.effect(
+    "serializes headless usage ticks with full provider refresh without overlap or deadlock",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          let usageInFlight = 0;
+          let maxUsageInFlight = 0;
+          let providerChecks = 0;
+          let headlessChecks = 0;
+          let manualUsageChecks = 0;
+          let providerGate: Deferred.Deferred<void> | undefined;
+          let providerGateReached: Deferred.Deferred<void> | undefined;
+          let tickGate: Deferred.Deferred<void> | undefined;
+          let tickGateReached: Deferred.Deferred<void> | undefined;
+
+          const trackUsageRead = <A>(effect: Effect.Effect<A>) =>
+            Effect.acquireUseRelease(
+              Effect.sync(() => {
+                usageInFlight += 1;
+                maxUsageInFlight = Math.max(maxUsageInFlight, usageInFlight);
+              }),
+              () => effect,
+              () =>
+                Effect.sync(() => {
+                  usageInFlight -= 1;
+                }),
+            );
+
+          const makeLimits = (usedPercent: number) =>
+            Effect.map(DateTime.now, (now) => ({
+              checkedAt: DateTime.formatIso(now),
+              windows: [
+                {
+                  id: "go_rolling",
+                  kind: "session" as const,
+                  label: "Go · Session",
+                  usedPercent,
+                },
+              ],
+            }));
+
+          const provider = yield* makeManagedServerProvider<TestSettings>({
+            resolveMaintenance: () => Effect.succeed(maintenanceCapabilities),
+            getSettings: Effect.succeed({ enabled: true }),
+            streamSettings: Stream.empty,
+            haveSettingsChanged: () => false,
+            initialSnapshot: () => Effect.succeed(initialSnapshot),
+            checkProvider: trackUsageRead(
+              Effect.gen(function* () {
+                providerChecks += 1;
+                if (providerGateReached) yield* Deferred.succeed(providerGateReached, undefined);
+                if (providerGate) yield* Deferred.await(providerGate);
+                return {
+                  ...refreshedSnapshot,
+                  usageLimits: yield* makeLimits(providerChecks * 10),
+                };
+              }),
+            ),
+            refreshOnInterval: false,
+            checkUsageLimits: trackUsageRead(
+              Effect.sync(() => {
+                manualUsageChecks += 1;
+              }).pipe(Effect.andThen(makeLimits(70))),
+            ),
+            headlessUsageRefresh: {
+              interval: "10 minutes",
+              shouldRefresh: (snapshot) => snapshot.status === "ready",
+              checkUsageLimits: trackUsageRead(
+                Effect.gen(function* () {
+                  headlessChecks += 1;
+                  if (tickGateReached) yield* Deferred.succeed(tickGateReached, undefined);
+                  if (tickGate) yield* Deferred.await(tickGate);
+                  return yield* makeLimits(50 + headlessChecks);
+                }),
+              ),
+            },
+          });
+
+          yield* provider.streamChanges.pipe(Stream.take(1), Stream.runDrain);
+          assert.strictEqual(providerChecks, 1);
+          assert.strictEqual(headlessChecks, 0);
+          assert.strictEqual(maxUsageInFlight, 1);
+
+          // Direction 1: full refresh is in flight when a headless tick fires -> tick skips.
+          yield* TestClock.adjust("9 minutes");
+          yield* TestClock.adjust("55 seconds");
+          providerGate = yield* Deferred.make<void>();
+          providerGateReached = yield* Deferred.make<void>();
+          const refreshDuringTick = yield* Effect.forkChild(provider.refresh, {
+            startImmediately: true,
+          });
+          yield* Deferred.await(providerGateReached);
+          assert.strictEqual(usageInFlight, 1);
+
+          yield* TestClock.adjust("10 seconds");
+          assert.strictEqual(usageInFlight, 1);
+          assert.strictEqual(maxUsageInFlight, 1);
+          assert.strictEqual(headlessChecks, 0);
+
+          yield* Deferred.succeed(providerGate, undefined);
+          providerGate = undefined;
+          providerGateReached = undefined;
+          yield* Fiber.join(refreshDuringTick);
+          assert.strictEqual(providerChecks, 2);
+          assert.strictEqual(maxUsageInFlight, 1);
+
+          // Direction 2: headless tick is in flight when UI triggers full refresh -> waits for that single read with no overlap or deadlock.
+          tickGate = yield* Deferred.make<void>();
+          tickGateReached = yield* Deferred.make<void>();
+          yield* TestClock.adjust("10 minutes");
+          yield* Deferred.await(tickGateReached);
+          assert.strictEqual(usageInFlight, 1);
+          assert.strictEqual(headlessChecks, 1);
+
+          const refreshAfterTick = yield* Effect.forkChild(provider.refresh, {
+            startImmediately: true,
+          });
+          const manualAfterTick = yield* Effect.forkChild(provider.refreshUsage!(), {
+            startImmediately: true,
+          });
+          assert.strictEqual(manualUsageChecks, 0);
+          assert.strictEqual(usageInFlight, 1);
+          assert.strictEqual(maxUsageInFlight, 1);
+          assert.strictEqual(providerChecks, 2);
+          assert.isUndefined(refreshAfterTick.pollUnsafe());
+
+          yield* Deferred.succeed(tickGate, undefined);
+          tickGate = undefined;
+          tickGateReached = undefined;
+          const refreshed = yield* Fiber.join(refreshAfterTick);
+          yield* Fiber.join(manualAfterTick);
+          assert.strictEqual(manualUsageChecks, 1);
+          assert.strictEqual(providerChecks, 3);
+          assert.strictEqual(maxUsageInFlight, 1);
+          assert.strictEqual(refreshed.usageLimits?.windows[0]?.usedPercent, 30);
+        }),
+      ).pipe(
+        Effect.provide(
+          Layer.mergeAll(layerProviderHost({ runBackgroundWork: false }), TestClock.layer()),
+        ),
+      ),
   );
 });

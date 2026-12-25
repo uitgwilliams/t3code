@@ -22,6 +22,13 @@ export const ProviderSandboxMode = Schema.Literals([
 ]);
 export type ProviderSandboxMode = typeof ProviderSandboxMode.Type;
 
+export const OPENCODE_TRIAL_SANDBOX_OPTION = "sandbox_mode";
+export const OpenCodeTrialSandboxMode = Schema.Literals([
+  "opencode-trial-ro",
+  "opencode-trial-rw-sandbox",
+]);
+export type OpenCodeTrialSandboxMode = typeof OpenCodeTrialSandboxMode.Type;
+
 export const RuntimeMode = Schema.Literals([
   "approval-required",
   "auto-accept-edits",
@@ -73,6 +80,7 @@ export const ProviderApprovalOption = Schema.Struct({
   decision: ProviderApprovalDecision,
   label: TrimmedNonEmptyString,
   warning: Schema.optional(TrimmedNonEmptyString),
+  scope: Schema.optionalKey(Schema.Literal("project")),
 });
 export type ProviderApprovalOption = typeof ProviderApprovalOption.Type;
 

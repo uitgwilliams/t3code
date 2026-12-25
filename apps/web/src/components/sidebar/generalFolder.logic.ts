@@ -13,6 +13,16 @@ import { leaderlessMemberProjects } from "../Sidebar.logic";
 const GENERAL_HOST_PREVIEW_COUNT = 10;
 const GENERAL_PROJECT_TITLE = "General";
 
+export function generalThreadAgeTimestamp(thread: EnvironmentThreadShell): string {
+  const sentAt =
+    thread.latestUserAuthoredMessageAt === undefined
+      ? thread.latestRun?.requestedAt
+      : thread.latestUserAuthoredMessageAt;
+  const created = Date.parse(thread.createdAt);
+  const sent = sentAt == null ? NaN : Date.parse(sentAt);
+  return Number.isFinite(sent) && sent > created ? sentAt! : thread.createdAt;
+}
+
 export function isGeneralProject(project: Pick<Project, "title" | "isScratch">): boolean {
   return project.isScratch === true || project.title === GENERAL_PROJECT_TITLE;
 }
@@ -56,12 +66,12 @@ export type GeneralNewThreadPlan<T> =
 
 type GeneralLeadThread = Pick<
   EnvironmentThreadShell,
-  "environmentId" | "id" | "projectId" | "archivedAt" | "deletedAt"
+  "environmentId" | "id" | "archivedAt" | "deletedAt"
 >;
 
 // Matches resolveProjectLead without pulling the heavy @t3tools/client-runtime/state/threads barrel into pure logic.
 function hasActiveProjectLead(
-  project: Pick<Project, "environmentId" | "id" | "leadThreadId">,
+  project: Pick<Project, "environmentId" | "leadThreadId">,
   threads: readonly GeneralLeadThread[],
 ): boolean {
   if (project.leadThreadId == null) return false;
@@ -69,7 +79,6 @@ function hasActiveProjectLead(
     (thread) =>
       thread.id === project.leadThreadId &&
       thread.environmentId === project.environmentId &&
-      thread.projectId === project.id &&
       thread.archivedAt === null &&
       thread.deletedAt === null,
   );

@@ -1,19 +1,23 @@
+import { pendingRequestResponseError } from "@t3tools/client-runtime/errors";
 import {
   buildPendingUserInputAnswers,
   type PendingUserInputDraftAnswer,
   setPendingUserInputCustomAnswer,
   togglePendingUserInputOptionSelection,
 } from "@t3tools/client-runtime/state/pending-user-input";
-import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
+import { runAtomCommand, type AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import {
+  appendUnsentAnswers,
   declinePendingApprovals,
   onThreadRequestsResolved,
   pruneResolvedUserInputDrafts,
+  questionAnswerModel,
   sendApprovalFeedback,
   seedUserInputDraftAnswers,
   type ThreadPendingApproval,
   type ThreadPendingUserInput,
   type ThreadUserInputQuestion,
+  unsentCustomAnswers,
   userInputDraftKey,
 } from "@t3tools/client-runtime/state/thread-requests";
 import type {
@@ -24,8 +28,15 @@ import type {
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
+import { queueComposerDraft } from "../features/thread/Composer.tsx";
+import { readComposerDraft, waitForComposerDraftsLoaded } from "./composerDrafts.ts";
 import { appAtomRegistry } from "./registry.ts";
-import { environmentThreadDetails, threadEnvironment } from "./threads.ts";
+import {
+  composerSettingsAtom,
+  environmentThreadDetails,
+  reconcileAnswerModel,
+  threadEnvironment,
+} from "./threads.ts";
 
 type ThreadRef = { readonly environmentId: EnvironmentId; readonly threadId: ThreadId };
 
@@ -34,14 +45,36 @@ export const userInputDraftsAtom = Atom.make<
   Record<string, Record<string, PendingUserInputDraftAnswer>>
 >({}).pipe(Atom.keepAlive);
 
+export const pendingRequestErrorsAtom = Atom.make<Record<string, string>>({}).pipe(Atom.keepAlive);
+
 /** The request a response is in flight for, so its buttons disable until the server answers. */
 export const respondingRequestsAtom = Atom.make<Readonly<Record<string, true>>>({}).pipe(
   Atom.keepAlive,
 );
 
 // Another device, an interrupt or the turn ending can resolve a request; its drafts go with it.
-onThreadRequestsResolved(({ environmentId, threadId, pendingRequestIds }) => {
+// Stop or expiry sent nothing, so typed answers move to the thread's composer first.
+onThreadRequestsResolved(({ environmentId, threadId, pendingRequestIds, unansweredRequestIds }) => {
+  const errors = appAtomRegistry.get(pendingRequestErrorsAtom);
+  const remaining = pruneResolvedUserInputDrafts(
+    errors,
+    environmentId,
+    threadId,
+    pendingRequestIds,
+  );
+  if (remaining !== errors) appAtomRegistry.set(pendingRequestErrorsAtom, remaining);
   const drafts = appAtomRegistry.get(userInputDraftsAtom);
+  const unsentAnswers = unsentCustomAnswers(drafts, environmentId, threadId, unansweredRequestIds);
+  if (unsentAnswers.length > 0) {
+    void waitForComposerDraftsLoaded().then(() => {
+      const text = readComposerDraft(`${environmentId}:${threadId}`).text;
+      queueComposerDraft(
+        { environmentId, threadId },
+        appendUnsentAnswers(text, unsentAnswers),
+        "append",
+      );
+    });
+  }
   const pruned = pruneResolvedUserInputDrafts(drafts, environmentId, threadId, pendingRequestIds);
   if (pruned !== drafts) appAtomRegistry.set(userInputDraftsAtom, pruned);
 });
@@ -95,14 +128,32 @@ export function setUserInputCustomAnswer(
   );
 }
 
-async function whileResponding<A>(requestId: RuntimeRequestId, run: () => Promise<A>) {
+async function whileResponding<A, E>(
+  ref: ThreadRef,
+  requestId: RuntimeRequestId,
+  run: () => Promise<AtomCommandResult<A, E>>,
+) {
+  const key = userInputDraftKey(ref.environmentId, ref.threadId, requestId);
   const current = appAtomRegistry.get(respondingRequestsAtom);
-  if (current[requestId]) return undefined;
-  appAtomRegistry.set(respondingRequestsAtom, { ...current, [requestId]: true });
+  if (current[key]) return undefined;
+  appAtomRegistry.set(respondingRequestsAtom, { ...current, [key]: true });
+  const errors = appAtomRegistry.get(pendingRequestErrorsAtom);
+  if (errors[key] !== undefined) {
+    const { [key]: _cleared, ...remaining } = errors;
+    appAtomRegistry.set(pendingRequestErrorsAtom, remaining);
+  }
   try {
-    return await run();
+    const result = await run();
+    const error = pendingRequestResponseError(result, ref.threadId);
+    if (error !== null) {
+      appAtomRegistry.set(pendingRequestErrorsAtom, {
+        ...appAtomRegistry.get(pendingRequestErrorsAtom),
+        [key]: error,
+      });
+    }
+    return result;
   } finally {
-    const { [requestId]: _done, ...rest } = appAtomRegistry.get(respondingRequestsAtom);
+    const { [key]: _done, ...rest } = appAtomRegistry.get(respondingRequestsAtom);
     appAtomRegistry.set(respondingRequestsAtom, rest);
   }
 }
@@ -117,7 +168,7 @@ export function respondToApproval(
     .get(environmentThreadDetails.pendingRequestsAtom(ref))
     ?.approvals.find((entry) => entry.requestId === requestId);
   if (approval?.responseCapability !== "live") return Promise.resolve(undefined);
-  return whileResponding(requestId, () =>
+  return whileResponding(ref, requestId, () =>
     runAtomCommand(appAtomRegistry, threadEnvironment.respondToApproval, {
       environmentId: ref.environmentId,
       input: {
@@ -160,16 +211,28 @@ export function submitUserInput(ref: ThreadRef, request: ThreadPendingUserInput)
   if (answers === null || request.responseCapability === "not_resumable") {
     return Promise.resolve(undefined);
   }
-  return whileResponding(request.requestId, () =>
-    runAtomCommand(appAtomRegistry, threadEnvironment.respondToUserInput, {
+  const thread = appAtomRegistry.get(environmentThreadDetails.threadAtom(ref));
+  const pick = appAtomRegistry.get(composerSettingsAtom(ref)).modelSelection;
+  const selection = questionAnswerModel(request, thread?.projection.thread.modelSelection, pick);
+  return whileResponding(ref, request.requestId, async () => {
+    const result = await runAtomCommand(appAtomRegistry, threadEnvironment.respondToUserInput, {
       environmentId: ref.environmentId,
-      input: { threadId: ref.threadId, requestId: request.requestId, answers },
-    }),
-  );
+      input: {
+        threadId: ref.threadId,
+        requestId: request.requestId,
+        answers,
+        ...selection,
+      },
+    });
+    if (result._tag === "Success" && selection.modelSelection) {
+      reconcileAnswerModel(ref, selection.modelSelection, result.value.sequence);
+    }
+    return result;
+  });
 }
 
 export function dismissUserInput(ref: ThreadRef, request: ThreadPendingUserInput) {
-  return whileResponding(request.requestId, () =>
+  return whileResponding(ref, request.requestId, () =>
     runAtomCommand(appAtomRegistry, threadEnvironment.dismissUserInput, {
       environmentId: ref.environmentId,
       input: { threadId: ref.threadId, requestId: request.requestId },

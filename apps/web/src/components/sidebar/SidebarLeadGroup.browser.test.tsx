@@ -6,6 +6,8 @@ import { userEvent } from "vite-plus/test/browser";
 import { render } from "../../../test/render";
 import appCss from "../../index.css?inline";
 import { makeThreadFixture } from "../../test-fixtures";
+import { SharedTooltipProvider } from "../ui/shared-tooltip";
+import { TooltipProvider } from "../ui/tooltip";
 import { LeadMissingBadge, SidebarLeadGroup } from "./SidebarLeadGroup";
 import {
   type LeadThread,
@@ -110,40 +112,44 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
     const [expanded, setExpanded] = useState(false);
     const [showAll, setShowAll] = useState(false);
     return (
-      <ul>
-        <SidebarLeadGroup
-          lead={lead}
-          leadRowKey={leadRowKey}
-          display={{
-            expanded,
-            ...visibleLeadHub(group, {
-              currentThreadKey: projectLeadThreadKey(workingWorker),
-              expanded,
-              showAll,
-              now: NOW,
-            }),
-          }}
-          onToggle={() => setExpanded(!expanded)}
-          onToggleShowAll={() => setShowAll(!showAll)}
-          renderLead={({ toggle, summary }) => (
-            <li>
-              {toggle}
-              <span>{lead.title}</span>
-              {summary}
-            </li>
-          )}
-          renderSubagent={(node) => (
-            <li>
-              <span>{node.thread.title}</span>
-            </li>
-          )}
-          renderProjectThread={(item) => (
-            <li>
-              <span>{item.thread.title}</span>
-            </li>
-          )}
-        />
-      </ul>
+      <TooltipProvider>
+        <SharedTooltipProvider>
+          <ul>
+            <SidebarLeadGroup
+              lead={lead}
+              leadRowKey={leadRowKey}
+              display={{
+                expanded,
+                ...visibleLeadHub(group, {
+                  currentThreadKey: projectLeadThreadKey(workingWorker),
+                  expanded,
+                  showAll,
+                  now: NOW,
+                }),
+              }}
+              onToggle={() => setExpanded(!expanded)}
+              onToggleShowAll={() => setShowAll(!showAll)}
+              renderLead={({ toggle, summary }) => (
+                <li>
+                  {toggle}
+                  <span>{lead.title}</span>
+                  {summary}
+                </li>
+              )}
+              renderSubagent={(node) => (
+                <li>
+                  <span>{node.thread.title}</span>
+                </li>
+              )}
+              renderProjectThread={(item) => (
+                <li>
+                  <span>{item.thread.title}</span>
+                </li>
+              )}
+            />
+          </ul>
+        </SharedTooltipProvider>
+      </TooltipProvider>
     );
   }
   await using screen = await render(<Group />);
@@ -186,15 +192,47 @@ it("shows rank-first capped rows (3), hides header counts on expand, shows hidde
   await expect.element(screen.getByText("Project thread 0")).not.toBeInTheDocument();
   await expect.element(screen.getByText("Finished worker")).not.toBeInTheDocument();
 
-  // "Show 5 more" row displays ONLY hidden live rings (1 working, 1 waiting), not hidden done/idle rows.
+  // "Show 5 more" row displays the combined live ring (1 working, 1 waiting) plus the hidden done check.
+  // The button exposes counts via one persistent aria-describedby target both while closed and open.
+  const moreButton = screen.getByRole("button", { name: "Show 5 more", exact: true });
+  await expect.element(moreButton).toBeVisible();
+  expect(document.querySelector('[data-slot="tooltip-popup"]')).toBeNull();
+  await expect.element(moreButton).toHaveAccessibleDescription("1 working, 1 waiting, 1 done");
+  expect(
+    (moreButton.element().getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean),
+  ).toHaveLength(1);
   const moreRings = screen.getByTestId("sidebar-lead-more-rings");
   await expect.element(moreRings).toBeVisible();
-  expect(moreRings.element().querySelector('[role="img"][aria-label="1 working"]')).not.toBeNull();
-  expect(moreRings.element().querySelector('[role="img"][aria-label="1 waiting"]')).not.toBeNull();
-  expect(moreRings.element().querySelector('[role="img"][aria-label="1 needs input"]')).toBeNull();
-  expect(moreRings.element().querySelector('[role="img"][aria-label="1 done"]')).toBeNull();
+  expect(moreRings.element().getAttribute("aria-hidden")).toBe("true");
+  const splitRing = moreRings.element().querySelector('[data-show-more-ring="working-waiting"]');
+  expect(splitRing).not.toBeNull();
+  expect(splitRing?.getAttribute("aria-label")).toBe("1 working, 1 waiting");
+  const workingArc = splitRing?.querySelector('[data-show-more-ring-arc="working"]');
+  const waitingArc = splitRing?.querySelector('[data-show-more-ring-arc="waiting"]');
+  expect(workingArc?.getAttribute("class")).toContain("text-info-foreground");
+  expect(waitingArc?.getAttribute("class")).toContain("text-muted-foreground");
+  expect(workingArc?.getAttribute("stroke-dasharray")).toBeTruthy();
+  expect(waitingArc?.getAttribute("stroke-dasharray")).toBeTruthy();
+  const doneIcon = moreRings.element().querySelector("[data-show-more-done]");
+  expect(doneIcon).not.toBeNull();
+  expect(doneIcon?.getAttribute("class")).toContain("text-success-foreground");
+  expect([...moreRings.element().children]).toEqual([splitRing, doneIcon]);
+  expect(moreRings.element().querySelector("[data-show-more-needs-input]")).toBeNull();
+  expect(moreRings.element().querySelector("[data-show-more-failed]")).toBeNull();
 
-  await screen.getByRole("button", { name: /^Show 5 more/ }).click();
+  // Tabbing to the "Show 5 more" button opens the count tooltip without adding a second description.
+  (toggle.element() as HTMLElement).focus();
+  await userEvent.tab();
+  expect(document.activeElement).toBe(moreButton.element());
+  await expect
+    .poll(() => document.querySelector('[data-slot="tooltip-popup"]')?.textContent)
+    .toBe("1 working, 1 waiting, 1 done");
+  await expect.element(moreButton).toHaveAccessibleDescription("1 working, 1 waiting, 1 done");
+  expect(
+    (moreButton.element().getAttribute("aria-describedby") ?? "").split(/\s+/).filter(Boolean),
+  ).toHaveLength(1);
+
+  await moreButton.click();
   expect(
     screen
       .getByRole("listitem")

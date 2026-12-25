@@ -81,6 +81,9 @@ export function resolveEarlyLinuxPasswordStorePreference(
 }
 
 const WAYLAND_COLOR_MANAGER_FEATURE = "WaylandWpColorManagerV1";
+// Chromium 152 copies a whole font file into shared memory for every variable-font instance
+// it serves (Noto CJK collections are 30-55 MiB each); the legacy font path shares the file.
+const FONT_DATA_SERVICE_FEATURE = "FontDataServiceLinux";
 
 const featureListNames = (value: string | null): ReadonlyArray<string> =>
   (value ?? "").split(",").flatMap((entry) => entry.trim().match(/^\*?([^<:]+)/)?.[1] ?? []);
@@ -122,6 +125,22 @@ const hasBrokenColorManager = (readHyprctlVersionJson: () => string): boolean =>
   }
 };
 
+// Chromium keeps only the last --disable-features value, so the result carries the user's list.
+const mergeDisableFeaturesSwitch = (
+  input: { readonly enableFeatures: string | null; readonly disableFeatures: string | null },
+  features: ReadonlyArray<string>,
+): string | null => {
+  const enabled = featureListNames(input.enableFeatures);
+  const disabled = featureListNames(input.disableFeatures);
+  const additions = features.filter(
+    (feature) => !enabled.includes(feature) && !disabled.includes(feature),
+  );
+  if (additions.length === 0) return null;
+  return [...(input.disableFeatures === null ? [] : [input.disableFeatures]), ...additions].join(
+    ",",
+  );
+};
+
 export function resolveLinuxDisableFeaturesSwitch(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly ozonePlatform: string | null;
@@ -129,13 +148,26 @@ export function resolveLinuxDisableFeaturesSwitch(input: {
   readonly disableFeatures: string | null;
   readonly readHyprctlVersionJson: () => string;
 }): string | null {
-  if (input.ozonePlatform !== "wayland" || !isHyprlandSession(input.env)) return null;
-  if (featureListNames(input.enableFeatures).includes(WAYLAND_COLOR_MANAGER_FEATURE)) return null;
-  if (featureListNames(input.disableFeatures).includes(WAYLAND_COLOR_MANAGER_FEATURE)) return null;
-  if (!hasBrokenColorManager(input.readHyprctlVersionJson)) return null;
-  return input.disableFeatures === null
-    ? WAYLAND_COLOR_MANAGER_FEATURE
-    : `${input.disableFeatures},${WAYLAND_COLOR_MANAGER_FEATURE}`;
+  return mergeDisableFeaturesSwitch(input, [
+    FONT_DATA_SERVICE_FEATURE,
+    ...(input.ozonePlatform === "wayland" &&
+    isHyprlandSession(input.env) &&
+    hasBrokenColorManager(input.readHyprctlVersionJson)
+      ? [WAYLAND_COLOR_MANAGER_FEATURE]
+      : []),
+  ]);
+}
+
+// On macOS displays above 60 Hz, Chromium with this feature on drops backdrop-filter and mask
+// layers for one frame when a scroll or hover starts, so dialogs and glass cards flash away
+// (https://issues.chromium.org/issues/524030512).
+const VSYNC_ALIGNED_SCROLL_PRESENTATION_FEATURE = "VSyncAlignedPresentationForScrolling";
+
+export function resolveMacDisableFeaturesSwitch(input: {
+  readonly enableFeatures: string | null;
+  readonly disableFeatures: string | null;
+}): string | null {
+  return mergeDisableFeaturesSwitch(input, [VSYNC_ALIGNED_SCROLL_PRESENTATION_FEATURE]);
 }
 
 export function resolveEarlyLinuxElectronOptions(

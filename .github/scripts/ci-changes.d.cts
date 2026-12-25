@@ -14,7 +14,6 @@ export function decide(
 ): {
   affected: Array<string>;
   outputs: {
-    typecheck: boolean;
     build: boolean;
     build_desktop: boolean;
     build_server: boolean;

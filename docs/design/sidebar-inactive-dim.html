@@ -1,0 +1,450 @@
+<!doctype html>
+<html>
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>Sidebar inactive dim</title>
+    <style>
+      .mock {
+        font-family: var(--font-sans, ui-sans-serif, system-ui, sans-serif);
+        color: var(--foreground, inherit);
+        max-width: 728px;
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+      .sec h3 {
+        margin: 0;
+        font-size: 14px;
+        font-weight: 600;
+        display: flex;
+        gap: 8px;
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .sec p {
+        margin: 3px 0 6px;
+        font-size: 12px;
+        line-height: 1.45;
+        color: var(--muted-foreground, #a3a3a3);
+      }
+      .tag {
+        font-size: 10.5px;
+        font-weight: 600;
+        padding: 1px 7px;
+        border-radius: 999px;
+        border: 1px solid var(--border, rgba(127, 127, 127, 0.3));
+        color: var(--muted-foreground, #a3a3a3);
+      }
+      .tag.rec {
+        color: #10b981;
+        border-color: color-mix(in srgb, #10b981 45%, transparent);
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 11px;
+      }
+      .pair {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 10px;
+      }
+      @media (max-width: 560px) {
+        .pair {
+          grid-template-columns: 1fr;
+        }
+      }
+      /* Sidebar panels carry their own dark / light palette so both themes show at once. */
+      .sb {
+        border-radius: 8px;
+        padding: 6px;
+        font-size: 14px;
+        min-width: 0;
+        background: var(--bg);
+        color: var(--fg);
+        border: 1px solid var(--bd);
+      }
+      .sb.dark {
+        --bg: #161617;
+        --fg: #f5f5f5;
+        --mut: #a3a3a3;
+        --info: #60a5fa;
+        --bd: rgba(255, 255, 255, 0.08);
+        --sel: rgba(255, 255, 255, 0.09);
+        --hov: rgba(255, 255, 255, 0.05);
+        --badge-bg: #161617;
+      }
+      .sb.light {
+        --bg: #fafafa;
+        --fg: #18181b;
+        --mut: #71717a;
+        --info: #2563eb;
+        --bd: rgba(0, 0, 0, 0.09);
+        --sel: rgba(0, 0, 0, 0.07);
+        --hov: rgba(0, 0, 0, 0.04);
+        --badge-bg: #fafafa;
+      }
+      .theme {
+        font-size: 10.5px;
+        color: var(--mut);
+        padding: 0 6px 4px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+      }
+      .row {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        height: 32px;
+        padding: 0 8px;
+        border-radius: 6px;
+        cursor: default;
+        transition:
+          opacity 120ms,
+          color 120ms;
+      }
+      .row.nest {
+        padding-left: 24px;
+      }
+      .row.child {
+        margin-left: 22px;
+        border-left: 1px solid var(--bd);
+        border-radius: 0 6px 6px 0;
+        padding-left: 10px;
+      }
+      .row:hover,
+      .row.hov {
+        background: var(--hov);
+      }
+      .row.sel {
+        background: var(--sel);
+      }
+      .ic {
+        position: relative;
+        width: 16px;
+        height: 16px;
+        flex-shrink: 0;
+        color: var(--fg);
+        margin-right: 2px;
+      }
+      .ic svg {
+        width: 16px;
+        height: 16px;
+        display: block;
+      }
+      .ic .pb {
+        position: absolute;
+        right: -4px;
+        bottom: -4px;
+        width: 12px;
+        height: 12px;
+        border-radius: 3px;
+        background: var(--badge-bg);
+        box-shadow: 0 0 0 1px var(--bd);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+      }
+      .pb svg {
+        width: 10px;
+        height: 10px;
+      }
+      .lbl {
+        flex: 1;
+        min-width: 0;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        font-weight: 600;
+        color: var(--fg);
+      }
+      .lbl.m {
+        font-weight: 500;
+      }
+      .row.idle .lbl {
+        font-weight: 400;
+        color: var(--mut);
+      }
+      .st {
+        width: 16px;
+        height: 16px;
+        flex-shrink: 0;
+        color: var(--mut);
+      }
+      .st.work {
+        color: var(--info);
+      }
+      .age {
+        min-width: 28px;
+        text-align: right;
+        font-size: 12px;
+        color: var(--mut);
+        font-variant-numeric: tabular-nums;
+      }
+      .hdr {
+        font-size: 12px;
+        color: var(--mut);
+        padding: 10px 8px 4px;
+      }
+      .fold {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 4px 8px;
+        font-size: 14px;
+        color: var(--fg);
+      }
+      /* Option A: the whole idle row drops to ~50% opacity. */
+      .optA .row.idle {
+        opacity: 0.5;
+      }
+      .optA .row.idle:hover,
+      .optA .row.idle.hov {
+        opacity: 1;
+      }
+      /* Option B: label + age fade, provider badge desaturates; the lead icon keeps full ink. */
+      .optB .row.idle .lbl {
+        color: color-mix(in srgb, var(--mut) 62%, transparent);
+      }
+      .optB .row.idle .age {
+        color: color-mix(in srgb, var(--mut) 55%, transparent);
+      }
+      .optB .row.idle .pb svg {
+        filter: grayscale(1);
+        opacity: 0.4;
+      }
+      .optB .row.idle:hover .lbl,
+      .optB .row.idle.hov .lbl {
+        color: var(--fg);
+      }
+      .optB .row.idle:hover .age,
+      .optB .row.idle.hov .age {
+        color: var(--mut);
+      }
+      .optB .row.idle:hover .pb svg,
+      .optB .row.idle.hov .pb svg {
+        filter: none;
+        opacity: 1;
+      }
+      .notes {
+        font-size: 12px;
+        line-height: 1.5;
+        color: var(--muted-foreground, #a3a3a3);
+        margin: 0;
+        padding-left: 18px;
+      }
+    </style>
+  </head>
+  <body>
+    <svg width="0" height="0" style="position: absolute">
+      <defs>
+        <symbol
+          id="lead"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <rect x="9" y="2" width="6" height="6" rx="1" />
+          <rect x="2" y="16" width="6" height="6" rx="1" />
+          <rect x="16" y="16" width="6" height="6" rx="1" />
+          <path d="M12 8v4M5 16v-2h14v2" />
+        </symbol>
+        <symbol
+          id="desk"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M3 5h18v4H3zM5 9v10M19 9v10M8 13h8" />
+        </symbol>
+        <symbol
+          id="chat"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-linecap="round"
+          stroke-linejoin="round"
+        >
+          <path d="M7.9 20A9 9 0 1 0 4 16.1L2 22Z" />
+        </symbol>
+        <symbol
+          id="claude"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="#e0784f"
+          stroke-width="2.6"
+          stroke-linecap="round"
+        >
+          <path d="M12 3v18M3 12h18M5.6 5.6l12.8 12.8M18.4 5.6 5.6 18.4" />
+        </symbol>
+        <symbol id="codex" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+          <circle cx="12" cy="12" r="8" />
+          <circle cx="12" cy="12" r="3.2" />
+        </symbol>
+        <symbol
+          id="wait"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="1.8"
+          stroke-dasharray="3 3"
+        >
+          <circle cx="12" cy="12" r="9" />
+          <circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none" />
+        </symbol>
+        <symbol
+          id="work"
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2"
+          stroke-dasharray="3.2 2.6"
+        >
+          <circle cx="12" cy="12" r="9" />
+        </symbol>
+      </defs>
+    </svg>
+
+    <template id="rows">
+      <div class="row idle">
+        <span class="ic"
+          ><svg><use href="#desk" /></svg
+          ><span class="pb"
+            ><svg><use href="#claude" /></svg></span></span
+        ><span class="lbl">Desk</span><span class="age">46m</span>
+      </div>
+      <div class="row nest sel">
+        <span class="ic"
+          ><svg><use href="#lead" /></svg
+          ><span class="pb"
+            ><svg><use href="#claude" /></svg></span></span
+        ><span class="lbl">Router</span><span class="age">2m</span>
+      </div>
+      <div class="row nest">
+        <span class="ic"
+          ><svg><use href="#lead" /></svg
+          ><span class="pb"
+            ><svg><use href="#claude" /></svg></span></span
+        ><span class="lbl">Setup</span><svg class="st"><use href="#wait" /></svg
+        ><span class="age">37m</span>
+      </div>
+      <div class="row nest idle">
+        <span class="ic"
+          ><svg><use href="#lead" /></svg
+          ><span class="pb"
+            ><svg><use href="#claude" /></svg></span></span
+        ><span class="lbl">G3</span><span class="age">1h</span>
+      </div>
+      <div class="row nest idle">
+        <span class="ic"
+          ><svg><use href="#lead" /></svg
+          ><span class="pb"
+            ><svg><use href="#codex" /></svg></span></span
+        ><span class="lbl">UIT Rollout</span><span class="age">2h</span>
+      </div>
+      <div class="row nest idle">
+        <span class="ic"
+          ><svg><use href="#lead" /></svg
+          ><span class="pb"
+            ><svg><use href="#codex" /></svg></span></span
+        ><span class="lbl">Mac Setup</span><span class="age">2h</span>
+      </div>
+      <div class="row nest idle HOV">
+        <span class="ic"
+          ><svg><use href="#lead" /></svg
+          ><span class="pb"
+            ><svg><use href="#codex" /></svg></span></span
+        ><span class="lbl">Halo Dispatch</span><span class="age">2h</span>
+      </div>
+      <div class="hdr">Threads</div>
+      <div class="fold">⌄ General</div>
+      <div class="row">
+        <span class="ic"
+          ><svg><use href="#chat" /></svg
+          ><span class="pb"
+            ><svg><use href="#codex" /></svg></span></span
+        ><span class="lbl m">Bryant Associates Inc - 27087 ticket</span
+        ><svg class="st"><use href="#wait" /></svg><span class="age">1m</span>
+      </div>
+      <div class="row child">
+        <svg class="st work"><use href="#work" /></svg
+        ><span class="lbl m">Verify isolated Bryant Windows host</span
+        ><svg class="st"><use href="#codex" /></svg><span class="age">1m</span>
+      </div>
+    </template>
+
+    <div class="mock">
+      <div class="sec">
+        <h3>Before <span class="tag">current</span></h3>
+        <p>
+          Idle rows only switch the label to regular weight + <code>text-muted-foreground</code>.
+          Lead icon, provider badge and age stay full ink, so G3 / UIT Rollout / Mac Setup / Halo
+          Dispatch read almost like Setup.
+        </p>
+        <div class="pair" data-opt="before"></div>
+      </div>
+
+      <div class="sec">
+        <h3>A. Fade the whole idle row <span class="tag rec">recommended</span></h3>
+        <p>
+          Idle row gets <code>opacity-50 hover:opacity-100 focus-visible:opacity-100</code>, the
+          same pattern the existing <code>dimmed</code> rows already use (at 55%). One class, every
+          child (icon, badge, label, age) recedes together. Halo Dispatch shown hovered.
+        </p>
+        <div class="pair optA" data-opt="a"></div>
+      </div>
+
+      <div class="sec">
+        <h3>B. Fade label + age, desaturate the badge</h3>
+        <p>
+          Label and age drop to ~60% of <code>muted-foreground</code>; provider badge goes grayscale
+          at 40%; the lead/desk icon keeps full ink so the column of icons stays a stable scan line.
+          Halo Dispatch shown hovered.
+        </p>
+        <div class="pair optB" data-opt="b"></div>
+      </div>
+
+      <ul class="notes">
+        <li>
+          Unchanged in both: selected (Router), waiting/working (Setup, Bryant and its child),
+          unread, input/approval/request, failed. Hover and keyboard focus restore full contrast;
+          selection never dims.
+        </li>
+        <li>
+          Inactive PM row = <code>isIdleLead</code>: not active, not selected, and
+          <code>pmInactive</code> (PM urgency <code>idle</code>), else no live own status and no
+          live subthreads. Inactive thread row =
+          <code>shouldRecede</code> (<code>shouldRecedeThreadListRow</code>): status
+          <code>ready</code>/<code>approval</code>, not unread, not woke, not active/selected.
+        </li>
+        <li>
+          Mobile (<code>thread-list-v2-items.tsx</code>, already imports
+          <code>shouldRecedeThreadListRow</code>): A maps to <code>opacity: 0.5</code> on the row's
+          Pressable when receded; B maps to <code>text-drawer-foreground-muted</code> at 60% plus a
+          faded badge. No hover on touch, so pressed/selected restore.
+        </li>
+      </ul>
+    </div>
+
+    <script>
+      const tpl = document.getElementById("rows").innerHTML;
+      for (const host of document.querySelectorAll("[data-opt]")) {
+        const forceHover = host.dataset.opt !== "before";
+        for (const theme of ["dark", "light"]) {
+          const panel = document.createElement("div");
+          panel.className = `sb ${theme}`;
+          panel.innerHTML =
+            `<div class="theme">${theme}</div>` + tpl.replace(" HOV", forceHover ? " hov" : "");
+          host.appendChild(panel);
+        }
+      }
+    </script>
+  </body>
+</html>

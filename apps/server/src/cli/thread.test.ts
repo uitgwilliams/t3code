@@ -1,14 +1,13 @@
-// @effect-diagnostics nodeBuiltinImport:off -- Junction fixtures work without symlink privileges on Windows.
+// oxlint-disable effecttsgo/node-builtin-import -- Junction fixtures work without symlink privileges on Windows.
 import * as NodeFSP from "node:fs/promises";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { AuthSessionId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as ConfigProvider from "effect/ConfigProvider";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -31,25 +30,13 @@ import {
   readLatestMessages,
   resolveProject,
   threadCommand,
+  ThreadToolSessionConnector,
   type ThreadTools,
   waitForRun,
 } from "./thread.ts";
 
-vi.mock("../auth/EnvironmentAuth.ts", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("../auth/EnvironmentAuth.ts")>();
-  return {
-    ...actual,
-    layerRuntime: Layer.mock(actual.EnvironmentAuth)({
-      issueMcpClientSession: () =>
-        Effect.map(DateTime.now, (expiresAt) => ({
-          sessionId: AuthSessionId.make("test-session"),
-          token: "synthetic-token",
-          expiresAt,
-        })),
-      revokeSession: () => Effect.succeed(true),
-    }),
-  };
-});
+const provideToolSession = (call: McpBridge.McpToolSession["call"]) =>
+  Effect.provideService(ThreadToolSessionConnector, () => Effect.succeed({ call }));
 
 const threadId = ThreadId.make("thread-1");
 const runId = RunId.make("run-1");
@@ -97,40 +84,6 @@ it.effect("list includes delegated threads across pages and still leaves out sub
     };
     const subagent = { ...item("child"), parentThreadId: "root", relationshipToParent: "subagent" };
     const requestedDetails: Array<unknown> = [];
-    using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-      Effect.succeed({
-        call: (tool, args) => {
-          if (tool === "t3_project_list")
-            return Effect.succeed({
-              structuredContent: {
-                projects: [{ id: projectId, title: "Project", workspaceRoot: baseDir }],
-                nextCursor: null,
-              },
-            });
-          if (tool === "t3_thread_list") {
-            requestedDetails.push(args.detail);
-            if (args.detail === "full") {
-              const message = `Invalid parameters for tool 't3_thread_list': Unknown argument "detail". Accepted arguments: cursor.`;
-              return Effect.fail(
-                new McpBridge.AcpMcpBridgeError({ message, rpcError: { code: -32602, message } }),
-              );
-            }
-            const all = args.includeSubagents ? [root, subagent, delegated] : [root];
-            const cursor = Number(args.cursor);
-            return Effect.succeed({
-              structuredContent: {
-                projectId,
-                currentThreadId: null,
-                threads: all.slice(cursor, cursor + 2),
-                nextCursor: cursor + 2 < all.length ? cursor + 2 : null,
-                total: all.length,
-              },
-            });
-          }
-          return Effect.die(`unexpected ${tool} call`);
-        },
-      }),
-    );
     yield* Command.runWith(threadCommand, { version: "0.0.0" })([
       "list",
       "--project",
@@ -138,7 +91,38 @@ it.effect("list includes delegated threads across pages and still leaves out sub
       "--json",
       "--base-dir",
       baseDir,
-    ]);
+    ]).pipe(
+      provideToolSession((tool, args) => {
+        if (tool === "t3_project_list")
+          return Effect.succeed({
+            structuredContent: {
+              projects: [{ id: projectId, title: "Project", workspaceRoot: baseDir }],
+              nextCursor: null,
+            },
+          });
+        if (tool === "t3_thread_list") {
+          requestedDetails.push(args.detail);
+          if (args.detail === "full") {
+            const message = `Invalid parameters for tool 't3_thread_list': Unknown argument "detail". Accepted arguments: cursor.`;
+            return Effect.fail(
+              new McpBridge.AcpMcpBridgeError({ message, rpcError: { code: -32602, message } }),
+            );
+          }
+          const all = args.includeSubagents ? [root, subagent, delegated] : [root];
+          const cursor = Number(args.cursor);
+          return Effect.succeed({
+            structuredContent: {
+              projectId,
+              currentThreadId: null,
+              threads: all.slice(cursor, cursor + 2),
+              nextCursor: cursor + 2 < all.length ? cursor + 2 : null,
+              total: all.length,
+            },
+          });
+        }
+        return Effect.die(`unexpected ${tool} call`);
+      }),
+    );
     const listed = JSON.parse(String((yield* TestConsole.logLines).at(-1))) as Array<{
       threadId: string;
     }>;
@@ -157,6 +141,360 @@ it.effect("list includes delegated threads across pages and still leaves out sub
         ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
       ),
     ),
+  ),
+);
+
+it.effect("list --json lists every pull request linked to a thread, not the 5-entry preview", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-list-prs-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+    const projectId = ProjectId.make("project-1");
+    const numbers = [1, 2, 3, 4, 5, 6, 7, 8];
+    const entry = (number: number) => ({
+      host: "github.com",
+      repository: "acme/app",
+      number,
+      url: `https://github.com/acme/app/pull/${number}`,
+      source: "agent",
+      state: "open",
+      watching: false,
+      watchStartedAt: null,
+    });
+    // The server previews at most 5 open pull requests in thread results.
+    const thread = {
+      threadId: "thread-1",
+      projectId,
+      title: "Stack",
+      createdBy: "user",
+      creationSource: "web",
+      status: "idle",
+      latestRunId: null,
+      providerInstanceId: "codex",
+      model: "test",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      linkedPullRequest: null,
+      pullRequests: numbers.slice(0, 5).map(entry),
+      pullRequestCount: numbers.length,
+      openPullRequestCount: numbers.length,
+      settled: false,
+      settledAt: null,
+      snoozed: false,
+      snoozedUntil: null,
+      parentThreadId: null,
+      relationshipToParent: null,
+      itemCount: 0,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "list",
+      "--project",
+      projectId,
+      "--json",
+      "--base-dir",
+      baseDir,
+    ]).pipe(
+      provideToolSession((tool) => {
+        if (tool === "t3_project_list")
+          return Effect.succeed({
+            structuredContent: {
+              projects: [{ id: projectId, title: "Project", workspaceRoot: baseDir }],
+              nextCursor: null,
+            },
+          });
+        if (tool === "t3_thread_list")
+          return Effect.succeed({
+            structuredContent: {
+              projectId,
+              currentThreadId: null,
+              threads: [thread],
+              nextCursor: null,
+              total: 1,
+            },
+          });
+        if (tool === "list_thread_pull_requests")
+          return Effect.succeed({
+            structuredContent: {
+              pullRequests: numbers.map(entry),
+              chains: [],
+              nextCursor: null,
+              total: numbers.length,
+            },
+          });
+        return Effect.die(`unexpected ${tool} call`);
+      }),
+    );
+    const listed = JSON.parse(String((yield* TestConsole.logLines).at(-1))) as Array<{
+      pullRequests?: Array<{ number: number }>;
+    }>;
+    assert.deepStrictEqual(
+      (listed[0]?.pullRequests ?? []).map((pr) => pr.number).toSorted((a, b) => a - b),
+      numbers,
+    );
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+      ),
+    ),
+  ),
+);
+
+it.effect("list shows that a thread is waiting for an answer, not only that it is running", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-list-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+    const projectId = ProjectId.make("project-1");
+    const asking = {
+      threadId: "asking",
+      projectId,
+      title: "Free disk space",
+      createdBy: "user",
+      creationSource: "mcp",
+      status: "running",
+      latestRunId: "run-1",
+      providerInstanceId: "claudeAgent",
+      model: "test",
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      linkedPullRequest: null,
+      settled: false,
+      settledAt: null,
+      snoozed: false,
+      snoozedUntil: null,
+      parentThreadId: null,
+      relationshipToParent: null,
+      itemCount: 1,
+      waitingForInput: true,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:00.000Z",
+    };
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "list",
+      "--project",
+      projectId,
+      "--base-dir",
+      baseDir,
+    ]).pipe(
+      provideToolSession((tool) => {
+        if (tool === "t3_project_list")
+          return Effect.succeed({
+            structuredContent: {
+              projects: [{ id: projectId, title: "Project", workspaceRoot: baseDir }],
+              nextCursor: null,
+            },
+          });
+        if (tool === "t3_thread_list")
+          return Effect.succeed({
+            structuredContent: {
+              projectId,
+              currentThreadId: null,
+              threads: [asking],
+              nextCursor: null,
+              total: 1,
+            },
+          });
+        return Effect.die(`unexpected ${tool} call`);
+      }),
+    );
+    const line = String(
+      (yield* TestConsole.logLines).find((entry) => String(entry).startsWith("asking")),
+    );
+    assert.match(line, /input|answer|question/i);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+      ),
+    ),
+  ),
+);
+
+it.effect(
+  "A7/A16: send refuses with the standard card-open message when a thread waits on a question and sends nothing",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-send-" });
+      yield* persistServerRuntimeState({
+        path: path.join(baseDir, "userdata", "server-runtime.json"),
+        state: yield* makePersistedServerRuntimeState({
+          config: { host: "127.0.0.1", devUrl: undefined },
+          port: 3_773,
+        }),
+      });
+      const calls: Array<{ readonly tool: string; readonly args: unknown }> = [];
+      let pendingIds: ReadonlyArray<string> = ["request-1"];
+      const withSession = provideToolSession((tool, args) => {
+        calls.push({ tool, args });
+        if (tool === "t3_pending_request") {
+          const action = (args as { readonly action: string }).action;
+          if (action === "list")
+            return Effect.succeed({ structuredContent: { requestIds: pendingIds } });
+          return Effect.die(`CLI must not call t3_pending_request action ${action}`);
+        }
+        if (tool === "t3_thread_read") {
+          return Effect.succeed({
+            structuredContent: { thread: { title: "Waiting thread" } },
+          });
+        }
+        return Effect.die(`unexpected ${tool} call`);
+      });
+      const send = (message: string) =>
+        Command.runWith(threadCommand, { version: "0.0.0" })([
+          "send",
+          threadId,
+          message,
+          "--base-dir",
+          baseDir,
+        ]).pipe(withSession);
+
+      const expected = `Refused: the question card in thread "Waiting thread" (${threadId}) is still open. Only the user, or the thread's direct parent when it is a delegated child, can answer it. Do not retry.`;
+      for (const ids of [["request-1"], ["request-1", "request-2"]] as const) {
+        pendingIds = ids;
+        const error = yield* Effect.flip(send("Blue"));
+        assert.strictEqual(error.message, expected);
+      }
+      assert.isFalse(
+        calls.some(
+          (entry) =>
+            entry.tool === "t3_thread_send" ||
+            (entry.tool === "t3_pending_request" &&
+              (entry.args as { readonly action?: string }).action === "respond"),
+        ),
+      );
+
+      yield* Command.runWith(threadCommand, { version: "0.0.0" })(["send", "--help"]);
+      const help = (yield* TestConsole.logLines).map(String).join("\n");
+      assert.notMatch(help, /gets it as the answer/i);
+      assert.match(help, /Refuses when the thread is waiting on a question/i);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        Layer.mergeAll(
+          NodeServices.layer,
+          NodeCrypto.layer,
+          NetService.layer,
+          ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+        ),
+      ),
+    ),
+);
+
+it.effect("list resolves external tracked folders without overriding registered projects", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-tracked-path-" });
+    const baseDir = path.join(root, "state");
+    const primary = path.join(root, "primary");
+    const external = path.join(root, "shared");
+    const cwd = path.join(external, "src");
+    const unrelated = path.join(root, "shared-copy");
+    yield* fs.makeDirectory(primary);
+    yield* fs.makeDirectory(cwd, { recursive: true });
+    yield* fs.makeDirectory(unrelated);
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+
+    const first = {
+      id: ProjectId.make("primary-project"),
+      title: "Primary project",
+      workspaceRoot: primary,
+      trackedFolders: [{ path: external, name: "Shared" }],
+    };
+    const other = {
+      ...first,
+      id: ProjectId.make("other-project"),
+      title: "Other project",
+      workspaceRoot: unrelated,
+    };
+    const registered = {
+      id: ProjectId.make("shared-project"),
+      title: "Shared project",
+      workspaceRoot: external,
+    };
+    let projects: ReadonlyArray<typeof first | typeof registered> = [first];
+    const calls: unknown[] = [];
+    const list = (project?: string) =>
+      Command.runWith(threadCommand, { version: "0.0.0" })([
+        "list",
+        "--json",
+        "--base-dir",
+        baseDir,
+        ...(project === undefined ? [] : ["--project", project]),
+      ]).pipe(
+        provideToolSession((tool, args) => {
+          if (tool === "t3_project_list")
+            return Effect.succeed({ structuredContent: { projects, nextCursor: null } });
+          if (tool === "t3_thread_list") {
+            calls.push(args.projectId);
+            return Effect.succeed({
+              structuredContent: {
+                projectId: args.projectId,
+                currentThreadId: null,
+                threads: [],
+                nextCursor: null,
+                total: 0,
+              },
+            });
+          }
+          return Effect.die(`unexpected ${tool} call`);
+        }),
+        Effect.provideService(HostProcess.WorkingDirectory, cwd),
+      );
+
+    yield* list();
+    yield* list(path.join(external, "src", "not-created.ts"));
+    assert.deepStrictEqual(calls, [first.id, first.id]);
+    const notFound = yield* Effect.flip(list(unrelated));
+    assert.include(notFound.message, "No T3 Code project matches");
+
+    projects = [first, other];
+    const ambiguous = yield* Effect.flip(list());
+    assert.include(ambiguous.message, "Primary project (primary-project)");
+    assert.include(ambiguous.message, "Other project (other-project)");
+    assert.include(ambiguous.message, "Pass a project id instead.");
+
+    projects = [first, { ...other, trackedFolders: [{ path: cwd, name: "Nested" }] }];
+    yield* list();
+    projects = [first, other, registered];
+    yield* list();
+    assert.deepStrictEqual(calls, [first.id, first.id, other.id, registered.id]);
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer)),
   ),
 );
 
@@ -218,22 +556,18 @@ it.effect(
           port: 3_773,
         }),
       });
-      using _session = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
-        Effect.succeed({
-          call: (tool, args) => {
-            switch (tool) {
-              case "t3_project_list":
-                return Effect.succeed({ structuredContent: { projects, nextCursor: null } });
-              case "t3_thread_launch":
-                return Effect.succeed({
-                  structuredContent: { threadId, projectId: args.projectId, runId: null },
-                });
-              default:
-                return Effect.die(`unexpected ${tool} call`);
-            }
-          },
-        }),
-      );
+      const withSession = provideToolSession((tool, args) => {
+        switch (tool) {
+          case "t3_project_list":
+            return Effect.succeed({ structuredContent: { projects, nextCursor: null } });
+          case "t3_thread_launch":
+            return Effect.succeed({
+              structuredContent: { threadId, projectId: args.projectId, runId: null },
+            });
+          default:
+            return Effect.die(`unexpected ${tool} call`);
+        }
+      });
 
       for (const [identifier, expectedProjectId] of [
         ["intended-project", "intended-project"],
@@ -263,6 +597,7 @@ it.effect(
           "--base-dir",
           baseDir,
         ]).pipe(
+          withSession,
           Effect.provideService(HostProcess.HomeDirectory, home),
           Effect.provideService(HostProcess.WorkingDirectory, cwd),
         );
@@ -281,11 +616,27 @@ it.effect(
         "--base-dir",
         baseDir,
       ]).pipe(
+        withSession,
         Effect.provideService(HostProcess.HomeDirectory, home),
         Effect.provideService(HostProcess.WorkingDirectory, cwd),
         Effect.flip,
       );
       assert.strictEqual(outsideError._tag, "ThreadProjectNotFoundError");
+
+      const unknownIdError = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+        "start",
+        "00000000-0000-4000-8000-000000000000",
+        "Inspect this project",
+        "--json",
+        "--base-dir",
+        baseDir,
+      ]).pipe(
+        withSession,
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(HostProcess.WorkingDirectory, cwd),
+        Effect.flip,
+      );
+      assert.strictEqual(unknownIdError._tag, "ThreadProjectNotFoundError");
     }).pipe(
       Effect.scoped,
       Effect.provide(
@@ -472,6 +823,95 @@ it.effect("start sends each --option as a typed model option", () =>
         { id: "note", value: "a=b" },
       ],
     });
+  }),
+);
+
+it.effect("configure sets the model, then prints what the thread now uses", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-configure-" });
+    yield* persistServerRuntimeState({
+      path: path.join(baseDir, "userdata", "server-runtime.json"),
+      state: yield* makePersistedServerRuntimeState({
+        config: { host: "127.0.0.1", devUrl: undefined },
+        port: 3_773,
+      }),
+    });
+    const calls: Array<unknown> = [];
+    let modelSelection: unknown = { instanceId: "codex", model: "gpt-5.4" };
+    yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+      "configure",
+      threadId,
+      "--provider",
+      "codex",
+      "--model",
+      "gpt-5.5",
+      "--option",
+      "reasoningEffort=high",
+      "--base-dir",
+      baseDir,
+    ]).pipe(
+      provideToolSession((tool, args) => {
+        if (tool !== "t3_thread_configure") return Effect.die(`unexpected ${tool} call`);
+        calls.push(args);
+        const input = args as { readonly modelSelection?: unknown };
+        if (input.modelSelection !== undefined) {
+          modelSelection = input.modelSelection;
+          return Effect.succeed({ structuredContent: { sequence: 3 } });
+        }
+        return Effect.succeed({
+          structuredContent: {
+            threadId,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          },
+        });
+      }),
+    );
+    assert.deepStrictEqual(calls, [
+      {
+        threadId,
+        modelSelection: {
+          instanceId: "codex",
+          model: "gpt-5.5",
+          options: [{ id: "reasoningEffort", value: "high" }],
+        },
+      },
+      { threadId },
+    ]);
+    assert.strictEqual((yield* TestConsole.logLines).at(-1), "codex/gpt-5.5  reasoningEffort=high");
+  }).pipe(
+    Effect.scoped,
+    Effect.provide(
+      Layer.mergeAll(
+        NodeServices.layer,
+        NodeCrypto.layer,
+        NetService.layer,
+        ConfigProvider.layer(ConfigProvider.fromEnv({ env: { T3CODE_PORT: "3773" } })),
+      ),
+    ),
+  ),
+);
+
+it.effect("show counts the replacement reply even when a withdrawn draft sorts last", () =>
+  Effect.gen(function* () {
+    const message = { type: "assistant_message", status: "completed", text: "" };
+    const items = [
+      { ...message, position: 0 },
+      { ...message, position: 1, status: "cancelled", text: "Partial" },
+      { ...message, position: 2, text: "Recovered" },
+      { ...message, position: 3, status: "cancelled" },
+    ];
+    const { tools } = scriptedTools({
+      t3_thread_read: [{ thread: { itemCount: items.length } }, { items, hasMore: false }],
+    });
+    const { messages } = yield* readLatestMessages(tools, threadId, 3);
+    assert.deepStrictEqual(
+      messages.map((item) => item.text),
+      ["", "Partial", "Recovered"],
+    );
   }),
 );
 

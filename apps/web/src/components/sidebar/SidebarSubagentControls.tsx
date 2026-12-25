@@ -1,12 +1,13 @@
 import type { ReactNode } from "react";
-import { part, plural, useGT } from "gt-react";
+import { useGT } from "gt-react";
 import { ChevronDownIcon } from "lucide-react";
 import { cn } from "~/lib/utils";
-import { SidebarAggregateRings } from "./SidebarAggregateRings";
+import { SidebarShowMoreButton } from "./SidebarAggregateRings";
 import { LEAD_SUBAGENT_MAX_VISUAL_DEPTH, type VisibleLeadHub } from "./projectLead.logic";
 
 export interface SidebarSubagentRowDetails {
   readonly expanded: boolean;
+  readonly hasUnsettledSubthreads: boolean;
   readonly onToggle: () => void;
   readonly summary: ReactNode;
   readonly inputSignatures: readonly string[];
@@ -48,13 +49,7 @@ export function SidebarSubagentToggle(props: {
           onToggle();
         }}
       >
-        <ChevronDownIcon
-          aria-hidden
-          className={cn(
-            "size-3 transition-transform motion-reduce:transition-none",
-            !expanded && "-rotate-90",
-          )}
-        />
+        <ChevronDownIcon aria-hidden className={cn("size-3", !expanded && "-rotate-90")} />
       </button>
     </span>
   );
@@ -70,61 +65,30 @@ export function sidebarNestedRails(child: ReactNode, depth: number): ReactNode {
 
 export function SidebarSubagentMore(props: {
   readonly parentKey: string;
-  readonly display: Pick<
-    VisibleLeadHub,
-    "hiddenCount" | "canShowLess" | "hiddenLiveCounts" | "hiddenMemberStates"
-  >;
+  readonly display: Pick<VisibleLeadHub, "hiddenCount" | "canShowLess" | "hiddenLiveCounts">;
   readonly onToggleShowAll: () => void;
   readonly ringsTestId: string;
   readonly depth?: number;
-  readonly generalHost?: { readonly indent: boolean } | undefined;
+  readonly inFolder?: boolean | undefined;
 }) {
-  const gt = useGT();
-  const { hiddenCount, canShowLess, hiddenLiveCounts, hiddenMemberStates } = props.display;
+  const { hiddenCount, canShowLess, hiddenLiveCounts } = props.display;
   const showMore = hiddenCount > 0;
   if (!showMore && !canShowLess) return null;
   return (
-    <li
-      className={cn(
-        "ms-5.5 list-none border-s border-sidebar-border ps-1",
-        props.generalHost?.indent && "ms-[calc(--spacing(11)+5px)]",
-      )}
-    >
+    <li className="ms-5.5 list-none border-s border-sidebar-border ps-1">
       {sidebarNestedRails(
-        <button
-          type="button"
-          data-aggregate-row
+        <SidebarShowMoreButton
+          showMore={showMore}
+          hiddenCount={hiddenCount}
+          counts={hiddenLiveCounts}
+          ringsTestId={props.ringsTestId}
+          chevronClassName="size-3.5 shrink-0"
           data-sidebar-row={`${props.parentKey}:more`}
           data-sidebar-parent={props.parentKey}
           onClick={props.onToggleShowAll}
-          className="flex h-8 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-xs text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-        >
-          <ChevronDownIcon
-            aria-hidden
-            className={cn("size-3.5 shrink-0", !showMore && "rotate-180")}
-          />
-          <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center">
-            <span data-aggregate-title className="min-w-0 truncate">
-              {showMore
-                ? gt`${plural(
-                    { count: hiddenCount },
-                    {
-                      one: part`Show ${{ count: hiddenCount }} more`,
-                      other: part`Show ${{ count: hiddenCount }} more`,
-                    },
-                  )}`
-                : gt`Show less`}
-            </span>
-          </span>
-          {showMore ? (
-            <SidebarAggregateRings
-              counts={hiddenLiveCounts}
-              memberStates={hiddenMemberStates}
-              data-testid={props.ringsTestId}
-            />
-          ) : null}
-        </button>,
-        (props.depth ?? 1) - (props.generalHost ? 1 : 0),
+          className="flex h-8 max-md:h-11 w-full cursor-pointer items-center gap-1.5 rounded-md px-2 text-left text-sm text-sidebar-muted-foreground outline-none hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+        />,
+        (props.depth ?? 1) - (props.inFolder ? 1 : 0),
       )}
     </li>
   );

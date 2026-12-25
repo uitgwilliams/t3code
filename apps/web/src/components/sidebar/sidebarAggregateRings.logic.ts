@@ -352,6 +352,7 @@ export function aggregateMemberState(
       return "waiting";
     case "approval":
     case "input":
+    case "action":
     case "request":
       return "needsInput";
     case "limited":
@@ -381,6 +382,7 @@ export function summarizeThreadStatusesForAggregate(
   const counts = { needsInput: 0, working: 0, waiting: 0, failed: 0, done: 0 };
   const memberStates: Record<string, AggregateRingMemberState> = {};
   for (const thread of threads) {
+    if (thread.settledOverride === "settled") continue;
     const key = scopedThreadKey(scopeThreadRef(thread.environmentId, thread.id));
     const state = aggregateMemberState(thread);
     memberStates[key] = state;
@@ -404,11 +406,222 @@ export function summarizeThreadStatusesForAggregate(
         if (
           state === "failed" &&
           (thread.latestRun?.status !== "failed" || hasUnseenRunFailure(visited))
-        )
+        ) {
           counts.failed += 1;
+        }
         break;
       }
     }
   }
   return { counts, memberStates };
+}
+
+export type ShowMoreRingSegment = "working" | "waiting";
+
+export const SHOW_MORE_RING_RADIUS = 10;
+export const SHOW_MORE_RING_CIRCUMFERENCE = 2 * Math.PI * SHOW_MORE_RING_RADIUS;
+// Matches Lucide CircleDashedIcon's 8-dash rhythm (C / 8 ≈ 7.854) and inter-dash gap (~4.05).
+const SHOW_MORE_RING_DASH_SLOTS = 8;
+const SHOW_MORE_RING_TARGET_PITCH = SHOW_MORE_RING_CIRCUMFERENCE / SHOW_MORE_RING_DASH_SLOTS;
+export const SHOW_MORE_RING_ARC_GAP = 4.05;
+export const SHOW_MORE_RING_MIN_DASH = 2.5;
+
+export interface ShowMoreSplitRingArc {
+  readonly kind: ShowMoreRingSegment;
+  readonly count: number;
+  readonly fraction: number;
+  readonly arcLength: number;
+  readonly dashOffset: number;
+  readonly dashArray: string;
+}
+
+export interface ShowMoreSplitRingGeometry {
+  readonly mode: "none" | "working" | "waiting" | "split";
+  readonly working: number;
+  readonly waiting: number;
+  readonly total: number;
+  readonly circumference: number;
+  readonly gap: number;
+  readonly workingArc: ShowMoreSplitRingArc | null;
+  readonly waitingArc: ShowMoreSplitRingArc | null;
+}
+
+type ShowMoreStatusSlot = "needsInput" | "ring" | "failed" | "done";
+
+export interface ShowMoreStatusSummary {
+  readonly hasNeedsInput: boolean;
+  readonly hasFailed: boolean;
+  readonly hasDone: boolean;
+  readonly ringSegments: readonly ShowMoreRingSegment[];
+  readonly ring: ShowMoreSplitRingGeometry;
+  readonly slots: readonly ShowMoreStatusSlot[];
+  readonly tooltipItems: readonly {
+    readonly kind: AggregateRingStatusKind;
+    readonly count: number;
+  }[];
+}
+
+function roundSvg(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function buildDashedArcArray(arcLength: number, circumference: number, gap: number): string {
+  let dashCount = Math.max(1, Math.round((arcLength + gap) / SHOW_MORE_RING_TARGET_PITCH));
+  while (
+    dashCount > 1 &&
+    (arcLength - (dashCount - 1) * gap) / dashCount < SHOW_MORE_RING_MIN_DASH
+  ) {
+    dashCount -= 1;
+  }
+  if (dashCount <= 1) {
+    const dash = roundSvg(arcLength);
+    return `${dash} ${roundSvg(Math.max(0, circumference - dash))}`;
+  }
+  const dash = roundSvg((arcLength - (dashCount - 1) * gap) / dashCount);
+  const roundedGap = roundSvg(gap);
+  const drawnSpan = dashCount * dash + (dashCount - 1) * roundedGap;
+  const trailingGap = roundSvg(Math.max(0, circumference - drawnSpan));
+  const parts: number[] = [];
+  for (let i = 0; i < dashCount; i += 1) {
+    parts.push(dash);
+    parts.push(i + 1 < dashCount ? roundedGap : trailingGap);
+  }
+  return parts.join(" ");
+}
+
+export function computeShowMoreSplitRing(
+  counts: Pick<AggregateRingCounts, "working" | "waiting">,
+): ShowMoreSplitRingGeometry {
+  const normalized = normalizeAggregateRingCounts(counts);
+  const { working, waiting } = normalized;
+  const total = working + waiting;
+  const circumference = SHOW_MORE_RING_CIRCUMFERENCE;
+
+  if (total === 0) {
+    return {
+      mode: "none",
+      working: 0,
+      waiting: 0,
+      total: 0,
+      circumference,
+      gap: 0,
+      workingArc: null,
+      waitingArc: null,
+    };
+  }
+
+  if (waiting === 0) {
+    return {
+      mode: "working",
+      working,
+      waiting: 0,
+      total: working,
+      circumference,
+      gap: 0,
+      workingArc: {
+        kind: "working",
+        count: working,
+        fraction: 1,
+        arcLength: circumference,
+        dashOffset: 0,
+        dashArray: `${roundSvg(circumference)} 0`,
+      },
+      waitingArc: null,
+    };
+  }
+
+  if (working === 0) {
+    return {
+      mode: "waiting",
+      working: 0,
+      waiting,
+      total: waiting,
+      circumference,
+      gap: 0,
+      workingArc: null,
+      waitingArc: {
+        kind: "waiting",
+        count: waiting,
+        fraction: 1,
+        arcLength: circumference,
+        dashOffset: 0,
+        dashArray: `${roundSvg(circumference)} 0`,
+      },
+    };
+  }
+
+  const gap = SHOW_MORE_RING_ARC_GAP;
+  const minSpan = gap + SHOW_MORE_RING_MIN_DASH;
+  const workingFraction = working / total;
+  const waitingFraction = waiting / total;
+  const rawWorkingSpan = circumference * workingFraction;
+  const workingSpan = Math.min(circumference - minSpan, Math.max(minSpan, rawWorkingSpan));
+  const waitingSpan = circumference - workingSpan;
+  const workingArcLength = Math.max(SHOW_MORE_RING_MIN_DASH, workingSpan - gap);
+  const waitingArcLength = Math.max(SHOW_MORE_RING_MIN_DASH, waitingSpan - gap);
+
+  return {
+    mode: "split",
+    working,
+    waiting,
+    total,
+    circumference,
+    gap,
+    workingArc: {
+      kind: "working",
+      count: working,
+      fraction: workingFraction,
+      arcLength: workingArcLength,
+      dashOffset: -roundSvg(gap / 2),
+      dashArray: buildDashedArcArray(workingArcLength, circumference, gap),
+    },
+    waitingArc: {
+      kind: "waiting",
+      count: waiting,
+      fraction: waitingFraction,
+      arcLength: waitingArcLength,
+      dashOffset: -roundSvg(workingSpan + gap / 2),
+      dashArray: buildDashedArcArray(waitingArcLength, circumference, gap),
+    },
+  };
+}
+
+export function summarizeShowMoreStatus(counts: AggregateRingCounts): ShowMoreStatusSummary {
+  const normalized = normalizeAggregateRingCounts(counts);
+  const ring = computeShowMoreSplitRing(normalized);
+  const ringSegments: ShowMoreRingSegment[] = [];
+  if (normalized.working > 0) ringSegments.push("working");
+  if (normalized.waiting > 0) ringSegments.push("waiting");
+
+  const slots: ShowMoreStatusSlot[] = [];
+  for (const kind of AGGREGATE_RING_ORDER) {
+    if (normalized[kind] <= 0) continue;
+    if (kind === "working" || kind === "waiting") {
+      if (!slots.includes("ring")) slots.push("ring");
+    } else {
+      slots.push(kind);
+    }
+  }
+
+  const tooltipItems: Array<{
+    readonly kind: AggregateRingStatusKind;
+    readonly count: number;
+  }> = [];
+  if (normalized.working > 0) tooltipItems.push({ kind: "working", count: normalized.working });
+  if (normalized.waiting > 0) tooltipItems.push({ kind: "waiting", count: normalized.waiting });
+  if (normalized.needsInput > 0) {
+    tooltipItems.push({ kind: "needsInput", count: normalized.needsInput });
+  }
+  if (normalized.failed > 0) tooltipItems.push({ kind: "failed", count: normalized.failed });
+  if (normalized.done > 0) tooltipItems.push({ kind: "done", count: normalized.done });
+
+  return {
+    hasNeedsInput: normalized.needsInput > 0,
+    hasFailed: normalized.failed > 0,
+    hasDone: normalized.done > 0,
+    ringSegments,
+    ring,
+    slots,
+    tooltipItems,
+  };
 }

@@ -108,12 +108,9 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
       data-testid="sidebar-general-host-header"
       data-environment-id={host.environmentId}
       data-offline={offline ? "true" : undefined}
-      className={cn(
-        "ms-5.5 list-none border-s border-sidebar-border ps-1",
-        props.hasTopGap && "pt-2",
-      )}
+      className={cn("list-none", props.hasTopGap && "pt-2")}
     >
-      <div className="group/general-host relative flex h-5.5 items-center text-xs">
+      <div className="group/general-host relative flex h-5.5 max-md:h-11 items-center text-xs">
         <button
           type="button"
           data-aggregate-row
@@ -126,7 +123,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
           <ChevronDownIcon
             aria-hidden
             className={cn(
-              "size-3 shrink-0 text-sidebar-muted-foreground transition-transform motion-reduce:transition-none",
+              "size-3 shrink-0 text-sidebar-muted-foreground",
               collapsed && "-rotate-90",
             )}
           />
@@ -140,7 +137,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
                 "min-w-0 truncate",
                 offline
                   ? "font-normal text-sidebar-muted-foreground"
-                  : "font-medium text-sidebar-foreground/72",
+                  : "font-normal text-sidebar-foreground/72",
               )}
             >
               {host.label}
@@ -155,6 +152,7 @@ export const SidebarGeneralHostHeader = memo(function SidebarGeneralHostHeader(p
             <SidebarAggregateRings
               counts={collapsedAggregate.counts}
               memberStates={collapsedAggregate.memberStates}
+              measureKey={`${host.allThreads.length}:${host.label}:${connectionStatusLabel ?? ""}`}
               data-testid="sidebar-general-host-summary"
             />
           ) : null}

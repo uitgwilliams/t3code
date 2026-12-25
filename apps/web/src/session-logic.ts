@@ -1,5 +1,5 @@
 import type { ThreadStructure, ThreadStructureRuntime } from "@t3tools/client-runtime/state/shell";
-import { msg, plural, part } from "gt-react";
+import { mSource, msg, plural, part } from "gt-react";
 import { resolveThreadWorkingStartedAt } from "@t3tools/client-runtime/state/models";
 import {
   type AssetResource,
@@ -15,14 +15,17 @@ import {
   type ToolActivitySource,
   type ThreadId,
   type TurnItemId,
+  type OrchestrationV2RunStatus,
 } from "@t3tools/contracts";
 import { extractToolActivityPresentation } from "@t3tools/client-runtime/work-log/tool-presentation";
 import { classifyToolActivity, collectToolFilePaths } from "@t3tools/shared/toolActivity";
 import { formatReadToolLabel, formatSearchToolLabel } from "@t3tools/shared/toolActivityCopy";
+import { formatDuration } from "@t3tools/shared/orchestrationTimingCopy";
 import type { HtmlRenderReference } from "@t3tools/shared/htmlRender";
 import { turnItemDetailRevision } from "@t3tools/client-runtime/work-log/item-detail";
 import type { McpAppReference } from "@t3tools/shared/mcpApp";
 import {
+  homeWidgetIdFromToolItem,
   htmlRenderFromToolItem,
   mcpAppFromToolItem,
   sentMessageFromToolItem,
@@ -52,7 +55,7 @@ import {
   type SessionPhase,
   type TurnDiffSummary,
 } from "./types";
-import { m, type MessageResolver } from "./i18n/messages";
+import type { MessageResolver } from "./i18n/messages";
 import * as DateTime from "effect/DateTime";
 import * as Equal from "effect/Equal";
 import { shallow } from "zustand/vanilla/shallow";
@@ -124,6 +127,13 @@ export type TimelineEntry = (
       readonly createdAt: string;
       readonly runId: RunId | null;
       readonly htmlRender: HtmlRenderReference;
+    }
+  | {
+      readonly id: string;
+      readonly kind: "home-widget";
+      readonly createdAt: string;
+      readonly runId: RunId | null;
+      readonly widgetId: string;
     }
   | {
       readonly id: string;
@@ -241,7 +251,18 @@ export function derivePendingUserInputs(
 
 export type TaskListPlan = Extract<OrchestrationV2PlanArtifact, { readonly kind: "todo_list" }>;
 
+const TASK_LIST_LIVE_RUN_STATUSES = new Set<OrchestrationV2RunStatus>([
+  "preparing",
+  "queued",
+  "starting",
+  "running",
+  "waiting",
+]);
+
 // Snapshots do not load plans in run order, so the run ordinal decides which list is newest.
+// The server never closes a todo list when its run ends, so a step of an ended run that was
+// still running is shown as not started. A later turn can update a list an earlier run wrote;
+// lists from older servers do not name that run, so they count as live while any run is.
 export function findLatestTaskList(projection: ThreadStructure | null): TaskListPlan | null {
   if (projection === null) return null;
   const runOrdinals = new Map<RunId | null, number>(
@@ -257,7 +278,19 @@ export function findLatestTaskList(projection: ThreadStructure | null): TaskList
       latest = plan;
     }
   }
-  return latest === null || latest.steps.length === 0 ? null : latest;
+  if (latest === null || latest.steps.length === 0) return null;
+  const isLive = (run: { readonly status: OrchestrationV2RunStatus }) =>
+    TASK_LIST_LIVE_RUN_STATUSES.has(run.status);
+  const reporterId = latest.reportedByRunId ?? latest.runId;
+  const reporter = projection.runs.find((run) => run.id === reporterId);
+  if (reporter === undefined || isLive(reporter)) return latest;
+  if (latest.reportedByRunId === undefined && projection.runs.some(isLive)) return latest;
+  return {
+    ...latest,
+    steps: latest.steps.map((step) =>
+      step.status === "running" ? { ...step, status: "pending" } : step,
+    ),
+  };
 }
 
 const STANDALONE_V2_ITEM_TYPES = new Set<OrchestrationV2ProjectedTurnItem["item"]["type"]>([
@@ -313,7 +346,9 @@ function projectedWorkEntryStatus(
 }
 
 function projectedWorkEntryTone(item: OrchestrationV2TurnItem): WorkLogEntry["tone"] {
-  if (item.type === "error") return "info";
+  if (item.type === "error") {
+    return item.status === "failed" && item.retry !== undefined ? "error" : "info";
+  }
   if (item.type === "reasoning") return "thinking";
   switch (item.type) {
     case "command_execution":
@@ -331,9 +366,18 @@ function projectedWorkEntryTone(item: OrchestrationV2TurnItem): WorkLogEntry["to
   }
 }
 
-function providerErrorPresentation(
-  item: Extract<OrchestrationV2TurnItem, { readonly type: "error" }>,
-  resolve: MessageResolver = m,
+type ProviderErrorItem = Extract<OrchestrationV2TurnItem, { readonly type: "error" }>;
+
+export function providerRetryAt(item: OrchestrationV2TurnItem | undefined): number | null {
+  if (item?.type !== "error" || item.status !== "running") return null;
+  const delay = item.retry?.retryDelayMs;
+  return delay == null || delay <= 0 ? null : DateTime.toEpochMillis(item.updatedAt) + delay;
+}
+
+export function providerErrorPresentation(
+  item: ProviderErrorItem,
+  resolve: MessageResolver = mSource,
+  nowMs?: number,
 ): { readonly label: string; readonly detail: string } {
   if (item.retry === undefined) {
     return {
@@ -348,58 +392,67 @@ function providerErrorPresentation(
     item.retry.maxAttempts === null
       ? `${item.retry.attempt}`
       : `${item.retry.attempt}/${item.retry.maxAttempts}`;
+  if (item.status === "running") {
+    const rateLimited =
+      /^(?:429|http[_-]?429)$/iu.test(item.failure.code ?? "") ||
+      /\b(?:http\s+|status:\s*)429\b|\b429 Too Many Requests\b/iu.test(item.failure.message);
+    const retryAt = providerRetryAt(item);
+    const secondsUntilRetry =
+      retryAt === null || nowMs === undefined ? 0 : Math.ceil((retryAt - nowMs) / 1_000);
+    const duration =
+      secondsUntilRetry > 0 ? formatDuration(secondsUntilRetry * 1_000, resolve) : null;
+    const label = rateLimited
+      ? duration === null
+        ? resolve(msg`Rate limited (429): retrying (${{ progress }})`)
+        : resolve(msg`Rate limited (429): retrying in ${{ duration }} (${{ progress }})`)
+      : duration === null
+        ? resolve(msg`Retrying provider (${{ progress }})`)
+        : resolve(msg`Retrying provider in ${{ duration }} (${{ progress }})`);
+    return { label, detail: item.failure.message };
+  }
   const counts = { progress, attempt: item.retry.attempt };
   const label =
-    item.status === "running"
-      ? resolve(msg`Retrying provider (${{ progress }})`)
-      : item.status === "completed"
-        ? resolve(
-            msg`${plural(
-              { attempt: counts.attempt },
-              {
-                one: part`Provider recovered (${{ progress: counts.progress }} retries)`,
-                other: part`Provider recovered (${{ progress: counts.progress }} retries)`,
-              },
-            )}`,
-          )
-        : item.status === "failed"
-          ? item.failure.class === "usage_limit"
-            ? resolve(
-                msg`${plural(
-                  { attempt: counts.attempt },
-                  {
-                    one: part`Usage limit reached after ${{ progress: counts.progress }} retries`,
-                    other: part`Usage limit reached after ${{ progress: counts.progress }} retries`,
-                  },
-                )}`,
-              )
-            : resolve(
-                msg`${plural(
-                  { attempt: counts.attempt },
-                  {
-                    one: part`Provider error after ${{ progress: counts.progress }} retries`,
-                    other: part`Provider error after ${{ progress: counts.progress }} retries`,
-                  },
-                )}`,
-              )
-          : resolve(msg`Provider retry stopped (${{ progress }})`);
-  const retryDelay =
-    item.status === "running" && item.retry.retryDelayMs !== null && item.retry.retryDelayMs > 0
-      ? item.retry.retryDelayMs < 1_000
-        ? ` ${resolve(msg`Retrying in ${{ delay: item.retry.retryDelayMs }}ms.`)}`
-        : ` ${resolve(
-            msg`Retrying in ${{ delay: (item.retry.retryDelayMs / 1_000).toFixed(1).replace(/\.0$/u, "") }}s.`,
-          )}`
-      : "";
+    item.status === "completed"
+      ? resolve(
+          msg`${plural(
+            { attempt: counts.attempt },
+            {
+              one: part`Provider recovered (${{ progress: counts.progress }} retries)`,
+              other: part`Provider recovered (${{ progress: counts.progress }} retries)`,
+            },
+          )}`,
+        )
+      : item.status === "failed"
+        ? item.failure.class === "usage_limit"
+          ? resolve(
+              msg`${plural(
+                { attempt: counts.attempt },
+                {
+                  one: part`Usage limit reached after ${{ progress: counts.progress }} retries`,
+                  other: part`Usage limit reached after ${{ progress: counts.progress }} retries`,
+                },
+              )}`,
+            )
+          : resolve(
+              msg`${plural(
+                { attempt: counts.attempt },
+                {
+                  one: part`Provider error after ${{ progress: counts.progress }} retries`,
+                  other: part`Provider error after ${{ progress: counts.progress }} retries`,
+                },
+              )}`,
+            )
+        : resolve(msg`Provider retry stopped (${{ progress }})`);
   return {
     label,
-    detail: `${item.failure.message}${retryDelay}`,
+    detail: item.failure.message,
   };
 }
 
 function projectedWorkEntry(
   row: OrchestrationV2ProjectedTurnItem,
   resolve: MessageResolver,
+  locale?: string,
 ): WorkLogEntry {
   const { item } = row;
   const title = item.title?.trim() || null;
@@ -424,7 +477,7 @@ function projectedWorkEntry(
     case "compaction":
       return {
         ...common,
-        label: contextCompactionLabel(item, resolve),
+        label: contextCompactionLabel(item, resolve, locale),
         sourceActivityKind: "context-compaction",
         ...(item.summary ? { detail: item.summary } : {}),
       };
@@ -500,7 +553,9 @@ function projectedWorkEntry(
       return {
         ...common,
         ...presentation,
-        ...(item.failure.class === "usage_limit" && item.status !== "completed"
+        ...(item.failure.class === "usage_limit" &&
+        item.status !== "completed" &&
+        !(item.status === "failed" && item.retry !== undefined)
           ? { sourceActivityKind: "runtime.warning" }
           : item.retry === undefined
             ? { sourceActivityKind: "runtime.error" }
@@ -581,6 +636,7 @@ export interface TimelineEntriesInput {
   readonly nodes?: ReadonlyArray<OrchestrationV2ExecutionNode>;
   readonly plans?: ReadonlyArray<OrchestrationV2PlanArtifact>;
   readonly resolve?: MessageResolver;
+  readonly locale?: string;
 }
 
 export interface TimelineEntriesProjection {
@@ -676,6 +732,9 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
               }),
             }
           : {}),
+        ...(item.type === "assistant_message" && item.mediaSizes
+          ? { mediaSizes: item.mediaSizes }
+          : {}),
         runId: item.runId,
         streaming: item.type === "assistant_message" && item.streaming,
         ...(item.type === "user_message"
@@ -744,6 +803,23 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       continue;
     }
 
+    const homeWidgetId =
+      item.type === "dynamic_tool" && item.status === "completed"
+        ? homeWidgetIdFromToolItem(item)
+        : undefined;
+    if (homeWidgetId !== undefined) {
+      entries.push({
+        id: item.id,
+        kind: "home-widget",
+        createdAt,
+        historyOrdinal: item.ordinal,
+        runId: item.runId,
+        widgetId: homeWidgetId,
+        ...attemptMetadata,
+      });
+      continue;
+    }
+
     const sentMessage =
       item.type === "dynamic_tool" && item.status === "completed"
         ? sentMessageFromToolItem(item)
@@ -776,7 +852,7 @@ export function deriveTimelineEntriesFromVisibleTurnItems(
       id: item.id,
       kind: "work",
       createdAt,
-      entry: projectedWorkEntry(row, input.resolve ?? m),
+      entry: projectedWorkEntry(row, input.resolve ?? mSource, input.locale),
       ...attemptMetadata,
     });
 
@@ -855,7 +931,7 @@ export function selectMessageImageResources(
 
 export function selectHandoffImageResources(
   messages: ReadonlyArray<Pick<ChatMessage, "id" | "role" | "attachments">> | undefined,
-  handoffs: Readonly<Record<string, ReadonlyArray<string>>>,
+  handoffs: Readonly<Record<string, ReadonlyArray<string | null>>>,
 ): ReadonlyArray<AttachmentResource> {
   if (Object.keys(handoffs).length === 0) return EMPTY_IMAGE_RESOURCES;
   const attachmentIds = new Set<string>();

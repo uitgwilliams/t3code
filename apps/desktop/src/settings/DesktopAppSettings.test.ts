@@ -26,6 +26,9 @@ const DesktopSettingsPatch = Schema.Struct({
     ),
   ),
   mainWindowMaximized: Schema.optionalKey(Schema.Boolean),
+  monitorsWindowBounds: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+  monitorsWindowMaximized: Schema.optionalKey(Schema.Unknown),
+  monitorsWindowPoppedOut: Schema.optionalKey(Schema.Unknown),
   serverExposureMode: Schema.optionalKey(Schema.Literals(["local-only", "network-accessible"])),
   tailscaleServeEnabled: Schema.optionalKey(Schema.Boolean),
   tailscaleServePort: Schema.optionalKey(Schema.Number),
@@ -114,6 +117,23 @@ describe("DesktopSettings", () => {
           assert.deepEqual(yield* settings.load, before);
         }),
       ),
+  );
+
+  it.effect("restores only the selected frontend and forgets its trust when reset", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        const server = { server: "https://dev.example.ts.net", publicKey: "pinned" };
+        yield* settings.setCustomFrontend(server);
+        yield* settings.setWslBackendEnabled(true);
+        assert.deepEqual((yield* settings.load).customFrontend, server);
+        const folder = { directory: "/path/with spaces" };
+        yield* settings.setCustomFrontend(folder);
+        assert.deepEqual((yield* settings.load).customFrontend, folder);
+        yield* settings.setCustomFrontend(null);
+        assert.isNull((yield* settings.load).customFrontend);
+      }),
+    ),
   );
 
   it.effect("falls back to defaults when the settings file is malformed", () =>
@@ -224,6 +244,62 @@ describe("DesktopSettings", () => {
     ),
   );
 
+  it.effect("keeps the Monitors window's place and state apart from the main window's", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        const bounds = { x: -1200, y: 40, width: 900, height: 700 };
+
+        yield* settings.setMonitorsWindowBounds(bounds, true);
+        yield* settings.setMonitorsWindowPoppedOut(true);
+
+        assert.deepEqual(
+          yield* decodeDesktopSettingsPatch(
+            yield* fileSystem.readFileString(environment.desktopSettingsPath),
+          ),
+          {
+            monitorsWindowBounds: bounds,
+            monitorsWindowMaximized: true,
+            monitorsWindowPoppedOut: true,
+          },
+        );
+        const restored = yield* Effect.gen(function* () {
+          return yield* (yield* DesktopAppSettings.DesktopAppSettings).load;
+        }).pipe(Effect.provide(DesktopAppSettings.layer));
+        assert.deepEqual(restored.monitorsWindowBounds, bounds);
+        assert.isTrue(restored.monitorsWindowMaximized);
+        assert.isTrue(restored.monitorsWindowPoppedOut);
+        assert.isNull(restored.mainWindowBounds);
+      }),
+    ),
+  );
+
+  it.effect("ignores broken Monitors window values", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        yield* writeSettingsPatch({
+          monitorsWindowBounds: { x: 0, y: 0, width: "wide", height: 700 },
+          monitorsWindowMaximized: true,
+          monitorsWindowPoppedOut: "yes",
+          serverExposureMode: "network-accessible",
+        });
+
+        const loaded = yield* settings.load;
+        assert.isNull(loaded.monitorsWindowBounds);
+        assert.isFalse(loaded.monitorsWindowMaximized);
+        assert.isFalse(loaded.monitorsWindowPoppedOut);
+        assert.equal(loaded.serverExposureMode, "network-accessible");
+
+        // Readable numbers, but no window anyone could use.
+        yield* writeSettingsPatch({ monitorsWindowBounds: { x: 0, y: 0, width: 1, height: 1 } });
+        assert.isNull((yield* settings.load).monitorsWindowBounds);
+      }),
+    ),
+  );
+
   it.effect("migrates legacy implicit update channels to the runtime default", () =>
     withSettings(
       Effect.gen(function* () {
@@ -234,10 +310,14 @@ describe("DesktopSettings", () => {
         });
 
         assert.deepEqual(yield* settings.load, {
+          customFrontend: null,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: false,
           mainWindowBounds: null,
           mainWindowMaximized: false,
+          monitorsWindowBounds: null,
+          monitorsWindowMaximized: false,
+          monitorsWindowPoppedOut: false,
           serverExposureMode: "local-only",
           tailscaleServeEnabled: false,
           tailscaleServePort: 443,
@@ -263,10 +343,14 @@ describe("DesktopSettings", () => {
         });
 
         assert.deepEqual(yield* settings.load, {
+          customFrontend: null,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: false,
           mainWindowBounds: null,
           mainWindowMaximized: false,
+          monitorsWindowBounds: null,
+          monitorsWindowMaximized: false,
+          monitorsWindowPoppedOut: false,
           serverExposureMode: "local-only",
           tailscaleServeEnabled: false,
           tailscaleServePort: 443,
@@ -278,6 +362,25 @@ describe("DesktopSettings", () => {
         } satisfies DesktopAppSettings.DesktopSettings);
       }),
       { appVersion: "0.0.17-nightly.20260415.1" },
+    ),
+  );
+
+  it.effect("saves a chosen Nightly track on a nightly build so a stable build keeps it", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        yield* settings.setUpdateChannel("latest");
+        yield* settings.setUpdateChannel("nightly");
+
+        const persisted = yield* decodeDesktopSettingsPatch(
+          yield* fileSystem.readFileString(environment.desktopSettingsPath),
+        );
+        assert.equal(persisted.updateChannel, "nightly");
+        assert.isTrue(persisted.updateChannelConfiguredByUser);
+      }),
+      { appVersion: "0.1.16-nightly.20261211.6081" },
     ),
   );
 

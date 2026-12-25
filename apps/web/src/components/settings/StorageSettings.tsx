@@ -9,7 +9,7 @@ import { useRef, useState } from "react";
 import { useAtomValue } from "@effect/atom-react";
 import {
   isAtomCommandInterrupted,
-  squashAtomCommandFailure,
+  atomCommandFailureMessage,
 } from "@t3tools/client-runtime/state/runtime";
 import { formatBytes } from "../../lib/formatBytes";
 import { environmentAtomList, environmentIdsKey } from "../../state/environmentAtomList";
@@ -21,9 +21,9 @@ import { useDebouncedValue } from "../../state/queries";
 import { AnimatedHeight } from "../AnimatedHeight";
 import { Button } from "../ui/button";
 import { toastManager } from "../ui/toast";
-import { msg, T, useGT, useMessages, Var, plural, part } from "gt-react";
+import { getMessages, mSource, msg, T, useGT, useMessages, Var, plural, part } from "gt-react";
 import { useFormattingLocale } from "../../i18n/I18nProvider";
-import { m, type MessageResolver } from "../../i18n/messages";
+import type { MessageResolver } from "../../i18n/messages";
 
 import { Input } from "../ui/input";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -259,7 +259,11 @@ function RetentionControl({
               onPaste={() => setHeld(false)}
               onBlur={() => setEdited(false)}
               onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                if (event.nativeEvent.isComposing || event.keyCode === 229) {
+                  // Base UI's Escape dismiss skips isComposing, not a bare keyCode 229 from an IME.
+                  if (event.key === "Escape") event.stopPropagation();
+                  return;
+                }
                 if (event.key === "Enter") {
                   // Blurring lets NumberField parse the visible text and commit it once. It
                   // skips an unedited value, so an untouched draft is committed here.
@@ -300,6 +304,7 @@ function RetentionControl({
 
 const KEEP_WHEN_LABELS = {
   "any-local-files": msg("Any local files"),
+  "non-cache-files": msg("Local files outside caches"),
   "uncommitted-changes": msg("Uncommitted changes"),
   "tracked-changes": msg("Edited tracked files"),
 } as const;
@@ -307,7 +312,7 @@ const KEEP_WHEN_LABELS = {
 function lastRunSummary(
   entries: readonly { readonly label: string; readonly counts: string }[],
   machineCount: number,
-  resolve: MessageResolver = m,
+  resolve: MessageResolver = mSource,
 ) {
   const first = entries[0];
   if (!first) return "";
@@ -530,7 +535,7 @@ function CleanupSection() {
             toastManager.add({
               type: "error",
               title: gt`Could not run cleanup on ${{ label: environment.label }}`,
-              description: String(squashAtomCommandFailure(result)),
+              description: atomCommandFailureMessage(result, await getMessages()),
             });
           }
         }),
@@ -843,9 +848,11 @@ export function WorktreeCleanupSection() {
                   description={
                     settings.worktreeKeepWhen === "any-local-files"
                       ? gt`Includes ignored files, except node_modules.`
-                      : settings.worktreeKeepWhen === "tracked-changes"
-                        ? gt`Deletes untracked and ignored files, including .env.`
-                        : gt`Keeps edits and untracked files. Deletes ignored files, including .env.`
+                      : settings.worktreeKeepWhen === "non-cache-files"
+                        ? gt`Keeps edits, untracked files, and ignored files outside known caches.`
+                        : settings.worktreeKeepWhen === "tracked-changes"
+                          ? gt`Deletes untracked and ignored files, including .env.`
+                          : gt`Keeps edits and untracked files. Deletes ignored files, including .env.`
                   }
                   serverScoped={!isProjectScope}
                   control={
@@ -854,6 +861,7 @@ export function WorktreeCleanupSection() {
                       onValueChange={(next) => {
                         if (
                           next === "any-local-files" ||
+                          next === "non-cache-files" ||
                           next === "uncommitted-changes" ||
                           next === "tracked-changes"
                         )
@@ -870,6 +878,9 @@ export function WorktreeCleanupSection() {
                       <SelectPopup align="end" alignItemWithTrigger={false}>
                         <SelectItem value="any-local-files">
                           <T>Any local files</T>
+                        </SelectItem>
+                        <SelectItem value="non-cache-files">
+                          {messages(KEEP_WHEN_LABELS["non-cache-files"])}
                         </SelectItem>
                         <SelectItem value="uncommitted-changes">
                           <T>Uncommitted changes</T>

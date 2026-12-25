@@ -38,4 +38,6 @@ Leave `All clear` for focused tests of a new server module's core behavior, fail
 
 Post each finding as a brief inline comment on the new test with one concrete fix. Ask only for fewer or smaller tests, never for more coverage.
 
+On a re-run after new commits, focus on prior findings, the newly changed lines, code they affect, and regressions, plus a final safety sweep; do not re-litigate settled lines. Any new blocking finding on a re-run must state its impact, evidence, whether it existed on the prior commit or was introduced by the new change, and why it blocks this PR. Do not report pre-existing issues on unchanged lines; keep the finding criteria, changed-lines scope, and exact `All clear` output defined here.
+
 When there are no findings, make the entire final response exactly `All clear` on one line with nothing else.

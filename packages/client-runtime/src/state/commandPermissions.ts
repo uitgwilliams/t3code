@@ -1,5 +1,9 @@
 import {
   clientRpcRequiredScopes,
+  isRoleRoutingMutation,
+  AuthProvidersManageScope,
+  authScopeRequiredResponse,
+  EnvironmentAuthorizationError,
   sessionGrantsScope,
   type EnvironmentId,
   type AuthSessionState,
@@ -18,6 +22,7 @@ function makeCommandPermissions<R, E>(
 ) {
   const sessions = createEnvironmentSessionAtoms(runtime);
   const requiredScopes = (input?: unknown) => clientRpcRequiredScopes(method, input);
+  const requiresDirectOwner = isRoleRoutingMutation(method);
   const atomsByEnvironment = Atom.family((environmentId: EnvironmentId | null) =>
     Atom.family((scopeKey: string) =>
       Atom.make((get) => {
@@ -29,6 +34,7 @@ function makeCommandPermissions<R, E>(
         return (
           result._tag !== "Failure" &&
           session !== null &&
+          (!requiresDirectOwner || session.roleRoutingWrite === true) &&
           scopes.every((scope) => sessionGrantsScope(session, scope))
         );
       }),
@@ -58,6 +64,15 @@ function makeCommandPermissions<R, E>(
             (scope) => Option.isNone(session) || !sessionGrantsScope(session.value, scope),
           );
           if (missing !== undefined) return yield* scopeRequiredError(missing);
+          if (
+            requiresDirectOwner &&
+            (Option.isNone(session) || session.value.roleRoutingWrite !== true)
+          ) {
+            return yield* new EnvironmentAuthorizationError({
+              message: "Roles changes require a verified owner session on a direct connection.",
+              ...authScopeRequiredResponse(AuthProvidersManageScope),
+            });
+          }
         }),
       );
     });

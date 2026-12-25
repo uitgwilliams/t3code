@@ -1,4 +1,11 @@
-import { ArrowLeftIcon, ArrowRightIcon, ChartNoAxesColumnIcon, SettingsIcon } from "lucide-react";
+import {
+  ActivityIcon,
+  ClipboardListIcon,
+  ArrowLeftIcon,
+  ArrowRightIcon,
+  ChartNoAxesColumnIcon,
+  SettingsIcon,
+} from "lucide-react";
 import type { ReactNode } from "react";
 import { T, useGT } from "gt-react";
 import { memo } from "react";
@@ -12,6 +19,7 @@ import {
   useCanNavigateHistory,
   type HistoryDirection,
 } from "../../navigationHistory";
+import { hasMcpFailuresAtom } from "../../state/presentation";
 import { primaryServerKeybindingsAtom } from "../../state/server";
 import { cn } from "../../lib/utils";
 import { T3Wordmark } from "../T3Wordmark";
@@ -31,6 +39,11 @@ import {
   SidebarTrigger,
   useSidebarMobile,
 } from "../ui/sidebar";
+import { useEnvironments } from "../../state/environments";
+import { useMonitorsAccess } from "../monitors/monitors.logic";
+import { revealMonitorsPopout } from "../../monitorsPopoutStore";
+import { useMonitorsUiStore } from "../../monitorsUiStore";
+import { offersOperations } from "../operations/overview.logic";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
 import { SidebarUsageCounters } from "./SidebarUsageCounters";
 import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
@@ -57,7 +70,7 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
       ? resolveEnvironmentIdentificationPillLabel(stageLabel)
       : null;
 
-  return (
+  const header = (
     <div
       className={cn(
         "relative flex h-[var(--workspace-topbar-height)] shrink-0 flex-row items-center gap-2 pr-3",
@@ -92,7 +105,45 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
       </div>
     </div>
   );
+  return (
+    <>
+      {header}
+      <SidebarMonitorsLink />
+    </>
+  );
 });
+
+function SidebarMonitorsLink() {
+  const { environmentId } = useMonitorsAccess();
+  const { setOpenMobile } = useSidebarMobile();
+  const selected = useLocation({ select: ({ pathname }) => /^\/monitors\/?$/.test(pathname) });
+  if (!environmentId) return null;
+  return (
+    <SidebarMenu className="mx-2 w-auto!">
+      <SidebarMenuItem>
+        <SidebarMenuButton
+          isActive={selected}
+          render={
+            <Link
+              to="/monitors"
+              search={() => ({ tab: useMonitorsUiStore.getState().tab })}
+              state={{ monitorsReturn: true }}
+            />
+          }
+          onClick={(event) => {
+            if (revealMonitorsPopout() || selected) event.preventDefault();
+            setOpenMobile(false);
+          }}
+        >
+          <ActivityIcon />
+          <span>
+            <T>Monitors</T>
+          </span>
+        </SidebarMenuButton>
+      </SidebarMenuItem>
+    </SidebarMenu>
+  );
+}
 
 export function SidebarBrandWidthProbe({
   isElectron,
@@ -231,6 +282,8 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   const isOnUtilityPage = useLocation({
     select: (location) => isSidebarUtilityPage(location.pathname),
   });
+  const hasOperations = useEnvironments().environments.some(offersOperations);
+  const hasMcpFailures = useAtomValue(hasMcpFailuresAtom);
   const closeMobileSidebar = () => {
     if (isMobile) {
       setOpenMobile(false);
@@ -254,7 +307,8 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   };
 
   return (
-    <SidebarMenu className="flex-row items-center">
+    // Keep room for undo and updates at the minimum sidebar width.
+    <SidebarMenu className="flex-row items-center @max-[14.5rem]:has-[[data-host-pressure]]:[&_[data-size=icon]]:max-w-6">
       {isOnUtilityPage ? (
         <SidebarMenuItem className="min-w-0 flex-1">
           <SidebarMenuButton onClick={handleBackClick}>
@@ -269,7 +323,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
           onClick={() => handleUsageClick(true)}
           fallback={
             <SidebarUtilityItem
-              className="mr-auto"
+              className="me-auto"
               icon={<ChartNoAxesColumnIcon />}
               label={gt`Usage`}
               onClick={() => handleUsageClick(false)}
@@ -277,11 +331,33 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
           }
         />
       )}
+      {!isOnUtilityPage && hasOperations && (
+        <SidebarUtilityItem
+          className="[inset-inline-start:var(--sidebar-update-unused-width,0px)]"
+          icon={<ClipboardListIcon />}
+          label={gt`Operations`}
+          onClick={() => {
+            closeMobileSidebar();
+            void navigate({ to: "/operations" });
+          }}
+        />
+      )}
       <SidebarThreadUndoNotice />
       <SidebarUpdatePill />
+      <SidebarHostPressureWarning />
       {isOnUtilityPage ? null : (
         <SidebarUtilityItem
-          icon={<SettingsIcon />}
+          icon={
+            <>
+              <SettingsIcon />
+              {hasMcpFailures ? (
+                <span
+                  aria-hidden
+                  className="absolute right-1 top-1 size-2 rounded-full bg-warning ring-2 ring-sidebar"
+                />
+              ) : null}
+            </>
+          }
           label={gt`Settings`}
           onClick={handleSettingsClick}
         />
@@ -290,16 +366,21 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   );
 });
 
-export const SidebarChromeFooter = memo(function SidebarChromeFooter() {
+export const SidebarChromeFooter = memo(function SidebarChromeFooter({
+  isElectron,
+}: {
+  isElectron: boolean;
+}) {
   return (
-    <SidebarFooter>
+    <SidebarFooter className="@container">
       {/* Half the footer's gap: the icon buttons below already have space above their icons. */}
       <div className="-mb-1 flex flex-col gap-2 empty:hidden">
-        <SidebarHostPressureWarning />
         <SidebarProviderUpdatePill />
         <SidebarUpdateArchitectureWarning />
       </div>
-      <SidebarUtilityMenu />
+      <div className={cn(isElectron && "drag-region")}>
+        <SidebarUtilityMenu />
+      </div>
     </SidebarFooter>
   );
 });

@@ -86,4 +86,6 @@ Review changed TypeScript for the conventions below. They apply when a pull requ
 
 Report only violations introduced by changed lines. Post each as a precise inline comment on the smallest relevant range and state the expected fix. A clear convention violation may fail the check; optional style preferences and untouched legacy code may not.
 
+On a re-run after new commits, focus on prior findings, the newly changed lines, code they affect, and regressions, plus a final safety sweep; do not re-litigate settled lines. Any new blocking finding on a re-run must state its impact, evidence, whether it existed on the prior commit or was introduced by the new change, and why it blocks this PR. Do not report pre-existing issues on unchanged lines; keep the finding criteria, changed-lines scope, and exact `All clear` output defined here.
+
 When there are no findings, make the entire final response exactly `All clear` on one line with nothing else.

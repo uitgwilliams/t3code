@@ -12,11 +12,11 @@ import * as Struct from "effect/Struct";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
-import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import * as ThreadHandoff from "../../../peer/handoff/ThreadHandoff.ts";
 import { readCaller } from "../../threadAccess.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
+import * as ToolFailures from "../../ToolFailures.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
 import { wantsFullListResponse } from "../../responseDetail.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
@@ -35,12 +35,15 @@ function compactTask(
     ...(result.next === undefined ? {} : { next: result.next }),
     ...(result.workState === "result_available" ? {} : { workState: result.workState }),
     ...(result.hasPendingChildRuns ? { hasPendingChildRuns: true } : {}),
+    ...(result.runs === undefined ? {} : { runs: result.runs }),
     ...(result.hasPendingQuestion ? { hasPendingQuestion: true } : {}),
     ...(result.pendingApproval === null ? {} : { pendingApproval: result.pendingApproval }),
     ...(result.waitTimedOut ? { waitTimedOut: true } : {}),
     ...(result.executedModel != null && result.executedModel !== result.model
       ? { executedModel: result.executedModel }
       : {}),
+    ...(result.turnTokenUsage === undefined ? {} : { turnTokenUsage: result.turnTokenUsage }),
+    ...(result.usageLimits === undefined ? {} : { usageLimits: result.usageLimits }),
     ...(summaryAlreadyRead
       ? { summaryAlreadyRead }
       : result.summary !== null
@@ -79,6 +82,22 @@ const threadListResponse = (
           },
     ),
   );
+
+// A linked machine with Thread groups on answers with groups; this machine's setting still decides.
+const groupsHidden = Effect.map(
+  McpInvocationContext.McpInvocationContext,
+  (scope) => scope.threadGroups !== true,
+);
+const withoutGroup = <T extends object>(thread: T): T => {
+  if (!("group" in thread)) return thread;
+  const { group: _, ...rest } = thread;
+  return rest as T;
+};
+
+const UNMATCHED_WAIT_CODES = {
+  finished: "task_not_found_finished",
+  never_listed: "task_not_found_never_listed",
+} as const;
 
 const handlers = {
   orchestrator_capabilities: McpToolAccess.reads((input) =>
@@ -141,20 +160,26 @@ const handlers = {
           threadId: caller.thread.threadId,
           taskIds: input.taskIds,
           awaited: input.waiting ?? true,
+          needsUserAction: input.needsUserAction === true,
         })
         .pipe(
-          Effect.mapError(
-            (cause) =>
-              new OrchestratorMcpFailure({
-                code:
-                  cause.reason === "unmatched"
-                    ? "task_not_found"
-                    : cause.reason === "unsupported"
-                      ? "invalid_request"
-                      : "orchestration_error",
-                message: cause.message,
-              }),
-          ),
+          Effect.mapError((cause) => {
+            const failure = new OrchestratorMcpFailure({
+              code:
+                cause.reason === "unmatched"
+                  ? "task_not_found"
+                  : cause.reason === "unsupported" || cause.reason === "user_action_unsupported"
+                    ? "invalid_request"
+                    : "orchestration_error",
+              message: cause.message,
+            });
+            // The agent reads one failure; analytics also learns whether the id was ever a task.
+            return cause.unmatchedKind === undefined
+              ? failure
+              : Object.defineProperty(failure, ToolFailures.FailureCode, {
+                  value: UNMATCHED_WAIT_CODES[cause.unmatchedKind],
+                });
+          }),
         );
     }),
   ),
@@ -187,6 +212,7 @@ const handlers = {
         freshSession,
         bindToCurrentThread,
         modelRoute,
+        sendMode,
       }) =>
         Effect.gen(function* () {
           if (scheduledTaskId === undefined) return yield* Effect.die("unreachable");
@@ -201,6 +227,7 @@ const handlers = {
             freshSession,
             bindToCurrentThread,
             modelRoute,
+            sendMode,
           });
         }),
     ),
@@ -242,19 +269,46 @@ const handlers = {
         return yield* threadListResponse(input.detail, page);
       }),
     ),
-    (input, _environmentId, page) => threadListResponse(input.detail, page),
+    (input, _environmentId, listed) =>
+      Effect.flatMap(groupsHidden, (hidden) =>
+        threadListResponse(
+          input.detail,
+          hidden ? { ...listed, threads: listed.threads.map(withoutGroup) } : listed,
+        ),
+      ),
   ),
-  t3_thread_read: McpToolAccess.readsHistory((input) =>
-    Effect.gen(function* () {
-      const scope = yield* McpInvocationContext.McpInvocationContext;
-      const service = yield* OrchestratorMcpService.OrchestratorMcpService;
-      return yield* service.readThread(
-        scope,
-        input.detail === "full"
-          ? input
-          : { ...input, limit: input.limit ?? 5, runLimit: input.runLimit ?? 1 },
+  t3_thread_read: McpToolAccess.afterForwarding(
+    McpToolAccess.readsHistory((input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        if (input.messageId !== undefined) {
+          return yield* service.readThreadReceipt(scope, {
+            threadId: input.threadId,
+            messageId: input.messageId,
+          });
+        }
+        return yield* service.readThread(
+          scope,
+          input.detail === "full"
+            ? input
+            : { ...input, limit: input.limit ?? 5, runLimit: input.runLimit ?? 1 },
+        );
+      }),
+    ),
+    (input, _environmentId, read) => {
+      if (input.messageId !== undefined && !("receipt" in read)) {
+        return Effect.fail(
+          new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "The linked environment did not return a send receipt result.",
+          }),
+        );
+      }
+      return Effect.map(groupsHidden, (hidden) =>
+        hidden && "thread" in read ? { ...read, thread: withoutGroup(read.thread) } : read,
       );
-    }),
+    },
   ),
   t3_thread_update: McpToolAccess.writesThreads(
     (input) => [input.threadId],
@@ -279,8 +333,8 @@ const handlers = {
     (input, environmentId, sent) =>
       Effect.gen(function* () {
         const scope = yield* McpInvocationContext.McpInvocationContext;
-        const remote = yield* RemoteDelegation.RemoteDelegation;
-        return yield* remote.followUp(scope, environmentId, input, sent);
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.recordForwardedSend(scope, environmentId, input, sent);
       }),
   ),
   t3_thread_wait: McpToolAccess.reads((input) =>
@@ -364,6 +418,15 @@ const handlers = {
         const scope = yield* McpInvocationContext.McpInvocationContext;
         const service = yield* OrchestratorMcpService.OrchestratorMcpService;
         return yield* service.interruptThread(scope, input);
+      }),
+  ),
+  t3_thread_force_stop: McpToolAccess.writesThreads(
+    (input) => [input.threadId],
+    (input) =>
+      Effect.gen(function* () {
+        const scope = yield* McpInvocationContext.McpInvocationContext;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        return yield* service.forceStopThread(scope, input);
       }),
   ),
 } satisfies McpToolAccess.Handlers<typeof OrchestratorToolkit.tools>;

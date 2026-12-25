@@ -27,11 +27,21 @@ import {
 import { desktopUpdateChannelOf } from "@t3tools/shared/cliRelease";
 import { isValidDistroName } from "../wsl/wslPathParsing.ts";
 
+const CustomFrontend = Schema.Union([
+  Schema.Struct({ directory: Schema.NonEmptyString }),
+  Schema.Struct({ server: Schema.NonEmptyString, publicKey: Schema.NonEmptyString }),
+]);
+export type CustomFrontend = typeof CustomFrontend.Type;
+
 export interface DesktopSettings {
+  readonly customFrontend: CustomFrontend | null;
   readonly localEnvironmentEnabled: boolean;
   readonly linuxPasswordStore: LinuxPasswordStorePreference;
   readonly mainWindowBounds: DesktopWindowBounds | null;
   readonly mainWindowMaximized: boolean;
+  readonly monitorsWindowBounds: DesktopWindowBounds | null;
+  readonly monitorsWindowMaximized: boolean;
+  readonly monitorsWindowPoppedOut: boolean;
   readonly serverExposureMode: DesktopServerExposureMode;
   readonly tailscaleServeEnabled: boolean;
   readonly tailscaleServePort: number;
@@ -69,10 +79,14 @@ export const DEFAULT_MAIN_WINDOW_SIZE = {
 } as const;
 
 export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
+  customFrontend: null,
   localEnvironmentEnabled: true,
   linuxPasswordStore: DEFAULT_LINUX_PASSWORD_STORE,
   mainWindowBounds: null,
   mainWindowMaximized: false,
+  monitorsWindowBounds: null,
+  monitorsWindowMaximized: false,
+  monitorsWindowPoppedOut: false,
   serverExposureMode: "local-only",
   tailscaleServeEnabled: false,
   tailscaleServePort: DEFAULT_TAILSCALE_SERVE_PORT,
@@ -96,10 +110,14 @@ const optionalReadableKey = <S extends Schema.Top>(schema: S) =>
   Schema.optionalKey(schema.pipe(Schema.catchDecoding(() => Effect.succeedNone)));
 
 const DesktopSettingsDocument = Schema.Struct({
+  customFrontend: optionalReadableKey(CustomFrontend),
   localEnvironmentEnabled: optionalReadableKey(Schema.Boolean),
   linuxPasswordStore: optionalReadableKey(Schema.Unknown),
   mainWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
   mainWindowMaximized: optionalReadableKey(Schema.Boolean),
+  monitorsWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
+  monitorsWindowMaximized: optionalReadableKey(Schema.Boolean),
+  monitorsWindowPoppedOut: optionalReadableKey(Schema.Boolean),
   serverExposureMode: optionalReadableKey(DesktopServerExposureModeSchema),
   tailscaleServeEnabled: optionalReadableKey(Schema.Boolean),
   tailscaleServePort: optionalReadableKey(Schema.Number),
@@ -153,12 +171,22 @@ export class DesktopAppSettings extends Context.Service<
   {
     readonly load: Effect.Effect<DesktopSettings>;
     readonly get: Effect.Effect<DesktopSettings>;
+    readonly setCustomFrontend: (
+      frontend: CustomFrontend | null,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly setLocalEnvironmentEnabled: (
       enabled: boolean,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly setMainWindowBounds: (
       bounds: DesktopWindowBounds,
       isMaximized: boolean,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setMonitorsWindowBounds: (
+      bounds: DesktopWindowBounds,
+      isMaximized: boolean,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setMonitorsWindowPoppedOut: (
+      poppedOut: boolean,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly setServerExposureMode: (
       mode: DesktopServerExposureMode,
@@ -213,6 +241,7 @@ function normalizeDesktopSettingsDocument(
   defaultSettings: DesktopSettings,
 ): DesktopSettings {
   const mainWindowBounds = normalizeMainWindowBounds(parsed.mainWindowBounds);
+  const monitorsWindowBounds = normalizeMainWindowBounds(parsed.monitorsWindowBounds);
   const parsedUpdateChannel = Option.fromNullishOr(parsed.updateChannel);
   const isLegacySettings = parsed.updateChannelConfiguredByUser === undefined;
   const updateChannelConfiguredByUser =
@@ -224,11 +253,16 @@ function normalizeDesktopSettingsDocument(
     (parsed.wslBackendEnabled === undefined && parsed.wslMode === "wsl");
 
   return {
+    customFrontend: parsed.customFrontend ?? null,
     localEnvironmentEnabled:
       parsed.localEnvironmentEnabled ?? defaultSettings.localEnvironmentEnabled,
     linuxPasswordStore: normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore),
     mainWindowBounds,
     mainWindowMaximized: mainWindowBounds !== null && parsed.mainWindowMaximized === true,
+    monitorsWindowBounds,
+    monitorsWindowMaximized:
+      monitorsWindowBounds !== null && parsed.monitorsWindowMaximized === true,
+    monitorsWindowPoppedOut: parsed.monitorsWindowPoppedOut === true,
     serverExposureMode:
       parsed.serverExposureMode === "network-accessible" ? "network-accessible" : "local-only",
     tailscaleServeEnabled: parsed.tailscaleServeEnabled === true,
@@ -249,6 +283,7 @@ function toDesktopSettingsDocument(
 ): DesktopSettingsDocument {
   const document: Mutable<DesktopSettingsDocument> = {};
 
+  if (settings.customFrontend) document.customFrontend = settings.customFrontend;
   if (settings.localEnvironmentEnabled !== defaults.localEnvironmentEnabled) {
     document.localEnvironmentEnabled = settings.localEnvironmentEnabled;
   }
@@ -262,6 +297,15 @@ function toDesktopSettingsDocument(
   if (settings.mainWindowMaximized) {
     document.mainWindowMaximized = true;
   }
+  if (settings.monitorsWindowBounds !== null) {
+    document.monitorsWindowBounds = settings.monitorsWindowBounds;
+  }
+  if (settings.monitorsWindowMaximized) {
+    document.monitorsWindowMaximized = true;
+  }
+  if (settings.monitorsWindowPoppedOut) {
+    document.monitorsWindowPoppedOut = true;
+  }
   if (settings.serverExposureMode !== defaults.serverExposureMode) {
     document.serverExposureMode = settings.serverExposureMode;
   }
@@ -271,7 +315,9 @@ function toDesktopSettingsDocument(
   if (settings.tailscaleServePort !== defaults.tailscaleServePort) {
     document.tailscaleServePort = settings.tailscaleServePort;
   }
-  if (settings.updateChannel !== defaults.updateChannel) {
+  // A chosen channel is kept even when it matches this build's default: a build on
+  // the other channel reads the same file and would otherwise fall back to its own.
+  if (settings.updateChannelConfiguredByUser || settings.updateChannel !== defaults.updateChannel) {
     document.updateChannel = settings.updateChannel;
   }
   if (settings.updateChannelConfiguredByUser !== defaults.updateChannelConfiguredByUser) {
@@ -316,6 +362,27 @@ function setMainWindowBounds(
         mainWindowBounds: bounds,
         mainWindowMaximized: isMaximized,
       };
+}
+
+function setMonitorsWindowBounds(
+  settings: DesktopSettings,
+  bounds: DesktopWindowBounds,
+  isMaximized: boolean,
+): DesktopSettings {
+  return settings.monitorsWindowBounds !== null &&
+    desktopWindowBoundsEquivalence(settings.monitorsWindowBounds, bounds) &&
+    settings.monitorsWindowMaximized === isMaximized
+    ? settings
+    : { ...settings, monitorsWindowBounds: bounds, monitorsWindowMaximized: isMaximized };
+}
+
+function setMonitorsWindowPoppedOut(
+  settings: DesktopSettings,
+  poppedOut: boolean,
+): DesktopSettings {
+  return settings.monitorsWindowPoppedOut === poppedOut
+    ? settings
+    : { ...settings, monitorsWindowPoppedOut: poppedOut };
 }
 
 function setTailscaleServe(
@@ -560,6 +627,16 @@ export const make = Effect.gen(function* () {
         return yield* persist((settings) => setMainWindowBounds(settings, bounds, isMaximized));
       },
     ),
+    setMonitorsWindowBounds: Effect.fn("desktop.settings.setMonitorsWindowBounds")(
+      function* (bounds, isMaximized) {
+        return yield* persist((settings) => setMonitorsWindowBounds(settings, bounds, isMaximized));
+      },
+    ),
+    setMonitorsWindowPoppedOut: Effect.fn("desktop.settings.setMonitorsWindowPoppedOut")(
+      function* (poppedOut) {
+        return yield* persist((settings) => setMonitorsWindowPoppedOut(settings, poppedOut));
+      },
+    ),
     setServerExposureMode: Effect.fn("desktop.settings.setServerExposureMode")(function* (mode) {
       yield* Effect.annotateCurrentSpan({ mode });
 
@@ -590,6 +667,9 @@ export const make = Effect.gen(function* () {
 
       return yield* persist((settings) => setWslOnly(settings, enabled));
     }),
+    setCustomFrontend: Effect.fn("desktop.settings.setCustomFrontend")((customFrontend) =>
+      persist((settings) => ({ ...settings, customFrontend })),
+    ),
     setLocalEnvironmentEnabled: Effect.fn("desktop.settings.setLocalEnvironmentEnabled")(
       function* (enabled) {
         yield* Effect.annotateCurrentSpan({ enabled });
@@ -638,6 +718,16 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
             return update((settings) => setServerExposureMode(settings, mode));
           },
         ),
+        setMonitorsWindowBounds: Effect.fn("DesktopAppSettings.setMonitorsWindowBounds")(
+          function (bounds, isMaximized) {
+            return update((settings) => setMonitorsWindowBounds(settings, bounds, isMaximized));
+          },
+        ),
+        setMonitorsWindowPoppedOut: Effect.fn("DesktopAppSettings.setMonitorsWindowPoppedOut")(
+          function (poppedOut) {
+            return update((settings) => setMonitorsWindowPoppedOut(settings, poppedOut));
+          },
+        ),
         setTailscaleServe: Effect.fn("DesktopAppSettings.setTailscaleServe")(function (input) {
           return update((settings) => setTailscaleServe(settings, input));
         }),
@@ -655,6 +745,9 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
         setWslOnly: Effect.fn("DesktopAppSettings.setWslOnly")(function (enabled) {
           return update((settings) => setWslOnly(settings, enabled));
         }),
+        setCustomFrontend: Effect.fn("DesktopAppSettings.setCustomFrontend")((customFrontend) =>
+          update((settings) => ({ ...settings, customFrontend })),
+        ),
         setLocalEnvironmentEnabled: Effect.fn("DesktopAppSettings.setLocalEnvironmentEnabled")(
           function (enabled) {
             return update((settings) => setLocalEnvironmentEnabled(settings, enabled));

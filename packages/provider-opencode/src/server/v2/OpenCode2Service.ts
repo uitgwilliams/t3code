@@ -8,6 +8,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import { OPENCODE_TRIAL_GO_API_KEY, withoutTrialGoCredential } from "../OpenCodeTrialConfig.ts";
 import { probeOpenCodeBinary } from "../versionProbe.ts";
 
 const decodeServiceConfig = Schema.decodeUnknownOption(
@@ -95,7 +96,9 @@ export const replaceOutdatedService = Effect.fn("OpenCode2Service.replaceOutdate
     // The CLI passes configured variables but never lets them move the registration file.
     const { XDG_STATE_HOME: _state, ...configured } = Option.getOrUndefined(config)?.env ?? {};
     const env: Record<string, string> = {};
-    for (const [name, value] of Object.entries({ ...input.environment, ...configured })) {
+    for (const [name, value] of Object.entries(
+      withoutTrialGoCredential({ ...input.environment, ...configured }),
+    )) {
       if (value !== undefined) env[name] = value;
     }
 
@@ -109,7 +112,11 @@ export const replaceOutdatedService = Effect.fn("OpenCode2Service.replaceOutdate
           file,
           command: [command.command, ...command.args],
           // T3 Desktop's backend sets this; undefined overrides the inherited value at spawn.
-          env: { ...env, ELECTRON_RUN_AS_NODE: undefined } as unknown as Record<string, string>,
+          env: {
+            ...env,
+            ELECTRON_RUN_AS_NODE: undefined,
+            [OPENCODE_TRIAL_GO_API_KEY]: undefined,
+          } as unknown as Record<string, string>,
         }),
       ),
       Effect.uninterruptible,

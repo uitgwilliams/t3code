@@ -41,6 +41,10 @@ export const AuthClientSessionOrigin = Schema.Literals([
 export const AuthClientSessionProvenance = Schema.Struct({
   authKind: AuthClientSessionOrigin,
   agentOriginated: Schema.NullOr(Schema.Boolean),
+  rootAuthKind: Schema.optionalKey(AuthClientSessionOrigin),
+  ownerAncestryVerified: Schema.optionalKey(Schema.Boolean),
+  // The linking machine did not call its client an agent. Only answering reads it.
+  linkedClientNotKnownAgent: Schema.optionalKey(Schema.Boolean),
   pairedBy: Schema.optionalKey(
     Schema.Struct({ sessionId: AuthSessionId, authKind: AuthClientSessionOrigin }),
   ),
@@ -216,6 +220,24 @@ export const AuthBrowserSessionRequest = Schema.Struct({
   credential: TrimmedNonEmptyString,
 });
 export type AuthBrowserSessionRequest = typeof AuthBrowserSessionRequest.Type;
+
+export const TailscaleOwnerIdentityEntry = Schema.Struct({
+  nodeId: TrimmedNonEmptyString,
+  userLogin: TrimmedNonEmptyString,
+  label: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type TailscaleOwnerIdentityEntry = typeof TailscaleOwnerIdentityEntry.Type;
+
+export const TailscaleOwnerIdentityAllowlist = Schema.Struct({
+  version: Schema.Literal(1),
+  owners: Schema.Array(TailscaleOwnerIdentityEntry),
+});
+export type TailscaleOwnerIdentityAllowlist = typeof TailscaleOwnerIdentityAllowlist.Type;
+
+export const AuthTailscaleOwnerSessionRequest = Schema.Struct({
+  label: Schema.optionalKey(TrimmedNonEmptyString),
+});
+export type AuthTailscaleOwnerSessionRequest = typeof AuthTailscaleOwnerSessionRequest.Type;
 
 export const AuthBrowserSessionResult = Schema.Struct({
   authenticated: Schema.Literal(true),
@@ -540,6 +562,11 @@ export const AuthCreatePairingCredentialInput = Schema.Union([
     ...pairingCredentialFields,
     access: Schema.optionalKey(AuthMcpClientAccess),
     purpose: Schema.optionalKey(Schema.Undefined),
+    /**
+     * Only a proof from the requesting session's own DPoP key can redeem the code, so a code
+     * read off a plain-HTTP network is useless to anyone else. Hosts advertise `sessionKeyPairing`.
+     */
+    bindToSessionKey: Schema.optionalKey(Schema.Literal(true)),
   }),
   Schema.Struct({
     ...pairingCredentialFields,
@@ -555,6 +582,7 @@ export const AuthSessionState = Schema.Struct({
   scopes: Schema.optionalKey(AuthEnvironmentScopes),
   permissions: authScopeResponseFields.permissions,
   sessionMethod: Schema.optionalKey(ServerAuthSessionMethod),
+  roleRoutingWrite: Schema.optionalKey(Schema.Literal(true)),
   /** This client's own session, so it can tell what it did from what another client did. */
   sessionId: Schema.optionalKey(AuthSessionId),
   expiresAt: Schema.optionalKey(Schema.DateTimeUtc),
