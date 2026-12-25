@@ -465,7 +465,7 @@ import {
   ResourceTelemetryRetryResult,
   ResourceTelemetrySnapshot,
 } from "./resourceTelemetry.ts";
-import { MonitorsFeedEvent } from "./monitors.ts";
+import { MonitorAlertInput, MonitorAlertsState, MonitorsFeedEvent } from "./monitors.ts";
 import {
   UsageLimitSourceError,
   ProviderConsumeResetCreditInput,
@@ -877,6 +877,9 @@ export const WS_METHODS = {
   subscribeAuthAccess: "subscribeAuthAccess",
   subscribeResourceTelemetry: "subscribeResourceTelemetry",
   subscribeMonitors: "monitors.subscribe",
+  subscribeMonitorAlerts: "monitors.subscribeAlerts",
+  monitorsSnoozeAlert: "monitors.snoozeAlert",
+  monitorsUnsnoozeAlert: "monitors.unsnoozeAlert",
 } as const;
 
 const WsServerUpsertKeybindingRpc = Rpc.make(WS_METHODS.serverUpsertKeybinding, {
@@ -2965,6 +2968,25 @@ const WsSubscribeMonitorsRpc = Rpc.make(WS_METHODS.subscribeMonitors, {
   stream: true,
 });
 
+const WsSubscribeMonitorAlertsRpc = Rpc.make(WS_METHODS.subscribeMonitorAlerts, {
+  payload: Schema.Record(Schema.String, Schema.Never),
+  success: MonitorAlertsState,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
+const WsMonitorsSnoozeAlertRpc = Rpc.make(WS_METHODS.monitorsSnoozeAlert, {
+  payload: MonitorAlertInput,
+  success: MonitorAlertsState,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsMonitorsUnsnoozeAlertRpc = Rpc.make(WS_METHODS.monitorsUnsnoozeAlert, {
+  payload: MonitorAlertInput,
+  success: MonitorAlertsState,
+  error: EnvironmentAuthorizationError,
+});
+
 export class RpcScopeAuthorization extends RpcMiddleware.Service<RpcScopeAuthorization>()(
   "t3/contracts/RpcScopeAuthorization",
   { error: EnvironmentAuthorizationError },
@@ -3244,6 +3266,9 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribeAuthAccessRpc,
   WsSubscribeResourceTelemetryRpc,
   WsSubscribeMonitorsRpc,
+  WsSubscribeMonitorAlertsRpc,
+  WsMonitorsSnoozeAlertRpc,
+  WsMonitorsUnsnoozeAlertRpc,
   WsOrchestrationV2DispatchCommandRpc,
   WsSwitchGenerationReadRpc,
   WsSwitchGenerationAdvanceRpc,

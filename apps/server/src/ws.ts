@@ -3962,6 +3962,9 @@ export const layerWsRpc = (
         const monitors = yield* MonitorsService.MonitorsService;
         const handlers = RemainingWsRpcGroup.of({
           [WS_METHODS.subscribeMonitors]: monitors.subscribe,
+          [WS_METHODS.subscribeMonitorAlerts]: monitors.subscribeAlerts,
+          [WS_METHODS.monitorsSnoozeAlert]: ({ id }) => monitors.snoozeAlert(id),
+          [WS_METHODS.monitorsUnsnoozeAlert]: ({ id }) => monitors.unsnoozeAlert(id),
           [WS_METHODS.issuesList]: (input) => issues.list(input),
           [WS_METHODS.issuesSummaries]: (input) => issues.summaries(input),
           [WS_METHODS.issuesDetail]: (input) => issues.detail(input),

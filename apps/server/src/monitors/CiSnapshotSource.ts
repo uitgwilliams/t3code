@@ -163,7 +163,11 @@ const nextCheckDelayMs = (
 
 export class CiSnapshotSource extends Context.Service<
   CiSnapshotSource,
-  { readonly subscribe: () => Stream.Stream<MonitorsCiState> }
+  {
+    readonly subscribe: () => Stream.Stream<MonitorsCiState>;
+    /** The state an open view already has, or else one read of the file. Starts no watcher. */
+    readonly current: () => Effect.Effect<MonitorsCiState>;
+  }
 >()("t3/monitors/CiSnapshotSource") {}
 
 const make = Effect.gen(function* () {
@@ -176,7 +180,11 @@ const make = Effect.gen(function* () {
     if (rawPath.length > 0) {
       yield* Effect.logWarning("Monitors CI snapshot path must be absolute; ignoring.");
     }
-    return CiSnapshotSource.of({ subscribe: () => Stream.succeed(emptyState("unconfigured")) });
+    const unconfigured = emptyState("unconfigured");
+    return CiSnapshotSource.of({
+      subscribe: () => Stream.succeed(unconfigured),
+      current: Effect.fn("CiSnapshotSource.current")(() => Effect.succeed(unconfigured)),
+    });
   }
   const parentDir = NodePath.dirname(rawPath);
   const fileName = NodePath.basename(rawPath);
@@ -428,7 +436,29 @@ const make = Effect.gen(function* () {
     return sub.latest === null ? updates : Stream.concat(Stream.succeed(sub.latest), updates);
   }, Stream.unwrap);
 
-  return CiSnapshotSource.of({ subscribe });
+  // A read that hangs is shared with later calls, so they cannot pile up on a stuck disk.
+  let singleRead: Promise<CiFileReadResult> | null = null;
+  const current = Effect.fn("CiSnapshotSource.current")(function* () {
+    if (published !== null) return published;
+    singleRead ??= Promise.resolve()
+      .then(() => readFile(rawPath))
+      .catch(() => ({ kind: "read_error" }) as const)
+      .finally(() => {
+        singleRead = null;
+      });
+    const read = singleRead;
+    const result = yield* Effect.promise(() => read).pipe(
+      Effect.timeoutOption(Duration.millis(READ_TIMEOUT_MS)),
+    );
+    if (Option.isNone(result)) return emptyState("read_error");
+    if (result.value.kind !== "ok") return emptyState(result.value.kind);
+    const parsed = parseCiSnapshot(result.value.bytes);
+    if (parsed.kind !== "ok") return emptyState(parsed.kind);
+    const nowMs = yield* Clock.currentTimeMillis;
+    return evaluateFreshness(parsed.snapshot, nowMs, nowMs);
+  });
+
+  return CiSnapshotSource.of({ subscribe, current });
 });
 
 export const layer = Layer.effect(CiSnapshotSource, make);

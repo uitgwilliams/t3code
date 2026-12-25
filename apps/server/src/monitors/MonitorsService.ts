@@ -1,6 +1,7 @@
 import {
   appendMonitorHistory,
   type HostMonitorSample,
+  type MonitorAlertsState,
   type MonitorHistory,
   type MonitorMachine,
   type MonitorsFeedEvent,
@@ -21,6 +22,7 @@ import * as ResourceMonitorBinary from "../resourceTelemetry/ResourceMonitorBina
 import { subscribeBeforeSnapshotWithoutMutex } from "../utils/subscribeBeforeSnapshot.ts";
 import * as CiSnapshotSource from "./CiSnapshotSource.ts";
 import { hostMonitorSamples } from "./HostMonitorStream.ts";
+import * as MonitorAlerts from "./MonitorAlerts.ts";
 
 type FailureReason = NonNullable<MonitorMachine["reason"]>;
 type AttemptFailure = {
@@ -30,6 +32,7 @@ type AttemptFailure = {
   readonly stderr?: string;
 };
 
+const MACHINE_ID = "local";
 const STABLE_MS = 60_000;
 const AGE_TICK_MS = 5000;
 const LOG_INTERVAL_MS = 10 * 60_000;
@@ -56,7 +59,14 @@ function formatStderr(bytes: Uint8Array, trimmed: boolean): string {
 
 export class MonitorsService extends Context.Service<
   MonitorsService,
-  { readonly subscribe: () => Stream.Stream<MonitorsFeedEvent> }
+  {
+    readonly subscribe: () => Stream.Stream<MonitorsFeedEvent>;
+    /** Unlike `subscribe`, this does not count as an open view, so it starts no 2 s samples. */
+    readonly subscribeAlerts: () => Stream.Stream<MonitorAlertsState>;
+    /** Hides one problem from every client for an hour. An unknown id changes nothing. */
+    readonly snoozeAlert: (id: string) => Effect.Effect<MonitorAlertsState>;
+    readonly unsnoozeAlert: (id: string) => Effect.Effect<MonitorAlertsState>;
+  }
 >()("t3/monitors/MonitorsService") {}
 
 const make = Effect.gen(function* () {
@@ -84,7 +94,7 @@ const make = Effect.gen(function* () {
   } | null = null;
 
   const readMachine = Effect.map(Clock.currentTimeMillis, (now): Omit<MonitorMachine, "label"> => ({
-    id: "local",
+    id: MACHINE_ID,
     status,
     reason,
     ageMs: lastSampleAtMs === null ? null : Math.max(0, now - lastSampleAtMs),
@@ -293,7 +303,13 @@ const make = Effect.gen(function* () {
     );
   }, Stream.unwrap);
 
-  return MonitorsService.of({ subscribe });
+  const alerts = yield* MonitorAlerts.make(() => ({
+    id: MACHINE_ID,
+    latest,
+    recent: history.recent,
+  }));
+
+  return MonitorsService.of({ subscribe, ...alerts });
 });
 
 export const layer = Layer.effect(MonitorsService, make);
