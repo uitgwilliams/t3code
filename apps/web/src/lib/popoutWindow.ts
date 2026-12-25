@@ -111,15 +111,6 @@ function makeNodesWithThisDocument(child: Document): void {
   });
 }
 
-/**
- * Closes a pop-out. It goes on a later task, and until then `window.open` with its name would
- * hand back this window, so it gives up the name first.
- */
-export function closePopoutWindow(child: Window): void {
-  child.name = "";
-  child.close();
-}
-
 export function createPopoutContainer(child: Document): HTMLElement {
   const container = document.createElement("div");
   child.body.appendChild(container);
@@ -170,7 +161,7 @@ export async function openPopoutWindow<Loaded>(options: {
     stopMirroringDocument();
     stopTrackingWindowButtons();
   };
-  const close = () => closePopoutWindow(child);
+  const close = () => child.close();
   signal.addEventListener("abort", close);
   let committed = false;
   try {
@@ -191,7 +182,7 @@ export async function openPopoutWindow<Loaded>(options: {
     // Also when `load` or `commit` throws.
     if (!committed) {
       stopMirroringStyles();
-      closePopoutWindow(child);
+      child.close();
     }
   }
 }

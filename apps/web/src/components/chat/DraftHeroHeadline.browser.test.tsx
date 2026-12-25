@@ -623,7 +623,8 @@ describe("Monitors docking", () => {
       closeMonitorsPopout();
       await openMonitorsPopout(opened);
     });
-    expect(popoutView()).not.toBe(first);
+    // Compared as booleans: printing a closed window throws.
+    expect(popoutView() === first).toBe(false);
     expect(popoutView().closed).toBe(false);
   });
 
@@ -649,6 +650,69 @@ describe("Monitors docking", () => {
     await expect.element(page.getByText("Could not open the Monitors window")).toBeVisible();
     await expect.element(monitors()).toBeVisible();
     expect(useMonitorsUiStore.getState().mode).toBe("docked");
+  });
+
+  it("sends app keys to the main window, and draws menus and the theme in its own", async () => {
+    await using app = await setupDesktop();
+    const sample = snapshot.machines[0]!.latest!;
+    const processes = [
+      { pid: 1, name: "example", user: null, threads: null, cpuPercent: 1, rssBytes: 1024 },
+    ];
+    using _feed = answerRpc(WS_METHODS.subscribeMonitors, () =>
+      Stream.concat(
+        Stream.make({
+          ...snapshot,
+          machines: [{ ...snapshot.machines[0]!, latest: { ...sample, processes } }],
+        }),
+        Stream.never,
+      ),
+    );
+    await popOutDocked();
+    const view = popoutView();
+    const press = (init: KeyboardEventInit) =>
+      view.document.body.dispatchEvent(
+        new view.KeyboardEvent("keydown", { bubbles: true, cancelable: true, ...init }),
+      );
+
+    // Monitors is already in front: its own key does nothing, and the browser never gets it.
+    await act(() => {
+      expect(press({ key: "U", code: "KeyU", ctrlKey: true, shiftKey: true })).toBe(false);
+    });
+    expect(popoutView()).toBe(view);
+    expect(useMonitorsUiStore.getState().mode).toBe("off");
+    expect(app.bridge.revealWindow).not.toHaveBeenCalled();
+
+    await vi.waitFor(() => expect(inPopout('[aria-label="Sort processes"]')).not.toBeNull());
+    // Locators stop at this document, so the menu is opened from its own window.
+    await act(() => {
+      inPopout('[aria-label="Sort processes"]')!.dispatchEvent(
+        new view.MouseEvent("mousedown", { bubbles: true, cancelable: true }),
+      );
+    });
+    await vi.waitFor(() => expect(inPopout('[role="listbox"]')).not.toBeNull());
+    expect(document.querySelector('[role="listbox"]')).toBeNull();
+
+    await act(() => {
+      press({ key: "k", code: "KeyK", ctrlKey: true });
+    });
+    await expect.element(page.getByRole("dialog")).toBeVisible();
+    expect(app.bridge.revealWindow).toHaveBeenCalled();
+
+    const root = document.documentElement;
+    using _theme = { [Symbol.dispose]: () => void root.classList.remove("popout-theme-probe") };
+    root.classList.add("popout-theme-probe");
+    await vi.waitFor(() =>
+      expect(view.document.documentElement.classList.contains("popout-theme-probe")).toBe(true),
+    );
+  });
+
+  it("saves Monitors as off while it is in its own window", async () => {
+    await using _app = await setupDesktop();
+    await popOutDocked();
+    expect(JSON.parse(localStorage.getItem("t3code:monitors-ui")!)).toEqual({
+      version: 1,
+      state: { mode: "off", width: 480, tab: "host:host" },
+    });
   });
 
   it("stays open through a dropped connection", async () => {
@@ -922,6 +986,52 @@ describe("Monitors CI tab", () => {
     );
     return resources.move();
   }
+
+  it("opens job links from the Monitors window outside the app", async () => {
+    const ci: MonitorsCiState = {
+      state: "ok",
+      staleCause: null,
+      receivedVersion: null,
+      expectedVersion: 3,
+      snapshot: syntheticCiSnapshot(),
+      lastGoodAtMs: CI_NOW - 8_000,
+    };
+    await using _app = await setupCi(
+      [
+        { type: "snapshot", machines: [] },
+        { type: "ci", ci },
+      ],
+      { path: threadPath },
+    );
+    const openExternal = vi.fn(async () => true);
+    vi.stubGlobal("desktopBridge", {
+      allowThreadPopout: async () => {},
+      revealThreadPopout: async () => {},
+      getLocalEnvironmentBootstraps: () => [],
+      getLocalEnvironmentEnabled: () => true,
+      onMenuAction: () => () => {},
+      getWindowZoomFactor: () => 1,
+      openExternal,
+    });
+    await using cleanup = new AsyncDisposableStack();
+    cleanup.defer(async () => {
+      await act(() => closeMonitorsPopout());
+      vi.unstubAllGlobals();
+    });
+    await act(async () => {
+      await openMonitorsPopout(() => {});
+    });
+    const view = useMonitorsPopoutStore.getState().popout!.window;
+    const links = () => [
+      ...view.document.querySelectorAll<HTMLAnchorElement>('a[target="_blank"]'),
+    ];
+    await vi.waitFor(() => expect(links().length).toBeGreaterThan(1));
+    const hrefs = links().map((link) => link.href);
+    await act(async () => {
+      for (const link of links()) link.click();
+    });
+    await vi.waitFor(() => expect(openExternal.mock.calls).toEqual(hrefs.map((href) => [href])));
+  });
 
   it("renders the CI tab with empty machines, estimates, links, table toggle, and footer", async () => {
     const ci: MonitorsCiState = {

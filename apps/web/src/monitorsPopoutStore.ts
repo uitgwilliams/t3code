@@ -1,11 +1,6 @@
 import { create } from "zustand";
 
-import {
-  closePopoutWindow,
-  createPopoutContainer,
-  openPopoutWindow,
-  type PopoutShell,
-} from "./lib/popoutWindow";
+import { createPopoutContainer, openPopoutWindow, type PopoutShell } from "./lib/popoutWindow";
 import { useThreadPopoutStore } from "./threadPopoutStore";
 
 export interface MonitorsPopout extends PopoutShell {
@@ -74,7 +69,7 @@ export function closeMonitorsPopout(): void {
   // Off the list first, so the window's `pagehide` does not read this as the user closing it.
   useMonitorsPopoutStore.setState({ popout: null });
   popout.stopMirroringStyles();
-  closePopoutWindow(popout.window);
+  popout.window.close();
 }
 
 /** Raises the Monitors window, and says whether there is one. */
