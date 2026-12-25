@@ -27,6 +27,7 @@ import {
   MONITORS_POPOUT_NAME_PREFIX,
   closeMonitorsPopout,
   openMonitorsPopout,
+  restoreMonitorsPopout,
   useMonitorsPopoutStore,
 } from "~/monitorsPopoutStore";
 import { openMonitorMachine, useMonitorsUiStore } from "~/monitorsUiStore";
@@ -471,21 +472,26 @@ describe("Monitors docking", () => {
     );
   });
 
+  const fakeDesktopBridge = () => ({
+    allowThreadPopout: vi.fn(async () => {}),
+    allowMonitorsPopoutRestore: vi.fn(async () => true),
+    forgetMonitorsPopout: vi.fn(async () => {}),
+    revealThreadPopout: vi.fn(async () => {}),
+    revealWindow: vi.fn(async () => {}),
+    // The app reads these once a bridge exists.
+    getLocalEnvironmentBootstraps: () => [],
+    getLocalEnvironmentEnabled: () => true,
+    onMenuAction: () => () => {},
+    onQuitShortcut: () => () => {},
+    getWindowZoomFactor: () => 1,
+  });
+
   // The desktop app is what offers the pop-out. Stubbed after the app has mounted, so only the
   // Monitors controls see a bridge.
   async function setupDesktop(path?: string) {
     await using resources = new AsyncDisposableStack();
     resources.use(await setup(path));
-    const bridge = {
-      allowThreadPopout: vi.fn(async () => {}),
-      revealThreadPopout: vi.fn(async () => {}),
-      revealWindow: vi.fn(async () => {}),
-      // The app reads these once a bridge exists.
-      getLocalEnvironmentBootstraps: () => [],
-      getLocalEnvironmentEnabled: () => true,
-      onMenuAction: () => () => {},
-      getWindowZoomFactor: () => 1,
-    };
+    const bridge = fakeDesktopBridge();
     vi.stubGlobal("desktopBridge", bridge);
     resources.defer(async () => {
       await act(() => closeMonitorsPopout());
@@ -795,6 +801,52 @@ describe("Monitors docking", () => {
     await vi.waitFor(() => expect(gap()).toBeLessThan(20));
     using _buttons = drawNativeButtons(doc);
     await vi.waitFor(() => expect(gap()).toBeGreaterThanOrEqual(150));
+  });
+
+  it("forgets the window only when the user takes Monitors back, not on reload or quit", async () => {
+    await using app = await setupDesktop();
+    await popOutDocked();
+    // What a quit, reload or destroyed window looks like to the page.
+    await act(() => void popoutView().dispatchEvent(new Event("pagehide")));
+    expect(useMonitorsPopoutStore.getState().popout).toBeNull();
+    expect(app.bridge.forgetMonitorsPopout).not.toHaveBeenCalled();
+
+    await toggleMonitors().click();
+    await popOutButton().click();
+    await clickInPopout("Dock Monitors");
+    expect(app.bridge.forgetMonitorsPopout).toHaveBeenCalledTimes(1);
+  });
+
+  it("brings the window back once Monitors is available after a restart", async () => {
+    const bridge = fakeDesktopBridge();
+    vi.stubGlobal("desktopBridge", bridge);
+    using _bridge = { [Symbol.dispose]: () => void vi.unstubAllGlobals() };
+    await using _app = await setup();
+    await vi.waitFor(() => expect(useMonitorsPopoutStore.getState().popout).not.toBeNull());
+    expect(bridge.allowMonitorsPopoutRestore).toHaveBeenLastCalledWith(
+      useMonitorsPopoutStore.getState().popout!.name,
+    );
+    expect(bridge.allowThreadPopout).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(feeds).toBe(1));
+    await act(() => closeMonitorsPopout());
+  });
+
+  it.each([
+    { outcome: "was not left open", allowed: false, opens: 0, forgets: 0 },
+    { outcome: "cannot be made", allowed: true, opens: 1, forgets: 1 },
+  ])("stays quiet when the window $outcome", async ({ allowed, opens, forgets }) => {
+    await using app = await setupDesktop();
+    app.bridge.allowMonitorsPopoutRestore.mockResolvedValue(allowed);
+    using open = vi.spyOn(window, "open").mockReturnValue(null);
+    await act(async () => {
+      restoreMonitorsPopout(() => {});
+      // Joins the restore that is still pending, to know when it has finished.
+      await openMonitorsPopout(() => {});
+    });
+    expect(open).toHaveBeenCalledTimes(opens);
+    expect(app.bridge.forgetMonitorsPopout).toHaveBeenCalledTimes(forgets);
+    expect(useMonitorsPopoutStore.getState().popout).toBeNull();
+    expect(document.querySelector("[data-slot='toast-popup']")).toBeNull();
   });
 
   it("gives each window its own name, and acts on the current one", async () => {

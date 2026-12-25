@@ -9,6 +9,7 @@ import { OwnerWindowContext } from "../../lib/ownerWindow";
 import {
   closeMonitorsPopout,
   openMonitorsPopout,
+  restoreMonitorsPopout,
   revealMonitorsPopout,
   useMonitorsPopoutStore,
   type MonitorsPopout,
@@ -169,6 +170,11 @@ function MonitorsPopoutWindow({ popout }: { readonly popout: MonitorsPopout }) {
 /** Draws Monitors into its own window while it has one. */
 export function MonitorsPopoutHost() {
   const popout = useMonitorsPopoutStore((state) => state.popout);
+  const available = useMonitorsAccess().environmentId !== null;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- brings the native window back once the server offers Monitors
+  useEffect(() => {
+    if (available) restoreMonitorsPopout(() => useMonitorsUiStore.setState({ mode: "off" }));
+  }, [available]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- closes the native window when a route without the app shell, such as /connect, unmounts this host
   useEffect(() => closeMonitorsPopout, []);
   return popout && <MonitorsPopoutWindow popout={popout} />;

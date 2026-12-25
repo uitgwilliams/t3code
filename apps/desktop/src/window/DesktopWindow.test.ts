@@ -27,7 +27,10 @@ vi.mock("electron", async (importOriginal) => ({
         bounds: { x: 0, y: 0, width: 1920, height: 1080 },
       },
     ]),
-    getDisplayMatching: vi.fn(() => ({ workAreaSize: { width: 1024, height: 1040 } })),
+    getDisplayMatching: vi.fn(() => ({
+      workAreaSize: { width: 1024, height: 1040 },
+      workArea: { x: 0, y: 40, width: 1024, height: 1040 },
+    })),
   },
 }));
 
@@ -116,10 +119,12 @@ function makeFakeBrowserWindow() {
 
   const window = {
     close: vi.fn(),
+    destroy: vi.fn(),
     focus: vi.fn(),
     getBackgroundColor: vi.fn(() => "#000000"),
     getBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
     getNormalBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
+    hide: vi.fn(),
     isDestroyed: vi.fn(() => false),
     isFullScreen: vi.fn(() => false),
     isMaximized: vi.fn(() => false),
@@ -142,11 +147,16 @@ function makeFakeBrowserWindow() {
     setTitleBarOverlay: vi.fn(),
     setWindowButtonPosition: vi.fn(),
     show: vi.fn(),
+    showInactive: vi.fn(),
     webContents,
   };
 
   return {
     window: window as unknown as Electron.BrowserWindow,
+    close: window.close,
+    destroy: window.destroy,
+    hide: window.hide,
+    showInactive: window.showInactive,
     getBounds: window.getBounds,
     getNormalBounds: window.getNormalBounds,
     isDestroyed: window.isDestroyed,
@@ -242,6 +252,7 @@ function layerTest(input: {
   readonly desktopSettings?: DesktopAppSettings.DesktopSettings;
   readonly mainWindowBoundsUpdates?: DesktopAppSettings.DesktopWindowBounds[];
   readonly mainWindowMaximizedUpdates?: boolean[];
+  readonly onMonitorsSettings?: (settings: DesktopAppSettings.DesktopSettings) => void;
   readonly beforeMainWindowBoundsUpdate?: (
     bounds: DesktopAppSettings.DesktopWindowBounds,
   ) => Effect.Effect<void>;
@@ -287,6 +298,22 @@ function layerTest(input: {
           input.mainWindowMaximizedUpdates?.push(isMaximized);
         }
         return { settings: desktopSettings, changed };
+      }),
+    setMonitorsWindowBounds: (bounds, isMaximized) =>
+      Effect.sync(() => {
+        desktopSettings = {
+          ...desktopSettings,
+          monitorsWindowBounds: bounds,
+          monitorsWindowMaximized: isMaximized,
+        };
+        input.onMonitorsSettings?.(desktopSettings);
+        return { settings: desktopSettings, changed: true };
+      }),
+    setMonitorsWindowPoppedOut: (poppedOut) =>
+      Effect.sync(() => {
+        desktopSettings = { ...desktopSettings, monitorsWindowPoppedOut: poppedOut };
+        input.onMonitorsSettings?.(desktopSettings);
+        return { settings: desktopSettings, changed: true };
       }),
     setServerExposureMode: () => Effect.die("unexpected server exposure update"),
     setTailscaleServe: () => Effect.die("unexpected Tailscale Serve update"),
@@ -1206,5 +1233,399 @@ describe("DesktopWindow", () => {
         ]);
       }).pipe(Effect.provide(layer));
     }),
+  );
+});
+
+const settle = Effect.promise(() => Promise.resolve());
+
+/** Emits `closed` and runs the destroy of a hidden main window that it defers. */
+function emitClosed(window: ReturnType<typeof makeFakeBrowserWindow>) {
+  vi.useFakeTimers({ toFake: ["setImmediate"] });
+  try {
+    window.windowListeners.get("closed")?.();
+    vi.runAllTimers();
+  } finally {
+    vi.useRealTimers();
+  }
+}
+
+const primaryDisplay = { x: 0, y: 0, width: 1920, height: 1080 };
+const secondDisplay = { x: 1920, y: 0, width: 2560, height: 1440 };
+
+const connectDisplays = (...displays: (typeof primaryDisplay)[]) =>
+  vi
+    .mocked(Electron.screen.getAllDisplays)
+    .mockReturnValue(displays.map((bounds) => ({ bounds })) as unknown as Electron.Display[]);
+
+const monitorsScenario = Effect.fnUntraced(function* (
+  options: {
+    readonly settings?: Partial<DesktopAppSettings.DesktopSettings>;
+    readonly platform?: NodeJS.Platform;
+  } = {},
+) {
+  connectDisplays(primaryDisplay);
+  const main = makeFakeBrowserWindow();
+  let stored: DesktopAppSettings.DesktopSettings = {
+    ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+    ...options.settings,
+  };
+  const layer = layerTest({
+    window: main.window,
+    createCount: yield* Ref.make(0),
+    mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+    desktopSettings: stored,
+    onMonitorsSettings: (settings) => {
+      stored = settings;
+    },
+    ...(options.platform ? { platform: options.platform } : {}),
+  });
+
+  // Runs the Electron side of `window.open(about:blank, name)` for an allowed name.
+  const open = (name: string, at?: DesktopAppSettings.DesktopWindowBounds) => {
+    const openHandler = vi.mocked(main.window.webContents.setWindowOpenHandler).mock.lastCall![0];
+    const response = openHandler({
+      url: "about:blank",
+      frameName: name,
+    } as Electron.HandlerDetails);
+    const popout = makeFakeBrowserWindow();
+    if (at) {
+      popout.getBounds.mockReturnValue(at);
+      popout.getNormalBounds.mockReturnValue(at);
+    }
+    main.webContentsListeners.get("did-create-window")!(popout.window, { frameName: name });
+    return {
+      popout,
+      options: response.action === "allow" ? response.overrideBrowserWindowOptions : undefined,
+    };
+  };
+  const emit = (window: ReturnType<typeof makeFakeBrowserWindow>, event: string) => {
+    const preventDefault = vi.fn();
+    window.windowListeners.get(event)?.({ preventDefault });
+    return preventDefault;
+  };
+
+  return { main, layer, open, emit, settings: () => stored };
+});
+
+const startMain = Effect.gen(function* () {
+  const desktopWindow = yield* DesktopWindow.DesktopWindow;
+  yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+  return desktopWindow;
+});
+
+describe("DesktopWindow Monitors pop-out", () => {
+  it.effect("saves the window's place after it settles, apart from the main window's", () =>
+    Effect.gen(function* () {
+      const { layer, open, emit, settings } = yield* monitorsScenario();
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* startMain;
+        yield* desktopWindow.allowThreadPopout("t3-monitors-popout:1");
+        const { popout } = open("t3-monitors-popout:1");
+
+        popout.getBounds.mockReturnValue({ x: 40, y: 60, width: 900, height: 700 });
+        emit(popout, "move");
+        assert.isNull(settings().monitorsWindowBounds);
+        yield* TestClock.adjust(500);
+        assert.deepEqual(settings().monitorsWindowBounds, {
+          x: 40,
+          y: 60,
+          width: 900,
+          height: 700,
+        });
+        assert.isNull(settings().mainWindowBounds);
+
+        popout.isMaximized.mockReturnValue(true);
+        popout.getNormalBounds.mockReturnValue({ x: 50, y: 60, width: 900, height: 700 });
+        emit(popout, "maximize");
+        yield* TestClock.adjust(500);
+        assert.isTrue(settings().monitorsWindowMaximized);
+        assert.equal(settings().monitorsWindowBounds?.x, 50);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect.each(["close", "quit"] as const)("flushes the window's place on %s", (path) =>
+    Effect.gen(function* () {
+      const { layer, open, emit, settings } = yield* monitorsScenario();
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* startMain;
+        yield* desktopWindow.allowThreadPopout("t3-monitors-popout:1");
+        const { popout } = open("t3-monitors-popout:1");
+        popout.getBounds.mockReturnValue({ x: 40, y: 60, width: 900, height: 700 });
+        emit(popout, "move");
+
+        if (path === "close") emit(popout, "close");
+        else yield* desktopWindow.flushMainWindowBounds;
+        yield* settle;
+
+        assert.equal(settings().monitorsWindowBounds?.x, 40);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("opens where it was left, and leaves thread pop-outs at their fixed size", () =>
+    Effect.gen(function* () {
+      const saved = { x: 100, y: 120, width: 600, height: 500 };
+      const { layer, open } = yield* monitorsScenario({
+        settings: { monitorsWindowBounds: saved },
+      });
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* startMain;
+        yield* desktopWindow.allowThreadPopout("t3-monitors-popout:7");
+        const monitors = open("t3-monitors-popout:7");
+        assert.include(monitors.options, saved);
+        assert.equal(monitors.popout.maximize.mock.calls.length, 0);
+
+        yield* desktopWindow.allowThreadPopout("thread:1");
+        const thread = open("thread:1");
+        assert.include(thread.options, { width: 1024, height: 800 });
+        assert.notProperty(thread.options, "x");
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("maximizes again a window that was left maximized", () =>
+    Effect.gen(function* () {
+      const { layer, open } = yield* monitorsScenario({
+        settings: {
+          monitorsWindowBounds: { x: 100, y: 120, width: 600, height: 500 },
+          monitorsWindowMaximized: true,
+        },
+      });
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* startMain;
+        yield* desktopWindow.allowThreadPopout("t3-monitors-popout:1");
+        assert.equal(open("t3-monitors-popout:1").popout.maximize.mock.calls.length, 1);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "on a connected second display",
+      saved: { x: 2000, y: 100, width: 900, height: 700 },
+      displays: [primaryDisplay, secondDisplay],
+      expected: { x: 2000, y: 100, width: 900, height: 700 },
+    },
+    {
+      name: "on a display that is gone",
+      saved: { x: 2000, y: 100, width: 900, height: 700 },
+      displays: [primaryDisplay],
+      expected: { x: 62, y: 210, width: 900, height: 700 },
+    },
+    {
+      name: "too big for any display",
+      saved: { x: 0, y: 0, width: 3000, height: 2000 },
+      displays: [primaryDisplay],
+      expected: { x: 0, y: 40, width: 1024, height: 1040 },
+    },
+  ])("places a window saved $name", ({ saved, displays, expected }) =>
+    Effect.gen(function* () {
+      const { layer, open, emit, settings } = yield* monitorsScenario({
+        settings: { monitorsWindowBounds: saved },
+      });
+      connectDisplays(...displays);
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* startMain;
+        yield* desktopWindow.allowThreadPopout("t3-monitors-popout:1");
+        const { popout, options } = open("t3-monitors-popout:1", expected);
+        assert.include(options, expected);
+
+        // Being placed elsewhere must not overwrite the saved spot until the user moves it.
+        emit(popout, "resize");
+        yield* TestClock.adjust(500);
+        assert.deepEqual(settings().monitorsWindowBounds, saved);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("uses the default size when nothing was saved", () =>
+    Effect.gen(function* () {
+      const { layer, open } = yield* monitorsScenario();
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* startMain;
+        yield* desktopWindow.allowThreadPopout("t3-monitors-popout:1");
+        const { options } = open("t3-monitors-popout:1");
+        assert.include(options, { width: 1024, height: 800 });
+        assert.notProperty(options, "x");
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("remembers the window across destroy, reload and quit, but not a close", () =>
+    Effect.gen(function* () {
+      const { main, layer, open, emit, settings } = yield* monitorsScenario();
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* startMain;
+        const state = yield* DesktopState.DesktopState;
+        const openMonitors = Effect.fnUntraced(function* () {
+          yield* desktopWindow.allowThreadPopout("t3-monitors-popout:1");
+          return open("t3-monitors-popout:1").popout;
+        });
+
+        const reloaded = yield* openMonitors();
+        assert.isTrue(settings().monitorsWindowPoppedOut);
+        main.webContentsListeners.get("did-navigate")!();
+        assert.equal(reloaded.destroy.mock.calls.length, 1);
+        // What `destroy()` emits.
+        emitClosed(reloaded);
+        yield* settle;
+        assert.isTrue(settings().monitorsWindowPoppedOut);
+
+        const quit = yield* openMonitors();
+        yield* Ref.set(state.quitting, true);
+        emit(quit, "close");
+        yield* settle;
+        assert.isTrue(settings().monitorsWindowPoppedOut);
+        yield* Ref.set(state.quitting, false);
+
+        const closed = yield* openMonitors();
+        emit(closed, "close");
+        yield* settle;
+        assert.isFalse(settings().monitorsWindowPoppedOut);
+
+        yield* openMonitors();
+        yield* desktopWindow.forgetMonitorsPopout;
+        assert.isFalse(settings().monitorsWindowPoppedOut);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect.each([false, true])("restores without taking focus, maximized %s", (maximized) =>
+    Effect.gen(function* () {
+      const { layer, open } = yield* monitorsScenario({
+        settings: {
+          monitorsWindowPoppedOut: true,
+          monitorsWindowBounds: { x: 100, y: 120, width: 600, height: 500 },
+          monitorsWindowMaximized: maximized,
+        },
+      });
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* startMain;
+        assert.isFalse(yield* desktopWindow.allowMonitorsPopoutRestore("thread:1"));
+        assert.isTrue(yield* desktopWindow.allowMonitorsPopoutRestore("t3-monitors-popout:1"));
+        const { popout, options } = open("t3-monitors-popout:1");
+        assert.include(options, { show: false, x: 100, y: 120 });
+        assert.equal(popout.maximize.mock.calls.length, maximized ? 1 : 0);
+        assert.equal(popout.showInactive.mock.calls.length, maximized ? 0 : 1);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("restores nothing when the window was closed", () =>
+    Effect.gen(function* () {
+      const { layer, open } = yield* monitorsScenario();
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* startMain;
+        assert.isFalse(yield* desktopWindow.allowMonitorsPopoutRestore("t3-monitors-popout:1"));
+        assert.isUndefined(open("t3-monitors-popout:1").options);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  const withMonitorsAndThread = Effect.fnUntraced(function* (platform?: NodeJS.Platform) {
+    const scenario = yield* monitorsScenario(platform ? { platform } : {});
+    const openBoth = Effect.gen(function* () {
+      const desktopWindow = yield* startMain;
+      yield* desktopWindow.allowThreadPopout("t3-monitors-popout:1");
+      const monitors = scenario.open("t3-monitors-popout:1").popout;
+      yield* desktopWindow.allowThreadPopout("thread:1");
+      return { monitors, thread: scenario.open("thread:1").popout };
+    });
+    return { ...scenario, openBoth };
+  });
+
+  it.effect("hides the main window on macOS, and closes it with the pop-out", () =>
+    Effect.gen(function* () {
+      const { main, layer, emit, openBoth } = yield* withMonitorsAndThread();
+      yield* Effect.gen(function* () {
+        const { monitors, thread } = yield* openBoth;
+        assert.equal(emit(main, "close").mock.calls.length, 1);
+        assert.equal(main.hide.mock.calls.length, 1);
+        assert.equal(thread.close.mock.calls.length, 1);
+        assert.equal(monitors.close.mock.calls.length, 0);
+
+        emitClosed(monitors);
+        assert.equal(main.destroy.mock.calls.length, 1);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("keeps a main window that was shown again when the pop-out closes", () =>
+    Effect.gen(function* () {
+      const { main, layer, emit, openBoth } = yield* withMonitorsAndThread();
+      yield* Effect.gen(function* () {
+        const { monitors } = yield* openBoth;
+        emit(main, "close");
+        emit(main, "show");
+        emitClosed(monitors);
+        assert.equal(main.destroy.mock.calls.length, 0);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("leaves full screen before it hides the main window", () =>
+    Effect.gen(function* () {
+      const { main, layer, emit, openBoth } = yield* withMonitorsAndThread();
+      yield* Effect.gen(function* () {
+        yield* openBoth;
+        main.isFullScreen.mockReturnValue(true);
+        emit(main, "close");
+        assert.deepEqual(main.setFullScreen.mock.calls, [[false]]);
+        assert.equal(main.hide.mock.calls.length, 0);
+        emit(main, "leave-full-screen");
+        assert.equal(main.hide.mock.calls.length, 1);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect.each(["did-navigate", "render-process-gone"])(
+    "shows a hidden main window again after %s",
+    (event) =>
+      Effect.gen(function* () {
+        const { main, layer, emit, openBoth } = yield* withMonitorsAndThread();
+        yield* Effect.gen(function* () {
+          const { monitors } = yield* openBoth;
+          emit(main, "close");
+          main.webContentsListeners.get(event)!({}, { reason: "clean-exit", exitCode: 0 });
+          assert.equal(main.showInactive.mock.calls.length, 1);
+          assert.equal(monitors.destroy.mock.calls.length, 1);
+          emitClosed(monitors);
+          assert.equal(main.destroy.mock.calls.length, 0);
+        }).pipe(Effect.provide(layer));
+      }),
+  );
+
+  it.effect("does not block a quit, or a main window that is already going", () =>
+    Effect.gen(function* () {
+      const { main, layer, emit, openBoth, settings } = yield* withMonitorsAndThread();
+      yield* Effect.gen(function* () {
+        const { monitors } = yield* openBoth;
+        emit(main, "close");
+        const state = yield* DesktopState.DesktopState;
+        yield* Ref.set(state.quitting, true);
+        assert.equal(emit(main, "close").mock.calls.length, 0);
+
+        main.isDestroyed.mockReturnValue(true);
+        emit(main, "closed");
+        assert.equal(monitors.destroy.mock.calls.length, 1);
+        emitClosed(monitors);
+        assert.equal(main.destroy.mock.calls.length, 0);
+        assert.isTrue(settings().monitorsWindowPoppedOut);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect.each(["win32", "linux"] as const)(
+    "closes the main window as before on %s",
+    (platform) =>
+      Effect.gen(function* () {
+        const { main, layer, emit, openBoth } = yield* withMonitorsAndThread(platform);
+        yield* Effect.gen(function* () {
+          yield* openBoth;
+          assert.equal(emit(main, "close").mock.calls.length, 0);
+          assert.equal(main.hide.mock.calls.length, 0);
+        }).pipe(Effect.provide(layer));
+      }),
   );
 });

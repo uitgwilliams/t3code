@@ -1,3 +1,4 @@
+import { MONITORS_POPOUT_NAME_PREFIX } from "@t3tools/contracts";
 import { create } from "zustand";
 
 import { createPopoutContainer, openPopoutWindow, type PopoutShell } from "./lib/popoutWindow";
@@ -17,8 +18,7 @@ export const useMonitorsPopoutStore = create<{ readonly popout: MonitorsPopout |
   popout: null,
 }));
 
-/** Every name of the Monitors window starts with this, which tells it from other pop-outs. */
-export const MONITORS_POPOUT_NAME_PREFIX = "t3-monitors-popout:";
+export { MONITORS_POPOUT_NAME_PREFIX };
 
 // `window.open` can hand back a closing window that has the same name. A fresh name for each
 // open always makes a new window.
@@ -30,7 +30,10 @@ let pending: { readonly result: Promise<boolean>; readonly abort: AbortControlle
  * Opens Monitors in its own window, or raises the one it has. False when no window could be made.
  * `onOpened` runs once the window is listed, once however many requests waited for it.
  */
-export function openMonitorsPopout(onOpened: () => void): Promise<boolean> {
+export function openMonitorsPopout(
+  onOpened: () => void,
+  allow?: (name: string) => Promise<boolean>,
+): Promise<boolean> {
   if (revealMonitorsPopout()) return Promise.resolve(true);
   if (pending) return pending.result;
   const abort = new AbortController();
@@ -38,6 +41,7 @@ export function openMonitorsPopout(onOpened: () => void): Promise<boolean> {
   const name = `${MONITORS_POPOUT_NAME_PREFIX}${openedPopouts}`;
   const result = openPopoutWindow({
     name,
+    ...(allow ? { allow: () => allow(name) } : {}),
     signal: abort.signal,
     load: () => Promise.resolve(),
     commit: (shell) => {
@@ -47,9 +51,10 @@ export function openMonitorsPopout(onOpened: () => void): Promise<boolean> {
         content: createPopoutContainer(shell.window.document),
         popups: createPopoutContainer(shell.window.document),
       };
-      // The user closing the window turns Monitors off.
+      // The window also goes away on quit and reload, which the page cannot tell from the user
+      // closing it. The desktop app can, so nothing is forgotten here.
       shell.window.addEventListener("pagehide", () => {
-        if (useMonitorsPopoutStore.getState().popout === popout) closeMonitorsPopout();
+        if (useMonitorsPopoutStore.getState().popout === popout) discardMonitorsPopout();
       });
       // The app's dialogs and toasts draw in the main window, not in a thread pop-out behind this.
       shell.window.addEventListener("focus", () =>
@@ -69,8 +74,26 @@ export function openMonitorsPopout(onOpened: () => void): Promise<boolean> {
   return result;
 }
 
-/** Closes the window, or stops the one that is still getting ready. */
+/**
+ * Brings back a window that was open at the last quit or reload. Stays quiet, and stops
+ * remembering it, when no window can be made.
+ */
+export function restoreMonitorsPopout(onOpened: () => void): void {
+  const allow = window.desktopBridge?.allowMonitorsPopoutRestore;
+  if (!allow || pending || useMonitorsPopoutStore.getState().popout) return;
+  const forget = () => void window.desktopBridge?.forgetMonitorsPopout();
+  void openMonitorsPopout(onOpened, allow).then((opened) => {
+    if (!opened) forget();
+  }, forget);
+}
+
+/** Takes Monitors out of its window, or stops the one that is still getting ready. */
 export function closeMonitorsPopout(): void {
+  if (useMonitorsPopoutStore.getState().popout) void window.desktopBridge?.forgetMonitorsPopout?.();
+  discardMonitorsPopout();
+}
+
+function discardMonitorsPopout(): void {
   pending?.abort.abort();
   pending = null;
   const { popout } = useMonitorsPopoutStore.getState();

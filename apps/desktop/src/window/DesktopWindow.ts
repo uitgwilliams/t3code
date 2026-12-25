@@ -16,6 +16,7 @@ import {
   type DatabaseMigrationProgress,
   type DesktopSnapShotEvent,
   DEFAULT_CLIENT_SETTINGS,
+  MONITORS_POPOUT_NAME_PREFIX,
 } from "@t3tools/contracts";
 
 import * as DesktopAssets from "../app/DesktopAssets.ts";
@@ -161,6 +162,9 @@ export class DesktopWindow extends Context.Service<
     /** Lets the app's next `window.open("about:blank", name)` become a thread pop-out window. */
     readonly allowThreadPopout: (name: string) => Effect.Effect<void>;
     readonly revealThreadPopout: (name: string) => Effect.Effect<void>;
+    /** Allows the Monitors window once more when it was still open at the last quit or reload. */
+    readonly allowMonitorsPopoutRestore: (name: string) => Effect.Effect<boolean>;
+    readonly forgetMonitorsPopout: Effect.Effect<void>;
     /** The open thread pop-out window that was admitted under `name`. */
     readonly threadPopout: (name: string) => Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly runMainContentsCommand: (command: MainWindowContentsCommand) => Effect.Effect<void>;
@@ -412,6 +416,26 @@ function bindFirstRevealTrigger(
   }
 }
 
+// A saved spot no display holds anymore moves to the main window's display, within its work area.
+function resolveMonitorsWindowBounds(
+  saved: DesktopAppSettings.DesktopWindowBounds | null,
+  displays: readonly DisplayBounds[],
+  workArea: DisplayBounds,
+) {
+  if (saved !== null && displays.some((display) => windowFitsWithinDisplay(saved, display))) {
+    return saved;
+  }
+  const width = Math.min(saved?.width ?? THREAD_POPOUT_SIZE.width, workArea.width);
+  const height = Math.min(saved?.height ?? THREAD_POPOUT_SIZE.height, workArea.height);
+  if (saved === null) return { width, height };
+  return {
+    x: workArea.x + Math.floor((workArea.width - width) / 2),
+    y: workArea.y + Math.floor((workArea.height - height) / 2),
+    width,
+    height,
+  };
+}
+
 /** @public */
 export const make = Effect.gen(function* () {
   const environment = yield* DesktopEnvironment.DesktopEnvironment;
@@ -445,6 +469,17 @@ export const make = Effect.gen(function* () {
   // A thread pop-out is an empty window the main renderer draws into, so it shares that page's
   // process and state. One IPC call from the app's top frame buys one window with that name.
   const allowedThreadPopoutNames = new Set<string>();
+  const monitorsRequests = new Map<
+    string,
+    {
+      readonly saved: DesktopAppSettings.DesktopWindowBounds | null;
+      readonly maximized: boolean;
+      readonly inactive: boolean;
+      placedOnSaved: boolean;
+    }
+  >();
+  let monitorsPopout: Electron.BrowserWindow | null = null;
+  let flushMonitorsWindowBounds: Effect.Effect<void> = Effect.void;
   const threadPopouts = new Map<string, Electron.BrowserWindow>();
   // The theme as of the last sync, for the title bar of a pop-out opened after it.
   let shouldUseDarkColors = false;
@@ -484,6 +519,148 @@ export const make = Effect.gen(function* () {
     // App zoom propagates to guests; restore each preview's own zoom.
     yield* previewManager.reapplyZoom();
   });
+
+  const trackWindowBounds = (
+    window: Electron.BrowserWindow,
+    options: {
+      readonly label: "main" | "monitors";
+      // False while the window stands in for a saved spot it could not use.
+      readonly enabled: boolean;
+      readonly savedMaximized: boolean;
+      readonly save: DesktopAppSettings.DesktopAppSettings["Service"]["setMainWindowBounds"];
+    },
+  ) => {
+    let boundsPersistFiber: Fiber.Fiber<void, never> | undefined;
+    let pendingBoundsPersistFiber: Fiber.Fiber<void, never> | undefined;
+    let boundsPersistenceEnabled = options.enabled;
+    let lastPersistableState: {
+      readonly bounds: DesktopAppSettings.DesktopWindowBounds;
+      readonly isMaximized: boolean;
+    } | null = null;
+    const readPersistableState = () => {
+      if (window.isDestroyed()) {
+        return null;
+      }
+      // Minimized windows report stale state on some platforms (macOS: not maximized, the
+      // pre-move normal frame; Windows: -32000), so they keep the state seen before minimizing.
+      if (window.isMinimized()) {
+        return lastPersistableState;
+      }
+      const isMaximized = window.isMaximized();
+      const bounds =
+        window.isFullScreen() || isMaximized
+          ? normalBoundsOnWindowDisplay(
+              window.getNormalBounds(),
+              window.getBounds(),
+              readDisplayBoundsOrEmpty(),
+            )
+          : window.getBounds();
+      const persistableBounds = DesktopAppSettings.normalizeMainWindowBounds({
+        x: Math.round(bounds.x),
+        y: Math.round(bounds.y),
+        width: Math.round(bounds.width),
+        height: Math.round(bounds.height),
+      });
+      lastPersistableState =
+        persistableBounds === null ? null : { bounds: persistableBounds, isMaximized };
+      return lastPersistableState;
+    };
+    const fallbackWindowBounds = boundsPersistenceEnabled
+      ? null
+      : (readPersistableState()?.bounds ?? null);
+    const fallbackWindowMaximized = options.savedMaximized;
+    const persistCurrentBounds = (): Fiber.Fiber<void, never> | undefined => {
+      if (!boundsPersistenceEnabled) {
+        return pendingBoundsPersistFiber;
+      }
+      const state = readPersistableState();
+      if (state === null) {
+        return pendingBoundsPersistFiber;
+      }
+      pendingBoundsPersistFiber = runFork(
+        options.save(state.bounds, state.isMaximized).pipe(
+          Effect.asVoid,
+          Effect.catch((error) =>
+            logWindowWarning(`failed to persist ${options.label} window bounds`, {
+              message: error.message,
+            }),
+          ),
+        ),
+      );
+      return pendingBoundsPersistFiber;
+    };
+    const scheduleBoundsPersist = () => {
+      const state = readPersistableState();
+      if (
+        !boundsPersistenceEnabled &&
+        (state === null ||
+          (fallbackWindowBounds !== null &&
+            windowBoundsEqual(state.bounds, fallbackWindowBounds) &&
+            state.isMaximized === fallbackWindowMaximized))
+      ) {
+        return;
+      }
+      boundsPersistenceEnabled = true;
+      if (boundsPersistFiber !== undefined) {
+        const fiber = boundsPersistFiber;
+        boundsPersistFiber = undefined;
+        runFork(Fiber.interrupt(fiber));
+      }
+      boundsPersistFiber = runFork(
+        Effect.sleep(MAIN_WINDOW_BOUNDS_PERSIST_DEBOUNCE_MS).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              boundsPersistFiber = undefined;
+              void persistCurrentBounds();
+            }),
+          ),
+        ),
+      );
+    };
+    const clearBoundsPersist = () => {
+      if (boundsPersistFiber === undefined) {
+        return;
+      }
+      const fiber = boundsPersistFiber;
+      boundsPersistFiber = undefined;
+      runFork(Fiber.interrupt(fiber));
+    };
+    const flushBoundsPersist = Effect.sync(() => {
+      clearBoundsPersist();
+      return persistCurrentBounds();
+    }).pipe(
+      Effect.flatMap((fiber) =>
+        fiber === undefined ? Effect.void : Fiber.join(fiber).pipe(Effect.asVoid),
+      ),
+    );
+    window.on("resize", scheduleBoundsPersist);
+    window.on("move", scheduleBoundsPersist);
+    window.on("maximize", scheduleBoundsPersist);
+    window.on("unmaximize", scheduleBoundsPersist);
+    return { flush: flushBoundsPersist, clear: clearBoundsPersist };
+  };
+
+  const rememberMonitorsPoppedOut = (poppedOut: boolean) =>
+    desktopSettings.setMonitorsWindowPoppedOut(poppedOut).pipe(
+      Effect.asVoid,
+      Effect.catch((error) =>
+        logWindowWarning("failed to persist the Monitors window state", {
+          message: error.message,
+        }),
+      ),
+    );
+
+  const requestMonitorsPopout = (name: string, inactive: boolean) =>
+    desktopSettings.get.pipe(
+      Effect.map((settings) => {
+        monitorsRequests.set(name, {
+          saved: settings.monitorsWindowBounds,
+          maximized: settings.monitorsWindowMaximized,
+          inactive,
+          placedOnSaved: true,
+        });
+      }),
+    );
 
   const createWindow = Effect.fn("desktop.window.createWindow")(function* (): Effect.fn.Return<
     Option.Option<Electron.BrowserWindow>,
@@ -555,114 +732,18 @@ export const make = Effect.gen(function* () {
     }
 
     pendingMainReveals.set(window, Effect.void);
+    let mainHidden = false;
     yield* rendererHistory.register(window.webContents, { surface: "main" });
     if (environment.platform === "darwin") {
       window.setAutoHideCursor(false);
     }
-    let boundsPersistFiber: Fiber.Fiber<void, never> | undefined;
-    let pendingBoundsPersistFiber: Fiber.Fiber<void, never> | undefined;
-    let boundsPersistenceEnabled = persistedBounds === null || restoredPersistedBounds;
-    let lastPersistableState: {
-      readonly bounds: DesktopAppSettings.DesktopWindowBounds;
-      readonly isMaximized: boolean;
-    } | null = null;
-    const readPersistableState = () => {
-      if (window.isDestroyed()) {
-        return null;
-      }
-      // Minimized windows report stale state on some platforms (macOS: not maximized, the
-      // pre-move normal frame; Windows: -32000), so they keep the state seen before minimizing.
-      if (window.isMinimized()) {
-        return lastPersistableState;
-      }
-      const isMaximized = window.isMaximized();
-      const bounds =
-        window.isFullScreen() || isMaximized
-          ? normalBoundsOnWindowDisplay(
-              window.getNormalBounds(),
-              window.getBounds(),
-              readDisplayBoundsOrEmpty(),
-            )
-          : window.getBounds();
-      const persistableBounds = DesktopAppSettings.normalizeMainWindowBounds({
-        x: Math.round(bounds.x),
-        y: Math.round(bounds.y),
-        width: Math.round(bounds.width),
-        height: Math.round(bounds.height),
-      });
-      lastPersistableState =
-        persistableBounds === null ? null : { bounds: persistableBounds, isMaximized };
-      return lastPersistableState;
-    };
-    const fallbackWindowBounds = boundsPersistenceEnabled
-      ? null
-      : (readPersistableState()?.bounds ?? null);
-    const fallbackWindowMaximized = persistedSettings.mainWindowMaximized;
-    const persistCurrentBounds = (): Fiber.Fiber<void, never> | undefined => {
-      if (!boundsPersistenceEnabled) {
-        return pendingBoundsPersistFiber;
-      }
-      const state = readPersistableState();
-      if (state === null) {
-        return pendingBoundsPersistFiber;
-      }
-      pendingBoundsPersistFiber = runFork(
-        desktopSettings.setMainWindowBounds(state.bounds, state.isMaximized).pipe(
-          Effect.asVoid,
-          Effect.catch((error) =>
-            logWindowWarning("failed to persist main window bounds", {
-              message: error.message,
-            }),
-          ),
-        ),
-      );
-      return pendingBoundsPersistFiber;
-    };
-    const scheduleBoundsPersist = () => {
-      const state = readPersistableState();
-      if (
-        !boundsPersistenceEnabled &&
-        (state === null ||
-          (fallbackWindowBounds !== null &&
-            windowBoundsEqual(state.bounds, fallbackWindowBounds) &&
-            state.isMaximized === fallbackWindowMaximized))
-      ) {
-        return;
-      }
-      boundsPersistenceEnabled = true;
-      if (boundsPersistFiber !== undefined) {
-        const fiber = boundsPersistFiber;
-        boundsPersistFiber = undefined;
-        runFork(Fiber.interrupt(fiber));
-      }
-      boundsPersistFiber = runFork(
-        Effect.sleep(MAIN_WINDOW_BOUNDS_PERSIST_DEBOUNCE_MS).pipe(
-          Effect.andThen(
-            Effect.sync(() => {
-              boundsPersistFiber = undefined;
-              void persistCurrentBounds();
-            }),
-          ),
-        ),
-      );
-    };
-    const clearBoundsPersist = () => {
-      if (boundsPersistFiber === undefined) {
-        return;
-      }
-      const fiber = boundsPersistFiber;
-      boundsPersistFiber = undefined;
-      runFork(Fiber.interrupt(fiber));
-    };
-    const flushBoundsPersist = Effect.sync(() => {
-      clearBoundsPersist();
-      return persistCurrentBounds();
-    }).pipe(
-      Effect.flatMap((fiber) =>
-        fiber === undefined ? Effect.void : Fiber.join(fiber).pipe(Effect.asVoid),
-      ),
-    );
-    flushMainWindowBounds = flushBoundsPersist;
+    const mainBounds = trackWindowBounds(window, {
+      label: "main",
+      enabled: persistedBounds === null || restoredPersistedBounds,
+      savedMaximized: persistedSettings.mainWindowMaximized,
+      save: desktopSettings.setMainWindowBounds,
+    });
+    flushMainWindowBounds = mainBounds.flush;
 
     yield* previewManager.setMainWindow(window);
     if (yield* Ref.get(desktopState.quitting)) {
@@ -841,12 +922,27 @@ export const make = Effect.gen(function* () {
       if (details.url !== "about:blank" || !allowedThreadPopoutNames.delete(details.frameName)) {
         return openWebLink(details);
       }
-      const { workAreaSize } = Electron.screen.getDisplayMatching(window.getBounds());
+      const display = Electron.screen.getDisplayMatching(window.getBounds());
+      const monitors = monitorsRequests.get(details.frameName);
+      let size;
+      if (monitors) {
+        const bounds = resolveMonitorsWindowBounds(
+          monitors.saved,
+          readDisplayBoundsOrEmpty(),
+          display.workArea,
+        );
+        monitors.placedOnSaved = monitors.saved === null || bounds === monitors.saved;
+        size = monitors.inactive ? { ...bounds, show: false } : bounds;
+      } else {
+        size = {
+          width: Math.min(THREAD_POPOUT_SIZE.width, display.workAreaSize.width),
+          height: Math.min(THREAD_POPOUT_SIZE.height, display.workAreaSize.height),
+        };
+      }
       return {
         action: "allow",
         overrideBrowserWindowOptions: {
-          width: Math.min(THREAD_POPOUT_SIZE.width, workAreaSize.width),
-          height: Math.min(THREAD_POPOUT_SIZE.height, workAreaSize.height),
+          ...size,
           minWidth: DesktopAppSettings.MIN_MAIN_WINDOW_SIZE.width,
           minHeight: DesktopAppSettings.MIN_MAIN_WINDOW_SIZE.height,
           autoHideMenuBar: true,
@@ -952,19 +1048,59 @@ export const make = Effect.gen(function* () {
           void runPromise(electronShell.openExternal(url));
         }
       });
+      const monitors = monitorsRequests.get(frameName);
+      monitorsRequests.delete(frameName);
+      let monitorsBounds: ReturnType<typeof trackWindowBounds> | undefined;
+      if (monitors) {
+        const bounds = trackWindowBounds(popout, {
+          label: "monitors",
+          enabled: monitors.placedOnSaved,
+          savedMaximized: monitors.maximized,
+          save: desktopSettings.setMonitorsWindowBounds,
+        });
+        monitorsBounds = bounds;
+        monitorsPopout = popout;
+        flushMonitorsWindowBounds = bounds.flush;
+        // `destroy()` emits no `close`, so quit, reload, crash and main-window close leave the
+        // window remembered. Only a close someone asked for gets here.
+        popout.on("close", () => {
+          runFork(bounds.flush);
+          if (!Ref.getUnsafe(desktopState.quitting)) runFork(rememberMonitorsPoppedOut(false));
+        });
+        runFork(rememberMonitorsPoppedOut(true));
+        // Both of these show a hidden window; neither takes focus.
+        if (monitors.maximized) popout.maximize();
+        else if (monitors.inactive) popout.showInactive();
+      }
       popout.once("closed", () => {
         threadPopouts.delete(frameName);
         if (threadPopouts.size === 0 && !window.isDestroyed()) {
           holdBackgroundThrottlingOff(window.webContents, "thread-popouts", false);
         }
+        monitorsBounds?.clear();
+        if (monitorsPopout !== popout) return;
+        monitorsPopout = null;
+        // Deferred, so it cannot destroy the main window inside a loop that is destroying all.
+        setImmediate(() => {
+          if (mainHidden && monitorsPopout === null && !window.isDestroyed()) window.destroy();
+        });
       });
     });
     // A pop-out is empty once the page that draws it reloads, crashes or closes.
     const closeThreadPopouts = () => {
+      runFork(flushMonitorsWindowBounds);
       for (const popout of threadPopouts.values()) popout.destroy();
     };
+    // The window stays for a reload or crash recovery, so it has to be seen again.
+    const closeStaleThreadPopouts = () => {
+      if (mainHidden) {
+        mainHidden = false;
+        window.showInactive();
+      }
+      closeThreadPopouts();
+    };
     // A committed load replaces the page. A link that `will-navigate` cancels does not.
-    window.webContents.on("did-navigate", closeThreadPopouts);
+    window.webContents.on("did-navigate", closeStaleThreadPopouts);
     const altMenuTap =
       environment.platform === "darwin"
         ? undefined
@@ -1039,12 +1175,34 @@ export const make = Effect.gen(function* () {
       event.preventDefault();
       window.setTitle(environment.displayName);
     });
-    window.on("resize", scheduleBoundsPersist);
-    window.on("move", scheduleBoundsPersist);
-    window.on("maximize", scheduleBoundsPersist);
-    window.on("unmaximize", scheduleBoundsPersist);
-    window.on("close", () => {
-      runFork(flushBoundsPersist);
+    window.on("close", (event) => {
+      runFork(mainBounds.flush);
+      // macOS: the page in this window draws Monitors, so the window hides while that is open.
+      if (
+        environment.platform !== "darwin" ||
+        monitorsPopout === null ||
+        monitorsPopout.isDestroyed() ||
+        Ref.getUnsafe(desktopState.quitting)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      mainHidden = true;
+      for (const popout of threadPopouts.values()) {
+        if (popout !== monitorsPopout) popout.close();
+      }
+      if (window.isFullScreen()) {
+        // Hiding a full screen window would leave its empty Space behind.
+        window.once("leave-full-screen", () => {
+          if (mainHidden) window.hide();
+        });
+        window.setFullScreen(false);
+      } else {
+        window.hide();
+      }
+    });
+    window.on("show", () => {
+      mainHidden = false;
     });
 
     if (environment.platform === "darwin") {
@@ -1147,7 +1305,7 @@ export const make = Effect.gen(function* () {
       },
     );
     window.webContents.on("render-process-gone", (_event, details) => {
-      closeThreadPopouts();
+      closeStaleThreadPopouts();
       const recoverable =
         details.reason === "crashed" ||
         details.reason === "oom" ||
@@ -1245,7 +1403,7 @@ export const make = Effect.gen(function* () {
       closeThreadPopouts();
       if (!backendHasStarted) mainClosedDuringStartup = true;
       clearDevelopmentLoadRetry();
-      clearBoundsPersist();
+      mainBounds.clear();
       if (remoteRequestHeaderOwner === window) {
         remoteRequestHeaderOwner = null;
         detachRemoteRequestHeaders();
@@ -1441,6 +1599,7 @@ export const make = Effect.gen(function* () {
       Effect.withSpan("desktop.window.handleBackendNotReady"),
     ),
     flushMainWindowBounds: Effect.suspend(() => flushMainWindowBounds).pipe(
+      Effect.andThen(Effect.suspend(() => flushMonitorsWindowBounds)),
       Effect.withSpan("desktop.window.flushMainWindowBounds"),
     ),
     dispatchMenuAction: Effect.fn("desktop.window.dispatchMenuAction")(function* (action, options) {
@@ -1465,10 +1624,23 @@ export const make = Effect.gen(function* () {
       yield* zoomWindow(window.value, direction);
     }),
     allowThreadPopout: Effect.fn("desktop.window.allowThreadPopout")(function* (name) {
+      if (name.startsWith(MONITORS_POPOUT_NAME_PREFIX)) yield* requestMonitorsPopout(name, false);
       yield* Effect.sync(() => {
         allowedThreadPopoutNames.add(name);
       });
     }),
+    allowMonitorsPopoutRestore: Effect.fn("desktop.window.allowMonitorsPopoutRestore")(
+      function* (name) {
+        const { monitorsWindowPoppedOut } = yield* desktopSettings.get;
+        if (!monitorsWindowPoppedOut || !name.startsWith(MONITORS_POPOUT_NAME_PREFIX)) return false;
+        yield* requestMonitorsPopout(name, true);
+        allowedThreadPopoutNames.add(name);
+        return true;
+      },
+    ),
+    forgetMonitorsPopout: rememberMonitorsPoppedOut(false).pipe(
+      Effect.withSpan("desktop.window.forgetMonitorsPopout"),
+    ),
     revealThreadPopout: Effect.fn("desktop.window.revealThreadPopout")(function* (name) {
       const popout = threadPopouts.get(name);
       if (popout && !popout.isDestroyed()) yield* electronWindow.reveal(popout);

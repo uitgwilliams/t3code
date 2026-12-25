@@ -1135,6 +1135,9 @@ export const DesktopAppleSpeechTranscribeInputSchema = Schema.Struct({
 export const SystemSettingsPaneSchema = Schema.Literals(["full-disk-access"]);
 export type SystemSettingsPane = typeof SystemSettingsPaneSchema.Type;
 
+/** Every name of the Monitors window starts with this, which tells it from thread pop-outs. */
+export const MONITORS_POPOUT_NAME_PREFIX = "t3-monitors-popout:";
+
 export interface DesktopBridge {
   isCustomFrontend?: () => boolean;
   restoreBundledFrontend?: () => Promise<void>;
@@ -1166,6 +1169,13 @@ export interface DesktopBridge {
    * `window.open`, so this lets the next `window.open("about:blank", name)` through.
    */
   allowThreadPopout: (name: string) => Promise<void>;
+  /**
+   * Allows the Monitors window to open again, without taking focus, when it was open at the last
+   * quit or reload. False when there is nothing to bring back.
+   */
+  allowMonitorsPopoutRestore: (name: string) => Promise<boolean>;
+  /** Monitors was taken out of its window, so it does not come back. */
+  forgetMonitorsPopout: () => Promise<void>;
   revealThreadPopout: (name: string) => Promise<void>;
   /**
    * The OS locale as a BCP-47 tag, which the renderer cannot read for itself:
