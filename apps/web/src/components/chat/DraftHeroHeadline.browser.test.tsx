@@ -1,5 +1,6 @@
 import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
 import {
   ProjectId,
   WS_METHODS,
@@ -22,7 +23,12 @@ import "~/components/ChatView";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import "~/index.css";
-import { useMonitorsUiStore } from "~/monitorsUiStore";
+import {
+  closeMonitorsPopout,
+  openMonitorsPopout,
+  useMonitorsPopoutStore,
+} from "~/monitorsPopoutStore";
+import { openMonitorMachine, useMonitorsUiStore } from "~/monitorsUiStore";
 import { applyPreviewServerSnapshot } from "~/previewStateStore";
 import { selectThreadRightPanelState, useRightPanelStore } from "~/rightPanelStore";
 import { getRouter } from "~/router";
@@ -37,7 +43,13 @@ import {
 } from "../../../test/fakeEnvironment";
 import { act, render } from "../../../test/render";
 
-const fixture = vi.hoisted(() => ({ monitors: false }));
+const fixture = vi.hoisted(() => ({
+  monitors: false,
+  // Live connections wait on these; a test calls them to change what the server does.
+  revokeMonitors: new Set<() => void>(),
+  dropConnection: new Set<() => void>(),
+  offline: false,
+}));
 
 // The socket is the only fake layer.
 vi.mock(
@@ -53,22 +65,30 @@ vi.mock(
       layer: Layer.succeed(actual.ConnectionDriver, {
         ...fakeDriver,
         connect: (entry) =>
-          fakeDriver.connect(entry).pipe(
+          (fixture.offline ? Effect.never : fakeDriver.connect(entry)).pipe(
             Effect.map((lease) => ({
               ...lease,
               session: {
                 ...lease.session,
                 initialConfig: Effect.map(lease.session.initialConfig, withMonitorsCapabilities),
                 subscribeServerConfig: (input) =>
-                  lease.session
-                    .subscribeServerConfig(input)
-                    .pipe(
-                      Stream.map((event) =>
-                        event.type === "snapshot"
-                          ? { ...event, config: withMonitorsCapabilities(event.config) }
-                          : event,
-                      ),
+                  lease.session.subscribeServerConfig(input).pipe(
+                    Stream.map((event) =>
+                      event.type === "snapshot"
+                        ? { ...event, config: withMonitorsCapabilities(event.config) }
+                        : event,
                     ),
+                    Stream.merge(Stream.fromEffect(revokedSnapshot(lease.session.initialConfig))),
+                  ),
+                closed: Effect.promise(
+                  () => new Promise<void>((resolve) => fixture.dropConnection.add(resolve)),
+                ).pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      new ConnectionTransientError({ reason: "transport", detail: "Dropped" }),
+                    ),
+                  ),
+                ),
               },
             })),
           ),
@@ -77,7 +97,7 @@ vi.mock(
   },
 );
 
-function withMonitorsCapabilities(config: ServerConfig): ServerConfig {
+function withMonitorsCapabilities(config: ServerConfig, monitors = true): ServerConfig {
   if (!fixture.monitors) return config;
   return {
     ...config,
@@ -86,12 +106,26 @@ function withMonitorsCapabilities(config: ServerConfig): ServerConfig {
       capabilities: {
         ...config.environment.capabilities,
         issues: true,
-        monitors: true,
+        monitors,
         pullRequests: true,
         serverBrowser: true,
       },
     },
   };
+}
+
+// The config again, without the capability, once a test takes Monitors away.
+function revokedSnapshot<E, R>(initialConfig: Effect.Effect<ServerConfig, E, R>) {
+  return Effect.promise(
+    () => new Promise<void>((resolve) => fixture.revokeMonitors.add(resolve)),
+  ).pipe(
+    Effect.andThen(Effect.orDie(initialConfig)),
+    Effect.map((config) => ({
+      version: 1 as const,
+      type: "snapshot" as const,
+      config: withMonitorsCapabilities(config, false),
+    })),
+  );
 }
 
 it("starting without a project moves focus to the newly mounted General trigger", async () => {
@@ -223,6 +257,10 @@ describe("Monitors docking", () => {
   const maximize = () => page.getByRole("button", { name: "Maximize panel" });
   const monitors = () => page.getByRole("complementary", { name: "Monitors" });
 
+  let currentRouter: ReturnType<typeof getRouter> | undefined;
+  // Live `monitors` subscriptions.
+  let feeds = 0;
+
   async function setup(path = threadPath) {
     await using resources = new AsyncDisposableStack();
     fixture.monitors = true;
@@ -230,7 +268,15 @@ describe("Monitors docking", () => {
     resources.defer(() => {
       fixture.monitors = false;
     });
-    resources.use(answerRpc(WS_METHODS.subscribeMonitors, () => Stream.make(snapshot)));
+    feeds = 0;
+    resources.use(
+      answerRpc(WS_METHODS.subscribeMonitors, () =>
+        Stream.suspend(() => {
+          feeds += 1;
+          return Stream.concat(Stream.make(snapshot), Stream.never);
+        }).pipe(Stream.ensuring(Effect.sync(() => void (feeds -= 1)))),
+      ),
+    );
     useMonitorsUiStore.setState({ mode: "off", width: 480, tab: "overview" });
     useRightPanelStore.setState({ byThreadKey: {}, userActionRevisionByThreadKey: {} });
     __setClientSettingsForTests({
@@ -239,6 +285,7 @@ describe("Monitors docking", () => {
     });
     await page.viewport(1480, 900);
     const router = getRouter(createMemoryHistory({ initialEntries: [path] }));
+    currentRouter = router;
     await router.load();
     resources.use(
       await render(<AppRoot router={router} />, {
@@ -421,6 +468,213 @@ describe("Monitors docking", () => {
     expect(page.getByText("Upload", { exact: true }).element().nextElementSibling).toHaveClass(
       "tabular-nums",
     );
+  });
+
+  // The desktop app is what offers the pop-out. Stubbed after the app has mounted, so only the
+  // Monitors controls see a bridge.
+  async function setupDesktop(path?: string) {
+    await using resources = new AsyncDisposableStack();
+    resources.use(await setup(path));
+    const bridge = {
+      allowThreadPopout: vi.fn(async () => {}),
+      revealThreadPopout: vi.fn(async () => {}),
+      revealWindow: vi.fn(async () => {}),
+      // The app reads these once a bridge exists.
+      getLocalEnvironmentBootstraps: () => [],
+      getLocalEnvironmentEnabled: () => true,
+      onMenuAction: () => () => {},
+      getWindowZoomFactor: () => 1,
+    };
+    vi.stubGlobal("desktopBridge", bridge);
+    resources.defer(async () => {
+      await act(() => closeMonitorsPopout());
+      vi.unstubAllGlobals();
+    });
+    return Object.assign(resources.move(), { bridge, router: currentRouter! });
+  }
+
+  const popoutView = () => useMonitorsPopoutStore.getState().popout?.window as typeof window;
+  const inPopout = (selector: string) =>
+    popoutView()?.document.querySelector<HTMLElement>(selector) ?? null;
+  const clickInPopout = async (label: string) => {
+    await vi.waitFor(() => expect(inPopout(`[aria-label="${label}"]`)).not.toBeNull());
+    await act(() => inPopout(`[aria-label="${label}"]`)!.click());
+  };
+  const popOutButton = () => page.getByRole("button", { name: "Pop out Monitors" });
+  const monitorsShortcut = () => userEvent.keyboard("{Control>}{Shift>}U{/Shift}{/Control}");
+
+  async function popOutDocked() {
+    await toggleMonitors().click();
+    await expect.element(monitors()).toBeVisible();
+    await page.getByRole("button", { name: "Development host" }).click();
+    await popOutButton().click();
+    await vi.waitFor(() =>
+      expect(inPopout('[aria-pressed="true"]')?.textContent).toBe("Development host"),
+    );
+  }
+
+  it("offers no pop-out outside the desktop app", async () => {
+    await using _app = await setup();
+    await toggleMonitors().click();
+    await expect.element(monitors()).toBeVisible();
+    expect(popOutButton().query()).toBeNull();
+  });
+
+  it("moves docked Monitors to one window with one feed and docks it back", async () => {
+    await using app = await setupDesktop();
+    await popOutDocked();
+    await expect.element(monitors()).not.toBeInTheDocument();
+    expect(useMonitorsUiStore.getState().mode).toBe("off");
+    await vi.waitFor(() => expect(popoutView().document.title).toBe("Monitors"));
+    await vi.waitFor(() => expect(feeds).toBe(1));
+    expect(inPopout('[aria-label="Pop out Monitors"]')).toBeNull();
+
+    await clickInPopout("Dock Monitors");
+    await expect.element(monitors()).toBeVisible();
+    expect(useMonitorsPopoutStore.getState().popout).toBeNull();
+    expect(app.bridge.revealWindow).toHaveBeenCalled();
+    expect(useMonitorsUiStore.getState()).toMatchObject({ mode: "docked", tab: "host:host" });
+    await vi.waitFor(() => expect(feeds).toBe(1));
+  });
+
+  it("brings its window forward instead of opening a second view", async () => {
+    await using app = await setupDesktop();
+    await popOutDocked();
+    const view = popoutView();
+    const revealed = () => app.bridge.revealThreadPopout.mock.calls.length;
+
+    await toggleMonitors().click();
+    expect(revealed()).toBe(1);
+    await monitorsShortcut();
+    expect(revealed()).toBe(2);
+    await page.getByRole("link", { name: "Monitors" }).click();
+    expect(revealed()).toBe(3);
+    await act(() => openMonitorMachine());
+    expect(revealed()).toBe(4);
+    expect(useMonitorsUiStore.getState()).toMatchObject({ mode: "off", tab: "host:local" });
+    expect(app.bridge.revealThreadPopout).toHaveBeenCalledWith("t3-monitors-popout");
+    await expect.element(monitors()).not.toBeInTheDocument();
+    expect(app.router.state.location.pathname).toBe(threadPath);
+    expect(popoutView()).toBe(view);
+    expect(feeds).toBe(1);
+  });
+
+  it("stays open while the main window moves, and leaves no feed when it closes", async () => {
+    await using app = await setupDesktop();
+    await popOutDocked();
+    const view = popoutView();
+    await act(() => app.router.history.push("/issues"));
+    await expect.element(page.getByRole("heading", { level: 1, name: "Issues" })).toBeVisible();
+    expect(popoutView()).toBe(view);
+    expect(view.closed).toBe(false);
+
+    // The window's own close button.
+    await act(() => view.close());
+    await vi.waitFor(() => expect(useMonitorsPopoutStore.getState().popout).toBeNull());
+    expect(useMonitorsUiStore.getState().mode).toBe("off");
+    await vi.waitFor(() => expect(feeds).toBe(0));
+    await expect.element(monitors()).not.toBeInTheDocument();
+  });
+
+  it("returns where Monitors was opened from, and expands back onto the page", async () => {
+    await using app = await setupDesktop();
+    await toggleMonitors().click();
+    await page.getByRole("button", { name: "Expand Monitors" }).click();
+    await expect.element(page.getByTitle("Back")).toBeVisible();
+    await popOutButton().click();
+    await vi.waitFor(() => expect(app.router.state.location.pathname).toBe(threadPath));
+    expect(popoutView()).toBeDefined();
+
+    await clickInPopout("Expand Monitors");
+    await expect.element(page.getByTitle("Back")).toBeVisible();
+    expect(useMonitorsPopoutStore.getState().popout).toBeNull();
+    await vi.waitFor(() => expect(feeds).toBe(1));
+  });
+
+  it("shows no second view on the Monitors page", async () => {
+    await using app = await setupDesktop();
+    await popOutDocked();
+    await act(() => app.router.navigate({ to: "/monitors", search: { tab: "overview" } }));
+    await expect.element(page.getByText("Monitors is in its own window")).toBeVisible();
+    // The pop-out keeps its own selection, and stays the only feed.
+    expect(useMonitorsUiStore.getState().tab).toBe("host:host");
+    expect(feeds).toBe(1);
+    await monitorsShortcut();
+    expect(app.bridge.revealThreadPopout).toHaveBeenCalled();
+
+    await page.getByRole("button", { name: "Bring back here" }).click();
+    await expect.element(page.getByTitle("Back")).toBeVisible();
+    expect(useMonitorsPopoutStore.getState().popout).toBeNull();
+    expect(app.router.state.location.search).toEqual({ tab: "host:host" });
+  });
+
+  it("opens one window for two requests, and another right after it closes", async () => {
+    await using _app = await setupDesktop();
+    using open = vi.spyOn(window, "open");
+    const opened = vi.fn();
+    await act(async () => {
+      await Promise.all([openMonitorsPopout(opened), openMonitorsPopout(opened)]);
+    });
+    expect(open).toHaveBeenCalledOnce();
+    expect(opened).toHaveBeenCalledOnce();
+
+    const first = popoutView();
+    await act(async () => {
+      closeMonitorsPopout();
+      await openMonitorsPopout(opened);
+    });
+    expect(popoutView()).not.toBe(first);
+    expect(popoutView().closed).toBe(false);
+  });
+
+  it("leaves nothing behind when closed before it is ready", async () => {
+    await using _app = await setupDesktop();
+    using open = vi.spyOn(window, "open");
+    const opened = vi.fn();
+    await act(async () => {
+      const result = openMonitorsPopout(opened);
+      closeMonitorsPopout();
+      expect(await result).toBe(true);
+    });
+    expect(open).not.toHaveBeenCalled();
+    expect(opened).not.toHaveBeenCalled();
+    expect(useMonitorsPopoutStore.getState().popout).toBeNull();
+  });
+
+  it("says when the window cannot be opened and keeps the docked panel", async () => {
+    await using _app = await setupDesktop();
+    using _open = vi.spyOn(window, "open").mockReturnValue(null);
+    await toggleMonitors().click();
+    await popOutButton().click();
+    await expect.element(page.getByText("Could not open the Monitors window")).toBeVisible();
+    await expect.element(monitors()).toBeVisible();
+    expect(useMonitorsUiStore.getState().mode).toBe("docked");
+  });
+
+  it("stays open through a dropped connection", async () => {
+    await using _app = await setupDesktop();
+    await popOutDocked();
+    using _online = { [Symbol.dispose]: () => void (fixture.offline = false) };
+    await act(() => {
+      fixture.offline = true;
+      for (const drop of fixture.dropConnection) drop();
+      fixture.dropConnection.clear();
+    });
+    await vi.waitFor(() =>
+      expect(popoutView().document.body.textContent).toContain("Server disconnected"),
+    );
+  });
+
+  // Last: the connection keeps the revoked config.
+  it("closes once the server takes Monitors away", async () => {
+    await using _app = await setupDesktop();
+    await popOutDocked();
+    const view = popoutView();
+    await act(() => {
+      for (const revoke of fixture.revokeMonitors) revoke();
+    });
+    await vi.waitFor(() => expect(useMonitorsPopoutStore.getState().popout).toBeNull());
+    expect(view.closed).toBe(true);
   });
 });
 

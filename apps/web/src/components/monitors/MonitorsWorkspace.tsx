@@ -2,7 +2,14 @@ import { useAtomValue } from "@effect/atom-react";
 import { type EnvironmentId, type MonitorMachine, type MonitorsSnapshot } from "@t3tools/contracts";
 import { AsyncResult } from "effect/reactivity";
 import { T, useGT } from "gt-react";
-import { ActivityIcon, ArrowLeftIcon, Maximize2Icon, PanelRightIcon, XIcon } from "lucide-react";
+import {
+  ActivityIcon,
+  ArrowLeftIcon,
+  Maximize2Icon,
+  PanelRightIcon,
+  PictureInPicture2Icon,
+  XIcon,
+} from "lucide-react";
 import { useRef, type ReactNode } from "react";
 import { useNowSecond } from "../../hooks/useNowSecond";
 import { formatBytes } from "../../lib/formatBytes";
@@ -130,6 +137,10 @@ interface Props {
   expanded: boolean;
   onClose: () => void;
   onSwitch: (() => void) | undefined;
+  /** Moves Monitors to its own window. */
+  onPopOut?: (() => void) | undefined;
+  /** Set only in that window: moves Monitors back beside the main window's page. */
+  onDock?: (() => void) | undefined;
 }
 
 function MonitorReadings({
@@ -230,6 +241,8 @@ export function MonitorsWorkspace({
   expanded,
   onClose,
   onSwitch,
+  onPopOut,
+  onDock,
   tab,
   onTab,
 }: Props & {
@@ -247,7 +260,9 @@ export function MonitorsWorkspace({
       <header
         className={cn(
           "flex h-(--workspace-topbar-height) shrink-0 items-center gap-2 border-b px-3",
-          expanded && COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+          (expanded || onDock) && COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS,
+          // The pop-out has no title bar of its own, so this header moves the window.
+          onDock && "drag-region",
         )}
       >
         {expanded && action(gt`Back`, <ArrowLeftIcon />, onClose)}
@@ -255,6 +270,8 @@ export function MonitorsWorkspace({
         <h1 className="mr-auto text-sm font-semibold">
           <T>Monitors</T>
         </h1>
+        {onPopOut && action(gt`Pop out Monitors`, <PictureInPicture2Icon />, onPopOut)}
+        {onDock && action(gt`Dock Monitors`, <PanelRightIcon />, onDock)}
         {onSwitch &&
           action(
             expanded ? gt`Dock Monitors` : gt`Expand Monitors`,

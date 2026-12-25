@@ -1,9 +1,14 @@
-import { createFileRoute, useRouter } from "@tanstack/react-router";
+import { createFileRoute } from "@tanstack/react-router";
 import { useEffect } from "react";
 import { MonitorsWorkspace } from "../components/monitors/MonitorsWorkspace";
 import { useMonitorsAccess } from "../components/monitors/monitors.logic";
-import { useNavigateToMainApp } from "../components/sidebar/mainAppLocation";
+import {
+  PoppedOutMonitorsState,
+  useLeaveMonitorsPage,
+  usePopOutMonitors,
+} from "../components/monitors/MonitorsPopout";
 import { SidebarInset } from "../components/ui/sidebar";
+import { closeMonitorsPopout, useMonitorsPopoutStore } from "../monitorsPopoutStore";
 import { rememberMonitorsTab, useMonitorsUiStore } from "../monitorsUiStore";
 
 export const Route = createFileRoute("/_chat/monitors")({
@@ -16,20 +21,28 @@ export const Route = createFileRoute("/_chat/monitors")({
 function MonitorsPage() {
   const { tab } = Route.useSearch();
   const navigate = Route.useNavigate();
-  const router = useRouter();
-  const backToMain = useNavigateToMainApp();
-  const back = () => {
-    if (router.state.location.state.monitorsReturn && router.history.canGoBack()) {
-      router.history.back();
-    } else {
-      void backToMain();
-    }
-  };
+  const back = useLeaveMonitorsPage();
+  const popOut = usePopOutMonitors();
+  const poppedOut = useMonitorsPopoutStore((state) => state.popout !== null);
   const access = useMonitorsAccess();
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- persists the URL selection for the dock
   useEffect(() => {
-    rememberMonitorsTab(tab);
+    // The pop-out owns the selection while it is open.
+    if (useMonitorsPopoutStore.getState().popout === null) rememberMonitorsTab(tab);
   }, [tab]);
+  if (poppedOut) {
+    return (
+      <SidebarInset className="h-dvh min-h-0 overflow-hidden">
+        <PoppedOutMonitorsState
+          onBringBack={() => {
+            const search = { tab: useMonitorsUiStore.getState().tab };
+            void navigate({ search, state: (previous) => previous, replace: true });
+            closeMonitorsPopout();
+          }}
+        />
+      </SidebarInset>
+    );
+  }
   return (
     <SidebarInset className="h-dvh min-h-0 overflow-hidden">
       <MonitorsWorkspace
@@ -40,6 +53,7 @@ function MonitorsPage() {
           void navigate({ search: { tab }, state: (previous) => previous, replace: true })
         }
         onClose={back}
+        onPopOut={popOut && (() => popOut(back))}
         onSwitch={
           access.environmentId
             ? () => {

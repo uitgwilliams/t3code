@@ -1107,6 +1107,36 @@ describe("DesktopWindow", () => {
     }),
   );
 
+  it.effect("keeps a reopened Monitors pop-out when the previous one reports closed late", () =>
+    Effect.gen(function* () {
+      const fakeWindow = makeFakeBrowserWindow();
+      const first = makeFakeBrowserWindow();
+      const second = makeFakeBrowserWindow();
+      const layer = layerTest({
+        window: fakeWindow.window,
+        createCount: yield* Ref.make(0),
+        mainWindow: yield* Ref.make<Option.Option<Electron.BrowserWindow>>(Option.none()),
+      });
+
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        yield* desktopWindow.handleBackendReady(new URL("http://127.0.0.1:3773"));
+
+        const didCreateWindow = fakeWindow.webContentsListeners.get("did-create-window");
+        if (!didCreateWindow) {
+          return yield* Effect.die("did-create-window listener was not registered");
+        }
+        const frameName = "t3-monitors-popout";
+        didCreateWindow(first.window, { frameName });
+        didCreateWindow(second.window, { frameName });
+        first.windowListeners.get("closed")?.();
+
+        const open = yield* desktopWindow.threadPopout(frameName);
+        assert.strictEqual(Option.getOrUndefined(open), second.window);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
   it.effect("handles the quit shortcut only from a focused Browser page", () =>
     Effect.gen(function* () {
       const fakeWindow = makeFakeBrowserWindow();

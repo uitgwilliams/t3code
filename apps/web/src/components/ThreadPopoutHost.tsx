@@ -48,7 +48,7 @@ import { SharedTooltipProvider } from "./ui/shared-tooltip";
  * to show that place: in the window of the thread it names, or else in the main window, which
  * comes to the front.
  */
-function createPopoutRouter(router: AppRouter): AppRouter {
+export function createPopoutRouter(router: AppRouter): AppRouter {
   const navigate = (options: NavigateOptions) => {
     const location = router.buildLocation(options);
     const target = useThreadPopoutStore
@@ -79,7 +79,7 @@ const MAIN_WINDOW_COMMANDS = [
  * A pop-out window's own keys and focus: moving between its areas, and the app-wide commands,
  * which run in the main window. The chat registers its thread's commands itself.
  */
-function startPopoutWindow(view: Window): () => void {
+export function startPopoutWindow(view: Window): () => void {
   const commands: CommandHandlers = {};
   for (const command of MAIN_WINDOW_COMMANDS) {
     commands[command] = (event) => {

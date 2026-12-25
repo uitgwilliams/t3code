@@ -2,6 +2,8 @@ import * as Schema from "effect/Schema";
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 
+import { revealMonitorsPopout } from "./monitorsPopoutStore";
+
 declare module "@tanstack/react-router" {
   interface HistoryState {
     monitorsReturn?: boolean;
@@ -30,7 +32,9 @@ export const useMonitorsUiStore = create<Preferences>()(
   }),
 );
 
+/** Monitors in its own window comes to the front; no second view opens. */
 export function toggleMonitorsDock() {
+  if (revealMonitorsPopout()) return;
   useMonitorsUiStore.setState(({ mode }) => ({ mode: mode === "docked" ? "off" : "docked" }));
 }
 
@@ -39,5 +43,7 @@ export function rememberMonitorsTab(tab: string) {
 }
 
 export function openMonitorMachine() {
-  useMonitorsUiStore.setState({ mode: "docked", tab: "host:local" });
+  useMonitorsUiStore.setState({ tab: "host:local" });
+  if (revealMonitorsPopout()) return;
+  useMonitorsUiStore.setState({ mode: "docked" });
 }

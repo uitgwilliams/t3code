@@ -41,6 +41,7 @@ import {
 } from "../ui/sidebar";
 import { useEnvironments } from "../../state/environments";
 import { useMonitorsAccess } from "../monitors/monitors.logic";
+import { revealMonitorsPopout } from "../../monitorsPopoutStore";
 import { useMonitorsUiStore } from "../../monitorsUiStore";
 import { offersOperations } from "../operations/overview.logic";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
@@ -130,7 +131,7 @@ function SidebarMonitorsLink() {
             />
           }
           onClick={(event) => {
-            if (selected) event.preventDefault();
+            if (revealMonitorsPopout() || selected) event.preventDefault();
             setOpenMobile(false);
           }}
         >

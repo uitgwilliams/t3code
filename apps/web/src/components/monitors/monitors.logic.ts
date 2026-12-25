@@ -2,7 +2,7 @@ import { AuthDiagnosticsReadScope, type MonitorMachine } from "@t3tools/contract
 import { useOwnerWindow } from "../../lib/ownerWindow";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useEnvironmentPresentation } from "../../state/presentation";
-import { useEnvironmentScope } from "../../state/session";
+import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
 
 export function offersMonitors(support: boolean | undefined, canRead: boolean) {
   return support === true && canRead;
@@ -21,6 +21,18 @@ export function useMonitorsAccess() {
       : null,
     connected: presentation?.connection.phase === "connected",
   };
+}
+
+/**
+ * The server answered that Monitors is not to be had. A dropped connection, or a session that has
+ * not answered yet, is not that.
+ */
+export function useMonitorsAccessLost(): boolean {
+  const environmentId = usePrimaryEnvironmentId();
+  const { presentation } = useEnvironmentPresentation(environmentId);
+  const denied = useEnvironmentScopeDenied(environmentId, AuthDiagnosticsReadScope);
+  const config = presentation?.serverConfig;
+  return denied || (config != null && config.environment.capabilities.monitors !== true);
 }
 
 export function useMainWindowMonitorsAvailable() {
