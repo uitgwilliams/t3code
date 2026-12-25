@@ -464,6 +464,7 @@ export const make = Effect.gen(function* () {
         : [];
       const resentRuns: Array<OrchestrationV2ThreadProjection["runs"][number]> = [];
       const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
+      const resendLimitedRunIds = new Set<string>();
       for (const run of unattendedRuns) {
         if (
           restartContinuationBlocked(projection, run, now, false) ||
@@ -496,6 +497,7 @@ export const make = Effect.gen(function* () {
             threadId: projection.thread.id,
             runId: run.id,
           });
+          resendLimitedRunIds.add(run.id);
           continue;
         }
         resentRuns.push(run);
@@ -880,7 +882,9 @@ export const make = Effect.gen(function* () {
             completedAt: now,
             updatedAt: now,
             type: "system_notice",
-            message: detail,
+            message: resendLimitedRunIds.has(run.id)
+              ? `Cancelled because the server ${trigger === "startup" ? "restarted" : "shut down"} before the provider accepted this prompt. It was already sent again ${MAX_RESENDS} times, the maximum, and will not be sent again automatically.`
+              : detail,
           },
         });
       }

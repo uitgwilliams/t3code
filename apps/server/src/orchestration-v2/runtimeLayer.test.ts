@@ -4946,7 +4946,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect.each(["startup"] as const)(
-    "sends a delegated task's prompt again after a %s cut it before the provider accepted it",
+    "sends a delegated task's prompt again after a %s cut it before the provider accepted it, up to the limit",
     (trigger) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -5058,6 +5058,89 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           status: "running",
           result: null,
         });
+
+        const notices = (id: ThreadId) =>
+          orchestrator
+            .getThreadProjection(id)
+            .pipe(
+              Effect.map((projection) =>
+                projection.turnItems.flatMap((item) =>
+                  item.type === "system_notice" ? [item.message] : [],
+                ),
+              ),
+            );
+        const resendCommandId = CommandId.make(`command:restart-resend:${run.id}`);
+        // Only a resend the worker claimed counts towards the limit.
+        const claimResend = Effect.gen(function* () {
+          let claimed = Option.getOrThrow(yield* outbox.claimNext({ workerId: "resend-limit" }));
+          while (claimed.commandId !== resendCommandId) {
+            claimed = Option.getOrThrow(yield* outbox.claimNext({ workerId: "resend-limit" }));
+          }
+        });
+        for (let restart = 2; restart <= 3; restart++) {
+          yield* claimResend;
+          yield* TestClock.adjust("1 second");
+          yield* recovery.reconcile("startup");
+          yield* expectResent;
+          assert.deepEqual(yield* notices(threadId), []);
+        }
+        yield* claimResend;
+
+        // Another run cut by the same restart, after its provider had finished the turn.
+        const otherThreadId = ThreadId.make(`${parentThreadId}:other`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${otherThreadId}:create`),
+          threadId: otherThreadId,
+          projectId: ProjectId.make(`${parentThreadId}:project`),
+          title: "Other",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${otherThreadId}:message`),
+          threadId: otherThreadId,
+          messageId: MessageId.make(`${otherThreadId}:message`),
+          text: "Keep working",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        const otherRun = (yield* orchestrator.getThreadProjection(otherThreadId)).runs[0]!;
+        yield* (yield* EventSink.EventSinkV2).write({
+          events: [
+            {
+              id: EventId.make(`${otherThreadId}:waiting:run`),
+              type: "run.updated",
+              threadId: otherThreadId,
+              runId: otherRun.id,
+              occurredAt: startedAt,
+              payload: { ...otherRun, status: "waiting", startedAt },
+            },
+          ],
+        });
+        yield* TestClock.adjust("1 second");
+        yield* recovery.reconcile("startup");
+        assert.deepEqual(yield* notices(threadId), [
+          "Cancelled because the server restarted before the provider accepted this prompt. It was already sent again 3 times, the maximum, and will not be sent again automatically.",
+        ]);
+        assert.deepEqual(yield* notices(otherThreadId), [
+          "Cancelled because the server restarted before the provider work completed.",
+        ]);
+        assert.deepEqual(
+          (yield* outbox.listByCommandId(resendCommandId)).filter(
+            (effect) => effect.status === "pending" || effect.status === "running",
+          ),
+          [],
+        );
       }),
   );
 });
