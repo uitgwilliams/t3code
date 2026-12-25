@@ -1,12 +1,19 @@
 import { describe, expect, it } from "@effect/vitest";
-import { mFallback } from "gt-i18n";
+import {
+  ProjectId,
+  ProviderInstanceId,
+  ScheduledTaskId,
+  type ScheduledTask,
+} from "@t3tools/contracts";
 
+import "../../platform/intlPolyfills.ts";
+import { applyLanguage, m } from "../../i18n/messages.ts";
 import {
   DEFAULT_SCHEDULE,
-  describeSchedule,
+  modelRouteErrorLabel,
+  scheduledTaskRunNotices,
   scheduleDraftForTask,
   scheduleFromDraft,
-  toggleWeekday,
 } from "./scheduledTaskForm.ts";
 
 describe("scheduleDraftForTask", () => {
@@ -16,14 +23,18 @@ describe("scheduleDraftForTask", () => {
     expect(scheduleFromDraft(draft)).toEqual({ type: "interval", everyMs: 60_000 });
   });
 
-  it("round-trips dedupe settings and rejects invalid windows", () => {
+  it("sends dedupe settings only when edited and rejects invalid windows", () => {
     const dedupe = {
       replayKey: "{{headers.delivery-id}}",
       coalesceKey: "{{body.id}}",
       coalesceWindowSeconds: 3600,
     };
     const draft = scheduleDraftForTask({ schedule: { type: "webhook", signature: null, dedupe } });
-    expect(scheduleFromDraft(draft)).toMatchObject({ dedupe });
+    expect(scheduleFromDraft(draft)).toStrictEqual({
+      type: "webhook",
+      signature: null,
+      maxDeliveryAgeMinutes: null,
+    });
     expect(
       scheduleFromDraft({
         ...draft,
@@ -31,14 +42,15 @@ describe("scheduleDraftForTask", () => {
         coalesceKey: " \t ",
         coalesceWindowSeconds: "",
       }),
-    ).toMatchObject({ dedupe: {} });
+    ).toStrictEqual({ type: "webhook", signature: null, maxDeliveryAgeMinutes: null, dedupe: {} });
     expect(
       scheduleFromDraft({
         ...draft,
         replayKey: `  ${dedupe.replayKey}  `,
         coalesceKey: `\t${dedupe.coalesceKey}\n`,
+        coalesceWindowSeconds: "240",
       }),
-    ).toMatchObject({ dedupe });
+    ).toMatchObject({ dedupe: { ...dedupe, coalesceWindowSeconds: 240 } });
     expect(
       scheduleFromDraft({ ...draft, replayKey: "", coalesceKey: "", coalesceWindowSeconds: "" }),
     ).toMatchObject({ dedupe: {} });
@@ -56,7 +68,7 @@ describe("scheduleDraftForTask", () => {
     const saved = scheduleFromDraft(
       scheduleDraftForTask({ schedule: { type: "webhook", signature } }),
     );
-    expect(saved).toEqual({ type: "webhook", signature, maxDeliveryAgeMinutes: null, dedupe: {} });
+    expect(saved).toEqual({ type: "webhook", signature, maxDeliveryAgeMinutes: null });
     expect(saved?.type === "webhook" && saved.signature && "secret" in saved.signature).toBe(false);
   });
 
@@ -114,20 +126,108 @@ it("rejects dedupe keys without valid request placeholders", () => {
   ).toBeNull();
 });
 
-describe("describeSchedule", () => {
-  it("names interval and webhook schedules", () => {
-    const describe = (schedule: Parameters<typeof describeSchedule>[0]["schedule"]) =>
-      describeSchedule({ schedule, nextRunAt: null }, undefined, mFallback, "en");
-    expect(describe({ type: "interval", everyMs: 7_200_000 })).toBe("Every 2 hours");
-    expect(describe({ type: "interval", everyMs: 5_400_000 })).toBe("Every 1 hour 30 minutes");
-    expect(describe({ type: "interval", everyMs: 60_000 })).toBe("Every minute");
-    expect(describe({ type: "webhook", signature: null })).toBe("On webhook");
+describe("modelRouteErrorLabel", () => {
+  it("maps strict model-route hold reason codes to translated labels and keeps other errors", async () => {
+    try {
+      await applyLanguage("en", []);
+      expect(modelRouteErrorLabel("coordinator_hold", m)).toBe("Waiting for coordinator");
+      expect(modelRouteErrorLabel("resolver_unconfigured", m)).toBe("Model router not configured");
+      expect(modelRouteErrorLabel("resolver_failed", m)).toBe("Model router failed");
+      expect(modelRouteErrorLabel("resolver_timeout", m)).toBe("Model router timed out");
+      expect(modelRouteErrorLabel("resolver_invalid_output", m)).toBe(
+        "Invalid model router output",
+      );
+      expect(modelRouteErrorLabel("target_unverifiable", m)).toBe("Target model unavailable");
+      expect(modelRouteErrorLabel("Thread was deleted.", m)).toBe("Thread was deleted.");
+
+      await applyLanguage("de", []);
+      expect(modelRouteErrorLabel("resolver_timeout", m)).toBe(
+        "Zeitüberschreitung beim Modell-Router",
+      );
+    } finally {
+      await applyLanguage("en", []);
+    }
   });
 });
 
-describe("toggleWeekday", () => {
-  it("adds in order and removes", () => {
-    expect(toggleWeekday([1, 5], 3)).toEqual([1, 3, 5]);
-    expect(toggleWeekday([1, 3, 5], 3)).toEqual([1, 5]);
+function makeScheduledTask(overrides: Partial<ScheduledTask>): ScheduledTask {
+  return {
+    id: ScheduledTaskId.make("task-1"),
+    title: "Strict task",
+    prompt: "Check status",
+    enabled: true,
+    schedule: { type: "interval", everyMs: 60_000 },
+    projectId: ProjectId.make("project-1"),
+    threadId: null,
+    threadMode: "new_thread",
+    workspaceStrategy: { type: "root" },
+    modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
+    runtimeMode: "full-access",
+    sendMode: "auto",
+    interactionMode: "default",
+    createdBy: "user",
+    creationSource: "mobile",
+    createdAt: "2026-09-17T00:00:00.000Z",
+    updatedAt: "2026-09-17T00:00:00.000Z",
+    nextRunAt: "2026-09-17T00:01:00.000Z",
+    lastRunAt: "2026-09-17T00:00:00.000Z",
+    lastRunStatus: "never",
+    lastRunError: null,
+    runCount: 0,
+    ...overrides,
+  };
+}
+
+describe("scheduledTaskRunNotices", () => {
+  it("formats held tasks from lastRunStatus and modelRouteError even when lastRunError is null", async () => {
+    const heldWithReason = makeScheduledTask({
+      lastRunStatus: "held",
+      lastRunError: null,
+      modelRouteError: "coordinator_hold",
+    });
+    const heldTimedOut = makeScheduledTask({
+      lastRunStatus: "held",
+      lastRunError: null,
+      modelRouteError: "resolver_timeout",
+    });
+    const heldWithoutReason = makeScheduledTask({
+      lastRunStatus: "held",
+      lastRunError: null,
+      modelRouteError: null,
+    });
+    const failed = makeScheduledTask({
+      lastRunStatus: "failed",
+      lastRunError: "Thread was deleted.",
+      modelRouteError: null,
+    });
+    const succeeded = makeScheduledTask({
+      lastRunStatus: "succeeded",
+      lastRunError: null,
+      modelRouteError: null,
+    });
+
+    try {
+      await applyLanguage("en", []);
+      expect(scheduledTaskRunNotices(heldWithReason, m)).toEqual([
+        { tone: "warning", text: "Held: Waiting for coordinator" },
+      ]);
+      expect(scheduledTaskRunNotices(heldWithoutReason, m)).toEqual([
+        { tone: "warning", text: "Held" },
+      ]);
+      expect(scheduledTaskRunNotices(failed, m)).toEqual([
+        { tone: "danger", text: "Last run failed: Thread was deleted." },
+      ]);
+      expect(scheduledTaskRunNotices(succeeded, m)).toEqual([]);
+
+      await applyLanguage("de", []);
+      expect(scheduledTaskRunNotices(heldTimedOut, m)).toEqual([
+        { tone: "warning", text: "Zurückgestellt: Zeitüberschreitung beim Modell-Router" },
+      ]);
+      expect(scheduledTaskRunNotices(heldWithoutReason, m)).toEqual([
+        { tone: "warning", text: "Zurückgestellt" },
+      ]);
+    } finally {
+      await applyLanguage("en", []);
+    }
   });
 });

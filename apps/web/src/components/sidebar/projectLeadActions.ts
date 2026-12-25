@@ -3,7 +3,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/model
 import { isListedThreadLineage, type ContextMenuItem } from "@t3tools/contracts";
 import { msg } from "gt-react";
 
-import { m } from "../../i18n/messages";
+import type { MessageResolver } from "../../i18n/messages";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { readProject } from "../../state/entities";
 import { projectEnvironment } from "../../state/projects";
@@ -13,6 +13,7 @@ export type ProjectLeadAction = "make-project-lead" | "clear-project-lead";
 
 export function projectLeadAction(
   thread: EnvironmentThreadShell,
+  m: MessageResolver,
 ): ContextMenuItem<ProjectLeadAction>[] {
   const project = readProject(scopeProjectRef(thread.environmentId, thread.projectId));
   if (

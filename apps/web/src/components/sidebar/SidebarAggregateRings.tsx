@@ -2,6 +2,7 @@ import {
   createContext,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
   useRef,
   useState,
@@ -10,6 +11,7 @@ import {
 import { shallow } from "zustand/vanilla/shallow";
 import { part, plural, useGT } from "gt-react";
 import {
+  ChevronDownIcon,
   CircleAlertIcon,
   CircleCheckIcon,
   CircleDashedIcon,
@@ -22,17 +24,20 @@ import { cn } from "~/lib/utils";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import {
   AGGREGATE_RING_ORDER,
+  SHOW_MORE_RING_RADIUS,
   aggregateRingCountsKey,
   fitAggregateRingGroups,
   hasAnyAggregateRingCounts,
   normalizeAggregateRingCounts,
   planAggregateRingTransition,
+  summarizeShowMoreStatus,
   type AggregateRingCounts,
   type AggregateRingKindTransition,
   type AggregateRingMemberStates,
   type AggregateRingStatusKind,
   type FittedAggregateRingGroup,
   type NormalizedAggregateRingCounts,
+  type ShowMoreSplitRingGeometry,
 } from "./sidebarAggregateRings.logic";
 
 export interface SidebarWidthStore {
@@ -169,6 +174,13 @@ function measureAvailableRingsWidth(ringsEl: HTMLElement, minTitleWidthPx?: numb
   for (const child of titleSlot.children) {
     if (!(child instanceof HTMLElement)) continue;
     visibleChildCount += 1;
+    if (child.hasAttribute("data-aggregate-filler")) {
+      const fillerStyle = getComputedStyle(child);
+      naturalChildrenWidth +=
+        (Number.parseFloat(fillerStyle.marginLeft || "0") || 0) +
+        (Number.parseFloat(fillerStyle.marginRight || "0") || 0);
+      continue;
+    }
     const titleEl = child.matches("[data-aggregate-title]")
       ? child
       : child.querySelector<HTMLElement>("[data-aggregate-title]");
@@ -189,11 +201,211 @@ function measureAvailableRingsWidth(ringsEl: HTMLElement, minTitleWidthPx?: numb
   return Math.max(0, Math.floor(freeSpace));
 }
 
+function formatAggregateRingLabel(
+  gt: ReturnType<typeof useGT>,
+  kind: AggregateRingStatusKind,
+  count: number,
+): string {
+  switch (kind) {
+    case "needsInput":
+      return gt`${plural(
+        { count },
+        {
+          one: part`${{ count }} needs input`,
+          other: part`${{ count }} need input`,
+        },
+      )}`;
+    case "working":
+      return gt`${{ count }} working`;
+    case "waiting":
+      return gt`${{ count }} waiting`;
+    case "failed":
+      return gt`${{ count }} failed`;
+    case "done":
+      return gt`${{ count }} done`;
+  }
+}
+
+function ShowMoreCombinedRing(props: {
+  readonly ring: ShowMoreSplitRingGeometry;
+  readonly label?: string | undefined;
+}) {
+  const { ring, label } = props;
+  if (ring.mode === "none") return null;
+  const a11yProps = label ? { role: "img" as const, "aria-label": label } : { "aria-hidden": true };
+  if (ring.mode === "working") {
+    return (
+      <CircleDashedIcon
+        {...a11yProps}
+        data-show-more-ring="working"
+        className={cn("size-3.5 shrink-0", RING_TONE_CLASS_NAME.working)}
+      />
+    );
+  }
+  if (ring.mode === "waiting") {
+    return (
+      <CircleDotDashedIcon
+        {...a11yProps}
+        data-show-more-ring="waiting"
+        className={cn("size-3.5 shrink-0", RING_TONE_CLASS_NAME.waiting)}
+      />
+    );
+  }
+  const { workingArc, waitingArc } = ring;
+  return (
+    <svg
+      {...a11yProps}
+      data-show-more-ring="working-waiting"
+      width="14"
+      height="14"
+      viewBox="0 0 24 24"
+      fill="none"
+      strokeWidth="2.4"
+      strokeLinecap="round"
+      className="size-3.5 shrink-0"
+    >
+      {workingArc ? (
+        <circle
+          cx="12"
+          cy="12"
+          r={SHOW_MORE_RING_RADIUS}
+          transform="rotate(-90 12 12)"
+          stroke="currentColor"
+          strokeDasharray={workingArc.dashArray}
+          strokeDashoffset={workingArc.dashOffset}
+          data-show-more-ring-arc="working"
+          className={RING_TONE_CLASS_NAME.working}
+        />
+      ) : null}
+      {waitingArc ? (
+        <circle
+          cx="12"
+          cy="12"
+          r={SHOW_MORE_RING_RADIUS}
+          transform="rotate(-90 12 12)"
+          stroke="currentColor"
+          strokeDasharray={waitingArc.dashArray}
+          strokeDashoffset={waitingArc.dashOffset}
+          data-show-more-ring-arc="waiting"
+          className={RING_TONE_CLASS_NAME.waiting}
+        />
+      ) : null}
+    </svg>
+  );
+}
+
+export function SidebarShowMoreButton(props: {
+  readonly showMore: boolean;
+  readonly hiddenCount: number;
+  readonly counts?: AggregateRingCounts | undefined;
+  readonly ringsTestId?: string | undefined;
+  readonly chevronClassName?: string | undefined;
+  readonly className: string;
+  readonly "data-sidebar-row": string;
+  readonly "data-sidebar-parent": string;
+  readonly onClick: () => void;
+}) {
+  const gt = useGT();
+  const descriptionId = useId();
+  const summary = props.showMore && props.counts ? summarizeShowMoreStatus(props.counts) : null;
+  const hasStatus = summary !== null && summary.slots.length > 0;
+  const statusLabel = hasStatus
+    ? summary.tooltipItems
+        .map((item) => formatAggregateRingLabel(gt, item.kind, item.count))
+        .join(", ")
+    : null;
+  const ringLabel =
+    summary !== null && summary.ring.mode !== "none"
+      ? [
+          ...(summary.ring.working > 0
+            ? [formatAggregateRingLabel(gt, "working", summary.ring.working)]
+            : []),
+          ...(summary.ring.waiting > 0
+            ? [formatAggregateRingLabel(gt, "waiting", summary.ring.waiting)]
+            : []),
+        ].join(", ")
+      : null;
+
+  const button = (
+    <button
+      type="button"
+      data-aggregate-row
+      data-sidebar-row={props["data-sidebar-row"]}
+      data-sidebar-parent={props["data-sidebar-parent"]}
+      aria-describedby={statusLabel ? descriptionId : undefined}
+      onClick={props.onClick}
+      className={props.className}
+    >
+      <ChevronDownIcon
+        aria-hidden
+        className={cn(props.chevronClassName ?? "size-4 shrink-0", !props.showMore && "rotate-180")}
+      />
+      <span data-aggregate-title-slot className="flex min-w-0 flex-1 items-center gap-2">
+        <span data-aggregate-title className="min-w-0 truncate">
+          {props.showMore
+            ? gt`${plural(
+                { count: props.hiddenCount },
+                {
+                  one: part`Show ${{ count: props.hiddenCount }} more`,
+                  other: part`Show ${{ count: props.hiddenCount }} more`,
+                },
+              )}`
+            : gt`Show less`}
+        </span>
+        {hasStatus ? (
+          <span
+            aria-hidden
+            data-testid={props.ringsTestId ?? "sidebar-show-more-status-icons"}
+            className="inline-flex shrink-0 items-center gap-1.5"
+          >
+            {summary.slots.map((slot) => {
+              if (slot === "ring") {
+                return (
+                  <ShowMoreCombinedRing
+                    key="ring"
+                    ring={summary.ring}
+                    label={ringLabel ?? undefined}
+                  />
+                );
+              }
+              const Icon = RING_ICONS[slot];
+              return (
+                <Icon
+                  key={slot}
+                  aria-hidden
+                  data-show-more-needs-input={slot === "needsInput" ? true : undefined}
+                  data-show-more-failed={slot === "failed" ? true : undefined}
+                  data-show-more-done={slot === "done" ? true : undefined}
+                  className={cn("size-3.5 shrink-0", RING_TONE_CLASS_NAME[slot])}
+                />
+              );
+            })}
+          </span>
+        ) : null}
+      </span>
+    </button>
+  );
+
+  return statusLabel ? (
+    <>
+      <SharedTooltipTrigger render={<span className="block w-full" />} label={statusLabel}>
+        {button}
+      </SharedTooltipTrigger>
+      <span id={descriptionId} className="sr-only">
+        {statusLabel}
+      </span>
+    </>
+  ) : (
+    button
+  );
+}
+
 export function SidebarAggregateRings(props: {
   readonly counts: AggregateRingCounts;
   readonly memberStates?: AggregateRingMemberStates | undefined;
   readonly labelOverrides?: Partial<Record<AggregateRingStatusKind, string>> | undefined;
   readonly minTitleWidthPx?: number | undefined;
+  readonly measureKey?: string | number | undefined;
   readonly className?: string | undefined;
   readonly "data-testid"?: string | undefined;
 }) {
@@ -280,15 +492,20 @@ export function SidebarAggregateRings(props: {
     });
   }
 
+  const lastMeasuredTriggerRef = useRef<string | null>(null);
+  const measureTrigger = `${sidebarWidth ?? "auto"}:${countsKey}:${props.minTitleWidthPx ?? ""}:${props.measureKey ?? ""}`;
+
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- measures free row width from the DOM when sizing inputs change
   useLayoutEffect(() => {
     const el = containerRef.current;
     if (!el || countsKey === "0:0:0:0:0" || sidebarWidth === 0) return;
+    if (lastMeasuredTriggerRef.current === measureTrigger) return;
     const measured = measureAvailableRingsWidth(el, props.minTitleWidthPx);
     if (measured !== null) {
+      lastMeasuredTriggerRef.current = measureTrigger;
       setAvailableWidthPx((previous) => (previous === measured ? previous : measured));
     }
-  }, [sidebarWidth, countsKey, props.minTitleWidthPx]);
+  }, [countsKey, measureTrigger, props.minTitleWidthPx, sidebarWidth]);
 
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- clears temporary 450ms finished-ring exit ghosts once their one-shot animation completes
   useEffect(() => {
@@ -307,24 +524,7 @@ export function SidebarAggregateRings(props: {
   const labelFor = (kind: AggregateRingStatusKind, count: number): string => {
     const override = props.labelOverrides?.[kind];
     if (override !== undefined) return override;
-    switch (kind) {
-      case "needsInput":
-        return gt`${plural(
-          { count },
-          {
-            one: part`${{ count }} needs input`,
-            other: part`${{ count }} need input`,
-          },
-        )}`;
-      case "working":
-        return gt`${{ count }} working`;
-      case "waiting":
-        return gt`${{ count }} waiting`;
-      case "failed":
-        return gt`${{ count }} failed`;
-      case "done":
-        return gt`${{ count }} done`;
-    }
+    return formatAggregateRingLabel(gt, kind, count);
   };
 
   const fittedByKind = new Map(fitted.map((group) => [group.kind, group] as const));

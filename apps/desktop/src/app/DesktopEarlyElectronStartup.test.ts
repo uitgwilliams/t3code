@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - tests use POSIX path joining to match the Linux startup boundary.
+// oxlint-disable effecttsgo/node-builtin-import -- tests use POSIX path joining to match the Linux startup boundary.
 import * as NodePath from "node:path";
 import { assert, describe, it } from "@effect/vitest";
 
@@ -6,6 +6,7 @@ import {
   restoreEarlyLinuxDeviceScaleFactor,
   resolveEarlyLinuxPasswordStorePreference,
   resolveLinuxDisableFeaturesSwitch,
+  resolveMacDisableFeaturesSwitch,
 } from "./DesktopEarlyElectronStartup.ts";
 
 describe("DesktopEarlyElectronStartup", () => {
@@ -70,9 +71,38 @@ describe("DesktopEarlyElectronStartup", () => {
           ...brokenHyprland,
           readHyprctlVersionJson: hyprctlVersion(version),
         }),
-        "WaylandWpColorManagerV1",
+        "FontDataServiceLinux,WaylandWpColorManagerV1",
       );
     });
+
+    it("disables the font data service on every Linux session, keeping the user's list", () => {
+      const session = { ...brokenHyprland, env: {}, ozonePlatform: "x11" };
+      assert.equal(resolveLinuxDisableFeaturesSwitch(session), "FontDataServiceLinux");
+      assert.equal(
+        resolveLinuxDisableFeaturesSwitch({ ...session, disableFeatures: "Foo" }),
+        "Foo,FontDataServiceLinux",
+      );
+      assert.equal(
+        resolveLinuxDisableFeaturesSwitch({ ...session, enableFeatures: "FontDataServiceLinux" }),
+        null,
+      );
+    });
+  });
+
+  it("turns off vsync-aligned scroll presentation on macOS, keeping the user's list", () => {
+    const none = { enableFeatures: null, disableFeatures: null };
+    assert.equal(resolveMacDisableFeaturesSwitch(none), "VSyncAlignedPresentationForScrolling");
+    assert.equal(
+      resolveMacDisableFeaturesSwitch({ ...none, disableFeatures: "Foo" }),
+      "Foo,VSyncAlignedPresentationForScrolling",
+    );
+    assert.equal(
+      resolveMacDisableFeaturesSwitch({
+        ...none,
+        enableFeatures: "VSyncAlignedPresentationForScrolling",
+      }),
+      null,
+    );
   });
 });
 

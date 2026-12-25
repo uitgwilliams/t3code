@@ -241,6 +241,7 @@ const decodeJsonUnknown = Schema.decodeEffect(
 const syntheticServerDependencies = {
   "@ff-labs/fff-node": "0.11.0",
   "node-pty": "^1.2.0-beta.15",
+  "onnxruntime-node": "1.31.1",
   "transcribe-cpp": "0.4.1",
   zod: "^4.6.5",
   effect: "4.1.6",
@@ -285,6 +286,9 @@ importers:
       node-pty:
         specifier: ^1.2.0-beta.15
         version: 1.2.0-beta.15(patch_hash=abc123)
+      onnxruntime-node:
+        specifier: 1.31.1
+        version: 1.31.1
       transcribe-cpp:
         specifier: 0.4.1
         version: 0.4.1
@@ -315,6 +319,8 @@ packages:
     resolution: {integrity: sha512-addon711}
   node-pty@1.2.0-beta.15:
     resolution: {integrity: sha512-nodepty}
+  onnxruntime-node@1.31.1:
+    resolution: {integrity: sha512-onnx1311}
   transcribe-cpp@0.4.1:
     resolution: {integrity: sha512-transcribe}
   zod@4.6.7:
@@ -338,6 +344,7 @@ snapshots:
   node-pty@1.2.0-beta.15(patch_hash=abc123):
     dependencies:
       node-addon-api: 7.1.1
+  onnxruntime-node@1.31.1: {}
   transcribe-cpp@0.4.1:
     dependencies:
       koffi: 3.3.6
@@ -361,6 +368,9 @@ importers:
       node-pty:
         specifier: 1.2.0-beta.15
         version: 1.2.0-beta.15(patch_hash=abc123)
+      onnxruntime-node:
+        specifier: 1.31.1
+        version: 1.31.1
       transcribe-cpp:
         specifier: 0.4.1
         version: 0.4.1
@@ -383,6 +393,8 @@ packages:
     resolution: {integrity: sha512-addon711}
   node-pty@1.2.0-beta.15:
     resolution: {integrity: sha512-nodepty}
+  onnxruntime-node@1.31.1:
+    resolution: {integrity: sha512-onnx1311}
   transcribe-cpp@0.4.1:
     resolution: {integrity: sha512-transcribe}
   zod@4.6.7:
@@ -404,6 +416,7 @@ snapshots:
   node-pty@1.2.0-beta.15(patch_hash=abc123):
     dependencies:
       node-addon-api: 7.1.1
+  onnxruntime-node@1.31.1: {}
   transcribe-cpp@0.4.1:
     dependencies:
       koffi: ${koffiVersion}
@@ -518,11 +531,21 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
               "1.2.0-beta.15",
             );
             yield* writePackageManifest(nodeModules, "node-addon-api", "7.1.1");
+            const onnxDir = yield* writePackageManifest(nodeModules, "onnxruntime-node", "1.31.1");
             yield* writePackageManifest(nodeModules, "transcribe-cpp", "0.4.1");
             yield* writePackageManifest(nodeModules, "koffi", "3.3.6");
             yield* writePackageManifest(nodeModules, "@koromix/koffi-linux-x64", "3.3.6");
             yield* writePackageManifest(nodeModules, "zod", "4.6.7");
 
+            yield* fs.makeDirectory(path.join(onnxDir, "bin/napi-v6/linux/x64"), {
+              recursive: true,
+            });
+            yield* fs.makeDirectory(path.join(onnxDir, "bin/napi-v6/linux/arm64"), {
+              recursive: true,
+            });
+            yield* fs.makeDirectory(path.join(onnxDir, "bin/napi-v6/darwin/arm64"), {
+              recursive: true,
+            });
             yield* fs.makeDirectory(path.join(nodePtyDir, "prebuilds/linux-x64"), {
               recursive: true,
             });
@@ -550,6 +573,7 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
           "@ff-labs/fff-node": "0.11.0",
           "@ff-labs/fff-bin-linux-x64-gnu": "0.11.0",
           "node-pty": "1.2.0-beta.15",
+          "onnxruntime-node": "1.31.1",
           "transcribe-cpp": "0.4.1",
           zod: "4.6.7",
         });
@@ -599,6 +623,19 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
         assert.isFalse(yield* fs.exists(path.join(stageDir, "pnpm-lock.yaml")));
         assert.isFalse(yield* fs.exists(path.join(stageDir, "patches")));
         assert.isTrue(
+          yield* fs.exists(
+            path.join(stageDir, "node_modules/onnxruntime-node/bin/napi-v6/linux/x64"),
+          ),
+        );
+        assert.isFalse(
+          yield* fs.exists(
+            path.join(stageDir, "node_modules/onnxruntime-node/bin/napi-v6/linux/arm64"),
+          ),
+        );
+        assert.isFalse(
+          yield* fs.exists(path.join(stageDir, "node_modules/onnxruntime-node/bin/napi-v6/darwin")),
+        );
+        assert.isTrue(
           yield* fs.exists(path.join(stageDir, "node_modules/node-pty/prebuilds/linux-x64")),
         );
         assert.isFalse(
@@ -623,6 +660,7 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
           yield* writePackageManifest(nodeModules, "@ff-labs/fff-bin-linux-x64-gnu", "0.11.0");
           yield* writePackageManifest(nodeModules, "node-pty", "1.2.0-beta.15");
           yield* writePackageManifest(nodeModules, "node-addon-api", "7.1.1");
+          yield* writePackageManifest(nodeModules, "onnxruntime-node", "1.31.1");
           yield* writePackageManifest(nodeModules, "transcribe-cpp", "0.4.1");
           // Simulates the nightly 1000018 regression where koffi drifted from 3.3.6 to 3.4.0.
           yield* writePackageManifest(nodeModules, "koffi", "3.4.0");

@@ -2,13 +2,20 @@ import * as CodexInstallation from "../CodexInstallation.ts";
 import * as CodexManagedTokenBroker from "../CodexManagedTokenBroker.ts";
 import * as ServerSecretStore from "../../auth/ServerSecretStore.ts";
 import * as ServerEnvironment from "../../environment/ServerEnvironment.ts";
-// @effect-diagnostics nodeBuiltinImport:off
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as NodePath from "node:path";
 import { expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ThreadId,
+  type ServerProvider,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
+import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Deferred from "effect/Deferred";
@@ -16,18 +23,21 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import { vi } from "vite-plus/test";
 
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
+import * as HostPowerMonitor from "../../background/HostPowerMonitor.ts";
 import * as ServerConfig from "../../config.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as ResetCreditCoordinator from "../resetCreditCoordinator.ts";
@@ -40,51 +50,57 @@ import {
   resolveLatestProviderVersion,
 } from "@t3tools/provider-core/server/maintenanceResolver";
 import { codexAppServerArgs } from "../codexLaunchArgs.ts";
-import { CodexDriver } from "./CodexDriver.ts";
-import * as CodexAdapterV2 from "../../orchestration-v2/Adapters/CodexAdapterV2.ts";
+import { CodexDriver, CodexHomeParentWatcher } from "./CodexDriver.ts";
+import * as CodexAdapterSupport from "../../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ProviderCredentialStore from "../ProviderCredentialStore.ts";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { makePendingCodexProvider } from "../CodexProvider.ts";
+import { readProviderStatusCache, writeProviderStatusCache } from "../providerStatusCache.ts";
+import * as ProviderRegistry from "../ProviderRegistry.ts";
+import * as ProviderInstanceRegistry from "../ProviderInstanceRegistry.ts";
+import * as ProviderInstanceRegistryMutator from "../ProviderInstanceRegistryMutator.ts";
+import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as ProviderHostLive from "../ProviderHostLive.ts";
 
 const layerDeps = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-codex-driver-maintenance-",
 }).pipe(
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   Layer.provideMerge(IdAllocator.layer),
   Layer.provideMerge(McpProviderSessions.layer),
   Layer.provideMerge(PortScanner.layerTest),
   Layer.provideMerge(
-    Layer.mock(CodexAdapterV2.CodexAppServerClientFactory)({
-      open: () => Effect.die("Maintenance resolution must not open a Codex session"),
-    }),
+    Layer.succeed(
+      CodexAdapterSupport.CodexAppServerClientFactory,
+      CodexAdapterSupport.CodexAppServerClientFactory.of({
+        open: () => Effect.die("Maintenance resolution must not open a Codex session"),
+      }),
+    ),
   ),
   Layer.provideMerge(
-    Layer.mock(CodexInstallation.CodexInstallation)({
-      managedDirectory: "unused-managed-installation",
-    }),
-  ),
-  Layer.provideMerge(Layer.mock(ServerSecretStore.ServerSecretStore)({})),
-  Layer.provideMerge(
-    Layer.mock(CodexManagedTokenBroker.CodexManagedTokenBroker)({
-      endpoint: Effect.succeed("unused-private-pipe"),
-      awaitIdle: Effect.void,
-    }),
+    Layer.succeed(
+      CodexManagedTokenBroker.CodexManagedTokenBroker,
+      CodexManagedTokenBroker.CodexManagedTokenBroker.of({
+        endpoint: Effect.succeed("unused-private-pipe"),
+        awaitIdle: Effect.void,
+      }),
+    ),
   ),
   Layer.provideMerge(
     Layer.succeed(ServerEnvironment.ServerEnvironmentIdentity, {
       getEnvironmentId: Effect.succeed(EnvironmentId.make("00000000-0000-4000-8000-000000000001")),
     }),
   ),
+  Layer.provideMerge(
+    BackgroundPolicy.layer.pipe(
+      Layer.provide(Layer.effect(HostPowerMonitor.HostPowerMonitor, HostPowerMonitor.make())),
+    ),
+  ),
   Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provideMerge(ModelManifest.layerTest),
   Layer.provideMerge(ResetCreditCoordinator.layerTest),
-  Layer.provideMerge(
-    Layer.mock(BackgroundPolicy.BackgroundPolicy)({
-      shouldRunScopeWork: () => Effect.succeed(false),
-    }),
-  ),
   Layer.provideMerge(
     Layer.succeed(
       ProviderEventLoggers.ProviderEventLoggers,
@@ -98,11 +114,21 @@ const layerDeps = ServerConfig.layerTest(process.cwd(), {
       HttpClient.make(() => Effect.die("Disabled Codex must not make an HTTP request")),
     ),
   ),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
-const layerTest = ProviderHostLive.layer.pipe(Layer.provideMerge(layerDeps));
+const layerTest = ProviderHostLive.layer.pipe(
+  Layer.provideMerge(
+    CodexInstallation.CodexInstallation.layer.pipe(
+      Layer.provide(Layer.succeed(HostProcess.Environment, {})),
+    ),
+  ),
+  Layer.provideMerge(ServerSecretStore.layer),
+  Layer.provideMerge(layerDeps),
+);
 
 // The `#!/bin/sh` stub below cannot be resolved as an executable on Windows.
 const windowsHost = HostProcess.Platform.defaultValue() === "win32";
+const pathDelimiter = windowsHost ? ";" : ":";
 
 const noSpawn = ChildProcessSpawner.make(() =>
   Effect.die("Disabled Codex must not spawn a process"),
@@ -114,43 +140,16 @@ const encodeCredentials = Schema.encodeEffect(Schema.fromJsonString(Schema.Unkno
 const fromTimer = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
   effect.pipe(Effect.delay("1 millis"), Effect.forkChild);
 
-// Parent folders registered here are watched silently; a test reports their changes itself.
-const parentWatches = vi.hoisted(
-  () => new Map<string, ((event: string, filename: string | null) => void) | undefined>(),
-);
-
-vi.mock("node:fs", async (importOriginal) => {
-  const actual = await importOriginal<typeof import("node:fs")>();
-  const watch = (...args: Parameters<typeof actual.watch>) => {
-    const [path, listener] = args;
-    if (typeof path !== "string" || !parentWatches.has(path)) return actual.watch(...args);
-    parentWatches.set(path, listener as (event: string, filename: string | null) => void);
-    return { on: () => undefined, close: () => undefined };
-  };
-  return { ...actual, watch };
-});
+const silentParentWatcher = (_path: string, ready: Deferred.Deferred<void>) =>
+  Stream.unwrap(Deferred.succeed(ready, undefined).pipe(Effect.as(Stream.never)));
 
 it.layer(layerTest)("CodexDriver", (it) => {
   const checkManagedAccount = (replacementTiming: "unchanged" | "during-probe") =>
     Effect.gen(function* () {
       const instanceId = ProviderInstanceId.make("restored-managed-account");
-      const credentials = new Map<string, Uint8Array>();
       const catalogTokens: Array<string | undefined> = [];
       const probeEntered = yield* Deferred.make<void>();
       const resumeProbe = yield* Deferred.make<void>();
-      const secrets = ServerSecretStore.ServerSecretStore.of({
-        get: (key) => Effect.sync(() => Option.fromUndefinedOr(credentials.get(key))),
-        set: (key, value) =>
-          Effect.sync(() => {
-            credentials.set(key, value);
-          }),
-        remove: (key) =>
-          Effect.sync(() => {
-            credentials.delete(key);
-          }),
-        create: () => Effect.die("unused"),
-        getOrCreateRandom: () => Effect.die("unused"),
-      });
       yield* Effect.gen(function* () {
         const store = yield* ProviderCredentialStore.make("codex-chatgpt", instanceId);
         const json = yield* encodeCredentials({
@@ -181,16 +180,19 @@ it.layer(layerTest)("CodexDriver", (it) => {
           source: "local" as const,
           version: "0.156.1",
         };
+        const path = yield* Path.Path;
         const installation = yield* CodexInstallation.CodexInstallation;
         const serverConfig = yield* ServerConfig.ServerConfig;
-        const sharedHome = NodePath.join(serverConfig.stateDir, "shared-codex-home");
+        const sharedHome = path.join(serverConfig.stateDir, "shared-codex-home");
         const launches: Array<
-          Parameters<CodexAdapterV2.CodexAppServerClientFactoryShape["open"]>[0]
+          Parameters<CodexAdapterSupport.CodexAppServerClientFactoryShape["open"]>[0]
         > = [];
 
         let interruptedChecks = 0;
         let failAcquire = false;
         const startupChecksInterrupted = yield* Deferred.make<void>();
+        // Interrupt the initial probe and both startup auth emissions (initial idle + methods load).
+        const expectedStartupChecks = 3;
         const acquire = () =>
           Effect.suspend(() => {
             if (failAcquire)
@@ -200,10 +202,10 @@ it.layer(layerTest)("CodexDriver", (it) => {
                   detail: "The fixture runtime is unavailable",
                 }),
               );
-            if (interruptedChecks === 2) return Effect.succeed(executable);
+            if (interruptedChecks === expectedStartupChecks) return Effect.succeed(executable);
             interruptedChecks += 1;
             return (
-              interruptedChecks === 2
+              interruptedChecks === expectedStartupChecks
                 ? Deferred.succeed(startupChecksInterrupted, undefined)
                 : Effect.void
             ).pipe(Effect.andThen(Effect.interrupt));
@@ -216,8 +218,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
           config: { ...CodexDriver.defaultConfig(), setupMode: "managed", homePath: sharedHome },
         }).pipe(
           Effect.provideService(
-            CodexAdapterV2.CodexAppServerClientFactory,
-            CodexAdapterV2.CodexAppServerClientFactory.of({
+            CodexAdapterSupport.CodexAppServerClientFactory,
+            CodexAdapterSupport.CodexAppServerClientFactory.of({
               open: (launch) =>
                 Effect.sync(() => launches.push(launch)).pipe(
                   Effect.andThen(Effect.die("The fixture stops after recording the launch")),
@@ -280,7 +282,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
         expect(restored.auth.email).toBe("account@example.test");
         expect(restored.runtimePaths?.homePath).toBe(sharedHome);
         expect(restored.runtimePaths?.shadowHomePath).toContain(
-          NodePath.join("providers", "codex", instanceId, "shadow"),
+          path.join("providers", "codex", instanceId, "shadow"),
         );
         const scan = yield* instance.snapshotForCwd!(serverConfig.stateDir).pipe(Effect.exit);
         expect(Exit.isFailure(scan)).toBe(true);
@@ -298,7 +300,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
             threadId,
             providerSessionId: ProviderSessionId.make("managed-account-session"),
             modelSelection: { instanceId, model: "gpt-5.4" },
-            runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+            runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy.make({
               runtimeMode: "full-access",
               interactionMode: "default",
               cwd: serverConfig.stateDir,
@@ -326,7 +328,13 @@ it.layer(layerTest)("CodexDriver", (it) => {
         const signedOutScan = yield* instance.snapshotForCwd!(serverConfig.stateDir);
         expect(signedOutScan.skills).toEqual([]);
       }).pipe(
-        Effect.provideService(ServerSecretStore.ServerSecretStore, secrets),
+        Effect.provide(
+          ServerSecretStore.layer.pipe(
+            Layer.provide(
+              ServerConfig.layerTest(process.cwd(), { prefix: "t3-codex-driver-secrets-" }),
+            ),
+          ),
+        ),
         Effect.provideService(
           HttpClient.HttpClient,
           HttpClient.make((request) =>
@@ -364,18 +372,91 @@ it.layer(layerTest)("CodexDriver", (it) => {
     checkManagedAccount,
   );
 
+  // regression: the sidebar Update button and "Check for updates" read versionAdvisory.
+  it.effect("an outdated managed Codex reports the offered release as an update", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const installation = yield* CodexInstallation.CodexInstallation;
+      const serverConfig = yield* ServerConfig.ServerConfig;
+      const executable = {
+        executablePath: "/managed/tools/codex/0.166.0/bin/codex",
+        managedVersionDirectory: "/managed/tools/codex/0.166.0",
+        source: "managed" as const,
+        version: "0.166.0",
+      };
+      const installState = {
+        driver: CodexDriver.driverKind,
+        operationId: null,
+        phase: "succeeded" as const,
+        downloadedBytes: 0,
+        totalBytes: null,
+        version: "0.177.3",
+        installedVersion: "0.166.0",
+        executablePath: executable.executablePath,
+        source: "managed" as const,
+        canRemove: true,
+        message: null,
+      };
+      const instance = yield* CodexDriver.create({
+        instanceId: ProviderInstanceId.make("outdated-managed"),
+        displayName: "Codex (managed)",
+        enabled: true,
+        environment: [],
+        config: {
+          ...CodexDriver.defaultConfig(),
+          setupMode: "managed",
+          homePath: path.join(serverConfig.stateDir, "outdated-managed-home"),
+        },
+      }).pipe(
+        Effect.provideService(
+          CodexInstallation.CodexInstallation,
+          CodexInstallation.CodexInstallation.of({
+            ...installation,
+            managedDirectory: "/managed/tools/codex",
+            resolve: () => Effect.succeed(executable),
+            acquire: () => Effect.succeed(executable),
+            state: Effect.succeed(installState),
+            changes: Stream.make(installState),
+            checkForUpdate: Effect.void,
+          }),
+        ),
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, noSpawn),
+      );
+
+      const snapshot = yield* instance.snapshot.refresh;
+      expect(snapshot.version).toBe("0.166.0");
+      expect(snapshot.versionAdvisory).toMatchObject({
+        status: "behind_latest",
+        currentVersion: "0.166.0",
+        latestVersion: "0.177.3",
+        canUpdate: true,
+        updateCommand: null,
+      });
+    }).pipe(
+      Effect.provide(
+        ServerSecretStore.layer.pipe(
+          Layer.provide(
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-codex-driver-outdated-secrets-" }),
+          ),
+        ),
+      ),
+      Effect.scoped,
+    ),
+  );
+
   it.effect.skipIf(windowsHost)(
     "runs the standalone updater against the shared home, not the shadow home",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
         const tempDir = yield* fs
           .makeTempDirectoryScoped({ prefix: "t3-codex-driver-" })
           .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
-        const sharedHome = NodePath.join(tempDir, "codex-home");
-        const shadowHome = NodePath.join(tempDir, "codex-shadow");
-        const binaryPath = NodePath.join(sharedHome, "packages", "standalone", "bin", "codex");
-        yield* fs.makeDirectory(NodePath.dirname(binaryPath), { recursive: true });
+        const sharedHome = path.join(tempDir, "codex-home");
+        const shadowHome = path.join(tempDir, "codex-shadow");
+        const binaryPath = path.join(sharedHome, "packages", "standalone", "bin", "codex");
+        yield* fs.makeDirectory(path.dirname(binaryPath), { recursive: true });
         yield* fs.writeFileString(binaryPath, "#!/bin/sh\n");
         yield* fs.chmod(binaryPath, 0o755);
 
@@ -405,11 +486,12 @@ it.layer(layerTest)("CodexDriver", (it) => {
   it.effect("points a shadow home's bundled marketplace at the shadow CODEX_HOME", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
       const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-driver-" });
-      const sharedHome = NodePath.join(tempDir, "codex home");
-      const shadowHome = NodePath.join(tempDir, "codex shadow");
+      const sharedHome = path.join(tempDir, "codex home");
+      const shadowHome = path.join(tempDir, "codex shadow");
       const launches: Array<
-        Parameters<CodexAdapterV2.CodexAppServerClientFactoryShape["open"]>[0]
+        Parameters<CodexAdapterSupport.CodexAppServerClientFactoryShape["open"]>[0]
       > = [];
       const instance = yield* CodexDriver.create({
         instanceId: ProviderInstanceId.make("codex-shadow"),
@@ -424,8 +506,8 @@ it.layer(layerTest)("CodexDriver", (it) => {
         },
       }).pipe(
         Effect.provideService(
-          CodexAdapterV2.CodexAppServerClientFactory,
-          CodexAdapterV2.CodexAppServerClientFactory.of({
+          CodexAdapterSupport.CodexAppServerClientFactory,
+          CodexAdapterSupport.CodexAppServerClientFactory.of({
             open: (launch) =>
               Effect.sync(() => launches.push(launch)).pipe(
                 Effect.andThen(Effect.die("The fixture stops after recording the launch")),
@@ -439,7 +521,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           threadId: ThreadId.make("shadow-home-thread"),
           providerSessionId: ProviderSessionId.make("shadow-home-session"),
           modelSelection: { instanceId: instance.instanceId, model: "gpt-5.4" },
-          runtimePolicy: ProviderAdapter.ProviderAdapterV2RuntimePolicy.make({
+          runtimePolicy: ProviderAdapter.ProviderAdapterRuntimePolicy.make({
             runtimeMode: "full-access",
             interactionMode: "default",
             cwd: tempDir,
@@ -450,12 +532,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
       expect(launches).toHaveLength(1);
       const settings = launches[0]!.settings;
       expect(settings.homePath).toBe(shadowHome);
-      const bundledSource = NodePath.join(
-        shadowHome,
-        ".tmp",
-        "bundled-marketplaces",
-        "openai-bundled",
-      );
+      const bundledSource = path.join(shadowHome, ".tmp", "bundled-marketplaces", "openai-bundled");
       expect(codexAppServerArgs(settings.launchArgs)).toEqual([
         "app-server",
         "-c",
@@ -471,9 +548,10 @@ it.layer(layerTest)("CodexDriver", (it) => {
   it.effect("uses each instance's environment CODEX_HOME for continuation", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
       const tempDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-driver-" });
       for (const [index, account] of ["work", "personal", "work "].entries()) {
-        const codexHome = NodePath.join(tempDir, account);
+        const codexHome = path.join(tempDir, account);
         const instance = yield* CodexDriver.create({
           instanceId: ProviderInstanceId.make(`account-${index}`),
           displayName: account,
@@ -493,11 +571,6 @@ it.layer(layerTest)("CodexDriver", (it) => {
       npmOwned: false,
     },
     {
-      name: "leaves mise tool aliases backed by npm manual-only",
-      installSegments: ["mise", "installs", "codex", "0.110.0"],
-      npmOwned: false,
-    },
-    {
       name: "keeps npm updates for globals in a mise Node installation",
       installSegments: ["mise", "installs", "node", "24.0.0"],
       npmOwned: true,
@@ -511,11 +584,12 @@ it.layer(layerTest)("CodexDriver", (it) => {
     it.effect.skipIf(windowsHost)(fixture.name, () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
         const tempDir = yield* fs
           .makeTempDirectoryScoped({ prefix: "t3-codex-installer-" })
           .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
-        const installPath = NodePath.join(tempDir, ...fixture.installSegments);
-        const realBinaryPath = NodePath.join(
+        const installPath = path.join(tempDir, ...fixture.installSegments);
+        const realBinaryPath = path.join(
           installPath,
           "lib",
           "node_modules",
@@ -524,9 +598,9 @@ it.layer(layerTest)("CodexDriver", (it) => {
           "bin",
           "codex.js",
         );
-        const binaryPath = NodePath.join(tempDir, "bin", "codex");
-        yield* fs.makeDirectory(NodePath.dirname(realBinaryPath), { recursive: true });
-        yield* fs.makeDirectory(NodePath.dirname(binaryPath), { recursive: true });
+        const binaryPath = path.join(tempDir, "bin", "codex");
+        yield* fs.makeDirectory(path.dirname(realBinaryPath), { recursive: true });
+        yield* fs.makeDirectory(path.dirname(binaryPath), { recursive: true });
         yield* fs.writeFileString(realBinaryPath, "#!/bin/sh\n");
         yield* fs.chmod(realBinaryPath, 0o755);
         yield* fs.symlink(realBinaryPath, binaryPath);
@@ -539,7 +613,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
           config: {
             ...CodexDriver.defaultConfig(),
             binaryPath,
-            homePath: NodePath.join(tempDir, "codex-home"),
+            homePath: path.join(tempDir, "codex-home"),
           },
         });
 
@@ -563,145 +637,113 @@ it.layer(layerTest)("CodexDriver", (it) => {
     );
   }
 
-  it.effect.each([
-    {
-      name: "conventional shim",
-      dataRoot: "mise",
-      commandName: "codex",
-      version: "0.153.4",
-      nodeFirst: false,
-    },
-  ])(
-    "does not mistake Homebrew mise for Codex's installer: $name",
-    (fixture) =>
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const tempDir = yield* fs
-          .makeTempDirectoryScoped({ prefix: "t3-codex-mise-shim-" })
-          .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
-        const brewPrefix = NodePath.join(tempDir, "homebrew");
-        const brewPath = NodePath.join(brewPrefix, "bin", "brew");
-        const misePath = NodePath.join(brewPrefix, "Cellar", "mise", "2026.9.1", "bin", "mise");
-        const shimDir = NodePath.join(tempDir, fixture.dataRoot, "shims");
-        const npmPrefix = NodePath.join(tempDir, "mise", "installs", "node", "24.13.0");
-        const npmBin = NodePath.join(npmPrefix, "bin");
-        const npmPath = NodePath.join(npmBin, "npm");
-        const npmEntry = NodePath.join(
-          npmPrefix,
-          "lib",
-          "node_modules",
-          "@openai",
-          "codex",
-          "bin",
-          "codex.js",
-        );
-        for (const file of [brewPath, misePath, npmPath, npmEntry]) {
-          yield* fs.makeDirectory(NodePath.dirname(file), { recursive: true });
-          yield* fs.writeFileString(file, "#!/bin/sh\n");
-          yield* fs.chmod(file, 0o755);
+  it.effect.skipIf(windowsHost)("does not mistake Homebrew mise for Codex's installer", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fs
+        .makeTempDirectoryScoped({ prefix: "t3-codex-mise-shim-" })
+        .pipe(Effect.flatMap((directory) => fs.realPath(directory)));
+      const brewPrefix = path.join(tempDir, "homebrew");
+      const brewPath = path.join(brewPrefix, "bin", "brew");
+      const misePath = path.join(brewPrefix, "Cellar", "mise", "2026.9.1", "bin", "mise");
+      const shimDir = path.join(tempDir, "mise", "shims");
+      const npmPrefix = path.join(tempDir, "mise", "installs", "node", "24.13.0");
+      const npmBin = path.join(npmPrefix, "bin");
+      const npmPath = path.join(npmBin, "npm");
+      const npmEntry = path.join(
+        npmPrefix,
+        "lib",
+        "node_modules",
+        "@openai",
+        "codex",
+        "bin",
+        "codex.js",
+      );
+      for (const file of [brewPath, misePath, npmPath, npmEntry]) {
+        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+        yield* fs.writeFileString(file, "#!/bin/sh\n");
+        yield* fs.chmod(file, 0o755);
+      }
+      yield* fs.makeDirectory(shimDir, { recursive: true });
+      yield* fs.makeDirectory(npmBin, { recursive: true });
+      yield* fs.symlink(misePath, path.join(shimDir, "codex"));
+      yield* fs.symlink(npmEntry, path.join(npmBin, "codex"));
+      const lookupPath = [shimDir, npmBin, path.dirname(brewPath)].join(pathDelimiter);
+      const probes: Array<ReadonlyArray<string>> = [];
+      const metadataSpawner = ChildProcessSpawner.make((command) => {
+        if (!ChildProcess.isStandardCommand(command) || command.command !== brewPath) {
+          return Effect.die("Provider resolution must not execute a provider or updater");
         }
-        yield* fs.makeDirectory(shimDir, { recursive: true });
-        yield* fs.makeDirectory(npmBin, { recursive: true });
-        yield* fs.symlink(misePath, NodePath.join(shimDir, fixture.commandName));
-        yield* fs.symlink(npmEntry, NodePath.join(npmBin, fixture.commandName));
-        const lookupPath = [
-          ...(fixture.nodeFirst ? [npmBin, shimDir] : [shimDir, npmBin]),
-          NodePath.dirname(brewPath),
-        ].join(NodePath.delimiter);
-        const probes: Array<ReadonlyArray<string>> = [];
-        const metadataSpawner = ChildProcessSpawner.make((command) => {
-          const isNpmOutdated =
-            ChildProcess.isStandardCommand(command) &&
-            command.command === npmPath &&
-            command.args[0] === "outdated";
-          if (
-            !ChildProcess.isStandardCommand(command) ||
-            (command.command !== brewPath && !isNpmOutdated)
-          ) {
-            return Effect.die("Provider resolution must not execute a provider or updater");
-          }
-          if (!isNpmOutdated) probes.push(command.args.map(String));
-          const stdout = isNpmOutdated
-            ? JSON.stringify({ "@openai/codex": { latest: "0.153.4" } })
-            : command.args[0] === "--prefix"
-              ? brewPrefix
-              : JSON.stringify({ formulae: [{ versions: { stable: "2026.9.1" } }] });
-          return Effect.succeed(
-            ChildProcessSpawner.makeHandle({
-              pid: ChildProcessSpawner.ProcessId(1),
-              exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
-              exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
-              isRunning: Effect.succeed(false),
-              kill: () => Effect.void,
-              unref: Effect.succeed(Effect.void),
-              stdin: Sink.drain,
-              stdout: Stream.encodeText(Stream.make(stdout)),
-              stderr: Stream.empty,
-              all: Stream.empty,
-              getInputFd: () => Sink.drain,
-              getOutputFd: () => Stream.empty,
-            }),
-          );
-        });
-        const instance = yield* CodexDriver.create({
-          instanceId: ProviderInstanceId.make("codex-mise-shim"),
-          displayName: "Codex shim test",
-          enabled: false,
-          environment: [{ name: "PATH", value: lookupPath, sensitive: false }],
-          config: {
-            ...CodexDriver.defaultConfig(),
-            binaryPath: fixture.commandName,
-            homePath: NodePath.join(tempDir, "codex-home"),
-          },
-        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, metadataSpawner));
-        const capabilities = yield* instance.snapshot
-          .resolveMaintenance()
-          .pipe(Effect.provideService(HostProcess.Environment, { PATH: "" }));
-        const latestVersion = yield* resolveLatestProviderVersion(capabilities).pipe(
-          Effect.provideServiceEffect(
-            ProviderLatestVersions.ProviderLatestVersions,
-            ProviderLatestVersions.make([["@openai/codex", "0.153.4"]]),
-          ),
-        );
-        expect(probes).toEqual([]);
-        expect(latestVersion).toBe("0.153.4");
-        expect(
-          createProviderVersionAdvisory({
-            driver: CodexDriver.driverKind,
-            currentVersion: fixture.version,
-            latestVersion,
-            maintenanceCapabilities: capabilities,
+        probes.push(command.args.map(String));
+        const stdout =
+          command.args[0] === "--prefix"
+            ? brewPrefix
+            : JSON.stringify({ formulae: [{ versions: { stable: "2026.9.1" } }] });
+        return Effect.succeed(
+          ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(1),
+            exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+            exitStatus: Effect.succeed({ _tag: "Exited", code: ChildProcessSpawner.ExitCode(0) }),
+            isRunning: Effect.succeed(false),
+            kill: () => Effect.void,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.drain,
+            stdout: Stream.encodeText(Stream.make(stdout)),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
           }),
-        ).toMatchObject({
-          status: fixture.version === "0.153.4" ? "current" : "behind_latest",
-          currentVersion: fixture.version,
-          latestVersion: "0.153.4",
-          canUpdate: fixture.nodeFirst,
-        });
-        if (fixture.nodeFirst) {
-          expect(capabilities.update).toMatchObject({
-            executable: "npm",
-            args: expect.arrayContaining([
-              "--prefix",
-              yield* fs.realPath(npmPrefix),
-              "@openai/codex@latest",
-            ]),
-          });
-        } else {
-          expect(capabilities.update).toBeNull();
-        }
-      }),
-    { skip: windowsHost },
+        );
+      });
+      const instance = yield* CodexDriver.create({
+        instanceId: ProviderInstanceId.make("codex-mise-shim"),
+        displayName: "Codex shim test",
+        enabled: false,
+        environment: [{ name: "PATH", value: lookupPath, sensitive: false }],
+        config: {
+          ...CodexDriver.defaultConfig(),
+          binaryPath: "codex",
+          homePath: path.join(tempDir, "codex-home"),
+        },
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, metadataSpawner));
+      const capabilities = yield* instance.snapshot
+        .resolveMaintenance()
+        .pipe(Effect.provideService(HostProcess.Environment, { PATH: "" }));
+      const latestVersion = yield* resolveLatestProviderVersion(capabilities).pipe(
+        Effect.provideServiceEffect(
+          ProviderLatestVersions.ProviderLatestVersions,
+          ProviderLatestVersions.make([["@openai/codex", "0.153.4"]]),
+        ),
+      );
+      expect(probes).toEqual([]);
+      expect(latestVersion).toBe("0.153.4");
+      expect(
+        createProviderVersionAdvisory({
+          driver: CodexDriver.driverKind,
+          currentVersion: "0.153.4",
+          latestVersion,
+          maintenanceCapabilities: capabilities,
+        }),
+      ).toMatchObject({
+        status: "current",
+        currentVersion: "0.153.4",
+        latestVersion: "0.153.4",
+        canUpdate: false,
+      });
+      expect(capabilities.update).toBeNull();
+    }),
   );
 
-  it.effect("probes again when auth.json in the Codex home changes", () =>
+  it.effect("ends idle retention and probes again when auth.json in the Codex home changes", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const codexHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-auth-watch-" });
       const watchedPath = yield* Deferred.make<string>();
       const homeEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
       const probes = yield* Queue.unbounded<void>();
-      yield* CodexDriver.create({
+      const instance = yield* CodexDriver.create({
         instanceId: ProviderInstanceId.make("codex-auth-watch"),
         displayName: "Codex auth watch",
         enabled: true,
@@ -736,21 +778,24 @@ it.layer(layerTest)("CodexDriver", (it) => {
       );
       expect(yield* Deferred.await(watchedPath)).toBe(codexHome);
       yield* Queue.take(probes);
+      const policy = instance.orchestrationAdapter.viewedIdlePolicy!();
+      const invalidated = yield* Effect.forkScoped(policy.invalidated);
 
       yield* fromTimer(Queue.offer(homeEvents, { _tag: "Update", path: "auth.json" }));
       yield* TestClock.adjust("251 millis");
 
       yield* Queue.take(probes);
+      expect(invalidated.pollUnsafe()).toEqual(Exit.void);
     }),
   );
 
   it.effect("does not rewatch the Codex home when files inside it change", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
       const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-home-change-" });
-      const codexHome = NodePath.join(parent, "home");
-      yield* fs.makeDirectory(codexHome);
-      parentWatches.set(parent, undefined);
+      const codexHome = path.join(parent, "home");
+      yield* fs.makeDirectory(codexHome, { mode: 0o700 });
       let homeWatches = 0;
       const firstWatch = yield* Deferred.make<void>();
       const probes = yield* Queue.unbounded<void>();
@@ -794,8 +839,12 @@ it.layer(layerTest)("CodexDriver", (it) => {
       yield* Deferred.await(firstWatch);
       expect(homeWatches).toBe(1);
 
-      // Windows reports "change" for the home on its parent whenever Codex writes inside it.
-      yield* fromTimer(Effect.sync(() => parentWatches.get(parent)?.("change", "home")));
+      // Writing inside the home or changing its metadata without replacing the directory
+      // must not trigger a parent-watch replacement rebuild.
+      yield* fs.writeFileString(path.join(codexHome, "note.txt"), "hello");
+      if (!windowsHost) {
+        yield* fs.chmod(codexHome, 0o700);
+      }
       yield* TestClock.adjust("2 seconds");
 
       // A rewatch rechecks sign-in status, which starts another Codex app-server.
@@ -806,9 +855,9 @@ it.layer(layerTest)("CodexDriver", (it) => {
   it.effect("probes again once a missing Codex home is created and watched", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
       const parent = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-missing-home-" });
-      const codexHome = NodePath.join(parent, "fresh");
-      parentWatches.set(parent, undefined);
+      const codexHome = path.join(parent, "fresh");
       const homeChecks = yield* Queue.unbounded<boolean>();
       const watchedPath = yield* Deferred.make<string>();
       const watchRegistered = yield* Deferred.make<void>();
@@ -821,6 +870,7 @@ it.layer(layerTest)("CodexDriver", (it) => {
         environment: [],
         config: { ...CodexDriver.defaultConfig(), homePath: codexHome },
       }).pipe(
+        Effect.provideService(CodexHomeParentWatcher, silentParentWatcher),
         Effect.provideService(FileSystem.FileSystem, {
           ...fs,
           exists: (path) =>
@@ -888,6 +938,796 @@ it.layer(layerTest)("CodexDriver", (it) => {
       yield* Deferred.succeed(watchRegistered, undefined);
       yield* TestClock.adjust("250 millis");
       expect(yield* Queue.take(probes)).toBe(true);
+    }),
+  );
+
+  it.effect.each([
+    "invalidateCaches",
+    "headless usage refresh",
+    "headless usage recovery",
+    "cached missing window",
+    "cached failed read",
+    "two restarts without a successful read",
+    "cached workspace without a reply account ID",
+    "cached failed read without a reply account ID",
+    "cached different workspace",
+    "full check without config reply",
+    "timer after failed health check",
+    "cached failed read then different workspace",
+    "known windows through failed full check",
+    "account changed while stopped",
+    "account changes",
+    "switch during manual usage",
+    "switch during timer usage",
+  ] as const)("warm app-server helper: %s", (mode) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const codexHome = yield* fs.makeTempDirectoryScoped({ prefix: "t3-codex-helper-update-" });
+      const path = yield* Path.Path;
+      yield* fs.writeFileString(
+        path.join(codexHome, "models_cache.json"),
+        JSON.stringify({ fetched_at: "2099-01-01T00:00:00.000Z" }),
+      );
+      const host = yield* ProviderHost.ProviderHost;
+      const skillHelpers: Array<{ closed: boolean }> = [];
+      const requests: Array<Array<string>> = [];
+      const exhausted = {
+        planType: "pro",
+        primary: { usedPercent: 100, windowDurationMins: 300 },
+        secondary: { usedPercent: 50, windowDurationMins: 10080 },
+      };
+      let rateLimits: unknown = mode === "headless usage recovery" ? {} : exhausted;
+      const instanceId = ProviderInstanceId.make("codex");
+      const cacheDir = yield* fs.makeTempDirectoryScoped();
+      const config = {
+        ...CodexDriver.defaultConfig(),
+        binaryPath: path.join(codexHome, "fixture-codex"),
+        homePath: codexHome,
+      };
+      const previousUsage = {
+        checkedAt: DateTime.formatIso(DateTime.subtract(yield* DateTime.now, { minutes: 5 })),
+        windows: [
+          { id: "primary", kind: "session", label: "Session", usedPercent: 100 },
+          { id: "individual", kind: "monthly", label: "Monthly credit limit", usedPercent: 50 },
+        ],
+      } as const;
+      const secondRestart = mode === "two restarts without a successful read";
+      const failedWithoutWorkspace = mode === "cached failed read without a reply account ID";
+      const failedBoot =
+        secondRestart ||
+        failedWithoutWorkspace ||
+        mode === "cached failed read" ||
+        mode === "cached failed read then different workspace";
+      const omittedWorkspace = mode === "cached workspace without a reply account ID";
+      const differentWorkspace = mode === "cached different workspace";
+      const cachedBoot =
+        failedBoot ||
+        omittedWorkspace ||
+        differentWorkspace ||
+        mode === "cached missing window" ||
+        mode === "account changed while stopped";
+      let account: string | null = "fixture@example.test";
+      let workspaceId = differentWorkspace ? "new-workspace" : undefined;
+      const holdConfig = mode === "full check without config reply";
+      const configRequested = yield* Deferred.make<void>();
+      let unreadableAccount = mode === "timer after failed health check";
+      const homeEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+      const usageRequested = yield* Deferred.make<void>();
+      const firstOmissionReplied = yield* Deferred.make<void>();
+      let trackFirstOmission = false;
+      const releaseUsage = yield* Deferred.make<void>();
+      let holdUsage = false;
+      if (cachedBoot) {
+        const pending = yield* makePendingCodexProvider(config);
+        yield* writeProviderStatusCache({
+          filePath: path.join(cacheDir, `${instanceId}.json`),
+          provider: {
+            ...pending,
+            instanceId,
+            driver: CodexDriver.driverKind,
+            auth: {
+              status: "authenticated",
+              email: mode === "account changed while stopped" ? "previous@example.test" : account,
+              ...(failedBoot || differentWorkspace || omittedWorkspace
+                ? { workspaceId: "cached-workspace" }
+                : {}),
+            },
+            usageLimits: omittedWorkspace
+              ? { ...previousUsage, windows: [previousUsage.windows[0]] }
+              : failedBoot
+                ? {
+                    ...previousUsage,
+                    windows: [
+                      previousUsage.windows[0],
+                      { id: "secondary", kind: "weekly", label: "Weekly", usedPercent: 22 },
+                    ],
+                  }
+                : previousUsage,
+          },
+        });
+        rateLimits = failedBoot ? null : { primary: { usedPercent: 10 } };
+      }
+      const spawner = ChildProcessSpawner.make((command) =>
+        Effect.gen(function* () {
+          if (!ChildProcess.isStandardCommand(command))
+            return yield* Effect.die("Expected a single Codex fixture command");
+          const versionCheck = command.args.includes("--version");
+          if (versionCheck || command.command === "pgrep") {
+            const code = ChildProcessSpawner.ExitCode(versionCheck ? 0 : 1);
+            return ChildProcessSpawner.makeHandle({
+              pid: ChildProcessSpawner.ProcessId(1),
+              exitCode: Effect.succeed(code),
+              exitStatus: Effect.succeed({ _tag: "Exited", code } as const),
+              isRunning: Effect.succeed(false),
+              kill: () => Effect.void,
+              unref: Effect.succeed(Effect.void),
+              stdin: Sink.drain,
+              stdout: versionCheck
+                ? Stream.make(new TextEncoder().encode("codex-cli 0.156.1\n"))
+                : Stream.empty,
+              stderr: Stream.empty,
+              all: Stream.empty,
+              getInputFd: () => Sink.drain,
+              getOutputFd: () => Stream.empty,
+            });
+          }
+          if (!command.args.includes("app-server"))
+            return yield* Effect.die(`Unexpected Codex fixture command: ${command.command}`);
+          const output = yield* Queue.unbounded<Uint8Array, Cause.Done>();
+          const exited = yield* Deferred.make<ChildProcessSpawner.ExitCode>();
+          const methods: Array<string> = [];
+          requests.push(methods);
+          const helper = { closed: false };
+          const close = Deferred.succeed(exited, ChildProcessSpawner.ExitCode(0)).pipe(
+            Effect.andThen(Queue.end(output)),
+            Effect.andThen(Effect.sync(() => (helper.closed = true))),
+            Effect.asVoid,
+          );
+          yield* Effect.addFinalizer(() => close);
+          const respond = (id: unknown, result: unknown) =>
+            Queue.offer(output, new TextEncoder().encode(`${JSON.stringify({ id, result })}\n`));
+          const replyError = (id: number) =>
+            Queue.offer(
+              output,
+              new TextEncoder().encode(
+                `${JSON.stringify({ id, error: { code: -32603, message: "fixture read failed" } })}\n`,
+              ),
+            );
+          return ChildProcessSpawner.makeHandle({
+            pid: ChildProcessSpawner.ProcessId(900_000 + skillHelpers.length + 1),
+            exitCode: Deferred.await(exited),
+            exitStatus: Effect.map(Deferred.await(exited), (code) => ({ _tag: "Exited", code })),
+            isRunning: Effect.map(Deferred.isDone(exited), (done) => !done),
+            kill: () => close,
+            unref: Effect.succeed(Effect.void),
+            stdin: Sink.forEach((chunk: string | Uint8Array) =>
+              Effect.forEach(
+                (typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk))
+                  .split("\n")
+                  .filter(Boolean),
+                (line) => {
+                  const frame = JSON.parse(line) as {
+                    readonly id?: number;
+                    readonly method: string;
+                    readonly params?: {
+                      readonly cwds?: ReadonlyArray<string>;
+                      readonly forceReload?: boolean;
+                    };
+                  };
+                  methods.push(frame.method);
+                  if (frame.id === undefined) return Effect.void;
+                  if (frame.method === "initialize") {
+                    return respond(frame.id, {
+                      codexHome,
+                      platformFamily: "unix",
+                      platformOs: "linux",
+                      userAgent: "codex/test",
+                    });
+                  }
+                  if (frame.method === "account/read") {
+                    if (unreadableAccount) return replyError(frame.id);
+                    return respond(frame.id, {
+                      account:
+                        account === null
+                          ? null
+                          : { type: "chatgpt", email: account, planType: "pro" },
+                      requiresOpenaiAuth: true,
+                    });
+                  }
+                  if (frame.method === "model/list") {
+                    return respond(frame.id, { data: [] });
+                  }
+                  if (frame.method === "config/read") {
+                    return holdConfig
+                      ? Deferred.succeed(configRequested, undefined)
+                      : respond(frame.id, { config: {}, origins: {} });
+                  }
+                  if (frame.method === "account/rateLimits/read") {
+                    if (holdUsage) {
+                      holdUsage = false;
+                      return Deferred.succeed(usageRequested, undefined).pipe(
+                        Effect.andThen(Deferred.await(releaseUsage)),
+                        Effect.andThen(
+                          Effect.suspend(() =>
+                            respond(frame.id, { rateLimits, accountId: workspaceId }),
+                          ),
+                        ),
+                      );
+                    }
+                    return rateLimits === null
+                      ? replyError(frame.id)
+                      : respond(frame.id, { rateLimits, accountId: workspaceId }).pipe(
+                          Effect.tap(() =>
+                            trackFirstOmission
+                              ? Deferred.succeed(firstOmissionReplied, undefined)
+                              : Effect.void,
+                          ),
+                        );
+                  }
+                  if (frame.method === "skills/list") {
+                    // Only the warm helper forces a reload; the provider check spawns its own.
+                    if (frame.params?.forceReload && !skillHelpers.includes(helper)) {
+                      skillHelpers.push(helper);
+                    }
+                    return respond(frame.id, {
+                      data: (frame.params?.cwds ?? []).map((cwd) => ({
+                        cwd,
+                        errors: [],
+                        skills: [],
+                      })),
+                    });
+                  }
+                  return respond(frame.id, {});
+                },
+                { discard: true },
+              ),
+            ),
+            stdout: Stream.fromQueue(output),
+            stderr: Stream.empty,
+            all: Stream.empty,
+            getInputFd: () => Sink.drain,
+            getOutputFd: () => Stream.empty,
+          });
+        }),
+      );
+      let restarted = false;
+      const exercise = Effect.gen(function* () {
+        const instance = yield* CodexDriver.create({
+          instanceId,
+          displayName: "Codex helper update",
+          enabled: true,
+          environment: [],
+          config,
+        }).pipe(
+          Effect.provideService(CodexHomeParentWatcher, silentParentWatcher),
+          Effect.provideService(ProviderHost.ProviderHost, {
+            ...host,
+            paths: { ...host.paths, providerStatusCacheDir: cacheDir },
+            settings: {
+              ...host.settings,
+              get: host.settings.get.pipe(
+                Effect.map((settings) => ({ ...settings, enableProviderUpdateChecks: false })),
+              ),
+              changes: Stream.empty,
+            },
+            ...(mode !== "invalidateCaches" ? { awaitServerReady: Effect.never } : {}),
+            shouldRunBackgroundWork: () => Effect.succeed(false),
+          }),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            watch: () => Stream.fromQueue(homeEvents),
+          }),
+        );
+
+        const serverConfig = yield* ServerConfig.ServerConfig;
+        const changes = yield* PubSub.unbounded<void>();
+        const filePath = path.join(cacheDir, "codex.json");
+        const writes: Array<ServerProvider> = [];
+        const registryLayer = ProviderRegistry.layer.pipe(
+          Layer.provide(
+            Layer.succeed(FileSystem.FileSystem, {
+              ...fs,
+              rename: (from, to) =>
+                to === filePath
+                  ? readProviderStatusCache(from).pipe(
+                      Effect.provideService(FileSystem.FileSystem, fs),
+                      Effect.tap(() => fs.rename(from, to)),
+                      Effect.tap((provider) =>
+                        Effect.sync(() => {
+                          if (provider) writes.push(provider);
+                        }),
+                      ),
+                      Effect.asVoid,
+                    )
+                  : fs.rename(from, to),
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(ServerConfig.ServerConfig, {
+              ...serverConfig,
+              providerStatusCacheDir: cacheDir,
+            }),
+          ),
+          Layer.provide(
+            Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+              getInstance: (id) => Effect.succeed(id === instanceId ? instance : undefined),
+              listInstances: Effect.succeed([instance]),
+              listUnavailable: Effect.succeed([]),
+              streamChanges: Stream.empty,
+              subscribeChanges: PubSub.subscribe(changes),
+            }),
+          ),
+          Layer.provide(
+            Layer.effect(
+              ProviderInstanceRegistryMutator.ProviderInstanceRegistryMutator,
+              ProviderInstanceRegistry.makeProviderInstanceRegistry<never>({
+                drivers: [],
+                configMap: {},
+              }).pipe(Effect.map(({ mutator }) => mutator)),
+            ).pipe(
+              Layer.provide(
+                SecretResolver.layer({ drivers: [], secretProviders: Effect.succeed({}) }),
+              ),
+            ),
+          ),
+        );
+        const registry = (yield* Layer.build(registryLayer)).pipe(
+          Context.get(ProviderRegistry.ProviderRegistry),
+        );
+        const persisted = (matches: (provider: ServerProvider) => boolean) =>
+          registry.streamChanges.pipe(
+            Stream.filter((providers) => providers.some(matches)),
+            Stream.take(1),
+            Stream.runDrain,
+            Effect.andThen(readProviderStatusCache(filePath)),
+            Effect.forkChild({ startImmediately: true }),
+          );
+
+        if (mode === "full check without config reply") {
+          const written = yield* persisted((provider) => provider.auth.status === "authenticated");
+          const fullCheck = yield* Effect.forkChild(instance.snapshot.refresh);
+          yield* Deferred.await(configRequested);
+          yield* TestClock.adjust("3 seconds");
+          yield* Fiber.join(fullCheck);
+          expect(yield* Fiber.join(written)).toMatchObject({
+            usageLimits: { unavailable: { reason: "probeFailed" }, windows: [] },
+          });
+          return;
+        }
+
+        if (mode === "timer after failed health check") {
+          const failed = yield* persisted((provider) => provider.status === "error");
+          yield* instance.snapshot.refresh;
+          expect((yield* Fiber.join(failed))?.auth.status).toBe("unknown");
+          unreadableAccount = false;
+          const recovered = yield* persisted(
+            (provider) => provider.usageLimits?.windows.length === 2,
+          );
+          const before = requests.length;
+          yield* TestClock.adjust("10 minutes");
+          expect(requests).toHaveLength(before + 1);
+          expect(
+            (yield* Fiber.join(recovered))?.usageLimits?.windows.map(
+              ({ usedPercent }) => usedPercent,
+            ),
+          ).toEqual([100, 50]);
+          return;
+        }
+
+        if (omittedWorkspace) {
+          const initial = yield* persisted((provider) => provider.auth.email === account);
+          yield* instance.snapshot.refresh;
+          const first = (yield* Fiber.join(initial))?.usageLimits;
+          expect(first?.unavailable).toBeUndefined();
+          expect(first?.windows).toMatchObject([{ id: "primary", usedPercent: 10 }]);
+          const tick = yield* persisted(
+            (provider) => provider.usageLimits?.checkedAt !== first?.checkedAt,
+          );
+          yield* TestClock.adjust("10 minutes");
+          const refreshed = (yield* Fiber.join(tick))?.usageLimits;
+          expect(refreshed?.windows).toEqual(first?.windows);
+          expect(refreshed?.checkedAt).not.toBe(first?.checkedAt);
+          return;
+        }
+
+        if (restarted) {
+          const initial = yield* persisted((provider) => provider.auth.email === account);
+          yield* instance.snapshot.refresh;
+          const partial = (yield* Fiber.join(initial))?.usageLimits;
+          expect(partial?.unavailable?.reason).toBe("probeFailed");
+          expect(partial?.windows.map(({ id }) => id)).toEqual(["primary", "secondary"]);
+          const confirmed = yield* persisted(
+            (provider) =>
+              !provider.usageLimits?.unavailable &&
+              provider.usageLimits?.windows[0]?.id === "secondary",
+          );
+          yield* TestClock.adjust("10 minutes");
+          expect((yield* Fiber.join(confirmed))?.usageLimits?.windows.map(({ id }) => id)).toEqual([
+            "secondary",
+          ]);
+          return;
+        }
+
+        if (failedBoot) {
+          const failed = yield* persisted(
+            (provider) => provider.usageLimits?.unavailable?.reason === "probeFailed",
+          );
+          yield* instance.snapshot.refresh;
+          const failedFile = yield* Fiber.join(failed);
+          workspaceId = failedWithoutWorkspace
+            ? undefined
+            : mode === "cached failed read then different workspace"
+              ? "new-workspace"
+              : "cached-workspace";
+          rateLimits = { secondary: { usedPercent: 22 } };
+          if (secondRestart) return;
+          const next = yield* persisted(
+            (provider) => provider.usageLimits?.windows[0]?.usedPercent === 22,
+          );
+          if (mode === "cached failed read" || failedWithoutWorkspace) {
+            trackFirstOmission = true;
+            yield* TestClock.adjust("10 minutes");
+            yield* Deferred.await(firstOmissionReplied);
+            holdUsage = true;
+            yield* Effect.forkChild(instance.snapshot.refreshUsage!());
+            yield* Deferred.await(usageRequested);
+            if (failedWithoutWorkspace) {
+              expect(
+                (yield* instance.snapshot.getSnapshot).usageLimits?.unavailable,
+              ).toBeUndefined();
+              const accepted = yield* Fiber.join(next);
+              expect(accepted?.auth.workspaceId).toBeUndefined();
+              expect(accepted?.usageLimits?.windows).toMatchObject([
+                { id: "secondary", usedPercent: 22 },
+              ]);
+              yield* Deferred.succeed(releaseUsage, undefined);
+              return;
+            }
+            expect((yield* instance.snapshot.getSnapshot).usageLimits).toEqual(
+              failedFile?.usageLimits,
+            );
+            expect((yield* readProviderStatusCache(filePath))?.usageLimits).toEqual(
+              failedFile?.usageLimits,
+            );
+          }
+          if (mode === "cached failed read") yield* Deferred.succeed(releaseUsage, undefined);
+          else yield* TestClock.adjust("10 minutes");
+          expect(yield* Fiber.join(next)).toMatchObject({
+            auth: { workspaceId },
+            usageLimits: { windows: [{ id: "secondary", usedPercent: 22 }] },
+          });
+          expect(failedFile?.usageLimits?.windows.map(({ id }) => id)).toEqual([
+            "primary",
+            "secondary",
+          ]);
+          return;
+        }
+
+        if (mode === "known windows through failed full check") {
+          const initial = yield* persisted(
+            (provider) => provider.usageLimits?.windows.length === 2,
+          );
+          yield* instance.snapshot.refresh;
+          yield* Fiber.join(initial);
+          const turnWindow = {
+            id: "individual",
+            kind: "monthly",
+            label: "Monthly credit limit",
+            usedPercent: 80,
+          } as const;
+          const fromTurn = yield* persisted(
+            (provider) => provider.usageLimits?.windows.length === 3,
+          );
+          yield* instance.snapshot.applyUsageLimits({
+            checkedAt: DateTime.formatIso(yield* DateTime.now),
+            windows: [turnWindow],
+          });
+          yield* Fiber.join(fromTurn);
+
+          unreadableAccount = true;
+          const failedFull = yield* persisted((provider) => provider.status === "error");
+          yield* instance.snapshot.refresh;
+          const failedReading = (yield* Fiber.join(failedFull))?.usageLimits;
+          unreadableAccount = false;
+          const firstFull = yield* persisted((provider) => provider.status === "ready");
+          yield* instance.snapshot.refresh;
+          yield* Fiber.join(firstFull);
+          const firstOmission = (yield* instance.snapshot.getSnapshot).usageLimits;
+          expect(firstOmission?.unavailable?.reason).toBe("probeFailed");
+          expect((yield* readProviderStatusCache(filePath))?.usageLimits).toEqual(failedReading);
+          const accepted = yield* persisted(
+            (provider) =>
+              provider.usageLimits?.windows.length === 2 && !provider.usageLimits.unavailable,
+          );
+          yield* instance.snapshot.refresh;
+          expect((yield* Fiber.join(accepted))?.usageLimits?.windows.map(({ id }) => id)).toEqual([
+            "primary",
+            "secondary",
+          ]);
+          return;
+        }
+
+        if (cachedBoot) {
+          const first = yield* persisted((provider) => provider.auth.email === account);
+          yield* instance.snapshot.refresh;
+          const bootReading = yield* Fiber.join(first);
+          if (mode === "account changed while stopped" || differentWorkspace) {
+            expect(bootReading).toMatchObject({
+              auth: {
+                status: "authenticated",
+                email: account,
+                ...(differentWorkspace ? { workspaceId } : {}),
+              },
+              usageLimits: { windows: [{ id: "primary", usedPercent: 10 }] },
+            });
+            expect(bootReading?.usageLimits?.windows).toHaveLength(1);
+            return;
+          }
+          expect(bootReading?.usageLimits).toEqual(previousUsage);
+          const update = yield* persisted((provider) => provider.usageLimits?.windows.length === 1);
+          yield* TestClock.adjust("10 minutes");
+          const usage = (yield* Fiber.join(update))?.usageLimits;
+          expect(usage?.windows).toMatchObject([{ id: "primary", usedPercent: 10 }]);
+          expect(usage?.checkedAt).not.toBe(previousUsage.checkedAt);
+          return;
+        }
+
+        if (mode === "switch during manual usage" || mode === "switch during timer usage") {
+          const initial = yield* persisted((provider) => provider.auth.email === account);
+          yield* instance.snapshot.refresh;
+          yield* Fiber.join(initial);
+          holdUsage = true;
+          if (mode === "switch during manual usage") {
+            yield* Effect.forkChild(registry.refreshUsageLimits(instanceId, { fresh: true }));
+          } else {
+            yield* TestClock.adjust("10 minutes");
+          }
+          yield* Deferred.await(usageRequested);
+          const invalidated = yield* Effect.forkChild(
+            instance.orchestrationAdapter.viewedIdlePolicy!().invalidated,
+            {
+              startImmediately: true,
+            },
+          );
+          const nextAccount = "after-switch@example.test";
+          account = nextAccount;
+          rateLimits = { ...exhausted, primary: { usedPercent: 42 } };
+          yield* Queue.offer(homeEvents, { _tag: "Update", path: "auth.json" });
+          yield* Fiber.join(invalidated);
+          const verified = yield* persisted((provider) => provider.auth.email === nextAccount);
+          yield* Deferred.succeed(releaseUsage, undefined);
+          yield* TestClock.adjust("250 millis");
+          expect((yield* Fiber.join(verified))?.usageLimits?.windows[0]?.usedPercent).toBe(42);
+          expect(
+            writes.some(
+              (provider) =>
+                provider.auth.email === "fixture@example.test" &&
+                provider.usageLimits?.windows[0]?.usedPercent === 42,
+            ),
+          ).toBe(false);
+
+          const next = yield* persisted(
+            (provider) => provider.usageLimits?.windows[0]?.usedPercent === 72,
+          );
+          rateLimits = { ...exhausted, primary: { usedPercent: 72 } };
+          if (mode === "switch during manual usage") {
+            yield* registry.refreshUsageLimits(instanceId, { fresh: true });
+          } else {
+            yield* TestClock.adjust("10 minutes");
+          }
+          expect(yield* Fiber.join(next)).toMatchObject({
+            auth: { email: nextAccount },
+            usageLimits: { windows: [{ usedPercent: 72 }, { usedPercent: 50 }] },
+          });
+          return;
+        }
+
+        if (mode === "account changes") {
+          const initial = yield* persisted((provider) => provider.auth.email === account);
+          yield* instance.snapshot.refresh;
+          expect((yield* Fiber.join(initial))?.usageLimits?.windows).toHaveLength(2);
+          for (const next of [
+            {
+              email: "full-switch@example.test",
+              rates: { ...exhausted, primary: { usedPercent: 35 } },
+              windows: [35, 50],
+              full: true,
+            },
+            {
+              email: "partial-full-switch@example.test",
+              rates: { primary: { usedPercent: 29 } },
+              windows: [29],
+              full: true,
+            },
+            { email: "failed-full-switch@example.test", rates: null, windows: [], full: true },
+            {
+              email: "usage-first-switch@example.test",
+              rates: { ...exhausted, primary: { usedPercent: 70 } },
+              windows: [70, 50],
+            },
+            {
+              email: "partial-switch@example.test",
+              rates: { primary: { usedPercent: 10 } },
+              windows: [10],
+            },
+            { email: "failed-switch@example.test", rates: null, windows: [] },
+          ]) {
+            account = next.email;
+            rateLimits = next.rates;
+            const switched = yield* persisted((provider) => provider.auth.email === next.email);
+            yield* next.full ? instance.snapshot.refresh : instance.snapshot.refreshUsage!();
+            const switchedCache = yield* Fiber.join(switched);
+            expect(switchedCache?.auth).toMatchObject({
+              status: "authenticated",
+              email: next.email,
+            });
+            expect(
+              switchedCache?.usageLimits?.windows.map(({ usedPercent }) => usedPercent),
+            ).toEqual(next.windows);
+          }
+
+          rateLimits = exhausted;
+          yield* instance.snapshot.refreshUsage!();
+          account = null;
+          const signedOut = yield* persisted(
+            (provider) => provider.auth.status === "unauthenticated",
+          );
+          yield* instance.snapshot.refresh;
+          const signedOutCache = yield* Fiber.join(signedOut);
+          expect(signedOutCache?.auth).toEqual({ status: "unauthenticated" });
+          expect(signedOutCache?.usageLimits?.windows).toEqual([]);
+
+          account = "reauthenticated@example.test";
+          const signedIn = yield* persisted((provider) => provider.auth.email === account);
+          yield* instance.snapshot.refresh;
+          const beforeSignOut = yield* Fiber.join(signedIn);
+          account = null;
+          unreadableAccount = true;
+          yield* registry.refreshUsageLimits(instanceId, { fresh: true });
+          expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("authenticated");
+          expect(yield* readProviderStatusCache(filePath)).toEqual(beforeSignOut);
+
+          unreadableAccount = false;
+          const usageSignedOut = yield* persisted(
+            (provider) => provider.auth.status === "unauthenticated",
+          );
+          yield* registry.refreshUsageLimits(instanceId, { fresh: true });
+          expect((yield* instance.snapshot.getSnapshot).auth.status).toBe("unauthenticated");
+          const usageSignOut = yield* Fiber.join(usageSignedOut);
+          expect(usageSignOut?.auth).toEqual({ status: "unauthenticated" });
+          expect(usageSignOut?.usageLimits?.windows).toEqual([]);
+          yield* instance.snapshot.applyUsageLimits({
+            checkedAt: DateTime.formatIso(yield* DateTime.now),
+            windows: [{ id: "primary", kind: "session", label: "Session", usedPercent: 60 }],
+          });
+          expect((yield* instance.snapshot.getSnapshot).usageLimits?.windows).toEqual([]);
+          yield* registry.refreshUsageLimits(instanceId, { fresh: true });
+          expect(yield* readProviderStatusCache(filePath)).toEqual(usageSignOut);
+          return;
+        }
+
+        if (mode !== "invalidateCaches") {
+          const startedAt = yield* DateTime.now;
+          const firstTickAt = DateTime.formatIso(DateTime.add(startedAt, { minutes: 10 }));
+          const secondTickAt = DateTime.formatIso(DateTime.add(startedAt, { minutes: 20 }));
+          const recoveryTickAt = DateTime.formatIso(DateTime.add(startedAt, { minutes: 40 }));
+          const initialObserved = yield* persisted(
+            (provider) => provider.auth.status === "authenticated",
+          );
+          const first = yield* instance.snapshot.refresh;
+          const initialCache = yield* Fiber.join(initialObserved);
+          expect(initialCache?.usageLimits).toEqual(first.usageLimits);
+          expect(first).toMatchObject({
+            status: "ready",
+            auth: { status: "authenticated" },
+            usageLimits:
+              mode === "headless usage recovery"
+                ? { unavailable: { reason: "probeFailed" } }
+                : { windows: [{ usedPercent: 100 }, { usedPercent: 50 }] },
+          });
+          rateLimits = exhausted;
+          const report = yield* persisted(
+            (provider) => provider.usageLimits?.checkedAt === firstTickAt,
+          );
+          const startupProcesses = requests.length;
+          yield* TestClock.adjust("599 seconds");
+          expect(requests).toHaveLength(startupProcesses);
+          yield* TestClock.adjust("1 second");
+          expect(requests).toHaveLength(startupProcesses + 1);
+          const firstWritten = (yield* Fiber.join(report))!;
+          expect(requests.slice(startupProcesses).map((methods) => methods.toSorted())).toEqual([
+            ["account/rateLimits/read", "account/read", "config/read", "initialize", "initialized"],
+          ]);
+          expect(firstWritten.usageLimits).toMatchObject({
+            checkedAt: firstTickAt,
+            windows: [{ usedPercent: 100 }, { usedPercent: 50 }],
+          });
+          if (mode === "headless usage recovery") return;
+          expect(firstWritten.usageLimits?.windows).toEqual(first.usageLimits?.windows);
+          const repeated = yield* persisted(
+            (provider) => provider.usageLimits?.checkedAt === secondTickAt,
+          );
+          yield* TestClock.adjust("10 minutes");
+          const published = (yield* Fiber.join(repeated))!;
+          expect(published.usageLimits).toEqual({
+            ...firstWritten.usageLimits,
+            checkedAt: secondTickAt,
+          });
+
+          yield* TestClock.adjust("1 second");
+          const turnWritten = yield* persisted(
+            (provider) => provider.usageLimits?.windows[0]?.usedPercent === 95,
+          );
+          yield* instance.snapshot.applyUsageLimits({
+            checkedAt: DateTime.formatIso(yield* DateTime.now),
+            windows: [{ ...published.usageLimits!.windows[0]!, usedPercent: 95 }],
+          });
+          const turnUsage = (yield* Fiber.join(turnWritten))?.usageLimits;
+          expect(turnUsage).toEqual({
+            checkedAt: secondTickAt,
+            windows: [
+              { ...published.usageLimits!.windows[0], usedPercent: 95 },
+              published.usageLimits!.windows[1],
+            ],
+          });
+          const afterTurn = yield* instance.snapshot.getSnapshot;
+          for (const incomplete of [{}, { primary: { usedPercent: 10 } }]) {
+            rateLimits = incomplete;
+            yield* instance.snapshot.refreshUsage!();
+            expect((yield* instance.snapshot.getSnapshot).usageLimits).toEqual(
+              afterTurn.usageLimits,
+            );
+          }
+          rateLimits = null;
+          yield* TestClock.adjust("599 seconds");
+          yield* instance.snapshot.refreshUsage!();
+          expect((yield* instance.snapshot.getSnapshot).usageLimits).toEqual(afterTurn.usageLimits);
+
+          rateLimits = {
+            primary: { usedPercent: 20, windowDurationMins: 300 },
+            secondary: { usedPercent: 50, windowDurationMins: 10080 },
+          };
+          const recovered = yield* persisted(
+            (provider) => provider.usageLimits?.windows[0]?.usedPercent === 20,
+          );
+          const beforeRecovery = requests.length;
+          yield* TestClock.adjust("10 minutes");
+          expect(requests).toHaveLength(beforeRecovery + 1);
+          const recoveredUsage = (yield* Fiber.join(recovered))?.usageLimits;
+          expect(recoveredUsage).toMatchObject({
+            checkedAt: recoveryTickAt,
+            windows: [{ usedPercent: 20 }, { usedPercent: 50 }],
+          });
+          yield* TestClock.adjust("1 second");
+          rateLimits = { primary: { usedPercent: 25 } };
+          yield* instance.snapshot.refreshUsage!();
+          expect((yield* instance.snapshot.getSnapshot).usageLimits).toEqual(recoveredUsage);
+          yield* instance.snapshot.refreshUsage!();
+          const confirmedUsage = (yield* instance.snapshot.getSnapshot).usageLimits;
+          expect(confirmedUsage?.windows).toMatchObject([{ id: "primary", usedPercent: 25 }]);
+          expect(confirmedUsage?.checkedAt).not.toBe(recoveredUsage?.checkedAt);
+
+          return;
+        }
+
+        yield* instance.snapshotForCwd!(codexHome);
+        expect(skillHelpers.map((helper) => helper.closed)).toEqual([false]);
+        yield* instance.beforeUpdate ?? Effect.void;
+        expect(skillHelpers.map((helper) => helper.closed)).toEqual([true]);
+
+        yield* instance.snapshotForCwd!(codexHome);
+        expect(skillHelpers.map((helper) => helper.closed)).toEqual([true, false]);
+        yield* instance.invalidateCaches ?? Effect.void;
+        expect(skillHelpers.map((helper) => helper.closed)).toEqual([true, true]);
+      }).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        Effect.provideService(HostProcess.Environment, {}),
+      );
+      yield* Effect.scoped(exercise);
+      if (secondRestart) {
+        restarted = true;
+        yield* Effect.scoped(exercise);
+      }
     }),
   );
 });

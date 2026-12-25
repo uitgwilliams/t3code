@@ -1,0 +1,1590 @@
+import { assert, describe, it } from "@effect/vitest";
+import {
+  EnvironmentId,
+  MessageId,
+  type ThreadId,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2InternalCommand,
+  ProviderInstanceId,
+  RuntimeRequestId,
+  ScheduledTaskId,
+} from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
+import { ProjectionStoreReadError } from "../src/orchestration-v2/ProjectionStore.ts";
+import { threadPullRequestsOf } from "../src/sourceControl/threadPullRequests.ts";
+import {
+  projectionOf,
+  type CommandBuilder,
+  type CommandContext,
+} from "../testkit/story/ThreadCommands.ts";
+import { StepFailed } from "../testkit/story/Report.ts";
+import type { ProviderEventBuilder } from "../testkit/story/ProviderEvents.ts";
+import { Provider, Story, Thread } from "../testkit/story/Story.ts";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as DateTime from "effect/DateTime";
+
+describe("Spec: Steering & Completion Races", () => {
+  const story = Story.make({ name: "steering-completion" });
+
+  it.effect(
+    "promotes a steering message to the next run when completion wins during delivery",
+    () => {
+      const t1 = Thread.ref("steer-race-delivery");
+      return story(
+        Story.runningTurn(t1, "first"),
+
+        // User steers while turn 1 is running; steerTurn suspends at the provider boundary.
+        Story.when(Thread.steer(t1, "follow-up")),
+        Story.call(Provider.steerTurn, { threadId: t1, text: "follow-up" }),
+
+        // Before steerTurn responds, turn 1 finishes and the provider rejects the late steer.
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.fail(Provider.steerTurn, Provider.steerError("turn already completed")),
+
+        // Server automatically starts a fresh run for the steering message.
+        Story.turnStarts(t1, "follow-up"),
+        Story.runs(t1, ["completed", "running"]),
+      );
+    },
+  );
+
+  it.effect("a failed run's unanswered steer does not block the next send", () => {
+    const t1 = Thread.ref("failed-with-unanswered-steer");
+    return story(
+      Story.runningTurn(t1, "first"),
+      Story.when(Thread.steer(t1, "follow-up")),
+      Story.call(Provider.steerTurn, { threadId: t1 }),
+      Story.emit(Provider.steerUpdated(t1, { status: "pending" })),
+      Story.emit(Provider.turnFailed(t1, { message: "provider disconnected" })),
+      Story.runs(t1, ["failed", "queued:held"]),
+
+      Story.when(Thread.send(t1, "retry")),
+      Story.turnStarts(t1, "retry"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, "follow-up"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["failed", "completed", "completed"]),
+    );
+  });
+
+  it.effect("keeps the queue held when a steer fails after Stop and provider completion", () => {
+    const t1 = Thread.ref("stop-before-steer-failure");
+    return story(
+      Story.runningTurn(t1, "first"),
+      Story.when(Thread.queue(t1, "later")),
+      Story.when(Thread.steer(t1, "redirect")),
+      Story.call(Provider.steerTurn, { threadId: t1 }),
+      Story.when(Thread.stop(t1)),
+      Story.call(Provider.interruptTurn, { threadId: t1 }),
+      Story.succeed(Provider.interruptTurn),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.fail(Provider.steerTurn, Provider.steerError("turn already completed")),
+      Story.runs(t1, ["interrupted", "queued:held"]),
+    );
+  });
+
+  it.effect(
+    "queues a steering message until turn completion when the provider declines steering",
+    () => {
+      const t1 = Thread.ref("steer-declined");
+      return story(
+        Story.runningTurn(t1, "first"),
+
+        Story.when(Thread.steer(t1, "second")),
+        Story.call(Provider.steerTurn, { threadId: t1, text: "second" }),
+        Story.fail(Provider.steerTurn, Provider.steerDeclined()),
+
+        // Still on turn 1 while running, with the declined steer queued behind it.
+        Story.runs(t1, ["running", "queued"]),
+
+        // Once turn 1 finishes, the queued steer starts automatically.
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.turnStarts(t1, "second"),
+        Story.runs(t1, ["completed", "running"]),
+      );
+    },
+  );
+
+  it.effect(
+    "queues a steering message when the provider supports neither native steering nor interrupt-restart",
+    () => {
+      const noSteerStory = Story.make({
+        name: "no-native-steer",
+        providers: {
+          codex: {
+            driver: "codex",
+            capabilities: {
+              turns: {
+                supportsActiveSteering: false,
+                supportsSteeringByInterruptRestart: false,
+              },
+            },
+          },
+        },
+      });
+      const t1 = Thread.ref("no-steer");
+      return noSteerStory(
+        Story.runningTurn(t1, "first"),
+
+        // No steerTurn or interruptTurn call is made; the message queues directly behind the active turn.
+        Story.when(Thread.steer(t1, "queued-instead")),
+        Story.runs(t1, ["running", "queued"]),
+
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.turnStarts(t1, "queued-instead"),
+        Story.runs(t1, ["completed", "running"]),
+      );
+    },
+  );
+
+  it.effect(
+    "restarts the active turn when native steering is unsupported but interrupt-restart is",
+    () => {
+      const restartStory = Story.make({
+        name: "steer-interrupt-restart",
+        providers: {
+          codex: {
+            driver: "codex",
+            capabilities: {
+              turns: {
+                supportsActiveSteering: false,
+                supportsSteeringByInterruptRestart: true,
+              },
+            },
+          },
+        },
+      });
+      const t1 = Thread.ref("steer-restart");
+      return restartStory(
+        Story.runningTurn(t1, "first"),
+
+        Story.when(Thread.steer(t1, "redirect")),
+        Story.turnInterrupts(t1),
+        Story.turnStarts(t1, "redirect"),
+        Story.runs(t1, ["running"]),
+      );
+    },
+  );
+
+  it.effect("drains queued messages in FIFO order after each turn completes", () => {
+    const t1 = Thread.ref("fifo-queue");
+    return story(
+      Story.runningTurn(t1, "first"),
+      Story.when(Thread.queue(t1, "second")),
+      Story.when(Thread.queue(t1, "third")),
+      Story.runs(t1, ["running", "queued", "queued"]),
+
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, "second"),
+      Story.runs(t1, ["completed", "running", "queued"]),
+
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, "third"),
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.runs(t1, ["completed", "completed", "completed"]),
+      Story.projection(t1, (p) => {
+        assert.deepEqual(
+          p.messages.filter((m) => m.role === "user").map((m) => m.text),
+          ["first", "second", "third"],
+        );
+      }),
+    );
+  });
+
+  it.effect("starts a selected held message once and preserves the remaining queue order", () => {
+    const t1 = Thread.ref("start-selected-held");
+    return story(
+      Story.runningTurn(t1, "first"),
+      Story.when(Thread.queue(t1, "second")),
+      Story.when(Thread.queue(t1, "third")),
+      Story.when(Thread.stop(t1)),
+      Story.turnInterrupts(t1),
+      Story.runs(t1, ["interrupted", "queued:held", "queued:held"]),
+
+      // Explicitly start the second held message ("third"); starting it releases the hold so "second" runs next.
+      Story.when(Thread.startQueued(t1, 1)),
+      Story.turnStarts(t1, "third"),
+      Story.emit(Provider.turnCompleted(t1)),
+
+      Story.turnStarts(t1, "second"),
+      Story.runs(t1, ["interrupted", "completed", "running"]),
+    );
+  });
+
+  it.effect("keeps a start_immediately send queued when it races an already-running turn", () => {
+    const t1 = Thread.ref("send-races-running");
+    return story(
+      Story.runningTurn(t1, "first"),
+      Story.when(Thread.send(t1, "raced-second")),
+      Story.runs(t1, ["running", "queued"]),
+
+      Story.emit(Provider.turnCompleted(t1)),
+      Story.turnStarts(t1, "raced-second"),
+      Story.runs(t1, ["completed", "running"]),
+    );
+  });
+
+  it.effect(
+    "moves a promoted message that needs its own turn to the front instead of steering",
+    () => {
+      const ownTurnStory = Story.make({
+        name: "needs-own-turn",
+        providers: {
+          codex: {
+            driver: "codex",
+            needsOwnTurn: ({ text }) => Effect.succeed(text.startsWith("/review")),
+          },
+        },
+      });
+      const t1 = Thread.ref("promote-own-turn");
+      return ownTurnStory(
+        Story.runningTurn(t1, "first"),
+        Story.when(Thread.queue(t1, "ordinary")),
+        Story.when(Thread.queue(t1, "/review changes")),
+        Story.runs(t1, ["running", "queued", "queued"]),
+
+        // Promoting "/review changes" does NOT call steerTurn; it jumps ahead of "ordinary".
+        Story.when(Thread.promoteQueued(t1, 1)),
+        Story.runs(t1, ["running", "queued", "queued"]),
+
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.turnStarts(t1, "/review changes"),
+        Story.emit(Provider.turnCompleted(t1)),
+
+        Story.turnStarts(t1, "ordinary"),
+        Story.runs(t1, ["completed", "completed", "running"]),
+      );
+    },
+  );
+
+  it.effect(
+    "delivers approval decline with feedback to the provider and rejects responses to expired requests",
+    () => {
+      const t1 = Thread.ref("runtime-request-respond");
+      return story(
+        Story.runningTurn(t1, "run command"),
+        Story.emit(Provider.approvalRequest(t1, { id: "req-decline", supportsFeedback: true })),
+        Story.when(
+          Thread.respond(t1, "req-decline", {
+            decision: "decline",
+            feedback: "Use an explicit path.",
+          }),
+        ),
+        Story.call(Provider.respondToRuntimeRequest, {
+          threadId: t1,
+          requestId: RuntimeRequestId.make("req-decline"),
+          decision: "decline",
+          feedback: "Use an explicit path.",
+        }),
+        Story.succeed(Provider.respondToRuntimeRequest),
+
+        // A pending live request expires when its session stream ends; responding afterwards is rejected.
+        Story.emit(Provider.approvalRequest(t1, { id: "req-expired", supportsFeedback: true })),
+        Story.emit(Provider.streamEnded(t1)),
+        Story.call(Provider.interruptTurn, { threadId: t1 }),
+        Story.succeed(Provider.interruptTurn),
+        Story.when(
+          Thread.respond(t1, "req-expired", {
+            decision: "decline",
+            feedback: "Too late.",
+          }),
+        ),
+        Story.rejected("OrchestratorDispatchError", /is expired/),
+      );
+    },
+  );
+});
+
+describe("Spec: Thread Stop & Held Queues", () => {
+  const story = Story.make({ name: "thread-stop" });
+
+  it.effect("interrupts the active turn, holds queued runs, and clears watched PRs", () => {
+    const t1 = Thread.ref("stop-holds-queue");
+    return story(
+      Story.when(Thread.create(t1)),
+      Story.when(Thread.watchPr(t1, 42)),
+      Story.when(Thread.send(t1, "first")),
+      Story.turnStarts(t1, "first"),
+      Story.when(Thread.queue(t1, "second")),
+
+      Story.when(Thread.stop(t1)),
+      Story.turnInterrupts(t1),
+
+      Story.runs(t1, ["interrupted", "queued:held"]),
+      Story.projection(t1, (p) => {
+        const watched = (p.thread.pullRequests ?? []).filter((link) => link.watch !== undefined);
+        assert.deepEqual(watched, []);
+      }),
+    );
+  });
+
+  it.effect(
+    "settles an unconfirmed stop after the 2s bound and holds a provider wake that raced it",
+    () => {
+      const t1 = Thread.ref("unconfirmed-stop-wake");
+      return story(
+        Story.runningTurn(t1, "start dev server"),
+        Story.when(Thread.steer(t1, "progress?")),
+        Story.call(Provider.steerTurn, { threadId: t1 }),
+        Story.when(Thread.queue(t1, "follow-up")),
+
+        // Stop commits and reaches the provider, but has not settled yet.
+        Story.when(Thread.stop(t1)),
+        Story.call(Provider.interruptTurn, { threadId: t1 }),
+
+        // A provider wake queues while Stop is still in flight; both queued runs stay held.
+        Story.when(
+          Thread.queue(t1, "Background task completed.", {
+            createdBy: "agent",
+            creationSource: "provider",
+          }),
+        ),
+        Story.runs(t1, ["running", "queued:held", "queued:held"]),
+
+        // Provider accepts interruptTurn but never sends turn.terminal; 2s timeout settles it.
+        Story.succeed(Provider.interruptTurn),
+        Story.advance("1999 millis"),
+        Story.runs(t1, ["running", "queued:held", "queued:held"]),
+        Story.advance("1 millis"),
+        Story.resumeQueuedRuns(),
+        Story.runs(t1, ["interrupted", "queued:held", "queued:held"]),
+
+        // The provider never acknowledges the steer. A new send must still reach it.
+        Story.when(Thread.send(t1, "resume")),
+        Story.turnStarts(t1, "resume"),
+      );
+    },
+  );
+
+  it.effect(
+    "a user message releases a held queue after Stop, while an agent message keeps it held",
+    () => {
+      const t1 = Thread.ref("stop-release-hold");
+      return story(
+        Story.runningTurn(t1, "first"),
+        Story.when(Thread.queue(t1, "held-item")),
+        Story.when(Thread.stop(t1)),
+        Story.turnInterrupts(t1),
+        Story.runs(t1, ["interrupted", "queued:held"]),
+
+        // An agent message runs on the idle thread without releasing the user's held queue.
+        Story.when(
+          Thread.queue(t1, "agent-followup", {
+            createdBy: "agent",
+            creationSource: "mcp",
+          }),
+        ),
+        Story.turnStarts(t1, /agent-followup/),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["interrupted", "queued:held", "completed"]),
+
+        // A user message runs immediately, releases the hold, and the held run follows it once done.
+        Story.when(Thread.send(t1, "user-resume")),
+        Story.turnStarts(t1, "user-resume"),
+        Story.runs(t1, ["interrupted", "queued", "completed", "running"]),
+
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.turnStarts(t1, "held-item"),
+        Story.runs(t1, ["interrupted", "completed", "completed", "running"]),
+      );
+    },
+  );
+
+  it.effect(
+    "reaches the provider with Stop even while a steer on the same turn is still in flight",
+    () => {
+      const t1 = Thread.ref("stop-overtakes-steer");
+      return story(
+        Story.runningTurn(t1, "first"),
+
+        // A slow steer is suspended at the provider boundary.
+        Story.when(Thread.steer(t1, "slow steer")),
+        Story.call(Provider.steerTurn, { threadId: t1, text: "slow steer" }),
+
+        // Stop must NOT wait for steerTurn to return; interruptTurn reaches the provider immediately.
+        Story.when(Thread.stop(t1)),
+        Story.turnInterrupts(t1),
+
+        // Once the slow steer RPC eventually returns, the thread stays cleanly interrupted.
+        Story.succeed(Provider.steerTurn),
+        Story.runs(t1, ["interrupted"]),
+      );
+    },
+  );
+
+  it.effect("interrupts active background work items and holds queued follow-ups on Stop", () => {
+    const t1 = Thread.ref("stop-background-work");
+    return story(
+      Story.runningTurn(t1, "start server"),
+      Story.emit(Provider.commandItem(t1, { id: "cmd:dev-server", command: "vp dev" })),
+      Story.when(Thread.queue(t1, "next task")),
+
+      Story.when(Thread.stop(t1)),
+      Story.call(Provider.interruptTurn, { threadId: t1 }),
+      Story.succeed(Provider.interruptTurn),
+      Story.advance("2 seconds"),
+
+      Story.runs(t1, ["interrupted", "queued:held"]),
+      Story.projection(t1, (p) => {
+        const cmd = p.turnItems.find((item) => item.id === "cmd:dev-server");
+        assert.equal(cmd?.status, "interrupted");
+      }),
+    );
+  });
+
+  it.effect("prevents a stopped run from delegating new tasks even after it ends", () => {
+    const t1 = Thread.ref("stopped-cannot-delegate");
+    return story(
+      Story.runningTurn(t1, "parent work"),
+      Story.when(Thread.stop(t1)),
+      Story.turnInterrupts(t1),
+
+      // A late delegated task request from the stopped run is rejected.
+      Story.when(Thread.delegate(t1, "sneaky late task")),
+      Story.rejected("OrchestratorDispatchError", /Parent run .* is not active/),
+      Story.projection(t1, (p) => {
+        assert.equal(p.subagents.length, 0);
+      }),
+    );
+  });
+
+  it.effect("settles a stopped run when the adapter has already lost the native turn", () => {
+    const t1 = Thread.ref("stop-lost-native-turn");
+    return story(
+      Story.runningTurn(t1, "work"),
+      Story.when(Thread.stop(t1)),
+      Story.call(Provider.interruptTurn, { threadId: t1 }),
+      Story.fail(
+        Provider.interruptTurn,
+        (call) =>
+          new ProviderAdapter.ProviderAdapterInterruptError({
+            driver: call.driver,
+            providerThreadId: call.providerThreadId,
+            providerTurnId: call.providerTurnId,
+            cause: "Provider turn is not active.",
+          }),
+      ),
+
+      Story.runs(t1, ["interrupted"]),
+      Story.projection(t1, ({ providerTurns: [turn] }) => {
+        assert.equal(turn?.status, "interrupted");
+        assert.equal(turn?.turnTokenUsage?.usageStatus, "unavailable");
+      }),
+    );
+  });
+
+  it.effect(
+    "leaves the run running and flags Stop when the provider times out on interrupt",
+    () => {
+      const t1 = Thread.ref("stop-unresponsive-timeout");
+      return story(
+        Story.runningTurn(t1, "stuck work"),
+        Story.when(Thread.stop(t1)),
+        Story.call(Provider.interruptTurn, { threadId: t1 }),
+        Story.fail(
+          Provider.interruptTurn,
+          (call) =>
+            new ProviderAdapter.ProviderAdapterInterruptTimeoutError({
+              driver: call.driver,
+              providerThreadId: call.providerThreadId,
+              providerTurnId: call.providerTurnId,
+              timeoutMs: 10_000,
+            }),
+        ),
+
+        Story.runs(t1, ["running"]),
+        Story.projection(t1, (p) => {
+          assert.isTrue(
+            p.turnItems.some(
+              (item) => item.type === "run_interrupt_request" && item.unresponsiveAt !== undefined,
+            ),
+          );
+        }),
+      );
+    },
+  );
+
+  const claudeStory = Story.make({
+    name: "thread-stop-claude",
+    providers: { claudeAgent: { driver: "claudeAgent" } },
+  });
+
+  it.effect("settles a stopped native subagent only when the provider confirms its outcome", () => {
+    const confirmedParent = Thread.ref("stop-native-confirmed-parent");
+    const confirmedChild = Thread.ref("stop-native-confirmed-child");
+    const unconfirmedParent = Thread.ref("stop-native-unconfirmed-parent");
+    const unconfirmedChild = Thread.ref("stop-native-unconfirmed-child");
+    const confirmedAt = DateTime.makeUnsafe("2026-10-19T12:00:00.000Z");
+
+    return claudeStory(
+      Story.runningTurn(confirmedParent, "spawn confirmed child"),
+      Story.emit(
+        Provider.nativeChild(confirmedParent, {
+          child: confirmedChild,
+          status: "running",
+          nativeTaskId: "native-task-confirmed",
+        }),
+      ),
+      Story.when(Thread.stopSubagent(confirmedParent, confirmedChild)),
+      Story.call(Provider.stopSubagent, {
+        threadId: confirmedParent,
+        nativeTaskId: "native-task-confirmed",
+      }),
+      Story.succeed(Provider.stopSubagent, {
+        status: "cancelled",
+        completedAt: confirmedAt,
+        result: "Stopped by Claude",
+      }),
+      Story.projection(confirmedParent, (p) => {
+        const subagent = p.subagents[0];
+        assert.equal(subagent?.status, "cancelled");
+        assert.equal(subagent?.result, "Stopped by Claude");
+      }),
+
+      Story.runningTurn(unconfirmedParent, "spawn unconfirmed child"),
+      Story.emit(
+        Provider.nativeChild(unconfirmedParent, {
+          child: unconfirmedChild,
+          status: "running",
+          nativeTaskId: "native-task-unconfirmed",
+        }),
+      ),
+      Story.when(Thread.stopSubagent(unconfirmedParent, unconfirmedChild)),
+      Story.call(Provider.stopSubagent, {
+        threadId: unconfirmedParent,
+        nativeTaskId: "native-task-unconfirmed",
+      }),
+      Story.succeed(Provider.stopSubagent, undefined),
+      Story.projection(unconfirmedParent, (p) => {
+        assert.equal(p.subagents[0]?.status, "running");
+      }),
+    );
+  });
+});
+
+/**
+ * High-consequence regression guards migrated from legacy SteeringCompletion / ThreadStop suites.
+ * Each test names the exact user-visible symptom it guards against.
+ */
+describe("Regressions: Steering & Stop Safety", () => {
+  const story = Story.make({
+    name: "steering-stop-regressions",
+    providers: { codex: { prefersMessageReferences: true } },
+  });
+
+  it.effect(
+    "a restart delivers pending agent steers once and leaves the sender free to continue",
+    () => {
+      const t = Thread.ref("restart-steers");
+      const sender = {
+        createdBy: "agent",
+        creationSource: "mcp",
+        senderThreadId: Thread.ref("worker"),
+        deliveryIntent: "auto",
+      } as const;
+      const steer = (text: string, expected: RegExp) => [
+        Story.when(Thread.send(t, text, sender)),
+        Story.call(Provider.steerTurn, { threadId: t, text: expected }),
+        Story.succeed(Provider.steerTurn),
+        Story.emit(Provider.steerUpdated(t, { status: "pending" })),
+      ];
+      return story(
+        Story.runningTurn(t, "first"),
+        ...steer("update one", /update one$/),
+        ...steer("long update ".repeat(200), /t3_thread_read .*"itemId":"turn-item:message:/),
+        Story.when(Thread.restart(t, "replacement")),
+        Story.turnInterrupts(t),
+        Story.turnStarts(
+          t,
+          /worker[^\n]*\n\nupdate one\n\n[^\n]*worker[^\n]*\n\n[^\n]*t3_thread_read [^\n]*\n\nUser message:\nreplacement$/,
+        ),
+        Story.emit(Provider.restartPromptRecorded(t)),
+        Story.emit(Provider.turnCompleted(t)),
+        Story.runs(t, ["completed"]),
+        Story.when(Thread.send(t, "next", sender)),
+        Story.turnStarts(t, /next$/),
+        Story.runs(t, ["completed", "running"]),
+      );
+    },
+  );
+
+  it.effect("requeues an unread steer when the replacement drops its prompt", () => {
+    const t = Thread.ref("dropped-restart");
+    return story(
+      Story.runningTurn(t, "first"),
+      Story.when(Thread.steer(t, "update")),
+      Story.call(Provider.steerTurn, { threadId: t }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit(Provider.steerUpdated(t, { status: "pending" })),
+      Story.when(Thread.restart(t, "replacement")),
+      Story.turnInterrupts(t),
+      Story.turnStarts(t, "update\n\nreplacement"),
+      Story.emit(Provider.turnInterrupted(t, { promptDropped: true })),
+      Story.turnStarts(t, /update$/),
+      Story.runs(t, ["interrupted", "running"]),
+    );
+  });
+
+  it.effect("a linked agent's queued command only holds back its own auto sends", () => {
+    const target = Thread.ref("target");
+    const agent = { createdBy: "agent", creationSource: "mcp", deliveryIntent: "auto" } as const;
+    const sender = {
+      environmentId: EnvironmentId.make("one"),
+      threadId: Thread.ref("sender"),
+      title: "Sender",
+    };
+    const send = (text: string, linkedSender = sender) =>
+      Story.when(Thread.send(target, text, { ...agent, linkedSender }));
+    return story(
+      Story.runningTurn(target, "first"),
+      send("/context"),
+      send("same sender", { ...sender, title: "Renamed" }),
+      Story.runs(target, ["running", "queued", "queued"]),
+
+      send("other thread", { ...sender, threadId: Thread.ref("other") }),
+      Story.call(Provider.steerTurn, { threadId: target, text: /other thread$/ }),
+      Story.succeed(Provider.steerTurn),
+      send("other environment", { ...sender, environmentId: EnvironmentId.make("two") }),
+      Story.call(Provider.steerTurn, { threadId: target, text: /other environment$/ }),
+      Story.succeed(Provider.steerTurn),
+
+      Story.when(Thread.send(target, "/help", agent)),
+      Story.when(Thread.send(target, "unknown sender", agent)),
+      Story.runs(target, ["running", "queued", "queued", "queued", "queued"]),
+    );
+  });
+
+  it.effect("[#58176] agent auto sends stop overtaking a turn queued for too long", () => {
+    const target = Thread.ref("queued-turn-fairness");
+    const agent = { createdBy: "agent", creationSource: "mcp", deliveryIntent: "auto" } as const;
+    const from = (sender: string) => ({ ...agent, senderThreadId: Thread.ref(sender) });
+    return story(
+      Story.runningTurn(target, "first"),
+      Story.when(
+        Thread.queue(target, "next task", {
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: Thread.ref("lead"),
+          explicitQueue: true,
+        }),
+      ),
+      Story.when(Thread.send(target, "lead fix", from("lead"))),
+      Story.call(Provider.steerTurn, { threadId: target }),
+      Story.succeed(Provider.steerTurn),
+      Story.when(Thread.send(target, "worker ping", from("worker"))),
+      Story.call(Provider.steerTurn, { threadId: target }),
+      Story.succeed(Provider.steerTurn),
+      Story.runs(target, ["running", "queued"]),
+
+      Story.advance("5 minutes"),
+      Story.when(Thread.send(target, "late ping", from("worker"))),
+      Story.when(
+        Thread.steer(target, "explicit steer", { ...from("worker"), deliveryIntent: "steer" }),
+      ),
+      Story.call(Provider.steerTurn, { threadId: target }),
+      Story.succeed(Provider.steerTurn),
+      Story.runs(target, ["running", "queued", "queued"]),
+
+      Story.emit(Provider.turnCompleted(target)),
+      Story.turnStarts(target, /next task/),
+      Story.emit(Provider.turnCompleted(target)),
+      Story.turnStarts(target, /late ping/),
+    );
+  });
+
+  it.effect("[PR #16926] refuses a steer after Stop so a stopped run is never resurrected", () => {
+    const t1 = Thread.ref("no-steer-after-stop");
+    return story(
+      Story.runningTurn(t1, "first"),
+      Story.when(Thread.stop(t1)),
+      Story.call(Provider.interruptTurn, { threadId: t1 }),
+
+      // Stop is already committed (interrupt in flight); steering the stopped run must be refused.
+      Story.when(Thread.steer(t1, "too late")),
+      Story.rejected("OrchestratorDispatchError", /is stopping and cannot be steered/),
+
+      Story.succeed(Provider.interruptTurn),
+      Story.emit(Provider.turnInterrupted(t1)),
+      Story.runs(t1, ["interrupted"]),
+    );
+  });
+
+  it.effect(
+    "[PR #52085] refuses an agent steer into a turn waiting on a live user question",
+    () => {
+      const t1 = Thread.ref("no-agent-steer-on-question");
+      return story(
+        Story.runningTurn(t1, "ask user"),
+        Story.emit(Provider.userInputRequest(t1, { id: "q-live" })),
+
+        Story.when(
+          Thread.steer(t1, "agent nudge", {
+            createdBy: "agent",
+            creationSource: "mcp",
+          }),
+        ),
+        Story.rejected("OrchestratorSteerBlockedByQuestionError"),
+
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["completed"]),
+      );
+    },
+  );
+
+  it.effect(
+    "[#32891] starts a restart_active as a fresh run when the target turn finishes before interrupt",
+    () => {
+      const t1 = Thread.ref("restart-missed-turn");
+      return story(
+        Story.runningTurn(t1, "first"),
+
+        // Turn 1 finishes right as restart_active is dispatched targeting run 1.
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.when(Thread.restart(t1, "fresh replacement")),
+
+        Story.turnStarts(t1, "fresh replacement"),
+        Story.runs(t1, ["completed", "running"]),
+      );
+    },
+  );
+
+  it.effect(
+    "[PR #16926] queues a plain send behind a stopped queue and releases the hold without dropping items",
+    () => {
+      const t1 = Thread.ref("plain-send-releases-stopped-queue");
+      return story(
+        Story.runningTurn(t1, "first"),
+        Story.when(Thread.queue(t1, "held-first")),
+        Story.when(Thread.stop(t1)),
+        Story.turnInterrupts(t1),
+        Story.runs(t1, ["interrupted", "queued:held"]),
+
+        // Plain user send runs immediately, releases the hold, and held-first runs right after.
+        Story.when(Thread.send(t1, "second-after-stop")),
+        Story.turnStarts(t1, "second-after-stop"),
+        Story.runs(t1, ["interrupted", "queued", "running"]),
+
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.turnStarts(t1, "held-first"),
+        Story.runs(t1, ["interrupted", "completed", "running"]),
+      );
+    },
+  );
+
+  it.effect(
+    "[#49789] keeps a scheduled steer queued behind a request that lands after the scheduler's check",
+    () => {
+      const t1 = Thread.ref("scheduled-steer-waits-on-request");
+      return story(
+        Story.runningTurn(t1, "coordinate"),
+        Story.emit(Provider.approvalRequest(t1, { id: "approval" })),
+
+        // The scheduler read an idle turn, but the request now counts under the thread lock.
+        Story.when(
+          Thread.steer(t1, "check on the subagents", {
+            scheduledTaskId: ScheduledTaskId.make("task:watchdog"),
+            deliveryIntent: "auto",
+            creationSource: "mcp",
+          }),
+        ),
+        Story.runs(t1, ["running", "queued"]),
+
+        // The next occurrence's retry leaves the copy queued, in place.
+        Story.when(Thread.promoteQueued(t1, 0, { unattended: true })),
+        Story.rejected("OrchestratorDispatchError", /stays queued/),
+        Story.runs(t1, ["running", "queued"]),
+
+        // Send now from a person still steers it.
+        Story.when(Thread.promoteQueued(t1, 0)),
+        Story.call(Provider.steerTurn, { threadId: t1 }),
+        Story.succeed(Provider.steerTurn),
+      );
+    },
+  );
+
+  it.effect(
+    "requeues an unread steer between older and newer queued messages, preserving its model even when promoted again",
+    () => {
+      const t1 = Thread.ref("unread-steer-order");
+      const codex = ProviderInstanceId.make("codex");
+      const altModel = { instanceId: codex, model: "alt-model" };
+      return story(
+        Story.runningTurn(t1, "first"),
+        Story.when(Thread.queue(t1, "before")),
+        Story.when(Thread.steer(t1, "steer")),
+        Story.call(Provider.steerTurn, { threadId: t1, text: "steer" }),
+        Story.succeed(Provider.steerTurn),
+        Story.emit(Provider.steerUpdated(t1, { status: "pending" })),
+        Story.when(Thread.queue(t1, "after", { modelSelection: altModel })),
+
+        // Turn 1 ends without consuming the steer: "before" runs first, "steer" waits behind it on its own model.
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.turnStarts(t1, "before"),
+        Story.projection(t1, (p) => {
+          const queued = p.runs
+            .filter((run) => run.status === "queued")
+            .toSorted(
+              (left, right) =>
+                (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal),
+            );
+          assert.deepEqual(
+            queued.map((run) => p.messages.find((m) => m.id === run.userMessageId)?.text),
+            ["steer", "after"],
+          );
+          assert.equal(queued[0]?.modelSelection.model, "test-model");
+          assert.equal(queued[1]?.modelSelection.model, "alt-model");
+        }),
+
+        // Promoting the requeued steer into "before" and leaving it unread again still runs it before "after".
+        Story.when(Thread.promoteQueued(t1, 0)),
+        Story.call(Provider.steerTurn, { threadId: t1, text: "steer" }),
+        Story.succeed(Provider.steerTurn),
+        Story.emit(Provider.steerUpdated(t1, { status: "pending" })),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.turnStarts(t1, "steer"),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.turnStarts(t1, "after", { model: "alt-model" }),
+        Story.emit(Provider.turnCompleted(t1)),
+      );
+    },
+  );
+
+  it.effect("tells the sending thread when Stop drops its unread MCP steer", () => {
+    const sender = Thread.ref("mcp-steer-sender");
+    const target = Thread.ref("mcp-steer-target");
+    const handoff = "Please review the auth module and reply to me";
+    return story(
+      Story.when(Thread.create(sender)),
+      Story.runningTurn(target, "busy work"),
+      Story.when(
+        Thread.steer(target, handoff, {
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: sender,
+        }),
+      ),
+      Story.call(Provider.steerTurn, { threadId: target }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit(Provider.steerUpdated(target, { status: "pending" })),
+
+      Story.when(Thread.stop(target)),
+      Story.call(Provider.interruptTurn, { threadId: target }),
+      Story.succeed(Provider.interruptTurn),
+      Story.emit(Provider.turnCompleted(target)),
+
+      // The target thread records the dropped steer.
+      Story.projection(target, (p) => {
+        assert.isTrue(
+          p.turnItems.some(
+            (item) =>
+              item.type === "system_notice" && item.title === "Steer delivery not confirmed",
+          ),
+        );
+      }),
+      // The sending thread already moved on; it must learn the handoff was dropped.
+      Story.projection(sender, (p) => {
+        const mentionsHandoff = (text: string | undefined) =>
+          text !== undefined && text.includes(handoff);
+        assert.isTrue(
+          p.messages.some((message) => mentionsHandoff(message.text)) ||
+            p.turnItems.some(
+              (item) => item.type === "system_notice" && mentionsHandoff(item.message),
+            ),
+          "sender thread got no notice that its steer was dropped",
+        );
+      }),
+      // The notice wakes the sending agent so it can resend.
+      Story.turnStarts(sender, /may not have been delivered/),
+    );
+  });
+
+  it.effect("tells the sending thread when the provider drops its unread MCP steer at Stop", () => {
+    const sender = Thread.ref("adapter-steer-sender");
+    const target = Thread.ref("adapter-steer-target");
+    return story(
+      Story.when(Thread.create(sender)),
+      Story.runningTurn(target, "busy work"),
+      Story.when(
+        Thread.steer(target, "Review the README", {
+          createdBy: "agent",
+          creationSource: "mcp",
+          senderThreadId: sender,
+        }),
+      ),
+      Story.call(Provider.steerTurn, { threadId: target }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit(Provider.steerUpdated(target, { status: "pending" })),
+
+      Story.when(Thread.stop(target)),
+      Story.call(Provider.interruptTurn, { threadId: target }),
+      Story.succeed(Provider.interruptTurn),
+      // Like Pi clearing its queue, the adapter itself reports the steer dropped.
+      Story.emit(Provider.steerUpdated(target, { status: "cancelled" })),
+      Story.emit(Provider.turnCompleted(target)),
+
+      Story.turnStarts(sender, /Review the README/),
+    );
+  });
+
+  it.effect(
+    "holds queued messages including an unread steer in order when the provider stream ends",
+    () => {
+      const t1 = Thread.ref("unread-steer-stream-exit");
+      const codex = ProviderInstanceId.make("codex");
+      const altModel = { instanceId: codex, model: "alt-model" };
+      return story(
+        Story.runningTurn(t1, "first"),
+        Story.when(Thread.queue(t1, "before")),
+        Story.when(Thread.steer(t1, "steer")),
+        Story.call(Provider.steerTurn, { threadId: t1, text: "steer" }),
+        Story.succeed(Provider.steerTurn),
+        Story.emit(Provider.steerUpdated(t1, { status: "pending" })),
+        Story.when(Thread.queue(t1, "after", { modelSelection: altModel })),
+
+        Story.emit(Provider.streamEnded(t1)),
+        Story.call(Provider.interruptTurn, { threadId: t1 }),
+        Story.succeed(Provider.interruptTurn),
+        Story.projection(t1, (p) => {
+          const queued = p.runs
+            .filter((run) => run.status === "queued")
+            .toSorted(
+              (left, right) =>
+                (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal),
+            );
+          assert.deepEqual(
+            queued.map((run) => [
+              p.messages.find((m) => m.id === run.userMessageId)?.text,
+              run.queueHeld === true,
+            ]),
+            [
+              ["before", true],
+              ["steer", true],
+              ["after", true],
+            ],
+          );
+        }),
+      );
+    },
+  );
+});
+
+describe("PR watch wakes during a turn", () => {
+  const story = Story.make({
+    name: "pr-watch-steering",
+    providers: { codex: { capabilities: { turns: { supportsPassiveSteering: true } } } },
+  });
+
+  const key = (number: number) => ({ host: "github.com", repository: "example/project", number });
+  const watch = (t: ThreadId, number: number): CommandBuilder => ({
+    _tag: "CommandBuilder",
+    label: `watch PR ${number}`,
+    threadId: t,
+    build: (ctx, threadId) =>
+      Effect.succeed({
+        type: "thread.pull-request.watch",
+        commandId: ctx.nextCommandId("watch"),
+        threadId,
+        ...key(number),
+        watching: true,
+        link: { url: `https://github.com/example/project/pull/${number}`, source: "manual" },
+      }),
+  });
+  const wake = (
+    t: ThreadId,
+    number: number,
+    headSha = "first",
+    notify = true,
+    otherNumber?: number,
+  ): CommandBuilder => ({
+    _tag: "CommandBuilder",
+    label: `read PR ${number} at ${headSha}`,
+    threadId: t,
+    // Story forwards this to the server dispatcher, which also handles reactor commands.
+    build: Effect.fn("Story.pullRequestWake")(function* (ctx: CommandContext, threadId: ThreadId) {
+      const { thread } = yield* projectionOf(ctx.orchestrator, threadId);
+      const current = threadPullRequestsOf(thread).find((link) => link.number === number)?.watch;
+      assert.isDefined(current);
+      const other = threadPullRequestsOf(thread).find((link) => link.number === otherNumber)?.watch;
+      return {
+        type: "thread.pull-request-watch.sync",
+        commandId: ctx.nextCommandId("watch-read"),
+        threadId,
+        ...key(number),
+        startedAt: current!.startedAt,
+        watch: { ...current!, headSha, checksPending: false },
+        ...(other === undefined || otherNumber === undefined
+          ? {}
+          : {
+              others: [
+                {
+                  ...key(otherNumber),
+                  startedAt: other.startedAt,
+                  watch: { ...other, headSha, checksPending: false },
+                },
+              ],
+            }),
+        ...(notify
+          ? {
+              wake: {
+                messageId: MessageId.make(`message:pr-watch:${number}`),
+                text: `PR ${number} checks passed`,
+                notification: {
+                  source: { kind: "monitor" },
+                  summary: "Checks passed",
+                  outcome: "updated",
+                },
+                ...(otherNumber === undefined
+                  ? {}
+                  : {
+                      sections: [number, otherNumber].map((pr) => ({
+                        text: `PR ${pr} checks passed`,
+                        summary: "Checks passed",
+                        outcome: "updated" as const,
+                      })),
+                    }),
+              },
+            }
+          : {}),
+      } as const satisfies OrchestrationV2InternalCommand;
+    }) as unknown as Extract<CommandBuilder, { readonly peerId?: undefined }>["build"],
+  });
+  const confirmWake = (t: ThreadId, number: number): ProviderEventBuilder => ({
+    _tag: "ProviderEventBuilder",
+    label: `provider reads PR wake ${number}`,
+    threadId: t,
+    build: (turn) =>
+      Effect.succeed({
+        events: [
+          {
+            type: "steer.updated",
+            driver: turn.driver,
+            threadId: turn.threadId,
+            runId: turn.runId,
+            messageId: MessageId.make(`message:pr-watch:${number}`),
+            status: "completed",
+          },
+        ],
+        ingested: (event) =>
+          event.type === "turn-item.updated" &&
+          event.payload.type === "notification" &&
+          event.payload.status === "completed",
+      }),
+  });
+  const joined = ({ runs, messages }: OrchestrationV2ThreadProjection) => {
+    assert.lengthOf(runs, 1);
+    const original = messages.find((message) => message.id === runs[0]?.userMessageId);
+    assert.equal(original?.text, "first");
+    const wakes = messages.filter((message) => message.id.startsWith("message:pr-watch:"));
+    assert.lengthOf(wakes, 2);
+    for (const message of wakes) {
+      assert.equal(message.runId, runs[0]?.id);
+      assert.equal(message.createdBy, "agent");
+      assert.equal(message.creationSource, "server");
+      assert.equal(message.notification?.source.kind, "monitor");
+      assert.deepEqual(message.createdAt, message.updatedAt);
+      assert.isUndefined(message.context);
+    }
+  };
+
+  it.effect("joins two PR wakes, then retries only the unread wake in queue order", () => {
+    const t = Thread.ref("joined-pr-wakes");
+    return story(
+      Story.runningTurn(t, "first"),
+      Story.when(watch(t, 1), watch(t, 2)),
+      Story.when(wake(t, 1)),
+      Story.runs(t, ["running"]),
+      Story.call(Provider.steerTurn, { threadId: t, text: "PR 1 checks passed" }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit(confirmWake(t, 1)),
+      Story.when(wake(t, 2)),
+      Story.call(Provider.steerTurn, { threadId: t, text: "PR 2 checks passed" }),
+      Story.succeed(Provider.steerTurn),
+      Story.projection(t, joined),
+      Story.when(Thread.queue(t, "user follow-up")),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "PR 2 checks passed"),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "user follow-up"),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.runs(t, ["completed", "completed", "completed"]),
+    );
+  });
+
+  it.effect("reports a delegated result after its joined PR wake runs", () => {
+    const parent = Thread.ref("wake-parent");
+    const child = Thread.ref("wake-child");
+    return story(
+      Story.runningTurn(parent, "Delegate a review"),
+      Story.when(
+        Thread.delegate(parent, "Review the diff", { as: child, completionWake: "always" }),
+      ),
+      Story.turnStarts(child),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.when(watch(child, 1), wake(child, 1)),
+      Story.call(Provider.steerTurn, { threadId: child }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit(Provider.assistantMessage(child, "Diff reviewed")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.turnStarts(child, "PR 1 checks passed"),
+      Story.projection(parent, ({ subagents }) => assert.isNull(subagents[0]?.result)),
+      Story.emit(Provider.assistantMessage(child, "PR result handled")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.turnStarts(parent, /PR result handled/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.runs(parent, ["completed", "completed"]),
+    );
+  });
+
+  it.effect.each(["failed", "stopped", "stale"] as const)(
+    "reports one delegated result when a joined PR wake is %s",
+    (ending) => {
+      const parent = Thread.ref("blocked-wake-parent");
+      const child = Thread.ref("blocked-wake-child");
+      return story(
+        Story.runningTurn(parent, "Delegate a review"),
+        Story.when(
+          Thread.delegate(parent, "Review the diff", { as: child, completionWake: "always" }),
+        ),
+        Story.turnStarts(child),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.when(watch(child, 1), wake(child, 1)),
+        Story.call(Provider.steerTurn, { threadId: child }),
+        Story.succeed(Provider.steerTurn),
+        Story.emit(Provider.assistantMessage(child, "Diff reviewed")),
+        ...(ending === "failed"
+          ? [
+              Story.emit(Provider.turnFailed(child, { message: "Provider disconnected" })),
+              Story.runs(child, ["failed", "queued:held"]),
+            ]
+          : ending === "stopped"
+            ? [
+                Story.when(Thread.stop(child)),
+                ...Story.turnInterrupts(child),
+                Story.runs(child, ["interrupted", "queued:held"]),
+              ]
+            : [
+                Story.when(wake(child, 1, "new-head", false)),
+                Story.emit(Provider.turnCompleted(child)),
+                Story.runs(child, ["completed", "cancelled"]),
+              ]),
+        Story.turnStarts(parent),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.runs(parent, ["completed", "completed"]),
+      );
+    },
+  );
+
+  it.effect("continues interrupted work before retrying its joined PR wake", () => {
+    const t = Thread.ref("restart-continuation-pr-wake");
+    return Story.make({ name: "continue-then-pr-wake", continueThreadsAfterServerUpdate: true })(
+      Story.runningTurn(t, "First task"),
+      Story.when(Thread.queue(t, "Older user message"), watch(t, 1), watch(t, 2), wake(t, 1)),
+      Story.call(Provider.steerTurn, { threadId: t }),
+      Story.succeed(Provider.steerTurn),
+      Story.when(wake(t, 2)),
+      Story.call(Provider.steerTurn, { threadId: t }),
+      Story.succeed(Provider.steerTurn),
+      Story.reconcile("startup"),
+      Story.turnStarts(t),
+      Story.projection(t, ({ runs }) =>
+        assert.isDefined(runs.find((run) => run.status === "running")?.restartContinuationOfRunId),
+      ),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "PR 1 checks passed"),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "PR 2 checks passed"),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.projection(t, ({ runs, messages }) => {
+        assert.lengthOf(runs, 5);
+        const user = messages.find((message) => message.text === "Older user message");
+        assert.isTrue(runs.find((run) => run.id === user?.runId)?.queueHeld);
+      }),
+    );
+  });
+
+  const joinWake = (t: ThreadId, number: number) => [
+    Story.when(watch(t, number), wake(t, number)),
+    Story.call(Provider.steerTurn, { threadId: t }),
+    Story.succeed(Provider.steerTurn),
+  ];
+
+  it.effect(
+    "delivers unread wakes in order at the restart limit and preserves a user's held message",
+    () => {
+      const t = Thread.ref("pr-wake-restart-limit");
+      const restart = [Story.advance("1 second"), Story.reconcile("startup"), Story.turnStarts(t)];
+      return Story.make({ name: "pr-wake-limit", continueThreadsAfterServerUpdate: true })(
+        Story.runningTurn(t, "first"),
+        Story.when(Thread.queue(t, "later")),
+        ...joinWake(t, 1),
+        ...restart,
+        ...restart,
+        ...restart,
+        ...joinWake(t, 2),
+        Story.advance("1 second"),
+        Story.reconcile("startup"),
+        Story.turnStarts(t, "PR 1 checks passed"),
+        Story.emit(Provider.turnCompleted(t)),
+        Story.turnStarts(t, "PR 2 checks passed"),
+        Story.emit(Provider.turnCompleted(t)),
+        Story.resumeQueuedRuns(),
+        Story.projection(t, ({ runs, messages }) => {
+          assert.lengthOf(runs, 7);
+          const held = runs.filter((run) => run.queueHeld === true);
+          assert.deepEqual(
+            held.map((run) => run.userMessageId),
+            [messages.find((m) => m.text === "later")?.id],
+          );
+        }),
+      );
+    },
+  );
+
+  it.effect.each([false, true])(
+    "rechecks wake delivery after a provider change skips continuation and recovery restarts (settled: %s)",
+    (settled) => {
+      const t = Thread.ref("pr-wake-restart-again");
+      let skips = 0;
+      let interrupted = false;
+      return Story.make({
+        name: "pr-wake-restart-again",
+        continueThreadsAfterServerUpdate: true,
+        wrapProjectionStore: (store) => ({
+          ...store,
+          getThreadRecords: Effect.fn("test.getThreadRecords")(
+            function* (threadId, fields, filter) {
+              const records = yield* store.getThreadRecords(threadId, fields, filter);
+              // The provider changes between startup reconciliation and the worker's eligibility check.
+              if (
+                filter?.messageIds?.some((id) => id.startsWith("message:restart-continuation:"))
+              ) {
+                skips++;
+                return {
+                  ...records,
+                  thread: {
+                    ...records.thread,
+                    providerInstanceId: ProviderInstanceId.make("other"),
+                  },
+                };
+              }
+              if (skips === 1 && !interrupted && filter?.includeRestartContinuations) {
+                interrupted = true;
+                return yield* new ProjectionStoreReadError({ threadId });
+              }
+              return records;
+            },
+          ),
+        }),
+      })(
+        Story.runningTurn(t, "first"),
+        ...joinWake(t, 1),
+        Story.reconcile("startup"),
+        Story.projection(t, () => assert.isTrue(interrupted)),
+        ...(settled ? [Story.when(Thread.settle(t))] : []),
+        Story.reconcile("startup"),
+        Story.advance("1 second"),
+        ...(settled
+          ? []
+          : [Story.turnStarts(t, "PR 1 checks passed"), Story.emit(Provider.turnCompleted(t))]),
+        Story.reconcile("startup"),
+        Story.projection(t, ({ runs, thread }) => {
+          assert.equal(skips, 2);
+          assert.equal(thread.settledOverride === "settled", settled);
+          assert.lengthOf(runs, settled ? 1 : 2);
+        }),
+      );
+    },
+  );
+
+  it.effect("holds the unread wake when Stop cuts off a pending restart", () => {
+    const t = Thread.ref("pr-wake-restart-stop");
+    return Story.make({ name: "pr-wake-restart-stop", continueThreadsAfterServerUpdate: true })(
+      Story.runningTurn(t, "first"),
+      ...joinWake(t, 1),
+      Story.when(Thread.stop(t)),
+      Story.call(Provider.interruptTurn, { threadId: t }),
+      Story.reconcile("startup", { abortInFlightCalls: true }),
+      Story.resumeQueuedRuns(),
+      Story.runs(t, ["cancelled", "queued:held"]),
+    );
+  });
+
+  it.effect("recovers a PR wake even if the server stops before it reaches the provider", () => {
+    const t = Thread.ref("recover-pr-wake");
+    return Story.make({ name: "recover-pr-wake-only", continueThreadsAfterServerUpdate: false })(
+      Story.runningTurn(t, "first"),
+      Story.when(Thread.queue(t, "an older follow-up"), watch(t, 1), wake(t, 1)),
+      Story.runs(t, ["running", "queued"]),
+      Story.call(Provider.steerTurn, { threadId: t }),
+      Story.reconcile("startup", { abortInFlightCalls: true }),
+      Story.turnStarts(t, "PR 1 checks passed"),
+      Story.when(watch(t, 2), wake(t, 2)),
+      Story.call(Provider.steerTurn, { threadId: t, text: "PR 2 checks passed" }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "PR 2 checks passed"),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.reconcile("startup"),
+      Story.projection(t, ({ runs }) => {
+        assert.lengthOf(runs, 4);
+        assert.isTrue(runs.some((run) => run.status === "queued" && run.queueHeld === true));
+      }),
+    );
+  });
+
+  it.effect("holds two unread PR wakes in arrival order after Stop", () => {
+    const t = Thread.ref("stopped-pr-wake");
+    return story(
+      Story.runningTurn(t, "first"),
+      Story.when(watch(t, 1), watch(t, 2), wake(t, 1)),
+      Story.runs(t, ["running"]),
+      Story.call(Provider.steerTurn, { threadId: t }),
+      Story.succeed(Provider.steerTurn),
+      Story.when(wake(t, 2)),
+      Story.call(Provider.steerTurn, { threadId: t }),
+      Story.succeed(Provider.steerTurn),
+      Story.when(Thread.stop(t)),
+      ...Story.turnInterrupts(t),
+      Story.runs(t, ["interrupted", "queued:held", "queued:held"]),
+      Story.projection(t, ({ thread }) =>
+        assert.isUndefined(threadPullRequestsOf(thread).find((link) => link.number === 1)?.watch),
+      ),
+      Story.projection(t, ({ runs }) =>
+        assert.deepEqual(
+          runs
+            .filter((run) => run.status === "queued")
+            .toSorted(
+              (left, right) =>
+                (left.queuePosition ?? left.ordinal) - (right.queuePosition ?? right.ordinal),
+            )
+            .map((run) => run.userMessageId),
+          ["message:pr-watch:1", "message:pr-watch:2"],
+        ),
+      ),
+      Story.reconcile("startup"),
+      Story.runs(t, ["interrupted", "queued:held", "queued:held"]),
+    );
+  });
+
+  it.effect("drops an unread PR wake once its head moves", () => {
+    const t = Thread.ref("stale-pr-wake");
+    return story(
+      Story.runningTurn(t, "first"),
+      Story.when(watch(t, 1), wake(t, 1)),
+      Story.runs(t, ["running"]),
+      Story.call(Provider.steerTurn, { threadId: t }),
+      Story.succeed(Provider.steerTurn),
+      Story.when(wake(t, 1, "second", false)),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.runs(t, ["completed", "cancelled"]),
+    );
+  });
+
+  it.effect.each([
+    { name: "no steering", supportsActiveSteering: false },
+    { name: "interrupting steering", activeSteeringInterruptsTools: true },
+    { name: "no opt-in", supportsPassiveSteering: false },
+  ])("queues a PR wake with $name", ({ name, ...capabilities }) => {
+    const t = Thread.ref("queue-pr-wake");
+    return Story.make({
+      name,
+      providers: { codex: { capabilities: { turns: capabilities } } },
+    })(
+      Story.runningTurn(t, "first"),
+      Story.when(watch(t, 1), wake(t, 1)),
+      Story.runs(t, ["running", "queued"]),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "PR 1 checks passed"),
+    );
+  });
+
+  it.effect.each([
+    { label: "queues without passive steering", supportsPassiveSteering: false },
+    { label: "requeues a declined passive steer", supportsPassiveSteering: true },
+  ])("delivers a PR wake once on an active goal ($label)", ({ supportsPassiveSteering }) => {
+    const t = Thread.ref("goal-pr-wake");
+    const activateGoal: ProviderEventBuilder = {
+      _tag: "ProviderEventBuilder",
+      label: "provider activates a goal",
+      threadId: t,
+      build: Effect.fn("Story.activateGoal")(function* (turn, ctx) {
+        const { providerThreads } = yield* projectionOf(ctx.orchestrator, turn.threadId);
+        const providerThread = providerThreads.find((row) => row.id === turn.providerThreadId);
+        if (providerThread === undefined)
+          return yield* new StepFailed({ message: "Missing provider thread" });
+        return {
+          events: [
+            {
+              type: "provider_thread.updated",
+              driver: turn.driver,
+              providerThread: {
+                ...providerThread,
+                goal: { objective: "Finish the release", status: "active" },
+                updatedAt: yield* DateTime.now,
+              },
+            },
+          ],
+          ingested: (event) =>
+            event.type === "provider-thread.updated" && event.payload.goal?.status === "active",
+        };
+      }),
+    };
+    return Story.make({
+      name: "goal-pr-wake",
+      providers: {
+        codex: {
+          capabilities: {
+            turns: { supportsActiveSteering: true, supportsPassiveSteering },
+          },
+        },
+      },
+    })(
+      Story.runningTurn(t, "first"),
+      Story.emit(activateGoal),
+      Story.when(watch(t, 1), wake(t, 1)),
+      ...(supportsPassiveSteering
+        ? [
+            Story.runs(t, ["running"]),
+            Story.call(Provider.steerTurn, { threadId: t, text: "PR 1 checks passed" }),
+            Story.fail(Provider.steerTurn, Provider.steerDeclined()),
+            Story.emit(Provider.turnCompleted(t)),
+            ...Story.turnStarts(t, "PR 1 checks passed"),
+            Story.emit(Provider.turnCompleted(t)),
+            Story.runs(t, ["completed", "completed"]),
+            Story.projection(t, ({ runs, messages }) => {
+              assert.lengthOf(
+                messages.filter(
+                  (message) =>
+                    message.runId === runs[1]?.id && message.text === "PR 1 checks passed",
+                ),
+                1,
+              );
+            }),
+          ]
+        : [
+            Story.runs(t, ["running", "queued"]),
+            Story.emit(Provider.turnCompleted(t)),
+            ...Story.turnStarts(t, "PR 1 checks passed"),
+            Story.emit(Provider.turnCompleted(t)),
+            Story.runs(t, ["completed", "completed"]),
+            Story.projection(t, ({ messages }) => {
+              assert.lengthOf(
+                messages.filter((message) => message.text === "PR 1 checks passed"),
+                1,
+              );
+            }),
+          ]),
+    );
+  });
+
+  it.effect("queues a PR wake behind an open question or a pending Stop", () => {
+    const t = Thread.ref("blocked-pr-wake");
+    return story(
+      Story.runningTurn(t, "first"),
+      Story.when(watch(t, 1), watch(t, 2)),
+      Story.emit(Provider.userInputRequest(t, { id: "question" })),
+      Story.when(wake(t, 1)),
+      Story.runs(t, ["running", "queued"]),
+      Story.projection(t, ({ runtimeRequests }) =>
+        assert.equal(
+          runtimeRequests.find(
+            (request) => request.nativeRequestRef?.nativeId === "native-req:question",
+          )?.status,
+          "pending",
+        ),
+      ),
+      Story.when(Thread.stop(t)),
+      Story.call(Provider.interruptTurn, { threadId: t }),
+      Story.when(watch(t, 2), wake(t, 2)),
+      Story.projection(t, ({ runs }) =>
+        assert.lengthOf(
+          runs.filter((run) => run.status === "queued"),
+          2,
+        ),
+      ),
+      Story.succeed(Provider.interruptTurn),
+      Story.emit(Provider.turnInterrupted(t)),
+    );
+  });
+
+  it.effect("holds an unread PR wake after a provider failure like an already queued wake", () => {
+    const t = Thread.ref("failed-pr-wake");
+    return story(
+      Story.runningTurn(t, "first"),
+      Story.when(watch(t, 1), wake(t, 1)),
+      Story.runs(t, ["running"]),
+      Story.call(Provider.steerTurn, { threadId: t }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit(Provider.turnFailed(t, { message: "Provider disconnected" })),
+      Story.runs(t, ["failed", "queued:held"]),
+    );
+  });
+
+  it.effect("queues a PR wake while a maintenance turn runs", () => {
+    const t = Thread.ref("compact-pr-wake");
+    return story(
+      Story.runningTurn(t, "first"),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.when(Thread.send(t, "/compact")),
+      Story.call(Provider.compactThread, { threadId: t, text: "/compact" }),
+      Story.succeed(Provider.compactThread),
+      Story.emit(Provider.turnRunning(t)),
+      Story.when(watch(t, 1), wake(t, 1)),
+      Story.runs(t, ["completed", "running", "queued"]),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "PR 1 checks passed"),
+    );
+  });
+
+  it.effect("refreshes a queued PR wake without changing its message timestamp", () => {
+    const t = Thread.ref("partial-pr-wake");
+    return story(
+      Story.runningTurn(t, "first"),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.when(Thread.send(t, "/compact")),
+      Story.call(Provider.compactThread, { threadId: t, text: "/compact" }),
+      Story.succeed(Provider.compactThread),
+      Story.emit(Provider.turnRunning(t)),
+      Story.when(watch(t, 1), watch(t, 2), wake(t, 1, "first", true, 2)),
+      Story.advance("1 second"),
+      Story.when(wake(t, 1, "second", false)),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "PR 2 checks passed"),
+      Story.projection(t, ({ messages }) => {
+        const message = messages.find((message) => message.id === "message:pr-watch:1");
+        assert.equal(message?.text, "PR 2 checks passed");
+        assert.deepEqual(message?.updatedAt, message?.createdAt);
+      }),
+      Story.events(t, (events) => {
+        const refreshed = events.findLast(
+          (event) => event.type === "message.updated" && event.payload.id === "message:pr-watch:1",
+        );
+        assert.equal(refreshed?.type, "message.updated");
+        if (refreshed?.type === "message.updated") {
+          assert.deepEqual(refreshed.payload.updatedAt, refreshed.payload.createdAt);
+        }
+      }),
+    );
+  });
+
+  it.effect("keeps command notices queued in an ordinary turn", () => {
+    const t = Thread.ref("command-notice");
+    return story(
+      Story.runningTurn(t, "first"),
+      Story.when(
+        Thread.queue(t, "Command result", {
+          createdBy: "agent",
+          creationSource: "server",
+          notification: {
+            source: { kind: "command" },
+            summary: "Command result",
+            outcome: "updated",
+          },
+        }),
+      ),
+      Story.runs(t, ["running", "queued"]),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "Command result"),
+    );
+  });
+});

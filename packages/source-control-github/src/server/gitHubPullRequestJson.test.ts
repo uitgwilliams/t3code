@@ -19,14 +19,19 @@ import {
   toReviewThreadPage,
   toViewerPermissions,
 } from "./gitHubPullRequestJson.ts";
-import { PullRequestWatchFingerprint } from "./pullRequestBatches.graphql.ts";
+import { PullRequestWatchFingerprintWithReadyEvents } from "./pullRequestBatches.graphql.ts";
 import {
   PullRequestActivity,
   PullRequestCore,
   ReviewerCandidates,
   ViewerPermissions,
 } from "./pullRequestReads.graphql.ts";
-import { ReviewThreadComments, ReviewThreads } from "./pullRequestReviews.graphql.ts";
+import {
+  ConversationThreadComments,
+  PullRequestConversation,
+  ReviewThreadComments,
+  ReviewThreads,
+} from "./pullRequestReviews.graphql.ts";
 
 const through =
   <S extends Schema.Codec<unknown, unknown>, A>(schema: S, map: (result: S["Type"]) => A | null) =>
@@ -46,6 +51,7 @@ const user = (login: string, fields: Record<string, unknown> = {}) => ({
 });
 
 const row = (fields: Record<string, unknown>) => ({
+  id: "PR_1",
   number: 1,
   title: "Add the pull requests page",
   url: "https://github.com/pingdotgg/t3code/pull/1",
@@ -500,6 +506,9 @@ describe("pull request detail decoding", () => {
             headRef: null,
             author: null,
             autoMergeRequest: null,
+            readyForReviewEvents: { nodes: [] },
+            isInMergeQueue: false,
+            mergeQueueEntry: null,
             viewerCanUpdate: true,
             viewerDidAuthor: false,
             viewerCanUpdateBranch: false,
@@ -511,6 +520,7 @@ describe("pull request detail decoding", () => {
                 {
                   commit: {
                     statusCheckRollup: {
+                      state: "SUCCESS",
                       contexts: {
                         nodes: rollup,
                         pageInfo: { hasNextPage: false, endCursor: null },
@@ -687,6 +697,22 @@ describe("pull request detail decoding", () => {
     expect(detailOf([]).mergeQueueRemoval).toBeUndefined();
   });
 
+  it("reads when the pull request last left draft, and nothing while it is draft", () => {
+    const readyEvents = {
+      nodes: [
+        { __typename: "ReadyForReviewEvent", createdAt: "2026-07-04T00:00:00Z" },
+        { __typename: "ReadyForReviewEvent", createdAt: "2026-07-05T00:00:00Z" },
+      ],
+    };
+    expect(detailOf([], { readyForReviewEvents: readyEvents }).readyForReviewAt).toBe(
+      "2026-07-05T00:00:00Z",
+    );
+    expect(
+      detailOf([], { isDraft: true, readyForReviewEvents: readyEvents }).readyForReviewAt,
+    ).toBeUndefined();
+    expect(detailOf([]).readyForReviewAt).toBeUndefined();
+  });
+
   it("shows a re-running check once, as the run that is happening now", () => {
     const detail = detailOf([
       inWorkflow({
@@ -754,13 +780,21 @@ describe("pull request detail decoding", () => {
     },
   );
 
-  it("only includes an attempt number for reruns in the check payload", () => {
+  it("preserves the attempt number after a rerun completes", () => {
     const detail = detailOf([
       inWorkflow({ name: "lint", workflowName: "CI", status: "IN_PROGRESS" }),
       inWorkflow({ name: "build", workflowName: "Build", status: "IN_PROGRESS", runAttempt: 2 }),
+      inWorkflow({
+        name: "test",
+        workflowName: "Test",
+        status: "COMPLETED",
+        conclusion: "SUCCESS",
+        runAttempt: 2,
+      }),
     ]);
     expect(detail.checks.find((check) => check.name === "lint")).not.toHaveProperty("runAttempt");
     expect(detail.checks.find((check) => check.name === "build")?.runAttempt).toBe(2);
+    expect(detail.checks.find((check) => check.name === "test")?.runAttempt).toBe(2);
   });
 
   it("drops a cancelled check whose workflow run was superseded by a newer run on the head", () => {
@@ -990,7 +1024,6 @@ describe("viewer permission decoding", () => {
         ),
       ),
     ).toEqual({
-      mergeCapabilities: { merge: true, squash: false, rebase: true },
       autoMergeAllowed: true,
       canWrite: false,
       canTriage: false,
@@ -1088,7 +1121,10 @@ describe("review thread decoding", () => {
 });
 
 describe("ReviewThreads", () => {
-  it("caps the initial query after the 104-point rate-limit regression", () => {
+  it("bounds the nested comment cost of the initial review query", () => {
+    for (const query of [PullRequestConversation, ConversationThreadComments]) {
+      expect(query.document).not.toMatch(/reactors|reactionGroups|commits\(|reviewRequests/u);
+    }
     const match = ReviewThreads.document.match(
       /reviewThreads\(first:(\d+)[\s\S]*?\.\.\.ThreadComment[\s\S]*$/u,
     );
@@ -1191,7 +1227,7 @@ describe("review submission payload", () => {
     });
   });
 
-  it("sends a range from its first line, and a one-line range as one line", () => {
+  it("combines comments only at the same GitHub position after normalizing one-line ranges", () => {
     const payload = buildReviewSubmission({
       verdict: "comment",
       body: "",
@@ -1208,6 +1244,21 @@ describe("review submission payload", () => {
           position: { kind: "added", newLine: 2 },
           body: "this line",
         },
+        {
+          path: "src/a.ts",
+          position: { kind: "added", newLine: 9 },
+          body: "just the end",
+        },
+        {
+          path: "src/b.ts",
+          position: { kind: "added", newLine: 2 },
+          body: "another note",
+        },
+        {
+          path: "src/b.ts",
+          position: { kind: "deleted", oldLine: 2 },
+          body: "old line",
+        },
       ],
     });
     expect(payload.comments).toEqual([
@@ -1219,7 +1270,9 @@ describe("review submission payload", () => {
         side: "RIGHT",
         body: "this block",
       },
-      { path: "src/b.ts", line: 2, side: "RIGHT", body: "this line" },
+      { path: "src/b.ts", line: 2, side: "RIGHT", body: "this line\n\nanother note" },
+      { path: "src/a.ts", line: 9, side: "RIGHT", body: "just the end" },
+      { path: "src/b.ts", line: 2, side: "LEFT", body: "old line" },
     ]);
   });
 });
@@ -1352,7 +1405,9 @@ describe("host-native stack decoding", () => {
   });
 });
 
-const decodeWatchedResult = Schema.decodeUnknownSync(PullRequestWatchFingerprint.result);
+const decodeWatchedResult = Schema.decodeUnknownSync(
+  PullRequestWatchFingerprintWithReadyEvents.result,
+);
 const decodeWatched = (pullRequest: object) =>
   decodeWatchedResult({ repository: { pullRequest } }).repository!.pullRequest!;
 
@@ -1398,14 +1453,21 @@ describe("pull request watch fingerprints", () => {
       readonly reviews: number;
       readonly removals: number;
       readonly timelineItems: number;
+      readonly isDraft?: boolean;
+      readonly readyEvents?: number;
     }) => ({
       state: "OPEN",
+      isDraft: input.isDraft ?? false,
       mergeable: "MERGEABLE",
       headRefOid: "abc123",
       comments: { totalCount: 1, nodes: [{ lastEditedAt: input.commentEditedAt }] },
       reviews: { totalCount: input.reviews, nodes: [] },
       reviewThreads: { totalCount: 0 },
       mergeQueueRemovals: { totalCount: input.timelineItems, filteredCount: input.removals },
+      readyForReviewEvents: {
+        totalCount: input.timelineItems,
+        filteredCount: input.readyEvents ?? 0,
+      },
       commits: {
         nodes: [
           {
@@ -1452,5 +1514,17 @@ describe("pull request watch fingerprints", () => {
     // GitHub's totalCount counts every timeline item, whatever itemTypes asks for.
     const queued = fingerprint({ ...base, timelineItems: 4 });
     expect(queued.status).toBe(before.status);
+    // Readers that ignore `isDraft` must see a draft flip as no change at all.
+    const drafted = fingerprint({ ...base, isDraft: true });
+    expect([drafted.status, drafted.remarks]).toEqual([before.status, before.remarks]);
+    expect([before.isDraft, drafted.isDraft]).toEqual([false, true]);
+    // Back to draft and ready again between two reads shows only in the ready count.
+    const reReadied = fingerprint({ ...base, readyEvents: 1 });
+    expect([reReadied.status, reReadied.remarks, reReadied.isDraft]).toEqual([
+      before.status,
+      before.remarks,
+      false,
+    ]);
+    expect([before.readyForReviewCount, reReadied.readyForReviewCount]).toEqual([0, 1]);
   });
 });

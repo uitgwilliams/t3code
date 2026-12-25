@@ -1,5 +1,8 @@
 import {
   PM_URGENCY,
+  applySidebarOrder,
+  type SidebarOrderRow,
+  isPmThreadBusy,
   pmThreadActivity,
   pmThreadUrgency,
 } from "@t3tools/client-runtime/state/pm-sort";
@@ -8,7 +11,10 @@ import {
   type EnvironmentProject,
   type EnvironmentThreadShell,
 } from "@t3tools/client-runtime/state/models";
-import { effectiveSnoozed } from "@t3tools/client-runtime/state/thread-settled";
+import {
+  effectiveSnoozed,
+  hasUnseenRunFailure,
+} from "@t3tools/client-runtime/state/thread-settled";
 import {
   resolveSettledThreadTimestamp,
   resolveThreadActivityTimestamp,
@@ -23,7 +29,11 @@ import {
   workerDelegationParentRef,
 } from "@t3tools/client-runtime/state/threads";
 import { sidebarInputSignatures } from "./sidebarInputFlash.logic";
-import { resolveSidebarThreadStatus } from "../Sidebar.logic";
+import {
+  hasUnseenCompletion,
+  resolveSidebarThreadStatus,
+  resolveThreadLastVisitedAt,
+} from "../Sidebar.logic";
 import {
   aggregateMemberState,
   type AggregateRingMemberState,
@@ -73,6 +83,8 @@ export interface LeadHubHiddenLiveCounts {
   readonly needsInput: number;
   readonly working: number;
   readonly waiting: number;
+  readonly failed: number;
+  readonly done: number;
 }
 
 type LeadHubRow =
@@ -83,7 +95,6 @@ export interface VisibleLeadHub {
   readonly counts: LeadHubCounts;
   readonly memberStates: AggregateRingMemberStates;
   readonly hiddenLiveCounts: LeadHubHiddenLiveCounts;
-  readonly hiddenMemberStates: AggregateRingMemberStates;
   readonly hasUnsettledSubthreads: boolean;
   readonly canExpand: boolean;
   readonly inputSignatures: readonly string[];
@@ -122,6 +133,7 @@ function isLeadMemberFinished(
     case "waiting":
     case "approval":
     case "input":
+    case "action":
     case "request":
     case "connecting":
     case "reconnecting":
@@ -188,6 +200,7 @@ function leadMemberLiveState(thread: LeadThread): LeadMemberLiveState {
       return "working";
     case "approval":
     case "input":
+    case "action":
     case "request":
       return "needs_input";
     case "waiting":
@@ -239,9 +252,17 @@ function leadHubActivity(thread: LeadThread): number {
 export function sidebarPmActivity(group: LeadGroupPlan) {
   let urgency = pmThreadUrgency(group.lead);
   let activity = pmThreadActivity(group.lead);
+  let hasWorkingOrWaitingChild = false;
   function visit(thread: LeadThread, children: readonly LeadSubagentNode[]) {
     if (thread === group.lead || thread.settledOverride !== "settled") {
       activity = Math.max(activity, pmThreadActivity(thread));
+      if (
+        thread !== group.lead &&
+        (isPmThreadBusy(thread) ||
+          (thread.unsettledSubagentOutcomes?.failed ?? 0) > 0 ||
+          hasUnseenRunFailure(thread))
+      )
+        hasWorkingOrWaitingChild = true;
       const memberUrgency = pmThreadUrgency(thread);
       if (memberUrgency < urgency) urgency = memberUrgency;
       if ((thread.unsettledSubagentOutcomes?.failed ?? 0) > 0 && urgency > PM_URGENCY.failed) {
@@ -252,7 +273,7 @@ export function sidebarPmActivity(group: LeadGroupPlan) {
   }
   visit(group.lead, group.subagents);
   for (const item of group.projectThreads) visit(item.thread, item.subagents);
-  return { urgency, activity };
+  return { urgency, activity, hasWorkingOrWaitingChild };
 }
 
 export function displayProjectLeadTitle(
@@ -308,16 +329,55 @@ export function buildSubagentNodes(
   return nodes;
 }
 
+type LeadHubOrder = (parentKey: string) => readonly SidebarOrderRow[] | undefined;
+
+function sortLeadHubRows(group: Pick<LeadGroupPlan, "subagents" | "projectThreads">): LeadHubRow[] {
+  const rows: LeadHubRow[] = [
+    ...group.subagents.map((node) => ({ ...node, type: "subagent" as const })),
+    ...group.projectThreads.map((item) => ({ ...item, type: "project_thread" as const })),
+  ];
+  return rows
+    .map((row) => ({ row, rank: leadHubRowSortRank(row), activity: leadHubActivity(row.thread) }))
+    .sort((a, b) => a.rank - b.rank || b.activity - a.activity)
+    .map(({ row }) => row);
+}
+
+export function addLeadHubOrderGroups(
+  group: LeadGroupPlan,
+  orders: Map<string, readonly SidebarOrderRow[]>,
+) {
+  function add(parent: LeadThread, rows: readonly (LeadHubRow | LeadSubagentNode)[]) {
+    if (rows.length === 0) return;
+    orders.set(
+      projectLeadThreadKey(parent),
+      rows.map(({ thread }) => ({
+        key: projectLeadThreadKey(thread),
+        urgent: pmThreadUrgency(thread) === PM_URGENCY.needsInput,
+      })),
+    );
+    for (const row of rows) {
+      add(row.thread, "children" in row ? row.children : row.subagents);
+    }
+  }
+  add(group.lead, sortLeadHubRows(group));
+}
+
 function filterSubagentTree(
   nodes: readonly LeadSubagentNode[],
   currentThreadKey: string | null,
   nowMs: number,
   retentionMs: number,
+  order?: LeadHubOrder,
 ): LeadSubagentNode[] {
   const result: LeadSubagentNode[] = [];
   for (const node of nodes) {
     const key = projectLeadThreadKey(node.thread);
-    const children = filterSubagentTree(node.children, currentThreadKey, nowMs, retentionMs);
+    const ordered = applySidebarOrder(
+      node.children,
+      (child) => projectLeadThreadKey(child.thread),
+      order?.(key),
+    );
+    const children = filterSubagentTree(ordered, currentThreadKey, nowMs, retentionMs, order);
     if (
       shouldRetainSubagent(node.thread, nowMs, retentionMs) ||
       key === currentThreadKey ||
@@ -374,6 +434,25 @@ function flattenSubagentNodes(nodes: readonly LeadSubagentNode[], out: LeadThrea
     out.push(node.thread);
     flattenSubagentNodes(node.children, out);
   }
+}
+
+export function hasUnsettledSubagentNodes(nodes: readonly LeadSubagentNode[]): boolean {
+  for (const node of nodes) {
+    if (node.thread.settledOverride !== "settled") {
+      if (node.awaitingSettle) return true;
+      const state = aggregateMemberState(node.thread);
+      if (
+        state === "working" ||
+        state === "waiting" ||
+        state === "needsInput" ||
+        state === "disconnected"
+      ) {
+        return true;
+      }
+    }
+    if (hasUnsettledSubagentNodes(node.children)) return true;
+  }
+  return false;
 }
 
 function summarizeLeadHubStates(
@@ -438,34 +517,83 @@ function summarizeLeadHubStates(
   return { counts, memberStates, inputSignatures, viewedChildSignatures };
 }
 
-function summarizeHiddenLiveRows(rows: readonly LeadHubRow[]): {
-  readonly counts: LeadHubHiddenLiveCounts;
-  readonly memberStates: AggregateRingMemberStates;
-} {
+function summarizeHiddenLiveRows(
+  rows: readonly LeadHubRow[],
+  localLastVisitedAtById?: Readonly<Record<string, string | undefined>>,
+): LeadHubHiddenLiveCounts {
   let needsInput = 0;
   let working = 0;
   let waiting = 0;
-  const memberStates: Record<string, AggregateRingMemberState> = {};
+  let failed = 0;
+  let done = 0;
 
-  const recordThread = (thread: LeadThread) => {
+  const recordThread = (
+    thread: LeadThread,
+    options: { readonly countTerminal: boolean; readonly projectThread: boolean },
+  ) => {
     if (thread.settledOverride === "settled") return;
     const state = aggregateMemberState(thread);
-    memberStates[projectLeadThreadKey(thread)] = state;
-    if (state === "needsInput") needsInput += 1;
-    else if (state === "working") working += 1;
-    else if (state === "waiting") waiting += 1;
+    switch (state) {
+      case "needsInput":
+        needsInput += 1;
+        break;
+      case "working":
+        working += 1;
+        break;
+      case "waiting":
+        waiting += 1;
+        break;
+      case "failed":
+        if (!options.countTerminal) break;
+        if (options.projectThread) {
+          const visited = {
+            ...thread,
+            lastVisitedAt: resolveThreadLastVisitedAt(
+              thread.lastVisitedAt,
+              localLastVisitedAtById?.[projectLeadThreadKey(thread)],
+            ),
+          };
+          if (thread.latestRun?.status !== "failed" || hasUnseenRunFailure(visited)) {
+            failed += 1;
+          }
+        } else {
+          failed += 1;
+        }
+        break;
+      case "completed": {
+        if (!options.countTerminal) break;
+        const lastVisitedAt = resolveThreadLastVisitedAt(
+          thread.lastVisitedAt,
+          localLastVisitedAtById?.[projectLeadThreadKey(thread)],
+        );
+        if (options.projectThread) {
+          if (hasUnseenCompletion({ ...thread, lastVisitedAt })) done += 1;
+        } else if (
+          lastVisitedAt === undefined ||
+          hasUnseenCompletion({ ...thread, lastVisitedAt })
+        ) {
+          done += 1;
+        }
+        break;
+      }
+    }
   };
   const visitChildren = (nodes: readonly LeadSubagentNode[]) => {
     for (const node of nodes) {
-      recordThread(node.thread);
+      recordThread(node.thread, { countTerminal: node.kind === "worker", projectThread: false });
       visitChildren(node.children);
     }
   };
   for (const row of rows) {
-    recordThread(row.thread);
-    visitChildren(row.type === "subagent" ? row.children : row.subagents);
+    if (row.type === "subagent") {
+      recordThread(row.thread, { countTerminal: row.kind === "worker", projectThread: false });
+      visitChildren(row.children);
+    } else {
+      recordThread(row.thread, { countTerminal: true, projectThread: true });
+      visitChildren(row.subagents);
+    }
   }
-  return { counts: { needsInput, working, waiting }, memberStates };
+  return { needsInput, working, waiting, failed, done };
 }
 
 export function visibleLeadHub(
@@ -481,7 +609,10 @@ export function visibleLeadHub(
     readonly showAll: boolean;
     readonly now: string;
     readonly retentionMs?: number;
+    readonly order?: LeadHubOrder;
+    readonly leadKey?: string;
     readonly previewCount?: number;
+    readonly localLastVisitedAtById?: Readonly<Record<string, string | undefined>>;
   },
 ): VisibleLeadHub {
   const nowMs = Date.parse(input.now);
@@ -493,10 +624,21 @@ export function visibleLeadHub(
     input.currentThreadKey,
     nowMs,
     retentionMs,
+    input.order,
   );
   const retainedProjectThreads = group.projectThreads.map((item) => ({
     ...item,
-    subagents: filterSubagentTree(item.subagents, input.currentThreadKey, nowMs, retentionMs),
+    subagents: filterSubagentTree(
+      applySidebarOrder(
+        item.subagents,
+        (child) => projectLeadThreadKey(child.thread),
+        input.order?.(projectLeadThreadKey(item.thread)),
+      ),
+      input.currentThreadKey,
+      nowMs,
+      retentionMs,
+      input.order,
+    ),
   }));
   const { counts, memberStates, inputSignatures, viewedChildSignatures } = summarizeLeadHubStates(
     group.subagents,
@@ -512,21 +654,23 @@ export function visibleLeadHub(
     projectLeadThreadKey(item.thread) === input.currentThreadKey ||
     subagentTreeContainsKey(item.subagents, input.currentThreadKey);
 
-  let visibleRows: LeadHubRow[];
+  let visibleRows: readonly LeadHubRow[];
   let hiddenCount = 0;
-  let hiddenLiveCounts: LeadHubHiddenLiveCounts = { needsInput: 0, working: 0, waiting: 0 };
-  let hiddenMemberStates: AggregateRingMemberStates = {};
+  let hiddenLiveCounts: LeadHubHiddenLiveCounts = {
+    needsInput: 0,
+    working: 0,
+    waiting: 0,
+    failed: 0,
+    done: 0,
+  };
   let canShowLess = false;
 
   if (input.expanded) {
-    const rows: LeadHubRow[] = [
-      ...retainedSubagents.map((node) => ({ ...node, type: "subagent" as const })),
-      ...retainedProjectThreads.map((item) => ({ ...item, type: "project_thread" as const })),
-    ];
-    const sorted = rows
-      .map((row) => ({ row, rank: leadHubRowSortRank(row), activity: leadHubActivity(row.thread) }))
-      .sort((a, b) => a.rank - b.rank || b.activity - a.activity)
-      .map(({ row }) => row);
+    const sorted = applySidebarOrder(
+      sortLeadHubRows({ subagents: retainedSubagents, projectThreads: retainedProjectThreads }),
+      (row) => projectLeadThreadKey(row.thread),
+      input.leadKey === undefined ? undefined : input.order?.(input.leadKey),
+    );
 
     if (sorted.length <= previewCount) {
       visibleRows = sorted;
@@ -538,8 +682,8 @@ export function visibleLeadHub(
           input.currentThreadKey,
         ),
       );
-      let cappedVisible: LeadHubRow[];
-      let omitted: LeadHubRow[];
+      let cappedVisible: readonly LeadHubRow[];
+      let omitted: readonly LeadHubRow[];
       if (routeIndex >= previewCount) {
         if (previewCount > 0) {
           cappedVisible = [...sorted.slice(0, previewCount - 1), sorted[routeIndex]!];
@@ -559,9 +703,7 @@ export function visibleLeadHub(
       visibleRows = input.showAll || omittedCount === 0 ? sorted : cappedVisible;
       hiddenCount = input.showAll ? 0 : omittedCount;
       if (!input.showAll && omittedCount > 0) {
-        const hiddenSummary = summarizeHiddenLiveRows(omitted);
-        hiddenLiveCounts = hiddenSummary.counts;
-        hiddenMemberStates = hiddenSummary.memberStates;
+        hiddenLiveCounts = summarizeHiddenLiveRows(omitted, input.localLastVisitedAtById);
       }
       canShowLess = input.showAll && omittedCount > 0;
     }
@@ -589,7 +731,6 @@ export function visibleLeadHub(
     counts,
     memberStates,
     hiddenLiveCounts,
-    hiddenMemberStates,
     hasUnsettledSubthreads,
     canExpand:
       retainedSubagents.length > 0 ||
@@ -626,7 +767,7 @@ export function planSidebarLeadGroups(input: {
   const leadKeys = new Set<string>();
   const deskLeadKeys = new Set<string>();
   const leadsByProjectKey = new Map<string, LeadThread>();
-  const renderedLeads: LeadThread[] = [];
+  const renderedLeads = new Map<string, LeadThread>();
 
   for (const project of input.configuredProjects) {
     const projectKey = `${project.environmentId}:${project.id}`;
@@ -639,15 +780,15 @@ export function planSidebarLeadGroups(input: {
     }
     leadKeys.add(key);
     if (renderedKeys.has(key)) {
-      if (isDeskProject(project)) {
+      if (project.id === lead.projectId && isDeskProject(project)) {
         deskLeadKeys.add(key);
       }
       leadsByProjectKey.set(projectKey, lead);
-      renderedLeads.push(lead);
+      renderedLeads.set(key, lead);
     }
   }
 
-  if (renderedLeads.length > 0) {
+  if (renderedLeads.size > 0) {
     const childrenByParentKey = new Map<string, LeadThread[]>();
     const projectThreadsByLeadKey = new Map<string, LeadThread[]>();
 
@@ -687,14 +828,14 @@ export function planSidebarLeadGroups(input: {
       memberKeys.add(key);
     };
 
-    for (const lead of renderedLeads) {
-      const leadKey = projectLeadThreadKey(lead);
+    for (const [leadKey, lead] of renderedLeads) {
       const visited = new Set<string>([leadKey]);
       const subagents = buildSubagentNodes(leadKey, 1, childrenByParentKey, visited, claimKey);
 
       const rawProjectThreads = projectThreadsByLeadKey.get(leadKey) ?? [];
       const projectThreads: LeadProjectThreadItem[] = [];
       for (const thread of rawProjectThreads) {
+        if (deskLeadKeys.has(leadKey) && thread.projectId !== lead.projectId) continue;
         const threadKey = projectLeadThreadKey(thread);
         if (visited.has(threadKey)) continue;
         visited.add(threadKey);

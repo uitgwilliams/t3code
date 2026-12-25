@@ -2,6 +2,7 @@ import * as Schema from "effect/Schema";
 import { GitPreparePullRequestThreadInput, GitRunStackedActionInput } from "./git.ts";
 import {
   AuthAccessWriteScope,
+  AuthDiagnosticsReadScope,
   AuthEnvironmentMaintainScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -16,6 +17,18 @@ import {
 import { PeerLinkLinkPairingInput } from "./peerLink.ts";
 import { ORCHESTRATION_V2_WS_METHODS } from "./orchestrationV2.ts";
 import { WS_METHODS } from "./rpc.ts";
+import { SWITCH_FENCE_WS_METHODS } from "./switchFence.ts";
+
+const roleRoutingMutations: ReadonlySet<string> = new Set([
+  WS_METHODS.roleRoutingSetRole,
+  WS_METHODS.roleRoutingSetPreset,
+  WS_METHODS.roleRoutingResetScope,
+  WS_METHODS.roleRoutingRollback,
+]);
+
+export function isRoleRoutingMutation(method: string): boolean {
+  return roleRoutingMutations.has(method);
+}
 
 /** Incremental client enforcement; the server still authorizes every request. */
 export const CLIENT_GUARDED_RPC_SCOPES = {
@@ -34,9 +47,17 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.serverReclaimDatabaseSpace]: AuthEnvironmentMaintainScope,
   [WS_METHODS.serverCheckOtlpEndpoint]: AuthSettingsWriteScope,
   [WS_METHODS.serverCheckSecretSource]: AuthSettingsWriteScope,
+  // The agent's commands can read the stored key, as they can read what a sent message names.
+  [WS_METHODS.secretsStorePasted]: AuthOrchestrationOperateScope,
   // Listing models spends the stored API key, so only those who can choose a model may.
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
+  [WS_METHODS.subscribeMonitors]: AuthDiagnosticsReadScope,
+  [WS_METHODS.roleRoutingValidateDraft]: AuthOrchestrationReadScope,
+  [WS_METHODS.roleRoutingSetRole]: AuthProvidersManageScope,
+  [WS_METHODS.roleRoutingSetPreset]: AuthProvidersManageScope,
+  [WS_METHODS.roleRoutingResetScope]: AuthProvidersManageScope,
+  [WS_METHODS.roleRoutingRollback]: AuthProvidersManageScope,
   [WS_METHODS.pullRequestsRunAction]: AuthSourceControlWriteScope,
   [WS_METHODS.pullRequestsUpdate]: AuthSourceControlWriteScope,
   [WS_METHODS.pullRequestsComment]: AuthSourceControlWriteScope,
@@ -88,8 +109,13 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.scheduledTasksUpsert]: AuthOrchestrationOperateScope,
   [WS_METHODS.scheduledTasksSetEnabled]: AuthOrchestrationOperateScope,
   [WS_METHODS.scheduledTasksDelete]: AuthOrchestrationOperateScope,
+  [WS_METHODS.homeWidgetsDelete]: AuthOrchestrationOperateScope,
+  [WS_METHODS.homeWidgetsApplyEdits]: AuthOrchestrationOperateScope,
   [WS_METHODS.scheduledTasksRunNow]: AuthOrchestrationOperateScope,
   [WS_METHODS.scheduledTasksRotateWebhookToken]: AuthOrchestrationOperateScope,
+  [SWITCH_FENCE_WS_METHODS.advanceGeneration]: AuthProvidersManageScope,
+  [SWITCH_FENCE_WS_METHODS.recordAck]: AuthProvidersManageScope,
+  [SWITCH_FENCE_WS_METHODS.apply]: AuthProvidersManageScope,
   [ORCHESTRATION_V2_WS_METHODS.stopWorkflow]: AuthOrchestrationOperateScope,
   // An answer, a resume and a cancel each decide what a run's agents do next.
   [WS_METHODS.workflowsAnswer]: AuthOrchestrationOperateScope,
@@ -114,6 +140,13 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.threadHandoffAdopt]: AuthOrchestrationOperateScope,
   // Send stores and sends a report from a thread's turn: the bar of running that thread.
   [WS_METHODS.agentFeedbackAnswerRequest]: AuthOrchestrationOperateScope,
+  [WS_METHODS.operationsGetSummary]: AuthOrchestrationReadScope,
+  [WS_METHODS.operationsGetView]: AuthOrchestrationReadScope,
+  [WS_METHODS.operationsSubscribe]: AuthOrchestrationReadScope,
+  [WS_METHODS.deskRelayList]: AuthOrchestrationReadScope,
+  [WS_METHODS.deskRelaySubscribe]: AuthOrchestrationReadScope,
+  [WS_METHODS.deskRelayAckDisplayed]: AuthOrchestrationOperateScope,
+  [WS_METHODS.deskRelayAnswer]: AuthOrchestrationOperateScope,
 } as const;
 export type ClientGuardedRpcTag = keyof typeof CLIENT_GUARDED_RPC_SCOPES;
 

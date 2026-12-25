@@ -1,25 +1,47 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- lays out fake opencode binaries with chmod and symlinks synchronously
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { ProviderInstanceId, ProviderSessionId, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  MessageId,
+  NodeId,
+  OPENCODE_TRIAL_SANDBOX_OPTION,
+  ProjectId,
+  ProviderDriverKind,
+  ProviderInstanceEnvironmentVariableName,
+  ProviderInstanceId,
+  ProviderSessionId,
+  ProviderThreadId,
+  RunAttemptId,
+  RunId,
+  type ServerProvider,
+  ThreadId,
+} from "@t3tools/contracts";
 import type { OpenCodeSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as References from "effect/References";
+import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as UrlParams from "effect/http/UrlParams";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -28,8 +50,11 @@ import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderL
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderMaintenance from "@t3tools/provider-core/server/maintenanceResolver";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
+import * as OpenCode2Client from "./v2/OpenCode2ClientService.ts";
+import { OPENCODE_TRIAL_GO_API_KEY } from "./OpenCodeTrialConfig.ts";
 import { OpenCodeDriver, openCodeUpdateFor } from "./driver.ts";
 import {
   OPENCODE_2_RESPONSES,
@@ -37,6 +62,7 @@ import {
   replayOpenCodeServer,
 } from "./probeResponses.fixture.ts";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import { appThread } from "@t3tools/provider-testing/adapterHarness";
 
 const serverStarts: Array<string> = [];
 const reachedServer = (operation: string) =>
@@ -56,6 +82,837 @@ const openCode2Runtime = {
   connectToOpenCodeServer: () => reachedServer("connect"),
 } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
 
+const noHttp = HttpClient.make(() => Effect.die("A local binary must not be probed over HTTP"));
+
+function isolateTrialProcessEnv(
+  updates: Readonly<Record<string, string | undefined>>,
+): ReadonlyMap<string, string | undefined> {
+  const keys = new Set<string>([
+    ...Object.keys(updates),
+    ...Object.keys(process.env).filter(
+      (key) => key.toUpperCase() === OPENCODE_TRIAL_GO_API_KEY || key.startsWith("OPENCODE_"),
+    ),
+  ]);
+  const saved = new Map<string, string | undefined>();
+  for (const key of keys) {
+    saved.set(key, process.env[key]);
+    const next = updates[key];
+    if (next === undefined) delete process.env[key];
+    else process.env[key] = next;
+  }
+  return saved;
+}
+
+function restoreTrialProcessEnv(saved: ReadonlyMap<string, string | undefined>): void {
+  for (const [key, value] of saved) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+}
+
+const withIsolatedTrialHostEnv = Effect.fn("driverTest.withIsolatedTrialHostEnv")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const home = yield* fs.makeTempDirectoryScoped({ prefix: "opencode-trial-refusal-" });
+  const xdgData = NodePath.join(home, ".local", "share");
+  const xdgConfig = NodePath.join(home, ".config");
+  const xdgState = NodePath.join(home, ".local", "state");
+  const xdgCache = NodePath.join(home, ".cache");
+  yield* fs.makeDirectory(NodePath.join(xdgData, "opencode"), { recursive: true });
+  yield* fs.writeFileString(
+    NodePath.join(xdgData, "opencode", "auth.json"),
+    JSON.stringify({ "opencode-go": { type: "api", key: "local-host-ordinary-fixture" } }),
+  );
+  yield* Effect.acquireRelease(
+    Effect.sync(() =>
+      isolateTrialProcessEnv({
+        HOME: home,
+        USERPROFILE: home,
+        XDG_DATA_HOME: xdgData,
+        XDG_CONFIG_HOME: xdgConfig,
+        XDG_STATE_HOME: xdgState,
+        XDG_CACHE_HOME: xdgCache,
+        OPENCODE_AUTH_CONTENT: undefined,
+        OPENCODE_API_KEY: undefined,
+        OPENCODE_DB: ":memory:",
+        OPENCODE_CONFIG_DIR: undefined,
+        OPENCODE_CONFIG_CONTENT: undefined,
+        [OPENCODE_TRIAL_GO_API_KEY]: undefined,
+      }),
+    ),
+    (saved) => Effect.sync(() => restoreTrialProcessEnv(saved)),
+  );
+  return { home, xdgData, xdgConfig, xdgState };
+});
+
+const admittedTrialConfig = {
+  schema: 1,
+  enabled: true,
+  killSwitch: false,
+  trialEpoch: "2026-12-w1",
+  enrolledProjects: [],
+  allowGeneral: true,
+  monthlyHeadroomStopPct: 85,
+  peakWindowsEt: [],
+  extraProtectedPathGlobs: [],
+  arms: {
+    flash: {
+      model: "opencode-go/deepseek-v4.1-flash",
+      enabled: true,
+      categories: {
+        mechanical: {
+          enabled: true,
+          variant: "low",
+          retryVariant: null,
+          assignmentMode: "live",
+          sampleRate: 0.1,
+          maxSameArmRetries: 0,
+          dailyCap: 1,
+        },
+      },
+    },
+  },
+};
+
+it.effect.each([
+  {
+    name: "an external server is configured",
+    serverUrl: "http://localhost:4096",
+    reason: "require a locally owned OpenCode 2 server",
+    data: null,
+    loggedReason: null,
+    trialKeyEnv: " ",
+  },
+  {
+    name: "the config is unavailable",
+    serverUrl: "",
+    reason: "Router config does not admit this OpenCode trial model",
+    data: null,
+    loggedReason: "config-unavailable",
+    trialKeyEnv: " ",
+  },
+  {
+    name: "the config is invalid",
+    serverUrl: "",
+    reason: "Router config does not admit this OpenCode trial model",
+    data: { unexpected: "private-fixture" },
+    loggedReason: "invalid-config",
+    trialKeyEnv: " ",
+  },
+  {
+    name: "only the ordinary OpenCode Go credential is available",
+    serverUrl: "",
+    reason: "require a dedicated OpenCode Go API credential",
+    data: admittedTrialConfig,
+    loggedReason: null,
+    trialKeyEnv: undefined,
+  },
+  {
+    name: "sandbox preparation requires a task worktree",
+    serverUrl: "",
+    reason: "OpenCode trials require a Linux task worktree.",
+    data: admittedTrialConfig,
+    loggedReason: null,
+    trialKeyEnv: "trial-credential-fixture",
+    setupStage: "OpenCodeTrialSandboxError",
+  },
+])(
+  "refuses an OpenCode trial before opening a server when $name",
+  ({ serverUrl, reason, data, loggedReason, trialKeyEnv, setupStage }) =>
+    Effect.gen(function* () {
+      const { home } = yield* withIsolatedTrialHostEnv();
+      const host = yield* ProviderHost.ProviderHost;
+      const instance = yield* create({ serverUrl }, noHttp, false, [
+        {
+          name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_AUTH_CONTENT"),
+          value: '{"opencode-go":{"type":"api","key":"ordinary-fixture"}}',
+          sensitive: true,
+        },
+        ...(trialKeyEnv === undefined
+          ? []
+          : [
+              {
+                name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
+                value: trialKeyEnv,
+                sensitive: true,
+              },
+            ]),
+      ]).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          readOpenCodeTrialConfig: Effect.succeed(data),
+        }),
+      );
+      const refusalLogs: Array<unknown> = [];
+      const setupWarnings: Array<unknown> = [];
+      const logger = Logger.make(({ message, logLevel }) => {
+        if (
+          logLevel === "Warn" &&
+          Array.isArray(message) &&
+          message[0] === "OpenCode trial setup failed."
+        ) {
+          setupWarnings.push(message[1]);
+        }
+        if (Array.isArray(message) && message[0] === "OpenCode trial admission refused.") {
+          refusalLogs.push(message[1]);
+        }
+      });
+      const error = yield* instance.orchestrationAdapter
+        .openSession({
+          threadId: ThreadId.make("trial-thread"),
+          providerSessionId: ProviderSessionId.make("trial-session"),
+          modelSelection: {
+            instanceId: instance.instanceId,
+            model: "opencode-go/deepseek-v4.1-flash",
+            options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+          },
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+        })
+        .pipe(
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+          Effect.flip,
+        );
+      assert(error._tag === "ProviderAdapterOpenSessionError");
+      assert(OpenCodeRuntime.isOpenCodeRuntimeError(error.cause));
+      if (setupStage !== undefined) {
+        assert.deepStrictEqual(
+          {
+            detail: error.cause.detail,
+            message: error.cause.message,
+            causeTag: (error.cause.cause as { _tag?: string } | undefined)?._tag,
+            warnings: setupWarnings,
+          },
+          {
+            detail: reason,
+            message: reason,
+            causeTag: setupStage,
+            warnings: [{ stage: setupStage, reason }],
+          },
+        );
+      } else {
+        assert.include(error.cause.detail, reason);
+      }
+      assert.deepStrictEqual(refusalLogs, loggedReason === null ? [] : [{ reason: loggedReason }]);
+    }).pipe(Effect.provide(layer)),
+);
+
+const bwrapAvailableForDriverTests = (() => {
+  if (HostProcess.Platform.defaultValue() !== "linux") return false;
+  try {
+    NodeFS.accessSync("/usr/bin/bwrap", NodeFS.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+})();
+
+const makeFakeOpenCode2Http = () =>
+  HttpClient.make((request) => {
+    const pathname = new URL(request.url).pathname;
+    if (pathname === "/api/info") {
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(OPENCODE_2_RESPONSES["/api/info"].body, {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          }),
+        ),
+      );
+    }
+    if (pathname === "/api/event") {
+      const sseStream = new ReadableStream<Uint8Array>({
+        start() {
+          // Keep each SSE connection open until cancelled when its scope closes.
+        },
+      });
+      return Effect.succeed(
+        HttpClientResponse.fromWeb(
+          request,
+          new Response(sseStream, {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          }),
+        ),
+      );
+    }
+    return Effect.succeed(
+      HttpClientResponse.fromWeb(
+        request,
+        new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      ),
+    );
+  });
+
+const makeStubOpenCode2Runtime = (
+  onStart?: (
+    input: Parameters<OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]>[0],
+  ) => void,
+  onRunCommand?: (
+    input: Parameters<OpenCodeRuntime.OpenCodeRuntime["Service"]["runOpenCodeCommand"]>[0],
+  ) => void,
+) =>
+  ({
+    runOpenCodeCommand: (
+      input: Parameters<OpenCodeRuntime.OpenCodeRuntime["Service"]["runOpenCodeCommand"]>[0],
+    ) => {
+      onRunCommand?.(input);
+      return Effect.succeed({ stdout: "opencode v2.3.1\n", stderr: "", code: 0 });
+    },
+    startOpenCodeServerProcess: (
+      input: Parameters<
+        OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]
+      >[0],
+    ) =>
+      Effect.gen(function* () {
+        onStart?.(input);
+        const url = "http://127.0.0.1:4096";
+        const version = input.verify ? yield* input.verify(url) : "2.3.1";
+        return {
+          url,
+          version,
+          isRunning: Effect.succeed(true),
+          exitCode: Effect.never,
+        };
+      }),
+    connectToOpenCodeServer: () => reachedServer("connect"),
+  }) as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
+
+it.effect(
+  "refuses trials on bad or partial binary config while ordinary OpenCode sessions keep working",
+  () =>
+    Effect.gen(function* () {
+      const { home } = yield* withIsolatedTrialHostEnv();
+      const host = yield* ProviderHost.ProviderHost;
+      const starts: Array<{ readonly isTrial: boolean }> = [];
+      const runtime = makeStubOpenCode2Runtime((input) => {
+        starts.push({ isTrial: input.trialSandbox !== undefined });
+      });
+      const instance = yield* create({}, makeFakeOpenCode2Http(), true, [
+        ...defaultEnvironment,
+        {
+          name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
+          value: "trial-credential-fixture",
+          sensitive: true,
+        },
+      ]).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          readOpenCodeTrialConfig: Effect.succeed({
+            ...admittedTrialConfig,
+            binary: { path: "/opt/opencode" },
+          }),
+        }),
+      );
+
+      const refusalLogs: Array<unknown> = [];
+      const logger = Logger.make(({ message }) => {
+        if (Array.isArray(message) && message[0] === "OpenCode trial admission refused.") {
+          refusalLogs.push(message[1]);
+        }
+      });
+
+      const trialError = yield* instance.orchestrationAdapter
+        .openSession({
+          threadId: ThreadId.make("trial-bad-binary"),
+          providerSessionId: ProviderSessionId.make("trial-bad-binary-session"),
+          modelSelection: {
+            instanceId: instance.instanceId,
+            model: "opencode-go/deepseek-v4.1-flash",
+            options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+          },
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+        })
+        .pipe(
+          Effect.scoped,
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+          Effect.flip,
+        );
+      assert(trialError._tag === "ProviderAdapterOpenSessionError");
+      assert(OpenCodeRuntime.isOpenCodeRuntimeError(trialError.cause));
+      assert.include(trialError.cause.detail, "Router config does not admit");
+      assert.deepStrictEqual(refusalLogs, [{ reason: "invalid-config" }]);
+      assert.deepStrictEqual(starts, []);
+
+      // Ordinary (non-trial) OpenCode session on the same driver instance succeeds unaffected.
+      yield* instance.orchestrationAdapter
+        .openSession({
+          threadId: ThreadId.make("ordinary-thread"),
+          providerSessionId: ProviderSessionId.make("ordinary-session"),
+          modelSelection: {
+            instanceId: instance.instanceId,
+            model: "opencode/big-pickle",
+          },
+          runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+        })
+        .pipe(Effect.scoped, Effect.provideService(HostProcess.HomeDirectory, home));
+      assert.deepStrictEqual(starts, [{ isTrial: false }]);
+    }).pipe(Effect.provide(layer)),
+);
+
+const setupDriverTrialWorktree = Effect.fn("driverTest.setupDriverTrialWorktree")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const base = yield* fs.realPath(
+    yield* fs.makeTempDirectoryScoped({ prefix: "opencode-driver-trial-" }),
+  );
+  const worktreesRoot = NodePath.join(base, "worktrees");
+  const cwd = NodePath.join(worktreesRoot, "project", "current");
+  const repo = NodePath.join(base, "repo");
+  yield* fs.makeDirectory(repo, { recursive: true });
+  yield* fs.makeDirectory(NodePath.dirname(cwd), { recursive: true });
+  const gitEnv = {
+    PATH: "/usr/bin:/bin",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+  };
+  NodeChildProcess.execFileSync("/usr/bin/git", ["init", "--quiet", "--initial-branch=main"], {
+    cwd: repo,
+    env: gitEnv,
+    stdio: "pipe",
+  });
+  NodeChildProcess.execFileSync(
+    "/usr/bin/git",
+    [
+      "-c",
+      "user.name=Trial Test",
+      "-c",
+      "user.email=trial@example.invalid",
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "fixture",
+    ],
+    { cwd: repo, env: gitEnv, stdio: "pipe" },
+  );
+  NodeChildProcess.execFileSync("/usr/bin/git", ["worktree", "add", "--quiet", "--detach", cwd], {
+    cwd: repo,
+    env: gitEnv,
+    stdio: "pipe",
+  });
+  yield* fs.writeFileString(NodePath.join(cwd, "source.txt"), "hello\n");
+  const pinnedPath = NodePath.join(base, "pinned-opencode");
+  const pinnedContent = "#!/bin/sh\nexit 0\n";
+  yield* fs.writeFileString(pinnedPath, pinnedContent);
+  yield* fs.chmod(pinnedPath, 0o755);
+  const pinnedSha256 = NodeCrypto.createHash("sha256").update(pinnedContent).digest("hex");
+  return { base, cwd, pinnedPath, pinnedSha256 };
+});
+
+it.live.skipIf(!bwrapAvailableForDriverTests)(
+  "refuses a trial when pinned binary verification fails and refuses mid-session binary policy changes",
+  () =>
+    Effect.gen(function* () {
+      const { home } = yield* withIsolatedTrialHostEnv();
+      const host = yield* ProviderHost.ProviderHost;
+      const fixture = yield* setupDriverTrialWorktree();
+      const secretCredential = "super-secret-trial-go-credential-value";
+      const validBinary = { path: fixture.pinnedPath, sha256: fixture.pinnedSha256 };
+
+      let currentConfig: Record<string, unknown> = {
+        ...admittedTrialConfig,
+        binary: { path: fixture.pinnedPath, sha256: "f".repeat(64) },
+      };
+      const trialStarts: Array<string> = [];
+      const runtime = makeStubOpenCode2Runtime((input) => {
+        if (input.trialSandbox !== undefined) {
+          trialStarts.push(input.binaryPath);
+        }
+      });
+      const instance = yield* create(
+        { binaryPath: "/nonexistent/shared-opencode" },
+        makeFakeOpenCode2Http(),
+        false,
+        [
+          ...defaultEnvironment,
+          {
+            name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
+            value: secretCredential,
+            sensitive: true,
+          },
+        ],
+      ).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          paths: { ...host.paths, baseDir: fixture.base },
+          readOpenCodeTrialConfig: Effect.sync(() => currentConfig),
+        }),
+      );
+
+      const setupWarnings: Array<unknown> = [];
+      const admissionRefusals: Array<unknown> = [];
+      const logger = Logger.make(({ message, logLevel }) => {
+        if (
+          logLevel === "Warn" &&
+          Array.isArray(message) &&
+          message[0] === "OpenCode trial setup failed."
+        ) {
+          setupWarnings.push(message[1]);
+        }
+        if (Array.isArray(message) && message[0] === "OpenCode trial admission refused.") {
+          admissionRefusals.push(message[1]);
+        }
+      });
+
+      const threadId = ThreadId.make("trial-pinned-thread");
+      const selection = {
+        instanceId: instance.instanceId,
+        model: "opencode-go/deepseek-v4.1-flash",
+        options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+      } as const;
+      const runtimePolicy = {
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        cwd: fixture.cwd,
+        openCodeTrialWorktree: fixture.cwd,
+      };
+
+      // Hash mismatch refuses before server start and logs a clear reason without secrets.
+      const mismatchError = yield* instance.orchestrationAdapter
+        .openSession({
+          threadId,
+          providerSessionId: ProviderSessionId.make("trial-mismatch"),
+          modelSelection: selection,
+          runtimePolicy,
+        })
+        .pipe(
+          Effect.scoped,
+          Effect.provideService(HostProcess.HomeDirectory, home),
+          Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+          Effect.flip,
+        );
+      assert(mismatchError._tag === "ProviderAdapterOpenSessionError");
+      assert(OpenCodeRuntime.isOpenCodeRuntimeError(mismatchError.cause));
+      assert.include(mismatchError.cause.detail, "SHA-256 does not match");
+      assert.notInclude(mismatchError.cause.detail, secretCredential);
+      assert.notInclude(JSON.stringify(setupWarnings), secretCredential);
+      assert.strictEqual(setupWarnings.length, 1);
+      assert.deepStrictEqual(trialStarts, []);
+
+      // Valid pinned binary opens the trial session, then mid-session binary changes fail checkAdmission.
+      currentConfig = { ...admittedTrialConfig, binary: validBinary };
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const session = yield* instance.orchestrationAdapter
+            .openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make("trial-mid-session"),
+              modelSelection: selection,
+              runtimePolicy,
+            })
+            .pipe(
+              Effect.provideService(HostProcess.HomeDirectory, home),
+              Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+            );
+          assert.deepStrictEqual(trialStarts, [fixture.pinnedPath]);
+
+          const now = DateTime.makeUnsafe("2026-12-22T00:00:00.000Z");
+          const makeTurnInput = (idSuffix: string, providerInstanceId: ProviderInstanceId) => ({
+            appThread: appThread({
+              threadId,
+              modelSelection: selection,
+              now,
+              projectId: ProjectId.make("project"),
+              title: "trial",
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              worktreePath: fixture.cwd,
+            }),
+            threadId,
+            providerThread: {
+              id: ProviderThreadId.make(`provider-thread-${idSuffix}`),
+              driver: ProviderDriverKind.make("opencode"),
+              providerInstanceId,
+              providerSessionId: ProviderSessionId.make(`trial-mid-session-${idSuffix}`),
+              appThreadId: threadId,
+              ownerNodeId: null,
+              nativeThreadRef: null,
+              nativeConversationHeadRef: null,
+              status: "idle" as const,
+              firstRunOrdinal: null,
+              lastRunOrdinal: null,
+              handoffIds: [],
+              forkedFrom: null,
+              createdAt: now,
+              updatedAt: now,
+            },
+            runId: RunId.make(`run-${idSuffix}`),
+            runOrdinal: 1,
+            providerTurnOrdinal: 1,
+            attemptId: RunAttemptId.make(`attempt-${idSuffix}`),
+            rootNodeId: NodeId.make(`node-${idSuffix}`),
+            modelSelection: selection,
+            runtimePolicy,
+            message: {
+              messageId: MessageId.make(`msg-${idSuffix}`),
+              text: 'Lead claim: {"repo":"owner/project","paths":["source.txt"]}',
+              attachments: [],
+              createdBy: "user" as const,
+              creationSource: "web" as const,
+            },
+          });
+          const turnInput = makeTurnInput("pinned", instance.instanceId);
+
+          for (const mutated of [
+            { ...admittedTrialConfig, binary: { ...validBinary, sha256: "0".repeat(64) } },
+            { ...admittedTrialConfig, binary: { ...validBinary, path: "/opt/other/opencode" } },
+            admittedTrialConfig,
+          ]) {
+            admissionRefusals.length = 0;
+            currentConfig = mutated;
+            const turnError = yield* session
+              .startTurn(turnInput)
+              .pipe(
+                Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+                Effect.flip,
+              );
+            assert(turnError._tag === "ProviderAdapterTurnStartError");
+            assert(OpenCodeRuntime.isOpenCodeRuntimeError(turnError.cause));
+            assert.include(
+              turnError.cause.detail,
+              "The OpenCode trial policy changed during the session.",
+            );
+            assert.deepStrictEqual(admissionRefusals, [{ reason: "policy-changed" }]);
+          }
+        }),
+      );
+
+      // Adding `binary` mid-session when the session started without one is also refused.
+      currentConfig = admittedTrialConfig;
+      const unpinnedInstance = yield* create(
+        { binaryPath: fixture.pinnedPath },
+        makeFakeOpenCode2Http(),
+        false,
+        [
+          ...defaultEnvironment,
+          {
+            name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
+            value: secretCredential,
+            sensitive: true,
+          },
+        ],
+      ).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          paths: { ...host.paths, baseDir: fixture.base },
+          readOpenCodeTrialConfig: Effect.sync(() => currentConfig),
+        }),
+      );
+      yield* Effect.scoped(
+        Effect.gen(function* () {
+          const session = yield* unpinnedInstance.orchestrationAdapter
+            .openSession({
+              threadId,
+              providerSessionId: ProviderSessionId.make("trial-mid-session-unpinned"),
+              modelSelection: selection,
+              runtimePolicy,
+            })
+            .pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+          admissionRefusals.length = 0;
+          currentConfig = { ...admittedTrialConfig, binary: validBinary };
+          const now = DateTime.makeUnsafe("2026-12-22T00:00:00.000Z");
+          const turnError = yield* session
+            .startTurn({
+              appThread: appThread({
+                threadId,
+                modelSelection: selection,
+                now,
+                projectId: ProjectId.make("project"),
+                title: "trial",
+                runtimeMode: "full-access",
+                interactionMode: "default",
+                worktreePath: fixture.cwd,
+              }),
+              threadId,
+              providerThread: {
+                id: ProviderThreadId.make("provider-thread-unpinned"),
+                driver: ProviderDriverKind.make("opencode"),
+                providerInstanceId: unpinnedInstance.instanceId,
+                providerSessionId: ProviderSessionId.make("trial-mid-session-unpinned"),
+                appThreadId: threadId,
+                ownerNodeId: null,
+                nativeThreadRef: null,
+                nativeConversationHeadRef: null,
+                status: "idle" as const,
+                firstRunOrdinal: null,
+                lastRunOrdinal: null,
+                handoffIds: [],
+                forkedFrom: null,
+                createdAt: now,
+                updatedAt: now,
+              },
+              runId: RunId.make("run-unpinned"),
+              runOrdinal: 1,
+              providerTurnOrdinal: 1,
+              attemptId: RunAttemptId.make("attempt-unpinned"),
+              rootNodeId: NodeId.make("node-unpinned"),
+              modelSelection: selection,
+              runtimePolicy,
+              message: {
+                messageId: MessageId.make("msg-unpinned"),
+                text: 'Lead claim: {"repo":"owner/project","paths":["source.txt"]}',
+                attachments: [],
+                createdBy: "user" as const,
+                creationSource: "web" as const,
+              },
+            })
+            .pipe(
+              Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+              Effect.flip,
+            );
+          assert(turnError._tag === "ProviderAdapterTurnStartError");
+          assert(OpenCodeRuntime.isOpenCodeRuntimeError(turnError.cause));
+          assert.include(
+            turnError.cause.detail,
+            "The OpenCode trial policy changed during the session.",
+          );
+          assert.deepStrictEqual(admissionRefusals, [{ reason: "policy-changed" }]);
+        }),
+      );
+    }).pipe(Effect.provide(layer)),
+);
+
+it.live.skipIf(!bwrapAvailableForDriverTests)(
+  "never probes or executes the configured pinned binary directly on the trial path",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { home } = yield* withIsolatedTrialHostEnv();
+      const host = yield* ProviderHost.ProviderHost;
+      const fixture = yield* setupDriverTrialWorktree();
+      const markerPath = NodePath.join(fixture.base, "pinned-executed-marker");
+      const markerScript = `#!/bin/sh\nprintf 'executed' > "${markerPath}"\nexit 0\n`;
+      yield* fs.writeFileString(fixture.pinnedPath, markerScript);
+      yield* fs.chmod(fixture.pinnedPath, 0o755);
+      const pinnedSha256 = NodeCrypto.createHash("sha256").update(markerScript).digest("hex");
+
+      const probedCommands: Array<{
+        readonly binaryPath: string;
+        readonly args: ReadonlyArray<string>;
+      }> = [];
+      const trialLaunches: Array<{
+        readonly command: string;
+        readonly mountedBinary: string | undefined;
+      }> = [];
+      const runtime = makeStubOpenCode2Runtime(
+        (input) => {
+          if (input.trialSandbox === undefined) return;
+          let mountedBinary: string | undefined;
+          for (let index = 0; index + 2 < input.trialSandbox.argv.length; index++) {
+            if (
+              input.trialSandbox.argv[index] === "--ro-bind" &&
+              input.trialSandbox.argv[index + 2] === "/opt/opencode"
+            ) {
+              mountedBinary = input.trialSandbox.argv[index + 1];
+              break;
+            }
+          }
+          trialLaunches.push({
+            command: input.trialSandbox.command,
+            mountedBinary,
+          });
+        },
+        (input) => {
+          probedCommands.push({ binaryPath: input.binaryPath, args: input.args });
+        },
+      );
+
+      let currentConfig: Record<string, unknown> = {
+        ...admittedTrialConfig,
+        binary: { path: fixture.pinnedPath, sha256: pinnedSha256 },
+      };
+      const instance = yield* create(
+        { binaryPath: "/nonexistent/shared-opencode" },
+        makeFakeOpenCode2Http(),
+        false,
+        [
+          ...defaultEnvironment,
+          {
+            name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
+            value: "trial-credential-fixture",
+            sensitive: true,
+          },
+        ],
+      ).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          paths: { ...host.paths, baseDir: fixture.base },
+          readOpenCodeTrialConfig: Effect.sync(() => currentConfig),
+        }),
+      );
+
+      const selection = {
+        instanceId: instance.instanceId,
+        model: "opencode-go/deepseek-v4.1-flash",
+        options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+      } as const;
+      const runtimePolicy = {
+        runtimeMode: "full-access" as const,
+        interactionMode: "default" as const,
+        cwd: fixture.cwd,
+        openCodeTrialWorktree: fixture.cwd,
+      };
+
+      // Opening a pinned trial session launches only Bubblewrap with a staged copy and never probes the pinned path.
+      yield* instance.orchestrationAdapter
+        .openSession({
+          threadId: ThreadId.make("trial-no-probe-valid"),
+          providerSessionId: ProviderSessionId.make("trial-no-probe-valid-session"),
+          modelSelection: selection,
+          runtimePolicy,
+        })
+        .pipe(Effect.scoped, Effect.provideService(HostProcess.HomeDirectory, home));
+
+      assert.deepStrictEqual(
+        probedCommands,
+        [],
+        "driver must never probe the configured pinned binary path",
+      );
+      assert.strictEqual(trialLaunches.length, 1);
+      assert.strictEqual(trialLaunches[0]?.command, "/usr/bin/bwrap");
+      assert.isDefined(trialLaunches[0]?.mountedBinary);
+      assert.notStrictEqual(trialLaunches[0]?.mountedBinary, fixture.pinnedPath);
+      assert.isFalse(NodeFS.existsSync(markerPath));
+
+      // A failing pinned verification also never probes or executes the pinned path.
+      currentConfig = {
+        ...admittedTrialConfig,
+        binary: { path: fixture.pinnedPath, sha256: "0".repeat(64) },
+      };
+      const refused = yield* instance.orchestrationAdapter
+        .openSession({
+          threadId: ThreadId.make("trial-no-probe-mismatch"),
+          providerSessionId: ProviderSessionId.make("trial-no-probe-mismatch-session"),
+          modelSelection: selection,
+          runtimePolicy,
+        })
+        .pipe(Effect.scoped, Effect.provideService(HostProcess.HomeDirectory, home), Effect.flip);
+      assert(refused._tag === "ProviderAdapterOpenSessionError");
+      assert(OpenCodeRuntime.isOpenCodeRuntimeError(refused.cause));
+      assert.include(refused.cause.detail, "SHA-256 does not match");
+      assert.deepStrictEqual(
+        probedCommands,
+        [],
+        "driver must never probe a mismatched pinned binary path",
+      );
+      assert.strictEqual(trialLaunches.length, 1);
+      assert.isFalse(NodeFS.existsSync(markerPath));
+    }).pipe(Effect.provide(layer)),
+);
+
 const layer = Layer.mergeAll(
   IdAllocator.layer,
   McpProviderSessions.layer,
@@ -66,19 +923,45 @@ const layer = Layer.mergeAll(
     ProviderEventLoggers.NoOpProviderEventLoggers,
   ),
   Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, openCode2Runtime),
-).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+  // Warm the lazy client module once so TestClock tests don't advance past timeouts during TS transform.
+  Layer.effectDiscard(
+    OpenCode2Client.makeLazy.pipe(
+      Effect.flatMap((client) =>
+        client.connect({ baseUrl: "http://127.0.0.1:4096", password: "" }),
+      ),
+      Effect.provideService(HttpClient.HttpClient, noHttp),
+    ),
+  ),
+).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer)));
 
-const create = (config: Partial<OpenCodeSettings>, http: HttpClient.HttpClient, enabled = true) =>
+const defaultEnvironment: Parameters<typeof OpenCodeDriver.create>[0]["environment"] = [
+  {
+    name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_AUTH_CONTENT"),
+    sensitive: true,
+    value: "{}",
+  },
+  {
+    name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_API_KEY"),
+    sensitive: true,
+    value: "",
+  },
+];
+
+const create = (
+  config: Partial<OpenCodeSettings>,
+  http: HttpClient.HttpClient,
+  enabled = true,
+  environment: Parameters<typeof OpenCodeDriver.create>[0]["environment"] = defaultEnvironment,
+  instanceName = "opencode-test",
+) =>
   OpenCodeDriver.create({
-    instanceId: ProviderInstanceId.make("opencode-test"),
+    instanceId: ProviderInstanceId.make(instanceName),
     displayName: undefined,
-    environment: [],
+    environment,
     enabled,
     usageAccess: Effect.succeed(true),
     config: { ...OpenCodeDriver.defaultConfig(), ...config },
   }).pipe(Effect.provideService(HttpClient.HttpClient, http));
-
-const noHttp = HttpClient.make(() => Effect.die("A local binary must not be probed over HTTP"));
 
 const openCode2Project = "/work/project-with-config";
 const openCode2Model = (providerID: string, id: string, name: string) => ({
@@ -162,10 +1045,207 @@ const makeOpenCode2ProjectInstance = (
   });
 
 it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
+  it.effect(
+    "refreshes only a due Go inventory and publishes its variants with the settled receipt",
+    () =>
+      Effect.gen(function* () {
+        const requested: string[] = [];
+        let change: "initial" | "failed" | "empty" | "updated" = "initial";
+        const replay = replayOpenCodeServer(OPENCODE_2_RESPONSES, "secret", requested);
+        const server = HttpClient.make((request) => {
+          const { hostname, pathname } = new URL(request.url);
+          assert.strictEqual(request.method, "GET");
+          const go = hostname === "127.0.0.1";
+          const catalog = go ? change : "initial";
+          if (pathname === "/api/model") {
+            requested.push(pathname);
+            const model = openCode2Model(
+              go ? "opencode-go" : "opencode",
+              "test-model",
+              "Test Model",
+            );
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  location: { directory: "/work" },
+                  data:
+                    catalog === "empty"
+                      ? []
+                      : [
+                          {
+                            ...model,
+                            variants: [
+                              { id: catalog === "updated" ? "high" : "low", settings: {} },
+                            ],
+                          },
+                          ...(catalog === "updated"
+                            ? [openCode2Model("opencode-go", "new-model", "New Model")]
+                            : []),
+                        ],
+                }),
+              ),
+            );
+          }
+          if (pathname === "/api/provider") {
+            requested.push(pathname);
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                catalog === "failed"
+                  ? Response.json(
+                      { _tag: "InternalServerError", message: "synthetic failure" },
+                      { status: 500 },
+                    )
+                  : Response.json({ location: { directory: "/work" }, data: [] }),
+              ),
+            );
+          }
+          if (pathname === "/api/experimental/usage/limits") {
+            requested.push(pathname);
+            const window = { percent: 12, limited: false, resetsAt: 4_000_000_000_000 };
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  location: { directory: "/work" },
+                  data: {
+                    workspace: {
+                      id: "ws_go",
+                      name: "Go",
+                      usageURL: "https://example.invalid/usage",
+                    },
+                    go: { rolling: window, weekly: window, monthly: window },
+                    budgets: [],
+                  },
+                }),
+              ),
+            );
+          }
+          return replay.execute(request);
+        });
+        const go = yield* create(
+          { serverUrl: "http://127.0.0.1:4096", serverPassword: "secret" },
+          server,
+        );
+        const other = yield* create(
+          { serverUrl: "http://localhost:4097", serverPassword: "secret" },
+          server,
+          true,
+          undefined,
+          "opencode-other",
+        );
+        const changes: ServerProvider[] = [];
+        yield* go.snapshot.streamChanges.pipe(
+          Stream.runForEach((snapshot) => Effect.sync(() => changes.push(snapshot))),
+          Effect.forkScoped,
+        );
+        yield* TestClock.adjust("5 seconds");
+        const initial = yield* go.snapshot.getSnapshot;
+        const otherInitial = yield* other.snapshot.getSnapshot;
+        assert.strictEqual(initial.status, "ready");
+        assert.isAbove(Date.parse(initial.catalogFetchedAt!), Date.parse(initial.checkedAt));
+        assert.strictEqual(otherInitial.instanceId, "opencode-other");
+        assert.strictEqual(otherInitial.models[0]?.slug, "opencode/test-model");
+        const initialReads = requested.filter((path) => path === "/api/provider").length;
+        const usageReads = requested.filter(
+          (path) => path === "/api/experimental/usage/limits",
+        ).length;
+        yield* TestClock.adjust("19 minutes");
+        assert.strictEqual(
+          requested.filter((path) => path === "/api/provider").length,
+          initialReads,
+        );
+
+        const publicationsBeforeUnchangedRefresh = changes.length;
+        yield* TestClock.adjust("1 minute");
+        const unchangedReads = requested.filter((path) => path === "/api/provider").length;
+        assert.isAbove(unchangedReads, initialReads);
+        const unchangedPublications = changes.length;
+        const unchangedFetchedAt = (yield* go.snapshot.getSnapshot).catalogFetchedAt;
+        yield* TestClock.adjust(Duration.millis(20 * 60_000 - 1));
+        assert.strictEqual(
+          requested.filter((path) => path === "/api/provider").length,
+          unchangedReads,
+        );
+
+        change = "failed";
+        yield* TestClock.adjust("1 millis");
+        assert.isAbove(requested.filter((path) => path === "/api/provider").length, unchangedReads);
+        assert.isAbove(unchangedPublications, publicationsBeforeUnchangedRefresh);
+        assert.isAbove(Date.parse(unchangedFetchedAt!), Date.parse(initial.catalogFetchedAt!));
+        assert.strictEqual((yield* go.snapshot.getSnapshot).catalogFetchedAt, unchangedFetchedAt);
+        change = "empty";
+        yield* TestClock.adjust("5 minutes");
+        assert.strictEqual((yield* go.snapshot.getSnapshot).catalogFetchedAt, unchangedFetchedAt);
+        const modelsBeforeUpdate = requested.filter((path) => path === "/api/model").length;
+
+        change = "updated";
+        yield* TestClock.adjust("5 minutes");
+        yield* TestClock.adjust("250 millis");
+        const updated = yield* go.snapshot.getSnapshot;
+        assert.strictEqual(updated.checkedAt, initial.checkedAt);
+        assert.strictEqual(
+          requested.filter((path) => path === "/api/model").length,
+          modelsBeforeUpdate + 2,
+        );
+        assert.isAbove(
+          Date.parse(updated.catalogFetchedAt!),
+          Date.parse(initial.catalogFetchedAt!),
+        );
+        assert.deepStrictEqual(
+          updated.models.map((model) => model.slug),
+          ["opencode-go/new-model", "opencode-go/test-model"],
+        );
+        const variants = (provider: ServerProvider) =>
+          provider.models
+            .find((model) => model.slug === "opencode-go/test-model")
+            ?.capabilities?.optionDescriptors?.find((descriptor) => descriptor.id === "variant");
+        assert.include(JSON.stringify(variants(updated)), '"id":"high"');
+        assert.equal(
+          changes
+            .filter((candidate) => candidate.catalogFetchedAt === initial.catalogFetchedAt)
+            .every((candidate) => JSON.stringify(variants(candidate)).includes('"id":"low"')),
+          true,
+        );
+        assert.equal(
+          changes
+            .filter((candidate) => candidate.catalogFetchedAt === updated.catalogFetchedAt)
+            .every((candidate) => JSON.stringify(variants(candidate)).includes('"id":"high"')),
+          true,
+        );
+        assert.strictEqual(
+          (yield* other.snapshot.getSnapshot).catalogFetchedAt,
+          otherInitial.catalogFetchedAt,
+        );
+        // Both instances reread limits every five minutes; catalog refreshes add no reads.
+        const usageReadsAfterRefreshes = requested.filter(
+          (path) => path === "/api/experimental/usage/limits",
+        ).length;
+        assert.strictEqual(usageReadsAfterRefreshes, usageReads + 2 * 10);
+        yield* go.snapshot.refreshUsage?.() ?? Effect.void;
+        assert.strictEqual(
+          (yield* go.snapshot.getSnapshot).catalogFetchedAt,
+          updated.catalogFetchedAt,
+        );
+        assert.strictEqual(
+          requested.filter((path) => path === "/api/experimental/usage/limits").length,
+          usageReadsAfterRefreshes + 1,
+        );
+        assert.strictEqual(
+          requested.filter((path) => path.includes("session") || path.includes("prompt")).length,
+          0,
+        );
+      }).pipe(Effect.scoped),
+  );
+
   it.effect("never starts a 1.x server for an OpenCode 2 instance", () =>
     Effect.gen(function* () {
-      serverStarts.length = 0;
       const instance = yield* create({}, noHttp);
+      // Let the startup status check finish so lazy text-generation loading only records its own start.
+      yield* Effect.yieldNow;
+      yield* instance.snapshot.refresh;
+      serverStarts.length = 0;
       yield* Effect.flip(
         instance.textGeneration.generateThreadTitle({
           cwd: process.cwd(),
@@ -175,6 +1255,51 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       );
       assert.deepStrictEqual(serverStarts, ["start"]);
     }),
+  );
+
+  it.effect.each([
+    { version: "2.3.0", enabled: false, config: '{"compaction":{"auto":true}}' },
+    { version: "2.3.1", enabled: true, config: '{"compaction":{"background":false}}' },
+    { version: "2.5.1", enabled: false, config: '{"compaction":{env:CONFIG}}' },
+    {
+      version: "2.3.1",
+      enabled: false,
+      config: '{ /* local */ "compaction": {"buffer": 8000,}, "model": "opencode/big-pickle", }',
+      expected: { compaction: { buffer: 8000, background: false }, model: "opencode/big-pickle" },
+    },
+  ])(
+    "starts OpenCode $version with background compaction enabled=$enabled",
+    ({ version, enabled, config, expected }) =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<string | undefined>();
+        yield* OpenCodeDriver.create({
+          instanceId: ProviderInstanceId.make("opencode-compaction"),
+          displayName: undefined,
+          environment: [{ name: "OPENCODE_CONFIG_CONTENT", value: config, sensitive: false }],
+          enabled: true,
+          usageAccess: Effect.succeed(false),
+          config: OpenCodeDriver.defaultConfig(),
+        }).pipe(
+          Effect.provide(
+            TestProviderHost.layer({
+              settings: { ...DEFAULT_SERVER_SETTINGS, backgroundCompactionEnabled: enabled },
+            }),
+          ),
+          Effect.provideService(HttpClient.HttpClient, noHttp),
+          Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, {
+            ...openCode2Runtime,
+            runOpenCodeCommand: () =>
+              Effect.succeed({ stdout: `opencode v${version}\n`, stderr: "", code: 0 }),
+            startOpenCodeServerProcess: ({ environment }) =>
+              Deferred.succeed(started, environment?.OPENCODE_CONFIG_CONTENT).pipe(
+                Effect.andThen(reachedServer("start")),
+              ),
+          }),
+        );
+        const content = yield* Deferred.await(started);
+        if (expected) assert.deepStrictEqual(JSON.parse(content ?? "null"), expected);
+        else assert.strictEqual(content, config);
+      }).pipe(Effect.scoped),
   );
 
   it.effect.each(["1.18.32", "opencode v2.2.4", "opencode v2.2.5"])(
@@ -597,6 +1722,648 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         );
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
+
+  type GoUsageMockResponse =
+    | {
+        readonly status: number;
+        readonly percent?: number;
+        readonly rolling?: number;
+        readonly weekly?: number;
+        readonly monthly?: number;
+      }
+    | { readonly networkError: string };
+
+  const makeHeadlessGoUsageFixture = (options?: {
+    readonly enabled?: boolean;
+    readonly environment?: Parameters<typeof OpenCodeDriver.create>[0]["environment"];
+    readonly instanceName?: string;
+    readonly authFile?: { readonly path: string; readonly read: () => string };
+    readonly onGoUsageRequest?: () => Effect.Effect<GoUsageMockResponse>;
+    readonly onWorkspaceUsageRequest?: () => Effect.Effect<{
+      readonly status: number;
+      readonly body?: unknown;
+    }>;
+  }) =>
+    Effect.gen(function* () {
+      const counts = {
+        goUsageReads: 0,
+        goUsageInFlight: 0,
+        maxGoUsageInFlight: 0,
+        serverStarts: 0,
+        versionProbes: 0,
+        modelReads: 0,
+        providerReads: 0,
+        workspaceUsageReads: 0,
+      };
+      const baseFs = yield* FileSystem.FileSystem;
+      const fs =
+        options?.authFile === undefined
+          ? baseFs
+          : {
+              ...baseFs,
+              readFileString: (path: string, encoding?: string) =>
+                path === options.authFile!.path
+                  ? Effect.sync(() => options.authFile!.read())
+                  : baseFs.readFileString(path, encoding),
+            };
+      const server = HttpClient.make((request) => {
+        if (request.url === "https://opencode.ai/zen/go/v1/usage") {
+          return Effect.acquireUseRelease(
+            Effect.sync(() => {
+              counts.goUsageReads += 1;
+              counts.goUsageInFlight += 1;
+              counts.maxGoUsageInFlight = Math.max(
+                counts.maxGoUsageInFlight,
+                counts.goUsageInFlight,
+              );
+            }),
+            () => {
+              const responseEffect: Effect.Effect<GoUsageMockResponse> = options?.onGoUsageRequest
+                ? options.onGoUsageRequest()
+                : Effect.succeed({ status: 200, percent: 10 });
+              return responseEffect.pipe(
+                Effect.flatMap((result) => {
+                  if ("networkError" in result) {
+                    return Effect.fail(
+                      new HttpClientError.HttpClientError({
+                        reason: new HttpClientError.TransportError({
+                          request,
+                          description: result.networkError,
+                        }),
+                      }),
+                    );
+                  }
+                  const { status } = result;
+                  const rolling = {
+                    percent: result.rolling ?? result.percent ?? 10,
+                    resetsAt: "2026-12-20T00:00:00.000Z",
+                  };
+                  const weekly = {
+                    percent: result.weekly ?? result.percent ?? 10,
+                    resetsAt: "2026-12-24T00:00:00.000Z",
+                  };
+                  const monthly = {
+                    percent: result.monthly ?? result.percent ?? 10,
+                    resetsAt: "2027-01-01T00:00:00.000Z",
+                  };
+                  return Effect.succeed(
+                    HttpClientResponse.fromWeb(
+                      request,
+                      status === 200
+                        ? Response.json({
+                            usage: { rolling, weekly, monthly },
+                          })
+                        : new Response("upstream error", { status }),
+                    ),
+                  );
+                }),
+              );
+            },
+            () =>
+              Effect.sync(() => {
+                counts.goUsageInFlight -= 1;
+              }),
+          );
+        }
+        const path = new URL(request.url).pathname;
+        if (path === "/api/experimental/usage/limits") {
+          counts.workspaceUsageReads += 1;
+          return (
+            options?.onWorkspaceUsageRequest
+              ? options.onWorkspaceUsageRequest()
+              : Effect.succeed({
+                  status: 200,
+                  body: { location: { directory: "/work" }, data: null },
+                })
+          ).pipe(
+            Effect.map(({ status, body }) =>
+              HttpClientResponse.fromWeb(
+                request,
+                status === 200
+                  ? Response.json(body ?? { location: { directory: "/work" }, data: null })
+                  : Response.json(body ?? { message: "workspace error" }, { status }),
+              ),
+            ),
+          );
+        }
+        if (path === "/api/model") {
+          counts.modelReads += 1;
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({
+                location: { directory: "/work" },
+                data: [openCode2Model("opencode", "big-pickle", "Big Pickle")],
+              }),
+            ),
+          );
+        }
+        if (path === "/api/provider") {
+          counts.providerReads += 1;
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json({ location: { directory: "/work" }, data: [] }),
+            ),
+          );
+        }
+        if (path === "/api/info") {
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              Response.json(JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body)),
+            ),
+          );
+        }
+        if (path === "/api/event") {
+          return Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(new ReadableStream(), {
+                headers: { "content-type": "text/event-stream" },
+              }),
+            ),
+          );
+        }
+        return Effect.succeed(
+          HttpClientResponse.fromWeb(
+            request,
+            Response.json({ location: { directory: "/work" }, data: [] }),
+          ),
+        );
+      });
+      const runtime = {
+        ...openCode2Runtime,
+        runOpenCodeCommand: () =>
+          Effect.sync(() => {
+            counts.versionProbes += 1;
+            return { stdout: "opencode v2.0.18\n", stderr: "", code: 0 };
+          }),
+        startOpenCodeServerProcess: ({
+          verify,
+        }: Parameters<
+          OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]
+        >[0]) =>
+          Effect.gen(function* () {
+            counts.serverStarts += 1;
+            const url = "http://127.0.0.1:4096";
+            const version = verify ? yield* verify(url) : "2.0.18";
+            return { url, version, isRunning: Effect.succeed(true), exitCode: Effect.never };
+          }),
+      };
+      const environment: Parameters<typeof OpenCodeDriver.create>[0]["environment"] =
+        options?.environment ?? [
+          {
+            name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_AUTH_CONTENT"),
+            sensitive: true,
+            value: JSON.stringify({ "opencode-go": { type: "api", key: "test-go-key" } }),
+          },
+          {
+            name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_API_KEY"),
+            sensitive: true,
+            value: "",
+          },
+        ];
+      const instance = yield* OpenCodeDriver.create({
+        instanceId: ProviderInstanceId.make(options?.instanceName ?? "opencode-headless-usage"),
+        usageAccess: Effect.succeed(true),
+        displayName: undefined,
+        environment,
+        enabled: options?.enabled ?? true,
+        config: OpenCodeDriver.defaultConfig(),
+      }).pipe(
+        Effect.provide(TestProviderHost.layer({ runBackgroundWork: false })),
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(HttpClient.HttpClient, server),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+      );
+      return { instance, counts };
+    });
+
+  it.effect(
+    "refreshes Go usage limits headlessly with no UI client attached and prevents overlapping reads",
+    () =>
+      Effect.gen(function* () {
+        let gate: Deferred.Deferred<void> | undefined;
+        let gateReached: Deferred.Deferred<void> | undefined;
+        const schedule = [
+          { status: 200, rolling: 10, weekly: 20, monthly: 30 },
+          { status: 200, rolling: 15, weekly: 25, monthly: 35 },
+          { status: 200, rolling: 22, weekly: 32, monthly: 42 },
+          { status: 200, rolling: 31, weekly: 41, monthly: 51 },
+          { status: 200, rolling: 38, weekly: 48, monthly: 58 },
+        ] as const;
+        let callIndex = 0;
+        const { instance, counts } = yield* makeHeadlessGoUsageFixture({
+          onGoUsageRequest: () =>
+            Effect.gen(function* () {
+              const next = schedule[Math.min(callIndex, schedule.length - 1)]!;
+              callIndex += 1;
+              if (gateReached) yield* Deferred.succeed(gateReached, undefined);
+              if (gate) yield* Deferred.await(gate);
+              return next;
+            }),
+        });
+        yield* TestClock.adjust("5 seconds");
+        const initial = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(initial.status, "ready");
+        assert.strictEqual(counts.goUsageReads, 1);
+        assert.strictEqual(initial.usageLimits?.unavailable, undefined);
+
+        const changes: ServerProvider[] = [];
+        yield* instance.snapshot.streamChanges.pipe(
+          Stream.runForEach((snapshot) => Effect.sync(() => changes.push(snapshot))),
+          Effect.forkScoped,
+        );
+
+        yield* TestClock.adjust("9 minutes");
+        assert.strictEqual(counts.goUsageReads, 1);
+
+        // 3 consecutive headless cycles with no UI client attached, each publishing fresh 5h, weekly, and monthly windows + new checkedAt.
+        let previousCheckedAt = Date.parse(initial.usageLimits!.checkedAt);
+        const expectedCycles = [
+          { adjust: "1 minute", reads: 2, rolling: 15, weekly: 25, monthly: 35 },
+          { adjust: "10 minutes", reads: 3, rolling: 22, weekly: 32, monthly: 42 },
+          { adjust: "10 minutes", reads: 4, rolling: 31, weekly: 41, monthly: 51 },
+        ] as const;
+        for (const expected of expectedCycles) {
+          const changesBefore = changes.length;
+          yield* TestClock.adjust(expected.adjust);
+          assert.strictEqual(counts.goUsageReads, expected.reads);
+          const current = yield* instance.snapshot.getSnapshot;
+          const currentCheckedAt = Date.parse(current.usageLimits!.checkedAt);
+          assert.isAbove(currentCheckedAt, previousCheckedAt);
+          const publishedUsage = changes
+            .slice(changesBefore)
+            .filter(
+              (snapshot) => snapshot.usageLimits?.checkedAt === current.usageLimits?.checkedAt,
+            );
+          assert.isAtLeast(publishedUsage.length, 1);
+          assert.strictEqual(
+            changes.at(-1)?.usageLimits?.checkedAt,
+            current.usageLimits?.checkedAt,
+          );
+          assert.deepStrictEqual(
+            current.usageLimits?.windows.map(({ id, kind, usedPercent }) => ({
+              id,
+              kind,
+              usedPercent,
+            })),
+            [
+              { id: "go_rolling", kind: "session", usedPercent: expected.rolling },
+              { id: "go_weekly", kind: "weekly", usedPercent: expected.weekly },
+              { id: "go_monthly", kind: "monthly", usedPercent: expected.monthly },
+            ],
+          );
+          previousCheckedAt = currentCheckedAt;
+        }
+
+        // Advance to 2s before the next 10-minute tick so the in-flight read stays under its 5s timeout.
+        yield* TestClock.adjust("9 minutes");
+        yield* TestClock.adjust("53 seconds");
+        gate = yield* Deferred.make<void>();
+        gateReached = yield* Deferred.make<void>();
+        const manualRefresh = yield* Effect.forkChild(instance.snapshot.refreshUsage!());
+        yield* Deferred.await(gateReached);
+        assert.strictEqual(counts.goUsageInFlight, 1);
+        yield* TestClock.adjust("3 seconds");
+        assert.strictEqual(counts.goUsageInFlight, 1);
+        assert.strictEqual(counts.maxGoUsageInFlight, 1);
+        assert.strictEqual(counts.goUsageReads, 5);
+        yield* Deferred.succeed(gate, undefined);
+        yield* Fiber.join(manualRefresh);
+        assert.strictEqual(counts.maxGoUsageInFlight, 1);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "does not cold-start opencode serve or re-run a full probe on headless Go usage ticks",
+    () =>
+      Effect.gen(function* () {
+        const { instance, counts } = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-no-cold-start",
+        });
+        yield* TestClock.adjust("5 seconds");
+        assert.strictEqual((yield* instance.snapshot.getSnapshot).status, "ready");
+        assert.strictEqual(counts.serverStarts, 1);
+        assert.strictEqual(counts.goUsageReads, 1);
+
+        // Let OpenCodeServerOwner's 30s idle TTL stop the startup server.
+        yield* TestClock.adjust("1 minute");
+        const afterStart = { ...counts };
+
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(counts.goUsageReads, 2);
+        assert.strictEqual(counts.serverStarts, afterStart.serverStarts);
+        assert.strictEqual(counts.versionProbes, afterStart.versionProbes);
+        assert.strictEqual(counts.modelReads, afterStart.modelReads);
+        assert.strictEqual(counts.providerReads, afterStart.providerReads);
+        assert.strictEqual(counts.workspaceUsageReads, afterStart.workspaceUsageReads);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "keeps the prior Go usage reading and checkedAt across 403, 500, 429, and network outages, ages checkedAt while failing, and recovers automatically",
+    () =>
+      Effect.gen(function* () {
+        let response:
+          | { readonly status: number; readonly percent: number }
+          | { readonly networkError: string } = { status: 200, percent: 10 };
+        const { instance, counts } = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-failure-keeps-prior",
+          onGoUsageRequest: () => Effect.sync(() => response),
+        });
+        yield* TestClock.adjust("5 seconds");
+        let lastGood = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(lastGood.status, "ready");
+        assert.strictEqual(counts.goUsageReads, 1);
+
+        const changes: ServerProvider[] = [];
+        yield* instance.snapshot.streamChanges.pipe(
+          Stream.runForEach((snapshot) => Effect.sync(() => changes.push(snapshot))),
+          Effect.forkScoped,
+        );
+
+        const outages: ReadonlyArray<{
+          readonly failure:
+            | { readonly status: number; readonly percent: number }
+            | { readonly networkError: string };
+          readonly recoveredPercent: number;
+          readonly failedCycles: number;
+        }> = [
+          { failure: { status: 403, percent: 0 }, recoveredPercent: 18, failedCycles: 1 },
+          { failure: { status: 500, percent: 0 }, recoveredPercent: 27, failedCycles: 1 },
+          { failure: { status: 429, percent: 0 }, recoveredPercent: 34, failedCycles: 1 },
+          {
+            failure: { networkError: "connect ECONNRESET https://opencode.ai/zen/go/v1/usage" },
+            recoveredPercent: 45,
+            failedCycles: 3,
+          },
+        ];
+
+        for (const { failure, recoveredPercent, failedCycles } of outages) {
+          const readsBefore = counts.goUsageReads;
+          const changesBefore = changes.length;
+          response = failure;
+          yield* TestClock.adjust(`${failedCycles * 10} minutes`);
+          assert.strictEqual(counts.goUsageReads, readsBefore + failedCycles);
+          const duringOutage = yield* instance.snapshot.getSnapshot;
+          assert.strictEqual(duringOutage.usageLimits?.checkedAt, lastGood.usageLimits?.checkedAt);
+          assert.strictEqual(duringOutage.usageLimits?.unavailable, undefined);
+          assert.deepStrictEqual(duringOutage.usageLimits?.windows, lastGood.usageLimits?.windows);
+          assert.deepStrictEqual(
+            changes
+              .slice(changesBefore)
+              .filter(
+                (snapshot) => snapshot.usageLimits?.checkedAt !== lastGood.usageLimits?.checkedAt,
+              ),
+            [],
+          );
+          const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+          assert.isAtLeast(
+            nowMs - Date.parse(duringOutage.usageLimits!.checkedAt),
+            failedCycles * 10 * 60_000,
+          );
+
+          response = { status: 200, percent: recoveredPercent };
+          const changesBeforeRecovery = changes.length;
+          yield* TestClock.adjust("10 minutes");
+          assert.strictEqual(counts.goUsageReads, readsBefore + failedCycles + 1);
+          const recovered = yield* instance.snapshot.getSnapshot;
+          assert.isAbove(
+            Date.parse(recovered.usageLimits!.checkedAt),
+            Date.parse(lastGood.usageLimits!.checkedAt),
+          );
+          assert.strictEqual(recovered.usageLimits?.windows[0]?.usedPercent, recoveredPercent);
+          assert.isAtLeast(
+            changes
+              .slice(changesBeforeRecovery)
+              .filter(
+                (snapshot) => snapshot.usageLimits?.checkedAt === recovered.usageLimits?.checkedAt,
+              ).length,
+            1,
+          );
+          lastGood = recovered;
+        }
+
+        // Without any prior good reading, a startup outage surfaces probeFailed (never healthy) and recovers automatically.
+        let startupResponse:
+          | { readonly status: number; readonly percent: number }
+          | { readonly networkError: string } = {
+          networkError: "connect ETIMEDOUT https://opencode.ai/zen/go/v1/usage",
+        };
+        const startupOutage = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-startup-outage",
+          onGoUsageRequest: () => Effect.sync(() => startupResponse),
+        });
+        yield* TestClock.adjust("5 seconds");
+        const failedInitial = yield* startupOutage.instance.snapshot.getSnapshot;
+        assert.strictEqual(failedInitial.usageLimits?.unavailable?.reason, "probeFailed");
+        assert.deepStrictEqual(failedInitial.usageLimits?.windows, []);
+
+        startupResponse = { status: 200, percent: 12 };
+        yield* TestClock.adjust("10 minutes");
+        const recoveredInitial = yield* startupOutage.instance.snapshot.getSnapshot;
+        assert.strictEqual(recoveredInitial.usageLimits?.unavailable, undefined);
+        assert.strictEqual(recoveredInitial.usageLimits?.windows[0]?.usedPercent, 12);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "keeps the prior Go usage reading and keeps ticking across a transient HTTP 403 while initial 403 stays unsupported",
+    () =>
+      Effect.gen(function* () {
+        let response = { status: 200, percent: 10 };
+        const { instance, counts } = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-403-keeps-prior",
+          onGoUsageRequest: () => Effect.sync(() => response),
+        });
+        yield* TestClock.adjust("5 seconds");
+        const initial = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(initial.status, "ready");
+        assert.strictEqual(counts.goUsageReads, 1);
+
+        const changes: ServerProvider[] = [];
+        yield* instance.snapshot.streamChanges.pipe(
+          Stream.runForEach((snapshot) => Effect.sync(() => changes.push(snapshot))),
+          Effect.forkScoped,
+        );
+
+        response = { status: 403, percent: 0 };
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(counts.goUsageReads, 2);
+        const afterForbidden = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(afterForbidden.usageLimits?.checkedAt, initial.usageLimits?.checkedAt);
+        assert.strictEqual(afterForbidden.usageLimits?.unavailable, undefined);
+        assert.deepStrictEqual(afterForbidden.usageLimits?.windows, initial.usageLimits?.windows);
+        assert.deepStrictEqual(
+          changes.filter(
+            (snapshot) => snapshot.usageLimits?.checkedAt !== initial.usageLimits?.checkedAt,
+          ),
+          [],
+        );
+
+        response = { status: 200, percent: 33 };
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(counts.goUsageReads, 3);
+        const recovered = yield* instance.snapshot.getSnapshot;
+        assert.isAbove(
+          Date.parse(recovered.usageLimits!.checkedAt),
+          Date.parse(initial.usageLimits!.checkedAt),
+        );
+        assert.strictEqual(recovered.usageLimits?.windows[0]?.usedPercent, 33);
+
+        yield* TestClock.adjust("30 minutes");
+        assert.strictEqual(counts.goUsageReads, 6);
+
+        // An initial 403 (e.g. Zen-only key without a Go subscription) stays unsupported for the UI probe.
+        const zenOnly = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-zen-only-403",
+          onGoUsageRequest: () => Effect.succeed({ status: 403, percent: 0 }),
+        });
+        yield* TestClock.adjust("5 seconds");
+        assert.strictEqual(zenOnly.counts.goUsageReads, 1);
+        assert.strictEqual(
+          (yield* zenOnly.instance.snapshot.getSnapshot).usageLimits?.unavailable?.reason,
+          "unsupported",
+        );
+        yield* TestClock.adjust("30 minutes");
+        assert.strictEqual(zenOnly.counts.goUsageReads, 1);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "keeps headless Go usage ticks running after a temporary workspace usage HTTP 500",
+    () =>
+      Effect.gen(function* () {
+        let workspaceResponse: { readonly status: number; readonly body?: unknown } = {
+          status: 200,
+          body: { location: { directory: "/work" }, data: null },
+        };
+        let goPercent = 10;
+        const { instance, counts } = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-workspace-500",
+          onWorkspaceUsageRequest: () => Effect.sync(() => workspaceResponse),
+          onGoUsageRequest: () => Effect.sync(() => ({ status: 200, percent: goPercent })),
+        });
+        yield* TestClock.adjust("5 seconds");
+        const initial = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(initial.status, "ready");
+        assert.strictEqual(counts.goUsageReads, 1);
+        assert.strictEqual(counts.workspaceUsageReads, 1);
+
+        workspaceResponse = { status: 500, body: { message: "temporary workspace error" } };
+        yield* instance.snapshot.refreshUsage!();
+        assert.strictEqual(counts.workspaceUsageReads, 2);
+        const afterWorkspaceError = yield* instance.snapshot.getSnapshot;
+        assert.strictEqual(
+          afterWorkspaceError.usageLimits?.checkedAt,
+          initial.usageLimits?.checkedAt,
+        );
+        assert.strictEqual(afterWorkspaceError.usageLimits?.unavailable, undefined);
+
+        goPercent = 42;
+        yield* TestClock.adjust("40 minutes");
+        assert.strictEqual(counts.goUsageReads, 5);
+        const afterTicks = yield* instance.snapshot.getSnapshot;
+        assert.isAbove(
+          Date.parse(afterTicks.usageLimits!.checkedAt),
+          Date.parse(initial.usageLimits!.checkedAt),
+        );
+        assert.strictEqual(afterTicks.usageLimits?.windows[0]?.usedPercent, 42);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect(
+    "stops headless Go usage ticks after the instance is removed, disabled, or has no Go key",
+    () =>
+      Effect.gen(function* () {
+        const instanceScope = yield* Scope.make();
+        const removed = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-removed",
+        }).pipe(Effect.provideService(Scope.Scope, instanceScope));
+        yield* TestClock.adjust("5 seconds");
+        assert.strictEqual(removed.counts.goUsageReads, 1);
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(removed.counts.goUsageReads, 2);
+        yield* Scope.close(instanceScope, Exit.void);
+        yield* TestClock.adjust("30 minutes");
+        assert.strictEqual(removed.counts.goUsageReads, 2);
+
+        let authContent = JSON.stringify({ "opencode-go": { type: "api", key: "test-go-key" } });
+        let authFileReads = 0;
+        const authPath = "/virtual-xdg/opencode/auth.json";
+        const keyRemoved = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-key-removed",
+          authFile: {
+            path: authPath,
+            read: () => {
+              authFileReads += 1;
+              return authContent;
+            },
+          },
+          environment: [
+            {
+              name: ProviderInstanceEnvironmentVariableName.make("XDG_DATA_HOME"),
+              sensitive: false,
+              value: "/virtual-xdg",
+            },
+            {
+              name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_AUTH_CONTENT"),
+              sensitive: true,
+              value: "",
+            },
+            {
+              name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_API_KEY"),
+              sensitive: true,
+              value: "",
+            },
+            {
+              name: ProviderInstanceEnvironmentVariableName.make("OPENCODE_DB"),
+              sensitive: false,
+              value: ":memory:",
+            },
+          ],
+        });
+        yield* TestClock.adjust("5 seconds");
+        assert.strictEqual(authFileReads, 1);
+        assert.strictEqual(keyRemoved.counts.goUsageReads, 1);
+
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(authFileReads, 2);
+        assert.strictEqual(keyRemoved.counts.goUsageReads, 2);
+
+        authContent = "{}";
+        yield* TestClock.adjust("10 minutes");
+        assert.strictEqual(authFileReads, 3);
+        assert.strictEqual(keyRemoved.counts.goUsageReads, 2);
+        assert.strictEqual(
+          (yield* keyRemoved.instance.snapshot.getSnapshot).usageLimits?.unavailable?.reason,
+          "unsupported",
+        );
+
+        yield* TestClock.adjust("30 minutes");
+        assert.strictEqual(authFileReads, 3);
+        assert.strictEqual(keyRemoved.counts.goUsageReads, 2);
+
+        const noKey = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-no-key",
+          environment: defaultEnvironment,
+        });
+        const disabled = yield* makeHeadlessGoUsageFixture({
+          instanceName: "opencode-headless-disabled",
+          enabled: false,
+        });
+        yield* TestClock.adjust("5 seconds");
+        assert.strictEqual(
+          (yield* noKey.instance.snapshot.getSnapshot).usageLimits?.unavailable?.reason,
+          "unsupported",
+        );
+        yield* TestClock.adjust("30 minutes");
+        assert.strictEqual(noKey.counts.goUsageReads, 0);
+        assert.strictEqual(disabled.counts.goUsageReads, 0);
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
 });
 
 // npm links into opencode-ai for 1.x and @opencode/cli for 2.x.
@@ -619,7 +2386,7 @@ const resolveUpdate = (generation: "v1" | "v2", binaryPath: string) =>
       ChildProcessSpawner.ChildProcessSpawner,
       ChildProcessSpawner.make(() => Effect.die("resolving an update must not spawn")),
     ),
-    Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Effect.provide(Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer)),
   );
 
 it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
@@ -701,7 +2468,7 @@ const layerUpdate = Layer.mergeAll(
     ProviderEventLoggers.NoOpProviderEventLoggers,
   ),
   Layer.succeed(OpenCodeRuntime.OpenCodeRuntime, changingRuntime),
-).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
+).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer)));
 
 const openCode1Provider = (id: string, models: ReadonlyArray<string>) => ({
   id,
@@ -728,18 +2495,24 @@ const openCode1Runtime = {
       isRunning: Effect.succeed(true),
       exitCode: Effect.never,
     }),
-  createOpenCodeSdkClient: ({ directory }: { readonly directory: string }) => ({
-    provider: {
-      list: () =>
-        directory === openCode1UnreadableProject
-          ? Promise.reject(new Error("provider list failed"))
-          : Promise.resolve({ data: openCode1Providers(directory) }),
-    },
-    app: { agents: () => Promise.resolve({ data: [] }) },
-    command: { list: () => Promise.resolve({ data: [] }) },
-  }),
+  createOpenCodeSdkClient: ({ directory }: { readonly directory: string }) =>
+    Effect.succeed({
+      provider: {
+        list: () =>
+          directory === openCode1UnreadableProject
+            ? Promise.reject(new Error("provider list failed"))
+            : Promise.resolve({ data: openCode1Providers(directory) }),
+      },
+      app: { agents: () => Promise.resolve({ data: [] }) },
+      command: { list: () => Promise.resolve({ data: [] }) },
+    }),
   loadOpenCodeInventory: () =>
-    Effect.succeed({ providerList: openCode1Providers("/machine"), agents: [], skills: [] }),
+    Effect.succeed({
+      providerList: openCode1Providers("/machine"),
+      agents: [],
+      agentsListed: true,
+      skills: [],
+    }),
   loadOpenCodeSkills: () => Effect.succeed([]),
 } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
 

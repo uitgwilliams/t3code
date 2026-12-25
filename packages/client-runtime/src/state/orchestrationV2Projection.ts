@@ -2,7 +2,6 @@ import { applyThreadPullRequestLinkUpdate } from "../threadPullRequests.ts";
 import {
   applyOrchestrationV2ThreadVisit,
   isQueuedProviderThreadPlaceholder,
-  preserveProviderTurnTokenUsage,
 } from "@t3tools/contracts";
 import type {
   MessageId,
@@ -23,6 +22,7 @@ import {
 import {
   createOrchestrationV2TurnItemVisibility,
   isOrchestrationV2TurnItemVisible,
+  withPreviousProviderTurnUsage,
 } from "@t3tools/shared/orchestrationV2Timeline";
 
 export type ApplyOrchestrationV2ProjectionEventOptions = {
@@ -44,19 +44,28 @@ export function getProjectionArrayReplacementIndex(
   return arrayReplacements.get(previous)?.get(next);
 }
 
-function replaceProjectionArrayItem<T>(
+export function recordProjectionArrayReplacement(
+  previous: ReadonlyArray<unknown>,
+  next: ReadonlyArray<unknown>,
+  index: number,
+): void {
+  if (previous === next) return;
+  let replacements = arrayReplacements.get(previous);
+  if (replacements === undefined) {
+    replacements = new WeakMap();
+    arrayReplacements.set(previous, replacements);
+  }
+  replacements.set(next, index);
+}
+
+export function replaceProjectionArrayItem<T>(
   items: ReadonlyArray<T>,
   index: number,
   item: T,
 ): ReadonlyArray<T> {
   const next = items.slice();
   next[index] = item;
-  let replacements = arrayReplacements.get(items);
-  if (replacements === undefined) {
-    replacements = new WeakMap();
-    arrayReplacements.set(items, replacements);
-  }
-  replacements.set(next, index);
+  recordProjectionArrayReplacement(items, next, index);
   return next;
 }
 
@@ -66,9 +75,7 @@ function upsertEntity<T extends { readonly id: unknown }>(
 ): ReadonlyArray<T> {
   const index = items.findIndex((candidate) => candidate.id === item.id);
   if (index === -1) return [...items, item];
-  const next = [...items];
-  next[index] = item;
-  return next;
+  return replaceProjectionArrayItem(items, index, item);
 }
 
 // The server's reasoning preview is the settled text with whitespace collapsed, cut with `…`.
@@ -219,7 +226,20 @@ function upsertVisibleTurnItem(
   // Streamed updates land on the newest rows. Item ids are unique, so the
   // search can start there.
   let index = rows.length - 1;
-  while (index >= 0 && rows[index]!.sourceItemId !== item.id) index -= 1;
+  // The same scan checks whether a new item can append without the ordering
+  // pass: it is later than every local row and no position needs renumbering.
+  let canAppend = true;
+  while (index >= 0) {
+    const row = rows[index]!;
+    if (row.sourceItemId === item.id) break;
+    if (
+      row.position !== index ||
+      (row.visibility === "local" && row.item.ordinal >= item.ordinal)
+    ) {
+      canAppend = false;
+    }
+    index -= 1;
+  }
   const next = {
     position: 0,
     visibility: "local" as const,
@@ -245,6 +265,7 @@ function upsertVisibleTurnItem(
   ) {
     return rows;
   }
+  if (index === -1 && canAppend) return [...rows, { ...next, position: rows.length }];
   // The item goes before the first later local row, as if its old row were
   // removed first. Inserts, reorders, and inherited-to-local changes need
   // this ordering pass; replacements above preserve every other row.
@@ -325,7 +346,7 @@ export function applyOrchestrationV2ProjectionEvent(
 
   const partialTimeline = options?.partialTimeline === true;
   const latestLocalTurnOrdinal = options?.latestLocalTurnOrdinal;
-  const base = { ...projection, updatedAt: event.occurredAt };
+  const base = event.cleanup === true ? projection : { ...projection, updatedAt: event.occurredAt };
   switch (event.type) {
     case "thread.pull-request-link-updated":
       return {
@@ -420,16 +441,17 @@ export function applyOrchestrationV2ProjectionEvent(
           ),
         ),
       };
+    // Session lifecycle is not activity, as on the server.
     case "provider-session.attached":
     case "provider-session.updated":
       return {
-        ...base,
-        providerSessions: upsertEntity(base.providerSessions, event.payload),
+        ...projection,
+        providerSessions: upsertEntity(projection.providerSessions, event.payload),
       };
     case "provider-session.detached":
       return {
-        ...base,
-        providerSessions: base.providerSessions.filter(
+        ...projection,
+        providerSessions: projection.providerSessions.filter(
           (session) => session.id !== event.payload.providerSessionId,
         ),
       };
@@ -448,10 +470,7 @@ export function applyOrchestrationV2ProjectionEvent(
         ...base,
         providerTurns: upsertEntity(
           base.providerTurns,
-          preserveProviderTurnTokenUsage(
-            event.payload,
-            base.providerTurns.find((turn) => turn.id === event.payload.id),
-          ),
+          withPreviousProviderTurnUsage(base.providerTurns, event.payload),
         ),
       };
     case "runtime-request.updated":
@@ -596,6 +615,26 @@ function applyTurnItemTextDelta(
   const latestLocalTurnOrdinal = options?.latestLocalTurnOrdinal;
   const turnItems = replaceProjectionArrayItem(projection.turnItems, itemIndex, nextItem);
   const next = { ...projection, updatedAt: input.occurredAt, turnItems };
+  const rows = projection.visibleTurnItems;
+  for (let visibleIndex = rows.length - 1; visibleIndex >= 0; visibleIndex -= 1) {
+    const row = rows[visibleIndex]!;
+    if (row.sourceItemId === nextItem.id) {
+      if (
+        row.visibility === "local" &&
+        row.sourceThreadId === nextItem.threadId &&
+        row.item.ordinal === nextItem.ordinal
+      ) {
+        return {
+          ...next,
+          visibleTurnItems: replaceProjectionArrayItem(rows, visibleIndex, {
+            ...row,
+            item: nextItem,
+          }),
+        };
+      }
+      break;
+    }
+  }
   return {
     ...next,
     visibleTurnItems: shouldShowLocalTurnItem(next, nextItem)

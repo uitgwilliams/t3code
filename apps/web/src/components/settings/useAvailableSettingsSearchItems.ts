@@ -1,3 +1,8 @@
+import { useAtomValue } from "@effect/atom-react";
+import { useLocation } from "@tanstack/react-router";
+import type { EnvironmentId } from "@t3tools/contracts";
+import { offersOperations } from "../operations/overview.logic";
+import { useOptionalSettingsScope } from "./SettingsScopeContext";
 import { useMessages } from "gt-react";
 import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
 import { AuthEnvironmentMaintainScope } from "@t3tools/contracts";
@@ -9,6 +14,7 @@ import { isLocalEnvironmentDisabled } from "~/localEnvironment";
 import { desktopWslStateAtom } from "~/state/desktopWslState";
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
 import { usePeerLinkHosts } from "~/state/peerLinks";
+import { hasMcpFailuresAtom } from "~/state/presentation";
 import { useEnvironmentQuery } from "~/state/query";
 import { useEnvironmentScope } from "~/state/session";
 import { isWslSettingsRowVisible } from "./ConnectionsSettings.logic";
@@ -26,15 +32,51 @@ export function useHasSecretProvidersEnvironment() {
   );
 }
 
-/** Any environment with the Labs MCP gateway on; gates the Tools page, nav and search. */
+/** Keep Tools reachable after removal so the user can turn an agent's server back on. */
 export function useHasMcpGatewayEnvironment() {
   const { environments } = useEnvironments();
-  return environments.some(
-    (environment) => environment.serverConfig?.settings.mcpGatewayEnabled === true,
+  const hasFailures = useAtomValue(hasMcpFailuresAtom);
+  return (
+    hasFailures ||
+    environments.some(
+      ({ serverConfig }) =>
+        serverConfig !== null &&
+        (serverConfig.settings.mcpGatewayEnabled ||
+          serverConfig.settings.disabledAgentMcpServers.length > 0 ||
+          Object.keys(serverConfig.settings.mcpServers).length > 0),
+    )
   );
 }
 
-export function useAvailableSettingsSearchItems() {
+export function useRolesDestination(activeEnvironmentId?: EnvironmentId) {
+  const { environments } = useEnvironments();
+  const primary = usePrimaryEnvironmentId();
+  const settings = useOptionalSettingsScope();
+  const { env, scope } = useLocation({
+    select: ({ pathname, search }) => ({
+      env:
+        pathname === "/settings/roles" && typeof search.env === "string" ? search.env : undefined,
+      scope:
+        pathname === "/settings/roles" && typeof search.scope === "string"
+          ? search.scope
+          : undefined,
+    }),
+  });
+  const destinationId =
+    env ?? settings?.environment?.environmentId ?? activeEnvironmentId ?? primary;
+  const supported = environments.some(
+    (environment) =>
+      environment.environmentId === destinationId &&
+      environment.connection.phase === "connected" &&
+      environment.serverConfig?.environment.capabilities.roleRouting?.read === true,
+  );
+  return {
+    supported,
+    search: { ...(destinationId ? { env: destinationId } : {}), ...(scope ? { scope } : {}) },
+  };
+}
+
+export function useAvailableSettingsSearchItems(hasRolesEnvironment: boolean) {
   const { environments } = useEnvironments();
   // Explicit booleans keep flags out of the filter cache so environment updates do not rebuild the list.
   const hasEnvironment =
@@ -92,6 +134,8 @@ export function useAvailableSettingsSearchItems() {
     hasCloudPublicConfig: cloudPublicConfig,
     hasEnvironment,
     hasProviderSettingsEnvironment,
+    hasRolesEnvironment,
+    hasOperationsEnvironment: environments.some(offersOperations),
     canManageLocalBackend,
     isWslSettingsRowVisible: wslSettingsRowVisible,
     hasThreadAutoSettlement,

@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import type * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import type * as Tool from "effect/ai/Tool";
 
@@ -25,14 +26,16 @@ import { runtimeModeRank } from "../mcp/delegatedTaskModes.ts";
 import { assertNotLinked } from "../mcp/linkOrigin.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { refusesResponseDetail } from "../mcp/responseDetail.ts";
-import { readCaller, unavailable } from "../mcp/threadAccess.ts";
+import {
+  DEFAULT_WAIT_TIMEOUT_MS,
+  MAX_WAIT_TIMEOUT_MS,
+  readCaller,
+  unavailable,
+  validateThreadWaitTimeoutMs,
+} from "../mcp/threadAccess.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
-
-// Match local waits: return before MCP client timeouts and T3 Connect's ~100 s idle drop.
-const DEFAULT_WAIT_TIMEOUT_MS = 30_000;
-const MAX_WAIT_TIMEOUT_MS = 45_000;
 
 type Scope = McpInvocationContext.McpInvocationScope;
 
@@ -54,6 +57,7 @@ export class PeerForwarding extends Context.Service<
       tool: T,
       environmentId: EnvironmentId,
       params: Tool.Parameters<T>,
+      delegatedLaunch?: Ref.Ref<boolean>,
     ) => Effect.Effect<Tool.Success<T>, OrchestratorMcpFailure>;
     /** `t3_thread_read` there. */
     readonly readThread: (
@@ -72,6 +76,7 @@ export class PeerForwarding extends Context.Service<
       scope: Scope,
       environmentId: EnvironmentId,
       input: OrchestratorMcpThreadWaitInput,
+      questionCursor?: string,
     ) => Effect.Effect<OrchestratorMcpThreadWaitResult, OrchestratorMcpFailure>;
     /** The environments this one links to, as an agent sees them. */
     readonly links: (
@@ -80,11 +85,11 @@ export class PeerForwarding extends Context.Service<
   }
 >()("t3/peer/PeerForwarding") {}
 
-/** What an agent hears when it names another machine while the beta is off here. */
+/** What an agent hears when it names another machine while a managed policy turns links off. */
 export const linkedEnvironmentsOff = new OrchestratorMcpFailure({
   code: "capability_denied",
   message:
-    "Linked environments is off on this machine, so no tool can act on another machine. Leave out environmentId to work here; the user can turn it on in Settings → Labs.",
+    "Linked environments is turned off on this machine by its organization's policy, so no tool can act on another machine. Leave out environmentId to work here.",
 });
 
 const isRuntimeMode = Schema.is(RuntimeMode);
@@ -135,9 +140,9 @@ const make = Effect.gen(function* () {
    * key is scoped to its caller before it leaves: two agents here reusing a
    * key never collide there, and one agent retrying gets its first result.
    */
-  const scopedRequestId = (namespace: string, clientRequestId: string) =>
+  const scopedRequestId = (namespace: string, clientRequestId: string, prefix = "fwd:") =>
     crypto.digest(Digest.sha256, new TextEncoder().encode(`${namespace}\n${clientRequestId}`)).pipe(
-      Effect.map((digest) => `fwd:${Hex.encode(digest)}`),
+      Effect.map((digest) => `${prefix}${Hex.encode(digest)}`),
       Effect.orDie,
     );
 
@@ -171,6 +176,8 @@ const make = Effect.gen(function* () {
     success: Schema.Top,
     environmentId: EnvironmentId,
     params: unknown,
+    questionCursor?: string,
+    delegatedLaunch?: Ref.Ref<boolean>,
   ) {
     const { caller, limits } = yield* forwardingCaller(scope);
     const encoded = (yield* Schema.encodeUnknownEffect(parameters as Schema.Encoder<unknown>)(
@@ -185,9 +192,6 @@ const make = Effect.gen(function* () {
         message: "A launch in a linked environment cannot carry attachments yet.",
       });
     }
-    if (typeof args.clientRequestId === "string") {
-      args.clientRequestId = yield* scopedRequestId(scope.requestNamespace, args.clientRequestId);
-    }
     // So a message sent there names the thread that sent it, even to a client that cannot reach here.
     const sender =
       caller === undefined
@@ -197,14 +201,85 @@ const make = Effect.gen(function* () {
             threadId: caller.id,
             title: caller.title,
           };
-    return yield* peers.call({
-      environmentId,
-      tool: toolName,
-      arguments: args,
-      limits,
-      ...(sender === undefined ? {} : { sender }),
-      success: success as Schema.Decoder<A>,
-    });
+    const delegatedChildThreadId =
+      toolName === "t3_pending_request" &&
+      args.action === "respond" &&
+      caller !== undefined &&
+      typeof args.threadId === "string"
+        ? yield* threads.getThreadRecords(caller.id, ["subagents"]).pipe(
+            Effect.map(
+              ({ subagents }) =>
+                subagents.find(
+                  (task) =>
+                    task.origin === "app_owned" &&
+                    task.remoteChild?.delegatedLaunch === true &&
+                    task.remoteChild.environmentId === environmentId &&
+                    task.remoteChild.threadId === args.threadId,
+                )?.remoteChild?.threadId,
+            ),
+            Effect.orElseSucceed(() => undefined),
+          )
+        : undefined;
+    const call = (arguments_: Record<string, unknown>) =>
+      peers.call({
+        environmentId,
+        tool: toolName,
+        questionCursor,
+        arguments: arguments_,
+        limits,
+        ...(sender === undefined ? {} : { sender }),
+        ...(delegatedChildThreadId === undefined ? {} : { delegatedChildThreadId }),
+        delegatedLaunch,
+        success: success as Schema.Decoder<A>,
+      });
+    if (
+      toolName === "t3_thread_send" &&
+      typeof args.logicalRequestId === "string" &&
+      typeof args.threadId === "string"
+    ) {
+      const { logicalRequestId, ...legacyArgs } = args;
+      const logicalScope = [
+        "logical-send",
+        scope.environmentId,
+        environmentId,
+        args.threadId,
+        ...McpInvocationContext.logicalRequestOwner(scope),
+      ]
+        .map(encodeURIComponent)
+        .join(":");
+      const scopedId = yield* scopedRequestId(logicalScope, logicalRequestId);
+      const keyed = { ...legacyArgs, clientRequestId: scopedId };
+      // An older peer's parameter validation rejects the call before its send handler runs.
+      return yield* call({ ...keyed, logicalRequestId: scopedId }).pipe(
+        Effect.catchIf(
+          (error) =>
+            error.code === "invalid_request" &&
+            error.message.startsWith(
+              `Invalid parameters for tool 't3_thread_send': Unknown argument "logicalRequestId". Accepted arguments: `,
+            ),
+          () => call(keyed),
+        ),
+      );
+    }
+    if (toolName === "t3_thread_launch" && typeof args.logicalRequestId === "string") {
+      const logicalScope = [
+        "logical-launch",
+        scope.environmentId,
+        environmentId,
+        ...McpInvocationContext.logicalRequestOwner(scope),
+      ]
+        .map(encodeURIComponent)
+        .join(":");
+      args.logicalRequestId = yield* scopedRequestId(logicalScope, args.logicalRequestId);
+    }
+    if (typeof args.clientRequestId === "string") {
+      args.clientRequestId = yield* scopedRequestId(
+        scope.requestNamespace,
+        args.clientRequestId,
+        delegatedLaunch === undefined ? "fwd:" : "fwd:delegate:",
+      );
+    }
+    return yield* call(args);
   });
 
   const readThread: PeerForwarding["Service"]["readThread"] = (scope, environmentId, input) =>
@@ -231,7 +306,12 @@ const make = Effect.gen(function* () {
       input,
     );
 
-  const waitForThread: PeerForwarding["Service"]["waitForThread"] = (scope, environmentId, input) =>
+  const waitForThread: PeerForwarding["Service"]["waitForThread"] = (
+    scope,
+    environmentId,
+    input,
+    questionCursor,
+  ) =>
     forward<OrchestratorMcpThreadWaitResult>(
       scope,
       "t3_thread_wait",
@@ -245,13 +325,13 @@ const make = Effect.gen(function* () {
           Math.max(1, input.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
         ),
       },
+      questionCursor,
     );
 
-  // While the beta is off, agents start nothing over links. Tasks already running there keep
-  // following through readThread, waitForThread and interruptThread, so they still finish.
-  const requireEnabled = links.enabled.pipe(
-    Effect.flatMap((enabled) => (enabled ? Effect.void : Effect.fail(linkedEnvironmentsOff))),
-  );
+  // While a policy turns links off, agents start nothing over them. Tasks already running there
+  // keep following through readThread, waitForThread and interruptThread, so they still finish.
+  const requireEnabled =
+    links.disabled === undefined ? Effect.void : Effect.fail(linkedEnvironmentsOff);
 
   // Older peers page some cursorless reads forward; ask for the newest page, as a read here gets.
   const newestPage = (toolName: string, params: unknown) => {
@@ -262,7 +342,13 @@ const make = Effect.gen(function* () {
       : undefined;
   };
 
-  const call: PeerForwarding["Service"]["call"] = (scope, tool, environmentId, params) => {
+  const call: PeerForwarding["Service"]["call"] = (
+    scope,
+    tool,
+    environmentId,
+    params,
+    delegatedLaunch,
+  ) => {
     const forwardTool = (
       args: unknown,
     ): Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure> => {
@@ -274,6 +360,8 @@ const make = Effect.gen(function* () {
           tool.successSchema,
           environmentId,
           input,
+          undefined,
+          delegatedLaunch,
         );
       const { detail, ...legacyArgs } = args as { readonly detail?: unknown };
       return detail === "full"
@@ -290,10 +378,13 @@ const make = Effect.gen(function* () {
       Tool.Success<typeof tool>,
       OrchestratorMcpFailure
     > = tool.name === "t3_thread_wait"
-      ? (waitForThread(
-          scope,
-          environmentId,
-          params as OrchestratorMcpThreadWaitInput,
+      ? (validateThreadWaitTimeoutMs((params as OrchestratorMcpThreadWaitInput).timeoutMs).pipe(
+          Effect.flatMap((timeoutMs) =>
+            waitForThread(scope, environmentId, {
+              ...(params as OrchestratorMcpThreadWaitInput),
+              timeoutMs,
+            }),
+          ),
         ) as Effect.Effect<Tool.Success<typeof tool>, OrchestratorMcpFailure>)
       : newest === undefined
         ? forwardTool(params)

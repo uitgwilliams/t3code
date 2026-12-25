@@ -1,5 +1,8 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentPresentation } from "@t3tools/client-runtime/connection";
+import type {
+  EnvironmentConnectionPresentation,
+  EnvironmentPresentation,
+} from "@t3tools/client-runtime/connection";
 import {
   createEnvironmentPresentationAtoms,
   createEnvironmentSummaryAtoms,
@@ -11,12 +14,17 @@ import {
   type ServerConfig,
   resolveEnvironmentMachineKind,
 } from "@t3tools/contracts";
+import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import * as Option from "effect/Option";
 import { Atom } from "effect/reactivity";
 import { shallow } from "zustand/shallow";
 
 import { environmentCatalog } from "../connection/catalog";
-import { environmentServerConfigsAtom, serverEnvironment } from "./server";
+import {
+  environmentServerConfigsAtom,
+  providersByEnvironmentIgnoringCheckedAtAtom,
+  serverEnvironment,
+} from "./server";
 import { expectsPrimaryEnvironment } from "./shell";
 
 const presentationConfigAtom = Atom.family((environmentId: EnvironmentId) =>
@@ -49,6 +57,33 @@ export const knownEnvironmentMachineKindsAtom = Atom.make((get) => {
   const previous = Option.getOrNull(get.self<ReadonlyMap<EnvironmentId, EnvironmentMachineKind>>());
   return previous !== null && shallow(previous, next) ? previous : next;
 }).pipe(Atom.withLabel("web-known-environment-machine-kinds"));
+
+export const mcpFailuresByEnvironmentAtom = Atom.make((get) => {
+  const presentations = get(environmentPresentations.presentationsAtom);
+  return [...get(providersByEnvironmentIgnoringCheckedAtAtom)].flatMap(
+    ([environmentId, providers]) => {
+      const environment = presentations.get(environmentId);
+      if (environment?.connection.phase !== "connected") return [];
+      const settings = environment.serverConfig?.settings;
+      if (!settings) return [];
+      const failures = providers.flatMap((provider) =>
+        !provider.enabled
+          ? []
+          : (provider.mcpStartupFailures ?? [])
+              .filter(({ name }) => !isAgentMcpServerOff(settings, name))
+              .map((failure) => ({
+                ...failure,
+                instanceId: provider.instanceId,
+                provider: provider.displayName ?? provider.driver,
+              })),
+      );
+      if (!failures.length) return [];
+      return [{ environmentId, label: environment.entry.target.label, failures }];
+    },
+  );
+}).pipe(Atom.withLabel("web-mcp-startup-failures"));
+
+export const hasMcpFailuresAtom = Atom.make((get) => get(mcpFailuresByEnvironmentAtom).length > 0);
 
 // Host telemetry replaces the config on every sample. Only pressure widgets read the samples.
 export const environmentHostPressureAtom = Atom.make((get) => {
@@ -89,6 +124,10 @@ export const environmentUnreachableAtom = Atom.family((environmentId: Environmen
   }),
 );
 
+const EMPTY_ENVIRONMENT_CONNECTION_ATOM = Atom.make<EnvironmentConnectionPresentation | null>(
+  null,
+).pipe(Atom.withLabel("web-environment-connection:empty"));
+
 export function useEnvironmentPresentation(environmentId: EnvironmentId | null) {
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const presentation = useAtomValue(
@@ -100,4 +139,14 @@ export function useEnvironmentPresentation(environmentId: EnvironmentId | null) 
     isReady: catalog.isReady,
     presentation,
   };
+}
+
+export function useEnvironmentConnection(environmentId: EnvironmentId | null) {
+  const isReady = useAtomValue(environmentCatalog.catalogValueAtom, (catalog) => catalog.isReady);
+  const connection = useAtomValue(
+    environmentId === null
+      ? EMPTY_ENVIRONMENT_CONNECTION_ATOM
+      : environmentPresentations.connectionAtom(environmentId),
+  );
+  return { isReady, connection };
 }

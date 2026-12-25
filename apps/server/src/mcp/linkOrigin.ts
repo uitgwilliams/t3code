@@ -37,21 +37,22 @@ export const fencingLinkOrigin = (caller: Pick<Caller, "scope" | "caller">) => {
 const outsideLinkMessage = (origin: OrchestrationV2LinkOrigin, message: string) =>
   `This work was started from ${origin.label} through a linked environment, so ${message} A link paired with full access is not limited this way.`;
 
-const outsideLink = (origin: OrchestrationV2LinkOrigin, message: string) =>
+const outsideLink = (origin: OrchestrationV2LinkOrigin, message: string, note?: string) =>
   new OrchestratorMcpFailure({
     code: "capability_denied",
-    message: outsideLinkMessage(origin, message),
+    message: `${outsideLinkMessage(origin, message)}${note === undefined ? "" : ` ${note}`}`,
   });
 
 /** A thread a fenced caller may change: one its own link started. */
 export const assertSameLink = (
   caller: Pick<Caller, "scope" | "caller">,
   target: Pick<OrchestrationV2ThreadShell, "id" | "linkOrigin">,
+  note?: string,
 ) => {
   const origin = fencingLinkOrigin(caller);
   return origin === undefined || target.linkOrigin?.sessionId === origin.sessionId
     ? Effect.void
-    : Effect.fail(outsideLink(origin, `it may change only threads that link started.`));
+    : Effect.fail(outsideLink(origin, `it may change only threads that link started.`, note));
 };
 
 /** Fenced work never changes what the environment already has: projects, settings, scheduled runs. */

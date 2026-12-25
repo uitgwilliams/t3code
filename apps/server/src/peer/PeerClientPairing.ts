@@ -1,8 +1,10 @@
 import {
+  type AuthClientSessionProvenance,
   type AuthEnvironmentScope,
   type AuthSessionId,
   AuthStandardClientScopes,
   EnvironmentHttpApi,
+  managedCapabilityDenial,
   type PeerLinkClientPairingCredential,
   type PeerLinkClientPairingInput,
   type PeerLinkClientPairingRequest,
@@ -28,6 +30,12 @@ import * as PeerLinks from "./PeerLinks.ts";
 /** Long enough for the client to reach the linked environment and redeem it, and no longer. */
 const CLIENT_PAIRING_TTL = Duration.minutes(3);
 const CLIENT_LABEL_MAX_LENGTH = 80;
+// Recorded origins that show a person. Anything else, or none, may be an agent's old token.
+const PERSON_ORIGINS = new Set<AuthClientSessionProvenance["authKind"] | undefined>([
+  "ownerUi",
+  "connectDevice",
+  "cliPairing",
+]);
 
 const ClientPairingApi = HttpApi.make(EnvironmentHttpApi.identifier)
   .add(EnvironmentHttpApi.groups.peerLink)
@@ -71,6 +79,7 @@ export class PeerClientPairing extends Context.Service<
       client: {
         readonly sessionId: AuthSessionId;
         readonly scopes: ReadonlyArray<AuthEnvironmentScope>;
+        readonly provenance?: AuthClientSessionProvenance;
       },
     ) => Effect.Effect<PeerLinkClientPairingResult, PeerLinkError>;
     /**
@@ -88,19 +97,13 @@ const makeIssuer = Effect.gen(function* () {
   const auth = yield* EnvironmentAuth.EnvironmentAuth;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const maxRuntimeMode = serverSettings.managedPolicy?.limits?.maxRuntimeMode;
-  const enabled = serverSettings.getSettings.pipe(
-    Effect.map((settings) => settings.linkedEnvironmentsEnabled),
-    Effect.orElseSucceed(() => false),
-  );
+  const disabled = managedCapabilityDenial(serverSettings.managedPolicy, "linkedEnvironments");
 
   const issue: PeerClientPairingIssuer["Service"]["issue"] = Effect.fn(
     "PeerClientPairingIssuer.issue",
   )(function* (caller, request) {
-    if (!(yield* enabled)) {
-      return yield* new PeerClientPairingRefused({
-        reason: "disabled",
-        message: PeerLinks.LINKED_ENVIRONMENTS_OFF,
-      });
+    if (disabled !== undefined) {
+      return yield* new PeerClientPairingRefused({ reason: "disabled", message: disabled });
     }
     // A full-access link's agents already run as this machine's user and could run
     // `t3 auth pairing create` themselves, so minting here adds no power. Any lower link would
@@ -120,6 +123,7 @@ const makeIssuer = Effect.gen(function* () {
       : caller.label;
     const refusedByPolicy = (error: { readonly message: string }) =>
       Effect.fail(new PeerClientPairingRefused({ reason: "policy", message: error.message }));
+    // Stored as an agent's: this server cannot vouch for a person there.
     const issuer = {
       sessionId: caller.sessionId,
       provenance: { authKind: "mcpClient", agentOriginated: true },
@@ -153,7 +157,10 @@ const makeIssuer = Effect.gen(function* () {
         scopes,
         ttl: CLIENT_PAIRING_TTL,
         label: `${clientLabel} · via ${via}`,
-        provenance: EnvironmentAuth.pairedClientProvenance(issuer),
+        provenance: {
+          ...EnvironmentAuth.pairedClientProvenance(issuer),
+          ...(request.agentOriginated === false ? { linkedClientNotKnownAgent: true } : {}),
+        },
       })
       .pipe(Effect.catchTags({ ManagedPolicyRefusedError: refusedByPolicy }));
     return { credential: issued.credential, expiresAt: issued.expiresAt };
@@ -186,11 +193,8 @@ const make = Effect.gen(function* () {
     sessionId: AuthSessionId,
     payload: (clientLabel: string) => PeerLinkClientPairingRequest,
   ) {
-    if (!(yield* links.enabled)) {
-      return yield* new PeerLinkError({
-        reason: "disabled",
-        message: PeerLinks.LINKED_ENVIRONMENTS_OFF,
-      });
+    if (links.disabled !== undefined) {
+      return yield* new PeerLinkError({ reason: "disabled", message: links.disabled });
     }
     const stored = yield* links.get(input.environmentId);
     if (Option.isNone(stored)) {
@@ -257,7 +261,13 @@ const make = Effect.gen(function* () {
   });
 
   const request: PeerClientPairing["Service"]["request"] = (input, client) =>
-    ask(input, client.sessionId, (clientLabel) => ({ scopes: client.scopes, clientLabel }));
+    ask(input, client.sessionId, (clientLabel) => ({
+      scopes: client.scopes,
+      clientLabel,
+      agentOriginated:
+        client.provenance?.agentOriginated === true ||
+        !PERSON_ORIGINS.has(client.provenance?.rootAuthKind ?? client.provenance?.authKind),
+    }));
 
   const requestForLink: PeerClientPairing["Service"]["requestForLink"] = (input, client) =>
     ask(input, client.sessionId, (clientLabel) => ({

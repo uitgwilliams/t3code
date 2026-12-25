@@ -27,7 +27,9 @@ export type PullRequestWatchChange =
   | { readonly kind: "no-checks"; readonly minutes: number }
   | { readonly kind: "conflicting" }
   | { readonly kind: "needs-rebase" }
-  | { readonly kind: "merge-queue-removed"; readonly reason: string | null };
+  | { readonly kind: "merge-queue-removed"; readonly reason: string | null }
+  | { readonly kind: "ready-for-review" }
+  | { readonly kind: "checks-stale" };
 
 export interface PullRequestWatchReport {
   readonly changes: ReadonlyArray<PullRequestWatchChange>;
@@ -40,6 +42,11 @@ const isFailedCheck = (check: PullRequestCheck) =>
 
 // A GitHub Actions job's URL extends its workflow run's URL; their names need not match.
 const workflowRunOf = (url: string | null) => url?.match(/^.*\/actions\/runs\/\d+/)?.[0] ?? null;
+const workflowAttemptOf = (check: PullRequestCheck) => {
+  if (check.runAttempt === undefined) return null;
+  const run = workflowRunOf(check.url?.trim() ?? null);
+  return run === null ? null : `${run}/attempts/${check.runAttempt}`;
+};
 const approvalKey = (check: PullRequestCheck) => workflowRunOf(check.url) ?? check.name;
 
 function isReviewAcknowledgement(remark: PullRequestComment): boolean {
@@ -145,6 +152,7 @@ export function evaluatePullRequestWatch(
   const gate = required.length > 0 ? required : checks;
   const passedNow =
     awaitingApproval.length === 0 &&
+    gate.some((check) => check.status === "success") &&
     gate.every((check) => check.status !== "pending" && !isFailedCheck(check));
   if (checks.length > 0 && !(unread && passedNow)) {
     const gateNames = gate.map((check) => check.name);
@@ -252,16 +260,15 @@ export function evaluatePullRequestWatch(
     ...atLatest.map((remark) => remark.id),
   ];
 
-  // Like a failed check, a conflict or rebase a push did not resolve is news for the new head.
-  const toldConflict = !headMoved && watch.conflicting;
+  const toldConflict = watch.conflicting;
   if (watch.awaitingBaseline !== "all" && detail.mergeability === "conflicting" && !toldConflict) {
     changes.push({ kind: "conflicting" });
   }
-  const toldRebase = !headMoved && watch.rebaseRequired === true;
+  const toldRebase = watch.rebaseRequired === true;
   if (watch.awaitingBaseline !== "all" && detail.rebaseRequired === true && !toldRebase) {
     changes.push({ kind: "needs-rebase" });
   }
-  const rebaseRequired = detail.rebaseRequired ?? watch.rebaseRequired;
+  const rebaseRequired = detail.rebaseRequired ?? (headMoved ? undefined : watch.rebaseRequired);
   // "unknown" is a host still computing after a push; only a clean answer clears a conflict.
   const conflicting =
     detail.mergeability === "unknown" ? toldConflict : detail.mergeability === "conflicting";
@@ -283,6 +290,71 @@ export function evaluatePullRequestWatch(
   // Null records an empty baseline; historical IDs are saved without waking the watch.
   const mergeQueueRemovalId = removal?.id ?? watch.mergeQueueRemovalId ?? null;
 
+  const runsBefore = headMoved ? undefined : watch.reportedCheckRuns;
+  const outcomesBefore = headMoved
+    ? []
+    : (watch.reportedCheckOutcomes ??
+      (watch.failedChecks.length > 0 && watch.checksPending !== true ? (["failed"] as const) : []));
+  const retryingUnknownFailure = checks.some(
+    (check) =>
+      check.status === "pending" &&
+      failedBefore.includes(check.name) &&
+      workflowAttemptOf(check) === null,
+  );
+  // A new failure can appear while another job is pending. Remember it until the list settles.
+  const newFailure = newlyFailed.some(
+    (check) => runsBefore === undefined || workflowAttemptOf(check) === null,
+  );
+  const succeeded = checks.filter((check) => check.status === "success");
+  const complete =
+    detail.headSha !== undefined &&
+    (failed.length > 0 || succeeded.length > 0) &&
+    !unread &&
+    (failed.length > 0 || awaitingApproval.length === 0) &&
+    checks.every((check) => check.status !== "pending");
+  const outcome = failed.length > 0 ? ("failed" as const) : ("passed" as const);
+  const runs = new Set(runsBefore);
+  const outcomes =
+    retryingUnknownFailure || (newFailure && outcomesBefore.includes("failed"))
+      ? []
+      : outcomesBefore;
+  // Older watches could save a pass for skipped checks. Treat their first real pass as news.
+  let reportChecks =
+    complete && (!outcomes.includes(outcome) || (outcome === "passed" && runsBefore === undefined));
+  if (complete) {
+    // A URL alone identifies a new run, but cannot rule out a retry of a failed job.
+    const seenRuns = new Set(runsBefore?.map(workflowRunOf));
+    for (const check of [...succeeded, ...failed]) {
+      const attempt = workflowAttemptOf(check);
+      const key = attempt ?? workflowRunOf(check.url?.trim() ?? null);
+      if (key === null) continue;
+      const seen = attempt === null ? seenRuns.has(key) : runs.has(key);
+      if (!seen && runsBefore !== undefined) reportChecks = true;
+      runs.add(key);
+    }
+  }
+  const checkKinds = new Set([
+    "checks-failed",
+    "checks-passed",
+    "checks-finished",
+    "checks-awaiting-approval",
+    "no-checks",
+  ]);
+  for (let i = changes.length - 1; i >= 0; i--) {
+    if (checkKinds.has(changes[i]!.kind)) changes.splice(i, 1);
+  }
+  if (reportChecks && (!checksBaseline || watch.checksPending === true)) {
+    if (failed.length > 0) {
+      changes.push({
+        kind: "checks-finished",
+        passed: succeeded.length,
+        failing: failed,
+      });
+    } else {
+      changes.push({ kind: "checks-passed", count: checks.length, required: false });
+    }
+  }
+
   const commentsOnly = changes.length > 0 && changes.every((change) => change.kind === "remarks");
   const progress = headMoved || (changes.length > 0 && !commentsOnly);
   const wakes = (progress ? 0 : watch.wakes) + (commentsOnly ? 1 : 0);
@@ -292,6 +364,8 @@ export function evaluatePullRequestWatch(
       startedAt: watch.startedAt,
       headSha,
       failedChecks,
+      reportedCheckOutcomes: complete ? [outcome] : outcomes,
+      reportedCheckRuns: complete ? [...runs] : runsBefore,
       passed,
       passedChecks,
       owedChecks,
@@ -312,7 +386,140 @@ export function evaluatePullRequestWatch(
       checksPending,
       ...(watch.until !== undefined && { until: watch.until }),
       ...(watch.delegatedTaskId !== undefined && { delegatedTaskId: watch.delegatedTaskId }),
+      ...(watch.fastWake !== undefined && { fastWake: watch.fastWake }),
     },
+    exhausted: commentsOnly && wakes >= PULL_REQUEST_WATCH_WAKE_LIMIT,
+  };
+}
+
+export type FastWakeDetail = Parameters<typeof evaluatePullRequestWatch>[1] &
+  Pick<PullRequestDetail, "isDraft" | "readyForReviewAt">;
+
+const CHECK_WAKES = new Set<PullRequestWatchChange["kind"]>(["checks-passed", "checks-finished"]);
+const RAN_STATUSES = new Set<PullRequestCheck["status"]>(["success", "failure", "cancelled"]);
+const runOf = (check: PullRequestCheck) => {
+  const url = check.url?.trim();
+  if (!url) return null;
+  return check.runAttempt !== undefined && check.runAttempt > 1
+    ? `${url}#attempt-${check.runAttempt}`
+    : url;
+};
+
+/**
+ * `pr_watch_fast_wake`: main's evaluator plus a ready-for-review wake. Check results from before
+ * the PR left draft are held back until a check run since then finishes.
+ */
+export function evaluatePullRequestWatchFastWake(
+  watch: ThreadPullRequestWatch,
+  detail: FastWakeDetail,
+  remarks: ReadonlyArray<PullRequestComment> | null,
+  now: number,
+): PullRequestWatchReport {
+  const saved = watch.fastWake;
+  const headMoved = watch.headSha !== null && (detail.headSha ?? watch.headSha) !== watch.headSha;
+  // A watch's first read only records; host times are compared only with each other.
+  const ready =
+    saved !== undefined &&
+    !detail.isDraft &&
+    (saved.isDraft ||
+      (detail.readyForReviewAt !== undefined &&
+        (saved.readyForReviewAt === undefined ||
+          Date.parse(detail.readyForReviewAt) > Date.parse(saved.readyForReviewAt))));
+  // A new head's CI is fresh by definition, so a push ends the epoch.
+  const epoch = headMoved || detail.isDraft ? undefined : ready ? { ran: [] } : saved?.readyEpoch;
+  // A missing timeline entry on a later read must not make a delivered event new again.
+  const readyForReviewAt =
+    ready || detail.isDraft
+      ? detail.readyForReviewAt
+      : (saved?.readyForReviewAt ?? detail.readyForReviewAt);
+  const fastWake = {
+    isDraft: detail.isDraft,
+    ...(readyForReviewAt === undefined ? {} : { readyForReviewAt }),
+  };
+  const readyChange: Array<PullRequestWatchChange> = ready ? [{ kind: "ready-for-review" }] : [];
+  // Main's own record of what it told, kept through the epoch so that leaving it, or turning the
+  // flag off, never takes a result seen in it for news.
+  const main = evaluatePullRequestWatch(watch, detail, remarks, now);
+  if (epoch === undefined) return withLeading(watch, main, readyChange, fastWake, headMoved);
+
+  const checks = detail.checks.filter((check) => check.placeholder !== true);
+  const ran = [
+    ...new Set([
+      ...epoch.ran,
+      ...checks.flatMap((check) => {
+        const run = check.status === "pending" ? runOf(check) : null;
+        return run === null ? [] : [run];
+      }),
+    ]),
+  ];
+  // Inside the epoch, check news is judged from nothing told, as after a push.
+  const base = evaluatePullRequestWatch(
+    {
+      ...watch,
+      awaitingBaseline: undefined,
+      failedChecks: [],
+      passed: false,
+      passedChecks: [],
+      owedChecks: [],
+      reportedCheckOutcomes: [],
+      reportedCheckRuns: undefined,
+    },
+    detail,
+    remarks,
+    now,
+  );
+  const others = main.changes.filter((change) => !CHECK_WAKES.has(change.kind));
+  if (!base.changes.some((change) => CHECK_WAKES.has(change.kind))) {
+    return withLeading(watch, { ...main, changes: others }, readyChange, {
+      ...fastWake,
+      readyEpoch: { ...epoch, ran },
+    });
+  }
+  const readyAt =
+    detail.readyForReviewAt === undefined ? null : Date.parse(detail.readyForReviewAt);
+  // Without a run URL or a host time, a result is fresh only if this epoch saw its run pending.
+  const fresh = checks.some((check) => {
+    if (!RAN_STATUSES.has(check.status)) return false;
+    const run = runOf(check);
+    return (
+      (run !== null && ran.includes(run)) ||
+      (readyAt !== null &&
+        check.completedAt !== undefined &&
+        Date.parse(check.completedAt) > readyAt)
+    );
+  });
+  if (fresh) {
+    return withLeading(
+      watch,
+      { ...base, next: { ...base.next, reportedCheckRuns: main.next.reportedCheckRuns } },
+      readyChange,
+      fastWake,
+      headMoved,
+    );
+  }
+  const stale: Array<PullRequestWatchChange> =
+    epoch.staleTold === true ? [] : [{ kind: "checks-stale" }];
+  return withLeading(watch, { ...main, changes: others }, [...readyChange, ...stale], {
+    ...fastWake,
+    readyEpoch: { ran, staleTold: true },
+  });
+}
+
+/** Puts `leading` first and counts comment-only wakes as main does, over the changes delivered. */
+function withLeading(
+  watch: ThreadPullRequestWatch,
+  report: PullRequestWatchReport,
+  leading: ReadonlyArray<PullRequestWatchChange>,
+  fastWake: NonNullable<ThreadPullRequestWatch["fastWake"]>,
+  headMoved = false,
+): PullRequestWatchReport {
+  const changes = [...leading, ...report.changes];
+  const commentsOnly = changes.length > 0 && changes.every((change) => change.kind === "remarks");
+  const progress = headMoved || (changes.length > 0 && !commentsOnly);
+  const wakes = (progress ? 0 : watch.wakes) + (commentsOnly ? 1 : 0);
+  return {
+    changes,
+    next: { ...report.next, wakes, fastWake },
     exhausted: commentsOnly && wakes >= PULL_REQUEST_WATCH_WAKE_LIMIT,
   };
 }
@@ -457,19 +664,27 @@ function changeLines(
       return [
         `- It was removed from the merge queue without merging${change.reason === null ? "" : `: ${change.reason}`}.`,
       ];
+    case "ready-for-review":
+      return ["- It was marked ready for review."];
+    case "checks-stale":
+      return [
+        `- T3 Code cannot tell whether its check results${context.commit} come from a run since it was marked ready for review, so it does not report them as news. It wakes you when a check run it sees start since then finishes.`,
+      ];
   }
 }
 
 const SUMMARY: Record<PullRequestWatchChange["kind"], string> = {
   "checks-failed": "checks failed",
   "checks-passed": "checks passed",
-  "checks-finished": "checks finished",
+  "checks-finished": "checks failed",
   "checks-awaiting-approval": "checks await approval",
   remarks: "new comments",
   "no-checks": "no checks reported",
   conflicting: "merge conflict",
   "needs-rebase": "rebase required",
   "merge-queue-removed": "removed from merge queue",
+  "ready-for-review": "ready for review",
+  "checks-stale": "checks not proven new",
 };
 
 const WATCHING_CLOSING =

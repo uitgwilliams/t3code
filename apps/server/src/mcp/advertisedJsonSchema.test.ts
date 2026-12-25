@@ -145,7 +145,7 @@ it("flattens schedule_task webhook filter items even when branches share an enum
     },
     required: ["op", "path"],
     description:
-      "Path e.g. headers.x-event/body.action ([] matches any item). String compare; objects only 'exists'; notEquals needs no match. value: string, string[] ('in'), omit ('exists').",
+      "Path e.g. headers.x-event/body.action ([] any). Strings; objects 'exists'; notEquals allows none. value: string, string[] ('in'), omit ('exists').",
   });
   expect(filters?.items).not.toHaveProperty("anyOf");
 });
@@ -172,6 +172,29 @@ it("collapses same-type primitive unions in attachment schemas", () => {
       type: "integer",
       minimum: 0,
       maximum: 52_428_800,
+    });
+  }
+});
+
+it("advertises instanceId as a required string wherever an agent picks a model", () => {
+  for (const [tool, key] of [
+    [ProjectToolkit.tools.t3_thread_launch, "modelSelection"],
+    [ThreadToolkit.tools.t3_thread_configure, "modelSelection"],
+    [ProjectToolkit.tools.t3_project_create, "defaultModelSelection"],
+    [ProjectToolkit.tools.t3_project_update, "defaultModelSelection"],
+  ] as const) {
+    const selection = advertisedOptions(tool, [key]);
+    expect(selection, tool.name).toMatchObject({
+      properties: { instanceId: { type: "string" }, model: { type: "string" } },
+      required: ["instanceId", "model"],
+    });
+    expect(selection, tool.name).not.toHaveProperty("properties.provider");
+
+    const fields: Record<string, Schema.Codec<unknown, unknown>> = tool.parametersSchema.fields;
+    const decode = Schema.decodeUnknownSync(Schema.toCodecJson(fields[key]!));
+    expect(decode({ provider: "codex", model: "gpt-6-astra" }), tool.name).toEqual({
+      instanceId: "codex",
+      model: "gpt-6-astra",
     });
   }
 });

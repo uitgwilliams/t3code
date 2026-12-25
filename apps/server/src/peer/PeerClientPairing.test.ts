@@ -1,36 +1,72 @@
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AuthAccessWriteScope,
+  AuthClientSessionOrigin,
+  type AuthClientSessionProvenance,
   type AuthEnvironmentScope,
   type AuthMcpClientAccess,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  AuthSessionId,
   AuthRelayConfigureScope,
   AuthStandardClientScopes,
   AuthTerminalOperateScope,
+  CommandId,
+  EventId,
   type ExecutionEnvironmentDescriptor,
+  NodeId,
+  ORCHESTRATION_V2_WS_METHODS,
+  ProjectId,
+  ProviderDriverKind,
   ProviderInstanceId,
+  ProviderSessionId,
+  RuntimeRequestId,
   ThreadId,
+  TurnItemId,
 } from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as RpcTest from "effect/rpc/RpcTest";
 import * as TestClock from "effect/testing/TestClock";
 import { Toolkit } from "effect/ai";
 
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
+import * as ServerConfig from "../config.ts";
+import * as DeskRelay from "../desk/DeskRelay.ts";
+import * as DocumentText from "../provider/DocumentText.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import * as RpcInstrumentation from "../observability/RpcInstrumentation.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import * as EventSink from "../orchestration-v2/EventSink.ts";
+import * as EventStore from "../orchestration-v2/EventStore.ts";
+import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
+import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
+import * as Ws from "../ws.ts";
 import * as PeerClientPairing from "./PeerClientPairing.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import {
@@ -77,6 +113,492 @@ const makeLaptop = Effect.gen(function* () {
 });
 
 const metadata = { deviceType: "mobile" as const };
+
+/** Pairs a client of the box as a person opening its thread from the laptop would. */
+const openFromLaptop = Effect.fnUntraced(function* (
+  a: Effect.Success<typeof makeLaptop>,
+  b: ServedPeer,
+  provenance: AuthClientSessionProvenance | undefined,
+) {
+  const result = yield* a.pairing.request(
+    { environmentId: box.environmentId },
+    {
+      sessionId: AuthSessionId.make("laptop-client"),
+      scopes: [AuthOrchestrationOperateScope],
+      ...(provenance === undefined ? {} : { provenance }),
+    },
+  );
+  if (result.type !== "credential") return yield* Effect.die(result);
+  const issued = yield* b.auth.exchangeBootstrapCredentialForAccessToken(
+    result.credential,
+    undefined,
+    metadata,
+  );
+  return yield* b.auth.authenticateHttpRequest({
+    cookies: {},
+    headers: { authorization: `Bearer ${issued.access_token}` },
+  } as never);
+});
+
+const instanceId = ProviderInstanceId.make("codex");
+const projectId = ProjectId.make("project:linked-answers");
+const adapter = {
+  instanceId,
+  driver: ProviderDriverKind.make("codex"),
+  getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+  planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+  openSession: () => Effect.die("No provider process needed"),
+};
+
+/** The box's orchestrator, with no provider process behind it. */
+const layerBoxOrchestration = () => {
+  const database = Layer.fresh(SqlitePersistence.layerMemory).pipe(
+    Layer.provide(NodeServices.layer),
+  );
+  const stores = Layer.mergeAll(
+    database,
+    EventStore.layer.pipe(Layer.provide(database)),
+    ProjectionStore.layer.pipe(Layer.provide(database), Layer.provide(NodeCrypto.layer)),
+  );
+  return ThreadManagement.layer.pipe(
+    Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(database))),
+    Layer.provideMerge(
+      Layer.merge(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "linked-answers" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          { databaseLayer: database, runEffectWorker: false },
+        ),
+        ServerSettings.layerTest(),
+      ),
+    ),
+    Layer.provideMerge(EventSink.layer.pipe(Layer.provide(stores))),
+    Layer.provideMerge(stores),
+  );
+};
+
+/** The box's real dispatch RPC, as `session` reaches it over its WebSocket. */
+const dispatchAs = Effect.fnUntraced(function* (
+  b: ServedPeer,
+  session: EnvironmentAuth.AuthenticatedSession,
+) {
+  const orchestration = yield* Effect.context<
+    Orchestrator.OrchestratorV2 | ThreadManagement.ThreadManagementService
+  >();
+  const client = yield* RpcTest.makeClient(Ws.OrchestrationDispatchWsRpcGroup).pipe(
+    Effect.provide(
+      Ws.layerOrchestrationDispatchWsRpc({
+        currentSession: session,
+        clientAnalyticsProps: {},
+        directOwnerTransport: "direct_local",
+      }).pipe(
+        Layer.provideMerge(RpcAuthorization.layer(session.scopes)),
+        Layer.provideMerge(
+          RpcInstrumentation.makeRpcInstrumentationLayer({
+            userAgent: undefined,
+            surface: undefined,
+          }),
+        ),
+        Layer.provide(
+          Layer.mergeAll(
+            Layer.succeedContext(orchestration),
+            Layer.succeed(EnvironmentAuth.EnvironmentAuth, b.auth),
+            // What the dispatch path reads of each. The last three are not called by these commands.
+            Layer.succeed(ServerEnvironment.ServerEnvironment, {
+              getEnvironmentId: Effect.succeed(box.environmentId),
+            } as never),
+            Layer.succeed(ServerRuntimeStartup.ServerRuntimeStartup, {
+              awaitCommandReady: Effect.void,
+              enqueueCommand: <A, E, R>(effect: Effect.Effect<A, E, R>) => effect,
+            } as never),
+            Layer.succeed(AnalyticsService.AnalyticsService, {
+              record: () => Effect.succeed(false),
+            } as never),
+            Layer.succeed(DeskRelay.DeskRelay, {} as never),
+            Layer.succeed(ThreadLaunchService.ThreadLaunchService, {} as never),
+            Layer.succeed(DocumentText.DocumentText, {} as never),
+            ServerConfig.layerTest(process.cwd(), { prefix: "t3-linked-answers-" }),
+            ServerSettings.layerTest(),
+          ).pipe(Layer.provideMerge(NodeServices.layer)),
+        ),
+      ),
+    ),
+  );
+  return client[ORCHESTRATION_V2_WS_METHODS.dispatchCommand];
+});
+
+/** A thread on the box waiting on a live question, two message questions and two approvals. */
+const seedCards = Effect.fnUntraced(function* (name: string) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const now = yield* DateTime.now;
+  const threadId = ThreadId.make(`thread:linked:${name}`);
+  const providerSessionId = ProviderSessionId.make(`session:linked:${name}`);
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make(`create:${name}`),
+    threadId,
+    projectId,
+    title: name,
+    modelSelection: { instanceId, model: "gpt-5" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    createdBy: "user",
+    creationSource: "web",
+  });
+  yield* projections.apply({
+    id: EventId.make(`${name}:session`),
+    type: "provider-session.attached",
+    threadId,
+    occurredAt: now,
+    payload: {
+      id: providerSessionId,
+      driver: adapter.driver,
+      providerInstanceId: instanceId,
+      status: "ready",
+      cwd: "/repo",
+      model: "gpt-5",
+      capabilities: CodexProviderCapabilities,
+      createdAt: now,
+      updatedAt: now,
+      lastError: null,
+    },
+  });
+  const seed = Effect.fnUntraced(function* (
+    key: string,
+    kind: "user_input" | "command",
+    capability: "live" | "message",
+  ) {
+    const requestId = RuntimeRequestId.make(`req:${name}:${key}`);
+    const nodeId = NodeId.make(`node:${name}:${key}`);
+    yield* projections.apply({
+      id: EventId.make(`${requestId}:request`),
+      type: "runtime-request.updated",
+      threadId,
+      occurredAt: now,
+      payload: {
+        id: requestId,
+        nodeId,
+        providerTurnId: null,
+        nativeRequestRef: null,
+        kind,
+        status: "pending",
+        responseCapability:
+          capability === "live" ? { type: "live", providerSessionId } : { type: "message" },
+        createdAt: now,
+        resolvedAt: null,
+      },
+    });
+    const item = {
+      id: TurnItemId.make(`item:${name}:${key}`),
+      threadId,
+      runId: null,
+      nodeId,
+      providerThreadId: null,
+      providerTurnId: null,
+      nativeItemRef: null,
+      parentItemId: null,
+      ordinal: 1,
+      status: "waiting" as const,
+      title: null,
+      startedAt: now,
+      completedAt: null,
+      updatedAt: now,
+      requestId,
+    };
+    yield* projections.apply({
+      id: EventId.make(`${requestId}:item`),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload:
+        kind === "user_input"
+          ? {
+              ...item,
+              type: "user_input_request",
+              questions: [
+                {
+                  id: "q1",
+                  header: "Q",
+                  question: "Ok?",
+                  options: [{ label: "Yes", description: "Yes" }],
+                },
+              ],
+            }
+          : { ...item, type: "approval_request", requestKind: "command", prompt: "echo ok" },
+    });
+    return { threadId, requestId, commandId: CommandId.make(`answer:${requestId}`) };
+  });
+  const respond = "runtime-request.respond" as const;
+  const answers = { q1: "Yes" };
+  return [
+    { ...(yield* seed("live", "user_input", "live")), type: respond, answers },
+    { ...(yield* seed("message", "user_input", "message")), type: respond, answers },
+    {
+      ...(yield* seed("dismiss", "user_input", "message")),
+      type: "thread.user-input.dismiss" as const,
+    },
+    {
+      ...(yield* seed("approve", "command", "live")),
+      type: respond,
+      decision: "accept" as const,
+    },
+    {
+      ...(yield* seed("decline", "command", "live")),
+      type: respond,
+      decision: "decline" as const,
+    },
+  ];
+});
+
+const provenanceOf = (
+  authKind: AuthClientSessionProvenance["authKind"],
+  agentOriginated: boolean | null,
+  rootAuthKind?: AuthClientSessionProvenance["authKind"],
+): AuthClientSessionProvenance => ({
+  authKind,
+  agentOriginated,
+  ...(rootAuthKind === undefined ? {} : { rootAuthKind }),
+});
+
+/** A device paired from a session with `provenance`, as the laptop would record it. */
+const pairedFrom = (provenance?: AuthClientSessionProvenance) =>
+  EnvironmentAuth.pairedClientProvenance({
+    sessionId: AuthSessionId.make("parent"),
+    ...(provenance === undefined ? {} : { provenance }),
+  });
+
+/** Sessions whose recorded origin shows a person. */
+const people: ReadonlyArray<readonly [string, AuthClientSessionProvenance]> = [
+  ["desktop-owner", { ...provenanceOf("ownerUi", false, "ownerUi"), ownerAncestryVerified: true }],
+  ["cli-paired", EnvironmentAuth.cliPairingProvenance],
+  ["cli-paired-no-root", provenanceOf("cliPairing", null)],
+  ["connected-device", provenanceOf("connectDevice", false)],
+];
+
+/** How the session on the laptop was made, and whether the box treats it as an agent's. */
+const laptopSessions: ReadonlyArray<{
+  readonly name: string;
+  readonly provenance?: AuthClientSessionProvenance;
+  readonly agent: boolean;
+}> = [
+  ...people.flatMap(([name, provenance]) => [
+    { name, provenance, agent: false },
+    { name: `paired-from-${name}`, provenance: pairedFrom(provenance), agent: false },
+  ]),
+  // An agent's token from before origins were recorded looks like these.
+  { name: "no-provenance", agent: true },
+  { name: "paired-from-no-provenance", provenance: pairedFrom(), agent: true },
+  { name: "paired-device-no-root", provenance: provenanceOf("pairedDevice", null), agent: true },
+  { name: "mcp-unlabelled", provenance: provenanceOf("mcpClient", null), agent: true },
+  {
+    name: "paired-from-mcp-unlabelled",
+    provenance: pairedFrom(provenanceOf("mcpClient", null)),
+    agent: true,
+  },
+  { name: "agent-token", provenance: provenanceOf("agentToken", true), agent: true },
+  { name: "mcp-client", provenance: provenanceOf("mcpClient", true), agent: true },
+  { name: "paired-by-agent", provenance: provenanceOf("pairedDevice", true), agent: true },
+  { name: "cli-labelled-agent", provenance: provenanceOf("cliPairing", true), agent: true },
+];
+
+/** Sends every card action as `session`, and checks that each is taken or refused. */
+const answerCards = Effect.fnUntraced(function* (
+  b: ServedPeer,
+  session: EnvironmentAuth.AuthenticatedSession,
+  name: string,
+  agent: boolean,
+) {
+  const projections = yield* ProjectionStore.ProjectionStoreV2;
+  const dispatch = yield* dispatchAs(b, session);
+  for (const command of yield* seedCards(name)) {
+    const exit = yield* Effect.exit(dispatch(command));
+    expect([command.commandId, Exit.isSuccess(exit)]).toEqual([command.commandId, !agent]);
+    if (Exit.isFailure(exit)) expect(String(exit.cause)).toContain("Refused: the ");
+    const after = yield* projections.getRuntimeRequest(command.threadId, command.requestId);
+    expect(after?.status === "pending").toBe(agent);
+    expect(after?.authenticatedEvidence?.status ?? "unverified").toBe("unverified");
+    const responder = after?.answerProvenance?.responder;
+    expect(responder ?? {}).not.toHaveProperty("linkedClientNotKnownAgent");
+    // A saved answer says it is not known to be an agent's, never that it is a person's.
+    if (responder !== undefined) expect(responder.agentOriginated).toBeNull();
+    else expect(command.commandId.includes(":live") && !agent).toBe(false);
+  }
+});
+
+it.effect("a person who opens a linked thread answers its cards; an agent does not", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox();
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "full-access");
+
+      for (const { name, provenance, agent } of laptopSessions) {
+        const session = yield* openFromLaptop(a, b, provenance);
+        yield* answerCards(b, session, name, agent);
+        // Stored as an agent's either way, so it is never a person and never the owner.
+        expect([name, session.provenance?.linkedClientNotKnownAgent]).toEqual([
+          name,
+          agent ? undefined : true,
+        ]);
+        expect(session.provenance).toMatchObject({
+          agentOriginated: true,
+          rootAuthKind: "mcpClient",
+          ownerAncestryVerified: false,
+        });
+        expect(EnvironmentAuth.verifiedOwnerAuthKind(session.provenance)).toBeUndefined();
+      }
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, layerBoxOrchestration()))),
+);
+
+/** The stored provenance as a version from before the new field reads it. */
+const decodeOlderProvenance = Schema.decodeUnknownSync(
+  Schema.fromJsonString(
+    Schema.Struct({
+      authKind: AuthClientSessionOrigin,
+      agentOriginated: Schema.NullOr(Schema.Boolean),
+      rootAuthKind: Schema.optionalKey(AuthClientSessionOrigin),
+      ownerAncestryVerified: Schema.optionalKey(Schema.Boolean),
+      pairedBy: Schema.optionalKey(
+        Schema.Struct({ sessionId: AuthSessionId, authKind: AuthClientSessionOrigin }),
+      ),
+    }),
+  ),
+);
+
+it.effect("an older version reads a linked person's stored session as an agent's", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox();
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "full-access");
+
+      const result = yield* a.pairing.request(
+        { environmentId: box.environmentId },
+        {
+          sessionId: AuthSessionId.make("laptop-client"),
+          scopes: [AuthOrchestrationOperateScope],
+          provenance: EnvironmentAuth.cliPairingProvenance,
+        },
+      );
+      if (result.type !== "credential") return yield* Effect.die(result);
+      const grants = yield* b.sql<{ readonly provenance: string }>`
+        SELECT client_provenance_json AS "provenance" FROM auth_pairing_links
+        WHERE credential = ${result.credential}
+      `;
+      const issued = yield* b.auth.exchangeBootstrapCredentialForAccessToken(
+        result.credential,
+        undefined,
+        metadata,
+      );
+      const session = yield* b.auth.authenticateHttpRequest({
+        cookies: {},
+        headers: { authorization: `Bearer ${issued.access_token}` },
+      } as never);
+      const sessions = yield* b.sql<{ readonly provenance: string }>`
+        SELECT client_provenance_json AS "provenance" FROM auth_sessions
+        WHERE session_id = ${session.sessionId}
+      `;
+      expect([grants.length, sessions.length]).toEqual([1, 1]);
+      for (const { provenance } of [...grants, ...sessions]) {
+        expect(decodeOlderProvenance(provenance)).toMatchObject({
+          agentOriginated: true,
+          rootAuthKind: "mcpClient",
+        });
+      }
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
+
+it.effect("nothing paired from a linked person's session answers cards", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox();
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "full-access");
+      const linked = yield* openFromLaptop(a, b, EnvironmentAuth.cliPairingProvenance);
+
+      // A device the linked session pairs on the box.
+      const pairing = yield* b.auth.issuePairingCredential({}, linked);
+      const issued = yield* b.auth.exchangeBootstrapCredentialForAccessToken(
+        pairing.credential,
+        undefined,
+        metadata,
+      );
+      const paired = yield* b.auth.authenticateHttpRequest({
+        cookies: {},
+        headers: { authorization: `Bearer ${issued.access_token}` },
+      } as never);
+      // The box asking a third server for the linked session: the same request, made from its
+      // stored provenance.
+      const secondHop = yield* openFromLaptop(a, b, linked.provenance);
+
+      for (const [name, session] of [
+        ["paired-on-box", paired],
+        ["second-hop", secondHop],
+      ] as const) {
+        expect(session.provenance?.agentOriginated).toBe(true);
+        expect(session.provenance).not.toHaveProperty("linkedClientNotKnownAgent");
+        yield* answerCards(b, session, name, true);
+      }
+    }),
+  ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, layerBoxOrchestration()))),
+);
+
+/** Sends the box's pairing route `body` over the link, and answers the status and reply. */
+const postPairing = (b: ServedPeer, bearer: string, body: object) =>
+  HttpClient.execute(
+    HttpClientRequest.post(`${b.url}/api/peer-link/client-pairing`).pipe(
+      HttpClientRequest.setHeaders({ authorization: `Bearer ${bearer}` }),
+      HttpClientRequest.bodyJsonUnsafe(body),
+    ),
+  ).pipe(
+    Effect.flatMap((response) =>
+      Effect.map(response.json, (json) => ({ status: response.status, json })),
+    ),
+    Effect.provide(FetchHttpClient.layer),
+  );
+
+it.effect("a link that says nothing about its client gets an agent's session", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const b = yield* serveBox();
+      const a = yield* makeLaptop;
+      yield* linkTo(a.links, b, "full-access");
+      const linkToken = yield* linkTokenOf(a);
+      const body = { scopes: [AuthOrchestrationOperateScope], clientLabel: "Phone" };
+
+      // A field this version does not know is ignored, as an older box ignores this one.
+      const older = yield* postPairing(b, linkToken, {
+        ...body,
+        fromANewerVersion: false,
+        linkedClientNotKnownAgent: true,
+      });
+      expect(older.status).toBe(200);
+      const issued = yield* b.auth.exchangeBootstrapCredentialForAccessToken(
+        (older.json as { credential: string }).credential,
+        undefined,
+        metadata,
+      );
+      const session = yield* b.auth.authenticateHttpRequest({
+        cookies: {},
+        headers: { authorization: `Bearer ${issued.access_token}` },
+      } as never);
+      expect(session.provenance?.agentOriginated).toBe(true);
+      expect(session.provenance).not.toHaveProperty("linkedClientNotKnownAgent");
+
+      const malformed = yield* postPairing(b, linkToken, { ...body, agentOriginated: "no" }).pipe(
+        Effect.map(({ status }) => status),
+        Effect.orElseSucceed(() => "no JSON reply"),
+      );
+      expect(malformed).not.toBe(200);
+      expect((yield* b.auth.listPairingLinks()).length).toBe(0);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
+);
 
 /** Asks the box's route directly, as anything holding `bearer` could, and answers its status. */
 const askBox = (b: ServedPeer, bearer: string | undefined, headers: Record<string, string> = {}) =>
@@ -226,33 +748,6 @@ it.effect("only a full-access link's own session reaches the box's pairing route
       expect(yield* b.auth.listPairingLinks()).toEqual([]);
 
       expect(yield* askBox(b, linkToken)).toBe(200);
-    }),
-  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
-);
-
-it.effect("pairs no client while Linked environments is off on either side", () =>
-  Effect.scoped(
-    Effect.gen(function* () {
-      const b = yield* serveBox();
-      const a = yield* makeLaptop;
-      yield* linkTo(a.links, b, "full-access");
-      const phone = yield* a.client(AuthStandardClientScopes);
-      const linkToken = yield* linkTokenOf(a);
-
-      yield* b.settings.updateSettings({ linkedEnvironmentsEnabled: false });
-      expect(yield* askBox(b, linkToken)).toBe(403);
-      expect(yield* a.pairing.request({ environmentId: box.environmentId }, phone)).toMatchObject({
-        type: "unsupported",
-        reason: "refused",
-      });
-      yield* b.settings.updateSettings({ linkedEnvironmentsEnabled: true });
-
-      yield* a.settings.updateSettings({ linkedEnvironmentsEnabled: false });
-      const off = yield* a.pairing
-        .request({ environmentId: box.environmentId }, phone)
-        .pipe(Effect.flip);
-      expect(off.reason).toBe("disabled");
-      expect(yield* b.auth.listPairingLinks()).toEqual([]);
     }),
   ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

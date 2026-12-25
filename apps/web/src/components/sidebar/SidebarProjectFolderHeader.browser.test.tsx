@@ -1,6 +1,12 @@
-import { DEFAULT_CLIENT_SETTINGS, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import {
+  DEFAULT_CLIENT_SETTINGS,
+  EnvironmentId,
+  ProjectId,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import { render } from "../../../test/render";
 import appCss from "../../index.css?inline";
@@ -25,10 +31,10 @@ function makeGroup(overrides: Partial<SidebarProjectSnapshot> = {}): SidebarProj
     projectKey: `${environmentId}:${id}`,
     environmentId,
     id,
-    title: "uit-gwserver-setup",
-    displayName: "uit-gwserver-setup",
+    title: "host-setup",
+    displayName: "host-setup",
     groupedProjectCount: 1,
-    workspaceRoot: "/projects/uit-gwserver-setup",
+    workspaceRoot: "/projects/host-setup",
     repositoryIdentity: null,
     defaultModelSelection: null,
     createdAt: "2026-11-30T18:00:00.000Z",
@@ -51,8 +57,15 @@ function centerY(element: Element) {
   return rect.top + rect.height / 2;
 }
 
+async function useViewport(width: number, height: number) {
+  const previous = { width: window.innerWidth, height: window.innerHeight };
+  await page.viewport(width, height);
+  return { [Symbol.asyncDispose]: () => page.viewport(previous.width, previous.height) };
+}
+
 describe("SidebarProjectFolderHeader single-line layout", () => {
-  it("renders a single line with the name and no age, bare count, or leading spacer", async () => {
+  it("renders a section label with count, hairline, and single-line height on desktop", async () => {
+    await using _desktop = await useViewport(1280, 800);
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -87,7 +100,7 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
         <SidebarProjectFolderHeader
           group={group}
           collapsed
-          hosts={[{ id: LOCAL_ENV, name: "uit-gwserver", kind: "server" }]}
+          hosts={[{ id: LOCAL_ENV, name: "build-server", kind: "server" }]}
           allThreads={[t1, t2]}
           onToggle={vi.fn()}
           onNewThread={onNewThread}
@@ -102,20 +115,23 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     // No second-line subtitle copy ("2 threads · newest 12m").
     expect(button.textContent).not.toMatch(/threads?\s*·\s*newest/i);
     expect(button.textContent).not.toMatch(/\b2 threads\b/i);
-    // Single-line height (matches normal 32px row).
-    expect(button.getBoundingClientRect().height).toBeLessThanOrEqual(36);
+    // Section label height (28px on desktop) and sentence case styling.
+    expect(button.getBoundingClientRect().height).toBeLessThanOrEqual(32);
+    expect(getComputedStyle(button).textTransform).toBe("none");
     // No folder icon on regular project folders.
     expect(button.querySelector(".lucide-folder")).toBeNull();
     // Local host icon is omitted.
-    expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="build-server"]')).toBeNull();
 
-    const name = screen.getByText("uit-gwserver-setup", { exact: true }).element();
-    expect(button.textContent?.trim()).toBe("uit-gwserver-setup");
+    const name = screen.getByText("host-setup", { exact: true }).element();
+    const count = screen.getByTestId("sidebar-project-folder-count").element();
+    expect(count.textContent).toContain("2");
+    expect(screen.getByTestId("sidebar-project-folder-rule").element()).not.toBeNull();
     const rings = screen.getByTestId("sidebar-project-folder-summary").element();
     expect(rings.querySelector('[data-aggregate-kind="needsInput"]')).not.toBeNull();
     const ringsBeforeHover = rings.getBoundingClientRect().left;
     await userEvent.hover(button);
-    await screen.getByRole("button", { name: "New thread in uit-gwserver-setup" }).click();
+    await screen.getByRole("button", { name: "New thread in host-setup" }).click();
     expect(onNewThread).toHaveBeenCalledWith(group);
     expect(rings.getBoundingClientRect().left).toBe(ringsBeforeHover);
     expect(Math.abs(centerY(name) - centerY(button))).toBeLessThanOrEqual(4);
@@ -125,7 +141,8 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     ).toBeLessThanOrEqual(7);
   });
 
-  it("shows the host icon inline on the single line only for non-local hosts", async () => {
+  it("omits only the local host icon regardless of kind and shows every non-local host", async () => {
+    await using _desktop = await useViewport(1280, 800);
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -137,6 +154,8 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
     stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
 
+    const laptopEnv = EnvironmentId.make("env-laptop");
+    const remoteLaptopEnv = EnvironmentId.make("env-remote-laptop");
     const group = makeGroup({
       environmentId: REMOTE_ENV,
       title: "mac-app",
@@ -156,8 +175,9 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
           group={group}
           collapsed={false}
           hosts={[
-            { id: LOCAL_ENV, name: "uit-gwserver", kind: "server" },
-            { id: REMOTE_ENV, name: "uit-gwmbp", kind: "laptop" },
+            { id: LOCAL_ENV, name: "build-server", kind: "server" },
+            { id: laptopEnv, name: "laptop-one", kind: "laptop" },
+            { id: REMOTE_ENV, name: "desktop-studio", kind: "desktop" },
           ]}
           allThreads={[t1]}
           onToggle={vi.fn()}
@@ -170,18 +190,74 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     const button = screen.container.querySelector<HTMLElement>("[data-sidebar-row]")!;
     const name = screen.getByText("mac-app", { exact: true }).element();
     expect(button.getBoundingClientRect().height).toBeLessThanOrEqual(36);
-    expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
-    const remoteHost = button.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwmbp"]')!;
+    expect(button.querySelector('[role="img"][aria-label="build-server"]')).toBeNull();
+    const remoteLaptop = button.querySelector<HTMLElement>(
+      '[role="img"][aria-label="laptop-one"]',
+    )!;
+    expect(remoteLaptop).not.toBeNull();
+    const remoteHost = button.querySelector<HTMLElement>(
+      '[role="img"][aria-label="desktop-studio"]',
+    )!;
     expect(remoteHost).not.toBeNull();
     expect(Math.abs(centerY(remoteHost) - centerY(button))).toBeLessThanOrEqual(4);
     // Host icon sits inline right before the project name, not among counts/time on the right.
     expect(remoteHost.getBoundingClientRect().right).toBeLessThanOrEqual(
       name.getBoundingClientRect().left + 1,
     );
-    expect(button.textContent?.trim()).toBe("mac-app");
+    expect(screen.getByTestId("sidebar-project-folder-count").element().textContent).toContain("1");
+
+    // When the client runs locally against a laptop, omit that local laptop and show all remote hosts including servers.
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(laptopEnv);
+    await screen.rerender(
+      <ul className="w-72">
+        <SidebarProjectFolderHeader
+          group={group}
+          collapsed={false}
+          hosts={[
+            { id: LOCAL_ENV, name: "build-server", kind: "server" },
+            { id: laptopEnv, name: "laptop-one", kind: "laptop" },
+            { id: remoteLaptopEnv, name: "laptop-two", kind: "laptop" },
+            { id: REMOTE_ENV, name: "desktop-studio", kind: "desktop" },
+          ]}
+          allThreads={[t1]}
+          onToggle={vi.fn()}
+          onNewThread={vi.fn()}
+          onContextMenu={vi.fn()}
+        />
+      </ul>,
+    );
+    expect(button.querySelector('[role="img"][aria-label="build-server"]')).not.toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="laptop-one"]')).toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="laptop-two"]')).not.toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="desktop-studio"]')).not.toBeNull();
+
+    // When the client runs locally against a desktop, omit that local desktop and show all remote hosts.
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(REMOTE_ENV);
+    await screen.rerender(
+      <ul className="w-72">
+        <SidebarProjectFolderHeader
+          group={group}
+          collapsed={false}
+          hosts={[
+            { id: LOCAL_ENV, name: "build-server", kind: "server" },
+            { id: laptopEnv, name: "laptop-one", kind: "laptop" },
+            { id: remoteLaptopEnv, name: "laptop-two", kind: "laptop" },
+            { id: REMOTE_ENV, name: "desktop-studio", kind: "desktop" },
+          ]}
+          allThreads={[t1]}
+          onToggle={vi.fn()}
+          onNewThread={vi.fn()}
+          onContextMenu={vi.fn()}
+        />
+      </ul>,
+    );
+    expect(button.querySelector('[role="img"][aria-label="build-server"]')).not.toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="laptop-one"]')).not.toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="laptop-two"]')).not.toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="desktop-studio"]')).toBeNull();
   });
 
-  it("omits the server glyph even when a different host is the default", async () => {
+  it("shows a remote default host icon while hiding the local host", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -200,8 +276,8 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
     stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
     vi.mocked(useEnvironmentIdentities).mockReturnValue([
-      { environmentId: LOCAL_ENV, label: "uit-gwserver" },
-      { environmentId: REMOTE_ENV, label: "uit-gwmbp" },
+      { environmentId: LOCAL_ENV, label: "build-server" },
+      { environmentId: REMOTE_ENV, label: "laptop-one" },
     ]);
     stack.defer(() => vi.mocked(useEnvironmentIdentities).mockRestore());
 
@@ -224,8 +300,8 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
           group={group}
           collapsed={false}
           hosts={[
-            { id: LOCAL_ENV, name: "uit-gwserver", kind: "server" },
-            { id: REMOTE_ENV, name: "uit-gwmbp", kind: "laptop" },
+            { id: LOCAL_ENV, name: "build-server", kind: "server" },
+            { id: REMOTE_ENV, name: "laptop-one", kind: "laptop" },
           ]}
           allThreads={[t1]}
           onToggle={vi.fn()}
@@ -236,16 +312,19 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     );
 
     const button = screen.container.querySelector<HTMLElement>("[data-sidebar-row]")!;
-    expect(button.querySelector('[role="img"][aria-label="uit-gwmbp"]')).toBeNull();
-    expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="laptop-one"]')).not.toBeNull();
+    expect(button.querySelector('[role="img"][aria-label="build-server"]')).toBeNull();
   });
 
-  it("keeps General folder icon and hides default host while showing non-default collapsed hosts before General", async () => {
+  it("hides the local host while showing non-local collapsed hosts before General", async () => {
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
     document.head.append(style);
     stack.defer(() => style.remove());
+
+    const previousSettings = getClientSettings();
+    stack.defer(() => __setClientSettingsForTests(previousSettings));
 
     vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
     stack.defer(() => vi.mocked(useNowMinute).mockRestore());
@@ -271,8 +350,8 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
           group={general}
           collapsed
           hosts={[
-            { id: LOCAL_ENV, name: "uit-gwserver", kind: "server" },
-            { id: REMOTE_ENV, name: "uit-gwmbp", kind: "laptop" },
+            { id: LOCAL_ENV, name: "build-server", kind: "server" },
+            { id: REMOTE_ENV, name: "laptop-one", kind: "laptop" },
           ]}
           allThreads={[t1]}
           onToggle={vi.fn()}
@@ -287,16 +366,48 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     expect(button.querySelector(".lucide-folder")).toBeNull();
     expect(button.textContent).toContain("General");
     expect(button.textContent).not.toContain("12m");
-    expect(button.textContent).not.toContain("1");
-    expect(button.querySelector('[role="img"][aria-label="uit-gwserver"]')).toBeNull();
-    const remoteHost = button.querySelector<HTMLElement>('[role="img"][aria-label="uit-gwmbp"]')!;
+    expect(screen.getByTestId("sidebar-project-folder-count").element().textContent).toContain("1");
+    expect(button.querySelector('[role="img"][aria-label="build-server"]')).toBeNull();
+    const remoteHost = button.querySelector<HTMLElement>('[role="img"][aria-label="laptop-one"]')!;
     expect(remoteHost).not.toBeNull();
     expect(remoteHost.getBoundingClientRect().right).toBeLessThanOrEqual(
       generalName.getBoundingClientRect().left + 1,
     );
+
+    // When a laptop is local and default, collapsing General hides the local laptop and shows the remote server.
+    __setClientSettingsForTests({
+      ...DEFAULT_CLIENT_SETTINGS,
+      defaultEnvironmentId: REMOTE_ENV,
+    });
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(REMOTE_ENV);
+    await screen.rerender(
+      <ul className="w-72">
+        <SidebarProjectFolderHeader
+          group={general}
+          collapsed
+          hosts={[
+            { id: LOCAL_ENV, name: "build-server", kind: "server" },
+            { id: REMOTE_ENV, name: "laptop-one", kind: "laptop" },
+          ]}
+          allThreads={[t1]}
+          onToggle={vi.fn()}
+          onNewThread={vi.fn()}
+          onContextMenu={vi.fn()}
+        />
+      </ul>,
+    );
+    expect(button.querySelector('[role="img"][aria-label="laptop-one"]')).toBeNull();
+    const remoteServer = button.querySelector<HTMLElement>(
+      '[role="img"][aria-label="build-server"]',
+    )!;
+    expect(remoteServer).not.toBeNull();
+    expect(remoteServer.getBoundingClientRect().right).toBeLessThanOrEqual(
+      generalName.getBoundingClientRect().left + 1,
+    );
   });
 
-  it("omits the blank leading slot and leaves no trailing gap after the last thread", async () => {
+  it("omits the blank leading slot and separates subsequent groups with top margin", async () => {
+    await using _desktop = await useViewport(1280, 800);
     using stack = new DisposableStack();
     const style = document.createElement("style");
     style.textContent = appCss;
@@ -319,15 +430,15 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
       environmentId: LOCAL_ENV,
       projectKey: `${LOCAL_ENV}:project-bitlocker`,
       id: ProjectId.make("project-bitlocker"),
-      title: "UIT-Ninja-Bitlocker",
-      displayName: "UIT-Ninja-Bitlocker",
+      title: "Disk-Encryption-Tool",
+      displayName: "Disk-Encryption-Tool",
     });
     const nextProject = makeGroup({
       environmentId: LOCAL_ENV,
       projectKey: `${LOCAL_ENV}:project-next`,
       id: ProjectId.make("project-next"),
-      title: "Halo Dispatch",
-      displayName: "Halo Dispatch",
+      title: "Ticket Dispatch",
+      displayName: "Ticket Dispatch",
     });
     const bitlockerThread = makeThreadFixture({
       environmentId: LOCAL_ENV,
@@ -351,7 +462,7 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
         <SidebarProjectFolderHeader
           group={bitlocker}
           collapsed={false}
-          hosts={[{ id: LOCAL_ENV, name: "uit-gwserver", kind: "server" }]}
+          hosts={[{ id: LOCAL_ENV, name: "build-server", kind: "server" }]}
           allThreads={[bitlockerThread]}
           onToggle={vi.fn()}
           onNewThread={vi.fn()}
@@ -366,7 +477,7 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
         <SidebarProjectFolderHeader
           group={nextProject}
           collapsed={false}
-          hosts={[{ id: LOCAL_ENV, name: "uit-gwserver", kind: "server" }]}
+          hosts={[{ id: LOCAL_ENV, name: "build-server", kind: "server" }]}
           allThreads={[bitlockerThread]}
           onToggle={vi.fn()}
           onNewThread={vi.fn()}
@@ -381,13 +492,16 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
     expect(folders).toHaveLength(3);
 
     const generalLabel = screen.getByText("General", { exact: true }).element();
-    const bitlockerLabel = screen.getByText("UIT-Ninja-Bitlocker", { exact: true }).element();
+    const bitlockerLabel = screen.getByText("Disk-Encryption-Tool", { exact: true }).element();
     const bitlockerButton = folders[1]!.querySelector<HTMLElement>("[data-sidebar-row]")!;
     const lastThreadLi = screen.getByTestId("folder-last-thread").element();
     const nextFolderLi = folders[2]!;
 
     expect(bitlockerButton.querySelector(".lucide-folder")).toBeNull();
     expect(folders[0]!.querySelector("svg.lucide-folder")).toBeNull();
+    expect(
+      folders[0]!.querySelector('[data-testid="sidebar-project-folder-count"]')?.textContent,
+    ).toBe("·\u00a00");
     expect(generalLabel.getBoundingClientRect().left).toBe(
       bitlockerLabel.getBoundingClientRect().left,
     );
@@ -395,10 +509,99 @@ describe("SidebarProjectFolderHeader single-line layout", () => {
       lastThreadLi.getBoundingClientRect().left,
     );
 
-    // No extra vertical trailing gap between the last thread and the next group beyond list gap-px.
+    // Subsequent section labels carry top separation above the hairline header.
     const trailingGap =
       nextFolderLi.getBoundingClientRect().top - lastThreadLi.getBoundingClientRect().bottom;
-    expect(trailingGap).toBeLessThanOrEqual(2);
-    expect(trailingGap).toBeGreaterThanOrEqual(0);
+    expect(trailingGap).toBeGreaterThanOrEqual(8);
+    expect(trailingGap).toBeLessThanOrEqual(14);
+  });
+
+  it("re-measures aggregate rings when the folder thread count widens from 9 to 10", async () => {
+    await using _desktop = await useViewport(1280, 800);
+    using stack = new DisposableStack();
+    const style = document.createElement("style");
+    style.textContent = appCss;
+    document.head.append(style);
+    stack.defer(() => style.remove());
+
+    vi.mocked(useNowMinute).mockReturnValue(NOW_MINUTE);
+    stack.defer(() => vi.mocked(useNowMinute).mockRestore());
+    vi.mocked(usePrimaryEnvironmentId).mockReturnValue(LOCAL_ENV);
+    stack.defer(() => vi.mocked(usePrimaryEnvironmentId).mockRestore());
+
+    const group = makeGroup({
+      title: "Release Automation",
+      displayName: "Release Automation",
+    });
+    const makeWorkingThread = (index: number) =>
+      makeThreadFixture({
+        environmentId: LOCAL_ENV,
+        projectId: group.id,
+        id: ThreadId.make(`working-${index}`),
+        title: `Working ${index}`,
+        runtime: {
+          status: "running",
+          activeRunId: null,
+          providerInstanceId: ProviderInstanceId.make("codex"),
+          providerName: "Codex",
+          lastError: null,
+          updatedAt: "2026-11-30T19:00:00.000Z",
+        },
+        updatedAt: "2026-11-30T19:00:00.000Z",
+      });
+    const makeIdleThread = (index: number) =>
+      makeThreadFixture({
+        environmentId: LOCAL_ENV,
+        projectId: group.id,
+        id: ThreadId.make(`idle-${index}`),
+        title: `Idle ${index}`,
+        updatedAt: "2026-11-30T18:00:00.000Z",
+      });
+
+    const nineThreads = [
+      makeWorkingThread(1),
+      makeWorkingThread(2),
+      makeWorkingThread(3),
+      ...Array.from({ length: 6 }, (_, index) => makeIdleThread(index + 1)),
+    ];
+    const tenThreads = [...nineThreads, makeIdleThread(7)];
+
+    const renderHeader = (widthPx: number, allThreads: typeof nineThreads) => (
+      <ul style={{ width: `${widthPx}px` }}>
+        <SidebarProjectFolderHeader
+          group={group}
+          collapsed
+          hosts={[{ id: LOCAL_ENV, name: "build-server", kind: "server" }]}
+          allThreads={allThreads}
+          onToggle={vi.fn()}
+          onNewThread={vi.fn()}
+          onContextMenu={vi.fn()}
+        />
+      </ul>
+    );
+
+    const initialWidthPx = 360;
+    let tightWidthPx: number;
+    {
+      await using probe = await render(renderHeader(initialWidthPx, nineThreads));
+      const rule = probe.getByTestId("sidebar-project-folder-rule").element();
+      const sparePx = Math.floor(rule.getBoundingClientRect().width);
+      // Leave just enough slack (5px) for all 3 working rings and the untruncated title at count 9,
+      // so widening the count from 9 to 10 requires rings to re-measure and shrink.
+      tightWidthPx = initialWidthPx - sparePx + 5;
+    }
+
+    await using screen = await render(renderHeader(tightWidthPx, nineThreads));
+    const title = screen.getByText("Release Automation", { exact: true }).element();
+    const rings = screen.getByTestId("sidebar-project-folder-summary").element();
+    expect(rings.querySelectorAll('[data-aggregate-kind="working"] svg')).toHaveLength(3);
+    expect(title.scrollWidth).toBeLessThanOrEqual(title.clientWidth);
+
+    await screen.rerender(renderHeader(tightWidthPx, tenThreads));
+    expect(screen.getByTestId("sidebar-project-folder-count").element().textContent).toBe(
+      "·\u00a010",
+    );
+    expect(rings.querySelectorAll('[data-aggregate-kind="working"] svg')).toHaveLength(1);
+    expect(title.scrollWidth).toBeLessThanOrEqual(title.clientWidth);
   });
 });

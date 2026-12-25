@@ -21,12 +21,12 @@ import { recordedMigrations } from "./databaseMigrationHead.ts";
 import { g3MigrationEntries } from "./G3Migrations.ts";
 
 import {
-  hasPendingMigrations,
+  BUILD_MIGRATION_HEAD,
+  checkMigrations,
   makeMigrations,
   migrationEntries,
   migrationManifest,
   runMigrations,
-  skippedV2Migrations,
 } from "./Migrations.ts";
 
 const v2Migrations = migrationManifest.filter(([id]) => id >= 55);
@@ -34,7 +34,7 @@ const g3Migrations = g3MigrationEntries.map(([id, name]) => [id, name] as const)
 const preV0114Entries = migrationEntries.filter(([id]) => id <= 120);
 const preV0114G3 = makeMigrations(preV0114Entries);
 const upstreamAfter120 = migrationManifest.filter(([id]) => id > 120);
-const newerMigrationId = Math.max(...migrationManifest.map(([id]) => id)) + 1;
+const newerMigrationId = BUILD_MIGRATION_HEAD + 1;
 
 const applyLegacyG3 = Migrator.make({})({
   loader: Migrator.fromRecord({
@@ -51,7 +51,10 @@ const runPreLedgerG3Build = Effect.gen(function* () {
   const rows = yield* sql<{ readonly id: number; readonly name: string }>`
     SELECT migration_id AS id, name FROM effect_sql_migrations
   `;
-  const skipped = skippedV2Migrations(rows, 120);
+  const recordedNames = new Map(rows.map(({ id, name }) => [id, name]));
+  const skipped = v2Migrations.flatMap(([id, name]) =>
+    id > 120 || recordedNames.get(id) === name ? [] : [`${id}_${name}`],
+  );
   const legacyReceipt = rows.find(({ id }) => id === 121);
   if (rows.some(({ id }) => id >= 121) && legacyReceipt?.name !== "ProjectLeadThread") {
     skipped.push(`121_ProjectLeadThread (recorded: ${legacyReceipt?.name ?? "nothing"})`);
@@ -122,7 +125,7 @@ describe("runMigrations", () => {
           migrationManifest.filter(([id]) => id <= 120).map(([id, name]) => ({ id, name })),
         );
 
-        assert.isTrue(yield* hasPendingMigrations());
+        assert.isTrue((yield* checkMigrations()).pending);
         assert.deepStrictEqual(yield* runMigrations(), [
           ...upstreamAfter120,
           ...g3Migrations.slice(1),
@@ -137,11 +140,14 @@ describe("runMigrations", () => {
         );
         yield* sql`SELECT error_code FROM agent_feedback`;
         yield* sql`SELECT idempotency_key FROM workflow_opened_run_receipts`;
+        const recorded = recordedMigrations(filename);
+        assert.isArray(recorded);
         assert.deepStrictEqual(
-          recordedMigrations(filename)?.slice(120),
+          (recorded as ReadonlyArray<{ readonly id: number; readonly name: string }>).slice(120),
           upstreamAfter120.map(([id, name]) => ({ id, name })),
         );
-        assert.isFalse(yield* hasPendingMigrations());
+        assert.deepStrictEqual(yield* sql`SELECT message_id FROM g3_thread_send_receipts`, []);
+        assert.isFalse((yield* checkMigrations()).pending);
 
         const rebasedHistory = yield* history;
         yield* sql`PRAGMA query_only = ON`;
@@ -170,7 +176,7 @@ describe("runMigrations", () => {
         ...migrationManifest.filter(([id]) => id > 121),
         ...g3Migrations.slice(1),
       ]);
-      assert.isFalse(yield* hasPendingMigrations());
+      assert.isFalse((yield* checkMigrations()).pending);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
@@ -184,7 +190,10 @@ describe("runMigrations", () => {
         [
           121,
           "AgentFeedbackErrorCode",
-          Effect.asVoid(Effect.flatMap(SqlClient.SqlClient, (sql) => sql`SELECT * FROM missing`)),
+          () =>
+            Promise.resolve({
+              default: Effect.flatMap(SqlClient.SqlClient, (sql) => sql`SELECT * FROM missing`),
+            }),
         ],
       ]);
 
@@ -216,6 +225,15 @@ describe("runMigrations", () => {
         [4, "MessageAttachmentReferences"],
         [5, "ScheduledTaskModelRoute"],
         [6, "UnsettledSubagentParentIndex"],
+        [7, "NativeRequestReservations"],
+        [8, "SwitchFence"],
+        [9, "DeskCardFoundation"],
+        [10, "McpLogicalRequests"],
+        [11, "SwitchFenceSelectionSequence"],
+        [12, "ScheduledTaskLastSucceededAt"],
+        [13, "ThreadSendReceipts"],
+        [14, "ThreadSendAttempts"],
+        [15, "ScheduledTaskConsumeClaim"],
       ]);
 
       assert.deepStrictEqual(
@@ -227,7 +245,7 @@ describe("runMigrations", () => {
       assert.deepStrictEqual(yield* sql`SELECT * FROM g3_sql_migrations WHERE migration_id = 1`, [
         { migration_id: 1, name: "ProjectLeadThread", created_at: "2026-01-01" },
       ]);
-      assert.isFalse(yield* preV0114G3.hasPendingMigrations());
+      assert.isFalse((yield* preV0114G3.checkMigrations()).pending);
       assert.deepStrictEqual(yield* preV0114G3.runMigrations(), []);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
@@ -275,7 +293,7 @@ describe("runMigrations", () => {
         VALUES ('workflow', 'receipt')
       `;
 
-      assert.isTrue(yield* hasPendingMigrations());
+      assert.isTrue((yield* checkMigrations()).pending);
       assert.deepStrictEqual(yield* runMigrations(), [
         ...migrationManifest.filter(([id]) => id > 130),
         ...g3Migrations,
@@ -287,7 +305,7 @@ describe("runMigrations", () => {
       ]);
       yield* sql`SELECT lead_thread_id, schedule_holder_thread_id FROM projection_projects`;
       yield* sql`PRAGMA query_only = ON`;
-      assert.isFalse(yield* hasPendingMigrations());
+      assert.isFalse((yield* checkMigrations()).pending);
       assert.deepStrictEqual(yield* runMigrations(), []);
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
@@ -341,12 +359,13 @@ describe("runMigrations", () => {
         [...v2Migrations, ...g3Migrations],
       );
       assert.deepStrictEqual(
-        steps,
+        steps.map((step) => step && { current: step.current, total: step.total }),
         [...v2Migrations, ...g3Migrations].map((_, index) => ({
           current: index + 1,
           total: v2Migrations.length + g3Migrations.length,
         })),
       );
+      assert.isTrue(steps.some((step) => step?.long));
       assert.deepStrictEqual(loggedSteps, steps);
       assert.isNull(yield* Ref.get(current));
       assert.deepStrictEqual(
@@ -423,7 +442,7 @@ describe("runMigrations", () => {
       yield* runMigrations({ toMigrationInclusive: 55 });
       yield* sql`
         INSERT INTO effect_sql_migrations (migration_id, name)
-        VALUES (56, 'SiteLocalMigration'), (${newerMigrationId}, 'NewerV2Migration')
+        VALUES (56, 'SiteLocalMigration')
       `;
       const before = yield* history;
 
@@ -475,16 +494,75 @@ describe("runMigrations", () => {
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
-  it.effect("still starts after a newer build recorded a later V2 migration", () =>
+  it.effect("rejects unknown migrations but permits a lower partial target", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
       yield* runMigrations();
+      assert.deepStrictEqual(yield* runMigrations({ toMigrationInclusive: 55 }), []);
       yield* sql`
         INSERT INTO effect_sql_migrations (migration_id, name)
         VALUES (${newerMigrationId}, 'NewerV2Migration')
       `;
 
-      assert.deepStrictEqual(yield* runMigrations(), []);
+      const failure = yield* Effect.flip(runMigrations());
+      assert.equal(failure._tag, "MigrationError");
+      assert.include(failure.message, `${newerMigrationId}_NewerV2Migration`);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("seeks one webhook task's claimed deliveries in delivery order", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations();
+      const rows = yield* sql<{ readonly detail: string }>`
+        EXPLAIN QUERY PLAN
+        SELECT delivery_id, task_json, request_json, state FROM scheduled_task_webhook_pending
+        WHERE task_id = 'task' AND state IN ('dispatching', 'running', 'completed', 'failed')
+        ORDER BY due_at, rowid LIMIT 1
+      `;
+      const details = rows.map((row) => row.detail);
+      assert.isTrue(
+        details.some(
+          (detail) =>
+            detail.includes("idx_webhook_pending_task_due") && detail.includes("task_id=?"),
+        ),
+        details.join("\n"),
+      );
+      assert.isFalse(
+        details.some((detail) => detail.includes("TEMP B-TREE")),
+        details.join("\n"),
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
+  it.effect("seeks the provider thread that owns a native id, past malformed payloads", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* runMigrations({ toMigrationInclusive: 163 });
+      yield* sql`
+        INSERT INTO orchestration_v2_projection_provider_threads
+          (provider_thread_id, thread_id, provider, status, updated_at, payload_json, driver, provider_instance_id)
+        VALUES
+          ('owned', 'thread-a', 'codex', 'idle', '2026-01-01', '{"nativeThreadRef":{"nativeId":"n1"}}', 'codex', 'codex'),
+          ('broken', 'thread-b', 'codex', 'idle', '2026-01-01', 'not json', 'codex', 'codex')
+      `;
+      yield* runMigrations();
+      const rows = yield* sql<{ readonly detail: string }>`
+        EXPLAIN QUERY PLAN
+        SELECT 1 FROM orchestration_v2_projection_provider_threads
+        WHERE driver = 'codex'
+          AND provider_instance_id = 'codex'
+          AND thread_id IS NOT 'thread-c'
+          AND (
+            CASE
+              WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.nativeThreadRef.nativeId')
+            END
+          ) = 'n1'
+        LIMIT 1
+      `;
+      const details = rows.map((row) => row.detail).join("\n");
+      assert.include(details, "orchestration_v2_projection_provider_threads_native_id_idx");
+      assert.include(details, "<expr>=?");
     }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
   );
 
@@ -562,4 +640,232 @@ it.effect.each([
       manifest,
     );
   }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "I14: upgrades a database at G3 migration 7 and seeds blocked switch and Desk fences",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* makeMigrations(migrationEntries, g3MigrationEntries.slice(0, 7)).runMigrations();
+      const g3History = yield* sql<{ readonly migration_id: number }>`
+      SELECT migration_id FROM g3_sql_migrations ORDER BY migration_id
+    `;
+      assert.strictEqual(g3History.at(-1)?.migration_id, 7);
+      yield* sql`
+      INSERT INTO g3_native_request_reservations VALUES
+      ('env', 'res', 'inv', 'scope', 500, 'turn', 'native', 'request', 1, 'digest')
+    `;
+      assert.deepStrictEqual(yield* runMigrations(), [
+        [8, "SwitchFence"],
+        [9, "DeskCardFoundation"],
+        [10, "McpLogicalRequests"],
+        [11, "SwitchFenceSelectionSequence"],
+        [12, "ScheduledTaskLastSucceededAt"],
+        [13, "ThreadSendReceipts"],
+        [14, "ThreadSendAttempts"],
+        [15, "ScheduledTaskConsumeClaim"],
+      ]);
+      assert.deepEqual(
+        yield* sql`
+      SELECT id, desk_generation, active_thread_id, last_idempotency_key FROM g3_desk_generation_fence
+    `,
+        [{ id: 1, desk_generation: 0, active_thread_id: null, last_idempotency_key: null }],
+      );
+      assert.deepEqual(
+        yield* sql`
+      SELECT reservation_id, driver, creation_response_mode FROM g3_native_request_reservations
+    `,
+        [{ reservation_id: "res", driver: "codex", creation_response_mode: "message" }],
+      );
+      for (const [generation, previous] of [
+        [2, 0],
+        [2.5, 1.5],
+        [Number.MAX_SAFE_INTEGER + 1, Number.MAX_SAFE_INTEGER],
+      ] as const) {
+        const invalid = yield* sql`
+          UPDATE g3_desk_generation_fence SET desk_generation = ${generation}, environment_id = 'env',
+            project_id = 'project', active_thread_id = 'next', previous_thread_id = 'previous',
+            previous_generation = ${previous}, rotated_at = 'now', last_idempotency_key = 'key'
+          WHERE id = 1
+        `.pipe(Effect.result);
+        assert.strictEqual(invalid._tag, "Failure");
+      }
+      assert.deepEqual(yield* sql`SELECT * FROM g3_desk_orphan_keys`, []);
+      for (const disposition of [
+        "reconciled",
+        "pending_removed_project_maintenance",
+        "pending_ordinary_reconciliation",
+      ]) {
+        yield* sql`
+          INSERT INTO g3_desk_orphan_keys
+            (environment_id, reservation_id, project_id, item_id, disposition, recorded_at_ms, updated_at_ms)
+          VALUES ('env', ${disposition}, 'project', 'item', ${disposition}, 0, 0)
+        `;
+      }
+      const invalidDisposition = yield* sql`
+        UPDATE g3_desk_orphan_keys SET disposition = 'unverified'
+      `.pipe(Effect.result);
+      assert.strictEqual(invalidDisposition._tag, "Failure");
+      assert.lengthOf(yield* sql`SELECT * FROM g3_desk_orphan_keys`, 3);
+      assert.deepEqual(yield* sql`SELECT id, generation FROM orchestration_switch_fence`, [
+        { id: 1, generation: 0 },
+      ]);
+      assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_writer_acks`, []);
+      assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_receipts`, []);
+      assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_thread_sequences`, []);
+      assert.deepStrictEqual(yield* runMigrations(), []);
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect(
+  "G3 migration 11 registers contiguously after 10, backfills selection sequence, and keeps fence dark",
+  () =>
+    Effect.gen(function* () {
+      assert.deepStrictEqual(
+        g3MigrationEntries.map(([id]) => id),
+        g3MigrationEntries.map((_, index) => index + 1),
+      );
+
+      const sql = yield* SqlClient.SqlClient;
+      yield* makeMigrations(migrationEntries, g3MigrationEntries.slice(0, 9)).runMigrations();
+
+      const insertThread = (threadId: string) => sql`
+        INSERT INTO orchestration_v2_projection_threads (
+          thread_id, project_id, title, default_provider, runtime_mode, interaction_mode,
+          active_provider_thread_id, created_at, updated_at, archived_at, deleted_at, payload_json
+        ) VALUES (
+          ${threadId}, 'project', 'Thread', 'codex', 'full-access', 'default',
+          NULL, '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:00.000Z', NULL, NULL, '{}'
+        )
+      `;
+      const insertEvent = (
+        eventId: string,
+        threadId: string,
+        streamVersion: number,
+        eventType: string,
+        version: number,
+      ) => sql`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type, occurred_at,
+          command_id, causation_event_id, correlation_id, actor_kind, payload_json, metadata_json,
+          application_event_version
+        ) VALUES (
+          ${eventId}, 'thread', ${threadId}, ${streamVersion}, ${eventType},
+          '2026-12-16T00:00:00.000Z', NULL, NULL, NULL, 'server', '{}', '{}', ${version}
+        )
+      `;
+
+      yield* insertThread("thread-switched");
+      yield* insertThread("thread-created-only");
+      yield* insertThread("thread-no-events");
+
+      yield* insertEvent("e1", "thread-switched", 0, "thread.created", 2);
+      yield* insertEvent("e2", "thread-switched", 1, "thread.provider-switched", 2);
+      yield* insertEvent("e3", "thread-switched", 2, "thread.model-selection-updated", 2);
+      yield* insertEvent("e4", "thread-switched", 3, "message.updated", 2);
+      yield* insertEvent("e5", "thread-switched", 4, "thread.provider-switched", 1);
+      yield* insertEvent("e6", "thread-created-only", 0, "thread.created", 2);
+      yield* insertEvent("e7", "thread-created-only", 1, "run.created", 2);
+
+      const expectedSwitched = (yield* sql<{ readonly sequence: number }>`
+        SELECT sequence FROM orchestration_events WHERE event_id = 'e3'
+      `)[0]!.sequence;
+      const expectedCreated = (yield* sql<{ readonly sequence: number }>`
+        SELECT sequence FROM orchestration_events WHERE event_id = 'e6'
+      `)[0]!.sequence;
+
+      assert.deepStrictEqual(yield* runMigrations(), [
+        [10, "McpLogicalRequests"],
+        [11, "SwitchFenceSelectionSequence"],
+        [12, "ScheduledTaskLastSucceededAt"],
+        [13, "ThreadSendReceipts"],
+        [14, "ThreadSendAttempts"],
+        [15, "ScheduledTaskConsumeClaim"],
+      ]);
+      assert.deepEqual(yield* sql`SELECT * FROM g3_mcp_logical_requests`, []);
+      assert.deepEqual(
+        yield* sql`
+          SELECT thread_id, selection_sequence
+          FROM orchestration_switch_thread_sequences
+          ORDER BY thread_id
+        `,
+        [
+          { thread_id: "thread-created-only", selection_sequence: expectedCreated },
+          { thread_id: "thread-no-events", selection_sequence: 0 },
+          { thread_id: "thread-switched", selection_sequence: expectedSwitched },
+        ],
+      );
+      const invalidNegative = yield* sql`
+        INSERT INTO orchestration_switch_thread_sequences (thread_id, selection_sequence)
+        VALUES ('bad', -1)
+      `.pipe(Effect.result);
+      assert.strictEqual(invalidNegative._tag, "Failure");
+      assert.deepEqual(yield* sql`SELECT id, generation FROM orchestration_switch_fence`, [
+        { id: 1, generation: 0 },
+      ]);
+      assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_writer_acks`, []);
+      assert.isFalse((yield* checkMigrations()).pending);
+      assert.deepStrictEqual(yield* runMigrations(), []);
+
+      // Trigger maintains selection_sequence for raw v2 selection inserts (including pre-11 writers)
+      // while ignoring non-selection and v1 events.
+      yield* insertEvent("e8", "thread-switched", 5, "thread.provider-switched", 2);
+      const afterTriggerSwitch = (yield* sql<{ readonly sequence: number }>`
+        SELECT sequence FROM orchestration_events WHERE event_id = 'e8'
+      `)[0]!.sequence;
+      yield* insertEvent("e9", "thread-switched", 6, "message.updated", 2);
+      yield* insertEvent("e10", "thread-switched", 7, "thread.provider-switched", 1);
+      assert.deepEqual(
+        yield* sql`
+          SELECT selection_sequence
+          FROM orchestration_switch_thread_sequences
+          WHERE thread_id = 'thread-switched'
+        `,
+        [{ selection_sequence: afterTriggerSwitch }],
+      );
+    }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("upgrades G3 slot 10 and leaves historical scheduled successes unknown", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* makeMigrations(migrationEntries, g3MigrationEntries.slice(0, 10)).runMigrations();
+    assert.deepEqual(yield* sql`SELECT * FROM g3_mcp_logical_requests`, []);
+    yield* sql`
+      INSERT INTO scheduled_tasks (
+        task_id, title, prompt, enabled, schedule_json, project_id, workspace_strategy_json,
+        model_selection_json, runtime_mode, interaction_mode, created_by, creation_source,
+        created_at, updated_at, last_run_at, last_run_status, run_count
+      ) VALUES (
+        'legacy-task', 'Task', 'Prompt', 1, '{}', 'project', '{}',
+        '{}', 'full-access', 'default', 'user', 'web',
+        '2026-12-16T00:00:00.000Z', '2026-12-16T00:00:00.000Z',
+        '2026-12-16T00:00:00.000Z', 'succeeded', 1
+      )
+    `;
+    assert.deepStrictEqual(yield* runMigrations(), [
+      [11, "SwitchFenceSelectionSequence"],
+      [12, "ScheduledTaskLastSucceededAt"],
+      [13, "ThreadSendReceipts"],
+      [14, "ThreadSendAttempts"],
+      [15, "ScheduledTaskConsumeClaim"],
+    ]);
+    assert.deepEqual(
+      yield* sql`SELECT last_succeeded_at, consumed_run_at, consume_claim_json FROM scheduled_tasks`,
+      [{ last_succeeded_at: null, consumed_run_at: null, consume_claim_json: null }],
+    );
+    assert.deepEqual(yield* sql`SELECT * FROM orchestration_switch_thread_sequences`, []);
+    assert.isFalse((yield* checkMigrations()).pending);
+    assert.deepStrictEqual(yield* runMigrations(), []);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+);
+
+it.effect("the pre-attempt G3 manifest starts against a database with send attempts", () =>
+  Effect.gen(function* () {
+    yield* runMigrations();
+    const previous = makeMigrations(migrationEntries, g3MigrationEntries.slice(0, 13));
+    assert.isFalse((yield* previous.checkMigrations()).pending);
+    assert.deepStrictEqual(yield* previous.runMigrations(), []);
+  }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
 );

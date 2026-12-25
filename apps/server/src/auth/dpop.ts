@@ -60,9 +60,13 @@ export const checkRequestDpopProof = Effect.fn("dpop.checkRequestDpopProof")(fun
   readonly proof?: string;
   readonly expectedThumbprint?: string;
   readonly expectedAccessToken?: string;
+  /** Honor `X-Forwarded-Host` ONLY when the caller verified a kernel-authenticated Unix proxy. */
+  readonly trustForwardedHost?: boolean;
 }) {
   const proof = input.proof ?? input.request.headers.dpop;
-  const url = requestUrl(input.request);
+  const url = requestUrl(input.request, {
+    trustForwardedHost: input.trustForwardedHost === true,
+  });
   if (Option.isNone(url)) {
     return yield* new ServerAuthInvalidCredentialError({
       diagnostic: "Invalid DPoP request URL.",

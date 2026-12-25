@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
+import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { DEFAULT_READ_ALOUD_SETTINGS } from "./readAloud.ts";
@@ -9,7 +10,6 @@ import {
   ProviderInstanceId,
 } from "./providerInstance.ts";
 import {
-  ClientSettingsPatch,
   ClientSettingsSchema,
   ClaudeSettings,
   DEFAULT_SERVER_SETTINGS,
@@ -18,13 +18,15 @@ import {
   resolveIdleCompaction,
   resolveProjectProviderInstanceEnabled,
   resolveProviderInstanceEnabled,
+  resolveReportedProviderEnabled,
   ServerSettings,
   ServerSettingsPatch,
+  StorageCleanupReport,
+  StorageCleanupReportEntry,
   withIdleCompaction,
 } from "./settings.ts";
 
 const decodeClientSettings = Schema.decodeUnknownSync(ClientSettingsSchema);
-const decodeClientSettingsPatch = Schema.decodeUnknownSync(ClientSettingsPatch);
 const encodeClientSettings = Schema.encodeSync(ClientSettingsSchema);
 const decodeServerSettings = Schema.decodeUnknownSync(ServerSettings);
 const encodeProviderInstanceEnvironment = Schema.encodeSync(ProviderInstanceEnvironment);
@@ -38,6 +40,20 @@ const decodeStringOnlyEnvironment = Schema.decodeUnknownSync(
 const decodeServerSettingsPatch = Schema.decodeUnknownSync(ServerSettingsPatch);
 const encodeServerSettings = Schema.encodeSync(ServerSettings);
 const encodeServerSettingsPatch = Schema.encodeSync(ServerSettingsPatch);
+const encodeStorageCleanupReport = Schema.encodeSync(StorageCleanupReport);
+const decodeStorageCleanupReport = Schema.decodeSync(StorageCleanupReport);
+// The cleanup report shape clients released before bounded sweeps decode.
+const decodeLegacyStorageCleanupReport = Schema.decodeSync(
+  Schema.Struct({
+    trigger: Schema.Literals(["automatic", "manual"]),
+    startedAt: Schema.String,
+    finishedAt: Schema.String,
+    entries: Schema.Array(StorageCleanupReportEntry),
+    counts: Schema.Struct({ removed: Schema.Number, kept: Schema.Number, failed: Schema.Number }),
+    omittedCount: Schema.Number,
+    bytesFreed: Schema.Number.pipe(Schema.withDecodingDefault(Effect.succeed(0))),
+  }),
+);
 const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
 
 describe("storage cleanup settings", () => {
@@ -76,6 +92,43 @@ describe("storage cleanup settings", () => {
     expect(() =>
       decodeServerSettingsPatch({ storageCleanup: { worktreeKeepWhen: "unknown" } }),
     ).toThrow();
+  });
+
+  it("decodes a storage cleanup report with deferred counts on older client schemas", () => {
+    const encoded = encodeStorageCleanupReport({
+      trigger: "manual",
+      startedAt: "2026-06-10T12:00:00.000Z",
+      finishedAt: "2026-06-10T12:00:01.000Z",
+      entries: [
+        {
+          kind: "worktree",
+          outcome: "kept",
+          reason:
+            "Deferred 3 worktree candidates to the next sweep (sweep candidate limit reached)",
+          path: null,
+          projectPath: null,
+          threadId: null,
+          threadTitle: null,
+          bytes: null,
+          files: null,
+        },
+      ],
+      counts: { removed: 2, kept: 1, failed: 0 },
+      omittedCount: 0,
+      bytesFreed: 4096,
+      deferred: {
+        count: 3,
+        reasons: [{ reason: "candidate-cap", count: 3 }],
+      },
+    });
+    const decodedNew = decodeStorageCleanupReport(encoded);
+    expect(decodedNew.deferred).toEqual({
+      count: 3,
+      reasons: [{ reason: "candidate-cap", count: 3 }],
+    });
+    const decodedLegacy = decodeLegacyStorageCleanupReport(encoded);
+    expect(decodedLegacy.counts).toEqual({ removed: 2, kept: 1, failed: 0 });
+    expect(decodedLegacy.entries[0]?.reason).toContain("Deferred 3");
   });
 });
 
@@ -275,6 +328,67 @@ describe("ServerSettings project overrides across versions", () => {
   });
 });
 
+describe("resolveReportedProviderEnabled", () => {
+  const instanceId = ProviderInstanceId.make("grok");
+  const projectId = ProjectId.make("project-a");
+  const grok = { driver: ProviderDriverKind.make("grok"), enabled: true };
+  const settings: ServerSettings = {
+    ...DEFAULT_SERVER_SETTINGS,
+    providerInstances: { [instanceId]: grok },
+  };
+  // Older servers omit `availability`.
+  const live = {
+    instanceId,
+    driver: "grok",
+    enabled: true,
+    installed: true,
+    auth: { status: "authenticated" },
+  };
+
+  it("keeps a legacy Grok an older server still runs selectable", () => {
+    expect(resolveReportedProviderEnabled(settings, null, live)).toBe(true);
+    expect(
+      resolveReportedProviderEnabled(settings, null, { ...live, auth: { status: "unknown" } }),
+    ).toBe(true);
+    expect(
+      resolveReportedProviderEnabled(settings, null, {
+        ...live,
+        auth: { status: "unauthenticated" },
+      }),
+    ).toBe(false);
+    expect(
+      resolveReportedProviderEnabled(settings, null, {
+        ...live,
+        installed: false,
+        availability: "unavailable",
+      }),
+    ).toBe(false);
+  });
+
+  it("still honors every off switch for a live legacy Grok", () => {
+    const off = (instance: ServerSettings["providerInstances"][ProviderInstanceId]) =>
+      resolveReportedProviderEnabled(
+        { ...settings, providerInstances: { [instanceId]: instance } },
+        null,
+        live,
+      );
+    expect(off({ ...grok, enabled: false })).toBe(false);
+    expect(off({ driver: grok.driver, config: { enabled: false } })).toBe(false);
+    expect(
+      resolveReportedProviderEnabled(
+        {
+          ...settings,
+          projectSettingsOverrides: {
+            [projectId]: { providerInstances: { [instanceId]: { enabled: false } } },
+          },
+        },
+        projectId,
+        live,
+      ),
+    ).toBe(false);
+  });
+});
+
 describe("resolveProjectProviderInstanceEnabled", () => {
   const projectId = "project-a" as ProjectId;
   const instanceId = ProviderInstanceId.make("codex_work");
@@ -340,21 +454,38 @@ describe("scheduledTaskModelRouteCommand", () => {
   });
 });
 
+describe("scheduledTaskStrictCoordinatorRouting", () => {
+  it("defaults off, decodes booleans in settings and patches, and requires providers:manage scope", () => {
+    expect(DEFAULT_SERVER_SETTINGS.scheduledTaskStrictCoordinatorRouting).toBe(false);
+    expect(decodeServerSettings({}).scheduledTaskStrictCoordinatorRouting).toBe(false);
+    expect(
+      decodeServerSettings({ scheduledTaskStrictCoordinatorRouting: true })
+        .scheduledTaskStrictCoordinatorRouting,
+    ).toBe(true);
+    expect(decodeServerSettingsPatch({ scheduledTaskStrictCoordinatorRouting: true })).toEqual({
+      scheduledTaskStrictCoordinatorRouting: true,
+    });
+    expect(decodeServerSettingsPatch({ scheduledTaskStrictCoordinatorRouting: false })).toEqual({
+      scheduledTaskStrictCoordinatorRouting: false,
+    });
+    expect(
+      requiredScopesForServerSettingsPatch({
+        scheduledTaskStrictCoordinatorRouting: true,
+      }),
+    ).toEqual(["providers:manage"]);
+  });
+});
+
 describe("ClientSettings defaultEnvironmentId", () => {
-  it("defaults to null and accepts an EnvironmentId or null in full settings and patches", () => {
+  it("defaults to null and accepts an EnvironmentId or null", () => {
     expect(decodeClientSettings({}).defaultEnvironmentId).toBeNull();
     expect(decodeClientSettings({ defaultEnvironmentId: "env-server" }).defaultEnvironmentId).toBe(
       "env-server",
     );
-    expect(decodeClientSettingsPatch({})).not.toHaveProperty("defaultEnvironmentId");
-    expect(decodeClientSettingsPatch({ defaultEnvironmentId: "env-server" })).toEqual({
-      defaultEnvironmentId: "env-server",
-    });
-    expect(decodeClientSettingsPatch({ defaultEnvironmentId: null })).toEqual({
-      defaultEnvironmentId: null,
-    });
+    expect(decodeClientSettings({ defaultEnvironmentId: null }).defaultEnvironmentId).toBeNull();
   });
 });
+
 it.each(["chatgpt", "openai"])(
   "disables retired %s read aloud without resetting other preferences",
   (provider) => {

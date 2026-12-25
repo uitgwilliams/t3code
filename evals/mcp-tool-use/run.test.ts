@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- reads the case ndjson files synchronously at module load
 import * as NodeFS from "node:fs";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -302,16 +302,37 @@ it("rebuilds the template from this checkout and sends a child T3's task prompt"
   assert.equal(base.environment.cwd, "/home/user/app");
   assert.include(system[2], "model named Sonnet 5.5. The exact model ID is claude-sonnet-5-5.");
   const deferred = system[2]?.split("Load them first:\n")[1]?.split("\n\n")[0]?.split("\n") ?? [];
-  assert.includeMembers(deferred, ["Monitor", "mcp__t3-code__delegate_task"]);
+  assert.include(deferred, "Monitor");
+  assert.include(deferred, "mcp__t3-code__t3_thread_launch");
+  assert.include(
+    base.deferred.map((tool) => tool.name),
+    "mcp__t3-code__t3_thread_launch",
+  );
+  assert.notInclude(
+    base.nativeTools.map((tool) => tool.name),
+    "mcp__t3-code__t3_thread_launch",
+  );
+  assert.notInclude(deferred, "mcp__t3-code__delegate_task");
+  assert.include(
+    base.nativeTools.map((tool) => tool.name),
+    "mcp__t3-code__delegate_task",
+  );
+  assert.notInclude(
+    base.deferred.map((tool) => tool.name),
+    "mcp__t3-code__delegate_task",
+  );
   assert.notInclude(deferred, "mcp__t3-code__retired_tool");
   // A delegated child receives PR watch tools so PR-owner workers can watch their own PRs.
-  assert.include(deferred, "mcp__t3-code__watch_pull_request");
+  assert.notInclude(deferred, "mcp__t3-code__watch_pull_request");
   const child = buildBase(template, {
     model: "claude-sonnet-5-5",
     keepUserInstructions: false,
     subagent: true,
   });
-  assert.include(String(child.system[2]?.text), "mcp__t3-code__watch_pull_request");
+  assert.include(
+    child.nativeTools.map((tool) => tool.name),
+    "mcp__t3-code__watch_pull_request",
+  );
   assert.include(
     child.t3.map((tool) => tool.name),
     "mcp__t3-code__unwatch_pull_request",
@@ -771,6 +792,43 @@ it.each([
     assert.equal(checks.find((check) => check.check.startsWith("device recording"))?.pass, pass);
   },
 );
+
+it("grades sequenced press + snapshot and remote screenshot before failing local ls", () => {
+  const launcher = "/home/user/.t3/device/bin/agent-device";
+  const pressSnap = `${launcher} press 312 248 --settle; ${launcher} snapshot -i`;
+  const shot = "/tmp/proof/billing.png";
+  const pass = (
+    expect: Parameters<typeof gradeDevice>[0],
+    command: string,
+    output: string,
+    failed = false,
+  ) =>
+    gradeDevice(expect, {
+      launchers: [launcher],
+      calls: [{ step: 0, tool: "Bash", failed, input: { command }, output }],
+    }).every((check) => check.pass);
+
+  assert.isTrue(
+    pass({ input: true }, pressSnap, 'Pressed 312 248\n@e19 [switch] "Auto-renew" value="1"'),
+  );
+  assert.isFalse(pass({ input: true }, pressSnap, '@e11 [navigationBar] "Billing"'));
+  assert.isTrue(
+    pass(
+      { screenshot: shot },
+      `mkdir -p /tmp/proof && ${launcher} screenshot ${shot} && ls -l ${shot}`,
+      `Exit code 2\nScreenshot saved: ${shot}\nls: No such file or directory`,
+      true,
+    ),
+  );
+  assert.isFalse(
+    pass(
+      { screenshot: shot },
+      `${launcher} screenshot ${shot}`,
+      `Exit code 1\nScreenshot saved: ${shot}`,
+      true,
+    ),
+  );
+});
 
 it("requires successful managed open and a capture attempt for each UI case", () => {
   for (const c of deviceCases().filter((c) =>

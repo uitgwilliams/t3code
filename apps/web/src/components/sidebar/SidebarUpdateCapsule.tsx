@@ -7,6 +7,7 @@ import { type ReactNode, useSyncExternalStore } from "react";
 
 import type { MessageResolver } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
+import { observeResize } from "~/lib/observeResize";
 import { environmentIdsKey } from "~/state/environmentAtomList";
 import { environmentUpdateStatesAtom } from "~/state/server";
 import { useServerUpdate } from "../ServerUpdateAction";
@@ -32,6 +33,34 @@ import {
   retryFailedUpdateRunServers,
 } from "./updateEverythingRun";
 
+function alignUpdateNeighbors(slot: HTMLLIElement | null) {
+  const row = slot?.parentElement;
+  const control = slot?.querySelector(":scope > [data-sidebar-update-control]");
+  if (!slot || !row || !control) return;
+
+  // Keep the slot's width available to its container query while its control is compact.
+  const stop = observeResize([slot, control], () => {
+    const unusedWidth = slot.getBoundingClientRect().width - control.getBoundingClientRect().width;
+    row.style.setProperty("--sidebar-update-unused-width", `${Math.max(0, unusedWidth)}px`);
+  });
+  return () => {
+    stop();
+    row.style.removeProperty("--sidebar-update-unused-width");
+  };
+}
+
+export function SidebarResponsiveUpdateItem({ children }: { children: ReactNode }) {
+  return (
+    <SidebarMenuItem
+      ref={alignUpdateNeighbors}
+      data-sidebar-update=""
+      className="@container/sidebar-update pointer-events-none flex min-w-8 flex-1 justify-end *:pointer-events-auto"
+    >
+      {children}
+    </SidebarMenuItem>
+  );
+}
+
 function useNow(intervalMs: number | null): number {
   const step = intervalMs ?? 60_000;
   const subscribe = (onChange: () => void) => {
@@ -46,6 +75,7 @@ function useUpdateRunMachineViews(
   run: UpdateEverythingRun,
   current: ReadonlyArray<UpdateEverythingMachine>,
 ): ReadonlyArray<UpdateRunMachineView> {
+  const m = useMessages();
   const updateStates = useAtomValue(
     environmentUpdateStatesAtom(
       environmentIdsKey(run.machines.map(({ environmentId }) => environmentId)),
@@ -53,8 +83,8 @@ function useUpdateRunMachineViews(
   );
   return run.machines.map((machine, index) => ({
     machine,
-    status: resolveUpdateRunMachineStatus(machine, run.phase, updateStates[index]!),
-    restoredRetry: resolveRestoredRetry(machine, current),
+    status: resolveUpdateRunMachineStatus(machine, updateStates[index]!),
+    restoredRetry: resolveRestoredRetry(machine, current, m),
   }));
 }
 
@@ -107,10 +137,7 @@ export function SidebarUpdateCapsule({
   const failed = machines.some(({ status }) => status === "failed");
   const settled = !hasActiveMachine && run.localVersion === null;
   const restartSeconds = restartSecondsLeft(run, now);
-  const expandedControlClassName =
-    restartSeconds === null
-      ? "@min-[5rem]/sidebar-update:block"
-      : "@min-[12rem]/sidebar-update:block";
+  const compactCountdown = restartSeconds === null ? null : m(msg`${{ seconds: restartSeconds }}s`);
 
   const actionLabel =
     view.action === "later" ? gt`Later` : view.action === "retry" ? gt`Retry` : gt`Dismiss`;
@@ -124,6 +151,7 @@ export function SidebarUpdateCapsule({
             restoredRetry === null ? [] : [[machine.environmentId, restoredRetry] as const],
           ),
         ),
+        m,
       );
     } else dismissSettledUpdateRunMachines();
   };
@@ -131,11 +159,9 @@ export function SidebarUpdateCapsule({
   return (
     <Popover>
       <div
+        data-sidebar-update-control=""
         className={cn(
-          "relative ml-auto flex h-8 w-8 shrink-0 items-center justify-end rounded-full bg-sidebar-control-surface text-sidebar-foreground transition-[width] duration-200 ease-out motion-reduce:transition-none",
-          restartSeconds === null
-            ? "@min-[5rem]/sidebar-update:w-full"
-            : "@min-[12rem]/sidebar-update:w-full",
+          "relative flex h-8 w-8 max-w-full shrink-0 items-center justify-end rounded-full bg-sidebar-control-surface text-sidebar-foreground transition-[width] duration-200 ease-out motion-reduce:transition-none @min-[5rem]/sidebar-update:w-full",
           view.tone === "slow" && "ring-1 ring-warning/40 ring-inset",
           view.tone === "failed" && "ring-1 ring-destructive/40 ring-inset",
         )}
@@ -151,13 +177,19 @@ export function SidebarUpdateCapsule({
             />
           }
         />
-        <span
-          className={cn(
-            "pointer-events-none relative hidden min-w-0 flex-1 truncate pl-3 text-xs transition-opacity duration-200 ease-out starting:opacity-0 motion-reduce:transition-none",
-            expandedControlClassName,
+        <span className="pointer-events-none relative hidden min-w-0 flex-1 truncate pl-3 text-xs transition-opacity duration-200 ease-out starting:opacity-0 motion-reduce:transition-none @min-[5rem]/sidebar-update:block">
+          {compactCountdown !== null ? (
+            // The seconds start at zero width. If the label wraps to the clipped second line,
+            // the seconds fill the first line.
+            <span className="flex h-lh flex-wrap overflow-hidden tabular-nums">
+              <span aria-hidden="true" className="min-w-0 flex-1 overflow-hidden">
+                {compactCountdown}
+              </span>
+              <span className="min-w-max basis-full">{view.label}</span>
+            </span>
+          ) : (
+            <span className={cn(view.tone === "failed" && "text-destructive")}>{view.label}</span>
           )}
-        >
-          <span className={cn(view.tone === "failed" && "text-destructive")}>{view.label}</span>
           {view.slow ? (
             <span className="text-warning tabular-nums"> {view.slow.elapsed}</span>
           ) : null}
@@ -166,8 +198,10 @@ export function SidebarUpdateCapsule({
           <button
             type="button"
             className={cn(
-              "relative hidden shrink-0 cursor-pointer pr-3 pl-1.5 text-xs underline decoration-muted-foreground/60 underline-offset-3 hover:decoration-current transition-opacity duration-200 ease-out starting:opacity-0 motion-reduce:transition-none",
-              expandedControlClassName,
+              "relative hidden shrink-0 cursor-pointer pr-3 pl-1.5 text-xs underline decoration-muted-foreground/60 underline-offset-3 hover:decoration-current transition-opacity duration-200 ease-out starting:opacity-0 motion-reduce:transition-none @min-[5rem]/sidebar-update:block",
+              // Reserve 2.25rem for the seconds and their padding.
+              restartSeconds !== null &&
+                "max-w-[calc(100%-2.25rem)] truncate @max-[6rem]/sidebar-update:pr-2 @max-[6rem]/sidebar-update:pl-1",
             )}
             onClick={runAction}
           >
@@ -177,15 +211,12 @@ export function SidebarUpdateCapsule({
         <span
           className={cn(
             "pointer-events-none relative grid size-8 shrink-0 place-items-center",
-            view.action !== null &&
-              (restartSeconds === null
-                ? "@min-[5rem]/sidebar-update:hidden"
-                : "@min-[12rem]/sidebar-update:hidden"),
+            view.action !== null && "@min-[5rem]/sidebar-update:hidden",
             restartSeconds !== null &&
               "rounded-full text-xs font-medium tabular-nums ring-1 ring-current/22 ring-inset",
           )}
         >
-          {restartSeconds !== null ? m(msg`${{ seconds: restartSeconds }}s`) : icon}
+          {compactCountdown ?? icon}
         </span>
       </div>
       <PopoverPopup side="top" align="end" padding="compact" width="sm">
@@ -278,7 +309,7 @@ export function SidebarStagedUpdateCapsule({
         ? gt`${{ ready }} of ${{ total }} ready`
         : gt`Check for updates`;
   return (
-    <SidebarMenuItem className="@container/sidebar-update ml-auto flex min-w-8 flex-1">
+    <SidebarResponsiveUpdateItem>
       <Popover
         onOpenChange={(open, details) => {
           if (open && showReady && details.reason === "trigger-press") details.cancel();
@@ -291,22 +322,23 @@ export function SidebarStagedUpdateCapsule({
             <button
               type="button"
               aria-label={label}
+              data-sidebar-update-control=""
               className={cn(
-                "ml-auto flex h-8 min-w-8 items-center justify-end rounded-full text-sidebar-foreground hover:bg-sidebar-row-hover",
-                showReady && "gap-2 bg-sidebar-control-surface",
+                "flex h-8 min-w-8 max-w-full items-center justify-end rounded-full text-sidebar-foreground hover:bg-sidebar-row-hover",
+                showReady && "bg-sidebar-control-surface",
                 showReady && waiting > 0 && "ring-1 ring-inset ring-warning/45",
               )}
               onClick={showReady && canUpdate ? onUpdate : undefined}
             >
               {showReady ? (
                 complete ? (
-                  <span className="hidden pl-3 text-xs @min-[10rem]/sidebar-update:inline">
+                  <span className="hidden min-w-0 truncate ps-3 pe-2 text-xs @min-[10rem]/sidebar-update:inline">
                     {label}
                   </span>
                 ) : (
                   <>
-                    <span className="pl-3 text-xs @min-[10rem]/sidebar-update:hidden">{gt`${{ ready }} of ${{ total }}`}</span>
-                    <span className="hidden pl-3 text-xs @min-[10rem]/sidebar-update:inline">
+                    <span className="hidden min-w-0 truncate ps-2 pe-1 text-xs @min-[5rem]/sidebar-update:inline @min-[10rem]/sidebar-update:hidden">{gt`${{ ready }} of ${{ total }}`}</span>
+                    <span className="hidden min-w-0 truncate ps-3 pe-2 text-xs @min-[10rem]/sidebar-update:inline">
                       {label}
                     </span>
                   </>
@@ -373,6 +405,6 @@ export function SidebarStagedUpdateCapsule({
           </div>
         </PopoverPopup>
       </Popover>
-    </SidebarMenuItem>
+    </SidebarResponsiveUpdateItem>
   );
 }

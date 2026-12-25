@@ -6,6 +6,9 @@ import {
   type ReviewDiffPreviewInput,
   type ReviewDiffPreviewResult,
   type PreviewEvent,
+  type MonitorMachine,
+  type MonitorsCiState,
+  type MonitorsFeedEvent,
   type TerminalAttachInput,
   type TerminalAttachStreamEvent,
   type TerminalMetadataStreamEvent,
@@ -41,13 +44,16 @@ import type * as RpcSession from "../rpc/session.ts";
 import { createReviewEnvironmentAtoms } from "./review.ts";
 import { createPreviewEnvironmentAtoms } from "./preview.ts";
 import type { QueryPersistence } from "./queryPersistence.ts";
+import { createMonitorsFeedAtomFamily } from "./server.ts";
 import { createTerminalEnvironmentAtoms } from "./terminal.ts";
 import {
+  atomCommandFailureMessage,
   createAtomCommandScheduler,
   createEnvironmentQueryAtomFamily,
   selectEnvironmentQueryData,
   createEnvironmentSubscriptionAtomFamily,
   createRuntimeCommand,
+  squashAtomCommandFailure,
   type QueryAnswerHandler,
 } from "./runtime.ts";
 
@@ -1757,6 +1763,218 @@ describe("finite environment subscription lifecycle", () => {
   );
 });
 
+it.effect(
+  "shares the monitors feed across two surfaces and replaces its snapshot after reconnect",
+  () =>
+    Effect.gen(function* () {
+      const harness = yield* makeEnvironmentQueryHarness(Effect.void);
+      const started = yield* Queue.unbounded<string>();
+      const events = yield* Queue.unbounded<MonitorsFeedEvent>();
+      const snapshots = yield* Queue.unbounded<string>();
+      const makeSession = (label: string): RpcSession.RpcSession => ({
+        ...QUERY_RPC_SESSION,
+        client: {
+          [WS_METHODS.subscribeMonitors]: () =>
+            Stream.fromEffect(Queue.offer(started, label)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.fromQueue(events)),
+            ),
+        } as unknown as RpcSession.RpcSession["client"],
+      });
+      const machine: MonitorMachine = {
+        id: "local",
+        label: "Before",
+        status: "starting",
+        reason: null,
+        ageMs: null,
+        latest: null,
+      };
+      yield* SubscriptionRef.set(harness.supervisorSession, Option.some(makeSession("first")));
+
+      const monitorsFeed = createMonitorsFeedAtomFamily(harness.runtime);
+      const environmentId = QUERY_ENVIRONMENT.environmentId;
+      const first = monitorsFeed({ environmentId, input: {} });
+      const second = monitorsFeed({ environmentId, input: {} });
+      expect(first).toBe(second);
+      const registry = AtomRegistry.make();
+      const unmount = registry.mount(first);
+      const unsubscribe = registry.subscribe(second, (result) => {
+        if (!AsyncResult.isSuccess(result)) return;
+        const current = result.value.machines[0];
+        if (current) Queue.offerUnsafe(snapshots, current.label);
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          unmount();
+          unsubscribe();
+          registry.dispose();
+        }),
+      );
+      expect(yield* Queue.take(started)).toBe("first");
+      yield* Queue.offer(events, {
+        type: "snapshot",
+        machines: [{ ...machine, history: { recent: [], minute: [] } }],
+      });
+      expect(yield* Queue.take(snapshots)).toBe("Before");
+      expect(yield* Queue.size(started)).toBe(0);
+      unmount();
+      yield* Queue.offer(events, {
+        type: "update",
+        machines: [{ ...machine, label: "Still subscribed" }],
+      });
+      expect(yield* Queue.take(snapshots)).toBe("Still subscribed");
+
+      yield* SubscriptionRef.set(harness.supervisorSession, Option.none());
+      yield* SubscriptionRef.set(harness.supervisorSession, Option.some(makeSession("second")));
+      expect(yield* Queue.take(started)).toBe("second");
+      yield* Queue.offer(events, {
+        type: "snapshot",
+        machines: [{ ...machine, label: "After", history: { recent: [], minute: [] } }],
+      });
+      expect(yield* Queue.take(snapshots)).toBe("After");
+      expect(yield* Queue.size(started)).toBe(0);
+    }),
+);
+
+it.effect(
+  "keeps latest CI state beside machine snapshot without disturbing history regardless of arrival order or reconnect",
+  () =>
+    Effect.gen(function* () {
+      const harness = yield* makeEnvironmentQueryHarness(Effect.void);
+      const started = yield* Queue.unbounded<string>();
+      const events = yield* Queue.unbounded<MonitorsFeedEvent>();
+      const states = yield* Queue.unbounded<{
+        readonly label: string | null;
+        readonly historyLen: number;
+        readonly ciState: MonitorsCiState["state"] | null;
+      }>();
+      const makeSession = (label: string): RpcSession.RpcSession => ({
+        ...QUERY_RPC_SESSION,
+        client: {
+          [WS_METHODS.subscribeMonitors]: () =>
+            Stream.fromEffect(Queue.offer(started, label)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.fromQueue(events)),
+            ),
+        } as unknown as RpcSession.RpcSession["client"],
+      });
+      const sample = {
+        version: 1 as const,
+        type: "sample" as const,
+        sampledAtMs: 1000,
+        intervalMs: 2000,
+        os: "linux" as const,
+        arch: "x64" as const,
+        cpuModel: null,
+        uptimeSec: null,
+        loadAvg: null,
+        cpu: { utilization: null, packageTempC: null, clockMhz: null, throttled: null, cores: [] },
+        memory: {
+          totalBytes: 1024,
+          usedBytes: 512,
+          availableBytes: 512,
+          cachedBytes: null,
+          freeBytes: null,
+          swapTotalBytes: null,
+          swapUsedBytes: null,
+        },
+        pressure: { cpu: null, memory: null, io: null, darwinMemoryLevel: null },
+        disks: [],
+        network: null,
+        processes: null,
+      };
+      const machine: MonitorMachine = {
+        id: "local",
+        label: "Host A",
+        status: "live",
+        reason: null,
+        ageMs: 0,
+        latest: sample,
+      };
+      const ciOk: MonitorsCiState = {
+        state: "ok",
+        staleCause: null,
+        receivedVersion: null,
+        expectedVersion: null,
+        snapshot: {
+          version: 3,
+          updatedAtMs: 1000,
+          pollFailed: false,
+          errorCount: 0,
+          apiRequestsTotal: 10,
+          limits: null,
+          history: null,
+          pools: null,
+          jobs: null,
+          recent: null,
+          droppedRows: null,
+        },
+        lastGoodAtMs: 1000,
+      };
+      const ciStale: MonitorsCiState = { ...ciOk, state: "stale", staleCause: "age" };
+      yield* SubscriptionRef.set(harness.supervisorSession, Option.some(makeSession("first")));
+
+      const monitorsFeed = createMonitorsFeedAtomFamily(harness.runtime);
+      const atom = monitorsFeed({ environmentId: QUERY_ENVIRONMENT.environmentId, input: {} });
+      const registry = AtomRegistry.make();
+      const unsubscribe = registry.subscribe(atom, (result) => {
+        if (!AsyncResult.isSuccess(result)) return;
+        Queue.offerUnsafe(states, {
+          label: result.value.machines[0]?.label ?? null,
+          historyLen: result.value.machines[0]?.history.recent.length ?? 0,
+          ciState: result.value.ci?.state ?? null,
+        });
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          unsubscribe();
+          registry.dispose();
+        }),
+      );
+      expect(yield* Queue.take(started)).toBe("first");
+
+      // CI arriving before machine snapshot is retained when snapshot arrives.
+      yield* Queue.offer(events, { type: "ci", ci: ciOk });
+      expect(yield* Queue.take(states)).toEqual({ label: null, historyLen: 0, ciState: "ok" });
+
+      yield* Queue.offer(events, {
+        type: "snapshot",
+        machines: [{ ...machine, history: { recent: [], minute: [] } }],
+      });
+      expect(yield* Queue.take(states)).toEqual({ label: "Host A", historyLen: 0, ciState: "ok" });
+
+      // Machine update appends history and preserves CI; subsequent CI leaves machine history intact.
+      yield* Queue.offer(events, {
+        type: "update",
+        machines: [{ ...machine, latest: { ...sample, sampledAtMs: 2000 } }],
+      });
+      expect(yield* Queue.take(states)).toEqual({ label: "Host A", historyLen: 1, ciState: "ok" });
+
+      yield* Queue.offer(events, { type: "ci", ci: ciStale });
+      expect(yield* Queue.take(states)).toEqual({
+        label: "Host A",
+        historyLen: 1,
+        ciState: "stale",
+      });
+
+      // Reconnect recovers both snapshot and CI.
+      yield* SubscriptionRef.set(harness.supervisorSession, Option.none());
+      yield* SubscriptionRef.set(harness.supervisorSession, Option.some(makeSession("second")));
+      expect(yield* Queue.take(started)).toBe("second");
+      yield* Queue.offer(events, {
+        type: "snapshot",
+        machines: [{ ...machine, label: "Host B", history: { recent: [], minute: [] } }],
+      });
+      expect(yield* Queue.take(states)).toEqual({
+        label: "Host B",
+        historyLen: 0,
+        ciState: "stale",
+      });
+      yield* Queue.offer(events, { type: "ci", ci: ciOk });
+      expect(yield* Queue.take(states)).toEqual({ label: "Host B", historyLen: 0, ciState: "ok" });
+    }),
+);
+
 describe("environment query lifecycle", () => {
   it.effect(
     "terminal metadata retains known sessions until a new snapshot and keeps the manager identity",
@@ -2491,4 +2709,21 @@ describe("persisted environment queries", () => {
         expect(yield* Queue.take(saves)).toBe("updated");
       }),
   );
+});
+
+describe("atomCommandFailureMessage", () => {
+  class RefusedError extends Schema.TaggedError<RefusedError>()("RefusedError", {
+    message: Schema.String,
+  }) {}
+
+  it("shows a tagged error's message without its class name", () => {
+    const cause = Cause.fail(new RefusedError({ message: "The peer refused." }));
+
+    expect(String(squashAtomCommandFailure({ cause }))).toBe("RefusedError: The peer refused.");
+    expect(atomCommandFailureMessage({ cause })).toBe("The peer refused.");
+  });
+
+  it("falls back to the error's text when it has no message", () => {
+    expect(atomCommandFailureMessage({ cause: Cause.fail(42) })).toBe("42");
+  });
 });

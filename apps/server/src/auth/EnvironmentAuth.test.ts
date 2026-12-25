@@ -1,12 +1,20 @@
 import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { AuthAdministrativeClientScopes, connectDeviceVerificationCode } from "@t3tools/contracts";
+import {
+  AuthAdministrativeClientScopes,
+  type AuthClientSessionProvenance,
+  AuthSessionId,
+  AuthStandardClientScopes,
+  connectDeviceVerificationCode,
+} from "@t3tools/contracts";
 import { expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import * as TestClock from "effect/testing/TestClock";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import * as ServerConfig from "../config.ts";
 import { makeDpopKey } from "./dpop.testkit.ts";
@@ -17,6 +25,8 @@ import * as PairingGrantStore from "./PairingGrantStore.ts";
 
 import * as ServerSecretStore from "./ServerSecretStore.ts";
 import * as SessionStore from "./SessionStore.ts";
+import * as TailscaleOwnerIngress from "./TailscaleOwnerIngress.ts";
+import * as EnvironmentAuthPolicy from "./EnvironmentAuthPolicy.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
 const TEST_SERVER_PORT = 13_773;
@@ -42,6 +52,37 @@ const layerEnvironmentAuth = (overrides?: Partial<ServerConfig.ServerConfig["Ser
     Layer.provide(ServerEnvironment.layerIdentity),
     Layer.provide(layerServerConfig(overrides)),
   );
+
+/** A server where every request comes from the owner's own tailnet device. */
+const layerOwnerOnTailnet = Layer.effect(
+  EnvironmentAuth.EnvironmentAuth,
+  EnvironmentAuth.make,
+).pipe(
+  Layer.provide(
+    Layer.succeed(TailscaleOwnerIngress.TailscaleOwnerIngress, {
+      hasAllowlist: true,
+      acceptUnixSocket: () => false,
+      isVerifiedUnixRequest: () => false,
+      verifyRequest: () => Effect.undefined,
+      verifyAllowlistedOwner: () =>
+        Effect.succeed({
+          ipAddress: "100.100.20.10",
+          nodeId: "node",
+          userLogin: "owner@example.test",
+          allowlistedOwner: true,
+        }),
+    }),
+  ),
+  Layer.provide(PairingGrantStore.layer),
+  Layer.provide(SessionStore.layer),
+  Layer.provide(EnvironmentAuthPolicy.layer),
+  Layer.provide(ManagedPolicy.layerTest()),
+  Layer.provide(SqlitePersistence.layerMemory),
+  Layer.provide(ServerSecretStore.layer),
+  Layer.provide(ServerEnvironment.layerIdentity),
+  Layer.provide(layerServerConfig()),
+  Layer.provide(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer)),
+);
 
 const makeCookieRequest = (
   cookieName: string,
@@ -74,6 +115,92 @@ const requestMetadata = {
   browser: "Chrome",
   ipAddress: "192.168.1.23",
 };
+
+it.each([
+  { peer: "127.0.0.1", headers: {}, expected: "direct_local" },
+  { peer: "100.100.20.10", headers: {}, expected: "direct_tailscale" },
+  { peer: "fd7a:115c:a1e0::3", headers: {}, expected: "direct_tailscale" },
+  {
+    peer: "127.0.0.1",
+    headers: { "x-forwarded-for": "100.100.20.10", "tailscale-user-login": "owner@example.test" },
+    expected: "direct_tailscale",
+  },
+  { peer: "127.0.0.1", headers: { "cf-ray": "fixture" }, expected: undefined },
+  {
+    peer: "127.0.0.1",
+    headers: {
+      "cf-connecting-ip": "100.100.20.10",
+      "x-forwarded-for": "100.100.20.10",
+      "tailscale-user-login": "owner@example.test",
+    },
+    expected: undefined,
+  },
+  { peer: "127.0.0.1", headers: { "x-t3-relay-delivery-id": "fixture" }, expected: undefined },
+  { peer: "127.0.0.1", headers: { "x-forwarded-for": "100.100.20.10" }, expected: undefined },
+  { peer: "192.168.1.20", headers: { "x-forwarded-for": "127.0.0.1" }, expected: undefined },
+  { peer: "127.0.0.1", headers: { "user-agent": "Some bot" }, expected: undefined },
+])("classifies owner ingress from $peer with $headers", ({ peer, headers, expected }) => {
+  const request = HttpServerRequest.fromWeb(
+    Object.assign(new Request("http://localhost", { headers }), { remoteAddress: peer }),
+  );
+  expect(EnvironmentAuth.directOwnerTransport(request)).toBe(expected);
+});
+
+const directOwnerTransportCases: ReadonlyArray<{
+  readonly name: string;
+  readonly peer?: string;
+  readonly headers?: Readonly<Record<string, string>>;
+  readonly expected?: ReturnType<typeof EnvironmentAuth.directOwnerTransport>;
+}> = [
+  { name: "loopback", expected: "direct_local" },
+  { name: "IPv6 loopback", peer: "::1", expected: "direct_local" },
+  { name: "tailnet peer", peer: "100.64.0.1", expected: "direct_tailscale" },
+  ...["cf-ray", "cf-connecting-ip", "cf-visitor", "forwarded", "x-t3-relay-route"].map(
+    (header) => ({ name: header, headers: { [header]: "present" } }),
+  ),
+  { name: "public forwarding", headers: { "x-forwarded-for": "203.0.113.1" } },
+  { name: "tailnet forwarding without login", headers: { "x-forwarded-for": "100.64.0.1" } },
+  {
+    name: "Tailscale Serve",
+    headers: { "x-forwarded-for": "203.0.113.1, 100.64.0.1", "tailscale-user-login": "owner" },
+    expected: "direct_tailscale",
+  },
+  {
+    name: "public forwarding with Tailscale login",
+    headers: { "x-forwarded-for": "100.64.0.1, 203.0.113.1", "tailscale-user-login": "owner" },
+  },
+  { name: "LAN peer", peer: "192.168.1.2" },
+  {
+    name: "LAN peer with Tailscale headers",
+    peer: "192.168.1.2",
+    headers: { "x-forwarded-for": "100.64.0.1", "tailscale-user-login": "owner" },
+  },
+  { name: "bot", headers: { "user-agent": "curl/8.0" } },
+];
+
+it.each(directOwnerTransportCases)("classifies direct owner transport for $name", (scenario) => {
+  const request = HttpServerRequest.fromWeb(
+    Object.assign(new Request("http://localhost", { headers: scenario.headers ?? {} }), {
+      remoteAddress: scenario.peer ?? "127.0.0.1",
+    }),
+  );
+  expect(EnvironmentAuth.directOwnerTransport(request)).toBe(scenario.expected);
+  expect(EnvironmentAuth.authenticatedInputTransport(request)).toBe(
+    scenario.headers?.["x-forwarded-for"] === undefined ? scenario.expected : undefined,
+  );
+});
+
+it.each(["via", "x-forwarded-proto", "x-forwarded-host"])(
+  "rejects %s without x-forwarded-for for input attestation",
+  (header) => {
+    const request = HttpServerRequest.fromWeb(
+      Object.assign(new Request("http://localhost", { headers: { [header]: "proxy" } }), {
+        remoteAddress: "127.0.0.1",
+      }),
+    );
+    expect(EnvironmentAuth.authenticatedInputTransport(request)).toBeUndefined();
+  },
+);
 
 it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
   "EnvironmentAuth.layer",
@@ -329,18 +456,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
               thumbprint,
               Effect.die("Invalid credentials cannot consume a proof."),
             )
-            .pipe(
-              Effect.flip,
-              Effect.map((error) => error._tag),
-            );
-        expect(yield* refused(renewed.access_token, other.thumbprint)).toBe(
-          "ServerAuthInvalidCredentialError",
-        );
+            .pipe(Effect.flip);
+        const wrongKey = yield* refused(renewed.access_token, other.thumbprint);
+        expect(wrongKey._tag).toBe("ServerAuthInvalidCredentialError");
+        expect(wrongKey).not.toHaveProperty("credentialFailureReason");
         // Bearer and T3 Connect sessions keep their fixed lifetimes, so unlinking still cuts off.
         const bearer = yield* pair();
-        expect(yield* refused(bearer.access_token, key.thumbprint)).toBe(
-          "ServerAuthInvalidCredentialError",
-        );
+        const nonRenewableBearer = yield* refused(bearer.access_token, key.thumbprint);
+        expect(nonRenewableBearer._tag).toBe("ServerAuthInvalidCredentialError");
+        expect(nonRenewableBearer).not.toHaveProperty("credentialFailureReason");
         const connect = yield* serverAuth.issueConnectCredential({
           proofKeyThumbprint: key.thumbprint,
           requireApproval: false,
@@ -351,22 +475,76 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           requestMetadata,
           { proofKeyThumbprint: key.thumbprint },
         );
-        expect(yield* refused(connected.access_token, key.thumbprint)).toBe(
-          "ServerAuthInvalidCredentialError",
-        );
+        const nonRenewableConnect = yield* refused(connected.access_token, key.thumbprint);
+        expect(nonRenewableConnect._tag).toBe("ServerAuthInvalidCredentialError");
+        expect(nonRenewableConnect).not.toHaveProperty("credentialFailureReason");
 
         // Inside the renewed window, so only the revocation can refuse it.
         expect(yield* serverAuth.revokeClientSession(admin.sessionId, sessionId)).toBe(true);
-        expect(yield* refused(renewed.access_token, key.thumbprint)).toBe(
-          "ServerAuthInvalidCredentialError",
-        );
+        expect(yield* refused(renewed.access_token, key.thumbprint)).toMatchObject({
+          _tag: "ServerAuthInvalidCredentialError",
+          credentialFailureReason: "session_revoked",
+        });
 
         // Idle past the window, the device pairs again.
         const idle = yield* pair(key.thumbprint);
         yield* TestClock.adjust("31 days");
-        expect(yield* refused(idle.access_token, key.thumbprint)).toBe(
+        expect(yield* refused(idle.access_token, key.thumbprint)).toMatchObject({
+          _tag: "ServerAuthInvalidCredentialError",
+          credentialFailureReason: "session_expired",
+        });
+        expect(
+          yield* serverAuth
+            .authenticateHttpRequest(makeBearerRequest(bearer.access_token))
+            .pipe(Effect.flip),
+        ).toMatchObject({
+          _tag: "ServerAuthInvalidCredentialError",
+          credentialFailureReason: "session_expired",
+        });
+      }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
+    );
+
+    it.effect("a pairing code bound to a device key pairs only that device, renewably", () =>
+      Effect.gen(function* () {
+        const serverAuth = yield* EnvironmentAuth.EnvironmentAuth;
+        const sessions = yield* SessionStore.SessionStore;
+        const admin = yield* serverAuth.issueSession({ label: "Owner" });
+        const key = makeDpopKey();
+        const other = makeDpopKey();
+        const pairing = yield* serverAuth.issuePairingCredential({}, key.thumbprint);
+        const redeem = (thumbprint?: string) =>
+          serverAuth.exchangeBootstrapCredentialForAccessToken(
+            pairing.credential,
+            undefined,
+            requestMetadata,
+            thumbprint ? { proofKeyThumbprint: thumbprint } : undefined,
+          );
+
+        // A code read off the network is useless without the device's key.
+        expect((yield* Effect.flip(redeem(other.thumbprint)))._tag).toBe(
           "ServerAuthInvalidCredentialError",
         );
+        expect((yield* Effect.flip(redeem()))._tag).toBe("ServerAuthInvalidCredentialError");
+        const paired = yield* redeem(key.thumbprint);
+        const { sessionId } = yield* sessions.verify(paired.access_token);
+        expect(
+          (yield* serverAuth.listClientSessions(admin.sessionId)).some(
+            (session) => session.sessionId === sessionId,
+          ),
+        ).toBe(true);
+        yield* TestClock.adjust("2 hours");
+        const renewed = yield* serverAuth.renewAccessToken(
+          paired.access_token,
+          key.thumbprint,
+          Effect.void,
+        );
+        expect((yield* sessions.verify(renewed.access_token)).sessionId).toBe(sessionId);
+
+        expect(yield* serverAuth.revokeClientSession(admin.sessionId, sessionId)).toBe(true);
+        const refused = yield* serverAuth
+          .renewAccessToken(renewed.access_token, key.thumbprint, Effect.void)
+          .pipe(Effect.flip);
+        expect(refused._tag).toBe("ServerAuthInvalidCredentialError");
       }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
     );
 
@@ -608,10 +786,15 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         const cliSession = yield* serverAuth.authenticateHttpRequest(
           makeBearerRequest(cli.access_token),
         );
-        const pairBy = Effect.fnUntraced(function* (issuer: EnvironmentAuth.AuthenticatedSession) {
+        const pairBy = Effect.fnUntraced(function* (
+          issuer: EnvironmentAuth.AuthenticatedSession,
+          issuedOverDirectTransport = true,
+        ) {
           const pairing = yield* serverAuth.issuePairingCredential(
             { label: "T3 Code Desktop" },
             issuer,
+            undefined,
+            { issuedOverDirectTransport },
           );
           const paired = yield* exchange(pairing.credential);
           return yield* serverAuth.authenticateHttpRequest(makeBearerRequest(paired.access_token));
@@ -654,6 +837,48 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
           },
         } as never);
         const connectPair = yield* pairBy(connect);
+        const connectSecondHop = yield* pairBy(connectPair);
+        const connectThirdHop = yield* pairBy(connectSecondHop);
+        const indirectOwnerPair = yield* pairBy(ownerPair, false);
+        const indirectOwnerSecondHop = yield* pairBy(indirectOwnerPair);
+        const legacyOwner = {
+          ...owner,
+          provenance: { authKind: "ownerUi", agentOriginated: false },
+        } as const;
+        const legacyPaired = {
+          ...ownerPair,
+          provenance: {
+            authKind: "pairedDevice",
+            agentOriginated: false,
+            pairedBy: { sessionId: owner.sessionId, authKind: "ownerUi" },
+          },
+        } as const;
+        for (const [session, rootAuthKind, verified] of [
+          [owner, "ownerUi", true],
+          [ownerPair, "ownerUi", true],
+          [secondHop, "ownerUi", true],
+          [indirectOwnerPair, "ownerUi", false],
+          [indirectOwnerSecondHop, "ownerUi", false],
+          [agent, "agentToken", false],
+          [agentPair, "agentToken", false],
+          [yield* pairBy(agentPair), "agentToken", false],
+          [cliSession, "cliPairing", false],
+          [cliPair, "cliPairing", false],
+          [yield* pairBy(cliPair), "cliPairing", false],
+          [legacyPair, "unknown", false],
+          [yield* pairBy(legacyPair), "unknown", false],
+          [yield* pairBy(legacyOwner), "ownerUi", false],
+          [yield* pairBy(legacyPaired), "pairedDevice", false],
+          [connect, "connectDevice", false],
+          [connectPair, "connectDevice", false],
+          [connectSecondHop, "connectDevice", false],
+          [connectThirdHop, "connectDevice", false],
+        ] as const) {
+          expect(session.provenance).toMatchObject({
+            rootAuthKind,
+            ownerAncestryVerified: verified,
+          });
+        }
         for (const [session, provenance] of [
           [owner, { authKind: "ownerUi", agentOriginated: false }],
           [agent, { authKind: "agentToken", agentOriginated: true }],
@@ -724,8 +949,22 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
             "rpc",
           );
           expect(websocket.sessionId).toBe(session.sessionId);
-          expect(websocket.provenance).toEqual(provenance);
+          if (provenance === undefined) {
+            expect(websocket.provenance).toBeUndefined();
+          } else {
+            expect(websocket.provenance).toMatchObject(provenance);
+            expect(websocket.provenance).toEqual(session.provenance);
+          }
         }
+        expect(yield* serverAuth.canAttestInput(ownerPair.sessionId)).toBe(true);
+        expect(yield* serverAuth.revokeSession(ownerPair.sessionId)).toBe(true);
+        expect(yield* serverAuth.canAttestInput(ownerPair.sessionId)).toBe(false);
+        const readOnly = yield* sessions.issue({ scopes: ["orchestration:read"] });
+        expect(yield* serverAuth.canAttestInput(readOnly.sessionId)).toBe(false);
+        const expiring = yield* sessions.issue({ ttl: Duration.seconds(1) });
+        expect(yield* serverAuth.canAttestInput(expiring.sessionId)).toBe(true);
+        yield* TestClock.adjust("2 seconds");
+        expect(yield* serverAuth.canAttestInput(expiring.sessionId)).toBe(false);
       }).pipe(
         Effect.provide(layerEnvironmentAuth({ desktopBootstrapToken: "desktop-bootstrap-token" })),
       ),
@@ -1195,4 +1434,49 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
       ),
     );
   },
+);
+
+it.effect("never makes the owner of a session that came from a linked machine", () =>
+  Effect.gen(function* () {
+    const auth = yield* EnvironmentAuth.EnvironmentAuth;
+    const request = { request: {} as never };
+    const upgraded = (provenance: AuthClientSessionProvenance) =>
+      Effect.gen(function* () {
+        const pair = auth.createPairingLink({ scopes: AuthStandardClientScopes, provenance });
+        const bearer = yield* auth.exchangeBootstrapCredentialForAccessToken(
+          (yield* pair).credential,
+          undefined,
+          requestMetadata,
+          request,
+        );
+        const browser = yield* auth.createBrowserSession(
+          (yield* pair).credential,
+          requestMetadata,
+          undefined,
+          request,
+        );
+        return yield* Effect.forEach([bearer.access_token, browser.sessionToken], (token) =>
+          Effect.map(
+            auth.authenticateHttpRequest(makeBearerRequest(token)),
+            (session) => session.provenance?.rootAuthKind === "ownerUi",
+          ),
+        );
+      });
+    const sessionId = AuthSessionId.make("linked");
+    // What the box stores for a linked person's session.
+    const linked = {
+      ...EnvironmentAuth.pairedClientProvenance({
+        sessionId,
+        provenance: { authKind: "mcpClient", agentOriginated: true },
+      }),
+      linkedClientNotKnownAgent: true,
+    };
+    // What that session then pairs carries the link forward.
+    const relinked = EnvironmentAuth.pairedClientProvenance({ sessionId, provenance: linked });
+
+    expect(yield* upgraded(linked)).toEqual([false, false]);
+    expect(yield* upgraded(relinked)).toEqual([false, false]);
+    // The fake ingress does upgrade a grant that may be.
+    expect(yield* upgraded(EnvironmentAuth.cliPairingProvenance)).toEqual([true, true]);
+  }).pipe(Effect.provide(layerOwnerOnTailnet)),
 );

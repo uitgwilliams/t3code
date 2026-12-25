@@ -1,6 +1,7 @@
-import { msg } from "gt-react";
-import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
-import { m } from "~/i18n/messages";
+import { useMessages, msg } from "gt-react";
+import { pendingRequestResponseError } from "@t3tools/client-runtime/errors";
+
+import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import {
   AuthOrchestrationOperateScope,
@@ -14,14 +15,12 @@ import {
 } from "@t3tools/contracts";
 import {
   derivePendingThreadRequests,
+  onThreadRequestsResolved,
+  questionAnswerModel,
   seedUserInputDraftAnswers,
   userInputDraftKey,
 } from "@t3tools/client-runtime/state/thread-requests";
-import {
-  isAtomCommandInterrupted,
-  squashAtomCommandFailure,
-} from "@t3tools/client-runtime/state/runtime";
-import { useRef, useState, type RefObject, type SetStateAction } from "react";
+import { useEffect, useRef, useState, type RefObject, type SetStateAction } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   type ComposerThreadDraftState,
@@ -52,6 +51,7 @@ import {
 } from "../../pendingUserInput";
 import {
   changeQuestionAttachmentPreparation,
+  hasActiveVoiceInputForQuestionRequest,
   moveDraftAttachments,
   questionAttachmentDraftId,
   setQuestionAttachmentsAside,
@@ -64,14 +64,17 @@ import {
   derivePendingUserInputs,
   type PendingUserInput,
 } from "../../session-logic";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { readEnvironmentScope } from "../../state/session";
-import { threadEnvironment } from "../../state/threads";
+import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { toastManager } from "../ui/toast";
 
+import type { RequestErrorOwner } from "../ChatView.logic";
 import type { ChatComposerHandle } from "./ChatComposer";
 import { returnPreparingComposerImagesFromThread } from "./preparingComposerImages";
+import { notifyIfDraftWorkPending } from "./pendingDraftWork";
 
 const EMPTY_PENDING_USER_INPUT_ANSWERS: Record<string, PendingUserInputDraftAnswer> = {};
 const NO_PENDING_REQUESTS = { approvals: [], userInputs: [] } as const;
@@ -278,6 +281,70 @@ function makePendingCustomAnswerSetter(input: {
   };
 }
 
+type SetRequestError = (
+  threadId: ThreadId,
+  error: string | null,
+  requestOwner?: RequestErrorOwner,
+) => void;
+
+export function createPendingResponseErrors() {
+  const attempts = new Map<
+    string,
+    {
+      readonly owner: RequestErrorOwner;
+      readonly clear: () => void;
+      readonly release: () => void;
+    }
+  >();
+
+  return {
+    subscribe() {
+      const unsubscribe = onThreadRequestsResolved(
+        ({ environmentId, threadId, pendingRequestIds }) => {
+          for (const [key, { owner, clear }] of attempts) {
+            if (
+              owner.environmentId === environmentId &&
+              owner.threadId === threadId &&
+              !pendingRequestIds.includes(owner.requestId)
+            ) {
+              attempts.delete(key);
+              clear();
+            }
+          }
+        },
+      );
+      return () => {
+        unsubscribe();
+        for (const attempt of attempts.values()) attempt.release();
+        attempts.clear();
+      };
+    },
+    begin(owner: RequestErrorOwner, setError: SetRequestError, release: () => void) {
+      const { environmentId, threadId, requestId } = owner;
+      const key = userInputDraftKey(environmentId, threadId, requestId);
+      attempts.get(key)?.clear();
+      const attempt = {
+        owner,
+        release,
+        clear: () => {
+          setError(threadId, null, owner);
+          release();
+        },
+      };
+      attempts.set(key, attempt);
+      return (error: string | null) => {
+        if (attempts.get(key) !== attempt) return;
+        if (error === null) {
+          attempts.delete(key);
+          attempt.clear();
+        } else {
+          setError(threadId, error, owner);
+        }
+      };
+    },
+  };
+}
+
 export function usePendingThreadRequests(input: {
   readonly environmentId: EnvironmentId;
   readonly activeThreadId: ThreadId | null;
@@ -287,8 +354,9 @@ export function usePendingThreadRequests(input: {
   readonly setComposerDraftPrompt: (target: ScopedThreadRef | DraftId, prompt: string) => void;
   readonly promptRef: { current: string };
   readonly composerRef: RefObject<ChatComposerHandle | null>;
-  readonly setThreadError: (threadId: ThreadId, error: string | null) => void;
+  readonly setThreadError: SetRequestError;
 }) {
+  const m = useMessages();
   const {
     environmentId,
     activeThreadId,
@@ -362,6 +430,19 @@ export function usePendingThreadRequests(input: {
     : false;
   const activePendingApproval = pendingApprovals[0] ?? null;
 
+  const [responseErrors] = useState(createPendingResponseErrors);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens for authoritative resolution even when the thread is offscreen
+  useEffect(() => responseErrors.subscribe(), [responseErrors]);
+
+  function beginResponse(threadId: ThreadId, requestId: RuntimeRequestId) {
+    const owner = { environmentId, threadId, requestId };
+    // Keep authoritative updates for this request when the chat moves to another thread.
+    const release = appAtomRegistry.mount(environmentThreadDetails.stateAtom(owner));
+    const settle = responseErrors.begin(owner, setThreadError, release);
+    return (result: AtomCommandResult<unknown, unknown> | undefined, fallback: string) =>
+      settle(pendingRequestResponseError(result, threadId, m, fallback));
+  }
+
   const onRespondToApproval = async (
     requestId: RuntimeRequestId,
     decision: ProviderApprovalDecision,
@@ -378,6 +459,7 @@ export function usePendingThreadRequests(input: {
     setRespondingRequestIds((existing) =>
       existing.includes(requestId) ? existing : [...existing, requestId],
     );
+    const finishResponse = beginResponse(activeThreadId, requestId);
     const result = await respondToThreadApproval({
       environmentId,
       input: {
@@ -387,13 +469,7 @@ export function usePendingThreadRequests(input: {
         ...(feedback === undefined ? {} : { feedback }),
       },
     });
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      setThreadError(
-        activeThreadId,
-        thrownErrorMessage(error, m) ?? m(msg("Failed to submit approval decision.")),
-      );
-    }
+    finishResponse(result, m(msg("Failed to submit approval decision.")));
     setRespondingRequestIds((existing) => existing.filter((id) => id !== requestId));
     return result;
   };
@@ -416,10 +492,17 @@ export function usePendingThreadRequests(input: {
     setRespondingUserInputRequestIds((existing) =>
       existing.includes(requestId) ? existing : [...existing, requestId],
     );
+    const finishResponse = beginResponse(activeThreadId, requestId);
     const prepareAndRespond = async () => {
       const attachmentsByQuestionId = new Map<string, UserInputAttachments[string]>();
       const providerAnswers = { ...answers };
       const threadDraft = useComposerDraftStore.getState().getComposerDraft(composerDraftTarget);
+      const pick =
+        typeof composerDraftTarget !== "string" &&
+        threadDraft?.modelSelectionExplicit &&
+        threadDraft.activeProvider
+          ? threadDraft.modelSelectionByProvider[threadDraft.activeProvider]
+          : undefined;
       const questionDrafts = pendingInput.questions.map((question) => {
         const target = questionAttachmentDraftId(
           environmentId,
@@ -485,6 +568,7 @@ export function usePendingThreadRequests(input: {
         );
         return;
       }
+      if (questionDrafts.some(({ target }) => notifyIfDraftWorkPending(target, m))) return;
       const result = await respondToThreadUserInput({
         environmentId,
         input: {
@@ -492,24 +576,30 @@ export function usePendingThreadRequests(input: {
           requestId,
           answers: providerAnswers,
           answerSources,
+          ...questionAnswerModel(pendingInput, serverProjection?.thread.modelSelection, pick),
           ...(attachmentsByQuestionId.size > 0
             ? { attachmentsByQuestionId: Object.fromEntries(attachmentsByQuestionId) }
             : {}),
         },
       });
-      if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-        const error = squashAtomCommandFailure(result);
-        setThreadError(
-          activeThreadId,
-          thrownErrorMessage(error, m) ?? m(msg("Failed to submit user input.")),
-        );
-      }
       return result;
     };
-    return prepareAndRespond().finally(() => {
-      userInputResponsesInFlight.current.delete(responseKey);
-      setRespondingUserInputRequestIds((existing) => existing.filter((id) => id !== requestId));
-    });
+    const fallback = m(msg("Failed to submit user input."));
+    return prepareAndRespond()
+      .then(
+        (result) => {
+          finishResponse(result, fallback);
+          return result;
+        },
+        (error: unknown) => {
+          finishResponse(undefined, fallback);
+          throw error;
+        },
+      )
+      .finally(() => {
+        userInputResponsesInFlight.current.delete(responseKey);
+        setRespondingUserInputRequestIds((existing) => existing.filter((id) => id !== requestId));
+      });
   };
 
   const onDismissUserInput = async (requestId: RuntimeRequestId) => {
@@ -518,17 +608,12 @@ export function usePendingThreadRequests(input: {
     setRespondingUserInputRequestIds((existing) =>
       existing.includes(requestId) ? existing : [...existing, requestId],
     );
+    const finishResponse = beginResponse(activeThreadId, requestId);
     const result = await dismissThreadUserInput({
       environmentId,
       input: { threadId: activeThreadId, requestId },
     });
-    if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      const error = squashAtomCommandFailure(result);
-      setThreadError(
-        activeThreadId,
-        thrownErrorMessage(error, m) ?? m(msg("Failed to dismiss the question.")),
-      );
-    }
+    finishResponse(result, m(msg("Failed to dismiss the question.")));
     setRespondingUserInputRequestIds((existing) => existing.filter((id) => id !== requestId));
     return result;
   };
@@ -694,9 +779,35 @@ export function usePendingThreadRequests(input: {
     const { activePendingProgress, activePendingResolvedAnswers, activePendingDraftAnswers } =
       readPendingUserInputDraft(draftScope);
     if (!activePendingProgress) return;
+    if (
+      activeThreadId &&
+      activePendingProgress.activeQuestion &&
+      notifyIfDraftWorkPending(
+        questionAttachmentDraftId(
+          environmentId,
+          activeThreadId,
+          activePendingUserInput.requestId,
+          activePendingProgress.activeQuestion.id,
+        ),
+        m,
+      )
+    ) {
+      return;
+    }
     if (activePendingProgress.isLastQuestion) {
+      if (
+        activeThreadId &&
+        hasActiveVoiceInputForQuestionRequest(
+          environmentId,
+          activeThreadId,
+          activePendingUserInput.requestId,
+          activePendingUserInput.questions,
+        )
+      ) {
+        return;
+      }
       if (activePendingResolvedAnswers) {
-        void onRespondToUserInput(
+        return onRespondToUserInput(
           activePendingUserInput.requestId,
           activePendingResolvedAnswers,
           buildPendingUserInputAnswerSources(

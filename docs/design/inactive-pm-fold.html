@@ -1,0 +1,308 @@
+<!doctype html>
+<html>
+  <head>
+    <style>
+      :root {
+        --sb: #141416;
+        --row: #e8e8ea;
+        --dim: #8a8a90;
+        --faint: #5c5c62;
+        --line: #2c2c30;
+        --blue: #5b8def;
+        --sel: #2a2a2e;
+        --orange: #e07a4f;
+      }
+      body {
+        margin: 0;
+        font-family: var(--font-sans, system-ui);
+      }
+      .grid {
+        display: grid;
+        grid-template-columns: 1fr 1fr;
+        gap: 14px;
+      }
+      .panel {
+        background: var(--sb);
+        border-radius: var(--radius, 10px);
+        padding: 12px 8px 14px;
+        border: 1px solid var(--line);
+      }
+      .cap {
+        font-size: 12px;
+        color: var(--muted-foreground, #9a9aa0);
+        margin: 0 4px 10px;
+        font-weight: 600;
+        letter-spacing: 0.02em;
+      }
+      .cap b {
+        color: var(--foreground, #ddd);
+      }
+      .r {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        height: 27px;
+        padding: 0 6px;
+        border-radius: 7px;
+        font-size: 13px;
+        color: var(--row);
+        white-space: nowrap;
+      }
+      .r .t {
+        flex: 1;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .r .m {
+        font-size: 11px;
+        color: var(--dim);
+      }
+      .chev {
+        width: 10px;
+        color: var(--dim);
+        font-size: 10px;
+        text-align: center;
+      }
+      .pm {
+        width: 15px;
+        height: 15px;
+        position: relative;
+        flex: none;
+      }
+      .pm:before {
+        content: "";
+        position: absolute;
+        left: 1px;
+        top: 1px;
+        width: 9px;
+        height: 9px;
+        border: 1.5px solid currentColor;
+        border-radius: 2px;
+      }
+      .pm:after {
+        content: "✳";
+        position: absolute;
+        right: -3px;
+        bottom: -4px;
+        font-size: 9px;
+        color: var(--orange);
+      }
+      .child {
+        padding-left: 30px;
+        color: var(--row);
+      }
+      .child .dot {
+        width: 11px;
+        height: 11px;
+        border: 1.5px dashed var(--blue);
+        border-radius: 50%;
+        flex: none;
+      }
+      .dimrow {
+        color: var(--dim);
+      }
+      .sec {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        height: 27px;
+        padding: 0 6px;
+        margin-top: 4px;
+        font-size: 12px;
+        color: var(--dim);
+        border-radius: 7px;
+      }
+      .sec .lbl {
+        letter-spacing: 0.06em;
+        text-transform: uppercase;
+        font-weight: 600;
+      }
+      .sec .rule {
+        flex: 1;
+        height: 1px;
+        background: var(--line);
+      }
+      .sec.hl {
+        outline: 1.5px solid var(--blue);
+        outline-offset: 1px;
+      }
+      .zz {
+        font-size: 11px;
+      }
+      .inact {
+        padding-left: 12px;
+      }
+      .msg {
+        font-size: 11px;
+        color: var(--row);
+        background: #2f2f34;
+        border-radius: 5px;
+        padding: 1px 6px;
+      }
+      .hover {
+        background: var(--sel);
+      }
+      .threads {
+        font-size: 12px;
+        color: var(--dim);
+        margin: 10px 6px 4px;
+      }
+      .gen {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        font-size: 11px;
+        color: var(--dim);
+        letter-spacing: 0.08em;
+        margin: 2px 6px 4px;
+      }
+      .gen .rule {
+        flex: 1;
+        height: 1px;
+        background: var(--line);
+      }
+      .sel {
+        background: var(--sel);
+      }
+      .note {
+        font-size: 11.5px;
+        color: var(--muted-foreground, #9a9aa0);
+        margin: 10px 4px 0;
+        line-height: 1.45;
+      }
+      .new {
+        color: var(--blue);
+        font-weight: 600;
+      }
+      .full {
+        grid-column: 1/3;
+      }
+      .badge {
+        font-size: 10px;
+        color: #fff;
+        background: var(--blue);
+        border-radius: 8px;
+        padding: 0 5px;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="grid">
+      <div class="panel">
+        <div class="cap"><b>A · Default (collapsed)</b></div>
+        <div class="r">
+          <span class="chev">⌄</span><span class="pm"></span><span class="t">Setup</span
+          ><span class="m">1m</span>
+        </div>
+        <div class="r child">
+          <span class="dot"></span><span class="t">Codex recheck #988 round 3</span
+          ><span class="m">11m</span>
+        </div>
+        <div class="r">
+          <span class="chev">⌄</span><span class="pm"></span><span class="t">UIT Rollout</span
+          ><span class="m">1m</span>
+        </div>
+        <div class="r child">
+          <span class="dot"></span><span class="t">Make Fix Huntress a primary…</span
+          ><span class="m">9m</span>
+        </div>
+        <div class="r">
+          <span class="chev">⌄</span><span class="pm"></span><span class="t">Router</span
+          ><span class="m">3m</span>
+        </div>
+        <div class="r child">
+          <span class="dot"></span><span class="t">Review Desk General deliv…</span
+          ><span class="m">3m</span>
+        </div>
+        <div class="r">
+          <span class="chev"></span><span class="pm"></span><span class="t">G3</span
+          ><span class="m">16m</span>
+        </div>
+        <div class="sec hl">
+          <span class="chev">›</span><span class="lbl">Inactive · 3</span
+          ><span style="flex: 1"></span><span>11h</span>
+        </div>
+        <div class="threads">Threads</div>
+        <div class="gen">⌄ GENERAL · 1<span class="rule"></span></div>
+        <div class="r sel">
+          <span class="chev"></span><span class="t">Azure Transfer Request Fol…</span
+          ><span class="m">5m</span>
+        </div>
+        <div class="note">
+          Idle PMs fold into one line. The time shown is the newest activity among them.
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="cap"><b>B · Expanded</b></div>
+        <div class="r">
+          <span class="chev">⌄</span><span class="pm"></span><span class="t">Router</span
+          ><span class="m">3m</span>
+        </div>
+        <div class="r child">
+          <span class="dot"></span><span class="t">Review Desk General deliv…</span
+          ><span class="m">3m</span>
+        </div>
+        <div class="r">
+          <span class="chev"></span><span class="pm"></span><span class="t">G3</span
+          ><span class="m">16m</span>
+        </div>
+        <div class="sec"><span class="chev">⌄</span><span class="lbl">Inactive · 3</span></div>
+        <div class="r dimrow inact">
+          <span class="pm"></span><span class="t">Ninja Bitlocker</span><span class="m">11h</span>
+        </div>
+        <div class="r dimrow inact hover">
+          <span class="pm"></span><span class="t">Mac Setup</span><span class="msg">Message</span>
+        </div>
+        <div class="r dimrow inact">
+          <span class="pm"></span><span class="t">Halo Dispatch</span><span class="m">1d</span>
+        </div>
+        <div class="threads">Threads</div>
+        <div class="gen">⌄ GENERAL · 1<span class="rule"></span></div>
+        <div class="r sel">
+          <span class="chev"></span><span class="t">Azure Transfer Request Fol…</span
+          ><span class="m">5m</span>
+        </div>
+        <div class="note">
+          Click a PM to open its thread and type there. Hover shows a quick <b>Message</b> button.
+          Rows stay dimmed, the way idle PMs look today. Expanded or collapsed is remembered.
+        </div>
+      </div>
+
+      <div class="panel full">
+        <div class="cap">
+          <b>C · An inactive PM becomes active (you message it, or a child or schedule starts)</b>
+        </div>
+        <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 14px">
+          <div>
+            <div class="r">
+              <span class="chev"></span><span class="pm"></span><span class="t">G3</span
+              ><span class="m">16m</span>
+            </div>
+            <div class="r">
+              <span class="chev">⌄</span><span class="pm"></span><span class="t">Mac Setup</span
+              ><span class="m">now</span>
+            </div>
+            <div class="r child">
+              <span class="dot"></span><span class="t">Re-pair Mac helper</span
+              ><span class="m">now</span>
+            </div>
+            <div class="sec">
+              <span class="chev">›</span><span class="lbl">Inactive · 2</span
+              ><span style="flex: 1"></span><span>11h</span>
+            </div>
+          </div>
+          <div class="note" style="margin-top: 0">
+            Mac Setup goes back into the main list, sorted by activity like the other PMs, and the
+            count drops to 2. Its row is not dimmed while it works. When it is idle again (no
+            running turn, no working or waiting child) and you have read its last message (no green
+            unread dot), it folds back in. There is no timer.<br /><span class="new"
+              >Not touched:</span
+            >
+            Desk stays pinned at the top, and General threads keep their own section.
+          </div>
+        </div>
+      </div>
+    </div>
+  </body>
+</html>

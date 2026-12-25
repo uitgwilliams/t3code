@@ -5,9 +5,17 @@ import {
   type ServerProvider,
 } from "@t3tools/contracts";
 import { createModelCapabilities } from "@t3tools/shared/model";
+import { applyUsageLimitsUpdate } from "@t3tools/provider-core/server/usageLimits";
 import { assert, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 
-import { hydrateCachedProvider } from "./providerStatusCache.ts";
+import {
+  hydrateCachedProvider,
+  readProviderStatusCache,
+  writeProviderStatusCache,
+} from "./providerStatusCache.ts";
 
 const emptyCapabilities = createModelCapabilities({ optionDescriptors: [] });
 const CODEX_DRIVER = ProviderDriverKind.make("codex");
@@ -91,4 +99,35 @@ it.layer(NodeServices.layer)("providerStatusCache", (it) => {
       },
     );
   });
+
+  it.effect("persists the Codex probe timestamp when a turn updates only one window", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const filePath = path.join(dir, "codex.json");
+      const session = {
+        id: "primary",
+        kind: "session",
+        label: "Session",
+        usedPercent: 90,
+      } as const;
+      const weekly = { id: "secondary", kind: "weekly", label: "Weekly", usedPercent: 40 } as const;
+      const checkedAt = "2026-04-10T12:00:00.000Z";
+      const turnUpdate = { ...session, usedPercent: 100 };
+      const usageLimits = applyUsageLimitsUpdate({
+        previous: { checkedAt, windows: [session, weekly] },
+        update: { windows: [turnUpdate] },
+        checkedAt: "2026-04-10T12:01:00.000Z",
+      });
+      yield* writeProviderStatusCache({
+        filePath,
+        provider: makeProvider(CODEX_DRIVER, { usageLimits }),
+      });
+      assert.deepStrictEqual((yield* readProviderStatusCache(filePath))?.usageLimits, {
+        checkedAt,
+        windows: [turnUpdate, weekly],
+      });
+    }),
+  );
 });

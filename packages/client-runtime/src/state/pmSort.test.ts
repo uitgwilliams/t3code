@@ -1,10 +1,14 @@
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 import { presentThreadShell } from "./models.ts";
 import { v2Project, v2ThreadShell } from "./orchestrationV2TestFixtures.ts";
-import { buildThreadListV2LeadItems } from "./threadListV2.ts";
-import { PM_URGENCY, sortPmEntries, type PmUrgency } from "./pmSort.ts";
+import {
+  buildThreadListLeadItems,
+  buildThreadListRowItems,
+  splitThreadListLeadThreads,
+} from "./threadList.ts";
+import { isInactivePm, PM_URGENCY, sortPmEntries, type PmUrgency } from "./pmSort.ts";
 
 const time = "2026-11-30T18:00:00.000Z";
 const pm = (title: string, urgency: PmUrgency, activity: number, pinOrderKey?: string) => ({
@@ -99,10 +103,163 @@ it("orders mobile PMs by their unsettled subthreads' activity", () => {
     now: "2026-11-30T20:00:00.000Z",
   };
   const order = (member: typeof worker) =>
-    buildThreadListV2LeadItems({ ...input, relatedThreads: [member] }).map(
-      ({ thread }) => thread.id,
-    );
+    buildThreadListLeadItems({ ...input, relatedThreads: [member] }).map(({ thread }) => thread.id);
 
   expect(order(worker)).toEqual([older.id, newer.id]);
   expect(order({ ...worker, settledOverride: "settled" })).toEqual([newer.id, older.id]);
+});
+
+describe("inactive PM fold", () => {
+  const environmentId = EnvironmentId.make("local");
+  const lead = presentThreadShell(environmentId, v2ThreadShell);
+  const running = presentThreadShell(environmentId, {
+    ...v2ThreadShell,
+    status: "running",
+    latestRunId: RunId.make("running"),
+  });
+  const completed = presentThreadShell(environmentId, {
+    ...v2ThreadShell,
+    status: "completed",
+    latestRunId: RunId.make("completed"),
+  });
+  const unread = { ...completed, lastVisitedAt: "2026-06-19T23:00:00.000Z" };
+  const child = {
+    ...lead,
+    id: ThreadId.make("child"),
+    lineage: {
+      rootThreadId: lead.id,
+      parentThreadId: lead.id,
+      relationshipToParent: "subagent" as const,
+    },
+  };
+
+  it.each([
+    { reason: "a running turn", pm: running, inactive: false },
+    {
+      reason: "a runtime failure without a failed run",
+      pm: { ...lead, latestRun: null, runtime: { ...running.runtime!, status: "failed" as const } },
+      inactive: false,
+    },
+    { reason: "a working child", member: { ...child, runtime: running.runtime }, inactive: false },
+    {
+      reason: "an unseen failed child run",
+      member: {
+        ...child,
+        lastVisitedAt: null,
+        latestRun: { ...completed.latestRun!, status: "failed" as const },
+      },
+      inactive: false,
+    },
+    {
+      reason: "a waiting child",
+      member: { ...child, runtime: running.runtime, blockedOnThreadWait: true },
+      inactive: false,
+    },
+    {
+      reason: "a child with pending input",
+      member: { ...child, hasPendingUserInput: true },
+      inactive: false,
+    },
+    { reason: "an unread final message", pm: unread, inactive: false },
+    {
+      reason: "an unsettled failed child",
+      pm: { ...lead, unsettledSubagentOutcomes: { done: 0, failed: 1 } },
+      inactive: false,
+    },
+    {
+      reason: "an unseen failed run",
+      pm: {
+        ...completed,
+        lastVisitedAt: null,
+        latestRun: { ...completed.latestRun!, status: "failed" as const },
+      },
+      inactive: false,
+    },
+    {
+      reason: "a read final message and idle child",
+      pm: { ...completed, lastVisitedAt: completed.updatedAt },
+      member: child,
+      inactive: true,
+    },
+  ])("classifies $reason", ({ pm = lead, member, inactive }) => {
+    const [row] = buildThreadListLeadItems({
+      projects: [{ ...v2Project, environmentId, leadThreadId: pm.id }],
+      threads: member === undefined ? [pm] : [pm, member],
+      snoozed: new Set(),
+      settled: new Set(),
+      now: time,
+    });
+    expect(row?.pmInactive).toBe(inactive);
+  });
+
+  it("keeps Desk visible when idle", () => {
+    expect(isInactivePm(lead, true, false)).toBe(false);
+    expect(isInactivePm(lead, false, false)).toBe(true);
+  });
+  it("puts the fold before ordinary threads and shows the newest activity", () => {
+    const older = { ...lead, id: ThreadId.make("older"), updatedAt: "2026-11-30T17:00:00.000Z" };
+    const newer = { ...lead, id: ThreadId.make("newer"), updatedAt: "2026-11-30T17:55:00.000Z" };
+    const row = (thread: typeof lead) => ({
+      thread,
+      variant: "card" as const,
+      snoozed: false,
+      pinned: false,
+      wokeAt: null,
+      isLast: false,
+    });
+    const split = splitThreadListLeadThreads({
+      projects: [{ ...v2Project, environmentId, leadThreadId: unread.id }],
+      threads: [unread],
+      now: time,
+    });
+    expect(split.idlePmSortKeys.has(`${environmentId}:${unread.id}`)).toBe(true);
+    expect(split.inactivePmKeys.has(`${environmentId}:${unread.id}`)).toBe(false);
+    const list = (expanded?: boolean, selectedThreadKey?: string) =>
+      buildThreadListRowItems({
+        items: [
+          { ...row(lead), leadKind: "desk" },
+          {
+            ...row(older),
+            leadKind: "pm",
+            pmInactive: true,
+            pmActivity: Date.parse(older.updatedAt),
+          },
+          {
+            ...row(newer),
+            leadKind: "pm",
+            pmInactive: true,
+            pmActivity: Date.parse(newer.updatedAt),
+          },
+          row({ ...lead, id: ThreadId.make("ordinary") }),
+        ],
+        pendingTasks: [],
+        selectedThreadKey: selectedThreadKey ?? null,
+        showPinnedSections: true,
+        ...(expanded === undefined ? {} : { inactivePmExpanded: expanded }),
+        snoozeLabelNow: time,
+      });
+    expect(list(false).map(({ key }) => key)).toEqual([
+      `list-thread:local:${lead.id}`,
+      "list-inactive-pms",
+      "list-thread:local:ordinary",
+    ]);
+    expect(list(false, `local:${older.id}`).map(({ key }) => key)).toContain(
+      "list-thread:local:older",
+    );
+    expect(list(true)[1]).toMatchObject({ timeLabel: "" });
+    expect(list(false)[1]).toMatchObject({ count: 2, timeLabel: "5m", expanded: false });
+    expect(list().map(({ key }) => key)).toEqual([
+      `list-thread:local:${lead.id}`,
+      "list-thread:local:older",
+      "list-thread:local:newer",
+      "list-thread:local:ordinary",
+    ]);
+    expect(list(true).map(({ key }) => key)).toEqual([
+      `list-thread:local:${lead.id}`,
+      "list-inactive-pms",
+      "list-thread:local:older",
+      "list-thread:local:newer",
+      "list-thread:local:ordinary",
+    ]);
+  });
 });

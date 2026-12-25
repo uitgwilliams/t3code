@@ -14,9 +14,12 @@ import {
 import * as Context from "effect/Context";
 import type * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import { computeDpopAccessTokenHash } from "@t3tools/shared/dpop";
 import * as Fiber from "effect/Fiber";
 import type { McpToolExposureMode } from "@t3tools/provider-core/server/mcpSession";
 import { formatThreadLink, hostedThreadLink } from "@t3tools/shared/threadLinks";
+
+import type { AnsweringClientContext } from "../orchestration-v2/UserInputProvenance.ts";
 
 const ALL_MCP_CAPABILITIES = [
   "preview",
@@ -55,6 +58,8 @@ export interface McpClientCaller {
   readonly narrowedTo?: ClientModes | undefined;
   /** A linked environment's thread this request is made for (`T3-Sender-Thread`). */
   readonly senderThread?: OrchestrationV2LinkedSender | undefined;
+  /** Remote child thread id attested by a linked environment's recorded task (`T3-Delegated-Child`). */
+  readonly delegatedChildThreadId?: ThreadId | undefined;
   /** An outside client's thread links go through this hosted app, as Copy thread's do. */
   readonly hostedAppUrl?: string | undefined;
 }
@@ -79,6 +84,22 @@ export const LINK_EXPIRES_AT_HEADER = "t3-link-expires-at";
  * it. Read only from a linked client.
  */
 export const SENDER_THREAD_HEADER = "t3-sender-thread";
+
+/**
+ * `T3-Delegated-Child: <URI-encoded threadId>`: set by a linked environment only when
+ * forwarding a card answer for a target with a reserved delegated launch in the calling
+ * thread's task records. Read only from a linked client; never stored, logged or shown.
+ */
+export const DELEGATED_CHILD_HEADER = "t3-delegated-child";
+
+/** Only RemoteDelegation requests this launch namespace over a peer link. */
+export const DELEGATED_LAUNCH_HEADER = "t3-delegated-launch";
+
+export const delegatedLaunchNamespace = (accessToken: string) =>
+  `linked-delegation:${computeDpopAccessTokenHash(accessToken)}`;
+
+/** A header because older peers reject unknown tool arguments. */
+export const QUESTION_CURSOR_HEADER = "t3-question-cursor";
 
 /**
  * `T3-Link-Label: <URI-encoded name>`: a linked environment's current name. The
@@ -155,13 +176,14 @@ export const withRuntimeModeCeiling = (
 
 /** Thread callers default to their own thread; client callers need thread for tools that act as the caller. */
 export interface McpInvocationScope {
+  readonly questionCursor?: string | undefined;
   readonly environmentId: EnvironmentId;
   readonly capabilities: ReadonlySet<McpCapability>;
   readonly issuedAt: number;
   readonly requestNamespace: string;
   readonly thread: McpThreadCaller | undefined;
   readonly client: McpClientCaller | undefined;
-  /** False while the Linked environments beta is off here; `/mcp` reads it per request. */
+  /** False while a managed policy turns links off here. */
   readonly linkedEnvironments?: boolean;
   /** The Agent feedback mode here; `/mcp` reads it per request. Unset is off. */
   readonly agentFeedback?: AgentFeedbackMode;
@@ -169,6 +191,8 @@ export interface McpInvocationScope {
   readonly runtimeModeCeiling?: RuntimeMode | undefined;
   /** True while Labs → Workflows is on here; `/mcp` reads it per request. Unset is off. */
   readonly workflows?: boolean;
+  /** True while Labs → Thread groups is on here; `/mcp` reads it per request. Unset is off. */
+  readonly threadGroups?: boolean;
   /**
    * The origin this `/mcp` request reached, e.g. a T3 Connect tunnel. Hosted clients cannot
    * see the URL they were configured with, so links they must fetch carry it. Unset in-process.
@@ -204,6 +228,20 @@ export class McpInvocationContext extends Context.Service<
 
 export const pendingUploadOwner = (scope: McpInvocationScope): string =>
   scope.thread?.threadId ?? scope.requestNamespace;
+
+export const logicalRequestOwner = (scope: McpInvocationScope): ReadonlyArray<string> => {
+  if (scope.thread !== undefined) return ["thread", scope.thread.threadId];
+  const client = scope.client;
+  if (client?.senderThread !== undefined) {
+    return [
+      "linked-thread",
+      client.sessionId,
+      client.senderThread.environmentId,
+      client.senderThread.threadId,
+    ];
+  }
+  return ["client", client?.sessionId ?? scope.requestNamespace];
+};
 
 /**
  * `McpSchema.EnabledWhen` for tools a delegated child must not see or call.
@@ -252,11 +290,18 @@ export const linkedCallersOnly = (): boolean => {
   return scope?.client?.linked === true;
 };
 
-/** `McpSchema.EnabledWhen` for tools that only serve links, hidden while the beta is off. */
+/** `McpSchema.EnabledWhen` for tools that only serve links, hidden while a policy turns them off. */
 export const hiddenWhileLinksOff = (): boolean => {
   const fiber = Fiber.getCurrent();
   const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
   return scope?.linkedEnvironments !== false;
+};
+
+/** `McpSchema.EnabledWhen` for thread group tools. Discovery only: the handler refuses the call too. */
+export const hiddenWhileThreadGroupsOff = (): boolean => {
+  const fiber = Fiber.getCurrent();
+  const scope = fiber && Context.getOrUndefined(fiber.context, McpInvocationContext);
+  return scope?.threadGroups === true;
 };
 
 /** `McpSchema.EnabledWhen` for agent feedback tools, for every client including `t3 feedback`. */
@@ -338,3 +383,35 @@ export const requireThreadScope = (scope: McpInvocationScope, operation: string)
   scope.thread === undefined
     ? Effect.fail(threadCallerRequired(operation))
     : Effect.succeed(scope as McpThreadInvocationScope);
+
+export const mcpAnsweringClient = (scope: McpInvocationScope): AnsweringClientContext => {
+  if (scope.thread !== undefined) {
+    return {
+      authKind: scope.thread.subagent === true ? "delegatedChild" : "agentThread",
+      sessionId: scope.thread.providerSessionId,
+      threadId: scope.thread.threadId,
+      agentOriginated: true,
+    };
+  }
+  const client = scope.client;
+  if (client === undefined) {
+    return { authKind: "mcpClient", sessionId: scope.requestNamespace, agentOriginated: true };
+  }
+  return {
+    authKind: "mcpClient",
+    sessionId: client.sessionId,
+    sessionMethod: "bearer-access-token",
+    agentOriginated: true,
+    ...(client.linked === true
+      ? {
+          linked: {
+            sessionId: client.sessionId,
+            ...(client.senderThread === undefined ? {} : { senderThread: client.senderThread }),
+            ...(client.delegatedChildThreadId === undefined
+              ? {}
+              : { delegatedChildThreadId: client.delegatedChildThreadId }),
+          },
+        }
+      : {}),
+  };
+};

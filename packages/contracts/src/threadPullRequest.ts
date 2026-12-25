@@ -85,10 +85,28 @@ export const ThreadPullRequestKey = Schema.Struct({
 });
 export type ThreadPullRequestKey = typeof ThreadPullRequestKey.Type;
 
+/** State `pr_watch_fast_wake` keeps on a watch; absent while the flag is off. */
+const ThreadPullRequestWatchFastWake = Schema.Struct({
+  isDraft: Schema.Boolean,
+  /** The host's last `readyForReviewAt`, compared only with later host values. */
+  readyForReviewAt: Schema.optional(IsoDateTime),
+  /** Open from a ready wake until a check run since then finishes and wakes the watch. */
+  readyEpoch: Schema.optional(
+    Schema.Struct({
+      /** Checks seen pending since the epoch opened. */
+      ran: Schema.Array(TrimmedNonEmptyString),
+      staleTold: Schema.optional(Schema.Literal(true)),
+    }),
+  ),
+});
+
 export const ThreadPullRequestWatch = Schema.Struct({
   startedAt: IsoDateTime,
   headSha: Schema.NullOr(TrimmedNonEmptyString),
   failedChecks: Schema.Array(TrimmedNonEmptyString),
+  reportedCheckOutcomes: Schema.optional(Schema.Array(Schema.Literals(["passed", "failed"]))),
+  /** Workflow runs and known attempts already covered by a completed result on this head. */
+  reportedCheckRuns: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   passed: Schema.Boolean,
   passedChecks: Schema.Array(TrimmedNonEmptyString).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
@@ -126,12 +144,17 @@ export const ThreadPullRequestWatch = Schema.Struct({
    * watch keep its thread waiting; absent on watches not read since it existed.
    */
   checksPending: Schema.optional(Schema.Boolean),
+  /** When a push cleared the checks answer, until the host catches up. */
+  pushedAt: Schema.optional(IsoDateTime),
   /** How long the watch holds its thread. Absent means until every check finished. */
   until: Schema.optional(Schema.Literal("merged")),
   /** The delegated task on a child thread that started or refreshed this watch. */
   delegatedTaskId: Schema.optional(NodeId),
   /** Set on an ended watch when Stop cleared a watch that was still holding its task. */
   stopped: Schema.optional(Schema.Literal(true)),
+  fastWake: Schema.optional(ThreadPullRequestWatchFastWake),
+  /** Set on an ended watch when Stop cleared it, so the next turn is told once. */
+  stoppedAt: Schema.optional(IsoDateTime),
 });
 export type ThreadPullRequestWatch = typeof ThreadPullRequestWatch.Type;
 
@@ -145,6 +168,7 @@ export const ThreadPullRequestLink = Schema.Struct({
   /** An actual browser or clone URL; older agent display URLs may be synthesized. */
   repositoryWebUrl: Schema.optional(TrimmedNonEmptyString),
   source: ThreadPullRequestLinkSource,
+  reviewTarget: Schema.optional(Schema.Boolean),
   linkedAt: IsoDateTime,
   snapshot: Schema.NullOr(ThreadPullRequestSnapshot),
   stack: Schema.NullOr(ThreadPullRequestStack),

@@ -416,11 +416,12 @@ jobs:
           fi
 
   # Isolated publish job: holds contents: write without checking out build code
-  # or running dependency installs or project scripts.
+  # or running dependency installs or project scripts. The write token stays on the
+  # primary host, and the job waits if that host is down.
   publish:
     name: Create release draft
     needs: release
-    runs-on: [self-hosted, linux, bair-h1]
+    runs-on: [self-hosted, linux, bair-h1, uit-gwdev-only]
     timeout-minutes: 10
     permissions:
       contents: write

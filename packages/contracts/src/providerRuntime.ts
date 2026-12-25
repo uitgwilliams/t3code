@@ -71,6 +71,13 @@ const TurnTokenUsageCommonFields = {
   otherUsage: Schema.optional(
     Schema.Struct({ inputTokens: NonNegativeInt, outputTokens: NonNegativeInt }),
   ),
+  // Provider-reported USD cost summed across steps (even when 0); not OpenCode Go allowance.
+  rawCostUsd: Schema.optional(
+    Schema.Number.check(Schema.isFinite(), Schema.isGreaterThanOrEqualTo(0)),
+  ).annotate({
+    description:
+      "Provider-reported USD cost summed across the turn's steps, even when 0. Provider-reported cost, NOT OpenCode Go allowance.",
+  }),
 };
 export const TurnTokenUsage = Schema.Union([
   Schema.Struct({
