@@ -234,6 +234,8 @@ function layerPool(
           zoomMain: () => Effect.die("unexpected zoom"),
           allowThreadPopout: () => Effect.void,
           revealThreadPopout: () => Effect.void,
+          allowMonitorsPopoutRestore: () => Effect.succeed(false),
+          forgetMonitorsPopout: Effect.void,
           threadPopout: () => Effect.succeedNone,
           runMainContentsCommand:
             options.onMainContentsCommand ?? (() => Effect.die("unexpected main contents command")),

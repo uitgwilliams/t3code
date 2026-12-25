@@ -653,6 +653,24 @@ export const revealThreadPopout = DesktopIpc.makeIpcMethod({
   }),
 });
 
+export const allowMonitorsPopoutRestore = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.ALLOW_MONITORS_POPOUT_RESTORE_CHANNEL,
+  payload: Schema.String,
+  result: Schema.Boolean,
+  handler: Effect.fn("desktop.ipc.window.allowMonitorsPopoutRestore")(function* (name) {
+    return yield* (yield* DesktopWindow.DesktopWindow).allowMonitorsPopoutRestore(name);
+  }),
+});
+
+export const forgetMonitorsPopout = DesktopIpc.makeIpcMethod({
+  channel: IpcChannels.FORGET_MONITORS_POPOUT_CHANNEL,
+  payload: Schema.Undefined,
+  result: Schema.Void,
+  handler: Effect.fn("desktop.ipc.window.forgetMonitorsPopout")(function* () {
+    yield* (yield* DesktopWindow.DesktopWindow).forgetMonitorsPopout;
+  }),
+});
+
 const htmlFullscreenStates = new WeakMap<
   Electron.BrowserWindow,
   { owned: boolean; leaving: boolean }

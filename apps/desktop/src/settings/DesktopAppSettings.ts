@@ -39,6 +39,9 @@ export interface DesktopSettings {
   readonly linuxPasswordStore: LinuxPasswordStorePreference;
   readonly mainWindowBounds: DesktopWindowBounds | null;
   readonly mainWindowMaximized: boolean;
+  readonly monitorsWindowBounds: DesktopWindowBounds | null;
+  readonly monitorsWindowMaximized: boolean;
+  readonly monitorsWindowPoppedOut: boolean;
   readonly serverExposureMode: DesktopServerExposureMode;
   readonly tailscaleServeEnabled: boolean;
   readonly tailscaleServePort: number;
@@ -81,6 +84,9 @@ export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   linuxPasswordStore: DEFAULT_LINUX_PASSWORD_STORE,
   mainWindowBounds: null,
   mainWindowMaximized: false,
+  monitorsWindowBounds: null,
+  monitorsWindowMaximized: false,
+  monitorsWindowPoppedOut: false,
   serverExposureMode: "local-only",
   tailscaleServeEnabled: false,
   tailscaleServePort: DEFAULT_TAILSCALE_SERVE_PORT,
@@ -109,6 +115,9 @@ const DesktopSettingsDocument = Schema.Struct({
   linuxPasswordStore: optionalReadableKey(Schema.Unknown),
   mainWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
   mainWindowMaximized: optionalReadableKey(Schema.Boolean),
+  monitorsWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
+  monitorsWindowMaximized: optionalReadableKey(Schema.Boolean),
+  monitorsWindowPoppedOut: optionalReadableKey(Schema.Boolean),
   serverExposureMode: optionalReadableKey(DesktopServerExposureModeSchema),
   tailscaleServeEnabled: optionalReadableKey(Schema.Boolean),
   tailscaleServePort: optionalReadableKey(Schema.Number),
@@ -172,6 +181,13 @@ export class DesktopAppSettings extends Context.Service<
       bounds: DesktopWindowBounds,
       isMaximized: boolean,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setMonitorsWindowBounds: (
+      bounds: DesktopWindowBounds,
+      isMaximized: boolean,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
+    readonly setMonitorsWindowPoppedOut: (
+      poppedOut: boolean,
+    ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
     readonly setServerExposureMode: (
       mode: DesktopServerExposureMode,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
@@ -225,6 +241,7 @@ function normalizeDesktopSettingsDocument(
   defaultSettings: DesktopSettings,
 ): DesktopSettings {
   const mainWindowBounds = normalizeMainWindowBounds(parsed.mainWindowBounds);
+  const monitorsWindowBounds = normalizeMainWindowBounds(parsed.monitorsWindowBounds);
   const parsedUpdateChannel = Option.fromNullishOr(parsed.updateChannel);
   const isLegacySettings = parsed.updateChannelConfiguredByUser === undefined;
   const updateChannelConfiguredByUser =
@@ -242,6 +259,10 @@ function normalizeDesktopSettingsDocument(
     linuxPasswordStore: normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore),
     mainWindowBounds,
     mainWindowMaximized: mainWindowBounds !== null && parsed.mainWindowMaximized === true,
+    monitorsWindowBounds,
+    monitorsWindowMaximized:
+      monitorsWindowBounds !== null && parsed.monitorsWindowMaximized === true,
+    monitorsWindowPoppedOut: parsed.monitorsWindowPoppedOut === true,
     serverExposureMode:
       parsed.serverExposureMode === "network-accessible" ? "network-accessible" : "local-only",
     tailscaleServeEnabled: parsed.tailscaleServeEnabled === true,
@@ -275,6 +296,15 @@ function toDesktopSettingsDocument(
   }
   if (settings.mainWindowMaximized) {
     document.mainWindowMaximized = true;
+  }
+  if (settings.monitorsWindowBounds !== null) {
+    document.monitorsWindowBounds = settings.monitorsWindowBounds;
+  }
+  if (settings.monitorsWindowMaximized) {
+    document.monitorsWindowMaximized = true;
+  }
+  if (settings.monitorsWindowPoppedOut) {
+    document.monitorsWindowPoppedOut = true;
   }
   if (settings.serverExposureMode !== defaults.serverExposureMode) {
     document.serverExposureMode = settings.serverExposureMode;
@@ -332,6 +362,27 @@ function setMainWindowBounds(
         mainWindowBounds: bounds,
         mainWindowMaximized: isMaximized,
       };
+}
+
+function setMonitorsWindowBounds(
+  settings: DesktopSettings,
+  bounds: DesktopWindowBounds,
+  isMaximized: boolean,
+): DesktopSettings {
+  return settings.monitorsWindowBounds !== null &&
+    desktopWindowBoundsEquivalence(settings.monitorsWindowBounds, bounds) &&
+    settings.monitorsWindowMaximized === isMaximized
+    ? settings
+    : { ...settings, monitorsWindowBounds: bounds, monitorsWindowMaximized: isMaximized };
+}
+
+function setMonitorsWindowPoppedOut(
+  settings: DesktopSettings,
+  poppedOut: boolean,
+): DesktopSettings {
+  return settings.monitorsWindowPoppedOut === poppedOut
+    ? settings
+    : { ...settings, monitorsWindowPoppedOut: poppedOut };
 }
 
 function setTailscaleServe(
@@ -576,6 +627,16 @@ export const make = Effect.gen(function* () {
         return yield* persist((settings) => setMainWindowBounds(settings, bounds, isMaximized));
       },
     ),
+    setMonitorsWindowBounds: Effect.fn("desktop.settings.setMonitorsWindowBounds")(
+      function* (bounds, isMaximized) {
+        return yield* persist((settings) => setMonitorsWindowBounds(settings, bounds, isMaximized));
+      },
+    ),
+    setMonitorsWindowPoppedOut: Effect.fn("desktop.settings.setMonitorsWindowPoppedOut")(
+      function* (poppedOut) {
+        return yield* persist((settings) => setMonitorsWindowPoppedOut(settings, poppedOut));
+      },
+    ),
     setServerExposureMode: Effect.fn("desktop.settings.setServerExposureMode")(function* (mode) {
       yield* Effect.annotateCurrentSpan({ mode });
 
@@ -655,6 +716,16 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
         setServerExposureMode: Effect.fn("DesktopAppSettings.setServerExposureMode")(
           function (mode) {
             return update((settings) => setServerExposureMode(settings, mode));
+          },
+        ),
+        setMonitorsWindowBounds: Effect.fn("DesktopAppSettings.setMonitorsWindowBounds")(
+          function (bounds, isMaximized) {
+            return update((settings) => setMonitorsWindowBounds(settings, bounds, isMaximized));
+          },
+        ),
+        setMonitorsWindowPoppedOut: Effect.fn("DesktopAppSettings.setMonitorsWindowPoppedOut")(
+          function (poppedOut) {
+            return update((settings) => setMonitorsWindowPoppedOut(settings, poppedOut));
           },
         ),
         setTailscaleServe: Effect.fn("DesktopAppSettings.setTailscaleServe")(function (input) {

@@ -26,6 +26,9 @@ const DesktopSettingsPatch = Schema.Struct({
     ),
   ),
   mainWindowMaximized: Schema.optionalKey(Schema.Boolean),
+  monitorsWindowBounds: Schema.optionalKey(Schema.NullOr(Schema.Unknown)),
+  monitorsWindowMaximized: Schema.optionalKey(Schema.Unknown),
+  monitorsWindowPoppedOut: Schema.optionalKey(Schema.Unknown),
   serverExposureMode: Schema.optionalKey(Schema.Literals(["local-only", "network-accessible"])),
   tailscaleServeEnabled: Schema.optionalKey(Schema.Boolean),
   tailscaleServePort: Schema.optionalKey(Schema.Number),
@@ -241,6 +244,62 @@ describe("DesktopSettings", () => {
     ),
   );
 
+  it.effect("keeps the Monitors window's place and state apart from the main window's", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        const bounds = { x: -1200, y: 40, width: 900, height: 700 };
+
+        yield* settings.setMonitorsWindowBounds(bounds, true);
+        yield* settings.setMonitorsWindowPoppedOut(true);
+
+        assert.deepEqual(
+          yield* decodeDesktopSettingsPatch(
+            yield* fileSystem.readFileString(environment.desktopSettingsPath),
+          ),
+          {
+            monitorsWindowBounds: bounds,
+            monitorsWindowMaximized: true,
+            monitorsWindowPoppedOut: true,
+          },
+        );
+        const restored = yield* Effect.gen(function* () {
+          return yield* (yield* DesktopAppSettings.DesktopAppSettings).load;
+        }).pipe(Effect.provide(DesktopAppSettings.layer));
+        assert.deepEqual(restored.monitorsWindowBounds, bounds);
+        assert.isTrue(restored.monitorsWindowMaximized);
+        assert.isTrue(restored.monitorsWindowPoppedOut);
+        assert.isNull(restored.mainWindowBounds);
+      }),
+    ),
+  );
+
+  it.effect("ignores broken Monitors window values", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const settings = yield* DesktopAppSettings.DesktopAppSettings;
+        yield* writeSettingsPatch({
+          monitorsWindowBounds: { x: 0, y: 0, width: "wide", height: 700 },
+          monitorsWindowMaximized: true,
+          monitorsWindowPoppedOut: "yes",
+          serverExposureMode: "network-accessible",
+        });
+
+        const loaded = yield* settings.load;
+        assert.isNull(loaded.monitorsWindowBounds);
+        assert.isFalse(loaded.monitorsWindowMaximized);
+        assert.isFalse(loaded.monitorsWindowPoppedOut);
+        assert.equal(loaded.serverExposureMode, "network-accessible");
+
+        // Readable numbers, but no window anyone could use.
+        yield* writeSettingsPatch({ monitorsWindowBounds: { x: 0, y: 0, width: 1, height: 1 } });
+        assert.isNull((yield* settings.load).monitorsWindowBounds);
+      }),
+    ),
+  );
+
   it.effect("migrates legacy implicit update channels to the runtime default", () =>
     withSettings(
       Effect.gen(function* () {
@@ -256,6 +315,9 @@ describe("DesktopSettings", () => {
           localEnvironmentEnabled: false,
           mainWindowBounds: null,
           mainWindowMaximized: false,
+          monitorsWindowBounds: null,
+          monitorsWindowMaximized: false,
+          monitorsWindowPoppedOut: false,
           serverExposureMode: "local-only",
           tailscaleServeEnabled: false,
           tailscaleServePort: 443,
@@ -286,6 +348,9 @@ describe("DesktopSettings", () => {
           localEnvironmentEnabled: false,
           mainWindowBounds: null,
           mainWindowMaximized: false,
+          monitorsWindowBounds: null,
+          monitorsWindowMaximized: false,
+          monitorsWindowPoppedOut: false,
           serverExposureMode: "local-only",
           tailscaleServeEnabled: false,
           tailscaleServePort: 443,

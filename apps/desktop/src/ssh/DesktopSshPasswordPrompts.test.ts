@@ -24,14 +24,18 @@ function makeTestWindow(
     readonly isDestroyedError?: unknown;
     readonly isMinimizedError?: unknown;
     readonly sendError?: unknown;
+    readonly minimized?: boolean;
+    readonly visible?: boolean;
   } = {},
 ) {
   const listeners = new Map<string, Set<() => void>>();
   const sentMessages: SentMessage[] = [];
   let destroyed = false;
-  let minimized = true;
+  let minimized = options.minimized ?? true;
+  let visible = options.visible ?? !minimized;
   let restored = false;
   let focused = false;
+  const presentation: string[] = [];
 
   const window = {
     isDestroyed: () => {
@@ -49,9 +53,17 @@ function makeTestWindow(
     restore: () => {
       restored = true;
       minimized = false;
+      visible = true;
+      presentation.push("restore");
+    },
+    isVisible: () => visible,
+    show: () => {
+      visible = true;
+      presentation.push("show");
     },
     focus: () => {
       focused = true;
+      presentation.push("focus");
     },
     once: (eventName: string, listener: () => void) => {
       const eventListeners = listeners.get(eventName) ?? new Set<() => void>();
@@ -75,6 +87,7 @@ function makeTestWindow(
   return {
     window,
     sentMessages,
+    presentation,
     isRestored: () => restored,
     isFocused: () => focused,
     closedListenerCount: () => listeners.get("closed")?.size ?? 0,
@@ -144,6 +157,24 @@ describe("DesktopSshPasswordPrompts", () => {
 
       yield* prompts.resolve({ requestId: request.requestId, password: "secret" });
       assert.equal(yield* Fiber.join(fiber), "secret");
+    }).pipe(Effect.provide(layer(testWindow.window)));
+  });
+
+  it.effect.each([
+    { state: "hidden", options: { minimized: false, visible: false }, steps: ["show", "focus"] },
+    { state: "visible", options: { minimized: false, visible: true }, steps: ["focus"] },
+    { state: "minimized", options: { minimized: true }, steps: ["restore", "focus"] },
+  ])("brings a $state window forward for the prompt", ({ options, steps }) => {
+    const testWindow = makeTestWindow(options);
+
+    return Effect.gen(function* () {
+      const prompts = yield* DesktopSshPasswordPrompts.DesktopSshPasswordPrompts;
+      yield* prompts
+        .request({ destination: "devbox", username: null, prompt: "Password", attempt: 1 })
+        .pipe(Effect.forkScoped);
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      assert.deepEqual(testWindow.presentation, steps);
     }).pipe(Effect.provide(layer(testWindow.window)));
   });
 

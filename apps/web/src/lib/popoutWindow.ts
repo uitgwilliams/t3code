@@ -144,13 +144,17 @@ function stylesLoaded(child: Document): Promise<unknown> {
 export async function openPopoutWindow<Loaded>(options: {
   /** How the desktop app knows the window, which it allows to open once. */
   readonly name: string;
+  /** Asks the desktop app for the window another way. False leaves it unopened. */
+  readonly allow?: () => Promise<boolean>;
   readonly signal: AbortSignal;
   readonly load: () => Promise<Loaded>;
   readonly commit: (shell: PopoutShell, loaded: Loaded) => void;
 }): Promise<"opened" | "abandoned" | "blocked"> {
   const { name, signal } = options;
-  await window.desktopBridge?.allowThreadPopout(name);
-  if (signal.aborted) return "abandoned";
+  const allowed = options.allow
+    ? await options.allow()
+    : await window.desktopBridge?.allowThreadPopout(name);
+  if (allowed === false || signal.aborted) return "abandoned";
   const child = window.open("about:blank", name, "popup");
   if (child === null) return "blocked";
   makeNodesWithThisDocument(child.document);
