@@ -735,9 +735,10 @@ export const make = Effect.gen(function* () {
     let mainHidden = false;
     // Every reveal ends in focus(), whoever asks. A window still leaving full screen is
     // visible, so it gets no `show` event: focus() is what cancels the pending hide.
+    // Focusing a window that is already hidden does not show it, so that hide still stands.
     const focusWindow = window.focus.bind(window);
     window.focus = () => {
-      mainHidden = false;
+      if (window.isVisible()) mainHidden = false;
       focusWindow();
     };
     yield* rendererHistory.register(window.webContents, { surface: "main" });

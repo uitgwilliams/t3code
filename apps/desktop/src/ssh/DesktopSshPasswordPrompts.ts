@@ -38,6 +38,8 @@ const DesktopSshPromptPresentationOperation = Schema.Literals([
   "check-window-after-send",
   "check-window-minimized",
   "restore-window",
+  "check-window-visible",
+  "show-window",
   "check-window-after-restore",
   "focus-window",
   "remove-window-close-listener",
@@ -457,6 +459,14 @@ export const make = Effect.fn("desktop.sshPasswordPrompts.make")(function* (
         );
         if (minimized) {
           yield* runPresentationOperation("restore-window", () => window.value.restore());
+        } else {
+          const visible = yield* runPresentationOperation("check-window-visible", () =>
+            window.value.isVisible(),
+          );
+          // The page in this window draws the prompt, and focus() does not show a hidden window.
+          if (!visible) {
+            yield* runPresentationOperation("show-window", () => window.value.show());
+          }
         }
         const unavailableAfterRestore = yield* runPresentationOperation(
           "check-window-after-restore",

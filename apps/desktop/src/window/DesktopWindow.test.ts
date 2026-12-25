@@ -1,3 +1,4 @@
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { DesktopSnapShotId } from "@t3tools/contracts";
@@ -50,6 +51,7 @@ import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import { QUIT_SHORTCUT_CHANNEL, SNAP_SHOT_EVENT_CHANNEL } from "../ipc/channels.ts";
 import { revealWindow } from "../ipc/methods/window.ts";
+import * as DesktopSshPasswordPrompts from "../ssh/DesktopSshPasswordPrompts.ts";
 import * as DesktopServerExposure from "../backend/DesktopServerExposure.ts";
 import * as DesktopWindow from "./DesktopWindow.ts";
 import { QUIT_HOLD_DURATION_MS } from "./QuitHold.ts";
@@ -118,6 +120,13 @@ function makeFakeBrowserWindow() {
     toggleDevTools: vi.fn(),
   };
 
+  // As Electron does: `show` is emitted only when the window was hidden.
+  let visible = true;
+  const show = () => {
+    if (visible) return;
+    visible = true;
+    windowListeners.get("show")?.();
+  };
   const window = {
     close: vi.fn(),
     destroy: vi.fn(),
@@ -125,12 +134,14 @@ function makeFakeBrowserWindow() {
     getBackgroundColor: vi.fn(() => "#000000"),
     getBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
     getNormalBounds: vi.fn(() => ({ x: 0, y: 0, width: 1100, height: 780 })),
-    hide: vi.fn(),
+    hide: vi.fn(() => {
+      visible = false;
+    }),
     isDestroyed: vi.fn(() => false),
     isFullScreen: vi.fn(() => false),
     isMaximized: vi.fn(() => false),
     isMinimized: vi.fn(() => false),
-    isVisible: vi.fn(() => true),
+    isVisible: vi.fn(() => visible),
     loadURL: vi.fn<(url: string) => Promise<void>>(() => Promise.resolve()),
     maximize: vi.fn(),
     on: vi.fn((eventName: string, listener: (...args: readonly unknown[]) => void) => {
@@ -139,6 +150,7 @@ function makeFakeBrowserWindow() {
     once: vi.fn((eventName: string, listener: (...args: readonly unknown[]) => void) => {
       windowListeners.set(eventName, listener);
     }),
+    removeListener: vi.fn(),
     restore: vi.fn(),
     setBackgroundColor: vi.fn(),
     setAutoHideCursor: vi.fn(),
@@ -147,8 +159,8 @@ function makeFakeBrowserWindow() {
     setTitle: vi.fn(),
     setTitleBarOverlay: vi.fn(),
     setWindowButtonPosition: vi.fn(),
-    show: vi.fn(),
-    showInactive: vi.fn(),
+    show: vi.fn(show),
+    showInactive: vi.fn(show),
     webContents,
   };
 
@@ -1614,6 +1626,48 @@ describe("DesktopWindow Monitors pop-out", () => {
           assert.equal(main.destroy.mock.calls.length, 0);
         }).pipe(Effect.provide(layer));
       }),
+  );
+
+  it.effect("closes a hidden main window with the pop-out after a focus that did not show it", () =>
+    Effect.gen(function* () {
+      const { main, layer, emit, openBoth } = yield* withMonitorsAndThread();
+      yield* Effect.gen(function* () {
+        const { monitors } = yield* openBoth;
+        emit(main, "close");
+        main.window.focus();
+        emitClosed(monitors);
+        assert.equal(main.destroy.mock.calls.length, 1);
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("shows a hidden main window for an SSH password prompt, and keeps it", () =>
+    Effect.gen(function* () {
+      const { main, layer, emit, openBoth } = yield* withMonitorsAndThread();
+      yield* Effect.gen(function* () {
+        const { monitors } = yield* openBoth;
+        const prompts = yield* DesktopSshPasswordPrompts.DesktopSshPasswordPrompts;
+        emit(main, "close");
+        assert.isFalse(main.window.isVisible());
+
+        yield* prompts
+          .request({ destination: "devbox", username: null, prompt: "Password", attempt: 1 })
+          .pipe(Effect.forkScoped);
+        yield* Effect.yieldNow;
+        yield* Effect.yieldNow;
+        assert.isTrue(main.window.isVisible());
+
+        emitClosed(monitors);
+        assert.equal(main.destroy.mock.calls.length, 0);
+      }).pipe(
+        Effect.provide(
+          DesktopSshPasswordPrompts.layer().pipe(
+            Layer.provideMerge(layer),
+            Layer.provide(NodeCrypto.layer),
+          ),
+        ),
+      );
+    }),
   );
 
   it.effect.each(["did-navigate", "render-process-gone"])(
