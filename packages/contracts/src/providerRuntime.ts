@@ -79,6 +79,7 @@ const TurnTokenUsageCommonFields = {
       "Provider-reported USD cost summed across the turn's steps, even when 0. Provider-reported cost, NOT OpenCode Go allowance.",
   }),
   // True only when every model step reported a cost and rawCostUsd holds all of it. Absent is unknown.
+  // A cost of 0 may mean OpenCode has no price for the model, not that the call was free.
   rawCostComplete: Schema.optional(Schema.Boolean),
 };
 export const TurnTokenUsage = Schema.Union([
