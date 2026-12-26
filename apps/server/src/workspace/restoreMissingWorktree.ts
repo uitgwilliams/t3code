@@ -172,16 +172,21 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
   // `git worktree add` refuses a non-empty target but accepts an empty one. Keep the folder
   // itself: Windows cannot remove a folder that is still a terminal's or provider's cwd.
   const clearLeftovers = (worktreePath: string) =>
-    rootGuard.claim(worktreePath).pipe(
-      Effect.andThen(fileSystem.readDirectory(worktreePath)),
-      Effect.flatMap((entries) =>
-        Effect.forEach(
-          entries,
-          (entry) => fileSystem.remove(path.join(worktreePath, entry), { recursive: true }),
-          { discard: true },
+    fileSystem
+      .readDirectory(worktreePath)
+      .pipe(
+        Effect.flatMap((entries) =>
+          Effect.forEach(
+            entries,
+            (entry) =>
+              Effect.andThen(
+                rootGuard.claim(worktreePath),
+                fileSystem.remove(path.join(worktreePath, entry), { recursive: true }),
+              ),
+            { discard: true },
+          ),
         ),
-      ),
-    );
+      );
   const taskFolders = yield* TaskFolders.TaskFolders;
   const pendingSubmodulesMark = Effect.fn("restoreMissingWorktree.pendingSubmodulesMark")(
     function* (worktreePath: string) {
@@ -250,7 +255,6 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
     createWorktreeOptions: GitVcsDriver.CreateWorktreeOptions,
   ) {
     const { cwd, worktreePath, branch } = input;
-    yield* rootGuard.claim(worktreePath);
     yield* gitWorkflow.pruneWorktrees({ cwd });
     const localBranchNames = yield* gitWorkflow.listLocalBranchNames(cwd);
     if (localBranchNames.includes(branch)) {
@@ -292,6 +296,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
   ) {
     let mark: string | null = null;
     yield* addCheckout(input, {
+      replaceMissing: true,
       progress: {
         onWorktreeClaimed: (worktreePath) =>
           recordPendingSubmodules(worktreePath).pipe(

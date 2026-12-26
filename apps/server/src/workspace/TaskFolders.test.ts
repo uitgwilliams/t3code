@@ -31,6 +31,7 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
@@ -1072,6 +1073,101 @@ it.live("keeps a task folder and its records while its location is missing", () 
       assert.deepEqual((yield* removeFolder).kept, []);
       assert.isNull(yield* taskFolders.find(taskFolder.root));
       for (const folder of [project, api]) assert.equal(yield* worktreeCount(folder), 1);
+    }),
+  ),
+);
+
+it.live.each(["missing", "an empty mount point"] as const)(
+  "keeps a task folder's checkout whose own location is %s",
+  (drive) =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, repository, worktreeCount } = yield* fixture;
+        const shop = path.join(tmp, "shop");
+        const api = yield* repository("shop/api");
+        const web = yield* repository("shop/web");
+        const tornDown = path.join(tmp, "torn-down");
+        const add = (name: string) =>
+          `git -C "$T3_PROJECT_ROOT/${name}" worktree add -q -b "$T3_WORKTREE_BRANCH" "$T3_WORKTREE_PROJECT_PATH/${name}"`;
+        yield* fileSystem.writeFileString(
+          path.join(shop, "t3.json"),
+          JSON.stringify({
+            worktreeLayout: {
+              create: `${add("api")} && ${add("web")}`,
+              remove: `touch "${tornDown}"`,
+            },
+          }),
+        );
+        state.workspaceRoot = shop;
+        state.trackedFolders = tracked(api, web);
+        yield* approveLayoutCommands;
+        const { taskFolder } = yield* create("feature");
+        const checkout = path.join(taskFolder.root, "api");
+        yield* (yield* makeWorktreeRootGuard).claim(checkout, checkout);
+        const unplugged = path.join(tmp, "unplugged");
+        yield* fileSystem.rename(checkout, unplugged);
+        if (drive === "an empty mount point") yield* fileSystem.makeDirectory(checkout);
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        const removeFolder = taskFolders.remove({
+          root: taskFolder.root,
+          force: true,
+          forget: true,
+          projectCommands: "permitted",
+        });
+
+        const { kept } = yield* removeFolder;
+
+        assert.deepEqual(
+          kept.map((entry) => entry.path),
+          [checkout],
+        );
+        assert.include(kept[0]?.reason, "is not available");
+        assert.isFalse(yield* fileSystem.exists(tornDown));
+        assert.equal(yield* worktreeCount(api), 2);
+        assert.deepEqual(
+          (yield* taskFolders.find(taskFolder.root))?.repositories.map(
+            (repository) => repository.worktreePath,
+          ),
+          [checkout],
+        );
+
+        yield* fileSystem.remove(checkout, { recursive: true, force: true });
+        yield* fileSystem.makeDirectory(taskFolder.root, { recursive: true });
+        yield* fileSystem.rename(unplugged, checkout);
+        assert.deepEqual((yield* removeFolder).kept, []);
+        assert.isNull(yield* taskFolders.find(taskFolder.root));
+        assert.equal(yield* worktreeCount(api), 1);
+      }),
+    ),
+);
+
+it.live("restores nothing while the location of one of its checkouts is missing", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, repository } = yield* fixture;
+      const project = yield* repository("shop");
+      const lib = yield* repository("shop/vendor/lib");
+      state.workspaceRoot = project;
+      state.trackedFolders = tracked(lib);
+      const { taskFolder, branch } = yield* create("first", [{ path: lib }]);
+      const checkout = taskFolder.repositories[0]!.worktreePath;
+      yield* (yield* makeWorktreeRootGuard).claim(checkout, checkout);
+      yield* fileSystem.rename(checkout, path.join(tmp, "unplugged"));
+      yield* fileSystem.remove(taskFolder.projectPath, { recursive: true });
+      const taskFolders = yield* TaskFolders.TaskFolders;
+
+      const refusal = yield* taskFolders
+        .restore({
+          taskFolder,
+          branch,
+          projectCommands: "permitted",
+          recreate: () => Effect.die("must not recreate"),
+        })
+        .pipe(Effect.flip);
+
+      assert.include(refusal.message, "is not available");
+      assert.isFalse(yield* fileSystem.exists(taskFolder.projectPath));
+      assert.deepEqual(yield* taskFolders.find(taskFolder.root), taskFolder);
     }),
   ),
 );

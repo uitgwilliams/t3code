@@ -142,7 +142,7 @@ it.live.each([
   "a folder T3 never marked",
   "a folder another server marked",
 ] as const)("prune keeps worktrees that are missing from %s", (reason) =>
-  run(({ fileSystem, path, parent, cwd, drive, git, saveSettings, registered }) =>
+  run(({ fileSystem, path, parent, cwd, drive, git, refused, saveSettings, registered }) =>
     Effect.gen(function* () {
       yield* git("worktree", "add", "-b", "kept-entry", path.join(drive, "checkout"));
       yield* fileSystem.remove(drive, { recursive: true });
@@ -181,6 +181,7 @@ it.live.each([
         ),
       );
       yield* started.pruneWorktrees({ cwd });
+      yield* refused(started.pruneWorktrees({ cwd, path: path.join(drive, "checkout") }));
 
       assert.include(yield* registered, "kept-entry");
     }),
@@ -204,19 +205,25 @@ it.live("keeps the registration when removing from a location that is not there"
   ),
 );
 
-it.live("removes nothing from a folder it never marked until a new worktree adopts it", () =>
-  run(({ fileSystem, path, driver, cwd, drive, git, create, refused, saveSettings }) =>
+it.live("forgets a missing checkout of a folder it never marked only once that is adopted", () =>
+  run(({ fileSystem, path, driver, cwd, drive, git, create, refused, saveSettings, registered }) =>
     Effect.gen(function* () {
-      const target = path.join(drive, "old");
-      yield* git("worktree", "add", "-b", "old", target);
+      const present = path.join(drive, "present");
+      const missing = path.join(drive, "missing");
+      yield* git("worktree", "add", "-b", "present", present);
+      yield* git("worktree", "add", "-b", "missing", missing);
+      yield* fileSystem.remove(missing, { recursive: true });
       yield* saveSettings(JSON.stringify({ worktreesDirectory: drive }));
 
-      yield* refused(driver.removeWorktree({ cwd, path: target, force: true }));
-      assert.isTrue(yield* fileSystem.exists(target));
+      // A checkout that is there needs no other proof.
+      yield* driver.removeWorktree({ cwd, path: present });
+      assert.isFalse(yield* fileSystem.exists(present));
+      yield* refused(driver.removeWorktree({ cwd, path: missing }));
+      assert.include(yield* registered, "refs/heads/missing");
 
       yield* create("new");
-      yield* driver.removeWorktree({ cwd, path: target, force: true });
-      assert.isFalse(yield* fileSystem.exists(target));
+      yield* driver.removeWorktree({ cwd, path: missing });
+      assert.notInclude(yield* registered, "refs/heads/missing");
     }),
   ),
 );
@@ -236,21 +243,66 @@ it.live("refuses a missing location inside the default folder", () =>
   ),
 );
 
-it.live("prune keeps worktrees of a missing location inside one that is there", () =>
-  run(({ fileSystem, path, driver, cwd, drive, create, saveSettings, unplug, registered }) =>
+it.live("a marked location says nothing about a missing one inside it", () =>
+  run(({ fileSystem, path, driver, cwd, drive, create, refused, unplug, registered }) =>
     Effect.gen(function* () {
       const nested = path.join(drive, "nested");
       const outer = yield* create("outer");
-      yield* create("inner", nested);
-      yield* saveSettings(JSON.stringify({ previousWorktreesDirectories: [drive, nested] }));
+      const inner = yield* create("inner", nested);
       yield* unplug(nested);
       yield* fileSystem.remove(outer, { recursive: true });
 
-      yield* driver.pruneWorktrees({ cwd });
+      yield* refused(driver.removeWorktree({ cwd, path: inner }));
+      yield* refused(driver.pruneWorktrees({ cwd, path: inner }));
+      yield* driver.removeWorktree({ cwd, path: outer });
 
       const listed = yield* registered;
       assert.include(listed, "refs/heads/inner");
       assert.notInclude(listed, "refs/heads/outer");
+    }),
+  ),
+);
+
+it.live.skipIf(!symlinksSupported)(
+  "keeps a registration when another path to its location now leads elsewhere",
+  () =>
+    run(({ fileSystem, path, driver, parent, cwd, drive, create, refused, registered }) =>
+      Effect.gen(function* () {
+        const alias = path.join(parent, "alias");
+        const moved = path.join(parent, "moved");
+        yield* fileSystem.makeDirectory(drive);
+        yield* fileSystem.symlink(drive, alias);
+        yield* create("mine", alias);
+        const target = path.join(drive, path.relative(alias, yield* create("other", alias)));
+        // The drive is mounted at a new place, and the alias follows it with the same marker.
+        yield* fileSystem.rename(drive, moved);
+        yield* fileSystem.remove(alias);
+        yield* fileSystem.symlink(moved, alias);
+
+        yield* refused(driver.removeWorktree({ cwd, path: target, force: true }));
+
+        assert.include(yield* registered, "refs/heads/other");
+        assert.isTrue(yield* fileSystem.exists(path.join(moved, path.relative(drive, target))));
+      }),
+    ),
+);
+
+it.live("keeps protecting recorded locations while the settings cannot be read", () =>
+  run(({ fileSystem, path, config, driver, cwd, create, refused, saveSettings, unplug, ...rest }) =>
+    Effect.gen(function* () {
+      const nested = path.join(config.worktreesDir, "mounted");
+      const target = yield* create("first", nested);
+      yield* unplug(nested);
+      yield* saveSettings('{ "worktreesDirectory": ');
+
+      yield* refused(create("second", "", path.join(nested, "second")));
+      yield* refused(driver.removeWorktree({ cwd, path: target, force: true }));
+
+      assert.isFalse(yield* fileSystem.exists(nested));
+      assert.notInclude(yield* rest.branches, "second");
+      assert.include(yield* rest.registered, "refs/heads/first");
+      // The rest of the default folder still works.
+      assert.isTrue(yield* fileSystem.exists(yield* create("third", "")));
     }),
   ),
 );
@@ -282,51 +334,88 @@ it.live.skipIf(!symlinksSupported)("refuses a location that links to itself", ()
   ),
 );
 
-it.live("prune forgets only the default folder's worktrees while a location is missing", () =>
-  run(({ fileSystem, driver, cwd, git, create, unplug, registered }) =>
+it.live("prune forgets only the worktree it is asked about once a location is known", () =>
+  run(({ fileSystem, path, driver, cwd, git, create, refused, unplug, registered }) =>
     Effect.gen(function* () {
-      yield* create("on-drive");
+      const onDrive = yield* create("on-drive");
       const gone = yield* create("gone", "");
+      const other = yield* create("other", "");
       const locked = yield* create("locked", "");
+      const garbled = yield* create("garbled", "");
       yield* git("worktree", "lock", locked);
+      const adminDir = (yield* fileSystem.readFileString(path.join(garbled, ".git")))
+        .replace("gitdir:", "")
+        .trim();
+      yield* fileSystem.writeFileString(path.join(adminDir, "gitdir"), "not a worktree\n");
       yield* unplug();
-      yield* fileSystem.remove(gone, { recursive: true });
-      yield* fileSystem.remove(locked, { recursive: true });
+      for (const folder of [gone, other, locked, garbled])
+        yield* fileSystem.remove(folder, { recursive: true });
 
       yield* driver.pruneWorktrees({ cwd });
+      const before = yield* registered;
+      yield* refused(driver.pruneWorktrees({ cwd, path: onDrive }));
+      yield* Effect.flip(driver.pruneWorktrees({ cwd, path: locked }));
+      yield* driver.pruneWorktrees({ cwd, path: garbled }).pipe(Effect.ignore);
+      assert.equal(yield* registered, before);
+      assert.isTrue(yield* fileSystem.exists(adminDir));
 
+      yield* driver.pruneWorktrees({ cwd, path: gone });
       const listed = yield* registered;
-      assert.include(listed, "refs/heads/on-drive");
-      assert.include(listed, "refs/heads/locked");
       assert.notInclude(listed, "refs/heads/gone");
-      // Restoring the worktree at its old path works again.
-      yield* driver.createWorktree({ cwd, path: gone, refName: "gone" });
-      assert.isTrue(yield* fileSystem.exists(gone));
+      assert.include(listed, "refs/heads/other");
     }),
   ),
 );
 
-it.live.each(["custom", "default"] as const)(
-  "prune forgets a deleted worktree of a %s folder that is there",
-  (folder) =>
-    run(({ fileSystem, driver, cwd, drive, create, registered }) =>
+it.live.each([
+  { state: "missing", restores: true },
+  { state: "emptied", restores: true },
+  { state: "locked", restores: false },
+  { state: "checked out elsewhere", restores: false },
+] as const)(
+  "restores over the registration of a $state worktree: $restores",
+  ({ state, restores }) =>
+    run(({ fileSystem, driver, cwd, git, create, parent, path, registered }) =>
       Effect.gen(function* () {
-        const directory = folder === "custom" ? drive : "";
-        const gone = yield* create("gone", directory);
-        const emptied = yield* create("emptied", directory);
-        yield* create("present", directory);
-        yield* fileSystem.remove(gone, { recursive: true });
-        yield* fileSystem.remove(emptied, { recursive: true });
-        yield* fileSystem.makeDirectory(emptied);
+        const target = yield* create("mine");
+        yield* create("near");
+        yield* fileSystem.remove(target, { recursive: true });
+        if (state === "emptied") yield* fileSystem.makeDirectory(target);
+        if (state === "locked") yield* git("worktree", "lock", target);
+        if (state === "checked out elsewhere")
+          yield* git("worktree", "add", "--force", path.join(parent, "elsewhere"), "mine");
+        const restore = driver.createWorktree(
+          { cwd, path: target, refName: "mine" },
+          { replaceMissing: true },
+        );
 
-        yield* driver.pruneWorktrees({ cwd });
+        yield* restores ? restore : Effect.flip(restore);
 
-        const listed = yield* registered;
-        assert.notInclude(listed, "refs/heads/gone");
-        assert.notInclude(listed, "refs/heads/emptied");
-        assert.include(listed, "refs/heads/present");
+        assert.equal(yield* fileSystem.exists(path.join(target, ".git")), restores);
+        assert.include(yield* registered, `worktree ${target}`);
+        assert.include(yield* registered, "refs/heads/near");
       }),
     ),
+);
+
+it.live("prune forgets every deleted worktree while T3 only knows the default folder", () =>
+  run(({ fileSystem, driver, cwd, create, registered }) =>
+    Effect.gen(function* () {
+      const gone = yield* create("gone", "");
+      const emptied = yield* create("emptied", "");
+      yield* create("present", "");
+      yield* fileSystem.remove(gone, { recursive: true });
+      yield* fileSystem.remove(emptied, { recursive: true });
+      yield* fileSystem.makeDirectory(emptied);
+
+      yield* driver.pruneWorktrees({ cwd });
+
+      const listed = yield* registered;
+      assert.notInclude(listed, "refs/heads/gone");
+      assert.notInclude(listed, "refs/heads/emptied");
+      assert.include(listed, "refs/heads/present");
+    }),
+  ),
 );
 
 it.live("adopts the marker another server places first", () =>
@@ -358,6 +447,64 @@ it.live("adopts the marker another server places first", () =>
   ),
 );
 
+it.live("does not take another server's folder for the one its threads used", () =>
+  run(({ fileSystem, path, config, drive, create, refused, branches }) =>
+    Effect.gen(function* () {
+      const database = new NodeSqlite.DatabaseSync(config.dbPath);
+      database.exec("CREATE TABLE orchestration_v2_projection_threads (payload_json TEXT)");
+      database
+        .prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?)")
+        .run(JSON.stringify({ worktreePath: path.join(drive, "a", "b") }));
+      database.close();
+      const marker = path.join(drive, WORKTREE_ROOT_MARKER);
+      yield* fileSystem.makeDirectory(drive);
+      yield* fileSystem.writeFileString(marker, "another-server");
+
+      assert.include(yield* refused(create("mine")), "a different folder is in its place");
+      assert.equal(yield* fileSystem.readFileString(marker), "another-server");
+      assert.notInclude(yield* branches, "mine");
+
+      // Without a thread history there, two servers may share a folder.
+      const shared = `${drive}-shared`;
+      yield* fileSystem.makeDirectory(shared);
+      yield* fileSystem.writeFileString(path.join(shared, WORKTREE_ROOT_MARKER), "another-server");
+      yield* create("shared", shared);
+
+      // The way out the message names.
+      yield* fileSystem.writeFileString(marker, "");
+      yield* create("mine");
+    }),
+  ),
+);
+
+it.live("does not replace another server's marker on a drive without hard links", () =>
+  run(({ fileSystem, path, drive, refused }) =>
+    Effect.gen(function* () {
+      const marker = path.join(drive, WORKTREE_ROOT_MARKER);
+      const noHardLinks = (first: Effect.Effect<void>) =>
+        makeWorktreeRootGuard.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            link: (from) =>
+              first.pipe(
+                Effect.andThen(fileSystem.link(from, path.join(drive, "no-such-folder", "link"))),
+              ),
+          }),
+        );
+      const raced = yield* noHardLinks(
+        fileSystem.writeFileString(marker, "another-server").pipe(Effect.orDie),
+      );
+      yield* refused(raced.claim(path.join(drive, "first"), drive));
+      assert.equal(yield* fileSystem.readFileString(marker), "another-server");
+
+      yield* fileSystem.remove(marker);
+      const alone = yield* noHardLinks(Effect.void);
+      yield* alone.claim(path.join(drive, "first"), drive);
+      assert.isNotEmpty(yield* fileSystem.readFileString(marker));
+    }),
+  ),
+);
+
 it.live("asks to try again while another process holds the thread history", () =>
   run(({ config, create, refused }) =>
     Effect.gen(function* () {
@@ -382,6 +529,8 @@ it.live("looks thread history up through its index", () =>
         Effect.sync(() => vi.spyOn(NodeSqlite.DatabaseSync.prototype, "prepare")),
         (spy) => Effect.sync(() => spy.mockRestore()),
       );
+      yield* create("default", "");
+      assert.isEmpty(prepare.mock.calls);
       yield* create("first");
       const lookup = prepare.mock.calls
         .map(([sql]) => sql)

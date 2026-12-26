@@ -192,6 +192,8 @@ export interface CreateWorktreeOptions {
    * of swapping it in later under index.lock.
    */
   readonly refreshIndexBeforeReturning?: boolean;
+  /** Takes over the registration Git still has for this path when its checkout is missing. */
+  readonly replaceMissing?: boolean;
 }
 
 export interface GitCommitProgress {
@@ -532,6 +534,11 @@ export class GitVcsDriver extends Context.Service<
       input: VcsCreateWorktreeInput,
       options?: CreateWorktreeOptions,
     ) => Effect.Effect<VcsCreateWorktreeResult, GitCommandError>;
+    /** Fails when `createWorktree` could not write there, before the caller makes a branch. */
+    readonly claimWorktreePath: (
+      input: VcsCreateWorktreeInput,
+      options: CreateWorktreeOptions,
+    ) => Effect.Effect<void, GitCommandError>;
     /**
      * Checks out a worktree's submodules as worktree creation does, honoring the same setting.
      * Best effort: a failure is logged and leaves them incomplete.
@@ -600,8 +607,10 @@ export class GitVcsDriver extends Context.Service<
     readonly removeWorktree: (
       input: VcsRemoveWorktreeInput & { readonly allowUntracked?: boolean },
     ) => Effect.Effect<void, GitCommandError>;
+    /** Once a custom worktree location is known, forgets only `path`, and only if it is missing. */
     readonly pruneWorktrees: (input: {
       readonly cwd: string;
+      readonly path?: string;
     }) => Effect.Effect<void, GitCommandError>;
     readonly listWorktreePaths: (
       cwd: string,

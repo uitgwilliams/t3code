@@ -8734,7 +8734,8 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           const pathService = yield* Path.Path;
           const outside = yield* makeTmpDir("git-worktree-link-target-");
           yield* writeTextFile(outside, "keep.txt", "external target\n");
-          const worktreePath = pathService.join(cwd, "leftover");
+          const config = yield* ServerConfig.ServerConfig;
+          const worktreePath = pathService.join(config.worktreesDir, pathService.basename(cwd));
           const nested = pathService.join(worktreePath, "node_modules");
           yield* fileSystem.makeDirectory(nested, { recursive: true });
           yield* fileSystem.makeDirectory(pathService.join(worktreePath, "empty"));
@@ -8755,7 +8756,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           );
           const driver = yield* makeGitVcsDriverCore().pipe(
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            Effect.provide(layerServerConfig),
+            Effect.provideService(ServerConfig.ServerConfig, config),
           );
 
           yield* driver.removeWorktree({ cwd, path: worktreePath });
@@ -8957,7 +8958,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const { initialBranch } = yield* initRepoWithCommit(cwd);
         const pathService = yield* Path.Path;
         const fileSystem = yield* FileSystem.FileSystem;
-        const worktreesRoot = yield* makeTmpDir("git-worktrees-");
+        const worktreesRoot = (yield* ServerConfig.ServerConfig).worktreesDir;
         const stalePath = pathService.join(worktreesRoot, "stale");
         const driver = yield* GitVcsDriver.GitVcsDriver;
 

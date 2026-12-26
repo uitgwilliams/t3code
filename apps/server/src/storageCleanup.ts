@@ -2203,7 +2203,7 @@ const make = Effect.gen(function* () {
         if (commits === null) return "unpublished commits";
         const unpublished = yield* commitsOutsideRemotes(commonDir, commits, [], commonDir);
         if (unpublished?.length !== 0) return "unpublished commits";
-        if (!(yield* rootGuard.isAvailable(expected))) return "worktree location is not available";
+        yield* rootGuard.checkForget(expected);
         if (yield* fs.exists(worktree)) return "worktree path is in use";
         yield* fs.remove(adminDir, { recursive: true });
         entries.push({
@@ -2254,13 +2254,7 @@ const make = Effect.gen(function* () {
         Effect.flatMap((exists) => (exists ? fs.realPath(directory) : Effect.succeed(null))),
         Effect.orElseSucceed(() => null),
       );
-      // A custom folder that is not the one T3 used is a disconnected drive, so nothing there goes.
-      if (
-        root !== null &&
-        !isFilesystemRoot(root, path) &&
-        (yield* rootGuard.isAvailable(directory))
-      )
-        roots.push(root);
+      if (root !== null && !isFilesystemRoot(root, path)) roots.push(root);
     }
     return roots;
   });
@@ -3208,11 +3202,7 @@ const make = Effect.gen(function* () {
               const blockedSinceLease = yield* blockedSinceCheck(true);
               if (blockedSinceLease !== null) return keep(blockedSinceLease);
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
-              const realRoot = yield* fs.realPath(taskFolder.root);
-              // Its missing checkouts must not be forgotten while the location is unavailable.
-              if (!roots.some((root) => inside(root, realRoot)))
-                return keep("outside the managed worktree folder");
-              const marker = yield* keepMarkerReason(realRoot, roots);
+              const marker = yield* keepMarkerReason(yield* fs.realPath(taskFolder.root), roots);
               if (marker !== null) return keep(marker);
               const checkoutBytes = new Map<string, number | null>();
               const adminDirs = new Map<string, string>();
@@ -3729,8 +3719,6 @@ const make = Effect.gen(function* () {
             const repository = yield* worktreeRepository(worktreePath);
             const blockedBeforeRemoval = yield* blockedSinceCheck(true);
             if (blockedBeforeRemoval !== null) return keep(blockedBeforeRemoval);
-            if (!(yield* rootGuard.isAvailable(worktreePath)))
-              return keep("worktree location is not available");
             yield* removeLinkedWorktree({
               operation: "StorageCleanup.cleanupGit",
               cwd: repository,

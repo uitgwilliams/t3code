@@ -975,8 +975,9 @@ const make = Effect.gen(function* () {
     target: string,
     setting?: string,
   ) {
+    if (operation === "remove" && (yield* exists(target))) return;
     yield* (
-      operation === "remove" ? rootGuard.checkRemoval(target) : rootGuard.claim(target, setting)
+      operation === "remove" ? rootGuard.checkForget(target) : rootGuard.claim(target, setting)
     ).pipe(
       Effect.mapError((cause) => new TaskFolderError({ operation, detail: cause.message, cause })),
     );
@@ -1070,9 +1071,10 @@ const make = Effect.gen(function* () {
     /** False when the folder's layout command never started: nothing to tear down. */
     laidOut = !neverLaidOut.has(taskFolder.root),
   ) {
-    // Again before each change below: on a missing drive every checkout looks removed already.
-    const checkStillThere = checkRoot("remove", taskFolder.root);
-    yield* checkStillThere;
+    // On a missing drive every checkout looks removed already.
+    const refusal = (target: string) => Effect.option(Effect.flip(rootGuard.checkForget(target)));
+    yield* checkRoot("remove", taskFolder.root);
+    yield* checkRoot("remove", taskFolder.projectPath);
     const removed: string[] = [];
     const kept: Array<{ path: string; reason: string }> = [];
     let remaining = taskFolder.repositories;
@@ -1099,6 +1101,7 @@ const make = Effect.gen(function* () {
       const allGo = Effect.gen(function* () {
         if (input.checkUnused) yield* input.checkUnused;
         for (const checkout of checkouts) {
+          if (Option.isSome(yield* refusal(checkout.worktreePath))) return false;
           if (!(yield* exists(checkout.worktreePath))) continue;
           if ((yield* inspect(checkout, "teardown")).keep !== null) return false;
         }
@@ -1121,15 +1124,18 @@ const make = Effect.gen(function* () {
     // Teardown can take minutes. A thread may have joined before Git gets its turn.
     if (input.checkUnused) yield* input.checkUnused;
     const removeOne = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
-      const present = yield* exists(checkout.worktreePath);
-      yield* checkStillThere;
-      if (!present) {
+      if (!(yield* exists(checkout.worktreePath))) {
+        const refused = yield* refusal(checkout.worktreePath);
+        if (Option.isSome(refused)) {
+          kept.push({ path: checkout.worktreePath, reason: refused.value.message });
+          return false;
+        }
         // Before layout, a missing checkout is one Git never made. A prune then could delete a
         // concurrent `git worktree add`'s folder before Git locks it.
         // An inspected removal may only delete metadata it has verified.
         if (laidOut && input.inspect === undefined) {
           yield* git
-            .pruneWorktrees({ cwd: checkout.repositoryPath })
+            .pruneWorktrees({ cwd: checkout.repositoryPath, path: checkout.worktreePath })
             .pipe(Effect.ignoreCause({ log: true }));
         }
         return true;
@@ -1218,7 +1224,6 @@ const make = Effect.gen(function* () {
       else kept.push({ path: projectPath, reason: "has files that exist only in this folder" });
     }
     if (kept.length === 0) {
-      yield* checkStillThere;
       let rootGone = yield* removeLinks(taskFolder.root).pipe(Effect.orElseSucceed(() => false));
       if (!rootGone && input.force && input.inspect === undefined) {
         rootGone = yield* fileSystem.remove(taskFolder.root, { recursive: true, force: true }).pipe(
@@ -1642,7 +1647,10 @@ const make = Effect.gen(function* () {
               layoutStarted
                 ? Effect.forEach(
                     checkedOutFrom,
-                    (cwd) => git.pruneWorktrees({ cwd }).pipe(Effect.ignoreCause({ log: true })),
+                    (cwd) =>
+                      git
+                        .pruneWorktrees({ cwd, path: mapped(current(), cwd) })
+                        .pipe(Effect.ignoreCause({ log: true })),
                     { concurrency: REPOSITORY_CONCURRENCY, discard: true },
                   )
                 : Effect.void,
@@ -1978,7 +1986,9 @@ const make = Effect.gen(function* () {
     projectCommands,
     recreate,
   }) {
-    yield* checkRoot("create", taskFolder.root);
+    const checkouts = taskFolder.repositories.map((repository) => repository.worktreePath);
+    for (const target of [taskFolder.root, taskFolder.projectPath, ...checkouts])
+      yield* checkRoot("create", target);
     const restoreFailed = fail("create", "Could not restore the worktrees");
     // A project that lays its own folder out rebuilds it; whatever is still missing after that
     // comes back as a plain checkout below.

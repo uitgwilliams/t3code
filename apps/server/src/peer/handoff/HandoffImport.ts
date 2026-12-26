@@ -197,12 +197,12 @@ const make = Effect.gen(function* () {
         .pipe(Effect.orElseSucceed(() => true)))
         ? `${preferred}-${input.handoffId.slice(0, 8)}`
         : preferred;
-      yield* rootGuard
+      const claimLocation = rootGuard
         .claim(worktreePath, worktreesSetting)
         .pipe(
           Effect.mapError(
             (cause) =>
-              new OrchestratorMcpFailure({ code: "invalid_request", message: cause.message }),
+              new HandoffGit.HandoffGitStepError({ step: "worktree", detail: cause.message }),
           ),
         );
       const applied = yield* git
@@ -216,6 +216,7 @@ const make = Effect.gen(function* () {
           snapshot: input.bundle.snapshot,
           submodules,
           fenced: input.fenced,
+          beforeCheckout: claimLocation,
           extras: input.subagentBranches,
         })
         .pipe(

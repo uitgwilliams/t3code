@@ -21,7 +21,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as ServerConfig from "./config.ts";
 import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
 import { readServerSettingsFileFailure, readServerSettingsFromDisk } from "./serverSettings.ts";
-import { managedWorktreesDirectories, resolveWorktreesDirectory } from "./worktreesDirectory.ts";
+import { managedWorktreesDirectories } from "./worktreesDirectory.ts";
 
 export const WORKTREE_ROOT_MARKER = ".t3-worktrees-root";
 
@@ -102,6 +102,8 @@ export const makeWorktreeRootGuard = Effect.gen(function* () {
     const relative = path.relative(fold(root), fold(target));
     return !path.isAbsolute(relative) && relative.split(path.sep)[0] !== "..";
   };
+  const holds = (folders: ReadonlyArray<string>, lexical: string, real: string) =>
+    folders.some((folder) => contains(folder, lexical) || contains(folder, real));
 
   // Where Git would write: links are followed even when they dangle, as on a missing drive.
   const location = (target: string, links = 40): Effect.Effect<string> =>
@@ -144,13 +146,11 @@ export const makeWorktreeRootGuard = Effect.gen(function* () {
       Effect.andThen(
         keep
           ? fileSystem.link(written, file).pipe(
-              Effect.catch(() =>
-                fileSystem.exists(file).pipe(
-                  // Some removable drives have no hard links.
-                  Effect.flatMap((exists) =>
-                    exists ? Effect.void : fileSystem.rename(written, file),
-                  ),
-                ),
+              Effect.catch((error) =>
+                error.reason._tag === "AlreadyExists"
+                  ? Effect.void
+                  : // Some removable drives have no hard links. This fails if another server won.
+                    fileSystem.writeFileString(file, content, { flag: "wx" }),
               ),
             )
           : fileSystem.rename(written, file),
@@ -160,7 +160,7 @@ export const makeWorktreeRootGuard = Effect.gen(function* () {
   });
 
   /** `probe` applies the rules for writing without writing; `claim` also marks the folder. */
-  const checkRoot = Effect.fnUntraced(function* (root: string, mode: "probe" | "claim" | "remove") {
+  const checkRoot = Effect.fnUntraced(function* (root: string, mode: "probe" | "claim") {
     const unavailable = (reason: string) => new WorktreeRootUnavailableError({ root, reason });
     const unreadable = () => unavailable("it could not be read");
     const marker = path.join(root, WORKTREE_ROOT_MARKER);
@@ -172,17 +172,10 @@ export const makeWorktreeRootGuard = Effect.gen(function* () {
     const present = yield* fileSystem.exists(root).pipe(Effect.mapError(unreadable));
     const found = present ? yield* readIfPresent(marker).pipe(Effect.mapError(unreadable)) : null;
     if (record !== null && found === record.id) return;
-    if (found && record !== null) return yield* unavailable("a different folder is in its place");
-    if (!present && (record !== null || mode === "remove"))
-      return yield* unavailable("the folder is missing");
-    if (found === null && record !== null)
-      return yield* unavailable("the folder T3 used before is not there");
-    // Only a folder this server marked, or the user's own empty marker, vouches for a removal.
-    if (found !== "" && mode === "remove")
-      return yield* unavailable(
-        "T3 has not created a worktree there since it began marking folders",
-      );
-    if (found === null) {
+    const emptied = present ? "the folder T3 used before is not there" : "the folder is missing";
+    const gone = unavailable(found ? "a different folder is in its place" : emptied);
+    if (found !== "" && record !== null) return yield* gone;
+    if (found !== "") {
       const used = (yield* fileSystem.exists(config.dbPath).pipe(Effect.mapError(unreadable)))
         ? yield* threadsUsed(config.dbPath, [root, yield* location(root)]).pipe(
             Effect.tapError((cause) =>
@@ -193,7 +186,7 @@ export const makeWorktreeRootGuard = Effect.gen(function* () {
             ),
           )
         : false;
-      if (used && !present) return yield* unavailable("the folder is missing");
+      if (used && (found || !present)) return yield* gone;
       // Used before markers existed: only a folder that still holds something is that folder.
       if (
         used &&
@@ -214,105 +207,105 @@ export const makeWorktreeRootGuard = Effect.gen(function* () {
     }).pipe(Effect.mapError(() => unavailable("its marker file could not be written")));
   });
 
-  // Null when the settings or a record exist but cannot be read: a custom folder may be unknown.
-  const knownRoots = Effect.fnUntraced(
-    function* (setting: string) {
-      const names = yield* fileSystem
-        .readDirectory(recordsDir)
-        .pipe(Effect.catchIf(isNotFound, () => Effect.succeed([])));
-      const records = (yield* Effect.forEach(
-        names.filter((name) => !name.startsWith(".")),
-        (name) => readRecord(path.join(recordsDir, name)),
-      )).filter((record) => record !== null);
+  /** `unread`: settings or `some` records, or `all` records, could not be read. */
+  const knownRoots = Effect.fnUntraced(function* (setting: string) {
+    const names = yield* fileSystem.readDirectory(recordsDir).pipe(
+      Effect.catchIf(isNotFound, () => Effect.succeed([])),
+      Effect.option,
+    );
+    const read = yield* Effect.forEach(
+      Option.getOrElse(names, () => []).filter((name) => !name.startsWith(".")),
+      (name) => Effect.option(readRecord(path.join(recordsDir, name))),
+    );
+    const records = read.flatMap(Option.toArray).filter((record) => record !== null);
+    const stored = yield* Effect.gen(function* () {
       yield* readIfPresent(config.settingsPath);
-      const managed = yield* Effect.fromOption(policy);
-      const [failure, stored] = yield* Effect.all([
-        readServerSettingsFileFailure,
-        readServerSettingsFromDisk,
-      ]).pipe(
-        Effect.provideService(ManagedPolicy.ManagedPolicy, managed),
-        Effect.provideService(ServerConfig.ServerConfig, config),
-        Effect.provideService(FileSystem.FileSystem, fileSystem),
-      );
-      if (Option.isSome(failure)) return null;
-      const directories = managedWorktreesDirectories(
-        {
-          worktreesDirectory: setting,
-          previousWorktreesDirectories: [
-            stored.worktreesDirectory,
-            ...stored.previousWorktreesDirectories,
-            ...records.map((record) => record.path),
-          ],
-        },
-        defaultRoot,
-        path,
-        home,
-      );
-      return directories
-        .filter((root) => root !== defaultRoot)
-        .map((root) => ({
+      if (Option.isSome(yield* readServerSettingsFileFailure)) return null;
+      const settings = yield* readServerSettingsFromDisk;
+      return [settings.worktreesDirectory, ...settings.previousWorktreesDirectories];
+    }).pipe(
+      Effect.provideServiceEffect(ManagedPolicy.ManagedPolicy, Effect.fromOption(policy)),
+      Effect.provideService(ServerConfig.ServerConfig, config),
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.orElseSucceed(() => null),
+    );
+    const previousWorktreesDirectories = [...(stored ?? []), ...records.map(({ path }) => path)];
+    const directories = managedWorktreesDirectories(
+      { worktreesDirectory: setting, previousWorktreesDirectories },
+      defaultRoot,
+      path,
+      home,
+    );
+    const roots = yield* Effect.forEach(
+      directories.filter((root) => root !== defaultRoot),
+      (root) =>
+        Effect.map(location(root), (current) => ({
           root,
-          recorded: records
-            .filter((record) => record.path === root)
-            .map(({ realPath }) => realPath),
-        }));
-    },
-    Effect.orElseSucceed(() => null),
-  );
+          folders: [root, current, ...records.map((r) => (r.path === root ? r.realPath : root))],
+        })),
+    );
+    const partial = stored === null || read.some(Option.isNone);
+    const unread = Option.isNone(names) ? "all" : partial ? "some" : null;
+    return { roots, ids: records.map((record) => record.id), unread };
+  });
 
-  /** Succeeds with whether a folder T3 manages holds `target`. */
-  const check = Effect.fnUntraced(function* (
-    target: string,
-    mode: "claim" | "remove",
-    setting = "",
-  ) {
+  /** Where `target` is: the known custom folders that hold it by any path, or the default one. */
+  const locate = Effect.fnUntraced(function* (target: string, setting = "") {
     const known = yield* knownRoots(setting);
     const lexical = path.resolve(target);
     const real = yield* location(lexical);
+    const holding = known.roots.filter(({ folders }) => holds(folders, lexical, real));
     const inDefault = contains(yield* location(defaultRoot), real);
-    if (known === null) {
-      if (mode === "claim" && setting === "" && inDefault) return true;
-      return yield* new WorktreeRootUnavailableError({
-        root: target,
-        reason: `T3's settings or its records in ${recordsDir} could not be read`,
-      });
-    }
-    const holding = yield* Effect.filter(known, ({ root, recorded }) =>
-      Effect.map(location(root), (current) =>
-        [root, current, ...recorded].some(
-          (folder) => contains(folder, lexical) || contains(folder, real),
-        ),
-      ),
-    );
+    const unreadable = new WorktreeRootUnavailableError({
+      root: target,
+      reason: `T3's settings or its records in ${recordsDir} could not be read`,
+    });
+    return { ...known, lexical, holding, inDefault, unreadable };
+  });
+
+  const claim = Effect.fnUntraced(function* (target: string, setting = "") {
+    const { holding, inDefault, unread, unreadable } = yield* locate(target, setting);
+    const plainDefault = inDefault && setting === "" && holding.length === 0;
+    if (unread === "all" || (unread !== null && !plainDefault)) return yield* unreadable;
     // All of them before any is marked, so a refusal leaves nothing behind.
-    for (const step of mode === "claim" ? (["probe", "claim"] as const) : (["remove"] as const)) {
+    for (const step of ["probe", "claim"] as const) {
       for (const { root } of holding) yield* checkRoot(root, step);
     }
-    return inDefault || holding.length > 0;
   }, checks.withPermits(1));
 
-  const claim = (target: string, setting?: string) => check(target, "claim", setting);
+  const checkForget = Effect.fnUntraced(function* (target: string) {
+    const gitFile = path.join(path.resolve(target), ".git");
+    if (yield* fileSystem.exists(gitFile).pipe(Effect.orElseSucceed(() => false))) return;
+    const { lexical, holding, ids, inDefault, unread, unreadable } = yield* locate(target);
+    if (unread !== null) return yield* unreadable;
+    if (inDefault && holding.length === 0) return;
+    for (let folder = lexical; folder !== path.dirname(folder);) {
+      folder = path.dirname(folder);
+      const file = path.join(folder, WORKTREE_ROOT_MARKER);
+      const marker = yield* readIfPresent(file).pipe(Effect.orElseSucceed(() => null));
+      if (marker === null || (marker !== "" && !ids.includes(marker))) continue;
+      const real = yield* location(folder);
+      // A marker says nothing about another location nested below it.
+      if (holding.some(({ folders }) => !holds(folders, folder, real))) break;
+      return marker === "" ? yield* checkRoot(folder, "claim") : undefined;
+    }
+    return yield* new WorktreeRootUnavailableError({
+      root: holding[0]?.root ?? path.dirname(lexical),
+      reason: "nothing there shows that it is the folder T3 used",
+    });
+  }, checks.withPermits(1));
 
   return {
     /** Call before writing at `target`, with the `setting` in force when it chose the path. */
     claim,
-    /** `claim` for a new worktree of the repository at `cwd`, before its branch is made. */
-    claimFor: Effect.fnUntraced(function* (cwd: string, setting: string) {
-      const directory = resolveWorktreesDirectory(setting, defaultRoot, path, home);
-      if (directory === null) {
-        return yield* new WorktreeRootUnavailableError({
-          root: setting,
-          reason: "it must be an absolute folder on this machine, not a drive root",
-        });
-      }
-      yield* claim(path.join(directory, path.basename(path.resolve(cwd))), setting);
-    }),
-    /** Call before removing `target` or forgetting what T3 or Git records about it. */
-    checkRemoval: (target: string) => check(target, "remove"),
-    /** True when `target` is in the default folder or a custom one that is certainly there. */
-    isAvailable: (target: string) =>
-      check(target, "remove").pipe(Effect.orElseSucceed(() => false)),
+    /** Call before forgetting what T3 or Git records about `target`, or removing it. */
+    checkForget,
+    /** Where Git registers `target`. */
+    location,
     /** False when T3 has only ever used the default folder. */
-    mayHaveCustomRoot: Effect.map(knownRoots(""), (known) => known === null || known.length > 0),
+    mayHaveCustomRoot: Effect.map(
+      knownRoots(""),
+      ({ roots, unread }) => unread !== null || roots.length > 0,
+    ),
   };
 });

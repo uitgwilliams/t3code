@@ -332,7 +332,7 @@ export const layer: Layer.Layer<
                 gitWorkflow.createWorktree(
                   { cwd: checkout.repositoryPath, refName: branch, path: checkout.worktreePath },
                   // The restore that follows needs index.lock.
-                  { refreshIndexBeforeReturning: true },
+                  { refreshIndexBeforeReturning: true, replaceMissing: true },
                 ),
               ),
             ),
@@ -351,19 +351,19 @@ export const layer: Layer.Layer<
           yield* ensureProviderCanOpen;
           const project = yield* projects.get(context.thread.projectId);
           if (Option.isSome(project)) {
+            yield* rootGuard.claim(worktreePath);
             const recreate = gitWorkflow
               .pruneWorktrees({ cwd: project.value.workspaceRoot })
               .pipe(
                 Effect.andThen(
                   gitWorkflow.createWorktree(
                     { cwd: project.value.workspaceRoot, refName: branch, path: worktreePath },
-                    { refreshIndexBeforeReturning: true },
+                    { refreshIndexBeforeReturning: true, replaceMissing: true },
                   ),
                 ),
               );
             if (leftover) {
               if (!(yield* isolated)) return yield* sharedWorkspace();
-              yield* rootGuard.claim(worktreePath);
               yield* Effect.uninterruptible(
                 Effect.gen(function* () {
                   const aside = yield* fileSystem.makeTempDirectory({
