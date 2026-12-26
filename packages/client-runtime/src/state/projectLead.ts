@@ -1,4 +1,4 @@
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { isSlashCommandPrompt } from "@t3tools/shared/model";
 
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";

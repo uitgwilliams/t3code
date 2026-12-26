@@ -7,13 +7,15 @@ import {
   type DeskNativeResponseMode,
   DeskReservation,
   type DeskReservationGrant,
-  type EnvironmentId,
-  type ProjectId,
-  type ProviderTurnId,
-  type RunId,
-  type ThreadId,
   validDeskNativeRequestId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/desk";
+import type {
+  EnvironmentId,
+  ProjectId,
+  ProviderTurnId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -21,7 +23,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import type { SqlError } from "effect/sql/SqlError";
+import type * as SqlError from "effect/sql/SqlError";
 
 import * as Native from "../orchestration-v2/NativeRequestReservation.ts";
 import * as DeskFence from "./DeskFence.ts";
@@ -94,7 +96,7 @@ interface VerifiedGrant {
     readonly responseMode: DeskNativeResponseMode | "relayed_question" | "secret_handoff";
     readonly sequence: number | null;
     readonly requestId: string | null;
-  }) => Effect.Effect<void, SqlError>;
+  }) => Effect.Effect<void, SqlError.SqlError>;
 }
 
 interface Policy {
@@ -114,12 +116,12 @@ export class DeskReservationAuthority extends Context.Service<
     readonly issue: (
       input: DeskIssueReservationGrant,
     ) => Effect.Effect<DeskReservationGrant, DeskError>;
-    readonly revokePreviousBoot: Effect.Effect<void, SqlError>;
+    readonly revokePreviousBoot: Effect.Effect<void, SqlError.SqlError>;
     readonly verify: (
       input: Access,
       caller: ReservationCaller,
       onMatch: (attempt: Native.MatchedGrant) => void,
-    ) => Effect.Effect<VerifiedGrant | null, SqlError | DeskError>;
+    ) => Effect.Effect<VerifiedGrant | null, SqlError.SqlError | DeskError>;
     readonly native: (caller: ReservationCaller) => Native.Authority["Service"];
   }
 >()("t3/desk/DeskReservationAuthority") {}

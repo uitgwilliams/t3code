@@ -6,7 +6,6 @@ import {
 } from "@t3tools/client-runtime/environment";
 import { useSupportsMultiplePullRequests } from "~/hooks/useSupportsMultiplePullRequests";
 import { useStableCallback } from "~/hooks/useStableCallback";
-
 import { pullRequestDetailToVcsStatus } from "@t3tools/client-runtime/state/pull-requests";
 import {
   findNamedThreadPullRequest,
@@ -18,20 +17,23 @@ import {
   visibleThreadPullRequests,
 } from "@t3tools/shared/threadPullRequests";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
-import {
-  resolveEnvironmentMachineKind,
-  type EnvironmentId,
-  type ProjectId,
-  type PullRequestSummary,
-  type ScopedThreadRef,
-  type ThreadLinkedPullRequest,
-  type ThreadPullRequestLink,
-  type VcsStatusResult,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type { VcsStatusResult } from "@t3tools/contracts/git";
+import type { ThreadIssueLink } from "@t3tools/contracts/issue";
+import type { PullRequestSummary } from "@t3tools/contracts/pullRequest";
+import type {
+  ThreadLinkedPullRequest,
+  ThreadPullRequestLink,
+} from "@t3tools/contracts/threadPullRequest";
 import { mSource, msg, T, useGT, useMessages, Var, plural, part, select } from "gt-react";
 import { TerminalIcon } from "lucide-react";
 import type { MessageResolver } from "../i18n/messages";
-import { useEnvironment, usePrimaryEnvironmentId } from "../state/environments";
+import {
+  useEnvironmentLabel,
+  useEnvironmentMachineKind,
+  usePrimaryEnvironmentId,
+} from "../state/environments";
 import { EnvironmentMachineIcon } from "./EnvironmentMachineIcon";
 import { useProject } from "../state/entities";
 import {
@@ -42,13 +44,7 @@ import {
   type ThreadPullRequestBadge,
 } from "@t3tools/client-runtime/thread-pull-requests";
 import { useRender } from "@base-ui/react/use-render";
-import {
-  type AnimationEvent,
-  type ComponentType,
-  type ReactNode,
-  type MouseEvent,
-  type ReactElement,
-} from "react";
+import type { ComponentType, ReactNode, AnimationEvent, MouseEvent, ReactElement } from "react";
 import { cn } from "../lib/utils";
 import { textDirection } from "../textDirection";
 import {
@@ -56,7 +52,6 @@ import {
   preloadThreadPullRequestsPanel,
 } from "./chat/rightPanelSurfacePreload";
 import { Button } from "./ui/button";
-
 import { useEnvironmentQuery } from "../state/query";
 import {
   linkedPullRequestDetailAtom,
@@ -77,7 +72,6 @@ import {
   useRetainedValue,
   useSidebarRowSubscriptionLease,
 } from "./Sidebar.logic";
-
 import type { SidebarThreadSummary } from "../types";
 import { SharedTooltipTrigger } from "./ui/shared-tooltip";
 import {
@@ -89,7 +83,6 @@ import { resolvePullRequestState } from "./pullRequest/pullRequestPresentation";
 import { ThreadDetailsIssueRows } from "./chat/ThreadDetailsIssueRows";
 import { IssueGlyph, issueStatePresentation } from "./issue/issuePresentation";
 import { useSidebarLinkedIssueState } from "../state/issues";
-import type { ThreadIssueLink } from "@t3tools/contracts";
 
 export interface PrStatusIndicator {
   label: string;
@@ -1110,36 +1103,9 @@ function synchronizeTerminalPulse(event: AnimationEvent<SVGSVGElement>) {
   }
 }
 
-function ThreadStatusLabel({
-  status,
-  compact = false,
-}: {
-  status: ThreadStatusPill;
-  compact?: boolean;
-}) {
+function ThreadStatusLabel({ status }: { status: ThreadStatusPill }) {
   const m = useMessages();
   const label = m(status.label);
-  if (compact) {
-    return (
-      <SharedTooltipTrigger
-        render={
-          <span
-            role="img"
-            aria-label={label}
-            className={`inline-flex size-3.5 shrink-0 items-center justify-center ${status.colorClass}`}
-          />
-        }
-        label={label}
-      >
-        <span
-          className={`size-[9px] rounded-full ${status.dotClass} ${
-            status.pulse ? "motion-safe:animate-status-pulse" : ""
-          }`}
-        />
-      </SharedTooltipTrigger>
-    );
-  }
-
   return (
     <SharedTooltipTrigger
       render={
@@ -1281,14 +1247,13 @@ export function ThreadRowTrailingStatus({ thread }: { thread: SidebarThreadSumma
     environmentId: thread.environmentId,
     threadId: thread.id,
   });
-  const environment = useEnvironment(thread.environmentId);
   const primaryEnvironmentId = usePrimaryEnvironmentId();
   const isRemoteThread = thread.environmentId !== primaryEnvironmentId;
-  const remoteEnvLabel = environment?.label ?? null;
+  const remoteEnvLabel = useEnvironmentLabel(isRemoteThread ? thread.environmentId : null);
   const threadEnvironmentLabel = isRemoteThread
     ? (remoteEnvLabel ?? gt({ context: "machine location" })`Remote`)
     : null;
-  const remoteMachine = resolveEnvironmentMachineKind(environment?.serverConfig ?? null);
+  const remoteMachine = useEnvironmentMachineKind(isRemoteThread ? thread.environmentId : null);
   const terminalStatus = terminalStatusFromRunningIds(runningTerminalIds, m);
 
   if (!terminalStatus && !isRemoteThread) {

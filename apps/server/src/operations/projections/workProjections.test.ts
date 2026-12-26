@@ -1,4 +1,5 @@
-import { EnvironmentId, ProjectId, ProviderDriverKind, RunId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { expect, it } from "vite-plus/test";
 
 import { blockersProjection } from "./blockersProjection.ts";

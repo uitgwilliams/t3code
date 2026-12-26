@@ -1,27 +1,30 @@
 import {
-  type ChatAttachment,
-  ChatAttachmentId,
   CommandId,
-  GUEST_SHARE_TTL_MS,
   GuestMessageId,
+  GuestShareId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import { type ChatAttachment, ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import {
+  GUEST_SHARE_TTL_MS,
   GuestShareCreateError,
   type GuestShareCreateInput,
   type GuestShareCreateResult,
-  GuestShareId,
   type GuestRedeemRequest,
-  type GuestStreamEvent,
   type GuestSubmitRequest,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2CommandOutputFrame,
-  type OrchestrationV2ConversationMessage,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2GetTurnItemResult,
-  type OrchestrationV2ThreadHistoryPage,
-  type OrchestrationV2ThreadStreamItem,
-  type OrchestrationV2TurnItem,
-  ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/guestShare";
+import type { GuestStreamEvent } from "@t3tools/contracts/guestStream";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2CommandOutputFrame,
+  OrchestrationV2DomainEvent,
+  OrchestrationV2GetTurnItemResult,
+  OrchestrationV2ThreadHistoryPage,
+  OrchestrationV2ThreadStreamItem,
+  OrchestrationV2TurnItem,
+  OrchestrationV2ConversationMessage,
+} from "@t3tools/contracts/orchestrationV2";
 import { htmlRenderFromToolItem } from "@t3tools/shared/toolOutput";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -36,7 +39,6 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-
 import { base64UrlDecodeUtf8, base64UrlEncode, timingSafeEqualBase64Url } from "../auth/utils.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
 import * as PayloadSigner from "../auth/PayloadSigner.ts";
@@ -66,11 +68,12 @@ import {
 import {
   compactHistoryPageForWire,
   compactThreadStreamItemForWire,
+  isToolOutputExpired,
   makeLiveBodyDeduper,
-  projectDomainEventForWire,
   projectThreadProjectionForWire,
   projectTurnItemForDetail,
   threadStreamEventItem,
+  projectDomainEventForWire,
 } from "../orchestration-v2/WireProjection.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -251,8 +254,12 @@ function withoutDirectOwnerProvenance<
   return shown;
 }
 
+/** Guests see the command preview and changed filenames, without host log paths or file diffs. */
 function projectGuestTurnItem(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   if (item.type === "user_message") return withoutDirectOwnerProvenance(item);
+  if (item.type === "command_execution" && item.savedOutputPath) {
+    return { ...item, savedOutputPath: null };
+  }
   if (item.type === "file_change") {
     const { diffStr: _diff, oldStr: _old, newStr: _new, ...shown } = item;
     return shown;
@@ -811,6 +818,7 @@ const make = Effect.gen(function* () {
 
   const item = Effect.fn("GuestShareService.item")(function* (session: string, itemId: string) {
     const { item } = yield* threadItem(session, itemId);
+    if (isToolOutputExpired(item)) return yield* unavailable;
     const detail = projectTurnItemForDetail(projectGuestTurnItem(item));
     observe?.("guestDetail", [detail]);
     return { item: detail };
@@ -858,6 +866,7 @@ const make = Effect.gen(function* () {
       Math.max(0, Date.parse(share.expiresAt) - DateTime.toEpochMillis(yield* DateTime.now)),
     );
     return commandOutputs.subscribe({ threadId: item.threadId, itemId: item.id }).pipe(
+      Stream.map((frame) => (frame.savedOutputPath ? { ...frame, savedOutputPath: null } : frame)),
       // A lost hub stream ends the output; the row reloads it when reopened.
       Stream.catchCause(() => Stream.empty),
       Stream.interruptWhen(Effect.raceAll([shareEnded, untilExpiry, untilRevoked(session)])),

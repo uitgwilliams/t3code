@@ -1,21 +1,16 @@
 import { makeThreadShellFixture } from "../../test-fixtures";
-import type { PmDropPlan } from "@t3tools/client-runtime/state/pm-order";
 import type {
-  EnvironmentProject,
   EnvironmentThreadShell,
+  EnvironmentProject,
 } from "@t3tools/client-runtime/state/shell";
-import {
-  AuthOrchestrationOperateScope,
-  EnvironmentId,
-  ProjectId,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-  type ThreadTitleRegenerationOutcome,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ThreadTitleRegenerationOutcome } from "@t3tools/contracts/threadTitle";
 import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vite-plus/test";
+import type { PmDropPlan } from "@t3tools/client-runtime/state/pm-order";
 
 const state = vi.hoisted(() => ({
   connectedEnvironmentIds: [] as EnvironmentId[],

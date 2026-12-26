@@ -1,7 +1,7 @@
 import * as NodeOS from "node:os";
 import * as Path from "effect/Path";
 import * as ServerConfig from "../config.ts";
-import type { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as DateTime from "effect/DateTime";

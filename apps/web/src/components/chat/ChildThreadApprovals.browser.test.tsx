@@ -1,9 +1,9 @@
 import type { ChildThreadApproval } from "@t3tools/client-runtime/state/thread-requests";
-import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Cause from "effect/Cause";
-import { AsyncResult, Atom } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { expect, it, vi } from "vite-plus/test";
-
 import { render } from "../../../test/render";
 
 const state = vi.hoisted(() => ({ respond: vi.fn(), approvalsAtom: null as unknown }));
@@ -56,7 +56,9 @@ it.each([
   "shows the decision error and clears it when the user retries (%s)",
   async (message, expected) => {
     const thread = setup(message);
-    await using screen = await render(<ChildThreadApprovals threadRef={thread} />);
+    await using screen = await render(
+      <ChildThreadApprovals threadRef={thread} onOpenThread={() => {}} />,
+    );
     await screen.getByRole("button", { name: "Approve", exact: true }).click();
     await expect.element(screen.getByRole("alert")).toHaveTextContent(expected);
     await screen.getByRole("button", { name: "Approve", exact: true }).click();

@@ -5,7 +5,8 @@ import * as NodeModule from "node:module";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 
-import { TailscaleOwnerIdentityAllowlist, TrimmedNonEmptyString } from "@t3tools/contracts";
+import { TailscaleOwnerIdentityAllowlist } from "@t3tools/contracts/auth";
+import { TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
 import { isSharedAddressSpaceHost, isTailnetHost } from "@t3tools/shared/hostClassification";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";

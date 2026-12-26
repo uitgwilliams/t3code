@@ -1,4 +1,4 @@
-import type { RoleRoutingScope, RoleRoutingView } from "@t3tools/contracts";
+import type { RoleRoutingScope, RoleRoutingView } from "@t3tools/contracts/roleRouting";
 import { mSource as m, type M } from "gt-react";
 import { describe, expect, it } from "vite-plus/test";
 import {

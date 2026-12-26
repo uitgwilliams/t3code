@@ -6,16 +6,15 @@ import {
   shouldPollPullRequestDraftState,
 } from "@t3tools/client-runtime/pull-request-checks";
 import { threadPullRequestKeyOf } from "@t3tools/client-runtime/thread-pull-requests";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import type {
-  EnvironmentId,
-  ProjectId,
   PullRequestCheck,
   PullRequestRepoWorkflowRun,
   PullRequestRepoWorkflowRuns,
-  ThreadPullRequestLink,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pullRequest";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import { ChevronDownIcon } from "lucide-react";
-import type { AsyncResult } from "effect/reactivity";
+import type * as AsyncResult from "effect/reactivity/AsyncResult";
 import { ordinal, part, plural, useGT, useMessages } from "gt-react";
 import { useState, useSyncExternalStore } from "react";
 

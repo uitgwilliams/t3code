@@ -8,11 +8,11 @@ import {
   getThreadSortTimestamp,
   toSortableTimestamp,
 } from "@t3tools/client-runtime/state/thread-sort";
-import type { EnvironmentId, ProjectId, ScopedProjectRef } from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedProjectRef } from "@t3tools/contracts/environment";
 import type { SidebarProjectSortOrder } from "@t3tools/contracts/settings";
-import { Atom } from "effect/reactivity";
-import { useGT, useMessages } from "gt-react";
-
+import * as Atom from "effect/reactivity/Atom";
+import { useMessages, useGT } from "gt-react";
 import { orderItemsByPreferredIds } from "../components/Sidebar.logic";
 import { buildSidebarProjectSnapshots } from "../sidebarProjectGrouping";
 import { useEnvironmentIdentities, usePrimaryEnvironmentId } from "../state/environments";

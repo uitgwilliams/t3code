@@ -1,12 +1,11 @@
-import {
-  EnvironmentId,
-  ProjectId,
-  SourceControlProviderKind,
-  type PullRequestCheck,
-  type PullRequestDetail,
-  type PullRequestRef,
-  type PullRequestState,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import type {
+  PullRequestCheck,
+  PullRequestDetail,
+  PullRequestRef,
+  PullRequestState,
+} from "@t3tools/contracts/pullRequest";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import { act, fakeTimers, render } from "../../../test/render";
