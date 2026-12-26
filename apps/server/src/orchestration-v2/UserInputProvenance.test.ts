@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 
 import { canAgentAnswerQuestion, type AnsweringClientContext } from "./UserInputProvenance.ts";
 

@@ -8,7 +8,7 @@ import {
   type RoleRoutingSetPresetInput,
   type RoleRoutingSetRoleInput,
   type RoleRoutingView,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/roleRouting";
 import type { rolesForScope } from "@t3tools/client-runtime/state/server";
 import * as Cause from "effect/Cause";
 import * as Option from "effect/Option";

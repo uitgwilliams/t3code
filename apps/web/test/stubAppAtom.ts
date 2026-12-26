@@ -1,4 +1,4 @@
-import type { Atom } from "effect/reactivity";
+import type * as Atom from "effect/reactivity/Atom";
 import { vi } from "vite-plus/test";
 
 import { appAtomRegistry } from "../src/rpc/atomRegistry";

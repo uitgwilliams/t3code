@@ -8,7 +8,8 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { fromYaml } from "@t3tools/shared/schemaYaml";
 import desktopPackageJson from "../apps/desktop/package.json" with { type: "json" };
@@ -531,6 +532,9 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
               "1.2.0-beta.15",
             );
             yield* writePackageManifest(nodeModules, "node-addon-api", "7.1.1");
+            yield* fs.makeDirectory(path.join(nodeModules, "@cursor/sdk/dist"), {
+              recursive: true,
+            });
             const onnxDir = yield* writePackageManifest(nodeModules, "onnxruntime-node", "1.31.1");
             yield* writePackageManifest(nodeModules, "transcribe-cpp", "0.4.1");
             yield* writePackageManifest(nodeModules, "koffi", "3.3.6");

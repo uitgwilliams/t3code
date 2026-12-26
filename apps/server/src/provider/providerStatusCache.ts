@@ -1,16 +1,15 @@
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
-  type ProviderInstanceId,
   type ServerProvider,
   ServerProvider as ServerProviderSchema,
-} from "@t3tools/contracts";
-import { usageProbeTime } from "@t3tools/provider-core/server/usageLimits";
+} from "@t3tools/contracts/server";
 import { causeErrorTag } from "@t3tools/shared/observability";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
-
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
+import { usageProbeTime } from "@t3tools/provider-core/server/usageLimits";
 
 const decodeProviderStatusCache = Schema.decodeUnknownEffect(
   Schema.fromJsonString(ServerProviderSchema),
@@ -38,6 +37,7 @@ const BUILT_IN_DRIVER_ORDER: ReadonlyArray<string> = [
   "claudeAgent",
   "cursor",
   "opencode",
+  "githubCopilot",
   "antigravity",
   "fx",
   "kiro",
@@ -76,15 +76,22 @@ export const hydrateCachedProvider = (input: {
 
   if (
     !input.fallbackProvider.enabled ||
-    input.cachedProvider.enabled !== input.fallbackProvider.enabled
+    input.cachedProvider.enabled !== input.fallbackProvider.enabled ||
+    input.cachedProvider.auth.subscriptionSharing !==
+      input.fallbackProvider.auth.subscriptionSharing
   ) {
     return input.fallbackProvider;
   }
 
   const { message: _fallbackMessage, ...fallbackWithoutMessage } = input.fallbackProvider;
+  const models = mergeProviderModels(input.fallbackProvider.models, input.cachedProvider.models);
   const hydratedProvider: ServerProvider = {
     ...fallbackWithoutMessage,
-    models: mergeProviderModels(input.fallbackProvider.models, input.cachedProvider.models),
+    models: input.fallbackProvider.auth.subscriptionSharing
+      ? models.map((model) =>
+          model.supportsAudioInput ? { ...model, supportsAudioInput: false } : model,
+        )
+      : models,
     installed: input.cachedProvider.installed,
     version: input.cachedProvider.version,
     status: input.cachedProvider.status,
@@ -92,6 +99,9 @@ export const hydrateCachedProvider = (input: {
     checkedAt: input.cachedProvider.checkedAt,
     slashCommands: input.cachedProvider.slashCommands,
     skills: input.cachedProvider.skills,
+    // Not from a probe of this run. An older build can have saved it without an endpoint marker,
+    // so analytics does not trust its model names. The first probe replaces it.
+    modelsIncomplete: true,
   };
 
   return input.cachedProvider.message

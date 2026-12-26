@@ -1,38 +1,44 @@
-import * as NodeServices from "@effect/platform-node/NodeServices";
-// oxlint-disable-next-line effecttsgo/node-builtin-import -- Seed attachment bytes for intake.
-import * as NodeFS from "node:fs";
 import { vi } from "vite-plus/test";
 import { assert, it } from "@effect/vitest";
 import {
+  CommandId,
+  ProjectId,
+  ThreadId,
   AuthSessionId,
-  ChatAttachmentId,
   EnvironmentId,
   EventId,
   MessageId,
   NodeId,
-  OrchestrationV2Command,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
-  CommandId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   RunId,
-  SwitchWriterId,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Cause from "effect/Cause";
-import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Seed attachment bytes for intake.
+import * as NodeFS from "node:fs";
+import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
+import { SwitchWriterId } from "@t3tools/contracts/switchFence";
+import * as DateTime from "effect/DateTime";
+import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -42,25 +48,18 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import * as ServerConfig from "../config.ts";
 import { createAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
 import * as OrchestrationCommandReceipts from "../persistence/OrchestrationCommandReceipts.ts";
-import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
-import * as Orchestrator from "./Orchestrator.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as ThreadSendAttempts from "../persistence/ThreadSendAttempts.ts";
 import * as SwitchFence from "./SwitchFence.ts";
-import * as ProjectionStore from "./ProjectionStore.ts";
-import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
-import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ThreadLaunchService from "./ThreadLaunchService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
-import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
 const modelSelection = { instanceId, model: "gpt-5.1-codex" };

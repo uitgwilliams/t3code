@@ -1,7 +1,8 @@
 import { useEffect } from "react";
 import { useAtomValue } from "@effect/atom-react";
-import type { OrchestrationV2ShellSnapshot } from "@t3tools/contracts";
-import { AsyncResult, Atom } from "effect/reactivity";
+import type { OrchestrationV2ShellSnapshot } from "@t3tools/contracts/orchestrationV2";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { environmentSnapshotAtom } from "../../state/shell";
 import { threadFamilies } from "../../state/threads";

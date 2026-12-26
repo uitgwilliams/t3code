@@ -6,7 +6,8 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { MonitorsFeedEvent, type MonitorsCiState } from "@t3tools/contracts";
+import { MonitorsFeedEvent } from "@t3tools/contracts/monitors";
+import type { MonitorsCiState } from "@t3tools/contracts/monitorsCi";
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";

@@ -1,7 +1,7 @@
 # One pull request per operation. `GraphQLResolver.aliased` repeats each under an alias per
 # pull request, so a batch is one request and a missing pull request fails only its own slice.
 
-fragment PullRequestSummaryFields on PullRequest {
+fragment PullRequestSummaryFieldsBase on PullRequest {
   number
   title
   url
@@ -22,15 +22,6 @@ fragment PullRequestSummaryFields on PullRequest {
     avatarUrl
     ... on User {
       name
-    }
-  }
-  latestReviews(first: 20) {
-    nodes {
-      state
-      isMinimized
-      author {
-        login
-      }
     }
   }
   commits(last: 1) {
@@ -54,10 +45,52 @@ fragment PullRequestSummaryFields on PullRequest {
   }
 }
 
+# GitHub charges for a connection once per place that selects it, so the reviews are written out
+# whole here and in the legacy variant, which has no `isMinimized`, and not split over fragments.
+fragment PullRequestSummaryFields on PullRequest {
+  ...PullRequestSummaryFieldsBase
+  latestReviews(first: 20) {
+    nodes {
+      state
+      isMinimized
+      author {
+        login
+      }
+    }
+  }
+  latestOpinionatedReviews(first: 20) {
+    nodes {
+      state
+      isMinimized
+    }
+  }
+}
+
 query PullRequestSummary($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
       ...PullRequestSummaryFields
+    }
+  }
+}
+
+query PullRequestSummaryLegacy($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      ...PullRequestSummaryFieldsBase
+      latestReviews(first: 20) {
+        nodes {
+          state
+          author {
+            login
+          }
+        }
+      }
+      latestOpinionatedReviews(first: 20) {
+        nodes {
+          state
+        }
+      }
     }
   }
 }
@@ -129,44 +162,56 @@ query PullRequestWatchFingerprint(
 ) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      state
-      isDraft
-      mergeable
-      headRefOid
-      comments(first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) {
-        totalCount
-        nodes {
-          lastEditedAt
-        }
-      }
-      reviews(last: 100) {
-        totalCount
-        nodes {
-          lastEditedAt
-        }
-      }
-      reviewThreads {
-        totalCount
-      }
+      ...WatchFields
       # totalCount ignores itemTypes and counts every timeline item; filteredCount honours it.
       mergeQueueRemovals: timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT])
         @include(if: $mergeQueue) {
         filteredCount
       }
-      commits(last: 1) {
-        nodes {
-          commit {
-            statusCheckRollup {
-              contexts {
-                checkRunCountsByState {
-                  state
-                  count
-                }
-                statusContextCountsByState {
-                  state
-                  count
-                }
-              }
+    }
+  }
+}
+
+query PullRequestWatchFingerprintLegacy($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      ...WatchFields
+    }
+  }
+}
+
+fragment WatchFields on PullRequest {
+  state
+  isDraft
+  mergeable
+  headRefOid
+  comments(first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) {
+    totalCount
+    nodes {
+      lastEditedAt
+    }
+  }
+  reviews(last: 100) {
+    totalCount
+    nodes {
+      lastEditedAt
+    }
+  }
+  reviewThreads {
+    totalCount
+  }
+  commits(last: 1) {
+    nodes {
+      commit {
+        statusCheckRollup {
+          contexts {
+            checkRunCountsByState {
+              state
+              count
+            }
+            statusContextCountsByState {
+              state
+              count
             }
           }
         }
@@ -175,8 +220,8 @@ query PullRequestWatchFingerprint(
   }
 }
 
-# Keep the original query byte-for-byte when fast wake is off. A shared fragment would change
-# its wire document. Only the fast variant asks for the additional timeline connection.
+# Asked instead of the fingerprint above when fast wake is on, so the additional timeline
+# connection costs nothing while it is off.
 query PullRequestWatchFingerprintWithReadyEvents(
   $owner: String!
   $name: String!
@@ -185,25 +230,7 @@ query PullRequestWatchFingerprintWithReadyEvents(
 ) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      state
-      isDraft
-      mergeable
-      headRefOid
-      comments(first: 100, orderBy: { field: UPDATED_AT, direction: DESC }) {
-        totalCount
-        nodes {
-          lastEditedAt
-        }
-      }
-      reviews(last: 100) {
-        totalCount
-        nodes {
-          lastEditedAt
-        }
-      }
-      reviewThreads {
-        totalCount
-      }
+      ...WatchFields
       # totalCount ignores itemTypes and counts every timeline item; filteredCount honours it.
       mergeQueueRemovals: timelineItems(itemTypes: [REMOVED_FROM_MERGE_QUEUE_EVENT])
         @include(if: $mergeQueue) {
@@ -211,24 +238,6 @@ query PullRequestWatchFingerprintWithReadyEvents(
       }
       readyForReviewEvents: timelineItems(itemTypes: [READY_FOR_REVIEW_EVENT]) {
         filteredCount
-      }
-      commits(last: 1) {
-        nodes {
-          commit {
-            statusCheckRollup {
-              contexts {
-                checkRunCountsByState {
-                  state
-                  count
-                }
-                statusContextCountsByState {
-                  state
-                  count
-                }
-              }
-            }
-          }
-        }
       }
     }
   }

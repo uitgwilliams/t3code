@@ -9,7 +9,7 @@ import {
   DeskIssueReservationGrant,
   DeskReadFence,
   DeskRelayMethods,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/desk";
 import * as Clock from "effect/Clock";
 import * as EffectConfig from "effect/Config";
 import type * as Scope from "effect/Scope";
@@ -23,7 +23,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import type { SqlError } from "effect/sql/SqlError";
+import type * as SqlError from "effect/sql/SqlError";
 
 import * as Config from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -140,7 +140,7 @@ export const layer = Layer.unwrap(
         const fallback = yield* Fallback.DeskFallback;
         const run = Effect.runPromiseWith(yield* Effect.context<never>());
         const dispatch = ({ method, params }: Record<string, unknown>) => {
-          let operation: Effect.Effect<unknown, DeskError | SqlError>;
+          let operation: Effect.Effect<unknown, DeskError | SqlError.SqlError>;
           try {
             switch (method) {
               case DeskRelayMethods.getFence:

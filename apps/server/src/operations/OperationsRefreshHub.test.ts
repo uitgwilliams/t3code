@@ -1,9 +1,6 @@
-import {
-  EnvironmentId,
-  OrchestrationV2DomainEvent,
-  ProjectId,
-  type OperationsStreamEvent,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
+import type { OperationsStreamEvent } from "@t3tools/contracts/operations/m1";
 import { expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";

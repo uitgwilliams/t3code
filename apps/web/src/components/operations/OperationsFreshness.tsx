@@ -1,4 +1,5 @@
-import type { OperationsSummary, OperationsSourceId } from "@t3tools/contracts";
+import type { OperationsSummary } from "@t3tools/contracts/operations/m1";
+import type { OperationsSourceId } from "@t3tools/contracts/operations/common";
 import {
   operationsEasternTimeParts,
   operationsFreshness,

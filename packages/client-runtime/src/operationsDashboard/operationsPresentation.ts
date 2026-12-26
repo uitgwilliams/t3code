@@ -1,4 +1,7 @@
-import type { OperationsCoverageState, SourceFreshnessEntry } from "@t3tools/contracts";
+import type {
+  OperationsCoverageState,
+  SourceFreshnessEntry,
+} from "@t3tools/contracts/operations/common";
 
 const easternFormatter = new Intl.DateTimeFormat("en-US", {
   timeZone: "America/New_York",
