@@ -1,11 +1,10 @@
 import {
   appendMonitorHistory,
-  DEFAULT_SERVER_SETTINGS,
   type HostMonitorSample,
   type MonitorAlertRule,
-  type MonitorAlertSettings,
   type MonitorHistory,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/monitors";
+import { DEFAULT_SERVER_SETTINGS, type MonitorAlertSettings } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "@effect/vitest";
 
 import type { CiCurrentState } from "./CiSnapshotSource.ts";
@@ -14,8 +13,6 @@ import {
   evaluateMachineLevels,
   evaluateMonitorAlerts,
   monitorAlertsState,
-  restoreMonitorAlerts,
-  savedMonitorAlerts,
   type MonitorAlertEntries,
 } from "./monitorAlertRules.ts";
 
@@ -82,11 +79,9 @@ const ciState = (
   atMs: number,
   {
     jobs = [],
-    hosts = [],
     checkedAtMs = { [REPO]: atMs },
   }: {
     jobs?: unknown[];
-    hosts?: unknown[];
     checkedAtMs?: Record<string, number | undefined> | null;
   } = {},
 ): CiCurrentState => {
@@ -96,7 +91,6 @@ const ciState = (
         version: 3,
         updated_at: atMs / 1000,
         jobs,
-        pools: { bair: hosts },
         active_repos: checkedAtMs === null ? undefined : Object.keys(checkedAtMs),
         repo_checked_at:
           checkedAtMs === null
@@ -130,9 +124,10 @@ const job = (sinceMs: number, status = "queued") => ({
 
 /** One server's checks: what it holds between them and what clients see. */
 const monitor = (
-  rules: MonitorAlertSettings = DEFAULTS,
+  initialRules: MonitorAlertSettings = DEFAULTS,
   start: MonitorAlertEntries = new Map(),
 ) => {
+  let rules = initialRules;
   let entries = start;
   let previousAtMs: number | null = null;
   let history: MonitorHistory = { recent: [], minute: [] };
@@ -177,7 +172,9 @@ const monitor = (
       report(atMs, levels);
       return check(atMs);
     },
-    saved: () => savedMonitorAlerts(entries),
+    setRules: (next: MonitorAlertSettings) => {
+      rules = next;
+    },
   };
 };
 
@@ -277,23 +274,15 @@ describe("monitor alert rules", () => {
     ]);
   });
 
-  it("does not announce a known problem again after a restart", () => {
-    const before = monitor();
-    before.at(T0, { memory: 30 });
-    const after = monitor(DEFAULTS, restoreMonitorAlerts(before.saved()));
-    expect(after.check(T0 + MINUTE).active).toMatchObject([{ announcedAtMs: T0, cantTell: true }]);
-    expect(after.at(T0 + 2 * MINUTE, { memory: 30 }).active).toMatchObject([
-      { announcedAtMs: T0, cantTell: false },
-    ]);
-  });
-
   it("forgets the problems of a rule that is turned off", () => {
-    const before = monitor();
-    before.at(T0, { memory: 30 });
-    const off = { ...DEFAULTS, memoryPressure: { enabled: false, percent: 20 } };
-    const after = monitor(off, restoreMonitorAlerts(before.saved()));
-    expect(after.at(T0 + MINUTE, { memory: 30 }).active).toEqual([]);
-    expect(after.saved()).toEqual([]);
+    const server = monitor();
+    expect(server.at(T0, { memory: 30 }).active).toMatchObject([{ announcedAtMs: T0 }]);
+    server.setRules({ ...DEFAULTS, memoryPressure: { enabled: false, percent: 20 } });
+    expect(server.at(T0 + MINUTE, { memory: 30 }).active).toEqual([]);
+    server.setRules(DEFAULTS);
+    expect(server.at(T0 + 2 * MINUTE, { memory: 30 }).active).toMatchObject([
+      { announcedAtMs: T0 + 2 * MINUTE },
+    ]);
   });
 
   it("alerts for a job waiting 15 minutes, by the snapshot's own time", () => {
@@ -304,41 +293,12 @@ describe("monitor alert rules", () => {
     expect(check(60 * MINUTE, "in_progress")).toEqual([]);
   });
 
-  it("alerts at once for a failed CI controller and names it", () => {
-    const hosts = [
-      { host: "runner-a", state: "failed" },
-      { host: "runner-b", state: "idle" },
-    ];
-    expect(monitor().check(T0, ciState(T0, { hosts })).active).toMatchObject([
-      { rule: "controllerFailure", target: "runner-a" },
-    ]);
-  });
-
   const about = (state: ReturnType<typeof monitorAlertsState>, rule: MonitorAlertRule) =>
     state.active.some((alert) => alert.rule === rule)
       ? "alert"
       : state.cantTell.some((problem) => problem.rule === rule)
         ? "can't tell"
         : "clear";
-
-  it.each([
-    ["stopped", "alert"],
-    ["failed", "alert"],
-    ["idle", "clear"],
-    ["busy", "clear"],
-    ["draining", "clear"],
-    ["standby", "clear"],
-    ["maintenance", "clear"],
-    ["unknown", "can't tell"],
-    ["offline", "can't tell"],
-    ["unreachable", "can't tell"],
-    ["stale_heartbeat", "can't tell"],
-    ["some-new-word", "can't tell"],
-    [null, "can't tell"],
-  ])("reads the controller state %s as: %s", (state, expected) => {
-    const ci = ciState(T0, { hosts: [{ host: "runner-a", state }] });
-    expect(about(monitor().check(T0, ci), "controllerFailure")).toBe(expected);
-  });
 
   it("does not count a waiting job without a date as waiting since 1970", () => {
     for (const since of [0, -1, null]) {
@@ -403,20 +363,19 @@ describe("monitor alert rules", () => {
   });
 
   it("cannot tell about CI from a snapshot that expired after it was read", () => {
-    const hosts = [{ host: "runner-a", state: "failed" }];
-    const late = ciState(T0, { hosts, jobs: [job(T0 - 15 * MINUTE)] });
+    const late = ciState(T0, { jobs: [job(T0 - 15 * MINUTE)] });
     const quiet = ciState(T0);
     const lastMs = T0 + 3 * MINUTE;
-    expect(rulesOf(monitor().check(lastMs, late))).toEqual(["controllerFailure", "jobWaiting"]);
+    expect(rulesOf(monitor().check(lastMs, late))).toEqual(["jobWaiting"]);
     expect(about(monitor().check(lastMs, quiet), "jobWaiting")).toBe("clear");
-    const expired = monitor().check(lastMs + 1, late);
-    expect(about(expired, "jobWaiting")).toBe("can't tell");
-    expect(about(expired, "controllerFailure")).toBe("can't tell");
+    expect(about(monitor().check(lastMs + 1, late), "jobWaiting")).toBe("can't tell");
     expect(about(monitor().check(lastMs + 1, quiet), "jobWaiting")).toBe("can't tell");
   });
 
   it("starts the 10 clear minutes again after a failed sample between two checks", () => {
-    const clearAfter = (interrupt: (server: ReturnType<typeof monitor>, atMs: number) => void) => {
+    const announcedAfter = (
+      interrupt: (server: ReturnType<typeof monitor>, atMs: number) => void,
+    ) => {
       const server = monitor();
       server.at(T0, { memory: 30 });
       for (let atMs = T0 + MINUTE; atMs <= T0 + 11 * MINUTE; atMs += MINUTE) {
@@ -424,11 +383,11 @@ describe("monitor alert rules", () => {
         if (atMs === T0 + 5 * MINUTE) interrupt(server, atMs + 10 * SECOND);
         server.report(atMs + 30 * SECOND);
       }
-      return server.saved();
+      return server.at(T0 + 12 * MINUTE, { memory: 30 }).active[0]?.announcedAtMs;
     };
-    expect(clearAfter((server, atMs) => server.fail(atMs))).toHaveLength(1);
-    expect(clearAfter((server, atMs) => server.report(atMs, { memory: 30 }))).toHaveLength(1);
-    expect(clearAfter((server, atMs) => server.report(atMs))).toEqual([]);
+    expect(announcedAfter((server, atMs) => server.fail(atMs))).toBe(T0);
+    expect(announcedAfter((server, atMs) => server.report(atMs, { memory: 30 }))).toBe(T0);
+    expect(announcedAfter((server, atMs) => server.report(atMs))).toBe(T0 + 12 * MINUTE);
   });
 
   it("cannot tell about levels after a failed sample, and does not blame the machine", () => {
@@ -456,48 +415,32 @@ describe("monitor alert rules", () => {
     );
     expect(server.at(T0).cantTell).toEqual([]);
     const missing = [{ rule: "diskSpace", target: "/data" }];
-    expect(server.receive(withoutDisks(T0 + 30 * SECOND)).cantTell).toMatchObject(missing);
-    expect(server.receive(withoutDisks(T0 + MINUTE)).cantTell).toMatchObject(missing);
-    expect(server.saved()).toEqual([]);
+    expect(server.receive(withoutDisks(T0 + 30 * SECOND))).toMatchObject({
+      active: [],
+      cantTell: missing,
+    });
+    expect(server.receive(withoutDisks(T0 + MINUTE))).toMatchObject({
+      active: [],
+      cantTell: missing,
+    });
     expect(server.at(T0 + 90 * SECOND).cantTell).toEqual([]);
   });
 
-  it("cannot tell about a healthy controller that disappears, until its rule is off", () => {
-    const hosts = [{ host: "runner-a", state: "idle" }];
-    const before = evaluateMonitorAlerts(
-      {
-        machine: { id: "local", latest: null, failed: false, recent: [] },
-        ci: ciState(T0, { hosts }),
-      },
-      DEFAULTS,
-      new Map(),
-      null,
-      T0,
-    );
-    const after = (rules: MonitorAlertSettings) =>
-      monitor(rules, before)
-        .check(T0 + MINUTE, ciState(T0 + MINUTE))
-        .cantTell.filter(({ rule }) => rule === "controllerFailure");
-    expect(after(DEFAULTS)).toMatchObject([{ target: "runner-a" }]);
-    expect(after({ ...DEFAULTS, controllerFailure: { enabled: false, minutes: 0 } })).toEqual([]);
-  });
-
-  it("saves the same problems in the same order, however the sample lists them", () => {
+  it("reports the same problems in the same order, however the sample lists them", () => {
     const [disk] = sample(T0, { freePercent: 5 }).disks;
     const disks = ["/a", "/b"].map((mount) => ({ ...disk!, mount }));
-    const saved = (order: typeof disks) => {
+    const reported = (order: typeof disks) => {
       const server = monitor();
       server.receive({ ...sample(T0), disks: order });
-      server.check(T0);
-      return server.saved();
+      return server.check(T0).active;
     };
-    expect(saved(disks)).toHaveLength(2);
-    expect(saved(disks.toReversed())).toEqual(saved(disks));
+    expect(reported(disks)).toHaveLength(2);
+    expect(reported(disks.toReversed())).toEqual(reported(disks));
   });
 
   it("cannot tell about CI from an unreadable snapshot, and ignores a server without one", () => {
     const server = monitor();
-    server.check(T0, ciState(T0, { hosts: [{ host: "runner-a", state: "failed" }] }));
+    server.check(T0, ciState(T0, { jobs: [job(T0 - 15 * MINUTE)] }));
     const unreadable = {
       ...ciState(T0),
       state: "read_error" as const,
@@ -505,7 +448,7 @@ describe("monitor alert rules", () => {
       repoChecks: null,
     };
     expect(server.check(T0 + MINUTE, unreadable)).toMatchObject({
-      active: [{ rule: "controllerFailure", cantTell: true }],
+      active: [{ rule: "jobWaiting", cantTell: true }],
       cantTell: expect.arrayContaining([expect.objectContaining({ rule: "jobWaiting" })]),
     });
     const unconfigured = { ...unreadable, state: "unconfigured" as const };

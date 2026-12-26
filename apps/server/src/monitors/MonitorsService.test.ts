@@ -24,7 +24,6 @@ import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 
-import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ResourceMonitorBinary from "../resourceTelemetry/ResourceMonitorBinary.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -34,10 +33,7 @@ import * as Monitors from "./MonitorsService.ts";
 
 type MachineEvent = Exclude<MonitorsFeedEvent, { type: "ci" }>;
 
-const alertsLayer = Layer.mergeAll(
-  ServerSettings.layerTest(),
-  ServerConfig.layerTest(process.cwd(), { prefix: "monitors-service-" }),
-);
+const alertsLayer = ServerSettings.layerTest();
 
 const sample: HostMonitorSample = {
   version: 1,

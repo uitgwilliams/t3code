@@ -71,7 +71,6 @@
       "value": {
         "jobWaiting": { "enabled": true, "minutes": 15 },
         "machineUnreachable": { "enabled": true, "minutes": 5 },
-        "controllerFailure": { "enabled": true, "minutes": 0 },
         "diskSpace": { "enabled": true, "freePercent": 10 },
         "temperature": { "enabled": true, "celsius": 90, "minutes": 2 },
         "memoryPressure": { "enabled": true, "percent": 20 },

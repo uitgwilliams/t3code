@@ -190,7 +190,6 @@ export type MonitorsFeedEvent = typeof MonitorsFeedEvent.Type;
 export const MonitorAlertRule = Schema.Literals([
   "jobWaiting",
   "machineUnreachable",
-  "controllerFailure",
   "diskSpace",
   "temperature",
   "memoryPressure",
@@ -199,22 +198,19 @@ export const MonitorAlertRule = Schema.Literals([
 export type MonitorAlertRule = typeof MonitorAlertRule.Type;
 
 const monitorAlertProblem = {
-  /** The same problem keeps its id across checks and server restarts. */
+  /** The same problem keeps its id across checks. */
   id: Schema.String,
   rule: MonitorAlertRule,
   /** Null for CI problems, which belong to no monitored machine. */
   machineId: unknownString,
-  /** The disk's mount point or the CI controller's name. */
+  /** The disk's mount point, when the rule is per disk. */
   target: unknownString,
 };
 export const MonitorAlertsState = Schema.Struct({
   active: Schema.Array(
     Schema.Struct({
       ...monitorAlertProblem,
-      /**
-       * In the rule's own unit: minutes, percent or degrees Celsius. Null when the rule has no
-       * number or the server has not read one since it started.
-       */
+      /** In the rule's own unit: minutes, percent or degrees Celsius. */
       value: unknownNumber,
       /** Notify once per id and time; a problem that comes and goes keeps its time. */
       announcedAtMs: number,

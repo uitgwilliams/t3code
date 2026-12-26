@@ -1559,10 +1559,6 @@ const MachineUnreachableAlertRule = Schema.Struct({
   enabled: alertRuleEnabled(true),
   minutes: MachineUnreachableMinutes.pipe(Schema.withDecodingDefault(Effect.succeed(5))),
 });
-const ControllerFailureAlertRule = Schema.Struct({
-  enabled: alertRuleEnabled(true),
-  minutes: alertMinutes(0).pipe(Schema.withDecodingDefault(Effect.succeed(0))),
-});
 const DiskSpaceAlertRule = Schema.Struct({
   enabled: alertRuleEnabled(true),
   freePercent: AlertPercent.pipe(Schema.withDecodingDefault(Effect.succeed(10))),
@@ -1590,9 +1586,6 @@ export const MonitorAlertSettings = Schema.Struct({
   ),
   machineUnreachable: MachineUnreachableAlertRule.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(MachineUnreachableAlertRule)({}))),
-  ),
-  controllerFailure: ControllerFailureAlertRule.pipe(
-    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(ControllerFailureAlertRule)({}))),
   ),
   diskSpace: DiskSpaceAlertRule.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(DiskSpaceAlertRule)({}))),
@@ -2504,7 +2497,6 @@ export const ServerSettingsPatch = Schema.Struct({
       machineUnreachable: alertRulePatch({
         minutes: Schema.optionalKey(MachineUnreachableMinutes),
       }),
-      controllerFailure: alertRulePatch({ minutes: Schema.optionalKey(alertMinutes(0)) }),
       diskSpace: alertRulePatch({ freePercent: Schema.optionalKey(AlertPercent) }),
       temperature: alertRulePatch({
         celsius: Schema.optionalKey(AlertCelsius),

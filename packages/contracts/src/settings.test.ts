@@ -61,7 +61,6 @@ describe("monitor alert settings", () => {
     expect(decodeServerSettings({}).monitorAlerts).toEqual({
       jobWaiting: { enabled: true, minutes: 15 },
       machineUnreachable: { enabled: true, minutes: 5 },
-      controllerFailure: { enabled: true, minutes: 0 },
       diskSpace: { enabled: true, freePercent: 10 },
       temperature: { enabled: true, celsius: 90, minutes: 2 },
       memoryPressure: { enabled: true, percent: 20 },
@@ -76,7 +75,6 @@ describe("monitor alert settings", () => {
   it.each([
     { jobWaiting: { minutes: 0 } },
     { machineUnreachable: { minutes: 1 } },
-    { controllerFailure: { minutes: -1 } },
     { diskSpace: { freePercent: 100 } },
     { temperature: { celsius: 121 } },
     { temperature: { minutes: 11 } },
