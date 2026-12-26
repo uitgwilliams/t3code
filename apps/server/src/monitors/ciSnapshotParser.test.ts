@@ -1778,4 +1778,47 @@ describe("parseCiSnapshot", () => {
     expect(job.workflow!.length).toBeLessThanOrEqual(120);
     expect(job.workflow!.isWellFormed()).toBe(true);
   });
+
+  it("keeps per-row controller validity internal without adding fields to the client snapshot", () => {
+    const parsed = parseCiSnapshot(
+      enc({
+        version: 3,
+        updated_at: 1000,
+        pools: {
+          bair: [
+            {
+              host: "runner-a",
+              state: "idle",
+              measured_at: 1000,
+              occupancy_valid_until: 1300,
+              valid_until: 1001,
+              last_successful_poll: 401,
+            },
+            { bad: true },
+            {
+              host: "runner-a",
+              state: "stopped",
+              measured_at: "bad",
+              occupancy_valid_until: "bad",
+              valid_until: 0,
+            },
+            { host: "runner-b", state: "standby" },
+          ],
+        },
+      }),
+    );
+    expect(parsed.kind).toBe("ok");
+    if (parsed.kind !== "ok") return;
+    expect(parsed.snapshot.pools!.bair!.items).toHaveLength(3);
+    expect(parsed.controllerValidity).toEqual([
+      { occupancyValidUntilMs: 1_300_000, validUntilMs: 1_001_000, measuredAtMs: 1_000_000 },
+      { occupancyValidUntilMs: -1, validUntilMs: 0, measuredAtMs: -1 },
+      { occupancyValidUntilMs: null, validUntilMs: null, measuredAtMs: null },
+    ]);
+    const serialized = JSON.stringify(parsed.snapshot);
+    expect(serialized).not.toContain("occupancy_valid_until");
+    expect(serialized).not.toContain("valid_until");
+    expect(serialized).not.toContain("occupancyValidUntilMs");
+    expect(serialized).not.toContain("validUntilMs");
+  });
 });

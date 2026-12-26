@@ -22,7 +22,11 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { DirectoryWatchBackend } from "../watchDirectoryReplacements.ts";
-import { parseCiSnapshot, type CiRepoChecks } from "./ciSnapshotParser.ts";
+import {
+  parseCiSnapshot,
+  type CiControllerRowValidity,
+  type CiRepoChecks,
+} from "./ciSnapshotParser.ts";
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const CHUNK_BYTES = 64 * 1024;
@@ -163,9 +167,10 @@ const nextCheckDelayMs = (
   return Math.max(100, Math.min(FALLBACK_MS, wait));
 };
 
-/** The repository checks stay on the server. Only the alert rules need them. */
+/** Repository checks and per-row controller validity stay on the server for alert rules. */
 export interface CiCurrentState extends MonitorsCiState {
   readonly repoChecks: CiRepoChecks | null;
+  readonly controllerValidity: ReadonlyArray<CiControllerRowValidity> | null;
 }
 
 export class CiSnapshotSource extends Context.Service<
@@ -191,7 +196,7 @@ const make = Effect.gen(function* () {
     return CiSnapshotSource.of({
       subscribe: () => Stream.succeed(unconfigured),
       current: Effect.fn("CiSnapshotSource.current")(() =>
-        Effect.succeed({ ...unconfigured, repoChecks: null }),
+        Effect.succeed({ ...unconfigured, repoChecks: null, controllerValidity: null }),
       ),
     });
   }
@@ -216,6 +221,7 @@ const make = Effect.gen(function* () {
   let lastGood: {
     readonly snapshot: MonitorsCiSnapshot;
     readonly repoChecks: CiRepoChecks | null;
+    readonly controllerValidity: ReadonlyArray<CiControllerRowValidity> | null;
     readonly atMs: number;
   } | null = null;
   let watchGen = 0;
@@ -338,7 +344,12 @@ const make = Effect.gen(function* () {
     lastParseOk = parsed.kind === "ok";
     if (parsed.kind === "ok") {
       lastFailure = null;
-      lastGood = { snapshot: parsed.snapshot, repoChecks: parsed.repoChecks, atMs: nowMs };
+      lastGood = {
+        snapshot: parsed.snapshot,
+        repoChecks: parsed.repoChecks,
+        controllerValidity: parsed.controllerValidity,
+        atMs: nowMs,
+      };
       return yield* publish(myGen, evaluateFreshness(parsed.snapshot, nowMs, nowMs));
     }
     const ver =
@@ -453,22 +464,28 @@ const make = Effect.gen(function* () {
     function* (): Effect.fn.Return<CiCurrentState> {
       if (published === null) {
         const result = yield* runRead(watchGen);
-        if (result.kind !== "ok") return { ...emptyState(result.kind), repoChecks: null };
+        if (result.kind !== "ok") {
+          return { ...emptyState(result.kind), repoChecks: null, controllerValidity: null };
+        }
         const parsed = parseCiSnapshot(result.bytes);
-        if (parsed.kind !== "ok") return { ...emptyState(parsed.kind), repoChecks: null };
+        if (parsed.kind !== "ok") {
+          return { ...emptyState(parsed.kind), repoChecks: null, controllerValidity: null };
+        }
         const nowMs = yield* Clock.currentTimeMillis;
         return {
           ...evaluateFreshness(parsed.snapshot, nowMs, nowMs),
           repoChecks: parsed.repoChecks,
+          controllerValidity: parsed.controllerValidity,
         };
       }
       const nowMs = yield* Clock.currentTimeMillis;
       if (lastGood === null || (published.state !== "ok" && published.state !== "stale")) {
-        return { ...published, repoChecks: null };
+        return { ...published, repoChecks: null, controllerValidity: null };
       }
       return {
         ...evaluateFreshness(lastGood.snapshot, nowMs, lastGood.atMs),
         repoChecks: lastGood.repoChecks,
+        controllerValidity: lastGood.controllerValidity,
       };
     },
   );

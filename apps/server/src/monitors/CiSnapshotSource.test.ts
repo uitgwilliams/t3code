@@ -255,7 +255,22 @@ describe("one-time CI reads", () => {
   it.effect("judges the age of an open view's snapshot at the time of the call", () => {
     const { layer } = scriptedReads(
       Promise.resolve(
-        payloadRead({ active_repos: ["example/app"], repo_checked_at: { "example/app": 990 } }),
+        payloadRead({
+          active_repos: ["example/app"],
+          repo_checked_at: { "example/app": 990 },
+          pools: {
+            bair: [
+              {
+                host: "runner-a",
+                state: "idle",
+                measured_at: 1000,
+                occupancy_valid_until: 1300,
+                valid_until: 1200,
+                last_successful_poll: 600,
+              },
+            ],
+          },
+        }),
       ),
       hangingRead(),
     );
@@ -264,13 +279,20 @@ describe("one-time CI reads", () => {
       yield* TestClock.setTime(1_145_000);
       const source = yield* CiSnapshot.CiSnapshotSource;
       const viewer = yield* openViewer(source);
-      expect(yield* Queue.take(viewer.events)).not.toHaveProperty("repoChecks");
+      const viewerEvent = yield* Queue.take(viewer.events);
+      expect(viewerEvent).not.toHaveProperty("repoChecks");
+      expect(viewerEvent).not.toHaveProperty("controllerValidity");
+      expect(JSON.stringify(viewerEvent)).not.toContain("validUntil");
+      expect(JSON.stringify(viewerEvent)).not.toContain("occupancy_valid_until");
       const fresh = yield* source.current();
       expect(fresh).toMatchObject({ state: "ok" });
       expect(fresh.repoChecks).toEqual({
         atMs: new Map([["example/app", 990_000]]),
         complete: true,
       });
+      expect(fresh.controllerValidity).toEqual([
+        { occupancyValidUntilMs: 1_300_000, validUntilMs: 1_200_000, measuredAtMs: 1_000_000 },
+      ]);
       yield* TestClock.adjust("36 seconds");
       expect(yield* source.current()).toMatchObject({ state: "stale", staleCause: "age" });
       expect(yield* Queue.size(viewer.events)).toBe(0);

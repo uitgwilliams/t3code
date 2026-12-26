@@ -190,6 +190,7 @@ export type MonitorsFeedEvent = typeof MonitorsFeedEvent.Type;
 export const MonitorAlertRule = Schema.Literals([
   "jobWaiting",
   "machineUnreachable",
+  "controllerFailure",
   "diskSpace",
   "temperature",
   "memoryPressure",
@@ -203,7 +204,7 @@ const monitorAlertProblem = {
   rule: MonitorAlertRule,
   /** Null for CI problems, which belong to no monitored machine. */
   machineId: unknownString,
-  /** The disk's mount point, when the rule is per disk. */
+  /** The disk's mount point or the CI controller's name. */
   target: unknownString,
 };
 export const MonitorAlertsState = Schema.Struct({

@@ -377,6 +377,30 @@ const commonLimits = (o: Record<string, unknown>) => ({
   overflowMaxParallel: int(o.overflow_max_parallel),
 });
 
+/**
+ * Server-only per-row validity metadata for controller rows, parallel to
+ * `snapshot.pools.bair.items`. A negative value marks a present but unreadable timestamp.
+ */
+export interface CiControllerRowValidity {
+  readonly occupancyValidUntilMs: number | null;
+  readonly validUntilMs: number | null;
+  readonly measuredAtMs: number | null;
+}
+
+const parseValidityMs = (raw: unknown): number | null => {
+  if (raw === undefined || raw === null) return null;
+  return epochMs(raw) ?? -1;
+};
+
+const parseControllerValidity = (r: unknown): CiControllerRowValidity =>
+  isRec(r)
+    ? {
+        occupancyValidUntilMs: parseValidityMs(r.occupancy_valid_until),
+        validUntilMs: parseValidityMs(r.valid_until),
+        measuredAtMs: parseValidityMs(r.measured_at),
+      }
+    : { occupancyValidUntilMs: null, validUntilMs: null, measuredAtMs: null };
+
 const parseBairHost = (r: unknown, drop: () => void): MonitorsCiBairHost | null => {
   if (!isRec(r)) return null;
   const host = ident(r.host, 80);
@@ -532,17 +556,31 @@ export function parseCiSnapshot(bytes: Uint8Array) {
     },
     drop,
   );
-  const pools: MonitorsCiSnapshot["pools"] =
-    raw.pools === undefined || raw.pools === null
-      ? null
-      : isRec(raw.pools)
-        ? {
-            linux: keepRows(raw.pools.linux, CAP.pool, parseRunner, drop),
-            win: keepRows(raw.pools.win, CAP.pool, parseRunner, drop),
-            g3: keepRows(raw.pools.g3, CAP.pool, parseRunner, drop),
-            bair: keepRows(raw.pools.bair, CAP.pool, (r) => parseBairHost(r, drop), drop),
-          }
-        : (drop(), null);
+  let controllerValidity: ReadonlyArray<CiControllerRowValidity> = [];
+  let pools: MonitorsCiSnapshot["pools"] = null;
+  if (raw.pools !== undefined && raw.pools !== null) {
+    if (isRec(raw.pools)) {
+      const bair = keepRows(
+        raw.pools.bair,
+        CAP.pool,
+        (r) => {
+          const host = parseBairHost(r, drop);
+          return host === null ? null : { host, validity: parseControllerValidity(r) };
+        },
+        drop,
+      );
+      controllerValidity = bair === null ? [] : bair.items.map(({ validity }) => validity);
+      pools = {
+        linux: keepRows(raw.pools.linux, CAP.pool, parseRunner, drop),
+        win: keepRows(raw.pools.win, CAP.pool, parseRunner, drop),
+        g3: keepRows(raw.pools.g3, CAP.pool, parseRunner, drop),
+        bair:
+          bair === null ? null : { items: bair.items.map(({ host }) => host), total: bair.total },
+      };
+    } else {
+      drop();
+    }
+  }
   const jobs = keepRows(
     raw.jobs,
     CAP.jobs,
@@ -599,5 +637,6 @@ export function parseCiSnapshot(bytes: Uint8Array) {
       droppedRows,
     } satisfies MonitorsCiSnapshot,
     repoChecks: parseRepoChecks(raw, jobs),
+    controllerValidity,
   } as const;
 }
