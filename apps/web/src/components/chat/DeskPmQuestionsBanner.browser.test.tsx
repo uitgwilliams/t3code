@@ -1,5 +1,10 @@
 import type { DeskPmQuestion, DeskPmQuestions } from "@t3tools/client-runtime/state/threads";
-import { EnvironmentId, ProjectId, RuntimeRequestId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import * as DateTime from "effect/DateTime";
 import { expect, it } from "vite-plus/test";
 

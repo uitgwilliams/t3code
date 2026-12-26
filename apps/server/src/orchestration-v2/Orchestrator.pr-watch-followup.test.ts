@@ -3,14 +3,15 @@ import {
   CommandId,
   EventId,
   MessageId,
-  ProviderDriverKind,
-  type OrchestrationV2InternalCommand,
-  type OrchestrationV2ServerCommand,
   ProjectId,
-  ProviderInstanceId,
   RunId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2InternalCommand,
+  OrchestrationV2ServerCommand,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -1054,7 +1055,7 @@ const endedNotice = (threadId: ThreadId) => {
 };
 
 // Coverage only: sends the raw command, so it shows the settle being refused while the run is
-// active, not the deferred settle that `settleThread` starts for the thread's own agent.
+// active, not the deferred settle that `closeThread` starts for the thread's own agent.
 it.effect("delivers a final watch-ended notice that beats a raw settle command", () => {
   const t = Thread.ref("ended-then-settle");
   const { capture, notice, agentSettle } = endedNotice(t);
@@ -1191,7 +1192,8 @@ const ownAgentSettle = Effect.fn("ownAgentSettle")(function* (name: string) {
   // A watch as old as the request counts as started after it, so the clock moves first.
   const settle = TestClock.adjust(1).pipe(
     Effect.andThen(
-      threads.settleThread({
+      threads.closeThread({
+        action: "settle",
         threadId,
         commandId: CommandId.make(`${name}:settle`),
         byOwnAgent: true,

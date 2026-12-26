@@ -1,26 +1,30 @@
+import type {
+  DeskNativeDriver,
+  DeskNativeResponseMode,
+  DeskReservation,
+} from "@t3tools/contracts/desk";
+import type {
+  EnvironmentId,
+  ProjectId,
+  ProviderTurnId,
+  RunId,
+  RuntimeRequestId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import {
-  type DeskNativeDriver,
-  type DeskNativeResponseMode,
-  type DeskReservation,
-  type EnvironmentId,
   type OrchestrationV2DomainEvent,
   OrchestrationV2ExecutionNodeJson,
   type OrchestrationV2RuntimeRequest,
   OrchestrationV2RuntimeRequestJson,
   OrchestrationV2TurnItemJson,
-  type ProjectId,
-  type ProviderTurnId,
-  type RunId,
-  type RuntimeRequestId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import * as Context from "effect/Context";
 import * as Clock from "effect/Clock";
 import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import type { SqlError } from "effect/sql/SqlError";
+import type * as SqlError from "effect/sql/SqlError";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 
@@ -59,7 +63,7 @@ export interface Access {
 }
 
 export interface MatchedGrant {
-  readonly revoke: (reason: string) => Effect.Effect<void, SqlError>;
+  readonly revoke: (reason: string) => Effect.Effect<void, SqlError.SqlError>;
   readonly blockInMemory: () => void;
 }
 
@@ -80,9 +84,9 @@ export class Authority extends Context.Service<
         readonly reservation: Reservation;
         readonly eligibility: Eligibility;
         readonly currentGeneration: boolean;
-        readonly recordRelay?: (binding: Binding) => Effect.Effect<void, SqlError>;
+        readonly recordRelay?: (binding: Binding) => Effect.Effect<void, SqlError.SqlError>;
       } | null,
-      SqlError
+      SqlError.SqlError
     >;
   }
 >()("t3/orchestration-v2/NativeRequestReservation/Authority") {}

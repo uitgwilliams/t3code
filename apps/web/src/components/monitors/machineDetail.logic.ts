@@ -1,4 +1,4 @@
-import type { HostMonitorSample, MonitorHistory } from "@t3tools/contracts";
+import type { HostMonitorSample, MonitorHistory } from "@t3tools/contracts/monitors";
 import { msg, useGT } from "gt-react";
 import { formatBytes } from "../../lib/formatBytes";
 

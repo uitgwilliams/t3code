@@ -1,3 +1,4 @@
+import * as WrappedService from "../src/wrapped/WrappedService.ts";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -143,6 +144,7 @@ export const unusedService = <I, S extends object>(
   );
 
 export const layerUnusedRpcServices = Layer.mergeAll(
+  unusedService(WrappedService.WrappedService),
   unusedService(BuiltInDrivers.SourceControlDrivers, { kinds: [], loaded: () => [] }),
   unusedService(DocumentText.DocumentText),
   unusedService(ServerSecretStore.ServerSecretStore),

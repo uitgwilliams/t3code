@@ -1,36 +1,39 @@
 import * as DocumentText from "../provider/DocumentText.ts";
-import { NodeHttpServer } from "@effect/platform-node";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import type { AuthMcpClientAccess } from "@t3tools/contracts/auth";
 import {
-  type AuthMcpClientAccess,
   EnvironmentId,
   EventId,
-  managedPolicyDeniedMessage,
   MessageId,
-  type OrchestrationV2DomainEvent,
-  type OrchestrationV2Run,
   ProjectId,
-  ProviderInstanceId,
   ProviderTurnId,
   RunId,
-  type SourceControlCloneRepositoryInput,
   ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { managedPolicyDeniedMessage } from "@t3tools/contracts/managedPolicy";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2Run,
+} from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpThreadListItem } from "@t3tools/contracts/orchestratorMcp";
+import { Project } from "@t3tools/contracts/project";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { SourceControlCloneRepositoryInput } from "@t3tools/contracts/sourceControl";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
-import * as Digest from "effect/crypto/Digest";
-import * as Hex from "effect/encoding/Hex";
 import * as Effect from "effect/Effect";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as SqlClient from "effect/sql/SqlClient";
-import { McpSchema, McpServer } from "effect/ai";
-
+import * as McpSchema from "effect/ai/McpSchema";
+import * as Schema from "effect/Schema";
+import * as McpServer from "effect/ai/McpServer";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -39,7 +42,6 @@ import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
-import { launchCommandId } from "../mcp/threadAccess.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
@@ -58,6 +60,9 @@ import * as PeerForwarding from "./PeerForwarding.ts";
 import * as PeerLinks from "./PeerLinks.ts";
 import * as PeerMcpClient from "./PeerMcpClient.ts";
 import { descriptorOf, layerLinkingEnvironment, linkTo, servePeer } from "./PeerLinks.testkit.ts";
+import * as Digest from "effect/crypto/Digest";
+import * as Hex from "effect/encoding/Hex";
+import { launchCommandId } from "../mcp/threadAccess.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box");
@@ -609,7 +614,12 @@ const makeLaptop = Effect.gen(function* () {
       }),
       Effect.provideService(McpSchema.McpServerClient, mcpClient),
     );
-  return { links: Context.get(linking, PeerLinks.PeerLinks), call, callAsClient };
+  return {
+    links: Context.get(linking, PeerLinks.PeerLinks),
+    peers: Context.get(linking, PeerMcpClient.PeerMcpClient),
+    call,
+    callAsClient,
+  };
 });
 
 const setupLinked = (access: AuthMcpClientAccess = "auto") =>
@@ -657,8 +667,48 @@ it.effect("an agent here works on a linked environment's threads within its own 
         detail: "full",
       });
       expect(detailed.structuredContent).toMatchObject({
-        threads: [{ threadId: boxThread, runtimeMode: "auto" }],
+        threads: [
+          {
+            threadId: boxThread,
+            runtimeMode: "auto",
+            link: expect.any(String),
+            settledAt: null,
+            snoozedUntil: null,
+          },
+        ],
       });
+      const projects = yield* a.call("thread:laptop-full", "t3_project_list", {
+        environmentId: box.environmentId,
+      });
+      expect(projects.structuredContent).toEqual({
+        projects: [
+          {
+            id: boxProject,
+            title: "t3code",
+            workspaceRoot: "/box/t3code",
+            repositoryIdentity: null,
+            leadThreadId: null,
+            scheduleHolderThreadId: null,
+          },
+        ],
+        nextCursor: null,
+      });
+
+      // An older version there or here refuses a row without every field, so the link carries them.
+      const overLink = <S extends Schema.Decoder<unknown>>(tool: string, success: S) =>
+        a.peers.call({
+          environmentId: box.environmentId,
+          tool,
+          arguments: tool === "t3_thread_list" ? { projectId: boxProject } : {},
+          limits: { runtimeMode: "auto", interactionMode: "default" },
+          success,
+        });
+      const full = yield* overLink(
+        "t3_thread_list",
+        Schema.Struct({ threads: Schema.Array(OrchestratorMcpThreadListItem) }),
+      );
+      expect(full.threads).toMatchObject([{ threadId: boxThread, snoozed: false, pinned: false }]);
+      yield* overLink("t3_project_list", Schema.Struct({ projects: Schema.Array(Project) }));
 
       // A full-access agent here is held to the link's `auto` there, which
       // the box's `auto` thread is within.
@@ -1004,6 +1054,19 @@ it.effect("runs any tool that takes a linked environment there", () =>
         { beforePosition: Number.MAX_SAFE_INTEGER, limit: 5, view: "messages" },
         { beforePosition: Number.MAX_SAFE_INTEGER, limit: 10, view: "messages" },
       ]);
+      // The link carries the full result, which an older version needs; the agent here gets it short.
+      const item = {
+        environmentId: box.environmentId,
+        threadId: boxThread,
+        itemId: "turn-item:box",
+      };
+      const itemRead = yield* a.call("thread:laptop-full", "t3_thread_read", item);
+      expect(itemRead.structuredContent).toMatchObject({
+        thread: { threadId: boxThread, title: expect.any(String), link: expect.any(String) },
+      });
+      expect(JSON.stringify(itemRead.structuredContent)).not.toContain('"runtimeMode"');
+      const clientItemRead = yield* a.callAsClient("t3_thread_read", item);
+      expect(clientItemRead.structuredContent).toMatchObject({ thread: { runtimeMode: "auto" } });
 
       // This environment's own id keeps the call here.
       const own = yield* a.call("thread:laptop-full", "t3_thread_configure", {

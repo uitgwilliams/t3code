@@ -1,10 +1,10 @@
 import type {
   PullRequestCheck,
   PullRequestChecks,
-  PullRequestChecksState,
   PullRequestDetail,
+  PullRequestChecksState,
   PullRequestState,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pullRequest";
 
 const PULL_REQUEST_CHECKS_GRACE_WINDOW_MS = 3 * 60_000;
 const PULL_REQUEST_CHECKS_FRESH_HEAD_FAST_POLL_MS = 60_000;

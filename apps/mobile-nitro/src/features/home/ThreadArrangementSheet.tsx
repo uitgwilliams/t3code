@@ -1,5 +1,4 @@
-import { createPmMovePlanner, type PmDropTarget } from "@t3tools/client-runtime/state/pm-order";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
 import {
@@ -7,11 +6,11 @@ import {
   sortWorkingThreadsBySend,
 } from "@t3tools/client-runtime/state/thread-inbox";
 import {
-  splitThreadListLeadThreads,
   getThreadListOrderedSection,
   THREAD_LIST_SETTLED_INITIAL_COUNT,
   THREAD_LIST_SETTLED_PAGE_COUNT,
   threadListInboxReturns,
+  splitThreadListLeadThreads,
 } from "@t3tools/client-runtime/state/thread-list";
 import {
   createThreadMovePlanner,
@@ -34,7 +33,6 @@ import {
   type ViewRef,
 } from "nitro-ui-renderer";
 import type { ScrollViewContent as ScrollViewContentRef } from "nitro-ui-renderer/hybrids";
-
 import { useMessages } from "../../i18n/messages.ts";
 import { preferencesAtom } from "../../state/preferences.ts";
 import {
@@ -48,21 +46,23 @@ import {
   useOlderSettledShelfGrowth,
 } from "../../state/olderSettledShelf.ts";
 import { pendingThreadOrderAtom, threadDropBusyAtom } from "../../state/threadOrder.ts";
-import { environmentProjects } from "../../state/threads.ts";
 import {
   steadyNavigationThreadShellsAtom,
   steadyShellsHoldingEnvironmentIdsAtom,
   useLiveThreadRows,
+  environmentProjects,
 } from "../../state/threads.ts";
 import { ContextMenu, type MenuEntry } from "../../ui/ContextMenu.tsx";
 import { Icon } from "../../ui/Icon.tsx";
 import { NavigationBar } from "../../ui/NavigationBar.tsx";
 import { Pressable } from "../../ui/Pressable.tsx";
+import { useBottomInset } from "../../ui/bottomInsets.ts";
 import { useSafeArea } from "../../ui/safeArea.ts";
 import { useTheme } from "../../ui/theme.ts";
 import { impactHaptic } from "../../ui/uikit.ts";
 import { threadDragGapOffset } from "./threadDragGap.ts";
-import { movePm, moveThread } from "./threadListActions.ts";
+import { moveThread, movePm } from "./threadListActions.ts";
+import { createPmMovePlanner, type PmDropTarget } from "@t3tools/client-runtime/state/pm-order";
 
 const ROW_HEIGHT = 60;
 const HEADER_HEIGHT = 44;
@@ -210,7 +210,8 @@ export function ThreadArrangementSheet() {
   const theme = useTheme();
   const m = useMessages();
   const navigation = useNavigation();
-  const insets = useSafeArea("top", "bottom", "left", "right");
+  const insets = useSafeArea("top", "left", "right");
+  const bottomInset = useBottomInset();
   const threads = useAtomValue(steadyNavigationThreadShellsAtom);
   // Moves plan from the server's rows, so the sheet lists them as they come.
   useLiveThreadRows();
@@ -492,8 +493,7 @@ export function ThreadArrangementSheet() {
   }
   const visiblePreview = preview?.orderVersion === orderVersion ? preview : null;
   const lastRow = rows.at(-1);
-  const contentHeight =
-    (lastRow ? lastRow.offset + lastRow.height : 0) + Math.max(insets.bottom, 24);
+  const contentHeight = (lastRow ? lastRow.offset + lastRow.height : 0) + Math.max(bottomInset, 24);
   const sourceRow = visiblePreview
     ? rows.find((row) => row.key === keyOf(visiblePreview.thread))
     : undefined;
@@ -539,7 +539,7 @@ export function ThreadArrangementSheet() {
               height: contentHeight,
               paddingLeft: insets.left,
               paddingRight: insets.right,
-              paddingBottom: Math.max(insets.bottom, 24),
+              paddingBottom: Math.max(bottomInset, 24),
             }}
           >
             {rows.map((item) => {

@@ -1,4 +1,4 @@
-import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { expect, it } from "vite-plus/test";
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
 import { createPmMovePlanner } from "./pmOrder.ts";

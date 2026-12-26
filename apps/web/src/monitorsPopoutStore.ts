@@ -1,4 +1,4 @@
-import { MONITORS_POPOUT_NAME_PREFIX } from "@t3tools/contracts";
+import { MONITORS_POPOUT_NAME_PREFIX } from "@t3tools/contracts/ipc";
 import { create } from "zustand";
 
 import { createPopoutContainer, openPopoutWindow, type PopoutShell } from "./lib/popoutWindow";
