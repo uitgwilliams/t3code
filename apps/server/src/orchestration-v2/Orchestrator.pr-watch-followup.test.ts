@@ -1246,6 +1246,7 @@ it.effect("delivers an unread final notice before the agent's own deferred settl
   }).pipe(Effect.scoped),
 );
 
+// Coverage only: the follow-up turn can itself finish with another notice unread.
 it.effect(
   "delivers a final notice left unread in a wake's own turn before the deferred settle",
   () =>
@@ -1302,5 +1303,91 @@ it.effect("settles as soon as recovery drops a stale unread notice", () =>
       runs: ["completed", "cancelled"],
       captured: true,
     });
+  }).pipe(Effect.scoped),
+);
+
+const archiveBeforeCapture = Effect.fn("archiveBeforeCapture")(function* (kind: "check" | "final") {
+  const t = yield* ownAgentSettle(`deferred-settle-archived-${kind}`);
+  const { threadId } = t;
+  if (kind === "check") yield* t.send(read(threadId, "old head", true));
+  const notice =
+    kind === "check"
+      ? read(threadId, "old head", false)
+      : yield* captureEnded(endedNotice(threadId), t);
+  yield* t.settle;
+  yield* t.send(notice);
+  yield* t.steers(kind === "check" ? "old head passed" : "Pull request merged");
+  yield* t.emit(Provider.turnCompleted(threadId));
+  assert.deepEqual(yield* t.state, { settled: false, runs: ["completed"], captured: false });
+
+  yield* t.send(Thread.archive(threadId));
+  yield* t.drain;
+  yield* t.calls.check(Provider.unloadThread, { threadId });
+  yield* t.calls.answer(Provider.unloadThread, () => Exit.succeed(undefined));
+  yield* t.drain;
+  const projection = projectionOf(t.context.orchestrator, threadId);
+  const archived = yield* projection;
+  assert.isNotNull(archived.thread.archivedAt);
+  assert.isUndefined(threadPullRequestsOf(archived.thread)[0]?.watch);
+  assert.isTrue(
+    archived.turnItems.some(
+      (item) => item.type === "notification" && item.steerMessageId !== undefined,
+    ),
+  );
+  assert.deepEqual(yield* t.state, { settled: false, runs: ["completed"], captured: true });
+  assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
+  return { ...t, projection };
+});
+
+it.effect(
+  "restoring a stale unread check releases the agent's deferred settle without a turn",
+  () =>
+    Effect.gen(function* () {
+      const t = yield* archiveBeforeCapture("check");
+      yield* t.send(Thread.unarchive(t.threadId));
+      yield* t.drain;
+      assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
+      assert.deepEqual(yield* t.state, {
+        settled: true,
+        runs: ["completed", "cancelled"],
+        captured: true,
+      });
+      const { thread, turnItems } = yield* t.projection;
+      assert.isNull(thread.archivedAt);
+      assert.isUndefined(threadPullRequestsOf(thread)[0]?.watch);
+      assert.isFalse(
+        turnItems.some((item) => item.type === "notification" && item.steerMessageId !== undefined),
+      );
+    }).pipe(Effect.scoped),
+);
+
+// Coverage only: a final notice survives archive, while an unrestored thread stays idle.
+it.effect(
+  "restoring an unread final notice starts one turn before the agent's deferred settle",
+  () =>
+    Effect.gen(function* () {
+      const t = yield* archiveBeforeCapture("final");
+      yield* t.send(Thread.unarchive(t.threadId));
+      yield* t.starts("Pull request merged");
+      assert.isFalse((yield* t.state).settled);
+      yield* t.emit(Provider.turnCompleted(t.threadId));
+      yield* t.drain;
+      assert.deepEqual(yield* t.state, {
+        settled: true,
+        runs: ["completed", "completed"],
+        captured: true,
+      });
+      assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
+    }).pipe(Effect.scoped),
+);
+
+it.effect("an unread check starts no turn if the thread stays archived", () =>
+  Effect.gen(function* () {
+    const t = yield* archiveBeforeCapture("check");
+    yield* TestClock.adjust("24 hours");
+    yield* t.drain;
+    assert.isNotNull((yield* t.projection).thread.archivedAt);
+    assert.deepEqual((yield* t.state).runs, ["completed"]);
+    assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
   }).pipe(Effect.scoped),
 );

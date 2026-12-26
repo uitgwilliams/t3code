@@ -4628,15 +4628,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ) {
         continue;
       }
-      // A dispatch on an archived thread drops the notice for good, so keep a final watch
-      // notice unread until unarchive. Archiving ends watches, so other wakes are stale by then.
-      if (
-        projection.thread.archivedAt !== null &&
-        monitorPullRequestStamps(message.notification?.source).some(
-          (stamp) => stamp.watchEnded === true,
-        )
-      )
-        continue;
+      // An archived dispatch spends the retry ID without clearing the unread marker.
+      // Wait for restore so even a stale check can be retired and release a deferred settle.
+      if (projection.thread.archivedAt !== null && isPullRequestWatchWake(message)) continue;
       // Keep the durable unread item through repeated restarts. A queue hold would outlive
       // a skipped continuation and could not be distinguished from a person's hold.
       if (item.type === "notification") {
