@@ -286,8 +286,8 @@ function ciReadings(
     checkTimes.some((atMs) => nowMs - atMs > REPO_CHECK_FRESH_MS) ||
     snapshot.jobs === null ||
     snapshot.jobs.items.length < snapshot.jobs.total ||
-    // A row that could not be read may have been a waiting job.
-    (snapshot.droppedRows ?? 0) > 0 ||
+    // A job row that could not be read may have been a waiting job.
+    ci.droppedJobRows !== 0 ||
     waits.includes(null)
   ) {
     readings.push({ ...waiting, state: "unknown" });

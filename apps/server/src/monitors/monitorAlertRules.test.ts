@@ -77,22 +77,21 @@ const REPO = "example/app";
 /** A CI snapshot as the parser publishes it. */
 const ciState = (
   atMs: number,
-  {
-    jobs = [],
-    hosts = [],
-    checkedAtMs = { [REPO]: atMs },
-  }: {
-    jobs?: unknown[];
+  options: {
+    jobs?: unknown;
     hosts?: unknown[] | null;
     checkedAtMs?: Record<string, number | undefined> | null;
+    extra?: Record<string, unknown> | undefined;
   } = {},
 ): CiCurrentState => {
+  const { hosts = [], checkedAtMs = { [REPO]: atMs }, extra } = options;
+  const jobs = "jobs" in options ? options.jobs : [];
   const parsed = parseCiSnapshot(
     new TextEncoder().encode(
       JSON.stringify({
         version: 3,
         updated_at: atMs / 1000,
-        jobs,
+        ...(jobs === undefined ? {} : { jobs }),
         ...(hosts === null ? {} : { pools: { bair: hosts } }),
         active_repos: checkedAtMs === null ? undefined : Object.keys(checkedAtMs),
         repo_checked_at:
@@ -104,6 +103,7 @@ const ciState = (
                   ms === undefined ? undefined : ms / 1000,
                 ]),
               ),
+        ...extra,
       }),
     ),
   );
@@ -117,6 +117,7 @@ const ciState = (
     lastGoodAtMs: atMs,
     repoChecks: parsed.repoChecks,
     controllerValidity: parsed.controllerValidity,
+    droppedJobRows: parsed.droppedJobRows,
   };
 };
 const job = (sinceMs: number, status = "queued") => ({
@@ -992,6 +993,70 @@ describe("monitor alert rules", () => {
     expect(check(0)).toBe("can't tell");
   });
 
+  it("clears and re-announces a waiting job despite an over-cap controller repo list", () => {
+    const overCapController = {
+      pools: {
+        bair: [{ host: "host-a", repos: Array.from({ length: 129 }, (_, i) => `example/r${i}`) }],
+      },
+    };
+    const runSequence = (extra?: Record<string, unknown>) => {
+      const server = monitor();
+      expect(server.check(T0, ciState(T0, { jobs: [job(T0 - 15 * MINUTE)] })).active).toMatchObject(
+        [{ rule: "jobWaiting", announcedAtMs: T0 }],
+      );
+      for (let minute = 1; minute <= 11; minute++) {
+        const atMs = T0 + minute * MINUTE;
+        const quiet = ciState(atMs, { jobs: [], extra });
+        expect(about(server.check(atMs, quiet), "jobWaiting")).toBe("clear");
+      }
+      const secondAtMs = T0 + 12 * MINUTE;
+      return server.check(
+        secondAtMs,
+        ciState(secondAtMs, { jobs: [{ ...job(secondAtMs - 15 * MINUTE), id: 2 }] }),
+      ).active;
+    };
+    expect(runSequence()).toMatchObject([{ rule: "jobWaiting", announcedAtMs: T0 + 12 * MINUTE }]);
+    expect(runSequence(overCapController)).toMatchObject([
+      { rule: "jobWaiting", announcedAtMs: T0 + 12 * MINUTE },
+    ]);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ["recent", { recent: ["unreadable"] }],
+    ["pools", { pools: { linux: [{ bad: true }] } }],
+    ["history", { history: { bair: [{ bad: true }] } }],
+  ])("does not block waiting-job clear on a dropped row in %s", (_, extra) => {
+    const ci = ciState(T0, { jobs: [], extra });
+    expect(ci.snapshot?.droppedRows).toBeGreaterThan(0);
+    expect(about(monitor().check(T0, ci), "jobWaiting")).toBe("clear");
+  });
+
+  it.each<[string, unknown]>([
+    ["an unreadable job row", ["unreadable"]],
+    ["a jobs value that is not a list", "not-a-list"],
+    ["a missing jobs list", undefined],
+    [
+      "more jobs than the cap",
+      Array.from({ length: 201 }, (_, i) => ({
+        id: i + 1,
+        repo: REPO,
+        status: "in_progress",
+        since: T0 / 1000,
+      })),
+    ],
+  ])("cannot tell about waiting jobs with %s", (_, jobs) => {
+    const server = monitor();
+    server.check(T0, ciState(T0, { jobs: [job(T0 - 15 * MINUTE)] }));
+    const next = server.check(T0 + MINUTE, ciState(T0 + MINUTE, { jobs }));
+    expect(next.active).toMatchObject([{ rule: "jobWaiting", cantTell: true }]);
+    expect(about(monitor().check(T0, ciState(T0, { jobs })), "jobWaiting")).toBe("can't tell");
+  });
+
+  it("cannot tell about waiting jobs when droppedJobRows is missing", () => {
+    const ci: CiCurrentState = { ...ciState(T0, { jobs: [] }), droppedJobRows: null };
+    expect(about(monitor().check(T0, ci), "jobWaiting")).toBe("can't tell");
+  });
+
   it("cannot tell about CI from a snapshot that expired after it was read", () => {
     const hosts = [
       controllerRow("runner-a", "failed", T0, { last_successful_poll: null, valid_until: 0 }),
@@ -1082,6 +1147,7 @@ describe("monitor alert rules", () => {
       snapshot: null,
       repoChecks: null,
       controllerValidity: null,
+      droppedJobRows: null,
     };
     expect(server.check(T0 + MINUTE, unreadable)).toMatchObject({
       active: [{ rule: "jobWaiting", cantTell: true }],

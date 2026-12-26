@@ -1821,4 +1821,45 @@ describe("parseCiSnapshot", () => {
     expect(serialized).not.toContain("occupancyValidUntilMs");
     expect(serialized).not.toContain("validUntilMs");
   });
+
+  it("counts dropped job rows separately from unrelated display drops", () => {
+    const unrelated = parseCiSnapshot(
+      enc({
+        version: 3,
+        updated_at: 1000,
+        limits: "bad",
+        history: { bair: [{ bad: true }] },
+        pools: {
+          linux: [{ bad: true }],
+          bair: [{ host: "host-a", repos: Array.from({ length: 129 }, (_, i) => `org-a/r${i}`) }],
+        },
+        recent: ["bad"],
+        jobs: [{ id: 1, repo: "org-a/app", status: "in_progress" }],
+      }),
+    );
+    expect(unrelated.kind).toBe("ok");
+    if (unrelated.kind !== "ok") return;
+    expect(unrelated.snapshot.droppedRows).toBe(5);
+    expect(unrelated.droppedJobRows).toBe(0);
+
+    const badJob = parseCiSnapshot(
+      enc({
+        version: 3,
+        updated_at: 1000,
+        recent: ["bad"],
+        jobs: [{ id: 1, status: "queued" }, "bad", { status: "queued" }],
+      }),
+    );
+    expect(badJob.kind).toBe("ok");
+    if (badJob.kind !== "ok") return;
+    expect(badJob.snapshot.droppedRows).toBe(3);
+    expect(badJob.droppedJobRows).toBe(2);
+
+    const nonListJobs = parseCiSnapshot(enc({ version: 3, updated_at: 1000, jobs: "bad" }));
+    expect(nonListJobs.kind).toBe("ok");
+    if (nonListJobs.kind !== "ok") return;
+    expect(nonListJobs.snapshot.jobs).toBeNull();
+    expect(nonListJobs.snapshot.droppedRows).toBe(1);
+    expect(nonListJobs.droppedJobRows).toBe(1);
+  });
 });

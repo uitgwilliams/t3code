@@ -506,7 +506,12 @@ export function parseCiSnapshot(bytes: Uint8Array) {
   const updatedAtMs = epochMs(raw.updated_at);
   if (updatedAtMs === null) return { kind: "parse_error" } as const;
   let droppedRows = 0;
+  let droppedJobRows = 0;
   const drop = () => void (droppedRows += 1);
+  const dropJob = () => {
+    droppedJobRows += 1;
+    drop();
+  };
   let apiRequestsTotal: number | null = null;
   if (isRec(raw.api_requests)) {
     const entries = Object.values(raw.api_requests);
@@ -601,7 +606,7 @@ export function parseCiSnapshot(bytes: Uint8Array) {
             bairHost: ident(item.bair_host, 80),
           };
     },
-    drop,
+    dropJob,
   );
   const recent = keepRows(
     raw.recent,
@@ -638,5 +643,6 @@ export function parseCiSnapshot(bytes: Uint8Array) {
     } satisfies MonitorsCiSnapshot,
     repoChecks: parseRepoChecks(raw, jobs),
     controllerValidity,
+    droppedJobRows,
   } as const;
 }
