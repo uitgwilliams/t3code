@@ -1,6 +1,8 @@
 import {
   classifyPullRequestChecks,
   isWaitingForFreshHeadChecks,
+  pullRequestChecksRefreshIntervalMs,
+  type PullRequestChecksTiming,
 } from "@t3tools/client-runtime/pull-request-checks";
 import {
   resolveThreadListStatus,
@@ -16,6 +18,7 @@ import {
 } from "@t3tools/contracts";
 
 export const CI_RECENT_WINDOW_MS = 24 * 60 * 60 * 1_000;
+const CI_SETTLED_BACKGROUND_REFRESH_INTERVAL_MS = 5 * 60_000;
 
 export type ThreadCiState = ReturnType<typeof estimateThreadCiProgress>["state"];
 
@@ -24,6 +27,32 @@ interface ThreadCiEntry {
   readonly state: ThreadCiState;
   readonly recent?: boolean | undefined;
   readonly lastResultAt?: number | null | undefined;
+}
+
+/**
+ * How often the CI panel reads one pull request's checks. A thread can link dozens, so those
+ * with settled checks that are not in the headline are read far less often.
+ */
+export function threadCiChecksRefreshIntervalMs(input: {
+  readonly checks: ReadonlyArray<PullRequestCheck>;
+  readonly timing: PullRequestChecksTiming & {
+    readonly loaded?: boolean | undefined;
+    readonly isDraft?: boolean | undefined;
+  };
+  /** The state the panel shows, which also reflects runs seen in the repository queue. */
+  readonly state: ThreadCiState;
+  readonly headline: boolean;
+}): number {
+  const { checks, timing, state } = input;
+  const settled =
+    timing.isDraft !== true &&
+    (state === "passed" || state === "failed" || state === "skipped") &&
+    // A failed rollup can still have jobs running.
+    !checks.some((check) => check.status === "pending" || check.status === "action-required") &&
+    checks.length > 0;
+  return settled && !input.headline
+    ? CI_SETTLED_BACKGROUND_REFRESH_INTERVAL_MS
+    : pullRequestChecksRefreshIntervalMs(checks, timing);
 }
 
 function parsePositiveTimestamp(value: string | null | undefined): number | null {

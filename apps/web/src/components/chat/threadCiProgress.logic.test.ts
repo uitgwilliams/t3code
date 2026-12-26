@@ -16,6 +16,7 @@ import {
   partitionThreadCiHistory,
   selectHeaderFailedCiEntries,
   selectThreadCiLead,
+  threadCiChecksRefreshIntervalMs,
 } from "./threadCiProgress.logic";
 
 const now = Date.parse("2026-11-27T19:00:00Z");
@@ -994,5 +995,56 @@ describe("estimateThreadCiProgress", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("threadCiChecksRefreshIntervalMs", () => {
+  const passed: PullRequestCheck = { ...running, status: "success" };
+  const failed: PullRequestCheck = { ...running, status: "failure" };
+  const timing = { loaded: true, observedAt: now, headUpdatedAt: now - 60 * 60_000 };
+  const interval = (
+    checks: ReadonlyArray<PullRequestCheck>,
+    options: { headline?: boolean; isDraft?: boolean; state?: "running" | "queued" } = {},
+  ) => {
+    const checkTiming = { ...timing, isDraft: options.isDraft ?? false };
+    return threadCiChecksRefreshIntervalMs({
+      checks,
+      timing: checkTiming,
+      state: options.state ?? estimateThreadCiProgress(checks, now, checkTiming).state,
+      headline: options.headline ?? false,
+    });
+  };
+
+  it("slows settled pull requests outside the headline until they are pending again", () => {
+    expect(interval([passed])).toBe(300_000);
+    expect(interval([failed])).toBe(300_000);
+    expect(interval([{ ...running, status: "skipped" }])).toBe(300_000);
+    expect(interval([passed], { headline: true })).toBe(60_000);
+    expect(interval([running])).toBe(45_000);
+    // Back to pending: in the checks, beside a failure, or only in the repository queue.
+    expect(interval([failed, running])).toBe(45_000);
+    expect(interval([passed], { state: "queued" })).toBe(60_000);
+    expect(interval([passed], { state: "running" })).toBe(60_000);
+  });
+
+  it("keeps the cadence for empty and draft heads", () => {
+    expect(interval([])).toBe(120_000);
+    expect(interval([passed], { isDraft: true })).toBe(60_000);
+    expect(
+      threadCiChecksRefreshIntervalMs({
+        checks: [],
+        timing: { ...timing, headUpdatedAt: now - 1_000 },
+        state: "waiting",
+        headline: false,
+      }),
+    ).toBe(45_000);
+  });
+
+  it("reads 20 pull requests with one pending far less often", () => {
+    const intervals = [interval([running], { headline: true })].concat(
+      Array.from({ length: 19 }, () => interval([passed])),
+    );
+    const readsIn5Minutes = intervals.reduce((sum, ms) => sum + Math.floor(300_000 / ms), 0);
+    expect(readsIn5Minutes).toBe(25);
   });
 });
