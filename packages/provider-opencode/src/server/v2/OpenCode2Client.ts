@@ -91,6 +91,14 @@ const undecodable = Effect.fnUntraced(function* (data: string) {
       sessionID,
     });
   }
+  if (
+    type === "session.step.started" ||
+    type === "session.step.ended" ||
+    type === "session.step.failed"
+  ) {
+    yield* Effect.logWarning("Could not decode an OpenCode step event.", { type });
+    return Result.succeed<OpenCode2StreamEvent>({ type: "unreadable.step", sessionID });
+  }
   yield* Effect.logDebug("Skipped an OpenCode event this build cannot decode.", { type });
   return Result.failVoid;
 });

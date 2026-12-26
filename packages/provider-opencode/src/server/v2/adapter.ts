@@ -180,6 +180,11 @@ interface ActiveTurn {
   };
   // Steps OpenCode started; a step that ends without tokens leaves the total partial.
   startedSteps: number;
+  endedSteps: number;
+  // A step frame this build could not decode, so the turn's totals may miss it.
+  unreadableStep: boolean;
+  // A model call's cost is unknown or not in rawCostUsd.
+  costMissing: boolean;
   // A reconnect dropped events, so steps may have ended unseen.
   missedEvents: boolean;
   steps: number;
@@ -774,24 +779,41 @@ const skillMentions = (text: string) => [
 const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["status"]) => {
   // A step whose start was missed, in a reconnect gap or as an unreadable event, ran on an unreported model.
   const models =
-    turn.models.size === 0 || turn.missedEvents || turn.steps > turn.startedSteps
+    turn.models.size === 0 ||
+    turn.missedEvents ||
+    turn.unreadableStep ||
+    turn.steps > turn.startedSteps
       ? {}
       : { models: [...turn.models] };
-  const rawCostUsd =
-    turn.usage.rawCostUsd === undefined ? {} : { rawCostUsd: turn.usage.rawCostUsd };
+  const cost = {
+    ...(turn.usage.rawCostUsd === undefined ? {} : { rawCostUsd: turn.usage.rawCostUsd }),
+    // A turn that did not complete may have lost steps, so its cost cannot be told.
+    rawCostComplete:
+      status === "completed" &&
+      turn.endedSteps > 0 &&
+      turn.endedSteps >= turn.startedSteps &&
+      !turn.costMissing &&
+      !turn.unreadableStep &&
+      !turn.missedEvents &&
+      !turn.usedSubagents &&
+      turn.compaction === undefined,
+  };
   return turn.steps === 0
     ? {
         usageScope: "main_agent" as const,
         usageStatus: "unavailable" as const,
         hasSubagents: turn.usedSubagents,
         ...models,
-        ...rawCostUsd,
+        ...cost,
       }
     : {
         ...models,
         usageScope: "main_agent" as const,
         usageStatus:
-          status === "completed" && !turn.missedEvents && turn.steps >= turn.startedSteps
+          status === "completed" &&
+          !turn.missedEvents &&
+          !turn.unreadableStep &&
+          turn.steps >= turn.startedSteps
             ? ("complete" as const)
             : ("partial" as const),
         inputTokens: turn.usage.input,
@@ -800,7 +822,7 @@ const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["s
         outputTokens: turn.usage.output,
         reasoningTokens: turn.usage.reasoning,
         hasSubagents: turn.usedSubagents,
-        ...rawCostUsd,
+        ...cost,
       };
 };
 
@@ -1891,6 +1913,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         rawCostUsd: undefined,
       },
       startedSteps: 0,
+      endedSteps: 0,
+      unreadableStep: false,
+      costMissing: false,
       missedEvents: false,
       steps: 0,
       models: new Set(),
@@ -2749,6 +2774,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           },
         });
       }
+      // Read before the open compaction is closed: its cost never arrived.
+      const usage = turnTokenUsage(turn, terminal.status);
       yield* emitCompaction(state, turn, terminal.status === "failed" ? "failed" : "interrupted");
       yield* emitRetry(
         state,
@@ -2756,7 +2783,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         terminal.status,
         terminal.status === "failed" ? terminal.failure : undefined,
       );
-      const usage = turnTokenUsage(turn, terminal.status);
       yield* emitProviderTurn(turn, {
         ...turn.providerTurn,
         status: terminal.status,
@@ -3133,7 +3159,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     });
 
     const sessionOfEvent = (event: OpenCode2Client.OpenCode2StreamEvent) =>
-      event.type === "unreadable.execution.ended" || event.type === "unreadable.execution.started"
+      event.type === "unreadable.execution.ended" ||
+      event.type === "unreadable.execution.started" ||
+      event.type === "unreadable.step"
         ? event.sessionID
         : event.type === "form.created"
           ? event.data.form.sessionID
@@ -3337,19 +3365,28 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             startedAt: yield* DateTime.now,
           };
           return yield* emitCompaction(state, turn, "running");
+        // Compaction cost is not summed into rawCostUsd, so only a reported zero keeps it complete.
         case "session.compaction.ended":
+          if (event.data.cost !== 0) turn.costMissing = true;
           return yield* emitCompaction(state, turn, "completed", event.data.text);
         case "session.compaction.failed":
+          if (event.data.cost !== 0) turn.costMissing = true;
           return yield* emitCompaction(state, turn, "failed");
         case "session.step.started":
           turn.startedSteps += 1;
           turn.models.add(`${event.data.model.providerID}/${event.data.model.id}`);
           return;
+        case "unreadable.step":
+          turn.unreadableStep = true;
+          return;
         case "session.step.ended":
         case "session.step.failed": {
+          turn.endedSteps += 1;
           const cost = event.data.cost;
           if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
             turn.usage.rawCostUsd = (turn.usage.rawCostUsd ?? 0) + cost;
+          } else {
+            turn.costMissing = true;
           }
           const tokens = event.data.tokens;
           if (tokens === undefined) return;
@@ -3839,6 +3876,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           : undefined;
       if (ended?.unsettled === true) {
         ended.unsettled = false;
+        return;
+      }
+      // With no session to tie it to, any running turn may have lost this step.
+      if (event.type === "unreadable.step" && event.sessionID === undefined) {
+        for (const state of threads.values()) {
+          if (state.active !== undefined) state.active.unreadableStep = true;
+        }
         return;
       }
       if (event.type === "unreadable.execution.started") {

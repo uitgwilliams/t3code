@@ -5,6 +5,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as UrlParams from "effect/http/UrlParams";
 import * as HttpClient from "effect/http/HttpClient";
@@ -42,6 +43,44 @@ describe("OpenCode2Client event subscription", () => {
       assert.strictEqual(error._tag, "HttpClientError");
       assert.strictEqual(error.reason._tag, "TransportError");
       assert.isTrue(Cause.isTimeoutError(error.cause));
+    }),
+  );
+});
+
+describe("OpenCode2Client step events", () => {
+  it.effect("passes on a step it cannot decode, with its session when readable", () =>
+    Effect.gen(function* () {
+      const frames = [
+        { type: "session.step.started", data: { sessionID: "ses_x" } },
+        { type: "session.step.ended", data: { sessionID: "ses_x", cost: "free" } },
+        { type: "session.step.failed", data: {} },
+        { type: "session.step.hologram", data: { sessionID: "ses_x" } },
+      ];
+      const transport = Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(""), {
+                headers: { "content-type": "text/event-stream" },
+              }),
+            ),
+          ),
+        ),
+      );
+      const opencode = yield* OpenCode2Client.OpenCode2Client.pipe(
+        Effect.provide(OpenCode2Client.layer.pipe(Layer.provide(transport))),
+      );
+      const { events } = yield* opencode.connect({
+        baseUrl: "http://127.0.0.1:4096",
+        password: "test-password",
+      });
+      assert.deepStrictEqual(yield* (yield* events).pipe(Stream.runCollect), [
+        { type: "unreadable.step", sessionID: "ses_x" },
+        { type: "unreadable.step", sessionID: "ses_x" },
+        { type: "unreadable.step", sessionID: undefined },
+      ]);
     }),
   );
 });
