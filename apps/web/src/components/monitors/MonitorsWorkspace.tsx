@@ -156,7 +156,7 @@ interface Props {
   onDock?: (() => void) | undefined;
 }
 
-function MonitorReadings({
+export function MonitorReadings({
   connected,
   tab,
   onTab,
@@ -170,11 +170,20 @@ function MonitorReadings({
   onOpenAlerts: () => void;
 }) {
   const gt = useGT();
-  const ciTabRef = useRef<HTMLButtonElement>(null);
+  const tabRefs = useRef(new Map<string, HTMLButtonElement>());
+  const registerTab = (value: string) => (element: HTMLButtonElement | null) => {
+    if (element) tabRefs.current.set(value, element);
+    else tabRefs.current.delete(value);
+  };
   const snapshot = AsyncResult.getOrElse(feed, () => null);
   const machines = snapshot?.machines ?? EMPTY_MACHINES;
   const selected = resolveMonitorTab(tab, machines);
   const machine = machines.find(({ id }) => selected === `host:${id}`);
+  const openTabFromOverview = (next: string) => {
+    // Overview content unmounts when switching tabs, so focus moves to the opened tab first.
+    if (next !== selected) tabRefs.current.get(next)?.focus();
+    onTab(next);
+  };
   return (
     <>
       <nav aria-label={gt`Monitor views`} className="overflow-x-auto border-b px-3 py-2">
@@ -184,15 +193,15 @@ function MonitorReadings({
             if (next) onTab(next);
           }}
         >
-          <ToggleGroupItem value="overview">
+          <ToggleGroupItem ref={registerTab("overview")} value="overview">
             <T>Overview</T>
           </ToggleGroupItem>
           {machines.map(({ id, label }) => (
-            <ToggleGroupItem key={id} value={`host:${id}`}>
+            <ToggleGroupItem key={id} ref={registerTab(`host:${id}`)} value={`host:${id}`}>
               {label}
             </ToggleGroupItem>
           ))}
-          <ToggleGroupItem ref={ciTabRef} value="ci">
+          <ToggleGroupItem ref={registerTab("ci")} value="ci">
             <T>CI</T>
           </ToggleGroupItem>
         </ToggleGroup>
@@ -217,18 +226,14 @@ function MonitorReadings({
               <MonitorOverviewAlertBanner
                 alerts={alerts}
                 machines={machines}
-                onViewTab={onTab}
+                onViewTab={openTabFromOverview}
                 onOpenAlerts={onOpenAlerts}
               />
               <MonitorCiOverviewCard
                 ci={snapshot?.ci ?? null}
                 connected={connected}
                 failed={feed._tag === "Failure"}
-                onOpen={() => {
-                  // The card unmounts with this tab, so focus moves to the CI tab first.
-                  ciTabRef.current?.focus();
-                  onTab("ci");
-                }}
+                onOpen={() => openTabFromOverview("ci")}
               />
               {machines.length ? (
                 <div className="grid gap-3 @[820px]:grid-cols-2">
