@@ -23,13 +23,20 @@ import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ResourceMonitorBinary from "../resourceTelemetry/ResourceMonitorBinary.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as CiSnapshotSource from "./CiSnapshotSource.ts";
 import { hostMonitorSamples } from "./HostMonitorStream.ts";
 import * as Monitors from "./MonitorsService.ts";
 
 type MachineEvent = Exclude<MonitorsFeedEvent, { type: "ci" }>;
+
+const alertsLayer = Layer.mergeAll(
+  ServerSettings.layerTest(),
+  ServerConfig.layerTest(process.cwd(), { prefix: "monitors-service-" }),
+);
 
 const sample: HostMonitorSample = {
   version: 1,
@@ -184,6 +191,7 @@ if (behavior === "old") {
     summarySamples,
     setMode: (next: string) => fs.writeFileString(modeFile, next),
     layer: Monitors.layer.pipe(
+      Layer.provide(alertsLayer),
       Layer.provide(
         Layer.mergeAll(
           Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, observedSpawner),
@@ -237,6 +245,26 @@ const nextEvent = Effect.fn("Fixture.nextMonitorEvent")(function* (
 });
 
 describe("host monitor collector", () => {
+  it.effect("does not start the 2 s samples for a client that only follows alerts", (ctx) =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32")
+        return ctx.skip("The fake helper uses a shebang.");
+      const fake = yield* helper("steady");
+      yield* Effect.gen(function* () {
+        const service = yield* Monitors.MonitorsService;
+        yield* Queue.take(fake.launches);
+        yield* service.subscribeAlerts().pipe(Stream.runHead);
+        yield* Queue.take(fake.summarySamples);
+        // Short of the collector's own sample timeout, which would also relaunch it.
+        yield* TestClock.adjust("10 seconds");
+        // A live collector would have been a second launch.
+        expect(yield* Queue.size(fake.launches)).toBe(0);
+        yield* openViewer(service);
+        yield* Queue.take(fake.launches);
+      }).pipe(Effect.provide(fake.layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("shares one helper, keeps it across quick remounts, and returns to summary", (ctx) =>
     Effect.gen(function* () {
       if ((yield* HostProcess.Platform) === "win32")
@@ -1222,6 +1250,7 @@ it.effect(
               return Stream.fromEffect(Deferred.await(ciGate).pipe(Effect.as(ciState)));
             }),
           ),
+        current: () => Effect.succeed(ciState),
       });
       const stuckBinary = Layer.succeed(ResourceMonitorBinary.ResourceMonitorBinary, {
         resolve: Effect.never,
@@ -1240,7 +1269,7 @@ it.effect(
         }),
       });
       const layer = Monitors.layer.pipe(
-        Layer.provide(Layer.mergeAll(stuckBinary, testEnv, ciLayer)),
+        Layer.provide(Layer.mergeAll(stuckBinary, testEnv, ciLayer, alertsLayer)),
       );
       yield* Effect.gen(function* () {
         const service = yield* Monitors.MonitorsService;

@@ -163,6 +163,24 @@ describe("readBoundedSnapshotFile", () => {
   );
 });
 
+it.effect("reads once for a caller that is not watching", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-current-" });
+    const filePath = NodePath.join(dir, "snapshot.json");
+    yield* Effect.promise(() => writeAtomic(filePath, validPayload()));
+    const { layer, readsDone } = yield* deterministicEnvLayer(filePath);
+    yield* Effect.gen(function* () {
+      const source = yield* CiSnapshot.CiSnapshotSource;
+      yield* TestClock.setTime(1_000_000);
+      expect(yield* source.current()).toMatchObject({ state: "ok" });
+      yield* Queue.take(readsDone);
+      yield* TestClock.adjust("2 minutes");
+      expect(yield* Queue.size(readsDone)).toBe(0);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 describe("CiSnapshotSource", () => {
   it.effect("returns unconfigured when unset or relative, logging once without the path", () =>
     Effect.gen(function* () {

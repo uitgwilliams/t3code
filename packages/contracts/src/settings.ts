@@ -1517,6 +1517,9 @@ const CpuPressureAlertRule = Schema.Struct({
   percent: AlertPercent.pipe(Schema.withDecodingDefault(Effect.succeed(40))),
 });
 
+const alertRulePatch = <const Fields extends Schema.Struct.Fields>(fields: Fields) =>
+  Schema.optionalKey(Schema.Struct({ enabled: Schema.optionalKey(Schema.Boolean), ...fields }));
+
 export const MonitorAlertSettings = Schema.Struct({
   jobWaiting: JobWaitingAlertRule.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(JobWaitingAlertRule)({}))),
@@ -2428,49 +2431,18 @@ export const ServerSettingsPatch = Schema.Struct({
   ),
   monitorAlerts: Schema.optionalKey(
     Schema.Struct({
-      jobWaiting: Schema.optionalKey(
-        Schema.Struct({
-          enabled: Schema.optionalKey(Schema.Boolean),
-          minutes: Schema.optionalKey(alertMinutes(1)),
-        }),
-      ),
-      machineUnreachable: Schema.optionalKey(
-        Schema.Struct({
-          enabled: Schema.optionalKey(Schema.Boolean),
-          minutes: Schema.optionalKey(MachineUnreachableMinutes),
-        }),
-      ),
-      controllerFailure: Schema.optionalKey(
-        Schema.Struct({
-          enabled: Schema.optionalKey(Schema.Boolean),
-          minutes: Schema.optionalKey(alertMinutes(0)),
-        }),
-      ),
-      diskSpace: Schema.optionalKey(
-        Schema.Struct({
-          enabled: Schema.optionalKey(Schema.Boolean),
-          freePercent: Schema.optionalKey(AlertPercent),
-        }),
-      ),
-      temperature: Schema.optionalKey(
-        Schema.Struct({
-          enabled: Schema.optionalKey(Schema.Boolean),
-          celsius: Schema.optionalKey(AlertCelsius),
-          minutes: Schema.optionalKey(TemperatureMinutes),
-        }),
-      ),
-      memoryPressure: Schema.optionalKey(
-        Schema.Struct({
-          enabled: Schema.optionalKey(Schema.Boolean),
-          percent: Schema.optionalKey(AlertPercent),
-        }),
-      ),
-      cpuPressure: Schema.optionalKey(
-        Schema.Struct({
-          enabled: Schema.optionalKey(Schema.Boolean),
-          percent: Schema.optionalKey(AlertPercent),
-        }),
-      ),
+      jobWaiting: alertRulePatch({ minutes: Schema.optionalKey(alertMinutes(1)) }),
+      machineUnreachable: alertRulePatch({
+        minutes: Schema.optionalKey(MachineUnreachableMinutes),
+      }),
+      controllerFailure: alertRulePatch({ minutes: Schema.optionalKey(alertMinutes(0)) }),
+      diskSpace: alertRulePatch({ freePercent: Schema.optionalKey(AlertPercent) }),
+      temperature: alertRulePatch({
+        celsius: Schema.optionalKey(AlertCelsius),
+        minutes: Schema.optionalKey(TemperatureMinutes),
+      }),
+      memoryPressure: alertRulePatch({ percent: Schema.optionalKey(AlertPercent) }),
+      cpuPressure: alertRulePatch({ percent: Schema.optionalKey(AlertPercent) }),
     }),
   ),
   storageCleanup: Schema.optionalKey(
