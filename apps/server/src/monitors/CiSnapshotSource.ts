@@ -167,11 +167,12 @@ const nextCheckDelayMs = (
   return Math.max(100, Math.min(FALLBACK_MS, wait));
 };
 
-/** Repository checks, per-row controller validity, and dropped job count stay on the server for alert rules. */
+/** Repository checks, controller validity, and per-kind dropped counts stay on the server for alert rules. */
 export interface CiCurrentState extends MonitorsCiState {
   readonly repoChecks: CiRepoChecks | null;
   readonly controllerValidity: ReadonlyArray<CiControllerRowValidity> | null;
   readonly droppedJobRows: number | null;
+  readonly droppedControllerRows: number | null;
 }
 
 export class CiSnapshotSource extends Context.Service<
@@ -202,6 +203,7 @@ const make = Effect.gen(function* () {
           repoChecks: null,
           controllerValidity: null,
           droppedJobRows: null,
+          droppedControllerRows: null,
         }),
       ),
     });
@@ -229,6 +231,7 @@ const make = Effect.gen(function* () {
     readonly repoChecks: CiRepoChecks | null;
     readonly controllerValidity: ReadonlyArray<CiControllerRowValidity> | null;
     readonly droppedJobRows: number | null;
+    readonly droppedControllerRows: number | null;
     readonly atMs: number;
   } | null = null;
   let watchGen = 0;
@@ -356,6 +359,7 @@ const make = Effect.gen(function* () {
         repoChecks: parsed.repoChecks,
         controllerValidity: parsed.controllerValidity,
         droppedJobRows: parsed.droppedJobRows,
+        droppedControllerRows: parsed.droppedControllerRows,
         atMs: nowMs,
       };
       return yield* publish(myGen, evaluateFreshness(parsed.snapshot, nowMs, nowMs));
@@ -478,6 +482,7 @@ const make = Effect.gen(function* () {
             repoChecks: null,
             controllerValidity: null,
             droppedJobRows: null,
+            droppedControllerRows: null,
           };
         }
         const parsed = parseCiSnapshot(result.bytes);
@@ -487,6 +492,7 @@ const make = Effect.gen(function* () {
             repoChecks: null,
             controllerValidity: null,
             droppedJobRows: null,
+            droppedControllerRows: null,
           };
         }
         const nowMs = yield* Clock.currentTimeMillis;
@@ -495,6 +501,7 @@ const make = Effect.gen(function* () {
           repoChecks: parsed.repoChecks,
           controllerValidity: parsed.controllerValidity,
           droppedJobRows: parsed.droppedJobRows,
+          droppedControllerRows: parsed.droppedControllerRows,
         };
       }
       const nowMs = yield* Clock.currentTimeMillis;
@@ -504,6 +511,7 @@ const make = Effect.gen(function* () {
           repoChecks: null,
           controllerValidity: null,
           droppedJobRows: null,
+          droppedControllerRows: null,
         };
       }
       return {
@@ -511,6 +519,7 @@ const make = Effect.gen(function* () {
         repoChecks: lastGood.repoChecks,
         controllerValidity: lastGood.controllerValidity,
         droppedJobRows: lastGood.droppedJobRows,
+        droppedControllerRows: lastGood.droppedControllerRows,
       };
     },
   );

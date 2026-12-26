@@ -1862,4 +1862,67 @@ describe("parseCiSnapshot", () => {
     expect(nonListJobs.snapshot.droppedRows).toBe(1);
     expect(nonListJobs.droppedJobRows).toBe(1);
   });
+
+  it("counts dropped controller rows separately from unrelated display drops", () => {
+    const unrelated = parseCiSnapshot(
+      enc({
+        version: 3,
+        updated_at: 1000,
+        limits: "bad",
+        history: { bair: [{ bad: true }] },
+        pools: {
+          linux: [{ bad: true }],
+          bair: [
+            {
+              host: "host-a",
+              repos: Array.from({ length: 129 }, (_, i) => `org-a/r${i}`),
+              slot_holds: {
+                version: 1,
+                updated_at: 1000,
+                holds: [{ code: "bad/code" }, { code: "ok" }],
+              },
+            },
+          ],
+        },
+        recent: ["bad"],
+        jobs: ["bad"],
+      }),
+    );
+    expect(unrelated.kind).toBe("ok");
+    if (unrelated.kind !== "ok") return;
+    expect(unrelated.snapshot.droppedRows).toBe(7);
+    expect(unrelated.droppedControllerRows).toBe(0);
+
+    const badControllers = parseCiSnapshot(
+      enc({
+        version: 3,
+        updated_at: 1000,
+        jobs: ["bad"],
+        pools: { bair: [{ host: "host-a", state: "idle" }, "bad", { host: "/bad" }] },
+      }),
+    );
+    expect(badControllers.kind).toBe("ok");
+    if (badControllers.kind !== "ok") return;
+    expect(badControllers.snapshot.pools!.bair!.total).toBe(1);
+    expect(badControllers.snapshot.droppedRows).toBe(3);
+    expect(badControllers.droppedJobRows).toBe(1);
+    expect(badControllers.droppedControllerRows).toBe(2);
+    expect(JSON.stringify(badControllers.snapshot)).not.toContain("droppedControllerRows");
+
+    const nonListBair = parseCiSnapshot(
+      enc({ version: 3, updated_at: 1000, pools: { bair: "bad" } }),
+    );
+    expect(nonListBair.kind).toBe("ok");
+    if (nonListBair.kind !== "ok") return;
+    expect(nonListBair.snapshot.pools!.bair).toBeNull();
+    expect(nonListBair.snapshot.droppedRows).toBe(1);
+    expect(nonListBair.droppedControllerRows).toBe(1);
+
+    const nonRecordPools = parseCiSnapshot(enc({ version: 3, updated_at: 1000, pools: "bad" }));
+    expect(nonRecordPools.kind).toBe("ok");
+    if (nonRecordPools.kind !== "ok") return;
+    expect(nonRecordPools.snapshot.pools).toBeNull();
+    expect(nonRecordPools.snapshot.droppedRows).toBe(1);
+    expect(nonRecordPools.droppedControllerRows).toBe(1);
+  });
 });

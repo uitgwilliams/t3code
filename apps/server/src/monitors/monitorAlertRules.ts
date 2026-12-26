@@ -300,7 +300,11 @@ function ciReadings(
   if (bair == null) {
     readings.push({ ...controllers, target: null, state: "unknown" });
   } else {
-    const truncated = bair.items.length < bair.total;
+    // A controller row lost over the cap or unreadable may belong to a failed controller.
+    const incomplete = bair.items.length < bair.total || ci.droppedControllerRows !== 0;
+    if (bair.items.length === 0 && incomplete) {
+      readings.push({ ...controllers, target: null, state: "unknown" });
+    }
     const rowsByHost = new Map<
       string,
       Array<{ readonly state: "problem" | "clear" | "unknown"; readonly atMs: number }>
@@ -325,7 +329,7 @@ function ciReadings(
           alertAfterMs: rules.controllerFailure.minutes * MINUTE_MS,
           value: null,
         });
-      } else if (!truncated && rows.every(({ state }) => state === "clear")) {
+      } else if (!incomplete && rows.every(({ state }) => state === "clear")) {
         readings.push({
           ...controllers,
           target,

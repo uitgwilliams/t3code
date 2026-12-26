@@ -1327,6 +1327,7 @@ it.effect(
             repoChecks: null,
             controllerValidity: null,
             droppedJobRows: null,
+            droppedControllerRows: null,
           }),
       });
       const stuckBinary = Layer.succeed(ResourceMonitorBinary.ResourceMonitorBinary, {

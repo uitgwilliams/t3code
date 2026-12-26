@@ -507,9 +507,14 @@ export function parseCiSnapshot(bytes: Uint8Array) {
   if (updatedAtMs === null) return { kind: "parse_error" } as const;
   let droppedRows = 0;
   let droppedJobRows = 0;
+  let droppedControllerRows = 0;
   const drop = () => void (droppedRows += 1);
   const dropJob = () => {
     droppedJobRows += 1;
+    drop();
+  };
+  const dropController = () => {
+    droppedControllerRows += 1;
     drop();
   };
   let apiRequestsTotal: number | null = null;
@@ -572,7 +577,7 @@ export function parseCiSnapshot(bytes: Uint8Array) {
           const host = parseBairHost(r, drop);
           return host === null ? null : { host, validity: parseControllerValidity(r) };
         },
-        drop,
+        dropController,
       );
       controllerValidity = bair === null ? [] : bair.items.map(({ validity }) => validity);
       pools = {
@@ -583,7 +588,7 @@ export function parseCiSnapshot(bytes: Uint8Array) {
           bair === null ? null : { items: bair.items.map(({ host }) => host), total: bair.total },
       };
     } else {
-      drop();
+      dropController();
     }
   }
   const jobs = keepRows(
@@ -644,5 +649,6 @@ export function parseCiSnapshot(bytes: Uint8Array) {
     repoChecks: parseRepoChecks(raw, jobs),
     controllerValidity,
     droppedJobRows,
+    droppedControllerRows,
   } as const;
 }

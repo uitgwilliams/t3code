@@ -89,6 +89,7 @@ const unconfigured: CiSnapshotSource.CiCurrentState = {
   repoChecks: null,
   controllerValidity: null,
   droppedJobRows: null,
+  droppedControllerRows: null,
 };
 
 const fixture = () => {
@@ -437,6 +438,7 @@ describe("monitor alerts", () => {
             repoChecks: parsed.repoChecks,
             controllerValidity: parsed.controllerValidity,
             droppedJobRows: parsed.droppedJobRows,
+            droppedControllerRows: parsed.droppedControllerRows,
           };
         }),
     });
