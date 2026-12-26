@@ -1,23 +1,32 @@
+import { AuthDiagnosticsReadScope } from "@t3tools/contracts/auth";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { MonitorAlertsState } from "@t3tools/contracts/monitors";
 import { CALM_HOST_PRESSURE, type HostPressure } from "@t3tools/contracts/resourceTelemetry";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../test/render";
+import { primaryEnvironmentIdAtom } from "../../state/primaryEnvironment";
+import { serverEnvironment } from "../../state/server";
+import { environmentSession } from "../../state/session";
 import { SidebarMenu, SidebarProvider } from "../ui/sidebar";
 import { SidebarHostPressureWarning } from "./SidebarHostPressureWarning";
 
 type Machine = {
   readonly environment: {
     readonly label: string;
-    readonly capabilities: { readonly threadHandoffBlocked?: boolean };
+    readonly capabilities: { readonly threadHandoffBlocked?: boolean; readonly monitors?: boolean };
   };
   hostPressure: HostPressure;
 };
 const state = vi.hoisted(() => ({
   configs: new Map<string, Machine>(),
   disconnected: new Set<string>(),
+  primaryId: null as EnvironmentId | null,
+  monitorAlerts: null as MonitorAlertsState | null,
+  canReadDiagnostics: true,
   presentationsAtom: Symbol("presentationsAtom"),
   hostPressureAtom: Symbol("hostPressureAtom"),
   shell: null as object | null,
@@ -42,6 +51,24 @@ vi.mock("@effect/atom-react", async (importOriginal) => {
       }
       if (atom === state.hostPressureAtom) {
         return new Map([...state.configs].map(([id, config]) => [id, config.hostPressure]));
+      }
+      if (atom === primaryEnvironmentIdAtom) return state.primaryId;
+      if (state.primaryId !== null) {
+        if (atom === environmentSession.sessionStateAtom(state.primaryId)) {
+          const session = AsyncResult.success({
+            authenticated: true,
+            scopes: state.canReadDiagnostics ? [AuthDiagnosticsReadScope] : [],
+          });
+          const selector = rest[0] as ((value: unknown) => unknown) | undefined;
+          return selector ? selector(session) : session;
+        }
+        if (
+          atom === serverEnvironment.monitorAlerts({ environmentId: state.primaryId, input: {} })
+        ) {
+          return state.monitorAlerts === null
+            ? AsyncResult.initial()
+            : AsyncResult.success(state.monitorAlerts);
+        }
       }
       return (actual.useAtomValue as (...args: ReadonlyArray<unknown>) => unknown)(atom, ...rest);
     },
@@ -167,5 +194,114 @@ describe("SidebarHostPressureWarning", () => {
     await expect
       .element(page.getByRole("button", { name: "Move", exact: true }))
       .not.toBeInTheDocument();
+  });
+
+  it("suppresses only fresh covered memory/cpu alerts and keeps disk, cantTell, and unauthorized warnings", async () => {
+    using _cleanup = {
+      [Symbol.dispose]: () => {
+        state.primaryId = null;
+        state.monitorAlerts = null;
+        state.canReadDiagnostics = true;
+      },
+    };
+    setup({ cups: { memory: "severe", cpu: "severe" } });
+    const cupsId = EnvironmentId.make("cups");
+    const machine = state.configs.get(cupsId)!;
+    state.configs.set(cupsId, {
+      ...machine,
+      environment: { ...machine.environment, capabilities: { monitors: true } },
+    });
+    state.primaryId = cupsId;
+    state.monitorAlerts = {
+      active: [
+        {
+          id: "memoryPressure:local:",
+          rule: "memoryPressure",
+          machineId: "local",
+          target: null,
+          value: 25,
+          announcedAtMs: 1_000,
+          cantTell: false,
+          snoozedUntilMs: null,
+        },
+      ],
+      cantTell: [],
+    };
+    // Memory is covered by Monitors, while CPU (off in Monitors) still warns here.
+    await using screen = await render(<SidebarProvider>{warning}</SidebarProvider>);
+    await expect.element(screen.getByRole("button", { name: "cups is overloaded" })).toBeVisible();
+
+    // Snoozed fresh alert stays suppressed here so the user's snooze is respected.
+    state.monitorAlerts = {
+      active: [{ ...state.monitorAlerts.active[0]!, snoozedUntilMs: 9_999_999_999_999 }],
+      cantTell: [],
+    };
+    await screen.rerender(<SidebarProvider key="snoozed">{warning}</SidebarProvider>);
+    await expect.element(screen.getByRole("button", { name: "cups is overloaded" })).toBeVisible();
+
+    // If Monitors' alert becomes cantTell, keep the live sidebar memory warning.
+    state.monitorAlerts = {
+      active: [{ ...state.monitorAlerts.active[0]!, cantTell: true, snoozedUntilMs: null }],
+      cantTell: [],
+    };
+    await screen.rerender(<SidebarProvider key="cant-tell">{warning}</SidebarProvider>);
+    await expect
+      .element(screen.getByRole("button", { name: "cups is low on memory" }))
+      .toBeVisible();
+
+    // Disk alerts cannot be matched by mount to HostPressure.disk, so disk always stays shown.
+    setup({ cups: { disk: "severe" } });
+    const diskMachine = state.configs.get(cupsId)!;
+    state.configs.set(cupsId, {
+      ...diskMachine,
+      environment: { ...diskMachine.environment, capabilities: { monitors: true } },
+    });
+    state.monitorAlerts = {
+      active: [
+        {
+          id: "diskSpace:local:/mnt/other",
+          rule: "diskSpace",
+          machineId: "local",
+          target: "/mnt/other",
+          value: 5,
+          announcedAtMs: 1_000,
+          cantTell: false,
+          snoozedUntilMs: null,
+        },
+      ],
+      cantTell: [],
+    };
+    await screen.rerender(<SidebarProvider key="disk">{warning}</SidebarProvider>);
+    await expect
+      .element(screen.getByRole("button", { name: "cups is almost out of disk space" }))
+      .toBeVisible();
+
+    // Without diagnostics permission, Monitors cannot warn so the memory warning stays visible.
+    setup({ cups: { memory: "severe" } });
+    const memMachine = state.configs.get(cupsId)!;
+    state.configs.set(cupsId, {
+      ...memMachine,
+      environment: { ...memMachine.environment, capabilities: { monitors: true } },
+    });
+    state.monitorAlerts = {
+      active: [
+        {
+          id: "memoryPressure:local:",
+          rule: "memoryPressure",
+          machineId: "local",
+          target: null,
+          value: 25,
+          announcedAtMs: 1_000,
+          cantTell: false,
+          snoozedUntilMs: null,
+        },
+      ],
+      cantTell: [],
+    };
+    state.canReadDiagnostics = false;
+    await screen.rerender(<SidebarProvider key="no-scope">{warning}</SidebarProvider>);
+    await expect
+      .element(screen.getByRole("button", { name: "cups is low on memory" }))
+      .toBeVisible();
   });
 });

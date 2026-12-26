@@ -1,7 +1,12 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { MonitorMachine, MonitorsSnapshot } from "@t3tools/contracts/monitors";
+import type {
+  MonitorMachine,
+  MonitorsFeedState,
+  MonitorsSnapshot,
+} from "@t3tools/contracts/monitors";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { T, useGT } from "gt-react";
 import {
   ActivityIcon,
@@ -11,7 +16,7 @@ import {
   PictureInPicture2Icon,
   XIcon,
 } from "lucide-react";
-import { useRef, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { useNowSecond } from "../../hooks/useNowSecond";
 import { formatBytes } from "../../lib/formatBytes";
 import { cn } from "../../lib/utils";
@@ -22,12 +27,19 @@ import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 import { useMonitorUptime } from "./machineDetail.logic";
+import {
+  MonitorAlertsPopover,
+  MonitorOverviewAlertBanner,
+  useMonitorAlertsForEnvironment,
+  type MonitorAlertsView,
+} from "./MonitorAlertsPopover";
 import { MonitorCiOverviewCard } from "./MonitorCiOverviewCard";
 import { MonitorCiTab } from "./MonitorCiTab";
 import { MonitorMachineDetail } from "./MonitorMachineDetail";
 import { monitorStatus, resolveMonitorTab } from "./monitors.logic";
 
 const EMPTY_MACHINES: MonitorsSnapshot["machines"] = [];
+const EMPTY_FEED_ATOM = Atom.make(AsyncResult.initial<MonitorsFeedState>());
 
 function ReadingSkeleton() {
   return <Skeleton className="h-28 w-full" />;
@@ -145,17 +157,20 @@ interface Props {
 }
 
 function MonitorReadings({
-  environmentId,
   connected,
   tab,
   onTab,
+  feed,
+  alerts,
+  onOpenAlerts,
 }: Pick<Props, "tab" | "onTab"> & {
-  environmentId: EnvironmentId;
   connected: boolean;
+  feed: AsyncResult.AsyncResult<MonitorsFeedState, unknown>;
+  alerts: MonitorAlertsView;
+  onOpenAlerts: () => void;
 }) {
   const gt = useGT();
   const ciTabRef = useRef<HTMLButtonElement>(null);
-  const feed = useAtomValue(serverEnvironment.monitorsFeed({ environmentId, input: {} }));
   const snapshot = AsyncResult.getOrElse(feed, () => null);
   const machines = snapshot?.machines ?? EMPTY_MACHINES;
   const selected = resolveMonitorTab(tab, machines);
@@ -199,6 +214,12 @@ function MonitorReadings({
             />
           ) : (
             <div className="grid gap-3">
+              <MonitorOverviewAlertBanner
+                alerts={alerts}
+                machines={machines}
+                onViewTab={onTab}
+                onOpenAlerts={onOpenAlerts}
+              />
               <MonitorCiOverviewCard
                 ci={snapshot?.ci ?? null}
                 connected={connected}
@@ -251,6 +272,14 @@ export function MonitorsWorkspace({
   connected: boolean;
 }) {
   const gt = useGT();
+  const alerts = useMonitorAlertsForEnvironment(environmentId, connected);
+  const [alertsOpen, setAlertsOpen] = useState(false);
+  const feed = useAtomValue(
+    environmentId === null
+      ? EMPTY_FEED_ATOM
+      : serverEnvironment.monitorsFeed({ environmentId, input: {} }),
+  );
+  const machines = AsyncResult.getOrElse(feed, () => null)?.machines ?? EMPTY_MACHINES;
   const action = (label: string, icon: ReactNode, onClick: () => void) => (
     <Button variant="ghost" size="icon-sm" aria-label={label} title={label} onClick={onClick}>
       {icon}
@@ -272,6 +301,16 @@ export function MonitorsWorkspace({
         <h1 className="mr-auto text-sm font-semibold">
           <T>Monitors</T>
         </h1>
+        {environmentId ? (
+          <MonitorAlertsPopover
+            environmentId={environmentId}
+            alerts={alerts}
+            machines={machines}
+            open={alertsOpen}
+            onOpenChange={setAlertsOpen}
+            onViewTab={onTab}
+          />
+        ) : null}
         {onPopOut && action(gt`Pop out Monitors`, <PictureInPicture2Icon />, onPopOut)}
         {onDock && action(gt`Dock Monitors`, <PanelRightIcon />, onDock)}
         {onSwitch &&
@@ -284,10 +323,12 @@ export function MonitorsWorkspace({
       </header>
       {environmentId ? (
         <MonitorReadings
-          environmentId={environmentId}
           connected={connected}
           tab={tab}
           onTab={onTab}
+          feed={feed}
+          alerts={alerts}
+          onOpenAlerts={() => setAlertsOpen(true)}
         />
       ) : (
         <p className="p-4 text-sm text-muted-foreground">

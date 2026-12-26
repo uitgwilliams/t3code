@@ -8,7 +8,7 @@ import {
   ClipboardListIcon,
 } from "lucide-react";
 import { type ReactNode, memo } from "react";
-import { T, useGT } from "gt-react";
+import { part, plural, T, useGT } from "gt-react";
 import { Link, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
@@ -49,6 +49,7 @@ import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { useEnvironments } from "../../state/environments";
 import { useMonitorsAccess } from "../monitors/monitors.logic";
+import { MonitorAlertCountBadge, useMonitorAlerts } from "../monitors/MonitorAlertsPopover";
 import { revealMonitorsPopout } from "../../monitorsPopoutStore";
 import { useMonitorsUiStore } from "../../monitorsUiStore";
 import { offersOperations } from "../operations/overview.logic";
@@ -115,7 +116,9 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
 });
 
 function SidebarMonitorsLink() {
+  const gt = useGT();
   const { environmentId } = useMonitorsAccess();
+  const { count, badgeTone } = useMonitorAlerts();
   const { setOpenMobile } = useSidebarMobile();
   const selected = useLocation({ select: ({ pathname }) => /^\/monitors\/?$/.test(pathname) });
   if (!environmentId) return null;
@@ -140,6 +143,22 @@ function SidebarMonitorsLink() {
           <span>
             <T>Monitors</T>
           </span>
+          {count > 0 ? (
+            <>
+              <span className="ms-auto">
+                <MonitorAlertCountBadge count={count} tone={badgeTone} />
+              </span>
+              <span className="sr-only">
+                {gt`${plural(
+                  { count },
+                  {
+                    one: part`, ${{ count }} alert`,
+                    other: part`, ${{ count }} alerts`,
+                  },
+                )}`}
+              </span>
+            </>
+          ) : null}
         </SidebarMenuButton>
       </SidebarMenuItem>
     </SidebarMenu>
