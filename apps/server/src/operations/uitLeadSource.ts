@@ -1,15 +1,11 @@
-import {
-  ProjectId,
-  ProviderDriverKind,
-  RunId,
-  ThreadId,
-  type EnvironmentId,
-} from "@t3tools/contracts";
+import { ProjectId, RunId, ThreadId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { ChildProcess, ChildProcessSpawner } from "effect/process";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Registry reads need nonblocking, no-follow open.
 import * as NodeFS from "node:fs";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Executable integrity requires lstat ownership.

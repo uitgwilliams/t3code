@@ -1,5 +1,6 @@
 import { assert, it } from "@effect/vitest";
-import { OPENCODE_TRIAL_SANDBOX_OPTION, ProviderInstanceId } from "@t3tools/contracts";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 
 import { Provider, Story, Thread } from "../../testkit/story/Story.ts";
 

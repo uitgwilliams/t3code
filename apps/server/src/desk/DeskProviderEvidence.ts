@@ -2,16 +2,18 @@ import {
   type DeskNativeDriver,
   type DeskNativeResponseMode,
   type DeskReservation,
-  type EnvironmentId,
-  type ProjectId,
-  type ProviderInstanceId,
-  type ProviderThreadId,
-  type ProviderTurnId,
-  type RunAttemptId,
-  type RunId,
-  type ThreadId,
   validDeskNativeRequestId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/desk";
+import type {
+  EnvironmentId,
+  ProjectId,
+  ProviderThreadId,
+  ProviderTurnId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

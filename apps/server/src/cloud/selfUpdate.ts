@@ -1,33 +1,30 @@
+import { DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE } from "@t3tools/contracts/desktopBootstrap";
 import {
-  DESKTOP_UPDATE_IN_PROGRESS_MARKER_FILE,
   ServerSelfUpdateError,
   type ServerSelfUpdateInput,
   type ServerSelfUpdateProgressEvent,
   type ServerSelfUpdateProgressStage,
   type ServerSelfUpdateResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/server";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
-import * as Semaphore from "effect/Semaphore";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-import { HttpClient } from "effect/http";
-
+import * as HttpClient from "effect/http/HttpClient";
 import {
   CLI_RELEASE_BASE_URL_ENV,
   cliReleaseChannelOf,
-  desktopUpdateChannelOf,
   crossesReleaseTrack,
+  desktopUpdateChannelOf,
 } from "@t3tools/shared/cliRelease";
-
 import packageJson from "../../package.json" with { type: "json" };
 import * as ServerConfig from "../config.ts";
 import * as DesktopAppUpdate from "../desktopUpdate/DesktopAppUpdate.ts";
@@ -44,17 +41,21 @@ import {
   ensurePinnedRuntimeInstalled,
   isUnpublishedRelease,
   pinnedRuntimePaths,
+  PinnedRuntimePreflightBlockedError,
   prunePinnedRuntimes,
 } from "./pinnedRuntime.ts";
-import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
-import { resolveServerSelfUpdateCapability } from "./backgroundStaging.ts";
-import * as ServerSettings from "../serverSettings.ts";
-import { startBackgroundStaging } from "./backgroundStaging.ts";
-import * as NpmRelease from "./npmRelease.ts";
 import { bootServiceProgramOf, bootServiceUnitPath } from "./bootService.ts";
 import { runStagedServicePreflight } from "./servicePreflight.ts";
 import * as ServiceLauncherClient from "./serviceLauncherClient.ts";
 import { decodeServiceUnit, isExactServiceVersion } from "./serviceProtocol.ts";
+import * as Fiber from "effect/Fiber";
+import * as Semaphore from "effect/Semaphore";
+import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { resolveServerSelfUpdateCapability, startBackgroundStaging } from "./backgroundStaging.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as NpmRelease from "./npmRelease.ts";
+
+const isPreflightBlocked = Schema.is(PinnedRuntimePreflightBlockedError);
 
 export class ServerSelfUpdate extends Context.Service<
   ServerSelfUpdate,
@@ -171,6 +172,8 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* (backgr
         fiber: Fiber.Fiber<ReturnType<typeof pinnedRuntimePaths>, ServerSelfUpdateError>;
       }
     | undefined;
+  // A refused runtime is deleted, so staging it again would download it on every retry.
+  let refused: string | undefined;
   let retryBackground:
     | ((version: string) => Effect.Effect<boolean, ServerSelfUpdateError>)
     | undefined;
@@ -442,8 +445,14 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* (backgr
               Effect.provideService(HostProcess.Architecture, arch),
               Effect.map((release) => release.newestVersion),
             ),
+      isRefused: (version) => version === refused,
       prepare: (version, progress) =>
         update({ targetVersion: version, stageOnly: true }, undefined, undefined, progress).pipe(
+          Effect.tapError((error) =>
+            Effect.sync(() => {
+              if (isPreflightBlocked(error.cause)) refused = version;
+            }),
+          ),
           Effect.asVoid,
         ),
       cancel: (version) =>

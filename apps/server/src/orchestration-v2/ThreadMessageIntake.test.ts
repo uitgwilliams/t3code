@@ -1,14 +1,10 @@
 // oxlint-disable effecttsgo/node-builtin-import -- seeds and reads attachment files synchronously to assert what intake stored
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
 import {
-  AuthSessionId,
-  ChatAttachmentId,
   CommandId,
-  EnvironmentId,
   EventId,
   GuestMessageId,
   GuestShareId,
@@ -16,13 +12,17 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
-  type OrchestrationV2Command,
-  type OrchestrationV2ServerCommand,
-} from "@t3tools/contracts";
+  AuthSessionId,
+  EnvironmentId,
+} from "@t3tools/contracts/baseSchemas";
+import { ChatAttachmentId } from "@t3tools/contracts/chatAttachment";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2ServerCommand,
+} from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-
 import {
   createAttachmentId,
   createPendingAttachmentId,
@@ -34,12 +34,11 @@ import * as DocumentText from "../provider/DocumentText.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as EventSink from "./EventSink.ts";
 import {
+  OrchestratorDispatchError,
   acceptedAttachmentKey,
   AcceptedAttachmentDigests,
   AuthenticatedInput,
-  OrchestratorDispatchError,
 } from "./Orchestrator.ts";
-import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ThreadMessageIntake from "./ThreadMessageIntake.ts";
@@ -52,6 +51,7 @@ import {
   threadCreatedEvent,
 } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as ThreadLaunch from "./ThreadLaunchService.ts";
 
 const dispatchCommand = (command: OrchestrationV2Command, sender = { managesProviders: true }) =>
   ThreadMessageIntake.dispatchCommand(command, sender);
@@ -411,5 +411,117 @@ it.effect("a queued /logout edit without provider management must keep an attach
       expect(captured[1]).not.toHaveProperty("attachments");
       expect(captured[2]).not.toHaveProperty("attachments");
     }).pipe(Effect.provide(makeIntakeRuntime(captured)));
+  }).pipe(Effect.provide(layerIntakeTest)),
+);
+
+it.effect(
+  "a retried attachment send reports the original rejection, not a request id conflict",
+  () =>
+    Effect.gen(function* () {
+      const now = yield* DateTime.now;
+      const thread = makeThread(ThreadId.make("thread-rejected-send"), now);
+      const commandId = CommandId.make("send-rejected");
+      const result = yield* Effect.gen(function* () {
+        const sink = yield* EventSink.EventSinkV2;
+        yield* sink.write({
+          events: [threadCreatedEvent("intake:rejected-send:thread", thread, now)],
+        });
+        // The first attempt was refused by dispatch: a rejected receipt, no message and no run.
+        yield* sink.commitRejectedCommand({
+          commandId,
+          threadId: thread.id,
+          commandType: "message.dispatch",
+          rejectedAt: now,
+          error: "The original reason.",
+        });
+        const send = yield* ThreadMessageIntake.makeAttachmentSender;
+        return yield* send({
+          retryable: true,
+          projectId: thread.projectId,
+          threadId: thread.id,
+          commandId,
+          messageId: MessageId.make("message-rejected-send"),
+          text: "",
+          attachments: [],
+          mode: "auto",
+          createdBy: "agent",
+          creationSource: "mcp",
+        }).pipe(Effect.flip);
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "thread-message-intake-rejected-send" },
+            ProviderAdapterRegistry.layerFromAdapters([]),
+            { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker: false },
+          ),
+        ),
+      );
+
+      expect(result._tag).not.toBe("AttachmentSendConflictError");
+      expect(result.message).toContain("The original reason.");
+    }).pipe(Effect.provide(layerIntakeTest)),
+);
+
+it.effect("replays an accepted queued-run.edit receipt even after its pending upload expires", () =>
+  Effect.gen(function* () {
+    const now = yield* DateTime.now;
+    const thread = makeThread(ThreadId.make("thread-edit-replay"), now);
+    const commandId = CommandId.make("edit-replay-pending");
+    const pendingUpload = {
+      type: "image" as const,
+      id: ChatAttachmentId.make(createPendingAttachmentId()!),
+      name: "expired.png",
+      mimeType: "image/png",
+      sizeBytes: 3,
+    };
+    const { replayed, missing } = yield* Effect.gen(function* () {
+      const sink = yield* EventSink.EventSinkV2;
+      yield* sink.write({
+        events: [threadCreatedEvent("intake:edit-replay:thread", thread, now)],
+      });
+      yield* sink.commitCommand({
+        commandId,
+        commandType: "queued-run.edit",
+        threadId: thread.id,
+        acceptedAt: now,
+        effects: [],
+        events: [
+          {
+            id: EventId.make("intake:edit-replay:event"),
+            type: "thread.metadata-updated",
+            threadId: thread.id,
+            occurredAt: now,
+            payload: thread,
+          },
+        ],
+      });
+      const edit = (id: CommandId) =>
+        dispatchCommand({
+          type: "queued-run.edit",
+          commandId: id,
+          threadId: thread.id,
+          runId: RunId.make("queued-edit-replay"),
+          text: "edited",
+          attachments: [pendingUpload],
+        });
+      return {
+        replayed: yield* edit(commandId),
+        missing: yield* edit(CommandId.make("edit-missing-pending")).pipe(Effect.flip),
+      };
+    }).pipe(
+      Effect.provide(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "thread-message-intake-edit-replay" },
+          ProviderAdapterRegistry.layerFromAdapters([]),
+          { databaseLayer: SqlitePersistence.layerMemory, runEffectWorker: false },
+        ),
+      ),
+    );
+
+    expect(replayed.replayed).toBe(true);
+    expect(replayed.storedEvents.map((entry) => entry.event.id)).toEqual([
+      EventId.make("intake:edit-replay:event"),
+    ]);
+    expect(missing._tag).toBe("AttachmentClaimError");
   }).pipe(Effect.provide(layerIntakeTest)),
 );

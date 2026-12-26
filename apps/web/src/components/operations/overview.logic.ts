@@ -1,5 +1,8 @@
 import type { OperationsQueryState } from "@t3tools/client-runtime/operations-dashboard/state";
-import type { OperationsCapabilities, OperationsCoverageState } from "@t3tools/contracts";
+import type {
+  OperationsCapabilities,
+  OperationsCoverageState,
+} from "@t3tools/contracts/operations/common";
 import type { EnvironmentPresentation } from "../../state/environments";
 
 export function supportsOverview(capability: OperationsCapabilities | undefined) {

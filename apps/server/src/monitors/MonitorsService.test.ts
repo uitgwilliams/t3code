@@ -1,11 +1,11 @@
 import {
   appendMonitorHistory,
-  EnvironmentId,
   type HostMonitorSample,
   type MonitorHistory,
-  type MonitorsCiState,
   type MonitorsFeedEvent,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/monitors";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { MonitorsCiState } from "@t3tools/contracts/monitorsCi";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { describe, expect, it } from "@effect/vitest";
@@ -20,7 +20,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
-import { ChildProcessSpawner } from "effect/process";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";

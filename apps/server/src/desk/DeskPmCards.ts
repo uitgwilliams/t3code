@@ -1,11 +1,11 @@
-import {
-  AuthOrchestrationOperateScope,
-  type OrchestrationV2Command,
-  type OrchestrationV2RuntimeRequest,
-  type ServerConfig,
-  type ServerSettings,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type {
+  OrchestrationV2Command,
+  OrchestrationV2RuntimeRequest,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import type { ServerSettings } from "@t3tools/contracts/settings";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Context from "effect/Context";

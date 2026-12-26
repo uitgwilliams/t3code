@@ -8,16 +8,15 @@ import {
   EventId,
   MessageId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
   ScheduledTaskId,
-  ScheduledTaskUpsertInput,
-  type ServerProvider,
-  type ServerSettings as ServerSettingsData,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ScheduledTaskUpsertInput } from "@t3tools/contracts/scheduledTask";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ServerSettings as ServerSettingsData } from "@t3tools/contracts/settings";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import type { DeepPartial } from "@t3tools/shared/Struct";
@@ -1146,6 +1145,7 @@ it.live.each([
   "interrupted",
   "recovered after restart",
   "accepted timer after restart",
+  "legacy webhook after restart",
   "duplicate webhook",
   "refused webhook replay",
   "pending webhook replay before enqueue",
@@ -1156,7 +1156,8 @@ it.live.each([
     const acceptedBeforeReplay = reply === "pending webhook replay after pause";
     const pendingReplay = acceptedBeforeReplay || reply === "pending webhook replay before enqueue";
     const refused = reply === "refused webhook replay";
-    const webhook = pendingReplay || refused || reply === "duplicate webhook";
+    const legacyWebhook = reply === "legacy webhook after restart";
+    const webhook = pendingReplay || refused || reply === "duplicate webhook" || legacyWebhook;
     const moved = reply === "holder moves during resolution";
     const acceptedTimer = reply === "accepted timer after restart";
     const destination = ProjectId.make("project:fixture-report-moved");
@@ -1513,7 +1514,7 @@ it.live.each([
         }
       }
       let ran = (yield* schedules.list()).tasks[0];
-      if (reply === "recovered after restart" || acceptedTimer) {
+      if (reply === "recovered after restart" || acceptedTimer || legacyWebhook) {
         // Simulate a server loss after the orchestration transaction but before scheduler completion.
         const sql = yield* SqlClient.SqlClient;
         yield* sql`DELETE FROM scheduled_task_runs WHERE task_id = ${task.id}`;
@@ -1536,7 +1537,7 @@ it.live.each([
           const { runs } = yield* restarted.listRuns({ id: task.id });
           expect(runs).toHaveLength(1);
           expect(runs[0]).toMatchObject({
-            trigger: acceptedTimer ? "scheduled" : "manual",
+            trigger: acceptedTimer ? "scheduled" : legacyWebhook ? "webhook" : "manual",
             status: "succeeded",
             resolvedModelSelection: exactSelection,
             modelRouteError: null,
@@ -5587,7 +5588,7 @@ it.effect(
 );
 
 it.effect(
-  "keeps legacy fixed-time timer handling for non-strict tasks even when scheduledTaskStrictCoordinatorRouting is on",
+  "moves a non-strict fixed-time slot to the new zone when scheduledTaskStrictCoordinatorRouting is on",
   () =>
     Effect.gen(function* () {
       vi.stubEnv("TZ", "America/New_York");
@@ -5636,12 +5637,21 @@ it.effect(
         return { plainId: plain.id, nonStrictId: nonStrict.id };
       }).pipe(Effect.provide(harness.layer));
 
-      // Host zone shifts to America/Chicago (09:00 CST = 15:00Z); restart at 14:05Z (inside 10m grace of 14:00Z).
+      // Host zone shifts to America/Chicago (09:00 CST = 15:00Z); restart at 14:05Z, before the slot in the new zone.
       vi.stubEnv("TZ", "America/Chicago");
       expect(DateTime.zoneToString(DateTime.zoneMakeLocal())).toBe("America/Chicago");
       yield* TestClock.setTime(dueMillis + 5 * 60_000);
       yield* Effect.gen(function* () {
         const service = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* yield* Ref.get(tick);
+        for (const id of [plainId, nonStrictId]) {
+          const moved = yield* service.findSettled(id);
+          expect(moved?.runCount).toBe(0);
+          expect(moved?.nextRunAt).toBe("2026-01-15T15:00:00.000Z");
+        }
+        expect(harness.sends).toHaveLength(0);
+
+        yield* TestClock.setTime(dueMillis + 60 * 60_000);
         yield* yield* Ref.get(tick);
         const plainAfter = yield* service.findSettled(plainId);
         const nonStrictAfter = yield* service.findSettled(nonStrictId);
@@ -5655,7 +5665,7 @@ it.effect(
 );
 
 it.effect(
-  "keeps legacy fixed-time TZ-grace parity for explicit strict tasks when scheduledTaskStrictCoordinatorRouting is off",
+  "moves an explicit strict fixed-time slot to the new zone when scheduledTaskStrictCoordinatorRouting is off",
   () =>
     Effect.gen(function* () {
       vi.stubEnv("TZ", "America/New_York");
@@ -5744,12 +5754,19 @@ it.effect(
         return strictTask.id;
       }).pipe(Effect.provide(harness.layer));
 
-      // Host zone shifts to America/Chicago (09:00 CST = 15:00Z); restart at 14:05Z (inside 10m grace of 14:00Z).
+      // Host zone shifts to America/Chicago (09:00 CST = 15:00Z); restart at 14:05Z, before the slot in the new zone.
       vi.stubEnv("TZ", "America/Chicago");
       expect(DateTime.zoneToString(DateTime.zoneMakeLocal())).toBe("America/Chicago");
       yield* TestClock.setTime(dueMillis + 5 * 60_000);
       yield* Effect.gen(function* () {
         const service = yield* ScheduledTaskService.ScheduledTaskService;
+        yield* yield* Ref.get(tick);
+        const moved = yield* service.findSettled(strictId);
+        expect(moved?.runCount).toBe(0);
+        expect(moved?.nextRunAt).toBe("2026-01-15T15:00:00.000Z");
+        expect(harness.sends).toHaveLength(0);
+
+        yield* TestClock.setTime(dueMillis + 60 * 60_000);
         yield* yield* Ref.get(tick);
         const strictAfter = yield* service.findSettled(strictId);
         expect(strictAfter?.lastRunStatus).toBe("succeeded");
@@ -5888,7 +5905,16 @@ it.effect(
         holdActive = true;
         yield* TestClock.setTime(day2Millis);
         yield* waitForTaskRunSpan(yield* Ref.get(tick));
-        expect((yield* service.find(task.id))?.lastRunStatus).toBe("held");
+        const firstHold = yield* service.find(task.id);
+        expect(firstHold?.lastRunStatus).toBe("held");
+
+        // A host zone change moves slots, but a held run keeps its retry time.
+        vi.stubEnv("TZ", "Asia/Tokyo");
+        yield* yield* Ref.get(tick);
+        const afterZoneChange = yield* service.find(task.id);
+        vi.unstubAllEnvs();
+        expect(afterZoneChange?.lastRunStatus).toBe("held");
+        expect(afterZoneChange?.nextRunAt).toBe(firstHold?.nextRunAt);
 
         // Day 2 09:05 -> hold 2 (retry at 09:15, past 09:00's 10m grace window).
         yield* TestClock.setTime(day2Millis + 5 * 60_000);

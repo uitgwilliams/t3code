@@ -2,10 +2,17 @@
 import * as NodeCrypto from "node:crypto";
 import {
   AuthOrchestrationOperateScope,
-  CommandId,
   type AuthClientSessionProvenance,
   type AuthEnvironmentScope,
+} from "@t3tools/contracts/auth";
+import {
+  CommandId,
   type AuthSessionId,
+  type EnvironmentId,
+  type ProjectId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import {
   type DeskAdvanceGeneration,
   type DeskFenceRow,
   type DeskRelayAckDisplayedInput,
@@ -25,11 +32,8 @@ import {
   type DeskRelaySubscribeInput,
   type DeskRelayUpdatedEvent,
   DeskReservation,
-  type EnvironmentId,
-  type OrchestrationV2Command,
-  type ProjectId,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/desk";
+import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -43,7 +47,7 @@ import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
-import type { SqlError } from "effect/sql/SqlError";
+import type * as SqlError from "effect/sql/SqlError";
 import * as Stream from "effect/Stream";
 
 import type * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
@@ -337,7 +341,7 @@ export class DeskRelay extends Context.Service<
     ) => Effect.Effect<Effect.Success<ReturnType<typeof DeskDispatchPolicy.admit>>, DeskError>;
     readonly advanceGeneration: (
       input: DeskAdvanceGeneration,
-    ) => Effect.Effect<DeskFenceRow, DeskError | SqlError>;
+    ) => Effect.Effect<DeskFenceRow, DeskError | SqlError.SqlError>;
     readonly create: (input: DeskRelayCreateInput) => Effect.Effect<DeskRelayEntry, DeskRelayError>;
     readonly attach: (
       input: DeskRelayAttachInput,
@@ -374,7 +378,8 @@ export const layer = (options: {
       const sequenceRef = yield* Ref.make(0);
       const publishLock = yield* Semaphore.make(1);
 
-      const mapSqlError = (cause: SqlError) => new DeskRelayError({ code: "storage_error", cause });
+      const mapSqlError = (cause: SqlError.SqlError) =>
+        new DeskRelayError({ code: "storage_error", cause });
 
       const selectRelay = Effect.fn("DeskRelay.selectRelay")(function* (handoffKey: string) {
         const [row] = yield* sql<RelayJoinRow>`
