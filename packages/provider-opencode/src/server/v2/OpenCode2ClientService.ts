@@ -31,15 +31,6 @@ export interface OpenCode2UnreadableStart {
   readonly sessionID: string;
 }
 
-/** An event this build could not decode, so a turn may have a model call it cannot cost. */
-export interface OpenCode2UnreadableCost {
-  readonly type: "unreadable.cost";
-  /** The session that may have paid: the parent for a created session. */
-  readonly sessionID: string | undefined;
-  /** A step's tokens are lost too. */
-  readonly step: boolean;
-}
-
 export class OpenCode2SilentStreamError extends Schema.TaggedError<OpenCode2SilentStreamError>()(
   "OpenCode2SilentStreamError",
   {},
@@ -53,7 +44,7 @@ export type OpenCode2StreamEvent =
   | OpenCodeEvent
   | OpenCode2UnreadableTerminal
   | OpenCode2UnreadableStart
-  | OpenCode2UnreadableCost;
+  | { readonly type: "unreadable.cost" };
 
 export const ShellJobs = Schema.Struct({
   data: Schema.Array(

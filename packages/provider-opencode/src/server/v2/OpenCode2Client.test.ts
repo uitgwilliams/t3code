@@ -107,21 +107,22 @@ describe("OpenCode2Client event subscription", () => {
 });
 
 describe("OpenCode2Client cost events", () => {
-  it.effect("passes on a cost event it cannot decode, with its session when usable", () =>
+  it.effect("passes on unreadable cost events even without a session ID", () =>
     Effect.gen(function* () {
+      const types = [
+        "session.step.started",
+        "session.step.streamed",
+        "session.step.ended",
+        "session.step.failed",
+        "session.compaction.failed",
+        "session.tool.called",
+        "session.tool.progress",
+        "session.tool.success",
+        "session.tool.failed",
+        "session.created",
+      ];
       const frames = [
-        { type: "session.step.started", data: { sessionID: "ses_x" } },
-        { type: "session.step.ended", data: { sessionID: "ses_x", cost: "free" } },
-        { type: "session.step.failed", data: {} },
-        { type: "session.step.ended", data: null },
-        ...[null, 7, "", "bad"].map((sessionID) => ({
-          type: "session.step.ended",
-          data: { sessionID },
-        })),
-        { type: "session.compaction.failed", data: { sessionID: "ses_x" } },
-        { type: "session.tool.called", data: { sessionID: "ses_x" } },
-        { type: "session.created", data: { sessionID: "ses_child", parentID: "ses_x" } },
-        { type: "session.created", data: { sessionID: "ses_child", parentID: 7 } },
+        ...types.map((type) => ({ type, data: null })),
         { type: "session.step.hologram", data: { sessionID: "ses_x" } },
         { type: "session.execution.succeeded", data: { sessionID: "bad" } },
         { type: "session.execution.started", data: { sessionID: null } },
@@ -146,19 +147,10 @@ describe("OpenCode2Client cost events", () => {
         baseUrl: "http://127.0.0.1:4096",
         password: "test-password",
       });
-      assert.deepStrictEqual(yield* (yield* events).pipe(Stream.runCollect), [
-        { type: "unreadable.cost", sessionID: "ses_x", step: true },
-        { type: "unreadable.cost", sessionID: "ses_x", step: true },
-        ...Array.from({ length: 6 }, () => ({
-          type: "unreadable.cost" as const,
-          sessionID: undefined,
-          step: true,
-        })),
-        { type: "unreadable.cost", sessionID: "ses_x", step: false },
-        { type: "unreadable.cost", sessionID: "ses_x", step: false },
-        { type: "unreadable.cost", sessionID: "ses_x", step: false },
-        { type: "unreadable.cost", sessionID: undefined, step: false },
-      ]);
+      assert.deepStrictEqual(
+        yield* (yield* events).pipe(Stream.runCollect),
+        types.map(() => ({ type: "unreadable.cost" })),
+      );
     }),
   );
 });

@@ -108,32 +108,26 @@ const listMcp = (name: string, status: string, directory = WORK) =>
       data: [{ name, status: { status, ...(status === "failed" ? { error: "timed out" } : {}) } }],
     },
   );
-let stepEventCount = 0;
 const ev = (
   type: string,
   data: Record<string, unknown>,
   label?: string,
   version = 1,
-): ProviderReplayEntry => {
-  const suffix = type.startsWith("session.step.")
-    ? String(stepEventCount++).padStart(4, "0")
-    : "0000";
-  return {
-    type: "emit_inbound",
-    frame: {
-      type: "sdk.event",
-      event: {
-        id: `evt_${type.replaceAll(".", "")}${suffix}`,
-        created: 1,
-        type,
-        ...(type.startsWith("rpc.") ? { location: { directory: WORK } } : {}),
-        data,
-        durable: { aggregateID: SESSION, seq: 1, version },
-      },
+): ProviderReplayEntry => ({
+  type: "emit_inbound",
+  frame: {
+    type: "sdk.event",
+    event: {
+      id: `evt_${type.replaceAll(".", "")}0000`,
+      created: 1,
+      type,
+      ...(type.startsWith("rpc.") ? { location: { directory: WORK } } : {}),
+      data,
+      durable: { aggregateID: SESSION, seq: 1, version },
     },
-    ...(label === undefined ? {} : { label }),
-  };
-};
+  },
+  ...(label === undefined ? {} : { label }),
+});
 
 const externalMcpRules = [
   rule("t3-code-*", "*", "deny"),
@@ -277,12 +271,11 @@ const stepStarted = (
   msg = ASSISTANT,
   label?: string,
   model: Record<string, unknown> = defaultModel,
-  sid = SESSION,
 ) =>
   ev(
     "session.step.started",
     {
-      sessionID: sid,
+      sessionID: SESSION,
       assistantMessageID: msg,
       agent: "build",
       model,
@@ -290,15 +283,9 @@ const stepStarted = (
     },
     label,
   );
-const stepEnded = (
-  tokens: Record<string, unknown>,
-  finish = "stop",
-  msg = ASSISTANT,
-  cost = 0,
-  sid = SESSION,
-) =>
+const stepEnded = (tokens: Record<string, unknown>, finish = "stop", msg = ASSISTANT, cost = 0) =>
   ev("session.step.ended", {
-    sessionID: sid,
+    sessionID: SESSION,
     assistantMessageID: msg,
     finish,
     cost,
@@ -523,6 +510,7 @@ type ResumedOpts = ReplayOpts & {
   readonly pendingBackgroundTasks?: OrchestrationV2ProviderThread["pendingBackgroundTasks"];
   readonly goal?: OrchestrationV2ProviderThread["goal"];
   readonly supervised?: boolean;
+  readonly activeSessions?: Record<string, unknown>;
 };
 
 const openHarness = Effect.fn("openHarness")(function* (
@@ -551,7 +539,7 @@ const openResumed = Effect.fn("openResumed")(function* (
         sessionInfo({ permissions: opts?.external ? externalT3Rules : t3Rules }),
       ),
       ...openRequests(),
-      ...(opts?.external ? [] : activeSeq()),
+      ...(opts?.external ? [] : activeSeq(opts?.activeSessions)),
       ...(opts?.version === "2.2.5" || opts?.version === "2.2.6"
         ? req("rpc.call", "<any>", { output: null })
         : []),
@@ -589,6 +577,26 @@ const openResumed = Effect.fn("openResumed")(function* (
   });
   return { harness, thread, session: harness.session };
 });
+
+const openFresh = Effect.fnUntraced(function* (
+  entries: ReadonlyArray<ProviderReplayEntry>,
+  opts?: ReplayOpts,
+) {
+  const harness = yield* openHarness(
+    [
+      ...opening,
+      ...reqData("session.create", "<any>", sessionInfo()),
+      ...withInstructions(entries),
+    ],
+    opts,
+  );
+  const thread = yield* harness.ensureThread({ threadId, runtimePolicy: policy() });
+  return { harness, thread };
+});
+const finishedUsage = (harness: Effect.Success<ReturnType<typeof openHarness>>) =>
+  harness
+    .providerTurns()
+    .findLast((turn) => turn.runAttemptId !== null && turn.completedAt !== null)?.turnTokenUsage;
 
 const childCreated = (child: string, ov: Record<string, unknown> = {}) => ({
   sessionID: child,
@@ -2977,7 +2985,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     "ends a turn finished during disconnect with the server's outcome and partial usage",
     () =>
       Effect.gen(function* () {
-        const { harness, thread } = yield* openResumed([
+        const { harness, thread } = yield* openFresh([
           ...promptSeq("<any>", PROMPT_ID),
           stepStarted("msg_before_gap"),
           stepEnded(
@@ -2995,6 +3003,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
         const usage = settled?.turnTokenUsage;
         assert.deepInclude(usage, { usageStatus: "partial", inputTokens: 100, outputTokens: 10 });
+        assert.equal(usage?.rawCostComplete, false);
         assert.notProperty(usage, "models");
         assert.isUndefined(settled?.model);
       }),
@@ -4735,618 +4744,166 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
 
   const usage = { input: 100, output: 20, reasoning: 0, cache: { read: 0, write: 0 } };
   const noUsage = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
-  const costed = (msg: string, cost = 0, sid = SESSION) => [
-    stepStarted(msg, undefined, defaultModel, sid),
-    stepEnded(usage, "stop", msg, cost, sid),
-  ];
-  const paidStep = costed("msg_a", 0.5);
-  const otherSteps = Array.from({ length: 513 }, (_, i) =>
-    costed(`msg_other_${i}`, 1, "ses_other"),
-  ).flat();
-  const streamed = (assistantMessageID: string) =>
-    ev("session.step.streamed", { sessionID: SESSION, assistantMessageID });
-  // A cost that is not a number fails the schema, so the client reports the frame as unreadable.
-  const unreadableStep = (sessionID?: unknown) =>
-    ev("session.step.ended", { ...(sessionID === undefined ? {} : { sessionID }), cost: "free" });
-  const compacted = (cost?: number, tokens = usage) => [
-    ev("session.compaction.started", { sessionID: SESSION, reason: "auto", recent: "" }),
-    ev("session.compaction.ended", {
-      sessionID: SESSION,
-      reason: "auto",
-      text: "Summary",
-      recent: "",
-      ...(cost === undefined ? {} : { cost, tokens }),
-    }),
-  ];
-  const stepWithoutCost = (type: "session.step.ended" | "session.step.failed") =>
-    ev(type, {
-      sessionID: SESSION,
-      assistantMessageID: "msg_b",
-      ...(type === "session.step.ended"
-        ? { finish: "stop", tokens: usage }
-        : { error: { type: "unknown", message: "boom" } }),
-    });
-
-  it.effect.each([
-    {
-      name: "a finished step has no cost",
-      steps: [...costed("msg_a"), stepStarted("msg_b"), stepWithoutCost("session.step.ended")],
-      complete: false,
-      total: 0,
-    },
-    {
-      name: "a failed step has no cost",
-      steps: [...costed("msg_a"), stepStarted("msg_b"), stepWithoutCost("session.step.failed")],
-      complete: false,
-      total: 0,
-    },
-    {
-      name: "every step reports zero",
-      steps: [...costed("msg_a"), ...costed("msg_b")],
-      complete: true,
-      total: 0,
-    },
-    {
-      name: "one step is paid",
-      steps: [...costed("msg_a"), ...costed("msg_b", 0.25)],
-      complete: true,
-      total: 0.25,
-    },
-    {
-      name: "a zero-cost step has no tokens",
-      steps: [...costed("msg_a"), stepStarted("msg_b"), stepEnded(noUsage, "stop", "msg_b")],
-      complete: false,
-      total: 0,
-    },
-    {
-      name: "a zero-cost step has only cached tokens",
-      steps: [
-        stepStarted("msg_a"),
-        stepEnded({ ...noUsage, cache: { read: 9, write: 0 } }, "stop", "msg_a"),
-      ],
-      complete: true,
-      total: 0,
-    },
-    {
-      name: "one step lost its start and another its end",
-      steps: [stepEnded(usage, "stop", "msg_a", 0.5), stepStarted("msg_b")],
-      complete: false,
-      total: 0.5,
-    },
-    {
-      name: "the same step events arrived twice",
-      steps: [...paidStep, ...paidStep],
-      complete: true,
-      total: 0.5,
-      input: 100,
-    },
-    {
-      name: "the same step events arrived twice across another session's traffic",
-      steps: [...paidStep, ...otherSteps, ...paidStep],
-      complete: true,
-      total: 0.5,
-      input: 100,
-    },
-    {
-      name: "another session was busy during a step",
-      steps: [stepStarted("msg_a"), ...otherSteps, stepEnded(usage, "stop", "msg_a", 0.5)],
-      complete: true,
-      total: 0.5,
-      input: 100,
-    },
-    {
-      name: "a response streamed without a matching open step",
-      steps: [...costed("msg_a"), streamed("msg_b")],
-      complete: false,
-      total: 0,
-      input: 100,
-    },
-    {
-      name: "a response streamed during its step",
-      steps: [stepStarted("msg_a"), streamed("msg_a"), stepEnded(usage, "stop", "msg_a", 0.5)],
-      complete: true,
-      total: 0.5,
-      input: 100,
-    },
-    {
-      name: "a retry reused the assistant message ID",
-      steps: [...costed("msg_a", 0.5), ...costed("msg_a", 0.25)],
-      complete: true,
-      total: 0.75,
-      input: 200,
-    },
-    {
-      name: "a step ended twice",
-      steps: [...costed("msg_a", 0.5), stepEnded(usage, "stop", "msg_a", 0.5)],
-      complete: false,
-      total: 1,
-    },
-    {
-      name: "a step started twice",
-      steps: [stepStarted("msg_a"), ...costed("msg_a")],
-      complete: false,
-      total: 0,
-    },
-    {
-      name: "a session was created under it without a subagent call",
-      steps: [ev("session.created", childCreated(CHILD)), ...costed("msg_a")],
-      complete: false,
-      total: 0,
-    },
-    {
-      name: "an unrelated session was created",
-      steps: [
-        ev("session.created", childCreated(CHILD, { parentID: undefined })),
-        ev("session.created", childCreated(CHILD, { parentID: "ses_other" })),
-        ...costed("msg_a"),
-      ],
-      complete: true,
-      total: 0,
-    },
-    {
-      name: "another session and an unknown event type were unreadable",
-      steps: [
-        ...costed("msg_a"),
-        unreadableStep("ses_other"),
+  const costed = (msg: string, cost = 0) => [stepStarted(msg), stepEnded(usage, "stop", msg, cost)];
+  const unreadableStep = ev("session.step.ended", { sessionID: SESSION, cost: "free" });
+  it.effect("reports complete cost only for the first turn of a fresh session", () =>
+    Effect.gen(function* () {
+      const { harness, thread } = yield* openFresh([
+        ...promptSeq(),
+        ...costed("msg_a", 0.25),
+        ...costed("msg_b", 0.5),
+        ...costed("msg_c"),
         ev("session.step.hologram", { sessionID: SESSION }),
-      ],
-      complete: true,
-      total: 0,
-    },
-    {
-      name: "a step never ended",
-      steps: [...costed("msg_a"), stepStarted("msg_b")],
-      complete: false,
-      total: 0,
-    },
-    {
-      name: "a subagent ran",
-      steps: [
-        ...subagentStart(SESSION, "call-background", CHILD, "Sleep"),
-        returnedRunning(),
-        ...costed("msg_a"),
-      ],
-      complete: false,
-      total: 0,
-    },
-    {
-      name: "a compaction reports zero",
-      steps: [...compacted(0), ...costed("msg_a")],
-      complete: true,
-      total: 0,
-    },
-    {
-      name: "a zero-cost compaction has no tokens",
-      steps: [...compacted(0, noUsage), ...costed("msg_a")],
-      complete: false,
-      total: 0,
-    },
-    {
-      name: "a compaction reported no cost",
-      steps: [...compacted(), ...costed("msg_a")],
-      complete: false,
-      total: 0,
-    },
-    {
-      name: "a paid compaction is not in the total",
-      steps: [...compacted(0.5), ...costed("msg_a")],
-      complete: false,
-      total: 0,
-    },
-    {
-      name: "two successive compactions report zero",
-      steps: [...compacted(0), ...compacted(0), ...costed("msg_a")],
-      complete: true,
-      total: 0,
-    },
-    {
-      name: "a second compaction started before the first one ended",
-      steps: [compacted(0)[0]!, ...compacted(0), ...costed("msg_a")],
-      complete: false,
-      total: 0,
-    },
-    {
-      name: "a compaction never ended",
-      steps: [compacted(0)[0]!, ...costed("msg_a")],
-      complete: false,
-      total: 0,
-    },
-  ])(
-    "says whether rawCostUsd covers the turn when $name",
-    ({ steps, complete, total, ...expected }) =>
+        execOk(),
+        ...promptSeq(),
+        ...costed("msg_d", 0.125),
+        execOk(),
+      ]);
+      yield* thread.turn("hi");
+      assert.deepInclude(finishedUsage(harness), { rawCostComplete: true, rawCostUsd: 0.75 });
+      yield* thread.turn("again");
+      assert.deepInclude(finishedUsage(harness), { rawCostComplete: false, rawCostUsd: 0.125 });
+    }),
+  );
+
+  it.effect(
+    "excludes the cost of an execution joined after resuming an already running session",
+    () =>
       Effect.gen(function* () {
-        const { harness, thread } = yield* openResumed([...promptSeq(), ...steps, execOk()]);
-        yield* thread.turn("hi");
-        const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
-        assert.deepInclude(settled?.turnTokenUsage, {
-          rawCostComplete: complete,
-          rawCostUsd: total,
-          ...("input" in expected ? { inputTokens: expected.input } : {}),
-        });
+        const { harness, thread } = yield* openResumed(
+          [...promptSeq(), ...costed("msg_tail", 0.1), execOk()],
+          { activeSessions: { [SESSION]: { type: "running" } } },
+        );
+        assert.equal((yield* thread.turn("hi")).terminal.status, "completed");
+        assert.deepInclude(finishedUsage(harness), { rawCostUsd: 0.1, rawCostComplete: false });
       }),
   );
 
-  const reuse = toolOf(SESSION, "call-again");
-  const reuseMetadata = { sessionID: CHILD, status: "running" };
-  const called = (input: Record<string, unknown>) =>
-    ev("session.tool.called", { ...reuse, input, executed: false });
-  const afterCall = (event: ProviderReplayEntry) => [called({ prompt: "also" }), event];
+  it.effect("excludes the cost of an execution joined after reconnect drops a running wake", () =>
+    Effect.gen(function* () {
+      const gate = makeProviderReplayGate(["first-wake"]);
+      const offered = yield* Deferred.make<void>();
+      const { harness, thread } = yield* openFresh(
+        [
+          ev("session.execution.started", { sessionID: SESSION }, "first-wake"),
+          ...costed("msg_before_gap", 0.5),
+          { type: "runtime_exit", status: "success" },
+          out("event.subscribe"),
+          ...activeSeq({ [SESSION]: { type: "running" } }),
+          ...openRequests(),
+          ...reqData("session.get", { sessionID: SESSION }, sessionInfo()),
+          ...promptSeq(),
+          ...costed("msg_tail", 0.1),
+          execOk(),
+        ],
+        { replayGate: gate },
+      ).pipe(offerLayer(() => Deferred.succeed(offered, undefined).pipe(Effect.asVoid)));
+      assert.isTrue(gate.release("first-wake"));
+      yield* Deferred.await(offered);
+      yield* harness.awaitEventOf(
+        "provider_session.updated",
+        (event) => event.providerSession.startupPhase === "connecting",
+      );
+      assert.equal((yield* thread.turn("hi")).terminal.status, "completed");
+      assert.deepInclude(finishedUsage(harness), { rawCostUsd: 0.1, rawCostComplete: false });
+    }),
+  );
+
+  it.effect("invalidates cost when resuming a session that is still loaded", () =>
+    Effect.gen(function* () {
+      const { harness, thread } = yield* openFresh([
+        ...reqData("session.get", { sessionID: SESSION }, sessionInfo()),
+        ...promptSeq(),
+        ...costed("msg_a", 0.5),
+        execOk(),
+      ]);
+      yield* harness.session.resumeThread({ providerThread: thread.currentProviderThread() });
+      yield* thread.turn("hi");
+      assert.deepInclude(finishedUsage(harness), { rawCostUsd: 0.5, rawCostComplete: false });
+    }),
+  );
+
+  it.effect("invalidates cost when a fresh session wakes before its first turn", () =>
+    Effect.gen(function* () {
+      const gate = makeProviderReplayGate(["first-wake"]);
+      const offered =
+        yield* Deferred.make<ProviderContinuationRequests.ProviderContinuationRequest>();
+      const { harness, thread } = yield* openFresh(
+        [
+          ev("session.execution.started", { sessionID: SESSION }, "first-wake"),
+          ...costed("msg_a", 0.5),
+          execOk(),
+        ],
+        { replayGate: gate },
+      ).pipe(offerLayer((offer) => Deferred.succeed(offered, offer).pipe(Effect.asVoid)));
+      assert.isTrue(gate.release("first-wake"));
+      yield* (yield* startContinuation(thread, yield* Deferred.await(offered))).awaitTerminal();
+      assert.deepInclude(finishedUsage(harness), { rawCostUsd: 0.5, rawCostComplete: false });
+    }),
+  );
+
   it.effect.each([
     {
-      name: "only the call input names the child",
+      name: "zero cost has no tokens",
+      events: [stepStarted("msg_b"), stepEnded(noUsage, "stop", "msg_b")],
+    },
+    {
+      name: "one step lost its start and another its end",
+      events: [stepEnded(usage, "stop", "msg_b"), stepStarted("msg_c")],
+    },
+    {
+      name: "a step has no cost",
       events: [
-        called({ prompt: "also", sessionID: CHILD }),
-        execStart(CHILD),
-        ...costed("msg_child", 0.5, CHILD),
-        execOk(CHILD),
+        stepStarted("msg_b"),
+        ev("session.step.ended", {
+          sessionID: SESSION,
+          assistantMessageID: "msg_b",
+          finish: "stop",
+          tokens: usage,
+        }),
       ],
-      childCost: 0.5,
-      subagents: true,
     },
     {
-      name: "the call input names an unknown session",
-      events: [called({ prompt: "also", sessionID: "ses_unknown" })],
-      subagents: false,
+      name: "a child session was created",
+      events: [ev("session.created", childCreated(CHILD))],
     },
     {
-      name: "a shell input includes the child's ID",
-      events: toolOk("call-shell", "shell", { command: "echo", sessionID: CHILD }, []),
-      subagents: false,
+      name: "a subagent ran",
+      events: [...subagentStart(SESSION, "call-background", CHILD, "Sleep"), returnedRunning()],
     },
     {
-      name: "progress names the child",
-      events: afterCall(ev("session.tool.progress", { ...reuse, metadata: reuseMetadata })),
-      subagents: true,
+      name: "compaction reported zero",
+      events: [
+        ev("session.compaction.started", { sessionID: SESSION, reason: "auto", recent: "" }),
+        ev("session.compaction.ended", {
+          sessionID: SESSION,
+          reason: "auto",
+          text: "Summary",
+          recent: "",
+          cost: 0,
+          tokens: usage,
+        }),
+      ],
     },
     {
-      name: "success names the child",
-      events: afterCall(returnedRunning("call-again")),
-      subagents: true,
+      name: "an unreadable step arrived",
+      events: [unreadableStep],
+      usageStatus: "complete" as const,
     },
-    {
-      name: "failure names the child",
-      events: afterCall(
-        ev(
-          "session.tool.failed",
-          {
-            ...reuse,
-            error: { type: "unknown", message: "boom" },
-            metadata: reuseMetadata,
-            executed: true,
-          },
-          undefined,
-          2,
-        ),
-      ),
-      subagents: true,
-    },
-    {
-      name: "progress names no session",
-      events: afterCall(ev("session.tool.progress", { ...reuse, metadata: { shellID: "sh_a" } })),
-      subagents: false,
-    },
-    {
-      name: "progress names the turn's own session",
-      events: afterCall(
-        ev("session.tool.progress", { ...reuse, metadata: { sessionID: SESSION } }),
-      ),
-      subagents: false,
-    },
-  ])("checks for a reused subagent when $name", ({ events, subagents, ...expected }) =>
+  ])("cannot report a complete first-turn cost when $name", ({ events, usageStatus }) =>
     Effect.gen(function* () {
-      const { harness, thread } = yield* openResumed([
+      const { harness, thread } = yield* openFresh([
         ...promptSeq(),
-        ...subagentStart(SESSION, "call-first", CHILD, "Sleep", false),
-        execStart(CHILD),
-        execOk(CHILD),
-        ev(
-          "session.tool.success",
-          {
-            ...toolOf(SESSION, "call-first"),
-            content: [{ type: "text", text: "Done." }],
-            metadata: { sessionID: CHILD, status: "completed" },
-            executed: true,
-          },
-          undefined,
-          2,
-        ),
-        execOk(),
-        ...promptSeq(),
-        ...costed("msg_b"),
+        ...costed("msg_a", 0.5),
         ...events,
         execOk(),
       ]);
       yield* thread.turn("hi");
-      const items = () =>
-        new Set(harness.turnItems().flatMap((item) => (item.type === "subagent" ? [item.id] : [])));
-      const before = items();
-      assert.equal(before.size, 1);
-      yield* thread.turn("again");
-      if ("childCost" in expected) {
-        const child = harness.providerTurns().findLast((t) => t.runAttemptId === null);
-        assert.equal(child?.turnTokenUsage?.rawCostUsd, expected.childCost);
-      }
-      const settled = harness
-        .providerTurns()
-        .findLast((t) => t.runAttemptId !== null && t.completedAt !== null);
-      assert.deepInclude(settled?.turnTokenUsage, {
-        rawCostComplete: !subagents,
-        rawCostUsd: 0,
-        hasSubagents: subagents,
-      });
-      assert.deepEqual(items(), before);
-    }),
-  );
-
-  it.effect.each([
-    { type: "session.compaction.started" },
-    { type: "session.compaction.ended" },
-    { type: "session.compaction.failed" },
-    { type: "session.tool.input.started" },
-    { type: "session.tool.called" },
-    { type: "session.created", parentID: SESSION },
-  ])("keeps tokens complete but not the cost for an unreadable $type", ({ type, ...data }) =>
-    Effect.gen(function* () {
-      const { harness, thread } = yield* openResumed([
-        ...promptSeq(),
-        ...costed("msg_a"),
-        ev(type, { sessionID: "parentID" in data ? CHILD : SESSION, ...data }),
-        execOk(),
-      ]);
-      yield* thread.turn("hi");
-      const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
-      assert.deepInclude(settled?.turnTokenUsage, {
-        usageStatus: "complete",
-        hasSubagents: false,
+      assert.deepInclude(finishedUsage(harness), {
+        rawCostUsd: 0.5,
         rawCostComplete: false,
+        ...(usageStatus === undefined ? {} : { usageStatus }),
       });
-    }),
-  );
-
-  // Opens the thread after `held` was handled with no T3 turn running.
-  const openHeld = Effect.fnUntraced(function* (
-    held: ReadonlyArray<ProviderReplayEntry>,
-    after: ReadonlyArray<ProviderReplayEntry> = [],
-  ) {
-    const OTHER = "ses_other00000000000000000000";
-    const offers =
-      yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
-    const { harness, thread } = yield* openResumed([
-      ...reqData("session.get", { sessionID: OTHER }, sessionInfo({ id: OTHER })),
-      ...openRequests([], [], OTHER),
-      ...activeSeq(),
-      ...held,
-      // Another thread's event shows the runs above are held before the turn starts.
-      modelSel(OTHER, "held"),
-      ...after,
-    ]).pipe(offerLayer((r) => Queue.offer(offers, r).pipe(Effect.asVoid)));
-    yield* harness.ensureThread({
-      threadId,
-      existingProviderThread: {
-        ...thread.currentProviderThread(),
-        id: ProviderThreadId.make("provider-thread:opencode2-adapter:other"),
-        nativeThreadRef: { driver: OPENCODE_PROVIDER, nativeId: OTHER, strength: "strong" },
-      },
-    });
-    yield* harness.awaitEventOf(
-      "provider_thread.updated",
-      (e) => e.providerThread.nativeMetadata?.modelSelection?.model === "opencode/held",
-    );
-    return { harness, thread, offers };
-  });
-
-  it.effect.each(
-    (["continuation", "prompt"] as const).flatMap((owner) => [
-      { owner, name: "nothing else", extra: [], complete: true, status: "complete" as const },
-      {
-        owner,
-        name: "an unreadable step with no session",
-        extra: [unreadableStep(null)],
-        complete: false,
-        status: "partial" as const,
-      },
-      {
-        owner,
-        name: "a session created under the child",
-        extra: [ev("session.created", childCreated("ses_grandchild", { parentID: CHILD }))],
-        complete: false,
-        status: "complete" as const,
-      },
-    ]),
-  )(
-    "says whether a held child's cost is complete after $name ($owner)",
-    ({ owner, extra, complete, status }) =>
-      Effect.gen(function* () {
-        const { harness, thread, offers } = yield* openHeld(
-          [
-            execStart(),
-            ...subagentStart(SESSION, "call-background", CHILD, "Sleep"),
-            execStart(CHILD),
-            ...costed("msg_child", 0.5, CHILD),
-            ...extra,
-            execOk(CHILD),
-            ...(owner === "continuation" ? [execOk()] : []),
-          ],
-          owner === "prompt" ? [...promptSeq(), execOk()] : [],
-        );
-        const offer = yield* Queue.take(offers);
-        if (owner === "prompt") yield* thread.turn("hi");
-        else yield* (yield* startContinuation(thread, offer)).awaitTerminal();
-        const child = harness
-          .providerTurns()
-          .findLast(
-            (t) => t.completedAt !== null && t.nativeTurnRef?.nativeId?.startsWith(CHILD) === true,
-          );
-        assert.deepInclude(child?.turnTokenUsage, {
-          usageStatus: status,
-          rawCostComplete: complete,
-          rawCostUsd: 0.5,
-        });
-      }),
-  );
-
-  it.effect("marks a child reused by a later held run when a step with no session was lost", () =>
-    Effect.gen(function* () {
-      const again = toolOf(SESSION, "call-again");
-      const returned = (call: string) =>
-        ev(
-          "session.tool.success",
-          {
-            ...toolOf(SESSION, call),
-            content: [{ type: "text", text: "Done." }],
-            metadata: { sessionID: CHILD, status: "completed" },
-            executed: true,
-          },
-          undefined,
-          2,
-        );
-      const { harness, thread, offers } = yield* openHeld(
-        [
-          execStart(),
-          ...subagentStart(SESSION, "call-first", CHILD, "Sleep", false),
-          execStart(CHILD),
-          ...costed("msg_first", 0.25, CHILD),
-          execOk(CHILD),
-          returned("call-first"),
-          execOk(),
-          execStart(),
-          ev("session.tool.input.started", { ...again, name: "subagent" }),
-          ev("session.tool.called", {
-            ...again,
-            name: "subagent",
-            input: { description: "Again", prompt: "also", sessionID: CHILD },
-            executed: false,
-          }),
-          ev("session.tool.progress", {
-            ...again,
-            metadata: { sessionID: CHILD, status: "running" },
-          }),
-          execStart(CHILD),
-          ...costed("msg_second", 0.5, CHILD),
-          unreadableStep(null),
-          execOk(CHILD),
-          returned("call-again"),
-          execOk(),
-        ],
-        req("session.update", { sessionID: CHILD, permissions: "<any>" }),
-      );
-      for (const suffix of ["first", "second"]) {
-        const run = yield* startContinuation(thread, yield* Queue.take(offers), suffix);
-        yield* harness.awaitEventOf(
-          "provider_turn.updated",
-          (e) =>
-            e.providerTurn.runAttemptId === run.input.attemptId &&
-            e.providerTurn.completedAt !== null,
-        );
-      }
-      const second = harness.providerTurns().find((t) => t.turnTokenUsage?.rawCostUsd === 0.5);
-      assert.deepInclude(second?.turnTokenUsage, {
-        usageStatus: "partial",
-        rawCostComplete: false,
-      });
-    }),
-  );
-
-  it.effect("ties a created session to the held run that created it", () =>
-    Effect.gen(function* () {
-      const { harness, thread, offers } = yield* openHeld([
-        execStart(),
-        ...costed("msg_a"),
-        execOk(),
-        execStart(),
-        ...costed("msg_b"),
-        ev("session.created", childCreated(CHILD)),
-        execOk(),
-      ]);
-      const complete = [];
-      for (const suffix of ["first", "second"]) {
-        const run = yield* startContinuation(thread, yield* Queue.take(offers), suffix);
-        const ended = yield* harness.awaitEventOf(
-          "provider_turn.updated",
-          (e) =>
-            e.providerTurn.runAttemptId === run.input.attemptId &&
-            e.providerTurn.completedAt !== null,
-        );
-        complete.push(ended.providerTurn.turnTokenUsage?.rawCostComplete);
-      }
-      assert.deepEqual(complete, [true, false]);
-    }),
-  );
-
-  it.effect.each(
-    (["continuation", "prompt"] as const).flatMap((owner) => [
-      { owner, name: "nothing else", extra: [], complete: true, status: "complete" as const },
-      {
-        owner,
-        name: "an unreadable step with no session",
-        extra: [unreadableStep(null)],
-        complete: false,
-        status: "partial" as const,
-      },
-      {
-        owner,
-        name: "an unreadable step in another session",
-        extra: [unreadableStep("ses_other")],
-        complete: true,
-        status: "complete" as const,
-      },
-      {
-        owner,
-        name: "a session created under it",
-        extra: [ev("session.created", childCreated(CHILD))],
-        complete: false,
-        status: "complete" as const,
-      },
-    ]),
-  )(
-    "says whether a held run's cost is complete after $name ($owner)",
-    ({ owner, extra, complete, status }) =>
-      Effect.gen(function* () {
-        const { harness, thread, offers } = yield* openHeld(
-          [
-            execStart(),
-            ...costed("msg_a"),
-            ...extra,
-            ...(owner === "continuation" ? [execOk()] : []),
-          ],
-          owner === "prompt" ? [...promptSeq(), execOk()] : [],
-        );
-        const offer = yield* Queue.take(offers);
-        if (owner === "prompt") yield* thread.turn("hi");
-        else yield* (yield* startContinuation(thread, offer)).awaitTerminal();
-        const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
-        assert.deepInclude(settled?.turnTokenUsage, {
-          usageStatus: status,
-          rawCostComplete: complete,
-        });
-      }),
-  );
-
-  it.effect.each([
-    { sessionID: SESSION },
-    { sessionID: undefined },
-    { sessionID: null },
-    { sessionID: 7 },
-    { sessionID: "" },
-    { sessionID: "bad" },
-  ])("marks usage partial for an unreadable step (session $sessionID)", ({ sessionID }) =>
-    Effect.gen(function* () {
-      const { harness, thread } = yield* openResumed([
-        ...promptSeq(),
-        ...costed("msg_a"),
-        stepStarted("msg_b"),
-        unreadableStep(sessionID),
-        ...costed("msg_c"),
-        execOk(),
-      ]);
-      yield* thread.turn("hi");
-      const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
-      assert.equal(settled?.status, "completed");
-      assert.deepInclude(settled?.turnTokenUsage, {
-        usageStatus: "partial",
-        rawCostComplete: false,
-      });
-      assert.isUndefined(settled?.turnTokenUsage?.models);
     }),
   );
 
