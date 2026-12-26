@@ -284,6 +284,7 @@ import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import { BackgroundCompactions } from "./BackgroundCompactionService.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchPlanError, ProviderSwitchServiceV2 } from "./ProviderSwitchService.ts";
+import { hasTrialOption } from "./ProviderTurnStartService.ts";
 import * as SwitchFence from "./SwitchFence.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
@@ -8299,6 +8300,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     const emitEvent = emit(input.events, input.command);
     const selectionChanged = !modelSelectionsEqual(targetRun.modelSelection, input.modelSelection);
+    if (hasTrialOption(targetRun.modelSelection) && !hasTrialOption(input.modelSelection)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: input.command.commandId,
+        commandType: input.command.type,
+        cause:
+          "A running OpenCode trial cannot be steered onto a selection outside the trial. Queue the message or wait for the trial to finish.",
+      });
+    }
     const providerInstanceChanged =
       targetRun.providerInstanceId !== input.modelSelection.instanceId;
     const selectionTransition =

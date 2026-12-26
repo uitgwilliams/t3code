@@ -459,10 +459,14 @@ export const OpenCodeDriver: ProviderDriver<
           }),
       ),
     );
-    const admitTrial = Effect.fn("OpenCodeDriver.admitTrial")(function* (model: string) {
+    const admitTrial = Effect.fn("OpenCodeDriver.admitTrial")(function* (
+      model: string,
+      level: string | undefined,
+    ) {
       const admission = checkTrialConfig(
         yield* host.readOpenCodeTrialConfig ?? Effect.succeed(null),
         model,
+        level,
       );
       if (Result.isFailure(admission)) {
         yield* Effect.logWarning("OpenCode trial admission refused.", {
@@ -470,7 +474,10 @@ export const OpenCodeDriver: ProviderDriver<
         });
         return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
           operation: "trialSandbox",
-          detail: "The Router config does not admit this OpenCode trial model.",
+          detail:
+            admission.failure === "level-not-admitted"
+              ? "The Router config does not admit this OpenCode trial level."
+              : "The Router config does not admit this OpenCode trial model.",
         });
       }
       return admission.success;
@@ -478,7 +485,7 @@ export const OpenCodeDriver: ProviderDriver<
     const makeTrialServer: OpenCode2Adapter.MakeTrialServer = Effect.fn(
       "OpenCodeDriver.makeTrialServer",
     )(
-      function* (mode, policy, model) {
+      function* (mode, policy, model, level) {
         if (effectiveConfig.serverUrl.trim() !== "") {
           return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
             operation: "trialSandbox",
@@ -491,7 +498,7 @@ export const OpenCodeDriver: ProviderDriver<
             detail: "OpenCode trials require a single worktree.",
           });
         }
-        const config = yield* admitTrial(model);
+        const config = yield* admitTrial(model, level);
         if (!trialGoKey) {
           return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
             operation: "trialSandbox",
@@ -531,7 +538,7 @@ export const OpenCodeDriver: ProviderDriver<
         return {
           server,
           sandbox,
-          checkAdmission: admitTrial(model).pipe(
+          checkAdmission: admitTrial(model, level).pipe(
             Effect.flatMap((current) =>
               current.trialEpoch === config.trialEpoch &&
               current.allowGeneral === config.allowGeneral &&

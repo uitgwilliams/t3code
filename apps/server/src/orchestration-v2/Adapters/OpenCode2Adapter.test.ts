@@ -681,6 +681,68 @@ const reconnected = (
     { limit: "50" },
   ),
 ];
+const openRevocableTrial = Effect.fn("openRevocableTrial")(function* (
+  entries: ReadonlyArray<ProviderReplayEntry>,
+  opts?: ReplayOpts,
+  startup = opening,
+) {
+  const trial = { revoked: false, borrows: 0 };
+  const trialModel = "opencode-go/deepseek-v4.1-flash";
+  const selection = (level?: string): ModelSelection => ({
+    instanceId,
+    model: trialModel,
+    options: [
+      { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" },
+      ...(level === undefined ? [] : [{ id: "variant", value: level }]),
+    ],
+  });
+  const modelSelection = selection("high");
+  const adapter = yield* openCode2ReplayAdapter([...startup, ...entries], {
+    ...opts,
+    modelSelection,
+    makeTrialServer: (server) => (mode) =>
+      Effect.succeed({
+        server: {
+          ...server,
+          withConnection: (use) =>
+            Effect.suspend(() => {
+              trial.borrows += 1;
+              return server.withConnection(use);
+            }),
+        },
+        sandbox: {
+          mode,
+          cwd: WORK,
+          model: trialModel,
+          command: "",
+          argv: [],
+          checkInputs: () => Effect.void,
+          writeBack: Effect.void,
+        },
+        checkAdmission: Effect.suspend(() =>
+          trial.revoked
+            ? new OpenCodeRuntimeError({ operation: "trialSandbox", detail: "Trial revoked." })
+            : Effect.void,
+        ),
+        enrolledProjects: [],
+        allowGeneral: true,
+      }),
+  });
+  const harness = yield* AdapterHarness.open(adapter, {
+    threadId,
+    providerSessionId,
+    modelSelection,
+    runtimePolicy: policy(),
+  });
+  return { harness, trial, selection, modelSelection };
+});
+const trialCreated = reqData(
+  "session.create",
+  "<any>",
+  sessionInfo({
+    model: { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "high" },
+  }),
+);
 const startContinuation = (
   thread: AdapterHarness.ThreadHandle,
   offer: ProviderContinuationRequests.ProviderContinuationRequest,
@@ -3303,6 +3365,163 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
             assert.deepInclude(prompts[i], {
               files: [{ uri: NodeURL.pathToFileURL(path).href, name: attachment.name }],
             });
+        }
+      }),
+  );
+
+  it.effect.each([
+    { steer: "without a selection", level: undefined, explicit: false, sent: true },
+    { steer: "at the admitted level", level: "high", explicit: true, sent: true },
+    { steer: "at another level", level: "low", explicit: true, sent: false },
+    { steer: "with no level", level: undefined, explicit: true, sent: false },
+  ])("holds a trial steer $steer to the admitted level", ({ level, explicit, sent }) =>
+    Effect.gen(function* () {
+      const gate = makeProviderReplayGate(["end"]);
+      const prompts: Array<unknown> = [];
+      const { harness, selection, modelSelection } = yield* openRevocableTrial(
+        [
+          ...trialCreated,
+          ...withInstructions([
+            ...promptSeq(),
+            execStart(),
+            ...(sent ? [...steerSeq(STEER_ID, "steered"), delivered(STEER_ID)] : []),
+            ev("session.execution.succeeded", { sessionID: SESSION }, "end"),
+          ]),
+        ],
+        { replayGate: gate, onPrompt: (i) => prompts.push(i) },
+      );
+      const thread = yield* harness.ensureThread({ modelSelection, runtimePolicy: policy() });
+      const turn = yield* thread.startTurn("hi", { modelSelection });
+      yield* turn.awaitStarted();
+      const steered = yield* turn
+        .steer("steered", explicit ? { modelSelection: selection(level) } : {})
+        .pipe(Effect.exit);
+      assert.equal(Exit.isSuccess(steered), sent);
+      if (!sent) assert.include(JSON.stringify(steered), "does not admit a different level");
+      assert.lengthOf(prompts, sent ? 2 : 1);
+      gate.release("end");
+      assert.equal((yield* turn.awaitTerminal()).status, "completed");
+    }),
+  );
+
+  it.effect("creates no session for a trial revoked while its models are read", () =>
+    Effect.gen(function* () {
+      const revoke: { run?: () => void } = {};
+      const { harness, trial, modelSelection } = yield* openRevocableTrial(
+        dirModels(WORK),
+        { beforeResponse: (path) => Effect.sync(() => path === "/api/model" && revoke.run?.()) },
+        [out("event.subscribe"), ...req("model.list", "<any>", { ...modelCatalog, data: [] })],
+      );
+      revoke.run = () => (trial.revoked = true);
+      const refused = yield* harness
+        .ensureThread({ modelSelection, runtimePolicy: policy() })
+        .pipe(Effect.flip);
+      assert.isTrue(trial.revoked);
+      assert.include(JSON.stringify(refused), "Trial revoked.");
+    }),
+  );
+
+  it.effect("loads no session for a trial revoked before it resumes", () =>
+    Effect.gen(function* () {
+      const { harness, trial, modelSelection } = yield* openRevocableTrial([]);
+      trial.revoked = true;
+      const refused = yield* harness
+        .ensureThread({
+          modelSelection,
+          runtimePolicy: policy(),
+          existingProviderThread: baseProviderThread(yield* DateTime.now),
+        })
+        .pipe(Effect.flip);
+      assert.include(JSON.stringify(refused), "Trial revoked.");
+    }),
+  );
+
+  it.effect.each(["start", "steer"] as const)(
+    "sends no %s prompt for a trial revoked while its skills are looked up",
+    (kind) =>
+      Effect.gen(function* () {
+        const gate = makeProviderReplayGate(["end"]);
+        const prompts: Array<unknown> = [];
+        const revoke: { run?: () => void } = {};
+        const greet = {
+          id: "greet",
+          name: "greet",
+          path: `${WORK}/.opencode/skills/greet/SKILL.md`,
+          content: "Say hello.",
+        };
+        const skills = req("skill.list", "<any>", dirResp([greet]));
+        const { harness, trial, modelSelection } = yield* openRevocableTrial(
+          [
+            ...trialCreated,
+            ...withInstructions(
+              kind === "start"
+                ? skills
+                : [
+                    ...promptSeq(),
+                    execStart(),
+                    ...skills,
+                    ev("session.execution.succeeded", { sessionID: SESSION }, "end"),
+                  ],
+            ),
+          ],
+          {
+            replayGate: gate,
+            onPrompt: (input) => prompts.push(input),
+            beforeResponse: (path) => Effect.sync(() => path === "/api/skill" && revoke.run?.()),
+          },
+        );
+        revoke.run = () => (trial.revoked = true);
+        const thread = yield* harness.ensureThread({ modelSelection, runtimePolicy: policy() });
+        if (kind === "start") {
+          const refused = yield* thread
+            .startTurn("$greet hi", { modelSelection })
+            .pipe(Effect.flip);
+          assert.include(JSON.stringify(refused), "Trial revoked.");
+          assert.lengthOf(prompts, 0);
+          return;
+        }
+        const turn = yield* thread.startTurn("hi", { modelSelection });
+        yield* turn.awaitStarted();
+        const refused = yield* turn
+          .steer("$greet again", { messageId: STEER_MSG_ID })
+          .pipe(Effect.flip);
+        assert.include(JSON.stringify(refused), "Trial revoked.");
+        // The revoked trial's finished work is not written back, so the turn ends failed.
+        gate.release("end");
+        assert.equal((yield* turn.awaitTerminal()).status, "failed");
+        assert.lengthOf(prompts, 1);
+      }),
+  );
+
+  it.effect.each([true, false])(
+    "restarts a trial's exited process only while the trial is enabled (revoked=%s)",
+    (revoked) =>
+      Effect.gen(function* () {
+        const gate = makeProviderReplayGate(["before-exit"]);
+        const { harness, trial, modelSelection } = yield* openRevocableTrial(
+          [
+            ...trialCreated,
+            ...withInstructions([
+              ...promptSeq("<any>", PROMPT_ID),
+              ev("session.execution.started", { sessionID: SESSION }, "before-exit"),
+              ...(revoked
+                ? [{ type: "runtime_exit", status: "success" } as const]
+                : reconnected({}, "succeeded")),
+            ]),
+          ],
+          { replayGate: gate },
+        );
+        const thread = yield* harness.ensureThread({ modelSelection, runtimePolicy: policy() });
+        const turn = yield* thread.startTurn("hi", { modelSelection });
+        assert.isTrue(yield* Effect.promise(() => gate.waitForReached("before-exit")));
+        assert.equal(trial.borrows, 1);
+        trial.revoked = revoked;
+        gate.release("before-exit");
+        assert.equal((yield* turn.awaitTerminal()).status, revoked ? "failed" : "completed");
+        assert.equal(trial.borrows, revoked ? 1 : 2);
+        if (revoked) {
+          assert.equal(harness.session.providerSession.status, "error");
+          assert.include(harness.session.providerSession.lastError, "could not reconnect");
         }
       }),
   );

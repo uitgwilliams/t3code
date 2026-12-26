@@ -33,6 +33,7 @@ import {
 } from "./RestartContinuation.ts";
 import { withTerminalTurnUsage } from "./turnTokenUsage.ts";
 import { isBufferedProviderNotification } from "./NotificationMailbox.ts";
+import { hasTrialOption } from "./ProviderTurnStartService.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isQuestionCardAnswerMessage } from "./UserInputProvenance.ts";
 import {
@@ -445,9 +446,24 @@ export const make = Effect.gen(function* () {
           )
           .map((message) => message.id),
       );
+      const possiblySentRunIds = new Set(
+        nonterminalRuns(stored).flatMap((run) =>
+          run.status === "running" || run.startedAt !== null ? [run.id] : [],
+        ),
+      );
+      // Editing a requeued trial would erase the only record that OpenCode may have run it.
+      const endedTrials = new Map(
+        stored.runs.flatMap((run) =>
+          hasTrialOption(run.modelSelection) &&
+          retryableMessageIds.has(run.userMessageId) &&
+          possiblySentRunIds.has(run.id)
+            ? [[run.id, run] as const]
+            : [],
+        ),
+      );
       // A saved user message the provider never accepted stays available through the held queue.
-      const retryableRuns = unstartedRuns.filter((run) =>
-        retryableMessageIds.has(run.userMessageId),
+      const retryableRuns = unstartedRuns.filter(
+        (run) => retryableMessageIds.has(run.userMessageId) && !endedTrials.has(run.id),
       );
       // Nobody reviews a delegated, agent-sent or scheduled prompt, so it is sent again instead.
       const unattendedRuns = continueAfterRestart
@@ -584,18 +600,15 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
+      runs = runs
+        .filter((run) => !keptRuns.some((kept) => kept.id === run.id))
+        .map((run) => endedTrials.get(run.id) ?? run);
       const heldRuns = [
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
       // A person's answer to a card stays due to start, unless the provider may have taken it
       // already, a Stop was still ending a run, or the thread's worktree was never created.
-      const possiblySentRunIds = new Set(
-        nonterminalRuns(stored).flatMap((run) =>
-          run.status === "running" || run.startedAt !== null ? [run.id] : [],
-        ),
-      );
       const unsentAnswers = heldRuns.filter(
         (run) =>
           run.answersRuntimeRequestId !== undefined &&
