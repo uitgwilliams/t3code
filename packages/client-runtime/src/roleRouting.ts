@@ -12,7 +12,7 @@ import {
   type RoleRoutingValidateDraftInput,
   type RoleRoutingValidationError,
   type RoleRoutingView,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/roleRouting";
 import { msg, type M } from "gt-i18n";
 
 type CoreRole = (typeof CORE_ROUTING_ROLES)[number];

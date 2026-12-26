@@ -1,4 +1,4 @@
-import type { RoleRoutingRole, RoleRoutingView } from "@t3tools/contracts";
+import type { RoleRoutingRole, RoleRoutingView } from "@t3tools/contracts/roleRouting";
 import {
   isOpenCodeRoutingRole,
   ladderNote,

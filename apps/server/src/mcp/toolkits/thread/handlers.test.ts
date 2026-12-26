@@ -1,15 +1,10 @@
 import { expect, it } from "@effect/vitest";
-import {
-  MessageId,
-  type OrchestrationV2ThreadProjection,
-  orchestratorMcpQuestionBlocksSend,
-  RunId,
-  WS_METHODS,
-  WsRpcGroup,
-} from "@t3tools/contracts";
-import * as Schema from "effect/Schema";
-
+import { MessageId, RunId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { normalizeAnswerKeys, queueEntry } from "./handlers.ts";
+import { orchestratorMcpQuestionBlocksSend } from "@t3tools/contracts/orchestratorMcp";
+import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
+import * as Schema from "effect/Schema";
 import { ThreadToolkit } from "./tools.ts";
 
 it("queueEntry cuts queued text at a whole grapheme", () => {

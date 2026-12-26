@@ -1,5 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ChevronDownIcon, PlusIcon } from "lucide-react";
 import { msg, useGT, useMessages } from "gt-react";
 import { memo } from "react";
@@ -13,7 +13,7 @@ import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 import { type GeneralHostSection } from "./generalFolder.logic";
 import { SidebarAggregateRings } from "./SidebarAggregateRings";
 import { summarizeThreadStatusesForAggregate } from "./sidebarAggregateRings.logic";
-import { compactSidebarTimeLabel } from "./SidebarThreadRow";
+import { formatCompactRelativeTime } from "@t3tools/client-runtime/relative-time";
 
 export {
   consolidateGeneralFolderGroups,
@@ -54,7 +54,7 @@ function useGeneralHostConnection(host: GeneralHostSection) {
     if (host.lastSeenAt === null) {
       return gt`Offline`;
     }
-    const age = compactSidebarTimeLabel(host.lastSeenAt, Date.parse(`${nowMinute}:00.000Z`), m);
+    const age = formatCompactRelativeTime(host.lastSeenAt, m, Date.parse(`${nowMinute}:00.000Z`));
     if (!age) {
       return gt`Offline`;
     }

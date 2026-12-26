@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import type { DeskPmQuestion, DeskPmQuestions } from "@t3tools/client-runtime/state/threads";
-import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { Link } from "@tanstack/react-router";
 import { T, useGT, Var } from "gt-react";
 import { ArrowUpRightIcon, LockIcon } from "lucide-react";

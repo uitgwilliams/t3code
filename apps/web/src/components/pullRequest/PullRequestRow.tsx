@@ -1,6 +1,5 @@
-import type { PullRequestAction, PullRequestChecksState } from "@t3tools/contracts";
-import { type EnvironmentPullRequestEntry } from "@t3tools/client-runtime/pull-request-list-merge";
-import { resolvePullRequestSummaryChecksState } from "@t3tools/client-runtime/pull-request-checks";
+import type { PullRequestAction, PullRequestChecksState } from "@t3tools/contracts/pullRequest";
+import type { EnvironmentPullRequestEntry } from "@t3tools/client-runtime/pull-request-list-merge";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { T, useMessages } from "gt-react";
@@ -12,12 +11,9 @@ import {
   type PullRequestSpeedActionResult,
 } from "./PullRequestSpeedActions";
 import { memo, type ReactNode, type RefCallback } from "react";
-
 import type { MessageResolver } from "~/i18n/messages";
 import { cn } from "~/lib/utils";
 import { getSourceControlPresentationForKind } from "~/sourceControlPresentation";
-import { useSharedPullRequestSummary } from "~/state/pullRequests";
-
 import { PullRequestChecksPopover } from "./PullRequestChecksPopover";
 import { pullRequestPanelReference } from "./usePullRequestDetail";
 import { openOnHostLabel, showPullRequestLinkContextMenu } from "./pullRequestLinkContextMenu";
@@ -38,6 +34,8 @@ import {
 } from "./pullRequestPresentation";
 import type { PullRequestGlyphIcon } from "./pullRequestIcons";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { resolvePullRequestSummaryChecksState } from "@t3tools/client-runtime/pull-request-checks";
+import { useSharedPullRequestSummary } from "~/state/pullRequests";
 
 const LABEL_SLOTS = [
   { overflow: "@xl/pr-row-meta:hidden" },
@@ -351,7 +349,9 @@ function PullRequestRowImpl({
               />
               {showProjectTitle ? <span className="truncate">{entry.repository}</span> : null}
               {environmentLabel ? (
-                <span className="min-w-0 max-w-32 truncate">{environmentLabel}</span>
+                <span dir="auto" className="min-w-0 max-w-32 truncate">
+                  {environmentLabel}
+                </span>
               ) : null}
               {entry.labels.length > 0 ? <PullRequestRowLabels labels={entry.labels} /> : null}
             </>

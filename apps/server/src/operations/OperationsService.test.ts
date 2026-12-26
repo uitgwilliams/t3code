@@ -1,12 +1,9 @@
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
-  ProjectId,
-  RunId,
-  ThreadId,
   OperationsStreamEvent,
   OperationsSummary,
   OperationsViewResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/operations/m1";
 import * as Sqlite from "../persistence/Sqlite.ts";
 import * as Sources from "./OperationsSources.ts";
 import { decodeBoard } from "./uitLeadSource.ts";

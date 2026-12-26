@@ -1,22 +1,20 @@
 import * as DateTime from "effect/DateTime";
 import { assert, describe, it } from "@effect/vitest";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
   AuthSessionId,
   CommandId,
-  DeskRelayRpcError,
   EnvironmentId,
   ProjectId,
-  ProviderInstanceId,
   ProviderThreadId,
   ProviderTurnId,
   RunAttemptId,
   RunId,
   RuntimeRequestId,
   ThreadId,
-  type DeskReservation,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { DeskRelayRpcError, type DeskReservation } from "@t3tools/contracts/desk";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Deferred from "effect/Deferred";

@@ -1,14 +1,12 @@
 import {
-  ORCHESTRATOR_MCP_THREAD_LIST_SUMMARY_KEYS,
   OrchestratorMcpFailure,
+  ORCHESTRATOR_MCP_THREAD_LIST_SUMMARY_KEYS,
   type OrchestratorMcpDelegateTaskResult,
   type OrchestratorMcpTaskResponse,
   type OrchestratorMcpThreadListResponse,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
 import { OrchestratorToolkit } from "./tools.ts";
 import * as Effect from "effect/Effect";
-import * as Struct from "effect/Struct";
-
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as PeerLinkRequests from "../../../peer/PeerLinkRequests.ts";
 import * as PeerLinks from "../../../peer/PeerLinks.ts";
@@ -18,8 +16,9 @@ import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import * as ToolFailures from "../../ToolFailures.ts";
 import * as OrchestratorMcpService from "../../OrchestratorMcpService.ts";
-import { wantsFullListResponse } from "../../responseDetail.ts";
 import * as ThreadMetadataMcpService from "../../ThreadMetadataMcpService.ts";
+import * as Struct from "effect/Struct";
+import { wantsFullListResponse } from "../../responseDetail.ts";
 
 function compactTask(
   result: OrchestratorMcpDelegateTaskResult,
@@ -71,7 +70,11 @@ function compactTask(
 const threadListResponse = (
   detail: "full" | undefined,
   page: typeof OrchestratorMcpThreadListResponse.Type,
-) =>
+): Effect.Effect<
+  typeof OrchestratorMcpThreadListResponse.Type,
+  never,
+  McpInvocationContext.McpInvocationContext
+> =>
   wantsFullListResponse(detail).pipe(
     Effect.map((full) =>
       full
@@ -97,6 +100,7 @@ const withoutGroup = <T extends object>(thread: T): T => {
 const UNMATCHED_WAIT_CODES = {
   finished: "task_not_found_finished",
   never_listed: "task_not_found_never_listed",
+  foreground_subagent: "task_owned_by_foreground_subagent",
 } as const;
 
 const handlers = {
@@ -166,14 +170,16 @@ const handlers = {
           Effect.mapError((cause) => {
             const failure = new OrchestratorMcpFailure({
               code:
-                cause.reason === "unmatched"
+                cause.reason === "unmatched" && cause.unmatchedKind !== "foreground_subagent"
                   ? "task_not_found"
-                  : cause.reason === "unsupported" || cause.reason === "user_action_unsupported"
+                  : cause.reason === "unmatched" ||
+                      cause.reason === "unsupported" ||
+                      cause.reason === "user_action_unsupported"
                     ? "invalid_request"
                     : "orchestration_error",
               message: cause.message,
             });
-            // The agent reads one failure; analytics also learns whether the id was ever a task.
+            // Analytics also learns why nothing matched.
             return cause.unmatchedKind === undefined
               ? failure
               : Object.defineProperty(failure, ToolFailures.FailureCode, {
@@ -297,7 +303,8 @@ const handlers = {
       }),
     ),
     (input, _environmentId, read) => {
-      if (input.messageId !== undefined && !("receipt" in read)) {
+      if ("receipt" in read) return Effect.succeed(read);
+      if (input.messageId !== undefined) {
         return Effect.fail(
           new OrchestratorMcpFailure({
             code: "invalid_request",
@@ -305,9 +312,10 @@ const handlers = {
           }),
         );
       }
-      return Effect.map(groupsHidden, (hidden) =>
-        hidden && "thread" in read ? { ...read, thread: withoutGroup(read.thread) } : read,
-      );
+      return Effect.map(McpInvocationContext.McpInvocationContext, (scope) => {
+        const page = OrchestratorMcpService.threadReadPageFor(scope, input, read);
+        return scope.threadGroups === true ? page : { ...page, thread: withoutGroup(page.thread) };
+      });
     },
   ),
   t3_thread_update: McpToolAccess.writesThreads(

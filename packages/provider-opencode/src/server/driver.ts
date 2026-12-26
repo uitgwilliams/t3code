@@ -1,12 +1,10 @@
-import { resolveProviderProbeTimeoutMs } from "@t3tools/provider-core/server/snapshotProbe";
 import {
-  DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL,
-  ProviderDriverKind,
-  settingsSecretLiteral,
-  type ServerProvider,
-  type ServerProviderModel,
-} from "@t3tools/contracts";
-import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+  resolveProviderProbeTimeoutMs,
+  providerProbeEnvironment,
+} from "@t3tools/provider-core/server/snapshotProbe";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { ServerProviderModel, ServerProvider } from "@t3tools/contracts/server";
+import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import { OpenCodeSettings } from "../settings.ts";
 import * as Cause from "effect/Cause";
 import * as Digest from "effect/crypto/Digest";
@@ -14,22 +12,18 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as DateTime from "effect/DateTime";
-import * as Duration from "effect/Duration";
 import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
-import * as Redacted from "effect/Redacted";
-import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-
 import {
   loadProviderModule,
   makeLazyProviderAdapter,
@@ -77,13 +71,6 @@ import {
   type ProbedOpenCode,
 } from "./versionProbe.ts";
 import * as OpenCodeServerOwner from "./OpenCodeServerOwner.ts";
-import {
-  checkTrialConfig,
-  OPENCODE_TRIAL_GO_API_KEY,
-  withoutTrialGoCredential,
-} from "./OpenCodeTrialConfig.ts";
-import * as OpenCodeTrialSandbox from "./OpenCodeTrialSandbox.ts";
-import type * as OpenCode2Adapter from "./v2/adapter.ts";
 import * as OpenCode2Client from "./v2/OpenCode2ClientService.ts";
 import * as OpenCode2Server from "./v2/OpenCode2Server.ts";
 import {
@@ -93,7 +80,6 @@ import {
 } from "@t3tools/provider-core/server/driver";
 import { withInstanceIdentity } from "@t3tools/provider-core/server/instanceIdentity";
 import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/instanceEnvironment";
-import { providerProbeEnvironment } from "@t3tools/provider-core/server/snapshotProbe";
 import {
   enrichProviderSnapshotWithVersionAdvisory,
   makeCachedProviderMaintenanceResolution,
@@ -107,6 +93,18 @@ import {
   makeProviderSnapshotSettingsSource,
   type ProviderSnapshotSettings,
 } from "@t3tools/provider-core/server/snapshotSettings";
+import { DEFAULT_PROVIDER_HEALTH_REFRESH_INTERVAL } from "@t3tools/contracts/settings";
+import { resolveServerBackgroundActivitySettings } from "@t3tools/shared/backgroundActivitySettings";
+import * as Duration from "effect/Duration";
+import * as Redacted from "effect/Redacted";
+import * as Result from "effect/Result";
+import {
+  checkTrialConfig,
+  OPENCODE_TRIAL_GO_API_KEY,
+  withoutTrialGoCredential,
+} from "./OpenCodeTrialConfig.ts";
+import * as OpenCodeTrialSandbox from "./OpenCodeTrialSandbox.ts";
+import type * as OpenCode2Adapter from "./v2/adapter.ts";
 const decodeOpenCodeSettings = Schema.decodeSync(OpenCodeSettings);
 
 const DRIVER_KIND = ProviderDriverKind.make("opencode");
@@ -1288,6 +1286,7 @@ export const OpenCodeDriver: ProviderDriver<
                 }),
               ),
             ),
+      listsWorkspaceModels: true,
       workspaceRescans: Stream.merge(catalogWatch.rescans, Stream.fromQueue(skillRescans)),
       invalidateCaches: openCode2Server.forget,
       // On Windows a running server locks the executable the installer must replace.

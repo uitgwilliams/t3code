@@ -1,4 +1,5 @@
-import type { DeskRelayState, EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { DeskRelayState } from "@t3tools/contracts/desk";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { hostedThreadLink } from "@t3tools/shared/threadLinks";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -7,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
-import type { SqlError } from "effect/sql/SqlError";
+import type * as SqlError from "effect/sql/SqlError";
 
 interface Surface {
   readonly handoffKey: string;
@@ -21,8 +22,8 @@ const retryLimitMs = 300_000;
 export class DeskFallback extends Context.Service<
   DeskFallback,
   {
-    readonly scan: () => Effect.Effect<void, SqlError>;
-    readonly deliver: () => Effect.Effect<void, SqlError>;
+    readonly scan: () => Effect.Effect<void, SqlError.SqlError>;
+    readonly deliver: () => Effect.Effect<void, SqlError.SqlError>;
   }
 >()("t3/desk/DeskFallback") {}
 

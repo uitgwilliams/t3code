@@ -1,4 +1,4 @@
-import { MessageId, type ThreadId } from "@t3tools/contracts";
+import { MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 
 export function redirectMessageId(
   source: { readonly threadId: ThreadId; readonly messageId: MessageId },

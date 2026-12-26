@@ -1,6 +1,6 @@
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { McpSchema } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
 import { McpInvocationContext } from "./McpInvocationContext.ts";
 
 export const THREAD_CLI_MCP_CLIENT_NAME = "t3-thread-cli";

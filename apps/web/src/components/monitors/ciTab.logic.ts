@@ -4,7 +4,7 @@ import type {
   MonitorsCiJob,
   MonitorsCiSnapshot,
   MonitorsCiState,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/monitorsCi";
 import { msg } from "gt-react";
 
 const VALID_REPO = /^([A-Za-z0-9][A-Za-z0-9._-]{0,63})\/([A-Za-z0-9._-]{1,100})$/;

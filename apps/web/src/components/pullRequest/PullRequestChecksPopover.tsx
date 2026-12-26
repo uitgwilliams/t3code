@@ -1,21 +1,17 @@
-import { pullRequestCheckDisplayName } from "@t3tools/client-runtime/pull-request-checks";
 import type * as React from "react";
+import { useState } from "react";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type {
-  EnvironmentId,
   PullRequestCheck,
   PullRequestChecksState,
   PullRequestRef,
-  ScopedThreadRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pullRequest";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { useState } from "react";
-
 import { useOpenLink } from "~/browser/useOpenLink";
-
 import { cn } from "~/lib/utils";
 import { pullRequestEnvironment } from "~/state/pullRequests";
 import { useEnvironmentQuery } from "~/state/query";
-
 import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Button } from "../ui/button";
 import { ScrollArea } from "../ui/scroll-area";
@@ -29,6 +25,7 @@ import {
   summarizePullRequestChecks,
 } from "./pullRequestPresentation";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { pullRequestCheckDisplayName } from "@t3tools/client-runtime/pull-request-checks";
 
 // Fetch only on open to avoid per-row requests.
 function LazyChecksBody({
@@ -100,7 +97,7 @@ function ChecksBody({
                 <PullRequestCheckStatusIcon status={check.status} />
                 <SharedTooltipTrigger
                   render={
-                    <span className="min-w-0 truncate">
+                    <span dir="auto" className="min-w-0 truncate">
                       {pullRequestCheckDisplayName(check.name)}
                     </span>
                   }
@@ -168,7 +165,7 @@ export function PullRequestChecksPopover({
   reference?: PullRequestRef;
   threadRef?: ScopedThreadRef | null;
   align?: "start" | "end";
-  variant?: "icon" | "count" | "summary";
+  variant?: "icon" | "count";
   /** Words beside the icon, for a list row that states its status instead of only showing it. */
   label?: React.ReactNode;
   className?: string;
@@ -180,12 +177,10 @@ export function PullRequestChecksPopover({
   const presentation = pullRequestChecksStatePresentation(checksState, resolve);
   const summary =
     checks === undefined || stale ? null : summarizePullRequestChecks(checks, resolve, { isDraft });
-  const variantLabel =
+  const countLabel =
     variant === "count" && checks !== undefined
       ? pullRequestChecksCountLabel(checks, resolve)
-      : variant === "summary"
-        ? summary
-        : null;
+      : null;
   return (
     <Popover
       onOpenChange={(open, details) => {
@@ -225,7 +220,7 @@ export function PullRequestChecksPopover({
         }
         onClick={(event) => event.stopPropagation()}
       >
-        {variant === "summary" &&
+        {variant === "count" &&
         checksState === "pending" &&
         !stale &&
         checks !== undefined &&
@@ -246,8 +241,8 @@ export function PullRequestChecksPopover({
             <span className="sr-only">{gt`Checks: ${{ summary: presentation.label }}`}</span>
           </>
         ) : null}
-        {variantLabel !== null ? (
-          <span className="min-w-0 truncate tabular-nums">{variantLabel}</span>
+        {countLabel !== null ? (
+          <span className="min-w-0 truncate tabular-nums">{countLabel}</span>
         ) : null}
       </PopoverTrigger>
       <PopoverPopup

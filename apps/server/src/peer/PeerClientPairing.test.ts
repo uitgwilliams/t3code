@@ -1,57 +1,68 @@
-import { NodeHttpServer } from "@effect/platform-node";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
-import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AuthAccessWriteScope,
-  AuthClientSessionOrigin,
-  type AuthClientSessionProvenance,
-  type AuthEnvironmentScope,
-  type AuthMcpClientAccess,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
-  AuthSessionId,
   AuthRelayConfigureScope,
   AuthStandardClientScopes,
   AuthTerminalOperateScope,
+  type AuthEnvironmentScope,
+  type AuthMcpClientAccess,
+  AuthClientSessionOrigin,
+  type AuthClientSessionProvenance,
+} from "@t3tools/contracts/auth";
+import {
+  ThreadId,
+  AuthSessionId,
   CommandId,
   EventId,
-  type ExecutionEnvironmentDescriptor,
   NodeId,
-  ORCHESTRATION_V2_WS_METHODS,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   RuntimeRequestId,
-  ThreadId,
   TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts/environment";
+import { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { expect, it } from "@effect/vitest";
 import * as Context from "effect/Context";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
-import * as Schema from "effect/Schema";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientRequest from "effect/http/HttpClientRequest";
-import * as RpcTest from "effect/rpc/RpcTest";
 import * as TestClock from "effect/testing/TestClock";
-import { Toolkit } from "effect/ai";
-
-import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as Toolkit from "effect/ai/Toolkit";
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
-import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
-import * as ServerConfig from "../config.ts";
-import * as DeskRelay from "../desk/DeskRelay.ts";
-import * as DocumentText from "../provider/DocumentText.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as PeerClientPairing from "./PeerClientPairing.ts";
+import * as PeerLinks from "./PeerLinks.ts";
+import {
+  descriptorOf,
+  layerEnvironmentAuth,
+  layerLinkingEnvironment,
+  linkTo,
+  type ServedPeer,
+  servePeer,
+} from "./PeerLinks.testkit.ts";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
+import * as DateTime from "effect/DateTime";
+import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
+import * as RpcTest from "effect/rpc/RpcTest";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
+import * as ServerConfig from "../config.ts";
+import * as DeskRelay from "../desk/DeskRelay.ts";
+import * as DocumentText from "../provider/DocumentText.ts";
 import * as RpcInstrumentation from "../observability/RpcInstrumentation.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
@@ -64,19 +75,8 @@ import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerRuntimeStartup from "../serverRuntimeStartup.ts";
-import * as ServerSettings from "../serverSettings.ts";
 import * as AnalyticsService from "../telemetry/AnalyticsService.ts";
 import * as Ws from "../ws.ts";
-import * as PeerClientPairing from "./PeerClientPairing.ts";
-import * as PeerLinks from "./PeerLinks.ts";
-import {
-  descriptorOf,
-  layerEnvironmentAuth,
-  layerLinkingEnvironment,
-  linkTo,
-  type ServedPeer,
-  servePeer,
-} from "./PeerLinks.testkit.ts";
 
 const laptop = descriptorOf("environment-laptop", "Laptop");
 const box = descriptorOf("environment-box", "Box", {

@@ -1,6 +1,7 @@
 import { Link } from "@tanstack/react-router";
 import { operationsCoveredCount } from "@t3tools/client-runtime/operations-dashboard/presentation";
-import type { OperationsCoverageState, OperationsSummary } from "@t3tools/contracts";
+import type { OperationsCoverageState } from "@t3tools/contracts/operations/common";
+import type { OperationsSummary } from "@t3tools/contracts/operations/m1";
 import { msg, useGT, useMessages } from "gt-react";
 import { Badge } from "../ui/badge";
 import { InlineButton } from "../ui/button";

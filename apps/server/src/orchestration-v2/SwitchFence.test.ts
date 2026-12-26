@@ -7,16 +7,14 @@ import {
   MessageId,
   NodeId,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderThreadId,
   RunId,
   RuntimeRequestId,
-  SwitchAckRecordInput,
-  SwitchApplyInput,
   ThreadId,
-  type ModelSelection,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { SwitchAckRecordInput, SwitchApplyInput } from "@t3tools/contracts/switchFence";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";

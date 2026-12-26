@@ -1,4 +1,4 @@
-import type { UserInputAnswerSources } from "@t3tools/contracts";
+import type { UserInputAnswerSources } from "@t3tools/contracts/orchestrationV2";
 
 /** The question fields answer handling reads. Web and mobile question types both fit it. */
 export interface PendingUserInputQuestion {

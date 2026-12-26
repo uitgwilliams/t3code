@@ -8,7 +8,7 @@ import {
   type MonitorsCiSnapshot,
   type MonitorsCiState,
   type MonitorsCiStatus,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/monitorsCi";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";

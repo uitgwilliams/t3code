@@ -1,9 +1,5 @@
 import {
   canonicalSwitchSelectionsEqual,
-  isBlockingPendingRuntimeRequest,
-  isOrchestrationV2WorkActive,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2ThreadProjection,
   type SwitchAckRecordInput,
   SwitchApplyInput,
   type SwitchGenerationAdvanceInput,
@@ -14,9 +10,15 @@ import {
   SwitchRequestConflictError,
   type SwitchRejectionReason,
   SwitchWriterId,
-  type ThreadId,
   usesFullSelectionFence,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/switchFence";
+import {
+  isBlockingPendingRuntimeRequest,
+  isOrchestrationV2WorkActive,
+  type OrchestrationV2AppThread,
+  type OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
 import { pendingBackgroundTurnItems } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

@@ -1,4 +1,8 @@
-import type { MonitorsCiJob, MonitorsCiRecentJob, MonitorsCiState } from "@t3tools/contracts";
+import type {
+  MonitorsCiJob,
+  MonitorsCiRecentJob,
+  MonitorsCiState,
+} from "@t3tools/contracts/monitorsCi";
 import { msg, part, plural, useGT, useMessages } from "gt-react";
 import {
   BanIcon,

@@ -4,19 +4,20 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EventId,
-  IssueTrackerKind,
   MessageId,
-  type ModelSelection,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
+  ThreadId,
+  TurnItemId,
+} from "@t3tools/contracts/baseSchemas";
+import { IssueTrackerKind } from "@t3tools/contracts/issue";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import {
   type PullRequestComment,
   type PullRequestDetail,
   PullRequestOperationError,
-  SourceControlProviderKind,
-  ThreadId,
-} from "@t3tools/contracts";
-import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
+} from "@t3tools/contracts/pullRequest";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { fakePullRequestProvider } from "@t3tools/source-control-testing/fakeSourceControlDriver";
 import * as DateTime from "effect/DateTime";
@@ -26,9 +27,10 @@ import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
+import * as AgentPullRequestEnds from "./AgentPullRequestEnds.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
@@ -41,6 +43,7 @@ import * as RuntimeLayer from "./runtimeLayer.ts";
 import * as ProjectionReplay from "../../testkit/ProjectionReplay.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import { makePullRequestServiceHarness } from "../../testkit/PullRequestServiceHarness.ts";
+import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 
 const modelSelection = {
   instanceId: ProviderInstanceId.make("codex"),
@@ -87,6 +90,7 @@ const layerTest = Layer.mergeAll(
   ProjectionStore.layer.pipe(Layer.provide(layerDatabase)),
   layerProjectionReplayTest,
   FeatureFlags.layerTest(),
+  AgentPullRequestEnds.layer,
 ).pipe(Layer.provide(NodeCrypto.layer));
 
 const layerFastWake = FeatureFlags.layerTest({ prWatchFastWake: true });
@@ -332,6 +336,18 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       });
       assert.deepEqual(yield* watchOf, started);
 
+      yield* TestClock.adjust("1 second");
+      yield* orchestrator.dispatch({
+        type: "thread.pull-request.watch",
+        commandId: CommandId.make("pr-watch-again"),
+        threadId,
+        ...key,
+        watching: true,
+      });
+      const requestedAt = DateTime.formatIso(yield* DateTime.now);
+      assert.deepEqual(yield* watchOf, { ...started, requestedAt });
+
+      // A read from before the repeated request does not drop it.
       const recorded = { ...started, headSha: "abc123", failedChecks: ["lint"], wakes: 1 };
       yield* orchestrator.dispatch({
         type: "thread.pull-request-watch.sync",
@@ -341,9 +357,9 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         startedAt: started.startedAt,
         watch: recorded,
       });
-      assert.deepEqual(yield* watchOf, recorded);
+      assert.deepEqual(yield* watchOf, { ...recorded, requestedAt });
       assert.isTrue((yield* maintenance.rebuild).valid);
-      assert.deepEqual(yield* watchOf, recorded);
+      assert.deepEqual(yield* watchOf, { ...recorded, requestedAt });
 
       yield* orchestrator.dispatch({
         type: "thread.pull-request.watch",
@@ -494,6 +510,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         watching: true,
         link: { url: "https://github.com/pingdotgg/t3code/pull/15", source: "agent" },
       });
+      const observedLanes: Array<readonly [boolean, boolean]> = [];
       const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(
         Effect.provide(
           Layer.mergeAll(
@@ -501,16 +518,22 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
             NodeCrypto.layer,
             layerWatchSource({
               detail: () =>
-                Effect.succeed({
-                  ...watchedPullRequestDetail({
-                    projectId,
-                    number: 15,
-                    at: "2026-10-02T12:00:00.000Z",
-                  }),
-                  state: "merged" as const,
-                  mergedAt: "2026-10-02T12:00:00.000Z",
-                  mergeCommitSha: "3b2f958603a51d8c42c4ede02eee7b8cb310b2d9",
-                  mergedBy: { login: "juliusmarminge", name: null, avatarUrl: null },
+                Effect.gen(function* () {
+                  observedLanes.push([
+                    yield* VcsProcess.Background,
+                    yield* VcsProcess.BackgroundGitWork,
+                  ]);
+                  return {
+                    ...watchedPullRequestDetail({
+                      projectId,
+                      number: 15,
+                      at: "2026-10-02T12:00:00.000Z",
+                    }),
+                    state: "merged" as const,
+                    mergedAt: "2026-10-02T12:00:00.000Z",
+                    mergeCommitSha: "3b2f958603a51d8c42c4ede02eee7b8cb310b2d9",
+                    mergedBy: { login: "juliusmarminge", name: null, avatarUrl: null },
+                  };
                 }),
               activity: () =>
                 Effect.succeed({
@@ -528,6 +551,8 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       yield* TestClock.adjust("10 minutes");
       yield* reactor.sweep;
 
+      assert.isAtLeast(observedLanes.length, 1);
+      assert.isTrue(observedLanes.every(([bg, bgGit]) => bg && bgGit));
       assert.isUndefined((yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch);
       const wakes = (yield* orchestrator.getThreadRecords(threadId, ["messages"])).messages.filter(
         (message) => message.notification != null,
@@ -780,12 +805,20 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
     }),
   );
 
-  it.effect.each(["pending", "action-required"] as const)("recovers %s watches", (initialStatus) =>
+  const recoveries = [
+    ["pending", "moving"],
+    ["action-required", "moving"],
+    ["pending", "unchanged"],
+    ["action-required", "unchanged"],
+  ] as const;
+  it.effect.each(recoveries)("recovers %s watches, rerun %s", ([initialStatus, fingerprint]) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-      const threadId = ThreadId.make(`runtime-pull-request-watch-owed-${initialStatus}`);
-      const projectId = ProjectId.make(`pr-watch-owed-project-${initialStatus}`);
+      const threadId = ThreadId.make(
+        `runtime-pull-request-watch-owed-${initialStatus}-${fingerprint}`,
+      );
+      const projectId = ProjectId.make(`pr-watch-owed-project-${initialStatus}-${fingerprint}`);
       yield* seedProject({
         projectId,
         title: "Watch owed",
@@ -797,7 +830,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         type: "thread.create",
         createdBy: "user",
         creationSource: "web",
-        commandId: CommandId.make(`pr-watch-owed-create-${initialStatus}`),
+        commandId: CommandId.make(`pr-watch-owed-create-${initialStatus}-${fingerprint}`),
         threadId,
         projectId,
         title: "Watch owed",
@@ -810,7 +843,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       const watch = (on: boolean, id: string) =>
         orchestrator.dispatch({
           type: "thread.pull-request.watch",
-          commandId: CommandId.make(`pr-watch-owed-${initialStatus}-${id}`),
+          commandId: CommandId.make(`pr-watch-owed-${initialStatus}-${fingerprint}-${id}`),
           threadId,
           host: "github.com",
           repository: "pingdotgg/t3code",
@@ -828,6 +861,12 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         NodeServices.layer,
         NodeCrypto.layer,
         layerWatchSource({
+          // GitHub's check rollup can stay unchanged while gated workflows have no jobs.
+          watchFingerprint: () =>
+            Effect.sync(() => ({
+              status: fingerprint === "moving" ? `attempt-${runAttempt}` : fingerprint,
+              remarks: "",
+            })),
           detail: () =>
             Effect.sync(() => ({
               ...watchedPullRequestDetail({
@@ -872,7 +911,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch?.[
           approval ? "awaitingApproval" : "owedChecks"
         ],
-        approval ? [runUrl] : ["test"],
+        approval ? [`${runUrl} test`] : ["test"],
       );
       // The fresh reactor reloads the nonempty obligation from the persisted watch.
       const restarted = yield* PullRequestWatchReactor.makeFromSource.pipe(Effect.provide(host));
@@ -896,7 +935,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch?.[
           approval ? "awaitingApproval" : "owedChecks"
         ],
-        approval ? [runUrl] : ["test"],
+        approval ? [`${runUrl} test`] : ["test"],
       );
       remainingStatus = "success";
       yield* TestClock.adjust("10 minutes");
@@ -922,6 +961,13 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       yield* TestClock.adjust("10 minutes");
       yield* restarted.sweep;
       yield* worker.drain();
+      if (fingerprint === "unchanged") {
+        // Nothing announces this rerun, so only the slower full read can find it.
+        assert.deepEqual(yield* summaries, ["#12: checks passed"]);
+        yield* TestClock.adjust("20 minutes");
+        yield* restarted.sweep;
+        yield* worker.drain();
+      }
       assert.deepEqual(yield* summaries, ["#12: checks passed", "#12: checks passed"]);
       yield* watch(false, "end-rerun");
     }),
@@ -1117,6 +1163,8 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         const detailReads = yield* Queue.unbounded<void>();
         let sharingReads = false;
         let feedSharedReads = false;
+        let feedLanes: readonly [boolean, boolean] = [false, false];
+        let feedStreamLanes: readonly [boolean, boolean] = [false, false];
         const host = Layer.mergeAll(
           NodeServices.layer,
           NodeCrypto.layer,
@@ -1146,11 +1194,18 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
               Effect.sync(() => ({ status: String(++fingerprints), remarks: "" })),
             invalidate: () => Effect.void,
             changes: () =>
-              Effect.sync(() => {
+              Effect.gen(function* () {
                 feedSharedReads = sharingReads;
-                return Stream.fromEffectDrain(Deferred.succeed(following, undefined)).pipe(
-                  Stream.concat(Stream.fromQueue(events)),
-                );
+                feedLanes = [yield* VcsProcess.Background, yield* VcsProcess.BackgroundGitWork];
+                return Stream.fromEffectDrain(
+                  Effect.gen(function* () {
+                    feedStreamLanes = [
+                      yield* VcsProcess.Background,
+                      yield* VcsProcess.BackgroundGitWork,
+                    ];
+                    yield* Deferred.succeed(following, undefined);
+                  }),
+                ).pipe(Stream.concat(Stream.fromQueue(events)));
               }),
             withSharedProjectReads: (effect) =>
               Effect.acquireUseRelease(
@@ -1179,6 +1234,8 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         yield* Deferred.await(following);
         // Its project resolves with the sweep's shared reads, not once per pull request.
         assert.isTrue(feedSharedReads);
+        assert.deepEqual(feedLanes, [true, true]);
+        assert.deepEqual(feedStreamLanes, [true, true]);
         yield* Queue.take(detailReads);
 
         checks = [
@@ -1551,6 +1608,60 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
     }
     return { threadId, key, watch, snapshotSyncedAt };
   });
+
+  it.effect("starts no turn for checks that await approval", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const { threadId, key } = yield* createWatchedThread("approval-batches");
+      let headSha = "aaaaaaaaaa";
+      let checks: PullRequestDetail["checks"] = [];
+      const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            layerWatchSource({
+              watchFingerprint: () => Effect.succeed({ status: headSha, remarks: "" }),
+              detail: () =>
+                Effect.sync(() => ({
+                  ...watchedPullRequestDetail({
+                    projectId: ProjectId.make(`${threadId}-project`),
+                    number: key.number,
+                    at: "2026-10-02T12:00:00.000Z",
+                  }),
+                  headSha,
+                  checks,
+                })),
+            }),
+          ),
+        ),
+      );
+      const approval = (name: string) => ({
+        name,
+        status: "action-required" as const,
+        description: null,
+        url: null,
+      });
+      for (const [head, names] of [
+        ["aaaaaaaaaa", ["Build"]],
+        ["aaaaaaaaaa", ["Test", "Preview"]],
+        ["bbbbbbbbbb", ["Deploy"]],
+      ] as const) {
+        headSha = head;
+        checks = names.map(approval);
+        yield* reactor.sweep;
+        const { runs, messages } = yield* orchestrator.getThreadRecords(threadId, [
+          "runs",
+          "messages",
+        ]);
+        assert.isEmpty(runs);
+        assert.isEmpty(messages);
+        const watch = (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch;
+        assert.equal(watch?.headSha, head);
+        assert.includeMembers([...(watch?.awaitingApproval ?? [])], [...names]);
+      }
+    }),
+  );
 
   it.effect("holds a wake queued before a push until the watch reads the new head", () =>
     Effect.gen(function* () {
@@ -2020,6 +2131,93 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       assert.isTrue(refreshed.every((number) => number === 35));
       yield* a.watch(a.threadIds[0]!, false);
       yield* b.watch(b.threadIds[0]!, false);
+    }),
+  );
+
+  it.effect("keeps an agent's own merge known until the read that ends its watch silently", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const eventSink = yield* EventSink.EventSinkV2;
+      const { byThread } = yield* AgentPullRequestEnds.AgentPullRequestEnds;
+      const { threadId, key } = yield* createWatchedThread("agent-merge");
+      const baselineRead = yield* Deferred.make<void>();
+      const mergeRead = yield* Deferred.make<void>();
+      const hostAnswers = yield* Deferred.make<void>();
+      let merged = false;
+      const reactor = yield* PullRequestWatchReactor.makeFromSource.pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            NodeServices.layer,
+            NodeCrypto.layer,
+            layerWatchSource({
+              detail: () =>
+                Effect.gen(function* () {
+                  const detail = watchedPullRequestDetail({
+                    projectId: ProjectId.make(`${threadId}-project`),
+                    number: key.number,
+                    at: "2026-10-02T12:00:00.000Z",
+                  });
+                  if (!merged) return detail;
+                  yield* Deferred.succeed(mergeRead, undefined);
+                  yield* Deferred.await(hostAnswers);
+                  return { ...detail, state: "merged" as const };
+                }),
+              changes: () =>
+                Deferred.succeed(baselineRead, undefined).pipe(Effect.as(Stream.never)),
+            }),
+          ),
+        ),
+      );
+      yield* reactor.start();
+      yield* Deferred.await(baselineRead);
+      merged = true;
+      const now = yield* DateTime.now;
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("agent-merge-command"),
+            type: "turn-item.updated",
+            threadId,
+            driver,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make("agent-merge-command"),
+              threadId,
+              runId: null,
+              nodeId: null,
+              providerThreadId: null,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              status: "completed",
+              title: null,
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+              type: "command_execution",
+              input: `gh pr merge ${key.number} --squash`,
+              output: "",
+              exitCode: 0,
+            },
+          },
+        ],
+      });
+      yield* Deferred.await(mergeRead);
+      const watchOf = Effect.map(
+        orchestrator.getThreadShell(threadId),
+        (thread) => thread?.pullRequests?.[0]?.watch,
+      );
+      assert.isDefined(yield* watchOf);
+      const ends = [...(byThread.get(threadId)?.values() ?? [])];
+      assert.isTrue(ends.some((end) => AgentPullRequestEnds.endsPullRequest(end, key.number)));
+
+      yield* Deferred.succeed(hostAnswers, undefined);
+      // Waits for the read in flight.
+      yield* reactor.sweep;
+      assert.isUndefined(yield* watchOf);
+      const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+      assert.deepEqual(messages, []);
     }),
   );
 });

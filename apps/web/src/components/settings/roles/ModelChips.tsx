@@ -1,4 +1,4 @@
-import type { RoleRoutingScope, RoleRoutingView } from "@t3tools/contracts";
+import type { RoleRoutingScope, RoleRoutingView } from "@t3tools/contracts/roleRouting";
 import type { RoleAvailabilityBadge, rolesForScope } from "@t3tools/client-runtime/state/server";
 import { useGT } from "gt-react";
 import { Badge } from "~/components/ui/badge";

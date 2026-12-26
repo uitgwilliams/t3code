@@ -7,7 +7,7 @@ import {
   hasUnseenCompletion,
   resolveLeadThreadListStatus,
 } from "@t3tools/client-runtime/state/thread-status";
-import type { EnvironmentId, ThreadId } from "@t3tools/contracts";
+import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { T, useGT } from "gt-react";
 import { ChevronDownIcon, createLucideIcon, NetworkIcon } from "lucide-react";
 import { cn } from "~/lib/utils";

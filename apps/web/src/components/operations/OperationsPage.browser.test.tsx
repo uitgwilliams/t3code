@@ -1,7 +1,9 @@
 import { RegistryContext } from "@effect/atom-react";
-import { EnvironmentId, type OperationsSummary } from "@t3tools/contracts";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { OperationsSummary } from "@t3tools/contracts/operations/m1";
 import type { OperationsQueryState } from "@t3tools/client-runtime/operations-dashboard/state";
-import { Atom, AtomRegistry } from "effect/reactivity";
+import * as Atom from "effect/reactivity/Atom";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { act, render } from "../../../test/render";

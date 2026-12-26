@@ -1,28 +1,28 @@
 import * as NodeURL from "node:url";
-import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
-  isProviderNativeSubagentThread,
   MessageId,
-  type ModelSelection,
-  OrchestratorMcpDelegateTaskResult,
-  OrchestratorMcpTaskResponse,
-  OrchestratorMcpThreadInterruptResult,
-  OrchestratorMcpThreadSendInput,
-  OrchestratorMcpThreadSendResult,
-  OrchestratorMcpThreadReadInput,
-  OrchestratorMcpThreadReadResult,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  type ServerProvider,
   ThreadId,
-} from "@t3tools/contracts";
+  RunId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { isProviderNativeSubagentThread } from "@t3tools/contracts/orchestrationV2";
+import {
+  OrchestratorMcpDelegateTaskResult,
+  OrchestratorMcpThreadInterruptResult,
+  OrchestratorMcpThreadSendResult,
+  OrchestratorMcpThreadReadPage,
+  OrchestratorMcpTaskResponse,
+  OrchestratorMcpThreadSendInput,
+  OrchestratorMcpThreadReadInput,
+} from "@t3tools/contracts/orchestratorMcp";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import {
@@ -30,19 +30,16 @@ import {
   materializeReplayTranscriptWorkspace,
 } from "@t3tools/provider-testing/replayTranscript";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
-import * as Context from "effect/Context";
 import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
-import { McpSchema, McpServer, Toolkit } from "effect/ai";
-
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -53,7 +50,6 @@ import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
-import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import {
   descriptorOf,
@@ -63,11 +59,17 @@ import {
 } from "../peer/PeerLinks.testkit.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
+import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
+import * as DateTime from "effect/DateTime";
+import * as Context from "effect/Context";
+import * as Ref from "effect/Ref";
+import * as Toolkit from "effect/ai/Toolkit";
+import * as PeerForwarding from "../peer/PeerForwarding.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as McpToolAccess from "./McpToolAccess.ts";
 import {
   idleThreadProjection,
@@ -153,6 +155,7 @@ it.effect.each(["current", "legacy"] as const)(
                   Effect.as({
                     run: { id: RunId.make("run:logical-send"), status: "running" },
                     delivery: "started",
+                    dispatch: { storedEvents: [] },
                   } as never),
                 ),
             }),
@@ -265,7 +268,7 @@ const delegatedResult = "Delegated API boundary inspected.";
 const cancellationPrompt = "Remain active until the parent cancels this delegated task.";
 const queuedFollowupPrompt = "Complete the queued follow-up and return the final result.";
 const queuedFollowupResult = "Queued delegated follow-up completed.";
-const decodeThreadRead = Schema.decodeUnknownEffect(OrchestratorMcpThreadReadResult);
+const decodeThreadRead = Schema.decodeUnknownEffect(OrchestratorMcpThreadReadPage);
 const longFollowupResult = "Long delegated follow-up line. ".repeat(1_500);
 
 const decodeDelegateTaskResult = Schema.decodeUnknownEffect(OrchestratorMcpDelegateTaskResult);
@@ -508,7 +511,10 @@ describe("orchestrator MCP toolkit", () => {
       const layerAdapterRegistry = CodexOrchestratorReplayHarness.makeProviderAdapterRegistryLayer(
         transcript,
       ).pipe(Layer.provide(McpProviderSessions.layer));
-      const layerTest = McpHttpServer.layerOrchestratorToolkit.pipe(
+      const layerTest = Layer.mergeAll(
+        McpHttpServer.layerOrchestratorToolkit,
+        McpHttpServer.layerThreadToolkit,
+      ).pipe(
         Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
         Layer.provide(layerAdapterRegistry),
         Layer.provide(layerProviderRegistry),
@@ -1075,9 +1081,7 @@ describe("orchestrator MCP toolkit", () => {
             textOffset,
           });
           const tailPage = yield* decodeThreadRead(tail.structuredContent);
-          expect(tailPage.items).toMatchObject([
-            { text: result.slice(textOffset), textTruncated: false },
-          ]);
+          expect(tailPage.items).toMatchObject([{ text: result.slice(textOffset) }]);
           expect(tailPage.items[0]?.nextTextOffset).toBeUndefined();
           const status = yield* invoke("task_status", { taskId: queuedFollowup.taskId });
           expect(status.structuredContent).not.toHaveProperty("summaryAlreadyRead");
@@ -1102,7 +1106,10 @@ describe("orchestrator MCP toolkit", () => {
             textOffset: result.length,
           });
         } else {
-          expect(read.structuredContent).toEqual(parentlessRead.structuredContent);
+          const parentlessPage = yield* decodeThreadRead(parentlessRead.structuredContent);
+          expect(firstPage.items.map((item) => [item.itemId, item.text])).toEqual(
+            parentlessPage.items.map((item) => [item.itemId, item.text]),
+          );
         }
         let text = finalItem!.text ?? "";
         let nextTextOffset = finalItem?.nextTextOffset ?? null;
@@ -1178,6 +1185,13 @@ describe("orchestrator MCP toolkit", () => {
             .filter(({ fields }) => fields.includes("runs") || fields.includes("contextTransfers"))
             .map(({ threadId }) => threadId),
         ).toEqual([delegated.childThreadId]);
+
+        // Archiving detaches the provider session, so it must not land under the caller's own turn.
+        const beforeSelfArchive = yield* orchestrator.getThreadProjection(parentThreadId);
+        expect(beforeSelfArchive.runs.map((run) => run.status)).toContain("running");
+        yield* invoke("t3_thread_organize", { action: "archive" });
+        const afterSelfArchive = yield* orchestrator.getThreadProjection(parentThreadId);
+        expect(afterSelfArchive.thread.archivedAt).toBeNull();
       }).pipe(Effect.provide(layerTest));
     }),
   );

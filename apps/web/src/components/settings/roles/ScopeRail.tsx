@@ -1,4 +1,4 @@
-import type { RoleRoutingScope } from "@t3tools/contracts";
+import type { RoleRoutingScope } from "@t3tools/contracts/roleRouting";
 import { scopeLabel } from "@t3tools/client-runtime/state/server";
 import { useGT, useMessages } from "gt-react";
 import { useState } from "react";

@@ -1,5 +1,5 @@
 import { Link } from "@tanstack/react-router";
-import type { ScopedThreadRef } from "@t3tools/contracts";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { T, Var } from "gt-react";
 import { TriangleAlertIcon } from "lucide-react";
 

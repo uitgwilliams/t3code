@@ -6,19 +6,17 @@ import {
 import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { setProjectLeadUnlocked } from "@t3tools/client-runtime/state/threads";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
   ORCHESTRATION_V2_WS_METHODS,
-  ProjectId,
-  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
-  ThreadId,
-  WS_METHODS,
-  type OrchestrationProjectShell,
   type OrchestrationV2Command,
   type OrchestrationV2ShellStreamItem,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2ThreadStreamItem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts/chatAttachment";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type { OrchestrationProjectShell } from "@t3tools/contracts/orchestrationProject";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import type * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -107,23 +105,35 @@ vi.mock("../state/session", async (importOriginal) => {
 });
 
 vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (importOriginal) => {
-  const [actual, contracts, { fakeDriver }, DateTime, Effect, Layer, Queue, Stream] =
-    await Promise.all([
-      importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
-      import("@t3tools/contracts"),
-      import("../../test/fakeEnvironment"),
-      import("effect/DateTime"),
-      import("effect/Effect"),
-      import("effect/Layer"),
-      import("effect/Queue"),
-      import("effect/Stream"),
-    ]);
+  const [
+    actual,
+    baseSchemas,
+    orchestrationV2,
+    rpc,
+    { fakeDriver },
+    DateTime,
+    Effect,
+    Layer,
+    Queue,
+    Stream,
+  ] = await Promise.all([
+    importOriginal<{ readonly ConnectionDriver: Context.Key<unknown, FakeDriver> }>(),
+    import("@t3tools/contracts/baseSchemas"),
+    import("@t3tools/contracts/orchestrationV2"),
+    import("@t3tools/contracts/rpc"),
+    import("../../test/fakeEnvironment"),
+    import("effect/DateTime"),
+    import("effect/Effect"),
+    import("effect/Layer"),
+    import("effect/Queue"),
+    import("effect/Stream"),
+  ]);
   const patchShell = (shell: OrchestrationV2ThreadShell): OrchestrationV2ThreadShell => {
     const patch = threadPatches.get(shell.id);
     return patch ? { ...shell, ...patch } : shell;
   };
   const REMOTE_AT = DateTime.makeUnsafe("2026-03-17T19:12:28.000Z");
-  const remoteEnvId = contracts.EnvironmentId.make(remoteScenario.environmentId);
+  const remoteEnvId = baseSchemas.EnvironmentId.make(remoteScenario.environmentId);
   const makeRemoteShell = (
     thread: ReturnType<typeof threadWithHistory>,
   ): OrchestrationV2ThreadShell => {
@@ -134,7 +144,7 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
     const latest = thread.runs.at(-1);
     const base: OrchestrationV2ThreadShell = {
       id: thread.id,
-      projectId: thread.projectId ?? contracts.ProjectId.make("remote-pm-project"),
+      projectId: thread.projectId ?? baseSchemas.ProjectId.make("remote-pm-project"),
       title: thread.title,
       providerInstanceId: modelSelection.instanceId,
       modelSelection,
@@ -241,7 +251,7 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
                 const client = new Proxy(baseClient, {
                   get: (target, method, receiver) => {
                     const fn = Reflect.get(target, method, receiver) as (input: never) => unknown;
-                    if (method === contracts.ORCHESTRATION_V2_WS_METHODS.subscribeShell) {
+                    if (method === orchestrationV2.ORCHESTRATION_V2_WS_METHODS.subscribeShell) {
                       return () =>
                         Stream.concat(
                           Stream.fromIterable([
@@ -260,7 +270,7 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
                           Stream.never,
                         );
                     }
-                    if (method === contracts.ORCHESTRATION_V2_WS_METHODS.subscribeThread) {
+                    if (method === orchestrationV2.ORCHESTRATION_V2_WS_METHODS.subscribeThread) {
                       return (input: { readonly threadId: ThreadId }) => {
                         const thread = remoteScenario.threads.find(
                           (candidate) => candidate.id === input.threadId,
@@ -279,7 +289,7 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
                         );
                       };
                     }
-                    if (method === contracts.ORCHESTRATION_V2_WS_METHODS.getThreadFamily) {
+                    if (method === orchestrationV2.ORCHESTRATION_V2_WS_METHODS.getThreadFamily) {
                       return (input: { readonly threadId: ThreadId }) =>
                         Effect.succeed({
                           snapshotSequence: 1,
@@ -288,11 +298,11 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
                             .map(makeRemoteShell),
                         });
                     }
-                    if (method === contracts.ORCHESTRATION_V2_WS_METHODS.dispatchCommand) {
+                    if (method === orchestrationV2.ORCHESTRATION_V2_WS_METHODS.dispatchCommand) {
                       return (command: OrchestrationV2Command) => {
                         if (remoteScenario.rejectError !== null) {
                           return Effect.fail(
-                            new contracts.OrchestrationV2DispatchCommandError({
+                            new orchestrationV2.OrchestrationV2DispatchCommandError({
                               commandId: command.commandId,
                               commandType: command.type,
                               message: remoteScenario.rejectError,
@@ -303,7 +313,7 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
                         return Effect.succeed({ sequence: remoteScenario.dispatched.length });
                       };
                     }
-                    if (method === contracts.WS_METHODS.attachmentsCreateUploadUrl) {
+                    if (method === rpc.WS_METHODS.attachmentsCreateUploadUrl) {
                       return () =>
                         Effect.succeed({
                           attachmentId: "remote-upload-1",
@@ -311,14 +321,14 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
                           expiresAt: 0,
                         });
                     }
-                    if (method === contracts.WS_METHODS.assetsCreateUrl) {
+                    if (method === rpc.WS_METHODS.assetsCreateUrl) {
                       return () =>
                         Effect.succeed({
                           relativeUrl: "/remote-upload-1",
                           expiresAt: 0,
                         });
                     }
-                    if (method === contracts.WS_METHODS.subscribeServerConfig) {
+                    if (method === rpc.WS_METHODS.subscribeServerConfig) {
                       return () =>
                         Stream.concat(
                           Stream.fromIterable([
@@ -361,7 +371,7 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
           const client = new Proxy(baseClient, {
             get: (target, method, receiver) => {
               const fn = Reflect.get(target, method, receiver) as (input: never) => unknown;
-              if (method === contracts.ORCHESTRATION_V2_WS_METHODS.subscribeShell) {
+              if (method === orchestrationV2.ORCHESTRATION_V2_WS_METHODS.subscribeShell) {
                 return (input: never) => {
                   const mapItem = (
                     item: OrchestrationV2ShellStreamItem,
@@ -419,7 +429,7 @@ vi.mock("../../../../packages/client-runtime/src/connection/driver.ts", async (i
                   );
                 };
               }
-              if (method === contracts.ORCHESTRATION_V2_WS_METHODS.subscribeThread) {
+              if (method === orchestrationV2.ORCHESTRATION_V2_WS_METHODS.subscribeThread) {
                 return (input: never) =>
                   (fn(input) as Stream.Stream<OrchestrationV2ThreadStreamItem>).pipe(
                     Stream.map((item) =>

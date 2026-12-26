@@ -1,4 +1,4 @@
-import type { RoleRoutingScope } from "@t3tools/contracts";
+import type { RoleRoutingScope } from "@t3tools/contracts/roleRouting";
 import { useGT } from "gt-react";
 import { useState } from "react";
 import { Button } from "~/components/ui/button";

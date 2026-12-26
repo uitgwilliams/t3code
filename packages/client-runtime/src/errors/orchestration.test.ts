@@ -1,15 +1,11 @@
-import * as Cause from "effect/Cause";
-import { AsyncResult } from "effect/reactivity";
-import {
-  CommandId,
-  OrchestrationV2ThreadLaunchError,
-  ProjectId,
-  orchestratorMcpQuestionAnswerRefused,
-} from "@t3tools/contracts";
+import { CommandId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { OrchestrationV2ThreadLaunchError } from "@t3tools/contracts/orchestrationV2";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
-
-import { pendingRequestResponseError, wasLaunchThreadIdTaken } from "./orchestration.ts";
+import { wasLaunchThreadIdTaken, pendingRequestResponseError } from "./orchestration.ts";
+import * as Cause from "effect/Cause";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import { orchestratorMcpQuestionAnswerRefused } from "@t3tools/contracts/orchestratorMcp";
 
 const launchError = (fields: { readonly threadIdTaken?: true } = {}) =>
   new OrchestrationV2ThreadLaunchError({

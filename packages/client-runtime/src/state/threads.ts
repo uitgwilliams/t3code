@@ -1,11 +1,10 @@
 import type {
   EnvironmentId as EnvironmentIdType,
   ThreadId as ThreadIdType,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as Stream from "effect/Stream";
-import { Atom } from "effect/reactivity";
-
+import * as Atom from "effect/reactivity/Atom";
 import { parseThreadKey, threadKey } from "./entities.ts";
 import * as EnvironmentThreads from "./environmentThreads.ts";
 import { EMPTY_ENVIRONMENT_THREAD_STATE } from "./threadState.ts";
@@ -60,3 +59,4 @@ export * from "./threadShell.ts";
 export * from "./threadState.ts";
 export * from "./threadTagFilter.ts";
 export * from "./projectLead.ts";
+export * from "./idleThreadPages.ts";

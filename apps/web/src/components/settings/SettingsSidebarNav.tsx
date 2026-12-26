@@ -31,19 +31,16 @@ import {
   SearchIcon,
   ServerIcon,
   Settings2Icon,
-  ActivityIcon,
   ShieldCheckIcon,
   SmartphoneIcon,
   WrenchIcon,
   XIcon,
+  ActivityIcon,
 } from "lucide-react";
 import { resolveEventKeys } from "@t3tools/shared/keybindings";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
 import { T, useGT, useMessages, part, plural } from "gt-react";
-
-import { useEnvironments } from "../../state/environments";
-import { offersOperations } from "../operations/overview.logic";
 import { mcpFailuresByEnvironmentAtom } from "../../state/presentation";
 import { useMediaQuery } from "../../hooks/useMediaQuery";
 import { cn } from "../../lib/utils";
@@ -72,12 +69,13 @@ import {
 } from "./settingsSearch";
 import {
   useAvailableSettingsSearchItems,
-  useHasMcpGatewayEnvironment,
   useHasSecretProvidersEnvironment,
   useRolesDestination,
 } from "./useAvailableSettingsSearchItems";
 import { handleSettingsSectionKeyDown } from "./settingsSectionNavigation";
 import { workspaceAreaProps } from "../../lib/workspaceFocus";
+import { useEnvironments } from "../../state/environments";
+import { offersOperations } from "../operations/overview.logic";
 
 const SnapShotIcon = createLucideIcon("snap-shot", [
   [
@@ -169,7 +167,6 @@ export function SettingsSidebarNav({ pathname }: { pathname: string }) {
   const searchableItems = useAvailableSettingsSearchItems(roles.supported);
   const navGroups = settingsNavGroups(
     useHasSecretProvidersEnvironment(),
-    useHasMcpGatewayEnvironment(),
     roles.supported,
     useEnvironments().environments.some(offersOperations),
   );

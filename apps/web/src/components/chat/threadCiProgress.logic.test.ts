@@ -1,8 +1,5 @@
-import type {
-  PullRequestCheck,
-  PullRequestChecksState,
-  ThreadPullRequestLink,
-} from "@t3tools/contracts";
+import type { PullRequestCheck, PullRequestChecksState } from "@t3tools/contracts/pullRequest";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {

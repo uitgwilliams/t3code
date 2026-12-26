@@ -1,4 +1,4 @@
-import type { HostMonitorSample } from "@t3tools/contracts";
+import type { HostMonitorSample } from "@t3tools/contracts/monitors";
 import { useGT } from "gt-react";
 import { ArrowDownIcon, ArrowUpIcon } from "lucide-react";
 import { Fragment, useState } from "react";

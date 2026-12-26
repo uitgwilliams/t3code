@@ -1,7 +1,5 @@
 import { useRef } from "react";
-
 import { observeResize } from "~/lib/observeResize";
-
 import {
   filterVisibleThreadListThreads,
   type VisibleThreadListThread,
@@ -121,7 +119,7 @@ export function resolveSidebarRouteReveal<T extends RevealableThread>(input: {
   readonly delegatedUnderParent: ReadonlySet<string>;
   readonly findThread: (key: string) => T | undefined;
   readonly listedOwnSection?: boolean;
-}): { readonly pendingKey: string | null; readonly widensScope: boolean } {
+}): { readonly pendingKey: string | null; readonly hiddenThread: T | null } {
   const { reveal, routeKey, isSearching, scopedProjectKeys, delegatedUnderParent, findThread } =
     input;
   const pendingKey = pendingSidebarRouteReveal(reveal, routeKey, input.routeKeyInPlace);
@@ -131,7 +129,7 @@ export function resolveSidebarRouteReveal<T extends RevealableThread>(input: {
     input.listedOwnSection && thread !== undefined
       ? new Set([`${thread.environmentId}:${thread.id}`])
       : undefined;
-  const widensScope =
+  const hiddenByScope =
     thread !== undefined &&
     scopedProjectKeys !== null &&
     filterVisibleThreadListThreads([thread], {
@@ -141,5 +139,5 @@ export function resolveSidebarRouteReveal<T extends RevealableThread>(input: {
     }).length === 0 &&
     filterVisibleThreadListThreads([thread], { delegatedUnderParent, listedLeadWorkers }).length ===
       1;
-  return { pendingKey, widensScope };
+  return { pendingKey, hiddenThread: hiddenByScope ? thread : null };
 }

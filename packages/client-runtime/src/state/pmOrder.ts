@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { EnvironmentProject, EnvironmentThreadShell } from "./models.ts";
 import { planPinnedReorder, sortPinnedThreadsByOrderKey } from "./threadSort.ts";
 import { pmSortPreferencesAfterDrop, type PmSortPreferences } from "./pmSort.ts";
