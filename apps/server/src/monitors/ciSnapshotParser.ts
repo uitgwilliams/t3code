@@ -440,6 +440,32 @@ const jobBase = (o: Record<string, unknown>) => ({
   branch: branchText(o.branch, 120),
 });
 
+/**
+ * When the publisher last checked each repository that is active or has a listed job. The file's own
+ * time also moves when a repository was not checked.
+ */
+export interface CiRepoChecks {
+  readonly atMs: ReadonlyMap<string, number>;
+  /** False when one of those repositories could not be read or has no known check. */
+  readonly complete: boolean;
+}
+
+function parseRepoChecks(
+  { repo_checked_at: checkedAt, active_repos: active }: Record<string, unknown>,
+  jobs: MonitorsCiSnapshot["jobs"],
+): CiRepoChecks {
+  const checks = isRec(checkedAt) ? checkedAt : {};
+  const activeNames = Array.isArray(active) ? active.slice(0, CAP.repos).map(repo) : [];
+  const atMs = new Map<string, number>();
+  let complete = Array.isArray(active) && active.length <= CAP.repos;
+  for (const name of [...activeNames, ...(jobs?.items ?? []).map((job) => job.repo)]) {
+    const checkMs = name !== null && Object.hasOwn(checks, name) ? epochMs(checks[name]) : null;
+    if (name !== null && checkMs) atMs.set(name, checkMs);
+    else complete = false;
+  }
+  return { atMs, complete };
+}
+
 export function parseCiSnapshot(bytes: Uint8Array) {
   let raw: unknown;
   try {
@@ -456,7 +482,12 @@ export function parseCiSnapshot(bytes: Uint8Array) {
   const updatedAtMs = epochMs(raw.updated_at);
   if (updatedAtMs === null) return { kind: "parse_error" } as const;
   let droppedRows = 0;
+  let droppedJobRows = 0;
   const drop = () => void (droppedRows += 1);
+  const dropJob = () => {
+    droppedJobRows += 1;
+    drop();
+  };
   let apiRequestsTotal: number | null = null;
   if (isRec(raw.api_requests)) {
     const entries = Object.values(raw.api_requests);
@@ -531,12 +562,13 @@ export function parseCiSnapshot(bytes: Uint8Array) {
             pool: ident(item.pool, 40),
             runner: freeText(item.runner, 120),
             status,
-            sinceMs: epochMs(item.since),
+            // The publisher writes 0 for a job without a date.
+            sinceMs: epochMs(item.since) || null,
             estimateSec: durSec(item.estimate),
             bairHost: ident(item.bair_host, 80),
           };
     },
-    drop,
+    dropJob,
   );
   const recent = keepRows(
     raw.recent,
@@ -571,5 +603,7 @@ export function parseCiSnapshot(bytes: Uint8Array) {
       recent,
       droppedRows,
     } satisfies MonitorsCiSnapshot,
+    repoChecks: parseRepoChecks(raw, jobs),
+    droppedJobRows,
   } as const;
 }
