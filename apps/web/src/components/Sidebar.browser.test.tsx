@@ -45,6 +45,7 @@ import {
   useProjects,
   useQuietThreadShells,
   useServerConfigEnvironmentIds,
+  useProjectOrganizationEnvironmentIds,
   useServerConfigs,
 } from "../state/entities";
 import { projectFaviconUrlAtom } from "../state/assets";
@@ -1722,10 +1723,8 @@ it.each(["folder", "settled"] as const)(
       </SidebarProvider>,
     );
     if (settled) {
-      const shelf = screen.container.querySelector<HTMLElement>(
-        '[data-sidebar-row="shelf:settled"]',
-      )!;
-      if (shelf.getAttribute("aria-expanded") === "false") await userEvent.click(shelf);
+      // The settled lead shows with the leads, so the empty shelf has nothing to open.
+      expect(screen.container.querySelector('[data-sidebar-row="shelf:settled"]')).toBeNull();
       await expect.element(screen.getByText(olderLead.title, { exact: true })).toBeInTheDocument();
       for (const id of [lead.id, olderLead.id]) {
         const toggle = screen.container.querySelector<HTMLButtonElement>(
@@ -4071,6 +4070,8 @@ describe("PM sidebar hub", () => {
       ]),
     );
     stack.defer(() => vi.mocked(useServerConfigs).mockRestore());
+    vi.mocked(useProjectOrganizationEnvironmentIds).mockReturnValue(new Set([serverEnv, macEnv]));
+    stack.defer(() => vi.mocked(useProjectOrganizationEnvironmentIds).mockRestore());
     vi.mocked(useProjects).mockReturnValue([serverGeneral, archivedMacGeneral]);
     vi.mocked(useQuietThreadShells).mockReturnValue([]);
 
@@ -6823,9 +6824,16 @@ describe("sidebar folder and General host nesting", () => {
       new Map([
         [
           serverEnv,
-          { environment: { platform: { machine: "server" } } } as EnvironmentServerConfig,
+          {
+            environment: { platform: { machine: "server" }, capabilities: {} },
+          } as EnvironmentServerConfig,
         ],
-        [macEnv, { environment: { platform: { machine: "laptop" } } } as EnvironmentServerConfig],
+        [
+          macEnv,
+          {
+            environment: { platform: { machine: "laptop" }, capabilities: {} },
+          } as EnvironmentServerConfig,
+        ],
       ]),
     );
 

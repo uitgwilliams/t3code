@@ -124,7 +124,6 @@ export const make = (input: {
         threadId: providerThread.appThreadId ?? session.threadId,
         providerThreadId: providerThread.id,
       });
-      let freshThreads = 0;
       const newProviderThread = (
         threadId: ThreadId,
         at: DateTime.Utc,
@@ -209,16 +208,7 @@ export const make = (input: {
           if (input.config.scriptEnsureThread) {
             yield* calls.suspend("ensureThread", { ...base, threadId });
           }
-          const thread = newProviderThread(threadId, now, null, forceNewNativeThread === true);
-          return forceNewNativeThread === true && thread.nativeThreadRef !== null
-            ? {
-                ...thread,
-                nativeThreadRef: {
-                  ...thread.nativeThreadRef,
-                  nativeId: `${thread.nativeThreadRef.nativeId}:fresh-${++freshThreads}`,
-                },
-              }
-            : thread;
+          return newProviderThread(threadId, now, null, forceNewNativeThread === true);
         }),
         resumeThread: Effect.fn("Story.StubAdapter.resumeThread")(function* ({ providerThread }) {
           if (input.config.scriptResumeThread) {

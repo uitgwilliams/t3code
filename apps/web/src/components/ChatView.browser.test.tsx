@@ -61,7 +61,7 @@ import {
 import { useRightPanelStore } from "~/rightPanelStore";
 import {
   addPreparingComposerImages,
-  removePreparingComposerImages,
+  finishSubmittedImage,
 } from "~/components/chat/preparingComposerImages";
 import { buildAskAboutPullRequestHandoff } from "~/components/pullRequest/pullRequestDetail.logic";
 import { writeHandoffToComposer } from "~/components/pullRequest/usePullRequestActions";
@@ -772,19 +772,21 @@ it("a send leaves a queued message alone that was opened for an edit before it e
     acceptCommands: true,
     holdCommand: (command) => command.type === "message.dispatch",
   });
+  using _uploads = acceptAttachmentUploads();
   await using _app = await openApp(`/${ENVIRONMENT_ID}/${thread.id}`);
   const editor = page.getByTestId("composer-editor");
   await userEvent.click(editor);
   await userEvent.keyboard("Failed prompt");
-  // The send waits for this image, so it clears its draft after the edit opened.
-  const image = { id: "image", name: "shot.png", file: new File([PNG], "shot.png"), hidden: false };
+  // The send carries this image along, so its dispatch waits until the edit is open.
+  const file = new File([PNG], "shot.png", { type: "image/png" });
+  const image = { id: "image", name: file.name, file, hidden: false };
   const draftKey = scopedThreadKey(scopeThreadRef(ENVIRONMENT_ID, thread.id));
   addPreparingComposerImages(draftKey, [image]);
   await userEvent.keyboard("{Enter}");
   await userEvent.click(page.getByLabelText("Edit queued message"));
   // The placeholder of a queued run whose message is not loaded.
   await expect.element(editor).toHaveTextContent("Queued message");
-  removePreparingComposerImages(draftKey, new Set([image.id]));
+  finishSubmittedImage(image, { file });
   await vi.waitFor(() =>
     expect(dispatchedCommands().map((command) => command.type)).toContain("message.dispatch"),
   );
