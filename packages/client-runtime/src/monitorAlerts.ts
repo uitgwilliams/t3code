@@ -1,18 +1,53 @@
 import type { MonitorAlertRule, MonitorAlertsState } from "@t3tools/contracts/monitors";
 import type { HostPressureKind } from "@t3tools/contracts/resourceTelemetry";
+import type { MonitorAlertSettings } from "@t3tools/contracts/settings";
 
 export type MonitorAlertItem = MonitorAlertsState["active"][number];
 export type MonitorAlertCantTellItem = MonitorAlertsState["cantTell"][number];
 export type MonitorAlertTone = "warn" | "off";
 
-const RULE_ORDER: ReadonlyArray<MonitorAlertRule> = [
-  "jobWaiting",
-  "machineUnreachable",
-  "diskSpace",
-  "temperature",
-  "memoryPressure",
-  "cpuPressure",
+export interface MonitorAlertNumericLimit {
+  readonly field: string;
+  readonly min: number;
+  readonly max: number;
+  readonly integer: boolean;
+  readonly defaultValue: number;
+}
+export interface MonitorAlertRuleSpec {
+  readonly rule: MonitorAlertRule;
+  readonly limits: ReadonlyArray<MonitorAlertNumericLimit>;
+}
+
+const num = (
+  field: string,
+  min: number,
+  max: number,
+  integer: boolean,
+  defaultValue: number,
+): MonitorAlertNumericLimit => ({ field, min, max, integer, defaultValue });
+
+/** Ordered rule definitions matching server bounds; adding a future rule is one entry here. */
+export const MONITOR_ALERT_RULE_SPECS: ReadonlyArray<MonitorAlertRuleSpec> = [
+  { rule: "jobWaiting", limits: [num("minutes", 1, 1440, true, 15)] },
+  { rule: "machineUnreachable", limits: [num("minutes", 2, 1440, true, 5)] },
+  { rule: "diskSpace", limits: [num("freePercent", 1, 99, false, 10)] },
+  {
+    rule: "temperature",
+    limits: [num("celsius", 30, 120, false, 90), num("minutes", 0, 10, true, 2)],
+  },
+  { rule: "memoryPressure", limits: [num("percent", 1, 99, false, 20)] },
+  { rule: "cpuPressure", limits: [num("percent", 1, 99, false, 40)] },
 ];
+const RULE_ORDER = MONITOR_ALERT_RULE_SPECS.map((spec) => spec.rule);
+
+export const supportedMonitorAlertRuleSpecs = (
+  settings: Partial<Record<MonitorAlertRule, unknown>> | null | undefined,
+): ReadonlyArray<MonitorAlertRuleSpec> =>
+  settings == null
+    ? []
+    : MONITOR_ALERT_RULE_SPECS.filter(
+        ({ rule }) => Object.hasOwn(settings, rule) && settings[rule] !== undefined,
+      );
 // `disk` is null: `HostPressure.disk` checks T3's data/worktrees volumes without naming a mount,
 // so it cannot be matched to a per-mount `diskSpace` alert `target`.
 const PRESSURE_TO_RULE: Readonly<Record<HostPressureKind, MonitorAlertRule | null>> = {
@@ -94,3 +129,28 @@ export function filterHostPressureKindsForMonitorAlerts(
   if (covered.size === 0) return kinds;
   return kinds.filter((k) => PRESSURE_TO_RULE[k] === null || !covered.has(PRESSURE_TO_RULE[k]!));
 }
+
+export const monitorAlertManagedPath = (rule: MonitorAlertRule) => `monitorAlerts.${rule}`;
+
+export const isValidMonitorAlertLimit = (
+  value: number | null,
+  limit: Pick<MonitorAlertNumericLimit, "min" | "max" | "integer">,
+): value is number =>
+  value !== null &&
+  Number.isFinite(value) &&
+  (!limit.integer || Number.isInteger(value)) &&
+  value >= limit.min &&
+  value <= limit.max;
+
+export const monitorAlertSettingsDifferFromDefault = (
+  current: MonitorAlertSettings,
+  defaults: MonitorAlertSettings,
+): boolean =>
+  supportedMonitorAlertRuleSpecs(current).some((spec) => {
+    const actual = current[spec.rule] as Record<string, unknown>;
+    const expected = defaults[spec.rule] as Record<string, unknown>;
+    return (
+      actual.enabled !== expected.enabled ||
+      spec.limits.some((limit) => actual[limit.field] !== expected[limit.field])
+    );
+  });

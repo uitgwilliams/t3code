@@ -1,15 +1,17 @@
 import { partitionMonitorAlerts } from "@t3tools/client-runtime/state/server";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { MonitorAlertsState } from "@t3tools/contracts/monitors";
+import { DEFAULT_SERVER_SETTINGS, type ServerSettingsPatch } from "@t3tools/contracts/settings";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useGT, useMessages } from "gt-react";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { page } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../test/render";
 import { toastManager } from "../ui/toast";
+import { MonitorAlertSettingsView } from "./MonitorAlertSettings";
 import {
   MonitorAlertsPopoverView,
   MonitorOverviewAlertBanner,
@@ -72,6 +74,7 @@ describe("MonitorAlertsPopoverView", () => {
           open={open}
           onOpenChange={setOpen}
           onViewTab={(tab) => actions.push(`tab:${tab}`)}
+          onOpenSettings={() => actions.push("settings")}
           canSnooze={canSnooze}
           busyId={null}
           nowMs={NOW}
@@ -127,6 +130,9 @@ describe("MonitorAlertsPopoverView", () => {
     await screen.rerender(<Harness canSnooze={false} />);
     await expect.element(page.getByRole("button", { name: "Snooze 1 h" })).not.toBeInTheDocument();
     await expect.element(page.getByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+
+    await page.getByRole("button", { name: "Alert settings" }).click();
+    expect(actions.at(-1)).toBe("settings");
   });
 
   it("shows 'Everything watched is within its limits.' only when all lists are empty", async () => {
@@ -239,5 +245,99 @@ describe("MonitorAlertsPopoverView", () => {
     await expect.element(screen.getByText("Low disk (7% free)")).toBeVisible();
     await screen.getByRole("button", { name: "1 more" }).click();
     expect(opened).toEqual(["popover"]);
+  });
+});
+
+describe("MonitorAlertSettingsView", () => {
+  it("renders only rules sent by the server, saves toggles and limits, and resets defaults", async () => {
+    const patches: Array<ServerSettingsPatch> = [];
+    const initial = {
+      ...DEFAULT_SERVER_SETTINGS.monitorAlerts,
+      cpuPressure: { enabled: true, percent: 55 },
+    };
+    await using screen = await render(
+      <MonitorAlertSettingsView
+        alertsSettings={initial}
+        connected={true}
+        canWrite={true}
+        policy={undefined}
+        onPatch={(patch) => patches.push(patch)}
+        onBack={() => {}}
+      />,
+    );
+
+    // All six server rules render.
+    for (const heading of [
+      "A job waits too long",
+      "A machine is not reachable",
+      "Low disk",
+      "High temperature",
+      "Memory pressure",
+      "CPU pressure",
+    ]) {
+      await expect.element(screen.getByRole("heading", { name: heading })).toBeVisible();
+    }
+
+    await screen.getByRole("switch", { name: "CPU pressure" }).click();
+    expect(patches.at(-1)).toEqual({ monitorAlerts: { cpuPressure: { enabled: false } } });
+
+    const jobInput = screen.getByRole("textbox", { name: "A job waits too long, limit in min" });
+    await jobInput.click();
+    await userEvent.keyboard("{Control>}a{/Control}20{Enter}");
+    expect(patches.at(-1)).toEqual({ monitorAlerts: { jobWaiting: { minutes: 20 } } });
+
+    await screen.getByRole("button", { name: "Reset" }).click();
+    expect(patches.at(-1)).toEqual({ monitorAlerts: DEFAULT_SERVER_SETTINGS.monitorAlerts });
+
+    // A rule omitted by the server renders no row.
+    await screen.rerender(
+      <MonitorAlertSettingsView
+        alertsSettings={{ jobWaiting: initial.jobWaiting }}
+        connected={true}
+        canWrite={true}
+        policy={undefined}
+        onPatch={(patch) => patches.push(patch)}
+        onBack={() => {}}
+      />,
+    );
+    await expect
+      .element(screen.getByRole("heading", { name: "A job waits too long" }))
+      .toBeVisible();
+    await expect.element(screen.getByRole("heading", { name: "Low disk" })).not.toBeInTheDocument();
+  });
+
+  it("disables rows with a reason when managed by policy or lacking write permission", async () => {
+    await using screen = await render(
+      <MonitorAlertSettingsView
+        alertsSettings={DEFAULT_SERVER_SETTINGS.monitorAlerts}
+        connected={true}
+        canWrite={true}
+        policy={{ organization: "Acme Corp", lockedSettings: ["monitorAlerts.diskSpace"] }}
+        onPatch={() => {}}
+        onBack={() => {}}
+      />,
+    );
+    await expect.element(screen.getByText("Managed by Acme Corp.")).toBeVisible();
+    await expect
+      .element(screen.getByRole("group", { name: "Low disk" }))
+      .toHaveAttribute("aria-disabled", "true");
+
+    await screen.rerender(
+      <MonitorAlertSettingsView
+        alertsSettings={DEFAULT_SERVER_SETTINGS.monitorAlerts}
+        connected={true}
+        canWrite={false}
+        policy={undefined}
+        onPatch={() => {}}
+        onBack={() => {}}
+      />,
+    );
+    await expect
+      .element(
+        screen
+          .getByText("This connection lacks permission to change settings on this server.")
+          .first(),
+      )
+      .toBeVisible();
   });
 });

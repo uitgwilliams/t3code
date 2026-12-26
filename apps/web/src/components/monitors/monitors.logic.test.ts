@@ -33,6 +33,7 @@ describe("monitors shell", () => {
     expect(resolveMonitorTab("host:unknown", machines)).toBe("overview");
     expect(resolveMonitorTab("ci", machines)).toBe("ci");
     expect(resolveMonitorTab("ci", [])).toBe("ci");
+    expect(resolveMonitorTab("alert-settings", [])).toBe("alert-settings");
   });
 
   it.each(["starting", "live", "stale", "unavailable"] as const)(

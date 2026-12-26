@@ -18,7 +18,7 @@ import type { TimestampFormat } from "@t3tools/contracts/settings";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { msg, T, useGT, useMessages } from "gt-react";
-import { BellIcon } from "lucide-react";
+import { BellIcon, SettingsIcon } from "lucide-react";
 import { useState } from "react";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useClientSettings } from "../../hooks/useSettings";
@@ -216,6 +216,7 @@ type PopoverProps = {
   readonly nowMs: number;
   readonly onSnooze: (id: string) => void;
   readonly onUnsnooze: (id: string) => void;
+  readonly onOpenSettings?: () => void;
 };
 
 export function MonitorAlertsPopoverView(p: PopoverProps) {
@@ -347,6 +348,21 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
               </ul>
             </section>
           )}
+          {p.onOpenSettings && (
+            <div className="-mx-2 flex flex-col border-t border-border/60 pt-1.5">
+              <Button
+                variant="ghost"
+                size="compact"
+                onClick={() => {
+                  p.onOpenChange(false);
+                  p.onOpenSettings?.();
+                }}
+              >
+                <SettingsIcon />
+                <T>Alert settings</T>
+              </Button>
+            </div>
+          )}
         </div>
       </PopoverPopup>
     </Popover>
@@ -356,7 +372,10 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
 export function MonitorAlertsPopover({
   environmentId,
   ...props
-}: Pick<PopoverProps, "alerts" | "machines" | "open" | "onOpenChange" | "onViewTab"> & {
+}: Pick<
+  PopoverProps,
+  "alerts" | "machines" | "open" | "onOpenChange" | "onViewTab" | "onOpenSettings"
+> & {
   readonly environmentId: EnvironmentId;
 }) {
   const gt = useGT();

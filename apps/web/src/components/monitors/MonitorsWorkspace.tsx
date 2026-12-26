@@ -27,6 +27,7 @@ import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 import { useMonitorUptime } from "./machineDetail.logic";
+import { MonitorAlertSettings } from "./MonitorAlertSettings";
 import {
   MonitorAlertsPopover,
   MonitorOverviewAlertBanner,
@@ -157,17 +158,21 @@ interface Props {
 }
 
 function MonitorReadings({
+  environmentId,
   connected,
   tab,
   onTab,
   feed,
   alerts,
   onOpenAlerts,
+  onBackFromSettings,
 }: Pick<Props, "tab" | "onTab"> & {
+  environmentId: EnvironmentId;
   connected: boolean;
   feed: AsyncResult.AsyncResult<MonitorsFeedState, unknown>;
   alerts: MonitorAlertsView;
   onOpenAlerts: () => void;
+  onBackFromSettings: () => void;
 }) {
   const gt = useGT();
   const ciTabRef = useRef<HTMLButtonElement>(null);
@@ -199,7 +204,13 @@ function MonitorReadings({
       </nav>
       <div className="@container min-h-0 flex-1 overflow-auto">
         <div className="p-3">
-          {selected === "ci" ? (
+          {selected === "alert-settings" ? (
+            <MonitorAlertSettings
+              environmentId={environmentId}
+              connected={connected}
+              onBack={onBackFromSettings}
+            />
+          ) : selected === "ci" ? (
             <MonitorCiTab
               ci={snapshot?.ci ?? null}
               connected={connected}
@@ -274,12 +285,17 @@ export function MonitorsWorkspace({
   const gt = useGT();
   const alerts = useMonitorAlertsForEnvironment(environmentId, connected);
   const [alertsOpen, setAlertsOpen] = useState(false);
+  const [returnTab, setReturnTab] = useState("overview");
   const feed = useAtomValue(
     environmentId === null
       ? EMPTY_FEED_ATOM
       : serverEnvironment.monitorsFeed({ environmentId, input: {} }),
   );
   const machines = AsyncResult.getOrElse(feed, () => null)?.machines ?? EMPTY_MACHINES;
+  const openSettings = () => {
+    if (tab !== "alert-settings") setReturnTab(tab);
+    onTab("alert-settings");
+  };
   const action = (label: string, icon: ReactNode, onClick: () => void) => (
     <Button variant="ghost" size="icon-sm" aria-label={label} title={label} onClick={onClick}>
       {icon}
@@ -309,6 +325,7 @@ export function MonitorsWorkspace({
             open={alertsOpen}
             onOpenChange={setAlertsOpen}
             onViewTab={onTab}
+            onOpenSettings={openSettings}
           />
         ) : null}
         {onPopOut && action(gt`Pop out Monitors`, <PictureInPicture2Icon />, onPopOut)}
@@ -323,12 +340,14 @@ export function MonitorsWorkspace({
       </header>
       {environmentId ? (
         <MonitorReadings
+          environmentId={environmentId}
           connected={connected}
           tab={tab}
           onTab={onTab}
           feed={feed}
           alerts={alerts}
           onOpenAlerts={() => setAlertsOpen(true)}
+          onBackFromSettings={() => onTab(returnTab)}
         />
       ) : (
         <p className="p-4 text-sm text-muted-foreground">
