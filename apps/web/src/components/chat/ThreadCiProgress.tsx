@@ -46,7 +46,7 @@ import {
   partitionThreadCiHistory,
   selectHeaderFailedCiEntries,
   selectThreadCiLead,
-  threadCiChecksRefreshIntervalMs,
+  threadCiChecksRefreshSchedule,
   type CiProgressClockAnchor,
   type CiProgressHighWater,
   type ThreadCiState,
@@ -192,8 +192,13 @@ function ThreadCiChecksRefresh({
     {
       key,
       enabled: shouldPollPullRequestChecks({ checks, ...timing }),
-      coalesceInterval: true,
-      intervalMs: threadCiChecksRefreshIntervalMs({ checks, timing, state, headline }),
+      ...threadCiChecksRefreshSchedule({
+        checks,
+        timing,
+        state,
+        headline,
+        reportedStates: [link.snapshot?.checksState, summary?.checksState],
+      }),
     },
   );
   useLiveRefresh(

@@ -1,4 +1,8 @@
-import type { PullRequestCheck, ThreadPullRequestLink } from "@t3tools/contracts";
+import type {
+  PullRequestCheck,
+  PullRequestChecksState,
+  ThreadPullRequestLink,
+} from "@t3tools/contracts";
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import {
@@ -16,7 +20,7 @@ import {
   partitionThreadCiHistory,
   selectHeaderFailedCiEntries,
   selectThreadCiLead,
-  threadCiChecksRefreshIntervalMs,
+  threadCiChecksRefreshSchedule,
 } from "./threadCiProgress.logic";
 
 const now = Date.parse("2026-11-27T19:00:00Z");
@@ -998,22 +1002,29 @@ describe("estimateThreadCiProgress", () => {
   });
 });
 
-describe("threadCiChecksRefreshIntervalMs", () => {
+describe("threadCiChecksRefreshSchedule", () => {
   const passed: PullRequestCheck = { ...running, status: "success" };
   const failed: PullRequestCheck = { ...running, status: "failure" };
   const timing = { loaded: true, observedAt: now, headUpdatedAt: now - 60 * 60_000 };
-  const interval = (
+  const schedule = (
     checks: ReadonlyArray<PullRequestCheck>,
-    options: { headline?: boolean; isDraft?: boolean; state?: "running" | "queued" } = {},
+    options: {
+      headline?: boolean;
+      isDraft?: boolean;
+      state?: "running" | "queued";
+      reportedStates?: ReadonlyArray<PullRequestChecksState | null | undefined>;
+    } = {},
   ) => {
     const checkTiming = { ...timing, isDraft: options.isDraft ?? false };
-    return threadCiChecksRefreshIntervalMs({
+    return threadCiChecksRefreshSchedule({
       checks,
       timing: checkTiming,
       state: options.state ?? estimateThreadCiProgress(checks, now, checkTiming).state,
       headline: options.headline ?? false,
+      ...(options.reportedStates ? { reportedStates: options.reportedStates } : {}),
     });
   };
+  const interval = (...args: Parameters<typeof schedule>) => schedule(...args).intervalMs;
 
   it("slows settled pull requests outside the headline until they are pending again", () => {
     expect(interval([passed])).toBe(300_000);
@@ -1027,20 +1038,39 @@ describe("threadCiChecksRefreshIntervalMs", () => {
     expect(interval([passed], { state: "running" })).toBe(60_000);
   });
 
+  it("coalesces every rate except the slow one, so a tick there is never skipped", () => {
+    expect(schedule([passed])).toEqual({ intervalMs: 300_000, coalesceInterval: false });
+    expect(schedule([passed], { headline: true })).toEqual({
+      intervalMs: 60_000,
+      coalesceInterval: true,
+    });
+    expect(schedule([running])).toEqual({ intervalMs: 45_000, coalesceInterval: true });
+  });
+
+  it("keeps today's rate while a snapshot or summary reports pending checks", () => {
+    const today = { intervalMs: 60_000, coalesceInterval: true };
+    expect(schedule([passed], { reportedStates: ["pending", undefined] })).toEqual(today);
+    expect(schedule([failed], { reportedStates: ["passing", "pending"] })).toEqual(today);
+    for (const reported of ["passing", "failing", null, undefined] as const) {
+      expect(interval([passed], { reportedStates: [reported, reported] })).toBe(300_000);
+    }
+  });
+
   it("keeps the cadence for empty and draft heads", () => {
     expect(interval([])).toBe(120_000);
     expect(interval([passed], { isDraft: true })).toBe(60_000);
     expect(
-      threadCiChecksRefreshIntervalMs({
+      threadCiChecksRefreshSchedule({
         checks: [],
         timing: { ...timing, headUpdatedAt: now - 1_000 },
         state: "waiting",
         headline: false,
-      }),
+      }).intervalMs,
     ).toBe(45_000);
   });
 
-  it("reads 20 pull requests with one pending far less often", () => {
+  // Arithmetic on the chosen intervals, not observed timer calls.
+  it("chooses intervals that add up to fewer reads for 20 pull requests with one pending", () => {
     const intervals = [interval([running], { headline: true })].concat(
       Array.from({ length: 19 }, () => interval([passed])),
     );
