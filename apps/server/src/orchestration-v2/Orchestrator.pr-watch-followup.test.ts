@@ -3,15 +3,33 @@ import {
   CommandId,
   EventId,
   MessageId,
+  ProviderDriverKind,
   type OrchestrationV2InternalCommand,
   type OrchestrationV2ServerCommand,
-  type ThreadId,
+  ProjectId,
+  ProviderInstanceId,
+  RunId,
+  ThreadId,
 } from "@t3tools/contracts";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
 import { AgentUnwatchRun, agentUnwatchItemPrefix } from "./delegatedTaskWatch.ts";
-import type { ProjectionStoreV2Shape } from "./ProjectionStore.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
+import { continueRestartedRun } from "./RestartContinuation.ts";
+import * as ThreadManagementService from "./ThreadManagementService.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as Calls from "../../testkit/story/Calls.ts";
+import * as Quiescence from "@t3tools/shared/Quiescence";
+import * as StubAdapter from "../../testkit/story/StubAdapter.ts";
 import { Provider, type Steps, Story, Thread } from "../../testkit/story/Story.ts";
 import {
   type CommandBuilder,
@@ -589,7 +607,7 @@ it.effect("Stop while the restart continuation is starting suppresses the follow
 it.effect.each(["Stop", "explicit", "unwatch"] as const)(
   "%s with a queued restart continuation",
   (kind) => {
-    let projections: ProjectionStoreV2Shape;
+    let projections: ProjectionStore.ProjectionStoreV2Shape;
     const queued = Story.make({
       name: "queued-restart",
       continueThreadsAfterServerUpdate: true,
@@ -742,5 +760,282 @@ it.effect("still steers a goal notice on an active goal without passive steering
     Story.succeed(Provider.steerTurn),
     Story.emit(Provider.turnCompleted(t)),
     Story.runs(t, ["completed"]),
+  );
+});
+
+it.effect("does not report a requeued unread PR wake as a new result", () =>
+  story(
+    ...firstHead(),
+    Story.when(
+      Thread.queue(child, "Check related notes", {
+        createdBy: "agent",
+        creationSource: "server",
+        notification: {
+          source: { kind: "monitor" },
+          outcome: "updated",
+          summary: "Check related notes",
+        },
+      }),
+    ),
+    Story.turnStarts(child, "Check related notes"),
+    Story.when(read(child, "second head", false)),
+    Story.call(Provider.steerTurn, { threadId: child, text: "second head passed" }),
+    Story.succeed(Provider.steerTurn),
+    Story.emit(Provider.turnCompleted(child)),
+    Story.turnStarts(child, "second head passed"),
+    Story.emit(Provider.assistantMessage(child, "Checks noted")),
+    Story.emit(Provider.turnCompleted(child)),
+    Story.reconcile(),
+    Story.runs(parent, ["completed", "completed"]),
+    Story.projection(parent, ({ subagents }) => assert.lengthOf(subagents, 1)),
+  ),
+);
+
+// Archiving ends the watch, which makes its check results stale; its final notice stays current.
+it.effect("retries an unread final watch notice once after its thread is unarchived", () => {
+  const t = Thread.ref("archived-pr-wake");
+  const { capture, notice } = endedNotice(t);
+  return story(
+    Story.runningTurn(t, "first"),
+    Story.when(watch(t, true)),
+    capture,
+    Story.when(notice),
+    Story.call(Provider.steerTurn, { threadId: t, text: "Pull request merged" }),
+    Story.succeed(Provider.steerTurn),
+    Story.when(Thread.archive(t)),
+    ...Story.turnInterrupts(t),
+    Story.call(Provider.unloadThread, { threadId: t }),
+    Story.succeed(Provider.unloadThread),
+    Story.reconcile(),
+    Story.when(Thread.unarchive(t)),
+    Story.turnStarts(t, "Pull request merged"),
+    Story.emit(Provider.turnCompleted(t)),
+    Story.reconcile(),
+    Story.runs(t, ["interrupted", "completed"]),
+  );
+});
+
+// Coverage only: each skip leaves the source run without a continuation. The hand-off to
+// `recoverDelegatedTask` after a skip is covered by the story for a changed provider.
+it.effect.each([
+  [
+    "instance-disabled",
+    { providerInstances: { codex: { driver: ProviderDriverKind.make("codex"), enabled: false } } },
+    undefined,
+  ],
+  ["above-ceiling", {}, "approval-required"],
+  ["source-ineligible", {}, undefined],
+] as const)("skips the restart continuation: %s", ([reason, disabled, maxRuntimeMode]) => {
+  const threadId = ThreadId.make("thread:continuation-skip");
+  const instanceId = ProviderInstanceId.make("codex");
+  const serverSettings = { continueThreadsAfterServerUpdate: true, ...disabled };
+  const layerDatabase = SqlitePersistence.layerMemory;
+  const layer = ThreadManagementService.layer.pipe(
+    Layer.provideMerge(
+      Layer.mergeAll(
+        layerDatabase,
+        ProjectionStore.layer.pipe(
+          Layer.provide(NodeCrypto.layerDigest),
+          Layer.provide(layerDatabase),
+        ),
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "continuation-skip" },
+          ProviderAdapterRegistry.layerFromAdapters([
+            StubAdapter.make({
+              key: instanceId,
+              config: {},
+              calls: Calls.make(Quiescence.makeController().tracker),
+              turns: new Map(),
+            }),
+          ]),
+          {
+            databaseLayer: layerDatabase,
+            runEffectWorker: false,
+            serverSettings,
+            ...(maxRuntimeMode === undefined
+              ? {}
+              : {
+                  managedPolicy: {
+                    schemaVersion: 1 as const,
+                    organization: "Example",
+                    limits: { maxRuntimeMode },
+                  },
+                }),
+          },
+        ),
+      ),
+    ),
+    Layer.provideMerge(ServerSettings.layerTest(serverSettings)),
+    Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+  );
+  const skipped: Array<unknown> = [];
+  return Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("command:create"),
+      threadId,
+      projectId: ProjectId.make("project:continuation-skip"),
+      title: "Continuation skip",
+      modelSelection: { instanceId, model: "test-model" },
+      runtimeMode: "approval-required",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "web",
+    });
+    yield* orchestrator.dispatch({
+      type: "message.dispatch",
+      commandId: CommandId.make("command:first"),
+      threadId,
+      messageId: MessageId.make("message:first"),
+      text: "first",
+      attachments: [],
+      dispatchMode: { type: "start_immediately" },
+      createdBy: "user",
+      creationSource: "web",
+    });
+    const { thread, runs } = yield* threads.getThreadRecords(threadId, ["runs"]);
+    const source = runs[0]!;
+    const now = yield* DateTime.now;
+    yield* projections.apply({
+      id: EventId.make("event:source-ended"),
+      type: "run.updated",
+      threadId,
+      runId: source.id,
+      providerInstanceId: source.providerInstanceId,
+      occurredAt: now,
+      payload: {
+        ...source,
+        status: reason === "source-ineligible" ? "completed" : "cancelled",
+        startedAt: now,
+        completedAt: now,
+      },
+    });
+    // The ceiling arrived after the thread was given a broader mode.
+    if (reason === "above-ceiling") {
+      yield* projections.apply({
+        id: EventId.make("event:broader-mode"),
+        type: "thread.runtime-mode-updated",
+        threadId,
+        occurredAt: now,
+        payload: { ...thread, runtimeMode: "full-access" },
+      });
+    }
+    yield* continueRestartedRun({ threadId, sourceRunId: source.id }).pipe(
+      Effect.provide(
+        Logger.layer([
+          Logger.make(({ message }) => {
+            const [event, detail] = message as ReadonlyArray<unknown>;
+            if (event === "orchestration-v2.restart-continuation.skipped") {
+              skipped.push((detail as { readonly reason: string }).reason);
+            }
+          }),
+        ]),
+      ),
+    );
+    assert.deepEqual(skipped, [reason]);
+    assert.lengthOf((yield* threads.getThreadRecords(threadId, ["runs"])).runs, 1);
+  }).pipe(Effect.provide(layer));
+});
+
+const endedNotice = (threadId: ThreadId) => {
+  let startedAt: string | undefined;
+  let agentRunId: RunId | undefined;
+  const capture: ReturnType<typeof Story.projection> = Story.projection(
+    threadId,
+    ({ thread, runs }) => {
+      startedAt = threadPullRequestsOf(thread)[0]?.watch?.startedAt;
+      agentRunId = runs.at(-1)?.id;
+    },
+  );
+  const notice: CommandBuilder = {
+    _tag: "CommandBuilder",
+    threadId,
+    label: "final watch-ended notice",
+    build: ((ctx: CommandContext, id: ThreadId) =>
+      Effect.sync(
+        () =>
+          ({
+            type: "thread.pull-request-watch.sync",
+            commandId: ctx.nextCommandId("ended"),
+            threadId: id,
+            ...pr,
+            startedAt: startedAt!,
+            watch: null,
+            wake: {
+              messageId: MessageId.make("message:pr-watch:ended"),
+              text: "Pull request merged",
+              notification: {
+                source: { kind: "monitor" },
+                summary: "Merged",
+                outcome: "completed",
+              },
+            },
+          }) as const satisfies OrchestrationV2InternalCommand,
+      )) as unknown as Extract<CommandBuilder, { readonly peerId?: undefined }>["build"],
+  };
+  // What `settle` from the thread's own agent sends once its turn ends.
+  const agentSettle: CommandBuilder = {
+    _tag: "CommandBuilder",
+    threadId,
+    label: "the agent's own settle",
+    build: ((ctx: CommandContext, id: ThreadId) =>
+      Effect.sync(
+        () =>
+          ({
+            type: "thread.settle",
+            commandId: ctx.nextCommandId("agent-settle"),
+            threadId: id,
+            expectedLatestRunId: agentRunId!,
+          }) as const,
+      )) as unknown as Extract<CommandBuilder, { readonly peerId?: undefined }>["build"],
+  };
+  return { capture, notice, agentSettle };
+};
+
+// Coverage only.
+it.effect("delivers a final watch-ended notice that beats the agent's own settle", () => {
+  const t = Thread.ref("ended-then-settle");
+  const { capture, notice, agentSettle } = endedNotice(t);
+  return Story.make({ name: "ended-then-settle" })(
+    Story.runningTurn(t, "first"),
+    Story.when(watch(t, true)),
+    capture,
+    Story.when(notice),
+    Story.when(agentSettle),
+    Story.rejected("OrchestratorDispatchError", /is still running/),
+    Story.call(Provider.steerTurn, { threadId: t, text: "Pull request merged" }),
+    Story.succeed(Provider.steerTurn),
+    Story.emit(Provider.turnCompleted(t)),
+    // The steer was never read, so the notice gets its own turn, once.
+    Story.turnStarts(t, "Pull request merged"),
+    Story.emit(Provider.turnCompleted(t)),
+    Story.reconcile(),
+    Story.runs(t, ["completed", "completed"]),
+    Story.projection(t, ({ thread }) => assert.notEqual(thread.settledOverride, "settled")),
+  );
+});
+
+// Coverage only.
+it.effect("sends no watch-ended notice after the agent's own settle ended the watch", () => {
+  const t = Thread.ref("settle-then-ended");
+  const { capture, notice, agentSettle } = endedNotice(t);
+  return Story.make({ name: "settle-then-ended" })(
+    Story.runningTurn(t, "first"),
+    Story.when(watch(t, true)),
+    capture,
+    Story.emit(Provider.turnCompleted(t)),
+    Story.when(agentSettle),
+    Story.call(Provider.unloadThread, { threadId: t }),
+    Story.succeed(Provider.unloadThread),
+    Story.when(notice),
+    Story.rejected("OrchestratorDispatchError", /pull request watch ended/),
+    Story.reconcile(),
+    Story.runs(t, ["completed"]),
+    Story.projection(t, ({ thread }) => assert.equal(thread.settledOverride, "settled")),
   );
 });

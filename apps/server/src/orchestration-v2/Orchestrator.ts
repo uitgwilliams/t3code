@@ -4628,6 +4628,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ) {
         continue;
       }
+      // A dispatch on an archived thread drops the notice for good, so keep a final watch
+      // notice unread until unarchive. Archiving ends watches, so other wakes are stale by then.
+      if (
+        projection.thread.archivedAt !== null &&
+        monitorPullRequestStamps(message.notification?.source).some(
+          (stamp) => stamp.watchEnded === true,
+        )
+      )
+        continue;
       // Keep the durable unread item through repeated restarts. A queue hold would outlive
       // a skipped continuation and could not be distinguished from a person's hold.
       if (item.type === "notification") {
@@ -20511,7 +20520,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           undefined,
           directOwnerProvenance,
         );
-        yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
+        yield* recordSubagentFollowup(dispatched, events, {
+          // A requeued PR wake reports like the wake it replaces: only into an open follow-up.
+          existingFollowupOnly:
+            dispatched.steerFollowUpOfRunId !== undefined &&
+            isPullRequestWatchWake({ ...dispatched, id: dispatched.messageId }),
+        }).pipe(mapDispatchError(command));
         break;
       }
       case "notification.delivery.accept":
@@ -21623,6 +21637,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, { latestRunEnded: true }),
+      );
+    }
+
+    // Wakes left unread while the thread was archived get their one retry now.
+    if (command.type === "thread.unarchive") {
+      yield* requeueUnreadSteers(command.threadId).pipe(
+        Effect.catchCause((cause) =>
+          Cause.hasInterruptsOnly(cause)
+            ? Effect.interrupt
+            : Effect.logWarning("Failed to requeue unread steers after unarchive", {
+                threadId: command.threadId,
+                cause,
+              }),
+        ),
       );
     }
 
