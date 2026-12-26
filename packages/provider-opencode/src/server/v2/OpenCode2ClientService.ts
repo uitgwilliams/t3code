@@ -31,6 +31,11 @@ export interface OpenCode2UnreadableStart {
   readonly sessionID: string;
 }
 
+export interface OpenCode2UnreadableStep {
+  readonly type: "unreadable.step";
+  readonly sessionID: string | undefined;
+}
+
 export class OpenCode2SilentStreamError extends Schema.TaggedError<OpenCode2SilentStreamError>()(
   "OpenCode2SilentStreamError",
   {},
@@ -43,7 +48,8 @@ export class OpenCode2SilentStreamError extends Schema.TaggedError<OpenCode2Sile
 export type OpenCode2StreamEvent =
   | OpenCodeEvent
   | OpenCode2UnreadableTerminal
-  | OpenCode2UnreadableStart;
+  | OpenCode2UnreadableStart
+  | OpenCode2UnreadableStep;
 
 export const ShellJobs = Schema.Struct({
   data: Schema.Array(

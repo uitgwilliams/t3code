@@ -25,6 +25,7 @@ import type {
   ProviderReplayEntry,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { PROVIDER_RETRY_BUDGET_MS } from "@t3tools/provider-core/server/failure";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -52,6 +53,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { openCode2ReplayAdapter } from "./OpenCode2Adapter.testkit.ts";
@@ -264,6 +266,7 @@ const reasoningEv = (
   });
 const delivered = (inboxID: string) =>
   ev("session.inbox.delivered", { sessionID: SESSION, inboxID });
+const decodeUsage = Schema.decodeEffect(TurnTokenUsage);
 const stepStarted = (
   msg = ASSISTANT,
   label?: string,
@@ -4642,6 +4645,141 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  const usage = { input: 100, output: 20, reasoning: 0, cache: { read: 0, write: 0 } };
+  const costed = (msg: string, cost = 0) => [stepStarted(msg), stepEnded(usage, "stop", msg, cost)];
+  // A cost that is not a number fails the schema, so the client reports the frame as unreadable.
+  const unreadableStep = (sessionID?: string) =>
+    ev("session.step.ended", { ...(sessionID === undefined ? {} : { sessionID }), cost: "free" });
+  const compacted = (cost?: number) => [
+    ev("session.compaction.started", { sessionID: SESSION, reason: "auto", recent: "" }),
+    ev("session.compaction.ended", {
+      sessionID: SESSION,
+      reason: "auto",
+      text: "Summary",
+      recent: "",
+      ...(cost === undefined ? {} : { cost }),
+    }),
+  ];
+  const stepWithoutCost = (type: "session.step.ended" | "session.step.failed") =>
+    ev(type, {
+      sessionID: SESSION,
+      assistantMessageID: "msg_b",
+      ...(type === "session.step.ended"
+        ? { finish: "stop", tokens: usage }
+        : { error: { type: "unknown", message: "boom" } }),
+    });
+
+  it.effect.each([
+    {
+      name: "a finished step has no cost",
+      steps: [...costed("msg_a"), stepStarted("msg_b"), stepWithoutCost("session.step.ended")],
+      complete: false,
+      total: 0,
+    },
+    {
+      name: "a failed step has no cost",
+      steps: [...costed("msg_a"), stepStarted("msg_b"), stepWithoutCost("session.step.failed")],
+      complete: false,
+      total: 0,
+    },
+    {
+      name: "every step is free",
+      steps: [...costed("msg_a"), ...costed("msg_b")],
+      complete: true,
+      total: 0,
+    },
+    {
+      name: "one step is paid",
+      steps: [...costed("msg_a"), ...costed("msg_b", 0.25)],
+      complete: true,
+      total: 0.25,
+    },
+    {
+      name: "a step never ended",
+      steps: [...costed("msg_a"), stepStarted("msg_b")],
+      complete: false,
+      total: 0,
+    },
+    {
+      name: "a subagent ran",
+      steps: [
+        ...subagentStart(SESSION, "call-background", CHILD, "Sleep"),
+        returnedRunning(),
+        ...costed("msg_a"),
+      ],
+      complete: false,
+      total: 0,
+    },
+    {
+      name: "a free compaction ran",
+      steps: [...compacted(0), ...costed("msg_a")],
+      complete: true,
+      total: 0,
+    },
+    {
+      name: "a compaction reported no cost",
+      steps: [...compacted(), ...costed("msg_a")],
+      complete: false,
+      total: 0,
+    },
+    {
+      name: "a paid compaction is not in the total",
+      steps: [...compacted(0.5), ...costed("msg_a")],
+      complete: false,
+      total: 0,
+    },
+    {
+      name: "a compaction never ended",
+      steps: [compacted(0)[0]!, ...costed("msg_a")],
+      complete: false,
+      total: 0,
+    },
+  ])("says whether rawCostUsd covers the turn when $name", ({ steps, complete, total }) =>
+    Effect.gen(function* () {
+      const { harness, thread } = yield* openResumed([...promptSeq(), ...steps, execOk()]);
+      yield* thread.turn("hi");
+      const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
+      assert.deepInclude(settled?.turnTokenUsage, {
+        rawCostComplete: complete,
+        rawCostUsd: total,
+      });
+    }),
+  );
+
+  it.effect.each([{ sessionID: SESSION }, { sessionID: undefined }])(
+    "marks usage partial for an unreadable step (session $sessionID)",
+    ({ sessionID }) =>
+      Effect.gen(function* () {
+        const { harness, thread } = yield* openResumed([
+          ...promptSeq(),
+          ...costed("msg_a"),
+          stepStarted("msg_b"),
+          unreadableStep(sessionID),
+          ...costed("msg_c"),
+          execOk(),
+        ]);
+        yield* thread.turn("hi");
+        const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
+        assert.equal(settled?.status, "completed");
+        assert.deepInclude(settled?.turnTokenUsage, {
+          usageStatus: "partial",
+          rawCostComplete: false,
+        });
+        assert.isUndefined(settled?.turnTokenUsage?.models);
+      }),
+  );
+
+  it.effect("leaves rawCostComplete absent on a stored record without it", () =>
+    Effect.gen(function* () {
+      const stored = yield* decodeUsage({
+        usageScope: "main_agent",
+        usageStatus: "unavailable",
+        hasSubagents: false,
+        rawCostUsd: 0,
+      });
+      assert.notProperty(stored, "rawCostComplete");
+    }),
+  );
   it.effect("reads snapshot history and reports cache writes as cache creation", () =>
     Effect.gen(function* () {
       const history = {
