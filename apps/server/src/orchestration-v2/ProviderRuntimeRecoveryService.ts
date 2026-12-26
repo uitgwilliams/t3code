@@ -512,6 +512,7 @@ export const make = Effect.gen(function* () {
         : [];
       const resentRuns: Array<OrchestrationV2ThreadProjection["runs"][number]> = [];
       const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
+      const resendLimitedRunIds = new Set<string>();
       for (const run of resendCandidates) {
         if (
           restartContinuationBlocked(projection, run, now, false) ||
@@ -557,6 +558,7 @@ export const make = Effect.gen(function* () {
             threadId: projection.thread.id,
             runId: run.id,
           });
+          resendLimitedRunIds.add(run.id);
           continue;
         }
         if (
@@ -1035,7 +1037,9 @@ export const make = Effect.gen(function* () {
                   type: "system_notice" as const,
                   status: "completed" as const,
                   title: trigger === "startup" ? "Server restarted" : "Server shut down",
-                  message: detail,
+                  message: resendLimitedRunIds.has(run.id)
+                    ? `Cancelled because the server ${trigger === "startup" ? "restarted" : "shut down"} before T3 Code could confirm that the provider accepted this prompt. T3 Code already tried to send it again ${MAX_RESENDS} times, the maximum, and will not try again automatically.`
+                    : detail,
                 }),
           },
         });
