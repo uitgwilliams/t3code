@@ -738,14 +738,38 @@ const setMcpSession = (
     ...(tools ? { tools } : {}),
   });
 
+const trialSelection: ModelSelection = {
+  instanceId,
+  model: "opencode-go/deepseek-v4.1-flash",
+  options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" }],
+};
+const trialServer =
+  (o: {
+    writeBack: Effect.Effect<void>;
+    checkAdmission: Effect.Effect<void, OpenCodeRuntimeError>;
+  }): NonNullable<NonNullable<ReplayOpts>["makeTrialServer"]> =>
+  (server) =>
+  (mode) =>
+    Effect.succeed({
+      server,
+      sandbox: {
+        mode,
+        cwd: WORK,
+        model: trialSelection.model,
+        command: "",
+        argv: [],
+        checkInputs: () => Effect.void,
+        writeBack: o.writeBack,
+      },
+      checkAdmission: o.checkAdmission,
+      enrolledProjects: [],
+      allowGeneral: true,
+    });
+
 it.layer(testLayer)("OpenCode2 adapter", (it) => {
   it.effect("keeps MCP credentials out of trials and rechecks admission during a session", () =>
     Effect.gen(function* () {
-      const modelSelection: ModelSelection = {
-        instanceId,
-        model: "opencode-go/deepseek-v4.1-flash",
-        options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" }],
-      };
+      const modelSelection = trialSelection;
       const sessions = yield* McpProviderSessions.McpProviderSessions;
       yield* sessions.set({
         environmentId: EnvironmentId.make("environment:opencode2-adapter"),
@@ -789,31 +813,19 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         {
           modelSelection,
           replayGate: gate,
-          makeTrialServer: (server) => (mode) =>
-            Effect.succeed({
-              server,
-              sandbox: {
-                mode,
-                cwd: WORK,
-                model: modelSelection.model,
-                command: "",
-                argv: [],
-                checkInputs: () => Effect.void,
-                writeBack: Effect.sync(() => {
-                  writes++;
-                }),
-              },
-              checkAdmission: Effect.suspend(() =>
-                killSwitch
-                  ? new OpenCodeRuntimeError({
-                      operation: "trialSandbox",
-                      detail: "Trial kill switch is on.",
-                    })
-                  : Effect.void,
-              ),
-              enrolledProjects: [],
-              allowGeneral: true,
+          makeTrialServer: trialServer({
+            writeBack: Effect.sync(() => {
+              writes++;
             }),
+            checkAdmission: Effect.suspend(() =>
+              killSwitch
+                ? new OpenCodeRuntimeError({
+                    operation: "trialSandbox",
+                    detail: "Trial kill switch is on.",
+                  })
+                : Effect.void,
+            ),
+          }),
         },
       ).pipe(
         Effect.provideService(McpProviderSessions.McpProviderSessions, {
@@ -848,6 +860,69 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       assert.strictEqual(sessionReads, 0);
       assert.strictEqual(writes, 0);
     }),
+  );
+
+  // The client sends an unset title as null. The replay server fails the test on any request not
+  // listed, so nothing else can ask for a title.
+  it.effect.each([
+    { kind: "trial", modelSelection: trialSelection, created: { title: "T3 Code trial" } },
+    { kind: "ordinary", modelSelection: bigPickle, created: { title: null } },
+  ])(
+    "creates a session whose title OpenCode generates only outside trials ($kind)",
+    ({ modelSelection, created }) =>
+      Effect.gen(function* () {
+        const [providerID, id] = modelSelection.model.split("/");
+        const harness = yield* AdapterHarness.open(
+          yield* openCode2ReplayAdapter(
+            [
+              ...opening,
+              ...reqData(
+                "session.create",
+                {
+                  ...created,
+                  location: { directory: WORK },
+                  model: { providerID, id },
+                  permissions: "<any>",
+                },
+                sessionInfo({
+                  model: { providerID, id, variant: "default" },
+                  title: created.title ?? undefined,
+                }),
+              ),
+              ...req(
+                "session.update",
+                { sessionID: SESSION, title: "Renamed" },
+                { status: 500, body: { _tag: "UnknownError", message: "Title not saved" } },
+              ),
+              ...withInstructions([...promptSeq(), execOk()]),
+            ],
+            {
+              modelSelection,
+              makeTrialServer: trialServer({
+                writeBack: Effect.void,
+                checkAdmission: Effect.void,
+              }),
+            },
+          ),
+          { threadId, providerSessionId, modelSelection, runtimePolicy: policy() },
+        );
+        const thread = yield* harness.ensureThread({ threadId, runtimePolicy: policy() });
+        yield* harness.session.startTurn({
+          appThread: { ...thread.appThread, title: "Renamed", titleRenamed: true },
+          threadId,
+          modelSelection,
+          runtimePolicy: policy(),
+          runId: RunId.make("run:title"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("att:title"),
+          rootNodeId: NodeId.make("node:title"),
+          providerThread: thread.currentProviderThread(),
+          message: AdapterHarness.turnMessage("hi"),
+        });
+        const terminal = yield* harness.awaitEventOf("turn.terminal", () => true);
+        assert.equal(terminal.status, "completed");
+      }),
   );
 
   it.effect("switches model and variant when changed", () =>

@@ -145,6 +145,8 @@ import { OpenCode2ProviderCapabilities } from "../capabilities.ts";
 type EventOf<T extends OpenCodeEvent["type"]> = Extract<OpenCodeEvent, { readonly type: T }>;
 type Tokens = EventOf<"session.step.ended">["data"]["tokens"];
 
+const TRIAL_SESSION_TITLE = "T3 Code trial";
+
 interface TurnOwner {
   readonly appThread: OrchestrationV2AppThread;
   readonly threadId: OrchestrationV2AppThread["id"];
@@ -5589,8 +5591,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             policy,
             threadInput.threadId,
           );
-          // A session created with a title is never titled by OpenCode's own model, so leave it unset.
+          // OpenCode's own model titles only a session created without a title. That call's cost is in no
+          // turn's total, so a trial sets one.
           const created = yield* client.session.create({
+            ...(initial.trial === undefined ? {} : { title: TRIAL_SESSION_TITLE }),
             location: Location.PublicRef.make({ directory: AbsolutePath.make(directory) }),
             model,
             permissions,
