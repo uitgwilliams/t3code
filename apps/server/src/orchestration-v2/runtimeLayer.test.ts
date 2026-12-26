@@ -4946,7 +4946,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect.each(["startup"] as const)(
-    "sends a delegated task's prompt again after a %s cut it before the provider accepted it, up to the limit",
+    "sends a delegated task's prompt again at %s when provider acceptance is unconfirmed, up to the limit",
     (trigger) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -5130,7 +5130,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* TestClock.adjust("1 second");
         yield* recovery.reconcile("startup");
         assert.deepEqual(yield* notices(threadId), [
-          "Cancelled because the server restarted before the provider accepted this prompt. T3 Code already tried to send it again 3 times, the maximum, and will not try again automatically.",
+          "Cancelled because the server restarted before T3 Code could confirm that the provider accepted this prompt. T3 Code already tried to send it again 3 times, the maximum, and will not try again automatically.",
         ]);
         assert.deepEqual(yield* notices(otherThreadId), [
           "Cancelled because the server restarted before the provider work completed.",

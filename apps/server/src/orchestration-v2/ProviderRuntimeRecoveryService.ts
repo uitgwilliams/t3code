@@ -883,7 +883,7 @@ export const make = Effect.gen(function* () {
             updatedAt: now,
             type: "system_notice",
             message: resendLimitedRunIds.has(run.id)
-              ? `Cancelled because the server ${trigger === "startup" ? "restarted" : "shut down"} before the provider accepted this prompt. T3 Code already tried to send it again ${MAX_RESENDS} times, the maximum, and will not try again automatically.`
+              ? `Cancelled because the server ${trigger === "startup" ? "restarted" : "shut down"} before T3 Code could confirm that the provider accepted this prompt. T3 Code already tried to send it again ${MAX_RESENDS} times, the maximum, and will not try again automatically.`
               : detail,
           },
         });
