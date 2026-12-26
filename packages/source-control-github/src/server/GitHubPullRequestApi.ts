@@ -1726,7 +1726,7 @@ export const make = Effect.gen(function* () {
             host,
             operation,
             path: `repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/actions/runs?status=${status}&per_page=100`,
-            decode: decodeRepoWorkflowRunsJson,
+            decode: (raw) => decodeRepoWorkflowRunsJson(raw, observedAt),
           }),
         { concurrency: 2 },
       ).pipe(

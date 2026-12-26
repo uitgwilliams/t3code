@@ -1546,6 +1546,7 @@ export function decodeUnfinishedWorkflowRunsJson(
 
 export function decodeRepoWorkflowRunsJson(
   raw: string,
+  observedAt: number,
 ): Result.Result<ReadonlyArray<PullRequestRepoWorkflowRun> | null, DecodeFailure> {
   const decoded = decodeRepoWorkflowRuns(raw);
   if (!Result.isSuccess(decoded)) return Result.fail(decoded.failure);
@@ -1561,6 +1562,8 @@ export function decodeRepoWorkflowRunsJson(
         : (run.created_at ?? ""),
     );
     if (!Number.isFinite(queuedAt)) return Result.succeed(null);
+    // GitHub can leave a run queued forever. A re-run keeps its old created_at, so age this attempt.
+    if (run.status === "queued" && observedAt - queuedAt > 24 * 60 * 60 * 1_000) continue;
     runs.push({
       id: run.id,
       status: run.status === "in_progress" ? "running" : "queued",

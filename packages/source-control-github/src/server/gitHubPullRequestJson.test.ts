@@ -8,6 +8,7 @@ import {
   toRepositoryReferences,
   toPullRequestWatchFingerprint,
   decodePullRequestFilesJson,
+  decodeRepoWorkflowRunsJson,
   decodePullRequestStacksJson,
   LenientPullRequestList,
   reviewThreadConversation,
@@ -34,6 +35,33 @@ import {
   ReviewThreadPages,
   ReviewThreads,
 } from "./pullRequestReviews.graphql.ts";
+
+it("omits attempts queued for over a day while retaining running runs", () => {
+  const now = Date.parse("2026-12-09T12:00:00Z");
+  const overADayAgo = "2026-12-08T11:59:59.999Z";
+  const exactlyADayAgo = "2026-12-08T12:00:00.000Z";
+  const run = (
+    id: number,
+    status: string,
+    created_at: string,
+    run_attempt = 1,
+    updated_at = "2026-12-09T11:59:00Z",
+  ) => ({ id, status, created_at, updated_at, run_attempt });
+  const decoded = decodeRepoWorkflowRunsJson(
+    JSON.stringify({
+      total_count: 5,
+      workflow_runs: [
+        run(1, "queued", overADayAgo),
+        run(2, "queued", exactlyADayAgo),
+        run(3, "in_progress", overADayAgo),
+        run(4, "queued", "2026-12-07T12:00:00Z", 2),
+        run(5, "queued", "2026-12-07T12:00:00Z", 2, overADayAgo),
+      ],
+    }),
+    now,
+  );
+  expect(Result.isSuccess(decoded) && decoded.success?.map((item) => item.id)).toEqual([2, 3, 4]);
+});
 
 const through =
   <S extends Schema.Codec<unknown, unknown>, A>(schema: S, map: (result: S["Type"]) => A | null) =>
