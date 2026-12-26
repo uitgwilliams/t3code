@@ -7,13 +7,12 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as ServerConfig from "../config.ts";
@@ -30,10 +29,8 @@ import {
 } from "./monitorAlertRules.ts";
 
 const CHECK_INTERVAL = Duration.minutes(1);
-/** Longer than a save that retries a locked file, which takes about two seconds. */
-const SAVE_WAIT = Duration.seconds(3);
 const SNOOZE_MS = Duration.toMillis(Duration.hours(1));
-const STATE_FILE = "monitor-alerts.json";
+const STATE_FILE = /^monitor-alerts-(\d{1,15})\.json$/;
 
 const SavedState = Schema.fromJsonString(
   Schema.Struct({
@@ -67,123 +64,125 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const { stateDir } = yield* ServerConfig.ServerConfig;
-  const filePath = path.join(stateDir, STATE_FILE);
-  const mutex = yield* Semaphore.make(1);
-  const scope = yield* Effect.scope;
 
   /** Null while every rule is off or the settings are not known yet. */
   let activeRules: MonitorAlertSettings | null = null;
-  let saving: Fiber.Fiber<void> | null = null;
-  let warnedAboutSave = false;
+  let previousCheckAtMs: number | null = null;
+  let entries = NO_ALERTS;
+  let ownFile: string | null = null;
+  let olderFiles: Array<string> = [];
   let savedJson: string | null = null;
   let failedJson: string | null = null;
-  let previousCheckAtMs: number | null = null;
+  let warnedAboutSave = false;
+
+  const fileOf = (number: number) => path.join(stateDir, `monitor-alerts-${number}.json`);
+  /** Newest first. */
+  const fileNumbers = fs.readDirectory(stateDir).pipe(
+    Effect.map((names) =>
+      names
+        .map((name) => Number(STATE_FILE.exec(name)?.[1]))
+        .filter((number) => number > 0)
+        .toSorted((left, right) => right - left),
+    ),
+  );
 
   // An unreadable file must not stop the server. A problem that is still there is then announced
-  // once more, which is allowed: hiding it would be worse. The next check replaces the file.
-  let entries = yield* fs.readFileString(filePath).pipe(
-    Effect.flatMap(decodeSavedState),
-    Effect.map(({ alerts }) => {
-      const restored = restoreMonitorAlerts(alerts);
-      savedJson = encodeEntries(restored);
-      return restored;
-    }),
-    Effect.catch((error) => {
-      if (error._tag === "PlatformError" && error.reason._tag === "NotFound") {
-        savedJson = encodeEntries(NO_ALERTS);
-        return Effect.succeed(NO_ALERTS);
-      }
-      return Effect.logWarning("Monitor alerts could not be read; starting without them", {
+  // once more, which is allowed: hiding it would be worse. Older files may be outdated, so they
+  // are used only if the newer ones are empty, which means that nothing was ever saved there.
+  yield* Effect.gen(function* () {
+    const numbers = yield* fileNumbers;
+    if (numbers.length === 0) savedJson = encodeEntries(NO_ALERTS);
+    for (const number of numbers) {
+      const contents = yield* fs.readFileString(fileOf(number));
+      if (contents === "") continue;
+      entries = restoreMonitorAlerts((yield* decodeSavedState(contents)).alerts);
+      return;
+    }
+  }).pipe(
+    Effect.catch((error) =>
+      Effect.logWarning("Monitor alerts could not be read; starting without them", {
         reason: error._tag === "PlatformError" ? error.reason._tag : "invalid contents",
-      }).pipe(Effect.as(NO_ALERTS));
-    }),
+      }),
+    ),
   );
   const state = yield* SubscriptionRef.make(monitorAlertsState(entries));
 
-  const warnAboutSave = Effect.fn("MonitorAlerts.warnAboutSave")(function* (reason: string) {
-    if (warnedAboutSave) return;
-    warnedAboutSave = true;
-    yield* Effect.logWarning("Monitor alerts could not be saved; trying again later", { reason });
-  });
+  /**
+   * Each service writes a file of its own, claimed before its first save. A write of a closed
+   * service that lands late then cannot replace anything newer.
+   */
+  const claimFile = Effect.gen(function* () {
+    const numbers = yield* fileNumbers;
+    const file = fileOf((numbers[0] ?? 0) + 1);
+    yield* fs.writeFileString(file, "", { flag: "wx" });
+    olderFiles = numbers.map(fileOf);
+    return file;
+  }).pipe(
+    Effect.retry({
+      times: 3,
+      while: (error) => error.reason._tag === "AlreadyExists",
+    }),
+  );
 
   const save = Effect.fn("MonitorAlerts.save")(
     function* (json: string) {
-      yield* writeFileStringAtomically({ filePath, contents: json });
+      ownFile ??= yield* claimFile;
+      yield* writeFileStringAtomically({ filePath: ownFile, contents: json });
       savedJson = json;
       failedJson = null;
       warnedAboutSave = false;
+      for (const file of olderFiles.splice(0)) yield* Effect.ignore(fs.remove(file));
     },
     (effect, json) =>
       effect.pipe(
-        Effect.provideService(FileSystem.FileSystem, fs),
-        Effect.provideService(Path.Path, path),
         Effect.catch((error) => {
           failedJson = json;
-          return warnAboutSave(error.reason._tag);
+          if (warnedAboutSave) return Effect.void;
+          warnedAboutSave = true;
+          return Effect.logWarning("Monitor alerts could not be saved; trying again later", {
+            reason: error.reason._tag,
+          });
         }),
-        Effect.ensuring(
-          Effect.sync(() => {
-            saving = null;
-          }),
-        ),
       ),
   );
-  // Stuck file work ignores an interrupt, so nothing may wait for a save to end. Registered before
-  // any other work of the scope, so that it runs last and no later save can start.
-  yield* Effect.addFinalizer(() => Effect.sync(() => saving?.interruptUnsafe()));
 
-  /**
-   * Saves first, so a restart cannot announce again what a client has already seen. A save that
-   * fails or hangs does not hide the problem: a full disk is one of the things to report.
-   */
-  const show: (retrySave: boolean) => Effect.Effect<void> = Effect.fn("MonitorAlerts.show")(
-    function* (retrySave: boolean) {
-      const shown = entries;
-      const json = encodeEntries(shown);
-      // One save at a time, so an older state never replaces a newer one.
-      if (saving === null && json !== savedJson && (json !== failedJson || retrySave)) {
-        const started = yield* Effect.forkDetach(save(json)).pipe(
-          Effect.tap((fiber) =>
-            Effect.sync(() => {
-              saving = fiber;
-            }),
-          ),
-          Effect.uninterruptible,
-        );
-        const ended = yield* Fiber.await(started).pipe(Effect.timeoutOption(SAVE_WAIT));
-        if (Option.isNone(ended)) {
-          yield* warnAboutSave("TimedOut");
-          // Changes from now on are shown without a save, so the newest is saved after this one.
-          yield* Fiber.await(started).pipe(
-            Effect.andThen(Effect.suspend(() => show(false))),
-            Effect.forkIn(scope),
-          );
-        }
-      }
-      const nextState = monitorAlertsState(shown);
-      if (!isSameState(nextState, yield* SubscriptionRef.get(state))) {
-        yield* SubscriptionRef.set(state, nextState);
-      }
-    },
-    mutex.withPermits(1),
+  // The first request also saves the restored state, so that it no longer depends on an older file.
+  const saveRequests = yield* Queue.sliding<void>(1);
+  yield* Queue.offer(saveRequests, undefined);
+  // The only writer. Stuck file work ignores an interrupt, so closing must not wait for it.
+  yield* Effect.acquireRelease(
+    Queue.take(saveRequests).pipe(
+      Effect.andThen(
+        Effect.suspend(() => {
+          const json = encodeEntries(entries);
+          return json === savedJson || json === failedJson ? Effect.void : save(json);
+        }),
+      ),
+      Effect.forever,
+      Effect.forkDetach,
+    ),
+    (writer) => Effect.sync(() => writer.interruptUnsafe()),
   );
 
-  /** Never waits for a save. The returned fiber ends once clients can see the change. */
+  /** Evaluates and shows a change in one step, so clients see changes in order, before any save. */
   const update = Effect.fn("MonitorAlerts.update")(function* (
     next: (current: MonitorAlertEntries, nowMs: number) => MonitorAlertEntries,
     retrySave = false,
   ) {
-    const nowMs = yield* Clock.currentTimeMillis;
-    entries = next(entries, nowMs);
-    return yield* Effect.forkIn(show(retrySave), scope);
+    const clock = yield* Clock.Clock;
+    yield* SubscriptionRef.updateSome(state, (shown) => {
+      entries = next(entries, clock.currentTimeMillisUnsafe());
+      const nextState = monitorAlertsState(entries);
+      return isSameState(nextState, shown) ? Option.none() : Option.some(nextState);
+    });
+    if (retrySave) failedJson = null;
+    yield* Queue.offer(saveRequests, undefined);
   }, Effect.uninterruptible);
 
   const checkLevels = Effect.suspend(() => {
     const rules = activeRules;
     if (rules === null) return Effect.void;
-    return update((current, nowMs) =>
-      evaluateMachineLevels(readMachine(), rules, current, nowMs),
-    ).pipe(Effect.asVoid);
+    return update((current, nowMs) => evaluateMachineLevels(readMachine(), rules, current, nowMs));
   });
 
   const check = Effect.fn("MonitorAlerts.check")(function* (rules: MonitorAlertSettings) {
@@ -249,7 +248,7 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
         const entry = current.get(id);
         if (entry === undefined || entry.announcedAtMs === null) return current;
         return new Map(current).set(id, { ...entry, snoozedUntilMs: nowMs + SNOOZE_MS });
-      }).pipe(Effect.flatMap(Fiber.join)),
+      }),
     ),
     unsnoozeAlert: Effect.fn("MonitorAlerts.unsnoozeAlert")((id: string) =>
       update((current) => {
@@ -257,7 +256,7 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
         return entry === undefined
           ? current
           : new Map(current).set(id, { ...entry, snoozedUntilMs: null });
-      }).pipe(Effect.flatMap(Fiber.join)),
+      }),
     ),
   };
 });

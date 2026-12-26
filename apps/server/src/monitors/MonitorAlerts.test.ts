@@ -11,7 +11,6 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -90,16 +89,31 @@ const unconfigured: CiSnapshotSource.CiCurrentState = {
   repoChecks: null,
 };
 
+/** Closing does not wait for a save, which can add a file while its folder is being removed. */
+const tolerantTempFolders = Layer.effect(
+  FileSystem.FileSystem,
+  Effect.map(FileSystem.FileSystem, (fs): FileSystem.FileSystem => ({
+    ...fs,
+    makeTempDirectoryScoped: (options) =>
+      Effect.acquireRelease(fs.makeTempDirectory(options), (folder) =>
+        fs.remove(folder, { recursive: true }).pipe(Effect.retry({ times: 5 }), Effect.orDie),
+      ),
+  })),
+);
+
 const fixture = () => {
   const reads = { machine: 0, ci: 0 };
   const warnings: Array<unknown> = [];
+  const warned = Deferred.makeUnsafe<void>();
   const machine: Mutable<Omit<MonitorAlertInputs["machine"], "id">> = {
     latest: sample,
     failed: false,
     recent: [],
   };
   const environment = Layer.mergeAll(
-    ServerConfig.layerTest(process.cwd(), { prefix: "monitor-alerts-" }),
+    ServerConfig.layerTest(process.cwd(), { prefix: "monitor-alerts-" }).pipe(
+      Layer.provide(tolerantTempFolders),
+    ),
     Layer.succeed(CiSnapshotSource.CiSnapshotSource, {
       subscribe: () => Stream.empty,
       current: () =>
@@ -111,7 +125,9 @@ const fixture = () => {
     Logger.layer(
       [
         Logger.make(({ logLevel, message }) => {
-          if (logLevel === "Warn") warnings.push(message);
+          if (logLevel !== "Warn") return;
+          warnings.push(message);
+          Deferred.doneUnsafe(warned, Effect.void);
         }),
       ],
       { mergeWithExisting: false },
@@ -121,7 +137,7 @@ const fixture = () => {
     reads.machine += 1;
     return { id: "local", ...machine };
   });
-  return { reads, warnings, machine, environment, start };
+  return { reads, warnings, warned, machine, environment, start };
 };
 
 const open = Effect.fn("Fixture.openAlerts")(function* (alerts: Alerts) {
@@ -141,41 +157,44 @@ const open = Effect.fn("Fixture.openAlerts")(function* (alerts: Alerts) {
   return { until };
 });
 
-/**
- * For tests that move the clock a long way. The fixed sample would turn into an unreachable
- * machine, whose state file write the test clock does not wait for.
- */
+/** For tests that move the clock so far that the fixed sample would mean an unreachable machine. */
 const reachableSettings = ServerSettings.layerTest({
   monitorAlerts: { machineUnreachable: { enabled: false } },
 });
 
 const isAnnounced = ({ active }: MonitorAlertsState) => active.length > 0;
-/** Changes nothing, and answers only after a check in progress has finished and saved. */
-const UNKNOWN_ID = "none";
 
 type Alerts = Effect.Success<ReturnType<typeof fixture>["start"]>;
 /** What a client that connects now sees first. */
-const currentAlert = (alerts: Alerts) =>
-  alerts.unsnoozeAlert(UNKNOWN_ID).pipe(
-    Effect.andThen(alerts.subscribeAlerts().pipe(Stream.runHead)),
-    Effect.map((state) => Option.getOrThrow(state).active[0]),
+const currentAlerts = (alerts: Alerts) =>
+  alerts.subscribeAlerts().pipe(
+    Stream.runHead,
+    Effect.map((state) => Option.getOrThrow(state).active),
   );
 
-const statePath = Effect.gen(function* () {
-  const path = yield* Path.Path;
-  return path.join((yield* ServerConfig.ServerConfig).stateDir, "monitor-alerts.json");
-});
-const readSaved = Effect.gen(function* () {
+const writeStateFile = Effect.fn("Fixture.writeStateFile")(function* (
+  number: number,
+  contents: string,
+) {
   const fs = yield* FileSystem.FileSystem;
-  const saved = yield* fs.readFileString(yield* statePath);
-  return JSON.parse(saved) as { alerts: ReadonlyArray<unknown> };
+  const path = yield* Path.Path;
+  const { stateDir } = yield* ServerConfig.ServerConfig;
+  yield* fs.writeFileString(path.join(stateDir, `monitor-alerts-${number}.json`), contents);
 });
 
-/** Reports each write of the state file as it lands, and can hold the next one on a stuck disk. */
+interface SavedAlert {
+  readonly rule: string;
+  readonly announcedAtMs: number | null;
+  readonly active: boolean;
+  readonly snoozedUntilMs: number | null;
+}
+
+/** Reports each write of a state file as it lands. It can hold writes on a stuck disk or fail them. */
 const trackedSaves = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const started = yield* Queue.unbounded<void>();
-  const landed = yield* Queue.unbounded<ReadonlyArray<unknown>>();
+  const landed = yield* Queue.unbounded<ReadonlyArray<SavedAlert>>();
+  const disk = { full: false };
   let gate: Deferred.Deferred<void> | null = null;
   const tracked: FileSystem.FileSystem = {
     ...fs,
@@ -183,21 +202,39 @@ const trackedSaves = Effect.gen(function* () {
       Effect.gen(function* () {
         yield* Queue.offer(started, undefined);
         if (gate !== null) yield* Deferred.await(gate);
-        yield* fs.rename(from, to);
-        const saved = JSON.parse(yield* fs.readFileString(to)) as { alerts: Array<unknown> };
+        // A missing source fails like a full disk.
+        yield* fs.rename(disk.full ? `${from}.missing` : from, to);
+        const saved = JSON.parse(yield* fs.readFileString(to)) as { alerts: Array<SavedAlert> };
         yield* Queue.offer(landed, saved.alerts);
       }).pipe(Effect.uninterruptible),
   };
+  /** Holds every write from now on. The answer releases them, unless they are held again. */
   const hold = Effect.sync(() => {
     const held = Deferred.makeUnsafe<void>();
     gate = held;
     return Effect.suspend(() => {
-      gate = null;
+      if (gate === held) gate = null;
       return Deferred.succeed(held, undefined);
     });
   });
-  return { started, landed, hold, fs: tracked };
+  /** Quick changes can share one write, so tests wait for contents and do not count writes. */
+  const untilLanded = Effect.fn("Fixture.untilLanded")(function* (
+    matches: (saved: ReadonlyArray<SavedAlert>) => boolean,
+  ) {
+    while (true) {
+      const saved = yield* Queue.take(landed);
+      if (matches(saved)) return saved;
+    }
+  });
+  return { started, landed, untilLanded, hold, disk, fs: tracked };
 });
+
+const hasRule =
+  (rule: string) =>
+  (alerts: ReadonlyArray<{ readonly rule: string }>): boolean =>
+    alerts.some((alert) => alert.rule === rule);
+const isSnoozed = (alerts: ReadonlyArray<SavedAlert>) =>
+  alerts.some(({ snoozedUntilMs }) => snoozedUntilMs !== null);
 
 const withMemory = (someAvg10: number): HostMonitorSample => ({
   ...sample,
@@ -209,37 +246,70 @@ describe("monitor alerts", () => {
     const { environment, start } = fixture();
     return Effect.gen(function* () {
       yield* TestClock.adjust("1 second");
-      const snoozedUntilMs = yield* Effect.gen(function* () {
-        const alerts = yield* start;
+      const saves = yield* trackedSaves;
+      yield* Effect.gen(function* () {
+        const alerts = yield* start.pipe(Effect.provideService(FileSystem.FileSystem, saves.fs));
         const client = yield* open(alerts);
         yield* client.until(isAnnounced);
         yield* alerts.snoozeAlert(DISK_ID);
-        return (yield* currentAlert(alerts))?.snoozedUntilMs;
+        yield* saves.untilLanded(isSnoozed);
       }).pipe(Effect.scoped);
-      expect(snoozedUntilMs).toBe(1000 + 60 * 60_000);
 
       yield* TestClock.adjust("30 seconds");
       const alerts = yield* start;
       const client = yield* open(alerts);
       const checked = yield* client.until(({ active }) => active[0]?.cantTell === false);
-      expect(checked.active).toMatchObject([{ id: DISK_ID, announcedAtMs: 1000, snoozedUntilMs }]);
+      expect(checked.active).toMatchObject([
+        { id: DISK_ID, announcedAtMs: 1000, snoozedUntilMs: 1000 + 60 * 60_000 },
+      ]);
     }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
   });
 
-  it.effect("starts with an unreadable state file, warns once and replaces it", () => {
+  const savedDisk = JSON.stringify({
+    version: 1,
+    alerts: [
+      {
+        rule: "diskSpace",
+        machineId: "local",
+        target: "/data",
+        announcedAtMs: 1000,
+        active: true,
+        snoozedUntilMs: null,
+      },
+    ],
+  });
+
+  it.effect.each([
+    { name: "uses the newest file", older: "{broken", newest: savedDisk, announcedAtMs: 1000 },
+    {
+      name: "skips a newest file that nothing was saved to",
+      older: savedDisk,
+      newest: "",
+      announcedAtMs: 1000,
+    },
+    {
+      name: "starts without alerts if the newest file is unreadable",
+      older: savedDisk,
+      newest: "{broken",
+      announcedAtMs: 5000,
+    },
+  ])("$name, and replaces both files", ({ older, newest, announcedAtMs }) => {
     const { environment, start, warnings } = fixture();
     return Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      yield* fs.writeFileString(yield* statePath, "{broken");
+      yield* TestClock.adjust("5 seconds");
+      yield* writeStateFile(9, older);
+      yield* writeStateFile(10, newest);
+      const saves = yield* trackedSaves;
       const run = Effect.gen(function* () {
-        const alerts = yield* start;
+        const alerts = yield* start.pipe(Effect.provideService(FileSystem.FileSystem, saves.fs));
         const client = yield* open(alerts);
-        yield* client.until(isAnnounced);
-        yield* alerts.unsnoozeAlert(UNKNOWN_ID);
+        const { active } = yield* client.until(({ active }) => active[0]?.cantTell === false);
+        expect(active).toMatchObject([{ id: DISK_ID, announcedAtMs }]);
+        yield* saves.untilLanded(hasRule("diskSpace"));
       }).pipe(Effect.scoped);
       yield* run;
       yield* run;
-      expect(warnings).toHaveLength(1);
+      expect(warnings).toHaveLength(newest === "{broken" ? 1 : 0);
     }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
   });
 
@@ -263,9 +333,9 @@ describe("monitor alerts", () => {
 
       yield* alerts.snoozeAlert(DISK_ID);
       yield* TestClock.adjust("59 minutes");
-      expect(yield* currentAlert(alerts)).toMatchObject({ snoozedUntilMs: 3_600_000 });
+      expect(yield* currentAlerts(alerts)).toMatchObject([{ snoozedUntilMs: 3_600_000 }]);
       yield* TestClock.adjust("1 minute");
-      expect(yield* currentAlert(alerts)).toMatchObject({ snoozedUntilMs: null });
+      expect(yield* currentAlerts(alerts)).toMatchObject([{ snoozedUntilMs: null }]);
     }).pipe(Effect.provide(Layer.merge(environment, reachableSettings)));
   });
 
@@ -276,13 +346,11 @@ describe("monitor alerts", () => {
       const alerts = yield* start;
       const client = yield* open(alerts);
       yield* client.until(isAnnounced);
-      yield* alerts.unsnoozeAlert(UNKNOWN_ID);
       yield* TestClock.adjust("10 minutes");
       expect(reads).toEqual({ machine: 12, ci: 11 });
 
       yield* settings.updateSettings(ALL_OFF);
       yield* client.until(({ active, cantTell }) => active.length + cantTell.length === 0);
-      yield* alerts.unsnoozeAlert(UNKNOWN_ID);
       yield* TestClock.adjust("10 minutes");
       expect(reads).toEqual({ machine: 12, ci: 11 });
 
@@ -303,97 +371,97 @@ describe("monitor alerts", () => {
     }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
   });
 
-  it.effect("has saved an alert by the time a client sees it", () => {
-    const { environment, start } = fixture();
-    return Effect.gen(function* () {
-      yield* TestClock.adjust("1 second");
-      const client = yield* open(yield* start);
-      yield* client.until(isAnnounced);
-      expect((yield* readSaved).alerts).toMatchObject([{ target: "/data", announcedAtMs: 1000 }]);
-    }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
-  });
-
   it.effect("shows an alert it cannot save, and saves its first time a minute later", () => {
-    const { environment, start, warnings } = fixture();
+    const { environment, start, warnings, warned } = fixture();
     return Effect.gen(function* () {
       yield* TestClock.adjust("1 second");
-      const fs = yield* FileSystem.FileSystem;
-      const file = yield* statePath;
-      // A folder in the place of the file can be neither read nor replaced.
-      yield* fs.makeDirectory(file, { recursive: true });
-      const alerts = yield* start;
-      const client = yield* open(alerts);
-      yield* client.until(isAnnounced);
-      // The clock must not run ahead of the first minute check, whose save fails as well.
-      yield* alerts.unsnoozeAlert(UNKNOWN_ID);
-      expect(warnings).toHaveLength(2);
-      yield* fs.remove(file, { recursive: true });
-      yield* TestClock.adjust("1 minute");
-      yield* alerts.unsnoozeAlert(UNKNOWN_ID);
-      expect((yield* readSaved).alerts).toMatchObject([{ target: "/data", announcedAtMs: 1000 }]);
-      expect(warnings).toHaveLength(2);
-    }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
-  });
-
-  it.effect("shows an alert after 3 seconds of a stuck save, and saves the newest after it", () => {
-    const { environment, start, machine, warnings } = fixture();
-    return Effect.gen(function* () {
       const saves = yield* trackedSaves;
-      const release = yield* saves.hold;
+      saves.disk.full = true;
       const alerts = yield* start.pipe(Effect.provideService(FileSystem.FileSystem, saves.fs));
       const client = yield* open(alerts);
-      yield* Queue.take(saves.started);
-      yield* TestClock.adjust("2999 millis");
-      const early = yield* alerts.subscribeAlerts().pipe(Stream.runHead);
-      expect(Option.getOrThrow(early).active).toEqual([]);
-      yield* TestClock.adjust("1 millis");
       yield* client.until(isAnnounced);
+      yield* Deferred.await(warned);
+      saves.disk.full = false;
+      yield* TestClock.adjust("1 minute");
+      expect(yield* Queue.take(saves.landed)).toMatchObject([
+        { rule: "diskSpace", announcedAtMs: 1000 },
+      ]);
       expect(warnings).toHaveLength(1);
-
-      // From here the test clock stands still, so nothing can wait for the save again.
-      const showsMemory = ({ active }: MonitorAlertsState) =>
-        active.some(({ rule }) => rule === "memoryPressure");
-      machine.latest = withMemory(99);
-      yield* alerts.machineChanged;
-      yield* client.until(showsMemory);
-      machine.latest = withMemory(0);
-      yield* alerts.machineChanged;
-      yield* client.until((state) => !showsMemory(state));
-      yield* alerts.snoozeAlert(DISK_ID);
-      yield* client.until(({ active }) => active[0]?.snoozedUntilMs === 3_603_000);
-      yield* alerts.unsnoozeAlert(DISK_ID);
-      yield* client.until(({ active }) => active[0]?.snoozedUntilMs === null);
-      yield* alerts.snoozeAlert(DISK_ID);
-      expect(yield* Queue.size(saves.started)).toBe(0);
-
-      yield* release;
-      expect(yield* Queue.take(saves.landed)).toMatchObject([{ rule: "diskSpace" }]);
-      const newest = [
-        { rule: "diskSpace", announcedAtMs: 0, active: true, snoozedUntilMs: 3_603_000 },
-        { rule: "memoryPressure", announcedAtMs: 3000, active: false },
-      ];
-      expect(yield* Queue.take(saves.landed)).toMatchObject(newest);
-      expect((yield* readSaved).alerts).toMatchObject(newest);
     }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
   });
 
-  it.effect("keeps two quick changes while it waits for a save", () => {
+  it.effect("shows a short problem and its recovery as two updates during a stuck save", () => {
+    const { environment, start, machine } = fixture();
+    machine.latest = withMemory(0);
+    return Effect.gen(function* () {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const saves = yield* trackedSaves;
+      const alerts = yield* start.pipe(Effect.provideService(FileSystem.FileSystem, saves.fs));
+      const client = yield* open(alerts);
+      yield* client.until(isAnnounced);
+      yield* saves.untilLanded(hasRule("diskSpace"));
+      yield* TestClock.adjust("1500 millis");
+      const release = yield* saves.hold;
+      yield* alerts.snoozeAlert(DISK_ID).pipe(Effect.forkScoped);
+      yield* Queue.take(saves.started);
+
+      yield* TestClock.adjust("500 millis");
+      machine.latest = { ...withMemory(99), sampledAtMs: 2000 };
+      yield* alerts.machineChanged;
+      yield* TestClock.adjust("2 seconds");
+      machine.latest = { ...withMemory(0), sampledAtMs: 4000 };
+      yield* alerts.machineChanged;
+      yield* release;
+      const saved = yield* saves.untilLanded(hasRule("memoryPressure"));
+      expect(saved[1]).toMatchObject({ announcedAtMs: 2000, active: false });
+
+      // No alerts mark the end of what the client saw.
+      yield* settings.updateSettings(ALL_OFF);
+      const seen: Array<ReadonlyArray<string>> = [];
+      yield* client.until(({ active }) => {
+        seen.push(active.map(({ rule }) => rule));
+        return active.length === 0;
+      });
+      expect(seen).toEqual([["diskSpace"], ["diskSpace", "memoryPressure"], ["diskSpace"], []]);
+    }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
+  });
+
+  it.effect("shows changes at once while one slow save follows another", () => {
     const { environment, start, machine } = fixture();
     machine.latest = withMemory(0);
     return Effect.gen(function* () {
       const saves = yield* trackedSaves;
-      const release = yield* saves.hold;
+      const releaseFirst = yield* saves.hold;
       const alerts = yield* start.pipe(Effect.provideService(FileSystem.FileSystem, saves.fs));
       yield* Queue.take(saves.started);
+      yield* TestClock.adjust("100 millis");
       machine.latest = withMemory(99);
       yield* alerts.machineChanged;
+      expect(yield* currentAlerts(alerts)).toMatchObject([
+        { rule: "diskSpace", announcedAtMs: 0 },
+        { rule: "memoryPressure", announcedAtMs: 100 },
+      ]);
+
+      const releaseSecond = yield* saves.hold;
+      yield* releaseFirst;
+      expect(yield* Queue.take(saves.landed)).toMatchObject([{ rule: "diskSpace" }]);
+      yield* Queue.take(saves.started);
+      yield* alerts.snoozeAlert(DISK_ID);
+      expect(yield* currentAlerts(alerts)).toMatchObject([
+        { snoozedUntilMs: 3_600_100 },
+        { rule: "memoryPressure" },
+      ]);
+      yield* alerts.unsnoozeAlert(DISK_ID);
       machine.latest = withMemory(0);
       yield* alerts.machineChanged;
-      yield* release;
-      expect(yield* Queue.take(saves.landed)).toMatchObject([{ rule: "diskSpace" }]);
+      expect(yield* currentAlerts(alerts)).toMatchObject([{ snoozedUntilMs: null }]);
+      expect(yield* Queue.size(saves.started)).toBe(0);
+
+      yield* releaseSecond;
+      expect(yield* Queue.take(saves.landed)).toMatchObject([{}, { active: true }]);
       expect(yield* Queue.take(saves.landed)).toMatchObject([
-        { rule: "diskSpace" },
-        { rule: "memoryPressure", announcedAtMs: 0 },
+        { rule: "diskSpace", active: true, snoozedUntilMs: null },
+        { rule: "memoryPressure", announcedAtMs: 100, active: false },
       ]);
     }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
   });
@@ -407,7 +475,6 @@ describe("monitor alerts", () => {
       const alerts = yield* start.pipe(Effect.provideService(FileSystem.FileSystem, saves.fs));
       const client = yield* open(alerts);
       yield* Queue.take(saves.started);
-      yield* TestClock.adjust("3 seconds");
       yield* client.until(isAnnounced);
       yield* settings.updateSettings({ monitorAlerts: { diskSpace: { enabled: false } } });
       yield* client.until(({ active }) => active.length === 0);
@@ -419,29 +486,67 @@ describe("monitor alerts", () => {
     }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
   });
 
-  it.effect.each(["before", "after"])("closes during a stuck save, %s it is given up", (when) => {
+  it.effect.each(["before", "after"])(
+    "ignores a late save of a closed service that lands %s the next one saves",
+    (order) => {
+      const { environment, start } = fixture();
+      return Effect.gen(function* () {
+        const oldSaves = yield* trackedSaves;
+        const oldScope = yield* Scope.make();
+        const old = yield* start.pipe(
+          Effect.provideService(FileSystem.FileSystem, oldSaves.fs),
+          Scope.provide(oldScope),
+        );
+        yield* oldSaves.untilLanded(hasRule("diskSpace"));
+        yield* Queue.take(oldSaves.started);
+        const releaseOld = yield* oldSaves.hold;
+        yield* old.snoozeAlert(DISK_ID).pipe(Effect.forkScoped);
+        yield* Queue.take(oldSaves.started);
+        yield* Scope.close(oldScope, Exit.void);
+
+        yield* Effect.gen(function* () {
+          const saves = yield* trackedSaves;
+          const release = order === "before" ? yield* saves.hold : Effect.void;
+          const alerts = yield* start.pipe(Effect.provideService(FileSystem.FileSystem, saves.fs));
+          if (order === "before") {
+            yield* releaseOld;
+            expect(yield* oldSaves.untilLanded(isSnoozed)).toHaveLength(1);
+            yield* release;
+            yield* saves.untilLanded(hasRule("diskSpace"));
+          } else {
+            yield* alerts.snoozeAlert(DISK_ID);
+            yield* saves.untilLanded(isSnoozed);
+            yield* alerts.unsnoozeAlert(DISK_ID);
+            yield* saves.untilLanded((saved) => !isSnoozed(saved));
+            yield* releaseOld;
+            expect(yield* oldSaves.untilLanded(isSnoozed)).toHaveLength(1);
+          }
+        }).pipe(Effect.scoped);
+
+        expect(yield* currentAlerts(yield* start)).toMatchObject([
+          { id: DISK_ID, announcedAtMs: 0, snoozedUntilMs: null },
+        ]);
+      }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
+    },
+  );
+
+  it.effect("closes during a stuck save, and starts no other save after that", () => {
     const { environment, start } = fixture();
     return Effect.gen(function* () {
       const saves = yield* trackedSaves;
       const release = yield* saves.hold;
       const scope = yield* Scope.make();
-      const alerts = yield* start.pipe(
-        Effect.provideService(FileSystem.FileSystem, saves.fs),
-        Scope.provide(scope),
-      );
+      const tracked = start.pipe(Effect.provideService(FileSystem.FileSystem, saves.fs));
+      const alerts = yield* tracked.pipe(Scope.provide(scope));
       yield* Queue.take(saves.started);
-      if (when === "after") {
-        const client = yield* open(alerts);
-        yield* TestClock.adjust("3 seconds");
-        yield* client.until(isAnnounced);
-      }
-      const closed = yield* Scope.close(scope, Exit.void).pipe(
-        Effect.timeoutOption("1 minute"),
-        Effect.forkScoped({ startImmediately: true }),
-      );
-      yield* TestClock.adjust("1 minute");
-      expect(Option.isSome(yield* Fiber.join(closed))).toBe(true);
+      yield* alerts.snoozeAlert(DISK_ID);
+      yield* Scope.close(scope, Exit.void);
+      yield* alerts.snoozeAlert(DISK_ID);
       yield* release;
+      expect(isSnoozed(yield* Queue.take(saves.landed))).toBe(false);
+      // The next write is that of the next service, which knows nothing about the snooze.
+      yield* tracked;
+      expect(isSnoozed(yield* Queue.take(saves.landed))).toBe(false);
     }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
   });
 
@@ -481,12 +586,8 @@ describe("monitor alerts", () => {
         machine.latest = latest;
         yield* alerts.machineChanged;
       }
-      // Announced, snoozed, recovered, and clear for 10 minutes. The test clock can run ahead of
-      // these saves, which are real file work.
-      for (let save = 0; save < 3; save++) yield* Queue.take(saves.landed);
-      expect(yield* Queue.take(saves.landed)).toMatchObject([
-        { target: "/data", announcedAtMs: null, snoozedUntilMs: 3_600_000 },
-      ]);
+      const cleared = yield* saves.untilLanded(([saved]) => saved?.announcedAtMs === null);
+      expect(cleared).toMatchObject([{ target: "/data", snoozedUntilMs: 3_600_000 }]);
       yield* alerts.unsnoozeAlert(DISK_ID);
       expect(yield* Queue.take(saves.landed)).toEqual([]);
     }).pipe(Effect.provide(Layer.merge(environment, reachableSettings)));
