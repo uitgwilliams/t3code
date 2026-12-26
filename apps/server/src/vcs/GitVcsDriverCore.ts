@@ -70,6 +70,7 @@ import {
 } from "./VcsProcess.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 import { removeLinkedWorktree, WORKTREE_REMOVE_TIMEOUT_MS } from "./worktreeRemoval.ts";
+import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import {
   parseRemoteNames,
@@ -1418,6 +1419,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const random = yield* SecureRandom.SecureRandom;
   const hostPlatform = yield* HostProcess.Platform;
   const serviceScope = yield* Effect.scope;
+  const worktreeRootGuard = yield* makeWorktreeRootGuard;
   // Keyed by worktree path: a refresh writes beside the index, so removal stops it first.
   const indexRefreshes = yield* FiberMap.make<string>();
   const automaticFetchInterval = yield* VcsAutomaticFetchInterval;
@@ -9956,7 +9958,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
   });
 
-  const createWorktree = Effect.fn("createWorktree")(function* (
+  const rootUnavailable = (operation: string, cwd: string) => (cause: Error) =>
+    new GitCommandError({ operation, command: "git worktree", cwd, detail: cause.message, cause });
+
+  /** The new worktree's path, once its location is known to be there. Makes nothing in Git. */
+  const locateWorktree = Effect.fn("locateWorktree")(function* (
     input: VcsCreateWorktreeInput,
     options: GitVcsDriver.CreateWorktreeOptions | undefined,
     resolveCommonDir: ReturnType<typeof readGitCommonDir>,
@@ -9987,8 +9993,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       });
     }
     const targetBranch = input.newRefName ?? input.refName;
+    // Before the branch exists, so a disconnected worktree drive leaves nothing behind.
+    const claimRoot = (target: string) =>
+      worktreeRootGuard
+        .claim(target, options?.worktreesDirectory)
+        .pipe(Effect.mapError(rootUnavailable("GitVcsDriver.createWorktree", input.cwd)));
     const resolveWorktreePath = Effect.gen(function* () {
-      if (input.path != null) return input.path;
+      if (input.path != null) {
+        yield* claimRoot(path.resolve(input.cwd, input.path));
+        return input.path;
+      }
       // Resolve sub/.. before taking the basename.
       const repoName = path.basename(path.resolve(input.cwd));
       const parentDir = resolveWorktreesDirectory(
@@ -10014,14 +10028,45 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         prefix += character;
       }
       const basePath = path.join(parentDir, repoName, `${prefix}-${Hex.encode(hash).slice(0, 16)}`);
+      yield* claimRoot(basePath);
       return basePath;
     });
+    return yield* resolveWorktreePath;
+  });
+
+  /** True when Git still registers `worktreePath`, now missing, and `branch` is free elsewhere. */
+  const replacesMissing = Effect.fnUntraced(function* (
+    cwd: string,
+    worktreePath: string,
+    branch: string,
+  ) {
+    if (!(yield* worktreeRootGuard.mayHaveCustomRoot)) return false;
+    yield* worktreeRootGuard
+      .checkForget(worktreePath)
+      .pipe(Effect.mapError(rootUnavailable("GitVcsDriver.createWorktree", cwd)));
+    const listed = yield* executeWorktreeList("GitVcsDriver.createWorktree.listWorktrees", cwd, []);
+    const target = yield* worktreeRootGuard.location(worktreePath);
+    const entries = listed.stdout.split("\0\0").map((entry) => entry.split("\0"));
+    const others = entries.filter(([first = ""]) => path.resolve(first.slice(9)) !== target);
+    // `--force` would also check out a branch that another worktree has.
+    return (
+      others.length < entries.length &&
+      !others.some((entry) => entry.includes(`branch refs/heads/${branch}`))
+    );
+  });
+
+  const createWorktree = Effect.fn("createWorktree")(function* (
+    input: VcsCreateWorktreeInput,
+    options: GitVcsDriver.CreateWorktreeOptions | undefined,
+    resolveCommonDir: ReturnType<typeof readGitCommonDir>,
+  ) {
+    const rawWorktreePath = yield* locateWorktree(input, options, resolveCommonDir);
+    const targetBranch = input.newRefName ?? input.refName;
     const newRefName = input.newRefName;
     // Read sparse patterns before the branch exists so a missing pattern file leaves nothing behind.
     // Older Git still creates worktrees normally, but cannot prove ownership for cancellation.
-    const { rawWorktreePath, sparsePatterns, addHelp } = yield* Effect.all(
+    const { sparsePatterns, addHelp } = yield* Effect.all(
       {
-        rawWorktreePath: resolveWorktreePath,
         sparsePatterns: readWorktreeSparsePatterns(input.cwd, input.refName),
         addHelp: newRefName
           ? executeGit(
@@ -10109,6 +10154,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             worktreePath = `${basePath}-${suffix}`;
           }
         }
+        const force =
+          options?.replaceMissing === true &&
+          (yield* replacesMissing(input.cwd, worktreePath, targetBranch));
         const stockCheckout = executeGitWithStableDiagnostics(
           "GitVcsDriver.createWorktree",
           input.cwd,
@@ -10117,6 +10165,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             `checkout.workers=${checkoutWorkers}`,
             "worktree",
             "add",
+            ...(force ? ["--force"] : []),
             ...(sparsePatterns === null ? [] : ["--no-checkout"]),
             ...(lockReason ? ["--lock", "--reason", lockReason] : []),
             "--",
@@ -10816,6 +10865,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // folder than this path. Resolving it once keeps Git, the folder deletion
     // in removeLinkedWorktree, and the leftover cleanup below on one directory.
     const target = path.resolve(input.cwd, input.path);
+    // Git unregisters a worktree whose folder is missing, and a disconnected drive's are.
+    yield* worktreeRootGuard
+      .checkForget(target)
+      .pipe(Effect.mapError(rootUnavailable("GitVcsDriver.removeWorktree", input.cwd)));
     yield* FiberMap.remove(indexRefreshes, target);
     const result = yield* removeLinkedWorktree({
       operation: "GitVcsDriver.removeWorktree",
@@ -10883,6 +10936,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const pruneWorktrees: GitVcsDriver.GitVcsDriver["Service"]["pruneWorktrees"] = Effect.fn(
     "pruneWorktrees",
   )(function* (input) {
+    // A plain prune forgets every worktree whose folder is missing, and a disconnected drive's are.
+    if (yield* worktreeRootGuard.mayHaveCustomRoot) {
+      const { cwd, path: missing } = input;
+      if (missing === undefined) return;
+      if (yield* fileSystem.exists(missing).pipe(Effect.orElseSucceed(() => true))) return;
+      return yield* removeWorktree({ cwd, path: missing });
+    }
     yield* executeGit("GitVcsDriver.pruneWorktrees", input.cwd, ["worktree", "prune"], {
       timeoutMs: 15_000,
       fallbackErrorDetail: "git worktree prune failed",
@@ -11382,6 +11442,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       return yield* createWorktree(input, options, resolveCommonDir).pipe(
         Effect.ensuring(invalidateWorktreeCreationCaches(input.cwd, resolveCommonDir)),
       );
+    }),
+    claimWorktreePath: Effect.fnUntraced(function* (input, options) {
+      if (options.worktreesDirectory || (yield* worktreeRootGuard.mayHaveCustomRoot))
+        yield* locateWorktree(input, options, readGitCommonDir(input.cwd));
     }),
     updateWorktreeSubmodules,
     clearWorktreeCheckoutCache: checkoutCache?.clear ?? Effect.void,

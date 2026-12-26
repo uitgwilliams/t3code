@@ -6,10 +6,11 @@ import {
 } from "@t3tools/contracts";
 // oxlint-disable effecttsgo/node-builtin-import -- builds real git repositories on disk with synchronous writes and git child processes
 import * as NodeFS from "node:fs";
+import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 import * as NodeChildProcess from "node:child_process";
 
-import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, it } from "@effect/vitest";
 import * as Context from "effect/Context";
@@ -82,6 +83,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 import * as GitManager from "./GitManager.ts";
 
 /** A change request the fake host reports. Omitted fields read as an open, undated request. */
@@ -705,6 +707,8 @@ function makeManager(input?: {
   providers?: ReadonlyArray<ServerProvider>;
   serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
   setupScriptRunner?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"];
+  /** Runs against the manager's own state directory before it is made. */
+  beforeStart?: (guard: Effect.Success<typeof makeWorktreeRootGuard>) => Effect.Effect<void>;
   defaultBranchRead?: Deferred.Deferred<void>;
   gitCommands?: string[];
   gitSpawnGate?: {
@@ -759,7 +763,7 @@ function makeManager(input?: {
               );
           });
         }),
-      ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)))
+      ).pipe(Layer.provide(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer)))
     : Layer.empty;
   const defaultBranchRead = input?.defaultBranchRead;
   const gitVcsDriver = defaultBranchRead
@@ -778,10 +782,12 @@ function makeManager(input?: {
         ),
       )
     : GitVcsDriver.layer;
-  const layerVcsDriver = (watchesGitSpawns ? Layer.fresh(gitVcsDriver) : gitVcsDriver).pipe(
+  const layerVcsDriver = (
+    watchesGitSpawns || input?.beforeStart ? Layer.fresh(gitVcsDriver) : gitVcsDriver
+  ).pipe(
     Layer.provide(layerGitDriverSpawner),
     Layer.provideMerge(VcsProcess.layer),
-    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer)),
     Layer.provideMerge(layerServerConfig),
   );
   const layerSourceControlRegistry = Layer.effect(
@@ -840,7 +846,7 @@ function makeManager(input?: {
   ).pipe(
     Layer.provideMerge(layerSourceControlRegistry),
     Layer.provideMerge(layerVcsDriver),
-    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer)),
   );
   const layerStores = Layer.merge(ProjectionStore.layer, ProjectStore.layer).pipe(
     Layer.provideMerge(SqlitePersistence.layerMemory),
@@ -851,8 +857,13 @@ function makeManager(input?: {
     if (input?.seed !== undefined) {
       yield* input.seed.pipe(Effect.provideContext(stores), Effect.orDie);
     }
-    const manager = yield* GitManager.make.pipe(
-      Effect.provide(layerManager),
+    const beforeStart = input?.beforeStart ?? (() => Effect.void);
+    // Built in the test's scope: the state directory has to outlive this effect.
+    const services = yield* Layer.build(layerManager);
+    const manager = yield* makeWorktreeRootGuard.pipe(
+      Effect.flatMap(beforeStart),
+      Effect.andThen(GitManager.make),
+      Effect.provideContext(services),
       Effect.provideContext(stores),
     );
     return { manager, providerCalls };
@@ -865,7 +876,7 @@ const layerGitManagerTest = layerGitFixtureTemplates.pipe(
   Layer.provideMerge(GitVcsDriver.layer),
   Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-git-manager-test-" })),
   Layer.provideMerge(VcsProcess.layer),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer)),
 );
 
 it.layer(layerGitManagerTest)("GitManager", (it) => {
@@ -5402,6 +5413,78 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       expect(
         (yield* runGit(result.worktreePath as string, ["rev-parse", "HEAD"])).stdout.trim(),
       ).toBe((yield* runGit(repoDir, ["rev-parse", "fork-seed/feature/pr-fork"])).stdout.trim());
+    }),
+  );
+
+  it.effect.each([
+    "an invalid location",
+    "a missing location holding the new worktree",
+    "a missing location at the new worktree",
+  ] as const)("makes no pull request branch for %s", (location) =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("t3code-git-manager-");
+      yield* initRepo(repoDir);
+      const originDir = yield* createBareRemote();
+      yield* runGit(repoDir, ["remote", "add", "origin", originDir]);
+      yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+      yield* runGit(repoDir, ["checkout", "-b", "feature/pr-refused"]);
+      NodeFS.writeFileSync(NodePath.join(repoDir, "refused.txt"), "refused\n");
+      yield* runGit(repoDir, ["add", "refused.txt"]);
+      yield* runGit(repoDir, ["commit", "-m", "PR branch"]);
+      yield* runGit(repoDir, ["push", "origin", "HEAD:refs/pull/82/head"]);
+      yield* runGit(repoDir, ["checkout", "main"]);
+      yield* runGit(repoDir, ["branch", "-D", "feature/pr-refused"]);
+      const drive = yield* makeTempDir("t3code-drive-");
+      // A location used earlier, mounted inside the current one.
+      const holding = NodePath.join(drive, NodePath.basename(repoDir));
+      const commonDir = NodeFS.realpathSync(NodePath.join(repoDir, ".git"));
+      const hash = NodeCrypto.createHash("sha256")
+        .update(`${commonDir}\0feature/pr-refused`)
+        .digest("hex")
+        .slice(0, 16);
+      const mounted =
+        location === "a missing location at the new worktree"
+          ? NodePath.join(holding, `feature-pr-refused-${hash}`)
+          : holding;
+
+      const { manager } = yield* makeManager({
+        providerScenario: {
+          pullRequest: {
+            number: 82,
+            title: "Refused PR",
+            url: "https://github.com/pingdotgg/codething-mvp/pull/82",
+            baseRefName: "main",
+            headRefName: "feature/pr-refused",
+            state: "open",
+          },
+        },
+        serverSettings: {
+          worktreesDirectory: location === "an invalid location" ? "not/absolute" : drive,
+        },
+        beforeStart: (guard) =>
+          location === "an invalid location"
+            ? Effect.void
+            : guard
+                .claim(mounted, mounted)
+                .pipe(
+                  Effect.andThen(
+                    Effect.sync(() => NodeFS.renameSync(mounted, `${mounted}-unplugged`)),
+                  ),
+                  Effect.orDie,
+                ),
+      });
+
+      const refusal = yield* preparePullRequestThread(manager, {
+        cwd: repoDir,
+        reference: "82",
+        mode: "worktree",
+      }).pipe(Effect.flip);
+
+      expect(refusal.message).toContain(
+        location === "an invalid location" ? "must be an absolute folder" : "is not available",
+      );
+      expect((yield* runGit(repoDir, ["branch", "--list", "*pr-refused*"])).stdout).toBe("");
+      expect(NodeFS.existsSync(mounted)).toBe(false);
     }),
   );
 

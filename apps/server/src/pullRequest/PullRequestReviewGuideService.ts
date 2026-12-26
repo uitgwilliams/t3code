@@ -42,6 +42,7 @@ import * as PullRequestService from "./PullRequestService.ts";
 import { ownPullRequestRepositories, pullRequestSyncKey } from "./pullRequestSyncKey.ts";
 import { reviewGuideInputFromPullRequest } from "./pullRequestReviewGuideInput.ts";
 import { normalizeReviewGuide, parseReviewGuideChange } from "./pullRequestReviewGuideNormalize.ts";
+import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 
 const COMMIT_HASH_PATTERN = /^[0-9a-f]{7,64}$/;
 
@@ -77,6 +78,7 @@ const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const paths = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
+  const rootGuard = yield* makeWorktreeRootGuard;
   const serviceScope = yield* Effect.scope;
   const random = yield* SecureRandom.SecureRandom;
   const runs = yield* Ref.make<ReadonlyMap<string, PullRequestReviewGuideRun>>(new Map());
@@ -166,6 +168,17 @@ const make = Effect.gen(function* () {
           "The worktree location must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.",
       });
     }
+    const claimRoot = rootGuard.claim(checkoutParent, worktreesDirectory).pipe(
+      Effect.mapError(
+        (cause) =>
+          new PullRequestOperationError({
+            operation: "generateReviewGuide",
+            detail: cause.message,
+            cause,
+          }),
+      ),
+    );
+    yield* claimRoot;
     // Identity names can be stale; the identity keeps a remote's URL before or after insteadOf.
     const names = yield* git
       .execute({
@@ -317,6 +330,8 @@ const make = Effect.gen(function* () {
       },
       { concurrency: 4 },
     );
+    // Fetching can take minutes, long enough for the drive to go.
+    yield* claimRoot;
     const directory = yield* fileSystem.makeDirectory(checkoutParent, { recursive: true }).pipe(
       Effect.andThen(
         fileSystem.makeTempDirectoryScoped({
@@ -334,6 +349,7 @@ const make = Effect.gen(function* () {
       ),
     );
     const path = `${directory}/checkout`;
+    yield* claimRoot;
     yield* git.execute({
       operation: "PullRequestReviewGuideService.addWorktree",
       cwd: workspaceRoot,

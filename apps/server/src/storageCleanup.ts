@@ -76,6 +76,7 @@ import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { isNetworkPath, isWslSharePath } from "@t3tools/shared/path";
+import { makeWorktreeRootGuard } from "./worktreeRootGuard.ts";
 
 const decodeCleanupThread = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
@@ -558,6 +559,7 @@ const make = Effect.gen(function* () {
   const pendingSettleScripts = yield* PendingSettleScripts.PendingSettleScripts;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const rootGuard = yield* makeWorktreeRootGuard;
   const taskFolders = yield* TaskFolders.TaskFolders;
   const platform = yield* HostProcess.Platform;
   const limits: StorageCleanupSweepLimits = {
@@ -2201,6 +2203,7 @@ const make = Effect.gen(function* () {
         if (commits === null) return "unpublished commits";
         const unpublished = yield* commitsOutsideRemotes(commonDir, commits, [], commonDir);
         if (unpublished?.length !== 0) return "unpublished commits";
+        yield* rootGuard.checkForget(expected);
         if (yield* fs.exists(worktree)) return "worktree path is in use";
         yield* fs.remove(adminDir, { recursive: true });
         entries.push({

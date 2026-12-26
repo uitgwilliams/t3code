@@ -63,6 +63,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { storageCleanupPullRequestMerged, storageCleanupThreadIdle } from "./storageCleanup.ts";
 import { CodexProviderCapabilities } from "./orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import { makeWorktreeRootGuard } from "./worktreeRootGuard.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -2891,6 +2892,7 @@ describe("orphan worktree reports", () => {
           const customFolder = yield* fs.realPath(
             yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-real-worktrees-" }),
           );
+          yield* (yield* makeWorktreeRootGuard).claim(customFolder, customFolder);
           const realWorktree = `${customFolder}/seeded`;
           yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "seeded", realWorktree]);
           fixture.setSettings({ worktreesDirectory: customFolder });
@@ -2915,6 +2917,56 @@ describe("orphan worktree reports", () => {
           );
           expect(yield* fs.exists(realWorktree)).toBe(customFolderOutcome === "kept");
           expect(yield* fs.exists(fixture.worktree)).toBe(false);
+        }),
+      ),
+  );
+
+  it.live.each(["there", "missing"] as const)(
+    "drops leftover Git metadata of a custom worktrees folder only while it is there: %s",
+    (drive) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const fixture = yield* cleanupFixture();
+          const customFolder = `${yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-drive-" }),
+          )}/worktrees`;
+          yield* (yield* makeWorktreeRootGuard).claim(customFolder, customFolder);
+          const worktree = `${customFolder}/elsewhere`;
+          yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "elsewhere", worktree]);
+          const adminDir = (yield* fixture.command(worktree, [
+            "rev-parse",
+            "--absolute-git-dir",
+          ])).stdout.trim();
+          yield* fs.writeFileString(
+            `${fixture.config.stateDir}/storage-cleanup-leftovers.json`,
+            JSON.stringify([
+              {
+                adminDir,
+                entry: {
+                  kind: "worktree",
+                  outcome: "kept",
+                  reason: "Leftover",
+                  path: worktree,
+                  projectPath: fixture.repo,
+                  threadId: ThreadId.make("thread-elsewhere"),
+                  threadTitle: "elsewhere",
+                  bytes: null,
+                  files: null,
+                },
+              },
+            ]),
+          );
+          fixture.setSettings({ worktreesDirectory: customFolder });
+          if (drive === "there") yield* fs.remove(worktree, { recursive: true });
+          else yield* fs.rename(customFolder, `${customFolder}-unplugged`);
+
+          const { entries } = yield* fixture.service.runNow;
+
+          expect(entries.find((entry) => entry.path === worktree)?.outcome).toBe(
+            drive === "there" ? "removed" : "kept",
+          );
+          expect(yield* fs.exists(adminDir)).toBe(drive === "missing");
         }),
       ),
   );

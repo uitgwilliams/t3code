@@ -58,6 +58,7 @@ import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import { projectFolders, parseGitmodulesPaths } from "./WorkspaceFolders.ts";
 import { withWorkspaceLease } from "./workspaceLease.ts";
+import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 
 // Each worktree is a checkout: enough at once to finish four repositories together, few enough
 // to leave Git's server-wide process slots to running threads.
@@ -439,6 +440,7 @@ const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const config = yield* ServerConfig.ServerConfig;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const rootGuard = yield* makeWorktreeRootGuard;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const git = yield* GitWorkflowService.GitWorkflowService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
@@ -967,13 +969,29 @@ const make = Effect.gen(function* () {
       return true;
     });
 
+  // Before any change: a custom worktree location may be on a drive that is not there.
+  const checkRoot = Effect.fnUntraced(function* (
+    operation: "create" | "add-repository" | "remove",
+    target: string,
+    setting?: string,
+  ) {
+    if (operation === "remove" && (yield* exists(target))) return;
+    yield* (
+      operation === "remove" ? rootGuard.checkForget(target) : rootGuard.claim(target, setting)
+    ).pipe(
+      Effect.mapError((cause) => new TaskFolderError({ operation, detail: cause.message, cause })),
+    );
+  });
+
   const allocateRoot = Effect.fn("TaskFolders.allocateRoot")(function* (
     taskPlan: TaskFolderPlan,
     branch: string,
   ) {
+    const { worktreesDirectory } = yield* settings.getSettings.pipe(
+      Effect.orElseSucceed(() => ({ worktreesDirectory: "" })),
+    );
     const parent = resolveWorktreesDirectory(
-      (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => ({ worktreesDirectory: "" }))))
-        .worktreesDirectory,
+      worktreesDirectory,
       config.worktreesDir,
       path,
       yield* HostProcess.HomeDirectory,
@@ -1000,6 +1018,7 @@ const make = Effect.gen(function* () {
       path.basename(taskPlan.anchor) || "workspace",
       `${prefix}-${Hex.encode(hash).slice(0, 16)}`,
     );
+    yield* checkRoot("create", base, worktreesDirectory);
     const allocateFailed = fail("create", "Could not create the worktree folder");
     yield* fileSystem
       .makeDirectory(path.dirname(base), { recursive: true })
@@ -1052,6 +1071,10 @@ const make = Effect.gen(function* () {
     /** False when the folder's layout command never started: nothing to tear down. */
     laidOut = !neverLaidOut.has(taskFolder.root),
   ) {
+    // On a missing drive every checkout looks removed already.
+    const refusal = (target: string) => Effect.option(Effect.flip(rootGuard.checkForget(target)));
+    yield* checkRoot("remove", taskFolder.root);
+    yield* checkRoot("remove", taskFolder.projectPath);
     const removed: string[] = [];
     const kept: Array<{ path: string; reason: string }> = [];
     let remaining = taskFolder.repositories;
@@ -1078,6 +1101,7 @@ const make = Effect.gen(function* () {
       const allGo = Effect.gen(function* () {
         if (input.checkUnused) yield* input.checkUnused;
         for (const checkout of checkouts) {
+          if (Option.isSome(yield* refusal(checkout.worktreePath))) return false;
           if (!(yield* exists(checkout.worktreePath))) continue;
           if ((yield* inspect(checkout, "teardown")).keep !== null) return false;
         }
@@ -1101,12 +1125,17 @@ const make = Effect.gen(function* () {
     if (input.checkUnused) yield* input.checkUnused;
     const removeOne = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
       if (!(yield* exists(checkout.worktreePath))) {
+        const refused = yield* refusal(checkout.worktreePath);
+        if (Option.isSome(refused)) {
+          kept.push({ path: checkout.worktreePath, reason: refused.value.message });
+          return false;
+        }
         // Before layout, a missing checkout is one Git never made. A prune then could delete a
         // concurrent `git worktree add`'s folder before Git locks it.
         // An inspected removal may only delete metadata it has verified.
         if (laidOut && input.inspect === undefined) {
           yield* git
-            .pruneWorktrees({ cwd: checkout.repositoryPath })
+            .pruneWorktrees({ cwd: checkout.repositoryPath, path: checkout.worktreePath })
             .pipe(Effect.ignoreCause({ log: true }));
         }
         return true;
@@ -1618,7 +1647,10 @@ const make = Effect.gen(function* () {
               layoutStarted
                 ? Effect.forEach(
                     checkedOutFrom,
-                    (cwd) => git.pruneWorktrees({ cwd }).pipe(Effect.ignoreCause({ log: true })),
+                    (cwd) =>
+                      git
+                        .pruneWorktrees({ cwd, path: mapped(current(), cwd) })
+                        .pipe(Effect.ignoreCause({ log: true })),
                     { concurrency: REPOSITORY_CONCURRENCY, discard: true },
                   )
                 : Effect.void,
@@ -1721,6 +1753,7 @@ const make = Effect.gen(function* () {
             `${folder.name} lies outside the folders this thread's worktree was laid out for. Start a new worktree thread to include it.`,
           );
         const worktreePath = mapped(taskFolder, repositoryPath);
+        yield* checkRoot("add-repository", worktreePath);
         const insideLinkedProject =
           !taskFolder.projectIsWorktree &&
           isWithinRoot(path, repositoryPath, taskFolder.projectRoot) &&
@@ -1953,6 +1986,9 @@ const make = Effect.gen(function* () {
     projectCommands,
     recreate,
   }) {
+    const checkouts = taskFolder.repositories.map((repository) => repository.worktreePath);
+    for (const target of [taskFolder.root, taskFolder.projectPath, ...checkouts])
+      yield* checkRoot("create", target);
     const restoreFailed = fail("create", "Could not restore the worktrees");
     // A project that lays its own folder out rebuilds it; whatever is still missing after that
     // comes back as a plain checkout below.

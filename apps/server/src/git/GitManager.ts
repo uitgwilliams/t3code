@@ -4669,6 +4669,7 @@ export const make = Effect.gen(function* () {
       });
 
       const createPullRequestWorktree = Effect.fn("createPullRequestWorktree")(function* (
+        creationSettings: Effect.Success<typeof readWorktreeCreationSettings>,
         onWorktreeClaimed?: (path: string) => Effect.Effect<void>,
       ) {
         return yield* gitCore.createWorktree(
@@ -4679,7 +4680,7 @@ export const make = Effect.gen(function* () {
           },
           {
             ...(onWorktreeClaimed ? { progress: { onWorktreeClaimed } } : {}),
-            ...(yield* readWorktreeCreationSettings),
+            ...creationSettings,
             submodules: yield* projectSettingsFor(input).pipe(
               Effect.map(({ settings }) => settings.worktreeSubmodules),
               Effect.orElseSucceed(() => null),
@@ -4706,10 +4707,11 @@ export const make = Effect.gen(function* () {
             "This PR branch is already checked out in the main repo. Use Local, or switch the main repo off that branch before creating a worktree thread.",
         });
       }
+      const creationSettings = yield* readWorktreeCreationSettings;
       // Materializing would force this branch onto the head.
       if (existingBranchBeforeFetch !== null) {
         let isOnPullRequestHead = false;
-        const worktree = yield* createPullRequestWorktree((cwd) =>
+        const worktree = yield* createPullRequestWorktree(creationSettings, (cwd) =>
           refreshNewWorktree(cwd).pipe(
             Effect.catch((error) =>
               Effect.logWarning(
@@ -4737,6 +4739,11 @@ export const make = Effect.gen(function* () {
         };
       }
 
+      // Before the branch is made: the new worktree's location may be on a missing drive.
+      yield* gitCore.claimWorktreePath(
+        { cwd: input.cwd, refName: localPullRequestBranch, path: null },
+        creationSettings,
+      );
       const settledHeadCommit =
         settledHeadSha === null
           ? null
@@ -4773,7 +4780,7 @@ export const make = Effect.gen(function* () {
         });
       }
 
-      const worktree = yield* createPullRequestWorktree();
+      const worktree = yield* createPullRequestWorktree(creationSettings);
       yield* configurePullRequestHeadUpstream(
         worktree.worktree.path,
         pullRequestWithRemoteInfo,

@@ -193,6 +193,8 @@ export class HandoffGit extends Context.Service<
       readonly submodules?: WorktreeSubmodules | null | undefined;
       /** True when the move arrived over a non-full-access peer link. */
       readonly fenced?: boolean | undefined;
+      /** Runs before any change, and again right before the checkout is made. */
+      readonly beforeCheckout?: Effect.Effect<void, HandoffGitStepError>;
       /** Commits the bundle also holds, each to become a new branch here. */
       readonly extras?:
         | ReadonlyArray<{ readonly branch: string; readonly commit: string }>
@@ -1924,6 +1926,7 @@ const make = Effect.gen(function* () {
       return Effect.forEach(undo.toReversed(), (step) => step, { discard: true });
     });
     return yield* Effect.gen(function* () {
+      yield* input.beforeCheckout ?? Effect.void;
       const repoRoot = yield* outPath(input.repoRoot, ["rev-parse", "--show-toplevel"]);
       const resolvedCommonDir = yield* outPath(repoRoot, [
         "rev-parse",
@@ -2217,6 +2220,7 @@ const make = Effect.gen(function* () {
               detail: "A checkout already sits where this one would go.",
             });
           }
+          yield* input.beforeCheckout ?? Effect.void;
           // Registered first: a failing checkout leaves the worktree behind.
           undo.push(
             git(repoRoot, [...NO_HOOKS_ARGS, "worktree", "remove", "--force", input.worktreePath], {

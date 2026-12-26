@@ -22,6 +22,7 @@ import * as Schema from "effect/Schema";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import type * as ServerConfig from "../config.ts";
 import type * as ServerSettings from "../serverSettings.ts";
+import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
@@ -146,6 +147,7 @@ export const layer: Layer.Layer<
     const taskFolders = yield* TaskFolders.TaskFolders;
     const threadCommands = yield* ThreadCommandExecutor.ThreadCommandExecutor;
     const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
+    const rootGuard = yield* makeWorktreeRootGuard;
 
     // Merges `from` into `to` by renaming; an entry `to` already has stays as it is there.
     const moveMissingEntries = Effect.fn("orchestrationV2.checkpointRollback.moveMissingEntries")(
@@ -330,7 +332,7 @@ export const layer: Layer.Layer<
                 gitWorkflow.createWorktree(
                   { cwd: checkout.repositoryPath, refName: branch, path: checkout.worktreePath },
                   // The restore that follows needs index.lock.
-                  { refreshIndexBeforeReturning: true },
+                  { refreshIndexBeforeReturning: true, replaceMissing: true },
                 ),
               ),
             ),
@@ -349,13 +351,14 @@ export const layer: Layer.Layer<
           yield* ensureProviderCanOpen;
           const project = yield* projects.get(context.thread.projectId);
           if (Option.isSome(project)) {
+            yield* rootGuard.claim(worktreePath);
             const recreate = gitWorkflow
               .pruneWorktrees({ cwd: project.value.workspaceRoot })
               .pipe(
                 Effect.andThen(
                   gitWorkflow.createWorktree(
                     { cwd: project.value.workspaceRoot, refName: branch, path: worktreePath },
-                    { refreshIndexBeforeReturning: true },
+                    { refreshIndexBeforeReturning: true, replaceMissing: true },
                   ),
                 ),
               );
