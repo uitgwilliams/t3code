@@ -3874,7 +3874,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 const updatedAt = yield* encodeThreadUpdatedAt(event.occurredAt);
                 writes.push(sql`${threadTouch(sql, event.threadId, updatedAt)} AND changes() > 0`);
               }
-              // As for messages, changes() must see the guarded upsert immediately before it.
+              // As for messages, changes() must see the guarded upsert immediately before it. An update
+              // that would revive an ended node stores no event either, and must not change the row.
               // Node readers use the provider IDs in payload_json. Clear older writers' copies on update.
               writes.push(
                 sql`${insert}
@@ -3897,6 +3898,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   SELECT 1 FROM orchestration_v2_projection_nodes
                   WHERE node_id = ${event.payload.id} AND payload_json = ${payloadJson}
                 )
+                ${encoded === undefined ? sql`` : sql`AND EXISTS (SELECT 1 FROM orchestration_events WHERE event_id = ${event.id})`}
                 ON CONFLICT(node_id) DO UPDATE SET
                   thread_id = excluded.thread_id,
                   run_id = excluded.run_id,
