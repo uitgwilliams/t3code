@@ -532,6 +532,9 @@ it.layer(NodeServices.layer)("build-cli-archive lockfile staging", (it) => {
               "1.2.0-beta.15",
             );
             yield* writePackageManifest(nodeModules, "node-addon-api", "7.1.1");
+            yield* fs.makeDirectory(path.join(nodeModules, "@cursor/sdk/dist"), {
+              recursive: true,
+            });
             const onnxDir = yield* writePackageManifest(nodeModules, "onnxruntime-node", "1.31.1");
             yield* writePackageManifest(nodeModules, "transcribe-cpp", "0.4.1");
             yield* writePackageManifest(nodeModules, "koffi", "3.3.6");

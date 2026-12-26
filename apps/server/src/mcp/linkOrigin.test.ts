@@ -1950,7 +1950,7 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
         assert.equal(liveMsg?.creationSource, "web");
         const msgAnswer = projection.messages.find((m) => m.id === `async-answer:${msgReq}`);
         assert.equal(msgAnswer?.createdBy, "user");
-        assert.equal(msgAnswer?.creationSource, "server");
+        assert.equal(msgAnswer?.creationSource, "web");
         const msgRun = projection.runs.find((r) => r.userMessageId === `async-answer:${msgReq}`);
         assert.equal(msgRun?.answersRuntimeRequestId, msgReq);
       }),
@@ -2008,7 +2008,7 @@ it.layer(makeTestLayer())("card answer guard (CA-1)", (it) => {
         const queuedMsg = after.messages.find((m) => m.id === `async-answer:${requestId}`);
         assert.equal(queuedMsg?.text, "Which option?\nAlpha");
         assert.equal(queuedMsg?.createdBy, "user");
-        assert.equal(queuedMsg?.creationSource, "server");
+        assert.equal(queuedMsg?.creationSource, "web");
 
         // Reorder remains allowed and preserves text & author
         const reorderRes = yield* call(localAgent, "t3_queue", {

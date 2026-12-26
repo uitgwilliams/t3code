@@ -2668,15 +2668,23 @@ it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {
         attachments: [],
         dispatchMode: { type: "start_immediately" },
       });
-      yield* orchestrator.dispatch({
-        type: "runtime-request.respond",
-        commandId: CommandId.make("runtime-async-question-suggestion-answer"),
-        createdBy: "user",
-        creationSource: "web",
-        threadId,
-        requestId,
-        answers: { color: "Blue", sizes: [], note: "" },
-      });
+      yield* orchestrator
+        .dispatch({
+          type: "runtime-request.respond",
+          commandId: CommandId.make("runtime-async-question-suggestion-answer"),
+          createdBy: "user",
+          creationSource: "web",
+          threadId,
+          requestId,
+          answers: { color: "Blue", sizes: [], note: "" },
+        })
+        .pipe(
+          Effect.provideService(AnsweringClient, {
+            sessionId: `${threadId}:client`,
+            authKind: "ownerUi",
+            agentOriginated: false,
+          }),
+        );
       const answered = yield* orchestrator.getThreadProjection(threadId);
       const answer = answered.messages.find(
         (message) => message.id === `async-answer:${requestId}`,
@@ -4724,7 +4732,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const message = messages.find((candidate) => candidate.id === card.answerId);
       assert.deepEqual(
         [message?.id, message?.createdBy, message?.creationSource],
-        [MessageId.make(`async-answer:${card.requestId}`), "user", "server"],
+        [MessageId.make(`async-answer:${card.requestId}`), "user", "web"],
       );
       assert.lengthOf(
         runs.filter((run) => run.userMessageId === card.answerId),

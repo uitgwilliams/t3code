@@ -5439,8 +5439,10 @@ describe("AcpAdapter", () => {
     Effect.gen(function* () {
       const promptResults = yield* Queue.unbounded<void>();
       const acp = yield* openAcpHarness({
+        flavor: { compactViaAdvertisedCommand: true },
         runtime: { onPrompt: () => Queue.take(promptResults).pipe(Effect.as(END_TURN)) },
       });
+      yield* acp.controller().emitAvailableCommands([{ name: "compact", description: "Compact" }]);
       const session = acp.harness.session;
       const providerThread = acp.thread.currentProviderThread();
       let read = acp.harness.events().length;
@@ -5479,9 +5481,8 @@ describe("AcpAdapter", () => {
       yield* acp.controller().emitSessionUpdate(reported, SESSION_ID, { isReplay: true });
       const replay = (yield* throughMetadata("replayed")).at(-1);
       assert(replay?.type === "provider_thread.updated");
-      assert.equal(replay.providerThread.contextUsage?.usedTokens, 3_000);
-      assert.notProperty(replay.providerThread.contextUsage!, "observedAt");
-      assert.notProperty(replay.providerThread.contextUsage!, "runId");
+      // Replayed history belongs to earlier turns, so it reports no current usage.
+      assert.isNull(replay.providerThread.contextUsage ?? null);
 
       const turn = yield* acp.turnInputFor(providerThread, "test prompt");
       yield* session.startTurn(turn);

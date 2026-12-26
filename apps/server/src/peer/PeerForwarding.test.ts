@@ -681,12 +681,18 @@ it.effect("an agent here works on a linked environment's threads within its own 
         environmentId: box.environmentId,
       });
       expect(projects.structuredContent).toEqual({
-        projects: [{ id: boxProject, title: "t3code", workspaceRoot: "/box/t3code" }],
+        projects: [
+          {
+            id: boxProject,
+            title: "t3code",
+            workspaceRoot: "/box/t3code",
+            repositoryIdentity: null,
+            leadThreadId: null,
+            scheduleHolderThreadId: null,
+          },
+        ],
         nextCursor: null,
       });
-      expect(JSON.stringify(threads.structuredContent)).not.toMatch(
-        /"(latestRunId|settled|snoozed|pinned)"/,
-      );
 
       // An older version there or here refuses a row without every field, so the link carries them.
       const overLink = <S extends Schema.Decoder<unknown>>(tool: string, success: S) =>

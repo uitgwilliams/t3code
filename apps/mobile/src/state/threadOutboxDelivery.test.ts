@@ -471,6 +471,7 @@ describe("thread outbox recovery rollback", () => {
       expect(appAtomRegistry.get(threadComposerErrorsAtom)[threadKey]).toEqual({
         message: "rejected",
         messageId: message.messageId,
+        blockedByBackgroundWork: false,
       });
     }),
   );
@@ -506,7 +507,11 @@ describe("thread outbox recovery rollback", () => {
       expect(restored.runtimeMode).toBe("approval-required");
       expect(composerDrafts.getComposerDraftSnapshot(leadKey)).toEqual(leadDraft);
       expect(appAtomRegistry.get(threadComposerErrorsAtom)).toEqual({
-        [workerKey]: { message: "rejected", messageId: message.messageId },
+        [workerKey]: {
+          message: "rejected",
+          messageId: message.messageId,
+          blockedByBackgroundWork: false,
+        },
       });
       expect(remainingMessages()).toEqual([]);
     }),
@@ -524,7 +529,11 @@ describe("thread outbox recovery rollback", () => {
         appAtomRegistry.get(threadComposerErrorsAtom)[
           `${message.environmentId}:${message.threadId}`
         ],
-      ).toEqual({ message: "rejected", messageId: message.messageId });
+      ).toEqual({
+        message: "rejected",
+        messageId: message.messageId,
+        blockedByBackgroundWork: false,
+      });
     }),
   );
 

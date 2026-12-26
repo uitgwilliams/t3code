@@ -1537,7 +1537,7 @@ describe("ClaudeAdapter query policy, launch args, MCP config & redaction", () =
           environment: { CLAUDE_CONFIG_DIR: configDir },
           fileSystem: {
             ...fileSystem,
-            exists: (file) => Effect.suspend(() => (lookups.push(file), fileSystem.exists(file))),
+            stat: (file) => Effect.suspend(() => (lookups.push(file), fileSystem.stat(file))),
             // Another checkout's folder comes first, whatever order the disk lists them in.
             readDirectoryEntries: (directory) =>
               fileSystem

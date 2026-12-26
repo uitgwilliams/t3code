@@ -1001,9 +1001,9 @@ describe("MessagesTimeline work rows", () => {
         optimisticMessages: [],
       }),
     );
+    // A retry stays out of work groups, so one click opens its detail.
     await click(screen.button(/Retrying provider/));
     await act(() => vi.advanceTimersByTimeAsync(100));
-    await click(screen.buttons(/Retrying provider/).at(-1)!);
     expect(screen.text()).toContain("Provider unreachable.");
 
     await act(() => vi.advanceTimersByTimeAsync(20_000));

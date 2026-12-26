@@ -232,7 +232,7 @@ it.live.each([
           markDisconnected: () => Effect.void,
           awaitInvalidation: () => Effect.never,
         }),
-        Layer.mock(AnalyticsService.AnalyticsService)({ recordOwners: () => Effect.void }),
+        Layer.mock(AnalyticsService.AnalyticsService)({ watchOwners: () => Effect.void }),
         Layer.mock(ServerEnvironment.ServerEnvironment)({
           getEnvironmentId: Effect.succeed(environmentId),
         }),
@@ -710,7 +710,7 @@ it.effect("shares one OperationsRefreshHub across two WebSocket connections", ()
       }),
       Layer.mock(AnalyticsService.AnalyticsService)({
         record: () => Effect.succeed(true),
-        recordOwners: () => Effect.void,
+        watchOwners: () => Effect.void,
       }),
       Layer.mock(ServerEnvironment.ServerEnvironment)({
         getEnvironmentId: Effect.succeed(environmentId),

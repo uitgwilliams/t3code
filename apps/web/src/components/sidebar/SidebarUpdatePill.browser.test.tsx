@@ -13,7 +13,6 @@ import type {
   UpdateEverythingMachine,
   UpdateEverythingRun,
 } from "./updateEverything.logic";
-import { CALM_HOST_PRESSURE } from "@t3tools/contracts/resourceTelemetry";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useThreadUndoNotice } from "../../hooks/showThreadUndoNotice";
 
@@ -120,6 +119,7 @@ vi.mock("../../state/entities", async (original) => ({
 vi.mock("../../state/presentation", async (original) => {
   const actual = await original<typeof import("../../state/presentation")>();
   const { Atom } = await import("effect/reactivity");
+  const { CALM_HOST_PRESSURE } = await import("@t3tools/contracts/resourceTelemetry");
   return {
     ...actual,
     environmentPresentations: {

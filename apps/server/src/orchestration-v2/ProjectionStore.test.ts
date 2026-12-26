@@ -15270,6 +15270,8 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           "SCAN t USING INDEX orchestration_v2_projection_threads_active_shell_idx",
         );
         assert.include(plan, "orchestration_v2_projection_threads_pull_request_watch_idx");
+        // Later tests decode every thread in this shared store, and these payloads are partial.
+        yield* sql`DELETE FROM orchestration_v2_projection_threads WHERE project_id = ${projectId}`;
       }),
   );
 

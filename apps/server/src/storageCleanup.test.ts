@@ -40,6 +40,7 @@ import {
   type StorageCleanupReport,
 } from "@t3tools/contracts/settings";
 import type { TerminalSummary } from "@t3tools/contracts/terminal";
+import { XcodeGitLocation } from "@t3tools/shared/shell";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "./config.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
@@ -6164,7 +6165,11 @@ describe("bounded storage cleanup sweeps", () => {
           const darwinFixture = yield* cleanupFixture({
             ...DEFAULT_SERVER_SETTINGS.storageCleanup,
             worktreeAfterDays: 8,
-          }).pipe(Effect.provideService(HostProcess.Platform, "darwin"));
+          }).pipe(
+            Effect.provideService(HostProcess.Platform, "darwin"),
+            // On macOS /usr/bin/git counts as Apple's shim, so name it as the real git behind it.
+            Effect.provideService(XcodeGitLocation, () => "/usr/bin/git"),
+          );
           darwinFixture.setProcMeminfo("MemTotal: 16777216 kB\nMemAvailable: 1024 kB\n");
           const darwinReport = yield* darwinFixture.service.runNow;
           expect(darwinReport.entries[0]).toMatchObject({ outcome: "removed" });

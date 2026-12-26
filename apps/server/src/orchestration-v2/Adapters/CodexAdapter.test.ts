@@ -7312,7 +7312,12 @@ describe("CodexAdapter subagents, rollback, fork & unconfirmed Stop", () => {
         excludeTurns: true,
         sandbox: "danger-full-access",
         cwd: "/archived-project",
-        config: { ...CodexAdapter.CODEX_THREAD_CONFIG, [T3_THREAD_ENV_KEY]: thread.threadId },
+        config: {
+          ...CodexAdapter.CODEX_THREAD_CONFIG,
+          "features.mcp_tool_list_changed": true,
+          suppress_unstable_features_warning: true,
+          [T3_THREAD_ENV_KEY]: thread.threadId,
+        },
       });
 
       const forked = yield* thread.fork({

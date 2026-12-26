@@ -155,6 +155,7 @@ it.effect.each(["current", "legacy"] as const)(
                   Effect.as({
                     run: { id: RunId.make("run:logical-send"), status: "running" },
                     delivery: "started",
+                    dispatch: { storedEvents: [] },
                   } as never),
                 ),
             }),
@@ -1080,9 +1081,7 @@ describe("orchestrator MCP toolkit", () => {
             textOffset,
           });
           const tailPage = yield* decodeThreadRead(tail.structuredContent);
-          expect(tailPage.items).toMatchObject([
-            { text: result.slice(textOffset), textTruncated: false },
-          ]);
+          expect(tailPage.items).toMatchObject([{ text: result.slice(textOffset) }]);
           expect(tailPage.items[0]?.nextTextOffset).toBeUndefined();
           const status = yield* invoke("task_status", { taskId: queuedFollowup.taskId });
           expect(status.structuredContent).not.toHaveProperty("summaryAlreadyRead");

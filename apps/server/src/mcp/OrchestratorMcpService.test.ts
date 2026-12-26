@@ -2042,7 +2042,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
         logicalRequestId: "corrected-send",
       };
       const rejection = yield* mcp
-        .sendToThread(scope, { ...input, mode: "steer" })
+        .sendToThread(scope, { ...input, mode: "restart" })
         .pipe(Effect.flip);
       assert.equal(rejection.code, "thread_not_sendable");
       const corrected = yield* mcp.sendToThread(scope, { ...input, mode: "queue" });

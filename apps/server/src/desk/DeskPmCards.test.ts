@@ -1006,7 +1006,10 @@ const deskSocket = Effect.fn("DeskPmCards.test.socket")(function* (
       markDisconnected: () => Effect.void,
       awaitInvalidation: () => Effect.never,
     }),
-    unusedService(AnalyticsService.AnalyticsService, { recordOwners: () => Effect.void }),
+    unusedService(AnalyticsService.AnalyticsService, {
+      watchOwners: () => Effect.void,
+      status: Effect.succeed({ effectiveTier: "minimal", configuredTier: "minimal" }),
+    }),
     Layer.succeed(ServerEnvironment.ServerEnvironment, {
       getEnvironmentId: Effect.succeed(wsEnvironmentId),
       getDescriptor: Effect.succeed({
