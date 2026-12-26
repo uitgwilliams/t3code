@@ -25,6 +25,7 @@ import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
 import { AgentUnwatchRun, agentUnwatchItemPrefix } from "./delegatedTaskWatch.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -1163,6 +1164,7 @@ const ownAgentSettle = Effect.fn("ownAgentSettle")(function* (
     ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService,
   );
   const worker = Context.get(services, EffectWorker.OrchestrationEffectWorkerV2);
+  const outbox = Context.get(services, EffectOutbox.EffectOutboxV2);
   const eventSink = Context.get(services, EventSink.EventSinkV2);
   const threads = Context.get(services, ThreadManagementService.ThreadManagementService);
   const workers = yield* FiberSet.make<unknown, unknown>();
@@ -1271,6 +1273,7 @@ const ownAgentSettle = Effect.fn("ownAgentSettle")(function* (
     state,
     reconcile,
     startPrWakes,
+    outbox,
     eventSink,
     orchestrator,
   };
@@ -2044,5 +2047,372 @@ it.effect(
         ["completed", "completed"],
       );
       assert.isEmpty(t.calls.pending().filter(({ op }) => op === "unloadThread"));
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "starts an unheld queued PR wake behind an older unheld buffered provider notification when a continuation skips",
+  () =>
+    Effect.gen(function* () {
+      const t = yield* ownAgentSettle("pr-wake-behind-buffered-skip", {
+        continueThreadsAfterServerUpdate: false,
+        supportsPassiveSteering: false,
+      });
+      const { threadId } = t;
+      yield* t.send(read(threadId, "head-old", true));
+      yield* t.send(
+        Thread.queue(threadId, "buffered provider notice", {
+          createdBy: "agent",
+          creationSource: "provider",
+          notification: {
+            source: { kind: "background_task" },
+            outcome: "updated",
+            summary: "Background activity updated",
+          },
+        }),
+      );
+      yield* t.send(read(threadId, "head-old", false));
+      yield* t.send(read(threadId, "head-a", true));
+      yield* t.send(read(threadId, "head-a", false));
+      yield* t.drain;
+
+      const before = yield* projectionOf(t.orchestrator, threadId);
+      const activeRun = before.runs[0]!;
+      const activeTurn = before.providerTurns[0]!;
+      const liveWakeMessageId = before.runs[3]!.userMessageId;
+      const now = yield* DateTime.now;
+      // Simulate a provider-exit cancellation with a pending continuation (buffered notice stays unheld).
+      yield* t.outbox.enqueue([
+        {
+          id: `effect:restart-continuation:${activeRun.id}`,
+          commandId: CommandId.make("command:provider-exit:buffered-skip"),
+          threadId,
+          request: {
+            type: "provider-runtime.continue",
+            sourceRunId: activeRun.id,
+            cause: "provider_exit",
+          },
+        },
+      ]);
+      yield* t.eventSink.write({
+        commandId: CommandId.make("command:runtime-reconcile:buffered-skip"),
+        events: [
+          {
+            id: EventId.make("buffered-skip:cancel-turn"),
+            type: "provider-turn.updated",
+            threadId,
+            runId: activeRun.id,
+            occurredAt: now,
+            payload: { ...activeTurn, status: "cancelled", completedAt: now },
+          },
+          {
+            id: EventId.make("buffered-skip:cancel-active"),
+            type: "run.updated",
+            threadId,
+            runId: activeRun.id,
+            occurredAt: now,
+            payload: { ...activeRun, status: "cancelled", completedAt: now },
+          },
+        ],
+      });
+
+      // Real worker runs and skips the continuation; stale PR wake is cancelled and live PR wake starts ahead of the buffered notice.
+      yield* t.starts("head-a passed");
+      const duringWake = yield* projectionOf(t.orchestrator, threadId);
+      assert.deepEqual(
+        duringWake.runs.map((r) => [r.status, r.queueHeld === true]),
+        [
+          ["cancelled", false],
+          ["queued", false],
+          ["cancelled", false],
+          ["running", false],
+        ],
+      );
+      yield* t.emit(Provider.turnCompleted(threadId));
+      // Completing the PR wake lets the remaining unheld queue proceed as today.
+      yield* t.starts("buffered provider notice");
+      yield* t.emit(Provider.turnCompleted(threadId));
+      yield* t.drain;
+
+      const done = yield* projectionOf(t.orchestrator, threadId);
+      assert.deepEqual(
+        done.runs.map((r) => [r.userMessageId, r.status]),
+        [
+          [before.runs[0]!.userMessageId, "cancelled"],
+          [before.runs[2]!.userMessageId, "cancelled"],
+          [liveWakeMessageId, "completed"],
+          [before.runs[1]!.userMessageId, "completed"],
+        ],
+      );
+      assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "does not start a buffered provider notification or held PR wake when no unheld PR wake is ready",
+  () =>
+    Effect.gen(function* () {
+      const t = yield* ownAgentSettle("pr-wake-behind-buffered-none-ready", {
+        continueThreadsAfterServerUpdate: false,
+        supportsPassiveSteering: false,
+      });
+      const { threadId } = t;
+      yield* t.send(read(threadId, "head-old", true));
+      yield* t.send(
+        Thread.queue(threadId, "buffered provider notice", {
+          createdBy: "agent",
+          creationSource: "provider",
+          notification: {
+            source: { kind: "background_task" },
+            outcome: "updated",
+            summary: "Background activity updated",
+          },
+        }),
+      );
+      yield* t.send(read(threadId, "head-old", false));
+      yield* t.send(read(threadId, "head-a", true));
+      yield* t.send(read(threadId, "head-a", false));
+      yield* t.drain;
+
+      const before = yield* projectionOf(t.orchestrator, threadId);
+      const activeRun = before.runs[0]!;
+      const liveWake = before.runs[3]!;
+      const now = yield* DateTime.now;
+      yield* t.outbox.enqueue([
+        {
+          id: `effect:restart-continuation:${activeRun.id}`,
+          commandId: CommandId.make("command:provider-exit:none-ready"),
+          threadId,
+          request: {
+            type: "provider-runtime.continue",
+            sourceRunId: activeRun.id,
+            cause: "provider_exit",
+          },
+        },
+      ]);
+      yield* t.eventSink.write({
+        commandId: CommandId.make("command:runtime-reconcile:none-ready"),
+        events: [
+          {
+            id: EventId.make("buffered-none-ready:cancel-active"),
+            type: "run.updated",
+            threadId,
+            runId: activeRun.id,
+            occurredAt: now,
+            payload: { ...activeRun, status: "cancelled", completedAt: now },
+          },
+          {
+            id: EventId.make("buffered-none-ready:hold-pr"),
+            type: "run.updated",
+            threadId,
+            runId: liveWake.id,
+            occurredAt: now,
+            payload: { ...liveWake, queueHeld: true },
+          },
+        ],
+      });
+
+      yield* t.drain;
+      const after = yield* projectionOf(t.orchestrator, threadId);
+      assert.deepEqual(
+        after.runs.map((r) => [r.status, r.queueHeld === true]),
+        [
+          ["cancelled", false],
+          ["queued", false],
+          ["cancelled", false],
+          ["queued", true],
+        ],
+      );
+      assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "replays a delayed ordinary automatic queue start after a restart continuation skips",
+  () =>
+    Effect.gen(function* () {
+      const t = yield* ownAgentSettle("delayed-auto-start-skipped-cont", {
+        continueThreadsAfterServerUpdate: false,
+        supportsPassiveSteering: false,
+      });
+      const { threadId } = t;
+      yield* t.send(
+        Thread.queue(threadId, "buffered provider notice", {
+          createdBy: "agent",
+          creationSource: "provider",
+          notification: {
+            source: { kind: "background_task" },
+            outcome: "updated",
+            summary: "Background activity updated",
+          },
+        }),
+      );
+      yield* t.send(Thread.queue(threadId, "user follow-up"));
+      yield* t.drain;
+      const before = yield* projectionOf(t.orchestrator, threadId);
+      const activeRun = before.runs[0]!;
+      const activeTurn = before.providerTurns[0]!;
+      const userRun = before.runs[2]!;
+      const now = yield* DateTime.now;
+      yield* t.outbox.enqueue([
+        {
+          id: `effect:restart-continuation:${activeRun.id}`,
+          commandId: CommandId.make("command:restart-prepare:auto-start"),
+          threadId,
+          request: {
+            type: "provider-runtime.continue",
+            sourceRunId: activeRun.id,
+            processLossCount: 0,
+          },
+        },
+      ]);
+      yield* t.eventSink.write({
+        commandId: CommandId.make("command:runtime-reconcile:auto-start"),
+        events: [
+          {
+            id: EventId.make("auto-start-skip:cancel-turn"),
+            type: "provider-turn.updated",
+            threadId,
+            runId: activeRun.id,
+            occurredAt: now,
+            payload: { ...activeTurn, status: "cancelled", completedAt: now },
+          },
+          {
+            id: EventId.make("auto-start-skip:cancel-active"),
+            type: "run.updated",
+            threadId,
+            runId: activeRun.id,
+            occurredAt: now,
+            payload: { ...activeRun, status: "cancelled", completedAt: now },
+          },
+          {
+            id: EventId.make("auto-start-skip:hold-user"),
+            type: "run.updated",
+            threadId,
+            runId: userRun.id,
+            occurredAt: now,
+            payload: { ...userRun, queueHeld: true },
+          },
+        ],
+      });
+      // Ordinary automatic start runs while the continuation is still pending and is deferred.
+      yield* t.orchestrator.resumeQueuedRuns;
+      assert.deepEqual(
+        (yield* projectionOf(t.orchestrator, threadId)).runs.map((r) => [
+          r.status,
+          r.queueHeld === true,
+        ]),
+        [
+          ["cancelled", false],
+          ["queued", false],
+          ["queued", true],
+        ],
+      );
+
+      // Worker runs the continuation, which skips because continuation is disabled, and replays the deferred start.
+      yield* t.starts("buffered provider notice");
+      yield* t.emit(Provider.turnCompleted(threadId));
+      yield* t.drain;
+      assert.deepEqual(
+        (yield* projectionOf(t.orchestrator, threadId)).runs.map((r) => [
+          r.status,
+          r.queueHeld === true,
+        ]),
+        [
+          ["cancelled", false],
+          ["completed", false],
+          ["queued", true],
+        ],
+      );
+      assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "keeps held messages and unrequested buffered notifications idle after a skipped continuation",
+  () =>
+    Effect.gen(function* () {
+      const t = yield* ownAgentSettle("unrequested-buffered-skipped-cont", {
+        continueThreadsAfterServerUpdate: false,
+        supportsPassiveSteering: false,
+      });
+      const { threadId } = t;
+      yield* t.send(
+        Thread.queue(threadId, "buffered provider notice", {
+          createdBy: "agent",
+          creationSource: "provider",
+          notification: {
+            source: { kind: "background_task" },
+            outcome: "updated",
+            summary: "Background activity updated",
+          },
+        }),
+      );
+      yield* t.send(Thread.queue(threadId, "user follow-up"));
+      yield* t.send(
+        Thread.queue(threadId, "agent note", { createdBy: "agent", creationSource: "mcp" }),
+      );
+      yield* t.drain;
+      const before = yield* projectionOf(t.orchestrator, threadId);
+      const activeRun = before.runs[0]!;
+      const userRun = before.runs[2]!;
+      const agentRun = before.runs[3]!;
+      const now = yield* DateTime.now;
+      yield* t.outbox.enqueue([
+        {
+          id: `effect:restart-continuation:${activeRun.id}`,
+          commandId: CommandId.make("command:restart-prepare:idle-control"),
+          threadId,
+          request: {
+            type: "provider-runtime.continue",
+            sourceRunId: activeRun.id,
+            processLossCount: 0,
+          },
+        },
+      ]);
+      yield* t.eventSink.write({
+        commandId: CommandId.make("command:runtime-reconcile:idle-control"),
+        events: [
+          {
+            id: EventId.make("idle-control:cancel-active"),
+            type: "run.updated",
+            threadId,
+            runId: activeRun.id,
+            occurredAt: now,
+            payload: { ...activeRun, status: "cancelled", completedAt: now },
+          },
+          {
+            id: EventId.make("idle-control:hold-user"),
+            type: "run.updated",
+            threadId,
+            runId: userRun.id,
+            occurredAt: now,
+            payload: { ...userRun, queueHeld: true },
+          },
+          {
+            id: EventId.make("idle-control:hold-agent"),
+            type: "run.updated",
+            threadId,
+            runId: agentRun.id,
+            occurredAt: now,
+            payload: { ...agentRun, queueHeld: true },
+          },
+        ],
+      });
+      // Real worker runs and skips the continuation with no deferred ordinary auto-start.
+      yield* t.drain;
+      assert.deepEqual(
+        (yield* projectionOf(t.orchestrator, threadId)).runs.map((r) => [
+          r.status,
+          r.queueHeld === true,
+        ]),
+        [
+          ["cancelled", false],
+          ["queued", false],
+          ["queued", true],
+          ["queued", true],
+        ],
+      );
+      assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
     }).pipe(Effect.scoped),
 );

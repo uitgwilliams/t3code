@@ -1558,6 +1558,16 @@ function nextQueuedRun(
   );
 }
 
+function nextQueuedPullRequestWake(
+  projection: Pick<OrchestrationV2ThreadProjection, "thread" | "runs" | "messages">,
+): OrchestrationV2Run | undefined {
+  return queuedRunsInDeliveryOrder(projection).find((run) => {
+    if (run.queueHeld === true || pullRequestWatchWakeAwaitsRead(projection, run)) return false;
+    const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+    return message !== undefined && isPullRequestWatchWake(message);
+  });
+}
+
 // Delegated completions, monitor notifications and queued messages that name no model never choose a
 // model, so a queued one runs on the thread's current pick rather than the one frozen at queue time.
 function followsCurrentConversation(
@@ -3496,6 +3506,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // Queue positions only order messages within their lane. Keep Send now ahead of older
   // notifications until the rewind waiter has reacquired the thread lock.
   const rewindStarts = new Map<ThreadId, { runId: RunId; selected: boolean }>();
+  const cancelledStaleWakeRunIds = new Set<RunId>();
+  const deferredContinuationStarts = new Map<
+    ThreadId,
+    {
+      readonly latestRunEnded?: boolean;
+      readonly endedRunId?: RunId;
+      readonly failedRunId?: RunId;
+    }
+  >();
 
   const startNextQueuedRunOnce = Effect.fn("Orchestrator.startNextQueuedRun")(
     function* (
@@ -3550,9 +3569,32 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 ),
               );
         if (hasPendingContinuation) {
+          if (
+            options?.cardAnswersOnly !== true &&
+            options?.pullRequestWakesOnly !== true &&
+            options?.queuedRunId === undefined
+          ) {
+            const prior = deferredContinuationStarts.get(threadId);
+            deferredContinuationStarts.set(threadId, {
+              ...(prior?.latestRunEnded === true || options?.latestRunEnded === true
+                ? { latestRunEnded: true }
+                : {}),
+              ...(options?.endedRunId !== undefined
+                ? { endedRunId: options.endedRunId }
+                : prior?.endedRunId !== undefined
+                  ? { endedRunId: prior.endedRunId }
+                  : {}),
+              ...(options?.failedRunId !== undefined
+                ? { failedRunId: options.failedRunId }
+                : prior?.failedRunId !== undefined
+                  ? { failedRunId: prior.failedRunId }
+                  : {}),
+            });
+          }
           return;
         }
       }
+      deferredContinuationStarts.delete(threadId);
 
       if (yield* cancelStaleQuestionWakes(projection)) {
         projection = yield* readCommandProjection(threadId, recentRuns);
@@ -3565,9 +3607,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ) {
         return;
       }
+      const nextCandidate = (current: typeof projection) =>
+        options?.pullRequestWakesOnly === true
+          ? nextQueuedPullRequestWake(current)
+          : nextQueuedRun(current);
       let storedQueuedRun =
         options?.queuedRunId === undefined
-          ? nextQueuedRun(projection)
+          ? nextCandidate(projection)
           : projection.runs.find(
               (run) => run.id === options.queuedRunId && run.status === "queued",
             );
@@ -3575,11 +3621,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         storedQueuedRun !== undefined &&
         isStalePullRequestWatchWake(projection, storedQueuedRun)
       ) {
+        cancelledStaleWakeRunIds.add(storedQueuedRun.id);
         yield* writeSystemEvents(
           queuedRunCancellationEvents(projection, storedQueuedRun, yield* DateTime.now),
         );
         projection = yield* readCommandProjection(threadId, recentRuns);
-        storedQueuedRun = nextQueuedRun(projection);
+        storedQueuedRun = nextCandidate(projection);
       }
       if (
         options?.cardAnswersOnly === true &&
@@ -4716,8 +4763,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     )
       return;
     const completedMessage = yield* projectionStore.getRunMessage(threadId, completedRunId);
-    // A PR wake that bypassed held messages does not release what was held before it.
-    if (completedMessage != null && isPullRequestWatchWake(completedMessage)) return;
+    // Only a PR wake started from the queue past held messages leaves unattended holds in place.
+    if (
+      completedMessage != null &&
+      isPullRequestWatchWake(completedMessage) &&
+      (yield* effectOutbox.listByCommandId(
+        CommandId.make(`command:system:start-queued:${completedRunId}`),
+      )).length > 0
+    )
+      return;
     const { messages } = projection;
     const unattended = new Set(
       messages
@@ -23215,6 +23269,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               ),
               Effect.andThen(
                 Effect.gen(function* () {
+                  if (cancelledStaleWakeRunIds.delete(run.id)) return;
                   // A newer run that ended since has its own reaction decide on the queue.
                   if (afterCaptureFailure) {
                     const { runs } = yield* projectionStore.getThreadRecords(threadId, ["runs"], {
@@ -23655,15 +23710,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           yield* endRestartLoad(threadId, sourceRunId);
           yield* threadDispatch.withLock(
             threadId,
-            requeueUnreadSteers(threadId, undefined, sourceRunId).pipe(
-              Effect.andThen(
-                startNextQueuedRun(threadId, {
-                  latestRunEnded: true,
-                  pullRequestWakesOnly: true,
+            Effect.gen(function* () {
+              const deferred = deferredContinuationStarts.get(threadId);
+              yield* requeueUnreadSteers(threadId, undefined, sourceRunId);
+              deferredContinuationStarts.delete(threadId);
+              if (deferred !== undefined) {
+                yield* startNextQueuedRun(threadId, {
+                  ...deferred,
                   settledContinuationOf: sourceRunId,
-                }),
-              ),
-            ),
+                });
+              }
+              yield* startNextQueuedRun(threadId, {
+                cardAnswersOnly: true,
+                settledContinuationOf: sourceRunId,
+              });
+              yield* startNextQueuedRun(threadId, {
+                latestRunEnded: true,
+                pullRequestWakesOnly: true,
+                settledContinuationOf: sourceRunId,
+              });
+            }),
           );
         }
       }
