@@ -1920,9 +1920,44 @@ it.effect("a strict webhook accepted before shutdown completes at the first rece
       assert.lengthOf(runs, 1);
       assert.include(runs[0]!, { status: "succeeded", threadId: ThreadId.make("thread-1") });
       assert.deepEqual(runs[0]!.modelRoute, { role: "report", strict: true });
+      const stored = yield* service.find(task.id);
+      assert.deepEqual(
+        [stored?.resolvedModelSelection, runs[0]!.resolvedModelSelection],
+        [routedModel, routedModel],
+      );
       assert.deepEqual(yield* sql`SELECT state FROM scheduled_task_webhook_pending`, [
         { state: "completed" },
       ]);
+    }),
+  ),
+);
+
+it.effect("restart keeps a strict webhook's saved model when only its receipt survived", () =>
+  withService(({ sql }) =>
+    Effect.gen(function* () {
+      const route = { role: "report", strict: true } as const;
+      const { task, launch } = yield* shutDownDuringDispatch(
+        sql,
+        route,
+        routedService,
+        () => Effect.void,
+      );
+      yield* acceptLaunch(sql, launch);
+      yield* withService(
+        ({ service }) =>
+          Effect.gen(function* () {
+            const stored = yield* service.find(task.id);
+            const { runs } = yield* service.listRuns({ id: task.id });
+            assert.equal(stored?.lastRunStatus, "succeeded");
+            assert.lengthOf(runs, 1);
+            assert.deepInclude(runs[0]!, { status: "succeeded", modelRoute: route });
+            assert.deepEqual(
+              [stored?.resolvedModelSelection, runs[0]!.resolvedModelSelection],
+              [routedModel, routedModel],
+            );
+          }),
+        { sql, workers: new Map() },
+      );
     }),
   ),
 );

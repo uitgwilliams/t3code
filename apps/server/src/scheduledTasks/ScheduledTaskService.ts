@@ -2335,10 +2335,19 @@ export const layer = Layer.effect(
       return { recorded, written, runRowId };
     });
 
+    const receiptResolution = (
+      modelRoute: ScheduledTaskModelRoute | null,
+      saved?: ScheduledTask,
+    ): ScheduledTaskModelRouteResolution => ({
+      modelRoute,
+      resolvedModelSelection: saved?.resolvedModelSelection ?? null,
+      modelRouteFallback: saved?.modelRouteFallback ?? false,
+      modelRouteError: saved?.modelRouteError ?? null,
+    });
     const findAcceptedOccurrence = Effect.fn("ScheduledTaskService.findAcceptedOccurrence")(
       function* (
         occurrence: ReturnType<typeof occurrenceIdentity>,
-        modelRoute: ScheduledTaskModelRoute,
+        resolution: ScheduledTaskModelRouteResolution,
       ) {
         const { commandId } = occurrence;
         const receipt = yield* commandReceipts.getByCommandId(commandId);
@@ -2349,15 +2358,18 @@ export const layer = Layer.effect(
             receipt.value.commandType !== "thread.create")
         )
           return null;
-        return yield* acceptedOccurrenceOutcome(occurrence, modelRoute, receipt.value.threadId);
+        return yield* acceptedOccurrenceOutcome(occurrence, resolution, receipt.value.threadId);
       },
     );
     const acceptedOccurrenceOutcome = Effect.fn("ScheduledTaskService.acceptedOccurrenceOutcome")(
       function* (
         { commandId, messageId }: ReturnType<typeof occurrenceIdentity>,
-        modelRoute: ScheduledTaskModelRoute | null,
+        resolution: ScheduledTaskModelRouteResolution,
         threadId: ThreadId,
       ) {
+        if (resolution.resolvedModelSelection !== null) {
+          return { threadId, lastRunError: null, routeResolution: resolution };
+        }
         // Scheduled launches carry the initial message in their thread.create command.
         // The receipt remains authoritative if the original run event is no longer readable.
         const run = yield* orchestrationEvents.readByCommandId({ commandId }).pipe(
@@ -2373,8 +2385,7 @@ export const layer = Layer.effect(
           threadId,
           lastRunError: null,
           routeResolution: {
-            ...NO_MODEL_ROUTE_RESOLUTION,
-            modelRoute,
+            ...resolution,
             resolvedModelSelection: Option.isSome(run) ? run.value.modelSelection : null,
           },
         };
@@ -2757,7 +2768,11 @@ export const layer = Layer.effect(
         }
         if (stored.status !== "accepted" || !matchesCommand)
           return { status: "unverified" } as const;
-        const outcome = yield* acceptedOccurrenceOutcome(occurrence, route, stored.threadId);
+        const outcome = yield* acceptedOccurrenceOutcome(
+          occurrence,
+          receiptResolution(route),
+          stored.threadId,
+        );
         return !requireResolvedModel || outcome.routeResolution.resolvedModelSelection !== null
           ? ({ status: "accepted", outcome } as const)
           : ({ status: "unverified" } as const);
@@ -2868,11 +2883,11 @@ export const layer = Layer.effect(
       const reconcile = Effect.fnUntraced(function* (
         active: ScheduledTask,
         occurrence: ReturnType<typeof occurrenceIdentity>,
-        route: ScheduledTaskModelRoute,
+        resolution: ScheduledTaskModelRouteResolution,
       ) {
         reconcileOnError = true;
         if (webhook !== undefined) yield* Ref.set(webhook.disposition, "reconcile");
-        const accepted = yield* findAcceptedOccurrence(occurrence, route);
+        const accepted = yield* findAcceptedOccurrence(occurrence, resolution);
         if (accepted === null) {
           reconcileOnError = false;
           if (webhook !== undefined) yield* Ref.set(webhook.disposition, "pending");
@@ -3052,17 +3067,22 @@ export const layer = Layer.effect(
         }
         // A pending window can replay after dispatch committed but completion failed.
         // Reconcile the original occurrence even if the task was edited or paused since then.
-        const previousStart = active.lastRunAt;
-        if (webhook !== undefined && active.lastRunStatus === "running" && previousStart !== null) {
-          const [stored] = yield* sql<{ last_run_model_route_json: string }>`
-            SELECT last_run_model_route_json FROM scheduled_tasks
-            WHERE task_id = ${active.id} AND last_run_webhook_delivery_id = ${webhook.deliveryId}
-              AND last_run_model_route_json IS NOT NULL
-          `.pipe(NodeSqliteClient.readOnly);
-          const started = DateTime.make(previousStart);
-          if (stored !== undefined && Option.isSome(started)) {
-            const route = yield* decodeModelRouteJson(stored.last_run_model_route_json);
-            if (route.strict === true) {
+        let savedWebhook = NO_MODEL_ROUTE_RESOLUTION;
+        if (
+          webhook !== undefined &&
+          priorRow.last_run_webhook_delivery_id === webhook.deliveryId &&
+          priorRow.last_run_model_route_json !== null
+        ) {
+          const route = yield* decodeModelRouteJson(priorRow.last_run_model_route_json);
+          savedWebhook = receiptResolution(route, active);
+          const previousStart = active.lastRunAt;
+          if (
+            route.strict === true &&
+            active.lastRunStatus === "running" &&
+            previousStart !== null
+          ) {
+            const started = DateTime.make(previousStart);
+            if (Option.isSome(started)) {
               const handled = yield* Effect.uninterruptible(
                 Effect.gen(function* () {
                   const original = occurrenceIdentity(
@@ -3071,7 +3091,7 @@ export const layer = Layer.effect(
                     "webhook",
                     webhook.deliveryId,
                   );
-                  const accepted = yield* reconcile(active, original, route);
+                  const accepted = yield* reconcile(active, original, savedWebhook);
                   if (accepted === null) return null;
                   const { recorded, written, runRowId } = yield* finishOccurrence(
                     active,
@@ -3481,7 +3501,11 @@ export const layer = Layer.effect(
         if (strictRoute !== null && timerRetry === undefined && consumeClaim === undefined) {
           const recovered = yield* Effect.uninterruptible(
             Effect.gen(function* () {
-              const accepted = yield* reconcile(active, occurrence, strictRoute);
+              const accepted = yield* reconcile(
+                active,
+                occurrence,
+                persistedWebhook ? savedWebhook : receiptResolution(strictRoute),
+              );
               return accepted === null ? null : yield* complete(accepted);
             }),
           );
@@ -3828,7 +3852,11 @@ export const layer = Layer.effect(
               if (Cause.hasInterruptsOnly(result.cause))
                 return yield* Effect.failCause(result.cause);
             } else {
-              const accepted = yield* reconcile(active, occurrence, strictRoute);
+              const accepted = yield* reconcile(
+                active,
+                occurrence,
+                persistedWebhook ? routeResolution : receiptResolution(strictRoute),
+              );
               if (accepted !== null) return yield* complete(accepted);
               // Shutdown leaves the window running, so startup recovery decides its outcome.
               if (persistedWebhook && Cause.hasInterruptsOnly(result.cause)) {
@@ -3938,7 +3966,7 @@ export const layer = Layer.effect(
           // A manual run must never consume a due-but-unfired scheduled occurrence.
           const nextOccurrence = (source: ScheduledTask) =>
             source.enabled ? source.nextRunAt : null;
-          const accepted = yield* findAcceptedOccurrence(occurrence, route);
+          const accepted = yield* findAcceptedOccurrence(occurrence, receiptResolution(route));
           if (accepted !== null) {
             const { written, runRowId } = yield* finishOccurrence(
               task,
@@ -4446,7 +4474,10 @@ export const layer = Layer.effect(
                     trigger,
                     deliveryId,
                   );
-                  const accepted = yield* findAcceptedOccurrence(occurrence, route.value);
+                  const accepted = yield* findAcceptedOccurrence(
+                    occurrence,
+                    receiptResolution(route.value, deliveryId === undefined ? undefined : task),
+                  );
                   if (accepted === null) continue;
                   if (task.threadId === null && scheduledTaskThreadMode(task) !== "new_thread") {
                     yield* bindThread(task, accepted.threadId);
@@ -6137,7 +6168,7 @@ export const layer = Layer.effect(
                       messageId,
                       deliveryId: entry.delivery_id,
                     },
-                    modelRoute,
+                    receiptResolution(modelRoute),
                     threadId,
                   );
                   const modelRouteJson =

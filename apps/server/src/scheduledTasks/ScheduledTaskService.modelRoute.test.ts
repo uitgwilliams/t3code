@@ -1145,6 +1145,7 @@ it.live.each([
   "interrupted",
   "recovered after restart",
   "accepted timer after restart",
+  "legacy webhook after restart",
   "duplicate webhook",
   "refused webhook replay",
   "pending webhook replay before enqueue",
@@ -1155,7 +1156,8 @@ it.live.each([
     const acceptedBeforeReplay = reply === "pending webhook replay after pause";
     const pendingReplay = acceptedBeforeReplay || reply === "pending webhook replay before enqueue";
     const refused = reply === "refused webhook replay";
-    const webhook = pendingReplay || refused || reply === "duplicate webhook";
+    const legacyWebhook = reply === "legacy webhook after restart";
+    const webhook = pendingReplay || refused || reply === "duplicate webhook" || legacyWebhook;
     const moved = reply === "holder moves during resolution";
     const acceptedTimer = reply === "accepted timer after restart";
     const destination = ProjectId.make("project:fixture-report-moved");
@@ -1512,7 +1514,7 @@ it.live.each([
         }
       }
       let ran = (yield* schedules.list()).tasks[0];
-      if (reply === "recovered after restart" || acceptedTimer) {
+      if (reply === "recovered after restart" || acceptedTimer || legacyWebhook) {
         // Simulate a server loss after the orchestration transaction but before scheduler completion.
         const sql = yield* SqlClient.SqlClient;
         yield* sql`DELETE FROM scheduled_task_runs WHERE task_id = ${task.id}`;
@@ -1535,7 +1537,7 @@ it.live.each([
           const { runs } = yield* restarted.listRuns({ id: task.id });
           expect(runs).toHaveLength(1);
           expect(runs[0]).toMatchObject({
-            trigger: acceptedTimer ? "scheduled" : "manual",
+            trigger: acceptedTimer ? "scheduled" : legacyWebhook ? "webhook" : "manual",
             status: "succeeded",
             resolvedModelSelection: exactSelection,
             modelRouteError: null,
