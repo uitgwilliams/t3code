@@ -309,6 +309,7 @@ interface ThreadState {
   policy: RulesPolicy;
   readonly grants: Array<Rule>;
   readonly calls: Map<string, SubagentCall>;
+  readonly stepEvents: Set<string>;
   subagent:
     | {
         call: SubagentCall;
@@ -1059,7 +1060,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     const strays = new Map<string, ThreadState>();
     const busy = new Set<string>();
     const commandStarts = new Map<string, Deferred.Deferred<void>>();
-    const stepEvents = new Set<string>();
     const pending = new Map<RuntimeRequestId, PendingRequest>();
     const lock = yield* Semaphore.make(1);
     const clearing = new Map<string, Deferred.Deferred<void>>();
@@ -1113,6 +1113,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       policy: input.runtimePolicy,
       grants: [],
       calls: new Map(),
+      stepEvents: new Set(),
       subagent,
       wakes: [],
       reports: new Map(),
@@ -3284,6 +3285,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           if (tool !== undefined) {
             tool.input = event.data.input;
             tool.canBackground = tool.name === "shell" && tool.input["background"] !== true;
+          } else {
+            const childId = stringField(event.data.input, "sessionID");
+            if (
+              childId !== undefined &&
+              (threads.get(childId)?.subagent?.call.state === state ||
+                announced.get(childId)?.parentID === state.sessionId)
+            )
+              turn.usedSubagents = true;
           }
           return yield* emitTool(state, turn, event.data.id, "running");
         }
@@ -3390,6 +3399,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           return;
         }
         case "session.compaction.started":
+          if (turn.compaction !== undefined) turn.costMissing = true;
           turn.compaction = {
             nativeId: `${turn.providerTurn.id}:compaction:${turn.compactions++}`,
             startedAt: yield* DateTime.now,
@@ -3407,6 +3417,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           if (turn.openSteps.has(event.data.assistantMessageID)) turn.costMissing = true;
           turn.openSteps.add(event.data.assistantMessageID);
           turn.models.add(`${event.data.model.providerID}/${event.data.model.id}`);
+          return;
+        case "session.step.streamed":
+          if (!turn.openSteps.has(event.data.assistantMessageID)) turn.costMissing = true;
           return;
         case "unreadable.cost":
           return markCostLost(turn, event);
@@ -3794,16 +3807,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     });
 
     const handleEvent = Effect.fnUntraced(function* (event: OpenCode2Client.OpenCode2StreamEvent) {
-      if (
-        event.type === "session.step.started" ||
-        event.type === "session.step.ended" ||
-        event.type === "session.step.failed"
-      ) {
-        // A repeated event is not another model call. A retry can reuse the assistant ID, never the event ID.
-        if (stepEvents.has(event.id)) return;
-        stepEvents.add(event.id);
-        if (stepEvents.size > 1024) stepEvents.delete(stepEvents.values().next().value!);
-      }
       if (event.type === "model.updated") {
         const target = event.location?.directory;
         if (target === undefined) {
@@ -3986,6 +3989,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       if (sessionId === undefined) return;
       const state = threads.get(sessionId);
       if (state === undefined) return;
+      if (
+        event.type === "session.step.started" ||
+        event.type === "session.step.streamed" ||
+        event.type === "session.step.ended" ||
+        event.type === "session.step.failed"
+      ) {
+        // Retries can reuse the assistant ID. Only the event ID identifies a redelivery.
+        if (state.stepEvents.has(event.id)) return;
+        state.stepEvents.add(event.id);
+      }
       if (event.type === "rpc.opencode.goal.changed") {
         if (!supportsNativeGoals()) return;
         const goal = yield* decodeGoal(event.data["goal"]).pipe(Effect.result);

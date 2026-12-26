@@ -3667,6 +3667,11 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     stepEnded(usage, "stop", msg, cost, sid),
   ];
   const paidStep = costed("msg_a", 0.5);
+  const otherSteps = Array.from({ length: 513 }, (_, i) =>
+    costed(`msg_other_${i}`, 1, "ses_other"),
+  ).flat();
+  const streamed = (assistantMessageID: string) =>
+    ev("session.step.streamed", { sessionID: SESSION, assistantMessageID });
   // A cost that is not a number fails the schema, so the client reports the frame as unreadable.
   const unreadableStep = (sessionID?: unknown) =>
     ev("session.step.ended", { ...(sessionID === undefined ? {} : { sessionID }), cost: "free" });
@@ -3703,7 +3708,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       total: 0,
     },
     {
-      name: "every step is free",
+      name: "every step reports zero",
       steps: [...costed("msg_a"), ...costed("msg_b")],
       complete: true,
       total: 0,
@@ -3738,6 +3743,34 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     {
       name: "the same step events arrived twice",
       steps: [...paidStep, ...paidStep],
+      complete: true,
+      total: 0.5,
+      input: 100,
+    },
+    {
+      name: "the same step events arrived twice across another session's traffic",
+      steps: [...paidStep, ...otherSteps, ...paidStep],
+      complete: true,
+      total: 0.5,
+      input: 100,
+    },
+    {
+      name: "another session was busy during a step",
+      steps: [stepStarted("msg_a"), ...otherSteps, stepEnded(usage, "stop", "msg_a", 0.5)],
+      complete: true,
+      total: 0.5,
+      input: 100,
+    },
+    {
+      name: "a response streamed without a matching open step",
+      steps: [...costed("msg_a"), streamed("msg_b")],
+      complete: false,
+      total: 0,
+      input: 100,
+    },
+    {
+      name: "a response streamed during its step",
+      steps: [stepStarted("msg_a"), streamed("msg_a"), stepEnded(usage, "stop", "msg_a", 0.5)],
       complete: true,
       total: 0.5,
       input: 100,
@@ -3804,7 +3837,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       total: 0,
     },
     {
-      name: "a free compaction ran",
+      name: "a compaction reports zero",
       steps: [...compacted(0), ...costed("msg_a")],
       complete: true,
       total: 0,
@@ -3824,6 +3857,18 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     {
       name: "a paid compaction is not in the total",
       steps: [...compacted(0.5), ...costed("msg_a")],
+      complete: false,
+      total: 0,
+    },
+    {
+      name: "two successive compactions report zero",
+      steps: [...compacted(0), ...compacted(0), ...costed("msg_a")],
+      complete: true,
+      total: 0,
+    },
+    {
+      name: "a second compaction started before the first one ended",
+      steps: [compacted(0)[0]!, ...compacted(0), ...costed("msg_a")],
       complete: false,
       total: 0,
     },
@@ -3850,39 +3895,71 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
 
   const reuse = toolOf(SESSION, "call-again");
   const reuseMetadata = { sessionID: CHILD, status: "running" };
+  const called = (input: Record<string, unknown>) =>
+    ev("session.tool.called", { ...reuse, input, executed: false });
+  const afterCall = (event: ProviderReplayEntry) => [called({ prompt: "also" }), event];
   it.effect.each([
     {
-      name: "progress names the child",
-      event: ev("session.tool.progress", { ...reuse, metadata: reuseMetadata }),
+      name: "only the call input names the child",
+      events: [
+        called({ prompt: "also", sessionID: CHILD }),
+        execStart(CHILD),
+        ...costed("msg_child", 0.5, CHILD),
+        execOk(CHILD),
+      ],
+      childCost: 0.5,
       subagents: true,
     },
-    { name: "success names the child", event: returnedRunning("call-again"), subagents: true },
+    {
+      name: "the call input names an unknown session",
+      events: [called({ prompt: "also", sessionID: "ses_unknown" })],
+      subagents: false,
+    },
+    {
+      name: "a shell input includes the child's ID",
+      events: toolOk("call-shell", "shell", { command: "echo", sessionID: CHILD }, []),
+      subagents: false,
+    },
+    {
+      name: "progress names the child",
+      events: afterCall(ev("session.tool.progress", { ...reuse, metadata: reuseMetadata })),
+      subagents: true,
+    },
+    {
+      name: "success names the child",
+      events: afterCall(returnedRunning("call-again")),
+      subagents: true,
+    },
     {
       name: "failure names the child",
-      event: ev(
-        "session.tool.failed",
-        {
-          ...reuse,
-          error: { type: "unknown", message: "boom" },
-          metadata: reuseMetadata,
-          executed: true,
-        },
-        undefined,
-        2,
+      events: afterCall(
+        ev(
+          "session.tool.failed",
+          {
+            ...reuse,
+            error: { type: "unknown", message: "boom" },
+            metadata: reuseMetadata,
+            executed: true,
+          },
+          undefined,
+          2,
+        ),
       ),
       subagents: true,
     },
     {
       name: "progress names no session",
-      event: ev("session.tool.progress", { ...reuse, metadata: { shellID: "sh_a" } }),
+      events: afterCall(ev("session.tool.progress", { ...reuse, metadata: { shellID: "sh_a" } })),
       subagents: false,
     },
     {
       name: "progress names the turn's own session",
-      event: ev("session.tool.progress", { ...reuse, metadata: { sessionID: SESSION } }),
+      events: afterCall(
+        ev("session.tool.progress", { ...reuse, metadata: { sessionID: SESSION } }),
+      ),
       subagents: false,
     },
-  ])("counts a reused subagent whose call start was lost when $name", ({ event, subagents }) =>
+  ])("checks for a reused subagent when $name", ({ events, subagents, ...expected }) =>
     Effect.gen(function* () {
       const { harness, thread } = yield* openResumed([
         ...promptSeq(),
@@ -3902,9 +3979,8 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         ),
         execOk(),
         ...promptSeq(),
-        ev("session.tool.called", { ...reuse, input: { prompt: "also" }, executed: false }),
-        event,
-        ...costed("msg_b", 0.5),
+        ...costed("msg_b"),
+        ...events,
         execOk(),
       ]);
       yield* thread.turn("hi");
@@ -3913,11 +3989,17 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       const before = items();
       assert.equal(before.size, 1);
       yield* thread.turn("again");
-      const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
+      if ("childCost" in expected) {
+        const child = harness.providerTurns().findLast((t) => t.runAttemptId === null);
+        assert.equal(child?.turnTokenUsage?.rawCostUsd, expected.childCost);
+      }
+      const settled = harness
+        .providerTurns()
+        .findLast((t) => t.runAttemptId !== null && t.completedAt !== null);
       assert.deepInclude(settled?.turnTokenUsage, {
-        hasSubagents: subagents,
         rawCostComplete: !subagents,
-        rawCostUsd: 0.5,
+        rawCostUsd: 0,
+        hasSubagents: subagents,
       });
       assert.deepEqual(items(), before);
     }),
