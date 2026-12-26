@@ -351,7 +351,7 @@ export const OrchestratorMcpDelegateTaskResult = Schema.Struct({
   executedModel: Schema.optional(OrchestratorMcpExecutedModel),
   turnTokenUsage: Schema.optional(TurnTokenUsage).annotate({
     description:
-      "Token usage reported by the provider for the child run's turn, when available. Optional rawCostUsd is provider-reported cost and NOT OpenCode Go allowance.",
+      "Token usage reported by the provider for the child run's turn, when available. Optional rawCostUsd is provider-reported cost and NOT OpenCode Go allowance; it is the whole turn's cost only if rawCostComplete is true.",
   }),
   usageLimits: Schema.optional(ServerProviderUsageLimits).annotate({
     description:

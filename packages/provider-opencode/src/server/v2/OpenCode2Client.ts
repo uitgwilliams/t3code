@@ -1,10 +1,11 @@
 import * as Path from "effect/Path";
 import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts";
-import { OpenCode } from "@opencode/client/effect";
+import { OpenCode, Session } from "@opencode/client/effect";
 import { OpenCodeEvent } from "@opencode/protocol/groups/event";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Redacted from "effect/Redacted";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
@@ -59,18 +60,31 @@ const SUBSCRIPTION_TIMEOUT = "10 seconds";
 const decodeEvent = Schema.decodeUnknownResult(Schema.fromJsonString(OpenCodeEvent));
 const decodeEnvelope = Schema.decodeUnknownOption(
   Schema.fromJsonString(
-    Schema.Struct({
-      type: Schema.String,
-      data: Schema.optional(Schema.Struct({ sessionID: Schema.optional(Schema.String) })),
-    }),
+    Schema.Struct({ type: Schema.String, data: Schema.optional(Schema.Unknown) }),
   ),
 );
+const isSessionID = Schema.is(Session.ID);
+const sessionIDIn = (data: unknown, field: "sessionID" | "parentID") =>
+  Predicate.hasProperty(data, field) && isSessionID(data[field]) ? data[field] : undefined;
+
+const COST_EVENTS: ReadonlyArray<string> = [
+  "session.step.started",
+  "session.step.ended",
+  "session.step.failed",
+  "session.compaction.started",
+  "session.compaction.ended",
+  "session.compaction.failed",
+  "session.tool.input.started",
+  "session.tool.called",
+  "session.created",
+];
 
 // Rejected stream frames can be frequent when the server introduces new event types.
 const undecodable = Effect.fnUntraced(function* (data: string) {
   const envelope = decodeEnvelope(data);
   const type = envelope._tag === "Some" ? envelope.value.type.slice(0, 80) : "<unreadable>";
-  const sessionID = envelope._tag === "Some" ? envelope.value.data?.sessionID : undefined;
+  const payload = envelope._tag === "Some" ? envelope.value.data : undefined;
+  const sessionID = sessionIDIn(payload, "sessionID");
   if (isExecutionEnd(type) && sessionID !== undefined) {
     yield* Effect.logWarning(
       "Ended an OpenCode execution from an event this build cannot decode.",
@@ -89,6 +103,14 @@ const undecodable = Effect.fnUntraced(function* (data: string) {
     return Result.succeed<OpenCode2StreamEvent>({
       type: "unreadable.execution.started",
       sessionID,
+    });
+  }
+  if (COST_EVENTS.includes(type)) {
+    yield* Effect.logWarning("Could not decode an OpenCode event that may carry cost.", { type });
+    return Result.succeed<OpenCode2StreamEvent>({
+      type: "unreadable.cost",
+      sessionID: type === "session.created" ? sessionIDIn(payload, "parentID") : sessionID,
+      step: type.startsWith("session.step."),
     });
   }
   yield* Effect.logDebug("Skipped an OpenCode event this build cannot decode.", { type });
