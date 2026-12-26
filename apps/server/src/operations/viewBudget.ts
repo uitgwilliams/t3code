@@ -2,9 +2,9 @@
 import * as NodeCrypto from "node:crypto";
 import {
   OPERATIONS_CURSOR_MAX_LENGTH,
-  type EnvironmentId,
   type OperationsViewInput,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/operations/common";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Schema from "effect/Schema";
 
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));

@@ -1,4 +1,4 @@
-import type { OperationsSummary, OperationsViewResult } from "@t3tools/contracts";
+import type { OperationsSummary, OperationsViewResult } from "@t3tools/contracts/operations/m1";
 
 import { comparePosition, rowPosition } from "../viewBudget.ts";
 

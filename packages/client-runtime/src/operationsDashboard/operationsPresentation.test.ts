@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vite-plus/test";
-import type { SourceFreshnessEntry } from "@t3tools/contracts";
+import type { SourceFreshnessEntry } from "@t3tools/contracts/operations/common";
 
 import {
   operationsCoveredCount,

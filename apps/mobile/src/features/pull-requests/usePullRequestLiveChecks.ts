@@ -1,19 +1,19 @@
 import { useFocusEffect } from "@react-navigation/native";
 import {
+  resolvePullRequestDetailChecks,
   advanceObservedPullRequestHead,
   latestPullRequestHeadUpdatedAt,
   PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
-  resolvePullRequestDetailChecks,
   resolvePullRequestPanelChecksPolling,
   type ObservedPullRequestHead,
 } from "@t3tools/client-runtime/pull-request-checks";
-import type { PullRequestDetail } from "@t3tools/contracts";
-import { useState } from "react";
+import type { PullRequestDetail } from "@t3tools/contracts/pullRequest";
 import { useEnvironmentServerConfig } from "../../state/entities";
 import { composerPullRequests } from "../../state/pull-requests";
 import { useEnvironmentQuery } from "../../state/query";
 import { usePullRequestConnected } from "./usePullRequestConnected";
 import { pullRequestTarget, type PullRequestParams } from "./usePullRequestDiff";
+import { useState } from "react";
 
 /**
  * Re-reads only the checks while an open change request is on screen, so a running CI shows up

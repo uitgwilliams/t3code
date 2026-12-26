@@ -8,8 +8,8 @@ import type { Permission } from "@opencode/client/effect";
 import {
   OPENCODE_TRIAL_SANDBOX_OPTION,
   OpenCodeTrialSandboxMode,
-  type ModelSelection,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/providerPolicy";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderAdapterRuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";

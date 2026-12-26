@@ -1,4 +1,5 @@
-import type { OrchestrationV2Command, ProjectId, ThreadId } from "@t3tools/contracts";
+import type { OrchestrationV2Command } from "@t3tools/contracts/orchestrationV2";
+import type { ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { SWITCH_COMMAND_ID_PREFIX } from "../orchestration-v2/SwitchFence.ts";

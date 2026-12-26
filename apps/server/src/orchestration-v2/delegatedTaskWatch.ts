@@ -1,11 +1,8 @@
-import {
-  type NodeId,
-  type OrchestrationV2AppThread,
-  type OrchestrationV2TurnItem,
-  type RunId,
-  type ThreadId,
-  TurnItemId,
-} from "@t3tools/contracts";
+import { type NodeId, type RunId, type ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2TurnItem,
+} from "@t3tools/contracts/orchestrationV2";
 import { pullRequestWatchStoppedForTask } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";

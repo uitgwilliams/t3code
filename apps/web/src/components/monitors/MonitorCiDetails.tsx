@@ -1,4 +1,4 @@
-import type { MonitorsCiSnapshot, MonitorsCiSourcedNumber } from "@t3tools/contracts";
+import type { MonitorsCiSnapshot, MonitorsCiSourcedNumber } from "@t3tools/contracts/monitorsCi";
 import { useGT, useMessages } from "gt-react";
 import { memo, type ReactNode } from "react";
 import { useNowSecond } from "../../hooks/useNowSecond";

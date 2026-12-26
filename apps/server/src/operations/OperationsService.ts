@@ -1,16 +1,17 @@
+import { RoleRoutingScopeId } from "@t3tools/contracts/roleRouting";
+import { type EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OperationsStreamEvent,
+  OperationsSummary,
+  OperationsViewResult,
+} from "@t3tools/contracts/operations/m1";
 import {
-  RoleRoutingScopeId,
-  type EnvironmentId,
-  ProjectId,
-  type OperationsStreamEvent,
   type OperationsSubscribeInput,
-  type OperationsSummary,
   type OperationsSummaryInput,
   type OperationsViewInput,
-  type OperationsViewResult,
   OperationsSourceId,
   type SourceFreshnessEntry,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/operations/common";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Context from "effect/Context";

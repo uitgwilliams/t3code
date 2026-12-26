@@ -3,7 +3,7 @@ import * as DateTime from "effect/DateTime";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as Schema from "effect/Schema";
-import { DeskReservation, DeskReservationGrant } from "@t3tools/contracts";
+import { DeskReservation, DeskReservationGrant } from "@t3tools/contracts/desk";
 
 import { withDeskAuthorityPipe } from "./DeskAuthorityPipe.ts";
 import { canonicalDeskJson, deskMac, parseDeskJson } from "./DeskJson.ts";

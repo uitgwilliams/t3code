@@ -1,6 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Node SHA-256 verifies the router payload and receipt.
 import * as NodeCrypto from "node:crypto";
-import type { RoleRoutingView } from "@t3tools/contracts";
+import type { RoleRoutingView } from "@t3tools/contracts/roleRouting";
 import { formatEastern, record } from "./roleRoutingProjection.ts";
 
 const ttlSeconds = 7 * 24 * 60 * 60;

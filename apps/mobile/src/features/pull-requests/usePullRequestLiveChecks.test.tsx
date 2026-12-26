@@ -1,11 +1,10 @@
-import {
-  EnvironmentId,
-  ProjectId,
-  SourceControlProviderKind,
-  type PullRequestCheck,
-  type PullRequestDetail,
-  type PullRequestState,
-} from "@t3tools/contracts";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
+import type {
+  PullRequestCheck,
+  PullRequestDetail,
+  PullRequestState,
+} from "@t3tools/contracts/pullRequest";
 import { afterEach, describe, expect, it, vi } from "vite-plus/test";
 
 const mocks = vi.hoisted(() => ({

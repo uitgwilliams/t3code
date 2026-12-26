@@ -7,25 +7,23 @@ import {
   type WorktreeRepositoryChoice,
   worktreeRepositoryChoices,
 } from "@t3tools/client-runtime/state/thread-repositories";
-import {
-  AuthFilesystemReadScope,
-  type EnvironmentId,
-  resolveEnvironmentMachineKind,
-} from "@t3tools/contracts";
-import { AsyncResult, Atom } from "effect/reactivity";
+import { AuthFilesystemReadScope } from "@t3tools/contracts/auth";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 import { useMemo } from "react";
-
 import { useMessages } from "../../i18n/messages.ts";
 import { composerDraftsAtom } from "../../state/composerDrafts.ts";
 import { environmentCatalog } from "../../state/environments.ts";
 import { filesystemEnvironment } from "../../state/filesystem.ts";
 import { defaultWorkspaceMode, type NewChatDraft, projectSettingsOf } from "../../state/newChat.ts";
+import { newChatFallbackProject } from "../../state/newThreadProject.ts";
 import { preferencesAtom } from "../../state/preferences.ts";
 import { appAtomRegistry } from "../../state/registry.ts";
 import { serverEnvironment, useEnvironmentScope } from "../../state/server.ts";
 import { workspaceConnections } from "../../state/threadList.ts";
 import { environmentProjects, environmentThreadShells } from "../../state/threads.ts";
 import { vcsEnvironment } from "../../state/vcs.ts";
+import { resolveEnvironmentMachineKind } from "@t3tools/contracts/server";
 
 const NO_RESULT = Atom.make(AsyncResult.initial<never>()).pipe(
   Atom.withLabel("nitro:new-chat:none"),
@@ -54,19 +52,6 @@ const connectedServerTargetAtom = Atom.make((get) =>
     return config != null && resolveEnvironmentMachineKind(config) === "server";
   }),
 ).pipe(Atom.withLabel("nitro:new-chat-connected-server"));
-
-/** The project a draft opens on: the one with the latest thread, else the first listed. */
-function useDefaultProject(
-  environmentId: EnvironmentId | null,
-  projects: ReadonlyArray<EnvironmentProject>,
-) {
-  const threads = useAtomValue(environmentThreadShells.navigationThreadShellsAtom);
-  if (environmentId === null) return null;
-  const latest = threads
-    .filter((thread) => thread.environmentId === environmentId && thread.archivedAt === null)
-    .toSorted((left, right) => Date.parse(right.updatedAt) - Date.parse(left.updatedAt))[0];
-  return projects.find((project) => project.id === latest?.projectId) ?? projects[0] ?? null;
-}
 
 /**
  * The project's tracked Git folders a new worktree can take, like apps/mobile's
@@ -135,12 +120,13 @@ export function useNewChatContext(draft: NewChatDraft) {
   const projects = environmentAllProjects.filter(
     (project) => !isScratchProject(project, config?.scratchWorkspaceRoot),
   );
-  const latestProject = useDefaultProject(environmentId, projects);
-  const fallbackProject = useLastProject
-    ? latestProject
-    : projects.length === 1
-      ? (projects[0] ?? null)
-      : null;
+  const threads = useAtomValue(environmentThreadShells.navigationThreadShellsAtom);
+  const fallbackProject = newChatFallbackProject({
+    environmentId,
+    projects,
+    threads,
+    useLastProject,
+  });
   const hasSavedProject = useAtomValue(
     composerDraftsAtom,
     (drafts) =>
