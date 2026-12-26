@@ -1642,9 +1642,13 @@ export const layer: Layer.Layer<
         });
         return;
       }
+      const trialHistory = projection.omittedCompletedRuns
+        ? projectionStore
+            .getThreadRecords(threadId, ["runs"], { throughRunId: run.id })
+            .pipe(Effect.map(({ runs }) => runs))
+        : Effect.succeed(projection.runs);
       const resolveTrialWorktree = Effect.gen(function* () {
-        const { thread, runs } = projection;
-        const firstRun = runs[0];
+        const { thread } = projection;
         const parentId = thread.lineage.parentThreadId;
         const cwd = resolvedPolicy.success.cwd;
         if (
@@ -1653,7 +1657,11 @@ export const layer: Layer.Layer<
           thread.forkedFrom?.type !== "node" ||
           parentId === null ||
           cwd === null ||
-          cwd !== thread.worktreePath ||
+          cwd !== thread.worktreePath
+        )
+          return undefined;
+        const [firstRun] = yield* trialHistory;
+        if (
           firstRun?.workspacePreparation?.type !== "worktree" ||
           !hasTrialOption(firstRun.modelSelection)
         )
@@ -1696,7 +1704,7 @@ export const layer: Layer.Layer<
       if (
         !trial &&
         providerThread.driver === "opencode" &&
-        projection.runs.some(
+        (yield* trialHistory).some(
           (earlier) => earlier.ordinal < run.ordinal && hasTrialOption(earlier.modelSelection),
         )
       ) {

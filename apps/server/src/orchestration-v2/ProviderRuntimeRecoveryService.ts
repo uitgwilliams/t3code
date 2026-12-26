@@ -479,16 +479,6 @@ export const make = Effect.gen(function* () {
           run.status === "running" || run.startedAt !== null ? [run.id] : [],
         ),
       );
-      // Editing a requeued trial would erase the only record that OpenCode may have run it.
-      const endedTrials = new Map(
-        stored.runs.flatMap((run) =>
-          hasTrialOption(run.modelSelection) &&
-          retryableMessageIds.has(run.userMessageId) &&
-          possiblySentRunIds.has(run.id)
-            ? [[run.id, run] as const]
-            : [],
-        ),
-      );
       const systemMessageIds = new Set(
         queuedMessages
           .filter(
@@ -498,6 +488,16 @@ export const make = Effect.gen(function* () {
               message.scheduledTaskId === undefined,
           )
           .map((message) => message.id),
+      );
+      // A possibly sent trial stays recorded, including when a workflow could resend it.
+      const endedTrials = new Map(
+        stored.runs.flatMap((run) =>
+          hasTrialOption(run.modelSelection) &&
+          (retryableMessageIds.has(run.userMessageId) || systemMessageIds.has(run.userMessageId)) &&
+          possiblySentRunIds.has(run.id)
+            ? [[run.id, run] as const]
+            : [],
+        ),
       );
       const resendCandidates = continueAfterRestart
         ? unstartedRuns.filter((run) => {
