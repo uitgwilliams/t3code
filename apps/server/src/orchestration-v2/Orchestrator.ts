@@ -285,6 +285,7 @@ import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import { BackgroundCompactions } from "./BackgroundCompactionService.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2, ProviderSwitchPlanError } from "./ProviderSwitchService.ts";
+import { hasTrialOption } from "./ProviderTurnStartService.ts";
 import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import {
@@ -4890,6 +4891,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ) {
         continue;
       }
+      // An archived dispatch spends the retry ID without clearing the unread marker.
+      // Wait for restore so even a stale check can be retired and release a deferred settle.
+      if (projection.thread.archivedAt !== null && isPullRequestWatchWake(message)) continue;
       const firstSteer = firstSteers.get(message.id);
       // Keep the durable unread item through repeated restarts. A queue hold would outlive
       // a skipped continuation and could not be distinguished from a person's hold.
@@ -8705,6 +8709,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const now = yield* DateTime.now;
     const emitEvent = emit(input.events, input.command);
     const selectionChanged = !modelSelectionsEqual(targetRun.modelSelection, input.modelSelection);
+    if (hasTrialOption(targetRun.modelSelection) && !hasTrialOption(input.modelSelection)) {
+      return yield* new OrchestratorDispatchError({
+        commandId: input.command.commandId,
+        commandType: input.command.type,
+        cause:
+          "A running OpenCode trial cannot be steered onto a selection outside the trial. Queue the message or wait for the trial to finish.",
+      });
+    }
     const providerInstanceChanged =
       targetRun.providerInstanceId !== input.modelSelection.instanceId;
     const selectionTransition =
@@ -21397,7 +21409,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           undefined,
           directOwnerProvenance,
         );
-        yield* recordSubagentFollowup(dispatched, events).pipe(mapDispatchError(command));
+        yield* recordSubagentFollowup(dispatched, events, {
+          // A requeued PR wake reports like the wake it replaces: only into an open follow-up.
+          existingFollowupOnly:
+            dispatched.steerFollowUpOfRunId !== undefined &&
+            isPullRequestWatchWake({ ...dispatched, id: dispatched.messageId }),
+        }).pipe(mapDispatchError(command));
         break;
       }
       case "notification.delivery.accept":
@@ -22567,6 +22584,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* mapDispatchError(command)(
         startNextQueuedRun(command.threadId, { latestRunEnded: true }),
       );
+    }
+
+    // Wakes left unread while a thread was archived get their one retry now. Unarchiving also
+    // restores side chats, whose locks this command holds, so each retry waits for its own lock.
+    if (command.type === "thread.unarchive") {
+      for (const { event } of committed.storedEvents) {
+        if (event.type !== "thread.unarchived") continue;
+        const { threadId } = event;
+        yield* threadReactions.run(
+          threadId,
+          threadDispatch.withLock(threadId, requeueUnreadSteers(threadId)).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to requeue unread steers after unarchive", {
+                threadId,
+                cause,
+              }),
+            ),
+          ),
+        );
+      }
     }
 
     // A read after a push releases the wakes held for it, as does a stopped or unlinked watch. The

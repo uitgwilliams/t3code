@@ -36,6 +36,7 @@ import {
   restartStopRequested,
 } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification, isUnreadSteer } from "./NotificationMailbox.ts";
+import { hasTrialOption } from "./ProviderTurnStartService.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import {
   endOrphanedNativeSubagent,
@@ -473,6 +474,11 @@ export const make = Effect.gen(function* () {
           )
           .map((message) => message.id),
       );
+      const possiblySentRunIds = new Set(
+        nonterminalRuns(stored).flatMap((run) =>
+          run.status === "running" || run.startedAt !== null ? [run.id] : [],
+        ),
+      );
       const systemMessageIds = new Set(
         queuedMessages
           .filter(
@@ -483,9 +489,19 @@ export const make = Effect.gen(function* () {
           )
           .map((message) => message.id),
       );
+      // A possibly sent trial stays recorded, including when a workflow could resend it.
+      const endedTrials = new Map(
+        stored.runs.flatMap((run) =>
+          hasTrialOption(run.modelSelection) &&
+          (retryableMessageIds.has(run.userMessageId) || systemMessageIds.has(run.userMessageId)) &&
+          possiblySentRunIds.has(run.id)
+            ? [[run.id, run] as const]
+            : [],
+        ),
+      );
       const resendCandidates = continueAfterRestart
         ? unstartedRuns.filter((run) => {
-            if (run.status === "preparing") return false;
+            if (run.status === "preparing" || endedTrials.has(run.id)) return false;
             if (retryableMessageIds.has(run.userMessageId)) {
               // Only the first send, before even a speculative start that recovery rewound.
               return (
@@ -512,6 +528,7 @@ export const make = Effect.gen(function* () {
         : [];
       const resentRuns: Array<OrchestrationV2ThreadProjection["runs"][number]> = [];
       const resends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
+      const resendLimitedRunIds = new Set<string>();
       for (const run of resendCandidates) {
         if (
           restartContinuationBlocked(projection, run, now, false) ||
@@ -557,6 +574,7 @@ export const make = Effect.gen(function* () {
             threadId: projection.thread.id,
             runId: run.id,
           });
+          resendLimitedRunIds.add(run.id);
           continue;
         }
         if (
@@ -598,7 +616,10 @@ export const make = Effect.gen(function* () {
         });
       }
       const retryableRuns = unstartedRuns.filter(
-        (run) => retryableMessageIds.has(run.userMessageId) && !resentRuns.includes(run),
+        (run) =>
+          retryableMessageIds.has(run.userMessageId) &&
+          !endedTrials.has(run.id) &&
+          !resentRuns.includes(run),
       );
       const keptRuns = [...retryableRuns, ...resentRuns];
       for (const run of keptRuns) {
@@ -686,18 +707,15 @@ export const make = Effect.gen(function* () {
           },
         });
       }
-      runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
+      runs = runs
+        .filter((run) => !keptRuns.some((kept) => kept.id === run.id))
+        .map((run) => endedTrials.get(run.id) ?? run);
       const heldRuns = [
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
       // A person's answer to a card stays due to start, unless the provider may have taken it
       // already, a Stop was still ending a run, or the thread's worktree was never created.
-      const possiblySentRunIds = new Set(
-        nonterminalRuns(stored).flatMap((run) =>
-          run.status === "running" || run.startedAt !== null ? [run.id] : [],
-        ),
-      );
       const unsentAnswers = heldRuns.filter(
         (run) =>
           run.answersRuntimeRequestId !== undefined &&
@@ -1035,7 +1053,9 @@ export const make = Effect.gen(function* () {
                   type: "system_notice" as const,
                   status: "completed" as const,
                   title: trigger === "startup" ? "Server restarted" : "Server shut down",
-                  message: detail,
+                  message: resendLimitedRunIds.has(run.id)
+                    ? `Cancelled because the server ${trigger === "startup" ? "restarted" : "shut down"} before T3 Code could confirm that the provider accepted this prompt. T3 Code already tried to send it again ${MAX_RESENDS} times, the maximum, and will not try again automatically.`
+                    : detail,
                 }),
           },
         });
