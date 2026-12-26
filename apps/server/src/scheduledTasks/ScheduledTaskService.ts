@@ -56,6 +56,7 @@ import { splitsSurrogatePair } from "@t3tools/shared/assistantCitations";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FiberMap from "effect/FiberMap";
 import * as Duration from "effect/Duration";
 import * as Metric from "effect/Metric";
@@ -65,6 +66,7 @@ import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -493,6 +495,18 @@ export class ScheduledTaskService extends Context.Service<
   }
 >()("t3/scheduledTasks/ScheduledTaskService") {}
 
+/** Ends timed runs at shutdown while the services they call still work. */
+export class ScheduledTimers extends Context.Service<
+  ScheduledTimers,
+  {
+    /** Starts no more timed runs and cuts off those in flight, so the next startup recovers them. */
+    readonly stop: Effect.Effect<void>;
+  }
+>()("t3/scheduledTasks/ScheduledTaskService/ScheduledTimers") {}
+
+/** Leaves most of the launcher's 5 s shutdown grace to the steps that follow. */
+const TIMED_RUN_STOP_TIMEOUT = Duration.seconds(2);
+
 function taskError(message: string, input?: { taskId?: ScheduledTaskId; cause?: unknown }) {
   return new ScheduledTaskError({
     message,
@@ -785,8 +799,7 @@ export const listDueTasks = Effect.fn("ScheduledTaskService.listDueTasks")(funct
   return tasks;
 });
 
-export const layer = Layer.effect(
-  ScheduledTaskService,
+export const layer = Layer.effectContext(
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const random = yield* SecureRandom.SecureRandom;
@@ -854,6 +867,10 @@ export const layer = Layer.effect(
     type PendingRunRecovery =
       | { readonly trigger: "scheduled"; readonly startedAt: string }
       | { readonly trigger: "manual"; readonly startedAt: string; readonly runToken: string };
+    const timedRuns = yield* Scope.fork(serviceScope, "parallel");
+    // A send that outlasts the interrupt can also fail on a service shutdown closed under it.
+    const cutOffByShutdown = (cause: Cause.Cause<unknown>) =>
+      timedRuns.state._tag === "Closed" && Cause.hasInterrupts(cause);
     const activeRuns = yield* Ref.make<ReadonlySet<ScheduledTaskId>>(new Set());
     const interruptedTimers = yield* Ref.make<ReadonlyMap<ScheduledTaskId, PendingRunRecovery>>(
       new Map(),
@@ -3450,6 +3467,20 @@ export const layer = Layer.effect(
               ),
             );
 
+        // Logged once the run is recorded: a poll during a slow gate finds the same slot again.
+        if (
+          trigger === "scheduled" &&
+          slot !== undefined &&
+          Option.isSome(parsedNextRunAt) &&
+          DateTime.toEpochMillis(slot) !== DateTime.toEpochMillis(parsedNextRunAt.value)
+        ) {
+          yield* Effect.logInfo("Skipping schedule task run", {
+            taskId: active.id,
+            reason: "missed",
+            missedRunAt: active.nextRunAt,
+            rescheduledTo: iso(slot),
+          });
+        }
         yield* notifyChanged;
 
         const prompt = webhook?.prompt ?? active.prompt;
@@ -3849,7 +3880,7 @@ export const layer = Layer.effect(
                   routeResolution: { ...NO_MODEL_ROUTE_RESOLUTION, modelRoute: strictRoute },
                 });
               }
-              if (Cause.hasInterruptsOnly(result.cause))
+              if (Cause.hasInterruptsOnly(result.cause) || cutOffByShutdown(result.cause))
                 return yield* Effect.failCause(result.cause);
             } else {
               const accepted = yield* reconcile(
@@ -3899,9 +3930,11 @@ export const layer = Layer.effect(
                   ? manualRunToken !== null
                     ? resumeManualOnPoll(task.id, startedAtIso, manualRunToken)
                     : Effect.void
-                  : // Leave timed runs and persisted webhook windows running on shutdown so
-                    // startup can recover their receipts and any missing first thread binding.
-                    (trigger === "scheduled" || persistedWebhook) && Cause.hasInterruptsOnly(cause)
+                  : // Shutdown leaves timed runs and persisted webhook windows running, so startup can
+                    // recover their receipts and any missing first thread binding, as after a crash.
+                    // A timed run interrupted by anything else is released below.
+                    (trigger === "scheduled" && cutOffByShutdown(cause)) ||
+                      (persistedWebhook && Cause.hasInterruptsOnly(cause))
                     ? Effect.void
                     : releaseStuckRun(
                         task,
@@ -4220,7 +4253,9 @@ export const layer = Layer.effect(
             ).pipe(
               // Not awaited: a recovered dispatch that hangs must not hold the scheduler
               // permit and block unrelated due timers. recoveringTimers keeps each task to one recovery.
-              Effect.forkIn(serviceScope, { startImmediately: true }),
+              Effect.forkIn(pending.trigger === "manual" ? serviceScope : timedRuns, {
+                startImmediately: true,
+              }),
             ),
           { discard: true },
         );
@@ -4384,7 +4419,7 @@ export const layer = Layer.effect(
               ),
               // Not awaited: a dispatch that never returns would hold the scheduler's
               // permit and stop every other task. activeRuns keeps a task to one run.
-              Effect.forkIn(serviceScope, { startImmediately: true }),
+              Effect.forkIn(timedRuns, { startImmediately: true }),
             ),
           { discard: true },
         );
@@ -6357,7 +6392,18 @@ export const layer = Layer.effect(
       return { runs };
     });
 
-    return ScheduledTaskService.of({
+    const stopTimers = Effect.gen(function* () {
+      // Closing the scope refuses new forks at once. Detached, because a run can ignore the interrupt.
+      const closing = yield* Effect.forkDetach(Scope.close(timedRuns, Exit.void), {
+        startImmediately: true,
+      });
+      const ended = yield* Fiber.await(closing).pipe(Effect.timeoutOption(TIMED_RUN_STOP_TIMEOUT));
+      if (Option.isNone(ended)) {
+        yield* Effect.logWarning("Timed runs still ending; continuing shutdown without them");
+      }
+    }).pipe(Effect.withSpan("ScheduledTimers.stop"));
+
+    const service = ScheduledTaskService.of({
       list,
       find: findTask,
       findSettled,
@@ -6374,5 +6420,8 @@ export const layer = Layer.effect(
       getWebhookDelivery,
       triggerWebhook,
     });
+    return Context.make(ScheduledTaskService, service).pipe(
+      Context.add(ScheduledTimers, ScheduledTimers.of({ stop: stopTimers })),
+    );
   }),
 ).pipe(Layer.provide([CommandReceiptStore.layer, EventStore.layer]));
