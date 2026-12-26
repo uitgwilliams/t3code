@@ -308,6 +308,7 @@ export function MonitorsWorkspace({
         </h1>
         {environmentId ? (
           <MonitorAlertsPopover
+            key={environmentId}
             environmentId={environmentId}
             alerts={alerts}
             machines={machines}
