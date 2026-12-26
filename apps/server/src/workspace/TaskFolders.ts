@@ -58,6 +58,7 @@ import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import { projectFolders, parseGitmodulesPaths } from "./WorkspaceFolders.ts";
 import { withWorkspaceLease } from "./workspaceLease.ts";
+import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 
 // Each worktree is a checkout: enough at once to finish four repositories together, few enough
 // to leave Git's server-wide process slots to running threads.
@@ -439,6 +440,7 @@ const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const config = yield* ServerConfig.ServerConfig;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const rootGuard = yield* makeWorktreeRootGuard;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const git = yield* GitWorkflowService.GitWorkflowService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
@@ -967,13 +969,33 @@ const make = Effect.gen(function* () {
       return true;
     });
 
+  // Before any folder is made: a custom worktree location may be on a drive that is not there.
+  const claimRoot = Effect.fnUntraced(function* (
+    operation: "create" | "add-repository",
+    target: string,
+  ) {
+    const current = yield* settings.getSettings.pipe(
+      Effect.map((value) => value.worktreesDirectory),
+      Effect.orElseSucceed(() => ""),
+    );
+    yield* rootGuard
+      .claim(target, current)
+      .pipe(
+        Effect.mapError(
+          (cause) => new TaskFolderError({ operation, detail: cause.message, cause }),
+        ),
+      );
+  });
+
   const allocateRoot = Effect.fn("TaskFolders.allocateRoot")(function* (
     taskPlan: TaskFolderPlan,
     branch: string,
   ) {
+    const { worktreesDirectory } = yield* settings.getSettings.pipe(
+      Effect.orElseSucceed(() => ({ worktreesDirectory: "" })),
+    );
     const parent = resolveWorktreesDirectory(
-      (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => ({ worktreesDirectory: "" }))))
-        .worktreesDirectory,
+      worktreesDirectory,
       config.worktreesDir,
       path,
       yield* HostProcess.HomeDirectory,
@@ -1000,6 +1022,7 @@ const make = Effect.gen(function* () {
       path.basename(taskPlan.anchor) || "workspace",
       `${prefix}-${Hex.encode(hash).slice(0, 16)}`,
     );
+    yield* claimRoot("create", base);
     const allocateFailed = fail("create", "Could not create the worktree folder");
     yield* fileSystem
       .makeDirectory(path.dirname(base), { recursive: true })
@@ -1721,6 +1744,7 @@ const make = Effect.gen(function* () {
             `${folder.name} lies outside the folders this thread's worktree was laid out for. Start a new worktree thread to include it.`,
           );
         const worktreePath = mapped(taskFolder, repositoryPath);
+        yield* claimRoot("add-repository", worktreePath);
         const insideLinkedProject =
           !taskFolder.projectIsWorktree &&
           isWithinRoot(path, repositoryPath, taskFolder.projectRoot) &&
@@ -1992,6 +2016,7 @@ const make = Effect.gen(function* () {
       [taskFolder.projectPath, ...repositories.map((entry) => entry.worktreePath)],
       exists,
     );
+    if (present.includes(false)) yield* claimRoot("create", taskFolder.root);
     const layout = present.includes(false)
       ? yield* layoutCommand(taskFolder, "create", projectCommands)
       : null;

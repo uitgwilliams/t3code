@@ -63,6 +63,7 @@ import {
 import * as DateTime from "effect/DateTime";
 import { storageCleanupPullRequestMerged, storageCleanupThreadIdle } from "./storageCleanup.ts";
 import { CodexProviderCapabilities } from "./orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import { makeWorktreeRootGuard, WORKTREE_ROOT_MARKER } from "./worktreeRootGuard.ts";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
 const DAY_MS = 24 * 60 * 60 * 1_000;
@@ -2917,6 +2918,31 @@ describe("orphan worktree reports", () => {
           expect(yield* fs.exists(fixture.worktree)).toBe(false);
         }),
       ),
+  );
+
+  it.live("removes nothing from a custom worktrees folder that is not the one T3 used", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* cleanupFixture();
+        const customFolder = yield* fs.realPath(
+          yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-drive-" }),
+        );
+        const guard = yield* makeWorktreeRootGuard;
+        yield* guard.claim(customFolder, customFolder);
+        const worktree = `${customFolder}/elsewhere`;
+        yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "elsewhere", worktree]);
+        fixture.setSettings({ worktreesDirectory: customFolder });
+        fixture.setThreads([shell({ branch: "elsewhere", worktreePath: worktree })]);
+        // Another drive mounted at the same place.
+        yield* fs.writeFileString(`${customFolder}/${WORKTREE_ROOT_MARKER}`, "another-drive");
+
+        const { entries } = yield* fixture.service.runNow;
+
+        expect(entries.find((entry) => entry.path === worktree)?.outcome).toBe("kept");
+        expect(yield* fs.exists(worktree)).toBe(true);
+      }),
+    ),
   );
 
   it.live.each([["win32", "cwd"]] as const)(

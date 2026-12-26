@@ -76,6 +76,7 @@ import { withWorkspaceLease } from "./workspace/workspaceLease.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import { isNetworkPath, isWslSharePath } from "@t3tools/shared/path";
+import { makeWorktreeRootGuard } from "./worktreeRootGuard.ts";
 
 const decodeCleanupThread = Schema.decodeUnknownEffect(
   Schema.fromJsonString(
@@ -558,6 +559,7 @@ const make = Effect.gen(function* () {
   const pendingSettleScripts = yield* PendingSettleScripts.PendingSettleScripts;
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const rootGuard = yield* makeWorktreeRootGuard;
   const taskFolders = yield* TaskFolders.TaskFolders;
   const platform = yield* HostProcess.Platform;
   const limits: StorageCleanupSweepLimits = {
@@ -2251,7 +2253,13 @@ const make = Effect.gen(function* () {
         Effect.flatMap((exists) => (exists ? fs.realPath(directory) : Effect.succeed(null))),
         Effect.orElseSucceed(() => null),
       );
-      if (root !== null && !isFilesystemRoot(root, path)) roots.push(root);
+      // A custom folder that is not the one T3 used is a disconnected drive, so nothing there goes.
+      if (
+        root !== null &&
+        !isFilesystemRoot(root, path) &&
+        (yield* rootGuard.isAvailable(directory))
+      )
+        roots.push(root);
     }
     return roots;
   });
@@ -3199,7 +3207,11 @@ const make = Effect.gen(function* () {
               const blockedSinceLease = yield* blockedSinceCheck(true);
               if (blockedSinceLease !== null) return keep(blockedSinceLease);
               if (yield* settingsChangedSinceCheck) return keep("settings changed since check");
-              const marker = yield* keepMarkerReason(yield* fs.realPath(taskFolder.root), roots);
+              const realRoot = yield* fs.realPath(taskFolder.root);
+              // Its missing checkouts must not be forgotten while the location is unavailable.
+              if (!roots.some((root) => inside(root, realRoot)))
+                return keep("outside the managed worktree folder");
+              const marker = yield* keepMarkerReason(realRoot, roots);
               if (marker !== null) return keep(marker);
               const checkoutBytes = new Map<string, number | null>();
               const adminDirs = new Map<string, string>();

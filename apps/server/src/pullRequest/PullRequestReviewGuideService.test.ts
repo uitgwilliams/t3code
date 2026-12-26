@@ -429,7 +429,8 @@ it.layer(layerBase, { excludeTestServices: true })("PullRequestReviewGuideServic
         cwd.startsWith(path.join(worktreesDirectory, "review-guide-")),
         `checkout ${cwd} is outside ${worktreesDirectory}`,
       );
-      assert.deepStrictEqual(yield* fs.readDirectory(worktreesDirectory), []);
+      // Only the folder's marker stays behind.
+      assert.deepStrictEqual(yield* fs.readDirectory(worktreesDirectory), [".t3-worktrees-root"]);
     }),
   );
 

@@ -3,6 +3,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
+import * as NodeSqlite from "node:sqlite";
 import * as NodeURL from "node:url";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -8492,6 +8493,105 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         assert.equal(yield* fileSystem.exists(pathService.join(nested, "README.md")), true);
         assert.equal(yield* fileSystem.readFileString(edit), "local edit\n");
       }).pipe(withGitFileProtocol),
+    );
+
+    // C-1, C-2 and C-3: a custom worktrees folder on a drive that is not connected.
+    it.effect("refuses a worktrees folder that is missing or an empty mount point", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const pathService = yield* Path.Path;
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const worktreesDirectory = pathService.join(yield* makeTmpDir("drive-"), "worktrees");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const create = (branch: string, target: string | null = null) =>
+          driver.createWorktree(
+            { cwd, path: target, refName: initialBranch, newRefName: branch },
+            { worktreesDirectory },
+          );
+        // First use makes the folder.
+        const first = yield* create("first");
+        assert.equal(yield* fileSystem.exists(first.worktree.path), true);
+
+        yield* fileSystem.rename(worktreesDirectory, `${worktreesDirectory}-unplugged`);
+        const missing = yield* Effect.flip(create("second"));
+        assert.include(missing.detail, "Settings → Worktrees");
+        assert.equal(yield* fileSystem.exists(worktreesDirectory), false);
+        yield* fileSystem.makeDirectory(worktreesDirectory);
+        // Restoring a worktree names its path, and is refused the same way.
+        const mountPoint = yield* Effect.flip(create("second", first.worktree.path));
+        assert.include(mountPoint.detail, "Reconnect its drive");
+        assert.deepStrictEqual(yield* fileSystem.readDirectory(worktreesDirectory), []);
+        assert.equal(yield* git(cwd, ["branch", "--list", "second"]), "");
+
+        yield* fileSystem.remove(worktreesDirectory);
+        yield* fileSystem.rename(`${worktreesDirectory}-unplugged`, worktreesDirectory);
+        yield* create("second");
+      }),
+    );
+
+    it.effect("adopts a folder used before the upgrade only while it still holds something", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const pathService = yield* Path.Path;
+        const { dbPath } = yield* ServerConfig.ServerConfig;
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const worktreesDirectory = yield* fileSystem.realPath(yield* makeTmpDir("used-worktrees-"));
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const database = new NodeSqlite.DatabaseSync(dbPath);
+        database.exec("CREATE TABLE orchestration_v2_projection_threads (payload_json TEXT)");
+        database
+          .prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?)")
+          .run(JSON.stringify({ worktreePath: pathService.join(worktreesDirectory, "a", "b") }));
+        database.close();
+        yield* Effect.addFinalizer(() => fileSystem.remove(dbPath).pipe(Effect.ignore));
+        const create = driver.createWorktree(
+          { cwd, path: null, refName: initialBranch, newRefName: "upgraded" },
+          { worktreesDirectory },
+        );
+
+        const empty = yield* Effect.flip(create);
+        assert.include(empty.detail, "is empty");
+        yield* fileSystem.remove(worktreesDirectory);
+        const missing = yield* Effect.flip(create);
+        assert.include(missing.detail, "is missing");
+        assert.equal(yield* fileSystem.exists(worktreesDirectory), false);
+
+        yield* fileSystem.makeDirectory(pathService.join(worktreesDirectory, "a"), {
+          recursive: true,
+        });
+        yield* create;
+      }),
+    );
+
+    // C-5: pruning would forget every worktree on the disconnected drive.
+    it.effect("does not prune worktrees while their custom location is missing", () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const pathService = yield* Path.Path;
+        const { settingsPath } = yield* ServerConfig.ServerConfig;
+        const cwd = yield* makeTmpDir();
+        const { initialBranch } = yield* initRepoWithCommit(cwd);
+        const parent = yield* fileSystem.realPath(yield* makeTmpDir("prune-drive-"));
+        const worktreesDirectory = pathService.join(parent, "worktrees");
+        const driver = yield* GitVcsDriver.GitVcsDriver;
+        yield* driver.createWorktree(
+          { cwd, path: null, refName: initialBranch, newRefName: "kept-entry" },
+          { worktreesDirectory },
+        );
+        yield* fileSystem.makeDirectory(pathService.dirname(settingsPath), { recursive: true });
+        yield* fileSystem.writeFileString(
+          settingsPath,
+          JSON.stringify({ previousWorktreesDirectories: [worktreesDirectory] }),
+        );
+        yield* Effect.addFinalizer(() => fileSystem.remove(settingsPath).pipe(Effect.ignore));
+        yield* fileSystem.rename(worktreesDirectory, `${worktreesDirectory}-unplugged`);
+
+        yield* driver.pruneWorktrees({ cwd });
+
+        assert.include(yield* git(cwd, ["worktree", "list", "--porcelain"]), "kept-entry");
+      }),
     );
 
     it.effect("creates worktrees under the configured worktrees directory", () =>

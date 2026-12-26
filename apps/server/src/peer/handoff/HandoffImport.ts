@@ -26,6 +26,7 @@ import * as ServerSettings from "../../serverSettings.ts";
 import { resolveWorktreesDirectory } from "../../worktreesDirectory.ts";
 import * as HandoffGit from "./HandoffGit.ts";
 import * as HandoffScratch from "./HandoffScratch.ts";
+import { makeWorktreeRootGuard } from "../../worktreeRootGuard.ts";
 
 /** A move spends its pending upload once, only when creating the destination thread. */
 export class HandoffImport extends Context.Service<
@@ -60,6 +61,7 @@ const make = Effect.gen(function* () {
   const config = yield* ServerConfig.ServerConfig;
   const settings = yield* ServerSettings.ServerSettingsService;
   const path = yield* Path.Path;
+  const rootGuard = yield* makeWorktreeRootGuard;
   const fileSystem = yield* FileSystem.FileSystem;
   const git = yield* HandoffGit.HandoffGit;
   const uploadOwners = yield* PendingUploadOwners.PendingUploadOwners;
@@ -195,6 +197,14 @@ const make = Effect.gen(function* () {
         .pipe(Effect.orElseSucceed(() => true)))
         ? `${preferred}-${input.handoffId.slice(0, 8)}`
         : preferred;
+      yield* rootGuard
+        .claim(worktreePath, worktreesSetting)
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new OrchestratorMcpFailure({ code: "invalid_request", message: cause.message }),
+          ),
+        );
       const applied = yield* git
         .apply({
           repoRoot: input.repoRoot,

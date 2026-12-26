@@ -179,7 +179,6 @@ export const layerTaskFoldersWithGit = (
       Layer.mergeAll(
         layerProjectStore,
         layerProjectionStore,
-        ServerSettings.layerTest(),
         sqlite,
         Layer.effect(
           VcsProcess.VcsProcess,
@@ -196,6 +195,8 @@ export const layerTaskFoldersWithGit = (
         ).pipe(Layer.provide(VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)))),
       ),
     ),
+    // Merged out so a test can change a setting.
+    Layer.provideMerge(ServerSettings.layerTest()),
   );
 };
 

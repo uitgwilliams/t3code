@@ -30,6 +30,7 @@ import { makeThread, threadCreatedEvent } from "../../testkit/PersistenceFixture
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
@@ -996,6 +997,37 @@ it.live("flattens a branch name whose parent path is a branch in one repository"
         yield* run(path.join(taskFolder.root, "web"), "symbolic-ref", "--short", "HEAD"),
         "feat-add-search",
       );
+    }),
+  ),
+);
+
+it.live("makes no task folder while its custom location is missing", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, run, repository } = yield* fixture;
+      const api = yield* repository("shop/api");
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(api);
+      const worktreesDirectory = path.join(tmp, "drive", "worktrees");
+      yield* (yield* ServerSettings.ServerSettingsService).updateSettings({ worktreesDirectory });
+      const made = yield* create("first");
+      yield* fileSystem.rename(worktreesDirectory, `${worktreesDirectory}-unplugged`);
+
+      const creation = yield* create("second").pipe(Effect.flip);
+      const restored = yield* (yield* TaskFolders.TaskFolders)
+        .restore({
+          taskFolder: made.taskFolder,
+          branch: made.branch,
+          projectCommands: "permitted",
+          recreate: () => Effect.die("must not recreate"),
+        })
+        .pipe(Effect.flip);
+
+      for (const error of [creation, restored]) {
+        assert.include(String((error as { readonly detail?: string }).detail), "not available");
+      }
+      assert.equal(yield* fileSystem.exists(worktreesDirectory), false);
+      assert.equal(yield* run(api, "branch", "--list", "second"), "");
     }),
   ),
 );

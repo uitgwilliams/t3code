@@ -107,6 +107,7 @@ import * as SourceControlRateLimit from "@t3tools/source-control-core/server/Sou
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import type { WithLocalChanges } from "../workspace/workspaceLease.ts";
 import type { ChangeRequest } from "@t3tools/contracts";
+import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 
 export interface GitActionProgressReporter {
   readonly publish: (event: GitActionProgressEvent) => Effect.Effect<void, never>;
@@ -918,6 +919,7 @@ export const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const rootGuard = yield* makeWorktreeRootGuard;
 
   const sourceControlProvider = (cwd: string) => sourceControlProviders.resolve({ cwd });
   // A pull request URL on a forge's own public host (a TanStack Source PR in a checkout whose
@@ -4737,6 +4739,18 @@ export const make = Effect.gen(function* () {
         };
       }
 
+      // Before the branch is made: the new worktree's location may be on a missing drive.
+      yield* rootGuard.claimSetting((yield* readWorktreeCreationSettings).worktreesDirectory).pipe(
+        Effect.mapError(
+          (cause) =>
+            new GitManagerError({
+              operation: "preparePullRequestThread",
+              cwd: input.cwd,
+              detail: cause.message,
+              cause,
+            }),
+        ),
+      );
       const settledHeadCommit =
         settledHeadSha === null
           ? null
