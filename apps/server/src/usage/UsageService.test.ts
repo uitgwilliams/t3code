@@ -10,6 +10,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { mergeUsage } from "@t3tools/shared/usageMerge";
 import {
@@ -4567,6 +4568,105 @@ describe("UsageService", () => {
         ),
       );
     }),
+  );
+
+  it.effect.each(["summary", "rates", "scan"] as const)(
+    "waits before retrying a summary blocked by the %s file",
+    (blocker) =>
+      Effect.gen(function* () {
+        const { home, transcript, settings } = yield* setup;
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+          const summaryPath = NodePath.join(stateDir, "usage-summary-cache-v1.json");
+          const blockedPath =
+            blocker === "rates" ? NodePath.join(stateDir, "usage-model-rates.json") : summaryPath;
+          // A non-empty directory cannot be replaced by the atomic rename.
+          if (blocker !== "scan") {
+            yield* fs.makeDirectory(NodePath.join(blockedPath, "blocked"), { recursive: true });
+          }
+          const passEnded = yield* Queue.unbounded<void>();
+          const scanSaved = yield* Queue.unbounded<void>();
+          let passes = 0;
+          const tracer = Tracer.make({
+            span: (options) => {
+              const span = new Tracer.NativeSpan(options);
+              if (options.name === "UsageService.persistCaches") {
+                const end = span.end.bind(span);
+                span.end = (endTime, exit) => {
+                  end(endTime, exit);
+                  passes += 1;
+                  Queue.offerUnsafe(passEnded, undefined);
+                };
+              }
+              return span;
+            },
+          });
+          // Atomic writes cost what a save pass does, so an immediate retry gets to run.
+          const settle = Effect.forEach(
+            Array.from({ length: 5 }),
+            () =>
+              writeFileStringAtomically({
+                filePath: NodePath.join(stateDir, "settle"),
+                contents: "",
+              }),
+            { discard: true },
+          );
+
+          yield* Effect.gen(function* () {
+            const service = yield* UsageService.make.pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...fs,
+                rename: (from, to) =>
+                  to !== scanCachePath
+                    ? fs.rename(from, to)
+                    : (blocker === "scan" ? Effect.void : fs.rename(from, to)).pipe(
+                        Effect.tap(() => Queue.offer(scanSaved, undefined)),
+                      ),
+              }),
+            );
+            yield* service.readSummary(WINDOW);
+            yield* Queue.take(passEnded);
+            yield* settle;
+            assert.strictEqual(passes, 1);
+
+            for (const expected of [2, 3]) {
+              yield* TestClock.adjust(Duration.minutes(16));
+              yield* Queue.take(passEnded);
+              yield* settle;
+              assert.strictEqual(passes, expected);
+            }
+            if (blocker !== "summary") return;
+
+            // A scan cache change is not held back by the summary's wait.
+            yield* Queue.clear(scanSaved);
+            yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
+            yield* service.readSummary(WINDOW);
+            yield* Queue.take(scanSaved);
+            yield* Queue.take(passEnded);
+            yield* settle;
+            assert.strictEqual(passes, 4);
+
+            yield* fs.remove(summaryPath, { recursive: true });
+            yield* TestClock.adjust(Duration.minutes(16));
+            yield* Queue.take(passEnded);
+            assert.include(yield* fs.readFileString(summaryPath), '"entries"');
+          }).pipe(Effect.scoped, Effect.withTracer(tracer));
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({
+              prefix: `usage-service-summary-wait-${blocker}`,
+              home,
+              settings,
+              ratesDocument: COPY_RATES,
+            }),
+          ),
+        );
+      }),
   );
 
   it.effect(
