@@ -8,14 +8,16 @@ export type MonitorAlertCantTellItem = MonitorAlertsState["cantTell"][number] & 
 };
 export type MonitorAlertTone = "warn" | "off";
 
-const RULE_ORDER: ReadonlyArray<MonitorAlertRule> = [
+const RULE_ORDER = [
   "jobWaiting",
   "machineUnreachable",
+  "controllerFailure",
   "diskSpace",
   "temperature",
   "memoryPressure",
   "cpuPressure",
-];
+] as const satisfies ReadonlyArray<MonitorAlertRule>;
+const ruleOrder = (rule: (typeof RULE_ORDER)[number]) => RULE_ORDER.indexOf(rule);
 // `disk` is null: `HostPressure.disk` checks T3's data/worktrees volumes without naming a mount,
 // so it cannot be matched to a per-mount `diskSpace` alert `target`.
 const PRESSURE_TO_RULE: Readonly<Record<HostPressureKind, MonitorAlertRule | null>> = {
@@ -78,7 +80,7 @@ export function partitionMonitorAlerts(
       byId(a, b),
   );
   snoozed.sort((a, b) => (a.snoozedUntilMs ?? 0) - (b.snoozedUntilMs ?? 0) || byId(a, b));
-  cantTell.sort((a, b) => RULE_ORDER.indexOf(a.rule) - RULE_ORDER.indexOf(b.rule) || byId(a, b));
+  cantTell.sort((a, b) => ruleOrder(a.rule) - ruleOrder(b.rule) || byId(a, b));
   const badgeTone =
     active.length === 0
       ? null
@@ -92,7 +94,7 @@ export const monitorAlertTargetTab = (
   alert: Pick<MonitorAlertCantTellItem, "rule" | "machineId">,
   machineIds: ReadonlySet<string>,
 ) =>
-  alert.rule === "jobWaiting"
+  alert.rule === "jobWaiting" || alert.rule === "controllerFailure"
     ? "ci"
     : alert.machineId !== null && machineIds.has(alert.machineId)
       ? `host:${alert.machineId}`

@@ -51,6 +51,7 @@ const GLYPH: Readonly<Record<MonitorAlertTone, readonly [string, string]>> = {
 const RULE_NAME: Readonly<Record<MonitorAlertRule, readonly [string, string]>> = {
   jobWaiting: [msg("Job waiting"), msg("Job waiting")],
   machineUnreachable: [msg("Machine not reachable"), msg("Machine reachability")],
+  controllerFailure: [msg("CI controller failed"), msg("CI controllers")],
   diskSpace: [msg("Low disk"), msg("Disk space")],
   temperature: [msg("High temperature"), msg("Temperature")],
   memoryPressure: [msg("Memory pressure"), msg("Memory pressure")],
@@ -118,7 +119,7 @@ export function reportMonitorAlertActionFailure(
 
 function formatAlertValue(gt: GT, rule: MonitorAlertRule, value: number | null) {
   if (value === null) return null;
-  return rule === "jobWaiting" || rule === "machineUnreachable"
+  return rule === "jobWaiting" || rule === "machineUnreachable" || rule === "controllerFailure"
     ? gt`${{ minutes: Math.round(value) }} min`
     : rule === "diskSpace"
       ? gt`${{ percent: formatFixed(value, 0) }}% free`
@@ -143,7 +144,7 @@ function alertWhere(
   labels: ReadonlyMap<string, string>,
 ) {
   const host =
-    rule === "jobWaiting"
+    rule === "jobWaiting" || rule === "controllerFailure"
       ? gt`CI`
       : machineId === null
         ? gt`Server`

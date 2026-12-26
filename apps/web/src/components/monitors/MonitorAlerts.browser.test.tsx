@@ -428,6 +428,77 @@ describe("MonitorAlertsPopoverView", () => {
     await expect.element(stayView).toHaveFocus();
   });
 
+  it("renders active, snoozed, and cantTell controllerFailure alerts with CI target, tab, minutes formatting, and rule order", async () => {
+    const state: MonitorAlertsState = {
+      active: [
+        {
+          id: "controllerFailure::runner-a",
+          rule: "controllerFailure",
+          machineId: null,
+          target: "runner-a",
+          value: null,
+          announcedAtMs: NOW - 10 * 60_000,
+          cantTell: false,
+          snoozedUntilMs: null,
+        },
+        {
+          id: "controllerFailure::runner-b",
+          rule: "controllerFailure",
+          machineId: null,
+          target: "runner-b",
+          value: 4,
+          announcedAtMs: NOW - 5 * 60_000,
+          cantTell: false,
+          snoozedUntilMs: NOW + 60 * 60_000,
+        },
+      ],
+      cantTell: [
+        { id: "diskSpace:local:/", rule: "diskSpace", machineId: "local", target: "/" },
+        { id: "controllerFailure::", rule: "controllerFailure", machineId: null, target: null },
+        {
+          id: "machineUnreachable:local:",
+          rule: "machineUnreachable",
+          machineId: "local",
+          target: null,
+        },
+      ],
+    };
+    const tabs: Array<string> = [];
+
+    await using _screen = await render(
+      <MonitorAlertsPopoverView
+        alerts={makeView(state)}
+        machines={MACHINES}
+        open={true}
+        onOpenChange={() => {}}
+        onViewTab={(tab) => tabs.push(tab)}
+        canSnooze={false}
+        busyId={null}
+        nowMs={NOW}
+        onSnooze={() => {}}
+        onUnsnooze={() => {}}
+      />,
+    );
+
+    await expect.element(page.getByText("CI controller failed", { exact: true })).toBeVisible();
+    await expect.element(page.getByText(/^CI · runner-a · Since /)).toBeVisible();
+    await expect.element(page.getByText("CI controller failed (4 min)")).toBeVisible();
+    await expect.element(page.getByText(/^CI · runner-b · Until /)).toBeVisible();
+
+    const cantTellHeading = page.getByText("Can't check right now").element() as HTMLElement;
+    const cantTellItems = Array.from(
+      cantTellHeading.closest("section")!.querySelectorAll("li p"),
+    ).map((el) => el.textContent);
+    expect(cantTellItems).toEqual([
+      "Machine reachability · Server",
+      "CI controllers · CI",
+      "Disk space · Server · /",
+    ]);
+
+    await page.getByRole("button", { name: "View" }).click();
+    expect(tabs).toEqual(["ci"]);
+  });
+
   it("wraps long mount names instead of clipping in the banner and every popover row", async () => {
     const activeMount = "/mnt/very_long_single_component_backup_storage_volume_partition_alpha";
     const snoozedMount = "/mnt/very_long_single_component_backup_storage_volume_partition_beta";
