@@ -1,7 +1,6 @@
 import type { MonitorAlertsState } from "@t3tools/contracts/monitors";
 import { describe, expect, it } from "vite-plus/test";
 import {
-  filterHostPressureKindsForMonitorAlerts,
   isMonitorAlertSnoozed,
   monitorAlertTargetTab,
   monitorAlertTone,
@@ -125,7 +124,7 @@ describe("partitionMonitorAlerts", () => {
     expect(cantTellOnly.cantTell).toHaveLength(1);
   });
 
-  it("moves unsnoozed active cantTell alerts into cantTell once with last known details while keeping snoozed under snoozed and host pressure shown", () => {
+  it("moves unsnoozed active cantTell alerts into cantTell once with last known details while keeping snoozed under snoozed", () => {
     const state: MonitorAlertsState = {
       active: [
         alert({
@@ -182,9 +181,6 @@ describe("partitionMonitorAlerts", () => {
         announcedAtMs: NOW - 90_000,
       },
     ]);
-    expect(
-      filterHostPressureKindsForMonitorAlerts(["memory", "disk", "io", "cpu"], state, "local"),
-    ).toEqual(["memory", "disk", "io", "cpu"]);
 
     // Near-miss: once the snooze expires while cantTell is still true, it moves to cantTell, not active.
     const expiredSnooze = partitionMonitorAlerts(state, NOW + 3_600_000);
@@ -215,85 +211,6 @@ describe("partitionMonitorAlerts", () => {
     expect(isMonitorAlertSnoozed({ snoozedUntilMs: null }, NOW)).toBe(false);
     expect(isMonitorAlertSnoozed({ snoozedUntilMs: NOW }, NOW)).toBe(false);
     expect(isMonitorAlertSnoozed({ snoozedUntilMs: NOW + 1 }, NOW)).toBe(true);
-  });
-});
-
-describe("filterHostPressureKindsForMonitorAlerts", () => {
-  const allKinds = ["memory", "disk", "io", "cpu"] as const;
-
-  it("keeps every kind when monitor alerts are unavailable, empty, or only cantTell", () => {
-    expect(filterHostPressureKindsForMonitorAlerts(allKinds, null)).toEqual(allKinds);
-    expect(filterHostPressureKindsForMonitorAlerts(allKinds, { active: [], cantTell: [] })).toEqual(
-      allKinds,
-    );
-    expect(
-      filterHostPressureKindsForMonitorAlerts(allKinds, {
-        active: [],
-        cantTell: [
-          { id: "memoryPressure:local:", rule: "memoryPressure", machineId: "local", target: null },
-        ],
-      }),
-    ).toEqual(allKinds);
-  });
-
-  it("suppresses only fresh active or snoozed cpu on the same host, never memory, disk, io, other hosts, or cantTell alerts", () => {
-    const state: MonitorAlertsState = {
-      active: [
-        // Host-wide memoryPressure never hides sidebar memory (which can come from agents cgroup limits).
-        alert({
-          id: "memoryPressure:local:",
-          rule: "memoryPressure",
-          snoozedUntilMs: NOW + 60_000,
-        }),
-        // Disk mounts cannot be matched to HostPressure.disk, so disk stays shown.
-        alert({
-          id: "diskSpace:local:/",
-          rule: "diskSpace",
-          target: "/",
-          snoozedUntilMs: NOW + 60_000,
-        }),
-        // An alert whose latest check is cantTell cannot suppress a live sidebar warning.
-        alert({
-          id: "cpuPressure:local:",
-          rule: "cpuPressure",
-          cantTell: true,
-          snoozedUntilMs: null,
-        }),
-        // Alert on another host must not suppress local host pressure.
-        alert({ id: "cpuPressure:other:", rule: "cpuPressure", machineId: "other" }),
-      ],
-      cantTell: [],
-    };
-    expect(filterHostPressureKindsForMonitorAlerts(allKinds, state, "local")).toEqual([
-      "memory",
-      "disk",
-      "io",
-      "cpu",
-    ]);
-
-    // A fresh active or snoozed cpuPressure alert on the same host suppresses only cpu.
-    const snoozedCpu: MonitorAlertsState = {
-      active: [
-        alert({
-          id: "cpuPressure:local:",
-          rule: "cpuPressure",
-          cantTell: false,
-          snoozedUntilMs: NOW + 60_000,
-        }),
-        alert({
-          id: "memoryPressure:local:",
-          rule: "memoryPressure",
-          cantTell: false,
-          snoozedUntilMs: null,
-        }),
-      ],
-      cantTell: [],
-    };
-    expect(filterHostPressureKindsForMonitorAlerts(allKinds, snoozedCpu, "local")).toEqual([
-      "memory",
-      "disk",
-      "io",
-    ]);
   });
 });
 

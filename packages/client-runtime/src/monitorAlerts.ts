@@ -1,5 +1,4 @@
 import type { MonitorAlertRule, MonitorAlertsState } from "@t3tools/contracts/monitors";
-import type { HostPressureKind } from "@t3tools/contracts/resourceTelemetry";
 
 export type MonitorAlertItem = MonitorAlertsState["active"][number];
 export type MonitorAlertCantTellItem = MonitorAlertsState["cantTell"][number] & {
@@ -80,19 +79,3 @@ export const monitorAlertTargetTab = (
     : alert.machineId !== null && machineIds.has(alert.machineId)
       ? `host:${alert.machineId}`
       : "overview";
-
-/**
- * Suppresses host-wide `cpu` warnings covered by a fresh (`!cantTell`) `cpuPressure` alert on the
- * same host. `memory` (which can reflect an agents cgroup limit), `disk`, `io`, `cantTell`, and
- * unavailable alerts stay shown so no warning is lost.
- */
-export function filterHostPressureKindsForMonitorAlerts(
-  kinds: ReadonlyArray<HostPressureKind>,
-  alerts: MonitorAlertsState | null | undefined,
-  machineId = "local",
-): ReadonlyArray<HostPressureKind> {
-  return kinds.includes("cpu") &&
-    alerts?.active.some((a) => a.rule === "cpuPressure" && a.machineId === machineId && !a.cantTell)
-    ? kinds.filter((k) => k !== "cpu")
-    : kinds;
-}
