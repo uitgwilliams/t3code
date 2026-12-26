@@ -1,18 +1,21 @@
-import { CALM_HOST_PRESSURE, EnvironmentId, type DesktopUpdateState } from "@t3tools/contracts";
+import type { DesktopUpdateState } from "@t3tools/contracts/ipc";
+import { getMessages } from "gt-react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
-
 import "~/index.css";
-import { act, render, stubGlobal } from "../../../test/render";
+import { render, stubGlobal, act } from "../../../test/render";
+import { ConfirmDialogHost } from "../ConfirmDialogHost";
+import { SidebarProvider, SidebarMenuItem } from "../ui/sidebar";
 import { SidebarChromeFooter } from "./SidebarChrome";
-import { SidebarMenuItem, SidebarProvider } from "../ui/sidebar";
-import { useThreadUndoNotice } from "../../hooks/showThreadUndoNotice";
 import { SidebarUpdatePill } from "./SidebarUpdatePill";
 import type {
-  UpdateEverythingMachine,
   UpdateEverythingRow,
+  UpdateEverythingMachine,
   UpdateEverythingRun,
 } from "./updateEverything.logic";
+import { CALM_HOST_PRESSURE } from "@t3tools/contracts/resourceTelemetry";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { useThreadUndoNotice } from "../../hooks/showThreadUndoNotice";
 
 const mocks = vi.hoisted(() => {
   const listeners = new Set<() => void>();
@@ -669,5 +672,52 @@ it("shows the staged count when it fits at the minimum width", async () => {
   await vi.waitFor(() => {
     const button = operations.element();
     expect(inlineGap(button, staged.element())).toBeCloseTo(footerGap(button), 1);
+  });
+});
+
+describe("SidebarUpdatePill install", () => {
+  it("moves the release notes into the install dialog when a screen reader opens it", async () => {
+    using _bridge = stubGlobal("desktopBridge", { getLocalEnvironmentBootstraps: () => [] });
+    setup({
+      ...nightlyUpdate([
+        { version: "0.0.50-nightly.2", items: ["Faster sidebar scrolling."], totalItems: 1 },
+      ]),
+      status: "downloaded",
+      downloadedVersion: "0.0.50-nightly.2",
+    });
+    await using screen = await render(
+      <>
+        <SidebarUpdatePill />
+        <ConfirmDialogHost />
+      </>,
+    );
+    // Already loaded in the running app, where the dialog takes focus right after the press.
+    await getMessages();
+    await userEvent.tab();
+    await expect.element(page.getByText("Faster sidebar scrolling.")).toBeVisible();
+
+    // Screen readers turn Enter into a whole pointer press. Base UI ignores focus moves until its
+    // 0 ms pointerdown timer fires, and in the app the dialog takes focus before that.
+    const setTimeout = window.setTimeout;
+    using _timers = vi
+      .spyOn(window, "setTimeout")
+      .mockImplementation(((run: () => void, ms?: number) =>
+        setTimeout(run, ms || 250)) as typeof window.setTimeout);
+    const button = screen.getByRole("button", { name: /restart and install/ }).element();
+    button.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" }));
+    button.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, detail: 1 }));
+    button.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, detail: 1 }));
+    button.dispatchEvent(new MouseEvent("click", { bubbles: true, detail: 1 }));
+
+    await expect.element(page.getByRole("button", { name: "Confirm" })).toHaveFocus();
+    const notes = page.getByText("Faster sidebar scrolling.");
+    await expect
+      .element(
+        page
+          .getByRole("region", { name: "Update release notes" })
+          .getByText("Faster sidebar scrolling."),
+      )
+      .toBeVisible();
+    await expect.element(notes).toHaveLength(1);
   });
 });

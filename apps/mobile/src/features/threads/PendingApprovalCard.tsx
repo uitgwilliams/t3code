@@ -1,15 +1,10 @@
-import { useAtomValue } from "@effect/atom-react";
-import { userInputDraftKey } from "@t3tools/client-runtime/state/thread-requests";
-import { pendingRequestErrorsAtom } from "../../state/use-selected-thread-requests";
 import { Button } from "../../components/ui/Button";
-import {
-  AuthSettingsWriteScope,
-  type EnvironmentId,
-  type ProviderApprovalDecision,
-  type ProviderApprovalOption,
-  type RuntimeRequestId,
-  type ThreadId,
-} from "@t3tools/contracts";
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  ProviderApprovalDecision,
+  ProviderApprovalOption,
+} from "@t3tools/contracts/providerPolicy";
 import {
   type ApprovalTextPart,
   approvalTextParts,
@@ -18,15 +13,17 @@ import {
   PROJECT_APPROVAL_LABEL,
   PUSH_HOOKS_APPROVAL_QUESTION,
   pushHooksApprovalRows,
+  userInputDraftKey,
 } from "@t3tools/client-runtime/state/thread-requests";
 import { T, useGT, useMessages, plural, part as gtPart } from "gt-react-native";
 import { type ComponentRef, useRef, useState } from "react";
 import { Pressable, ScrollView, View } from "react-native";
-
 import { AppText as Text } from "../../components/ui/AppText";
 import { useFormattingLocale } from "../../i18n/formattingLocale";
 import type { PendingApproval } from "@t3tools/client-runtime/work-log/thread-feed";
 import { useEnvironmentScope } from "../../state/session";
+import { useAtomValue } from "@effect/atom-react";
+import { pendingRequestErrorsAtom } from "../../state/use-selected-thread-requests";
 
 export interface PendingApprovalCardProps {
   readonly environmentId: EnvironmentId;
@@ -67,8 +64,8 @@ export function PendingApprovalCard(props: PendingApprovalCardProps) {
     !pushHooks && props.approval.detail ? approvalTextParts(props.approval.detail) : null;
   return (
     <View className="gap-2.5 rounded-[20px] border border-border bg-card-alt p-4">
-      <Text className="font-t3-bold text-2xs uppercase tracking-[1.1px] text-foreground-secondary">
-        <T>Approval needed</T>
+      <Text className="font-t3-bold text-2xs tracking-[1.1px] text-foreground-secondary">
+        {gt`Approval needed`.toUpperCase()}
       </Text>
       <Text className="font-t3-bold text-lg text-foreground">
         {pushHooks

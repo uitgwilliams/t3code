@@ -1,60 +1,48 @@
 // oxlint-disable effecttsgo/node-builtin-import -- lays out fake opencode binaries with chmod and symlinks synchronously
-import * as NodeChildProcess from "node:child_process";
-import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-
-import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import {
-  DEFAULT_SERVER_SETTINGS,
+  ProviderSessionId,
+  ThreadId,
   MessageId,
   NodeId,
-  OPENCODE_TRIAL_SANDBOX_OPTION,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceEnvironmentVariableName,
-  ProviderInstanceId,
-  ProviderSessionId,
   ProviderThreadId,
   RunAttemptId,
   RunId,
-  type ServerProvider,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import {
+  ProviderInstanceId,
+  ProviderDriverKind,
+  ProviderInstanceEnvironmentVariableName,
+} from "@t3tools/contracts/providerInstance";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
 import type { OpenCodeSettings } from "../settings.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as References from "effect/References";
-import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
-import * as HttpClientError from "effect/http/HttpClientError";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as UrlParams from "effect/http/UrlParams";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderEventLoggers from "@t3tools/provider-core/server/ProviderEventLoggers";
-import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderMaintenance from "@t3tools/provider-core/server/maintenanceResolver";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as OpenCode2Client from "./v2/OpenCode2ClientService.ts";
-import { OPENCODE_TRIAL_GO_API_KEY } from "./OpenCodeTrialConfig.ts";
 import { OpenCodeDriver, openCodeUpdateFor } from "./driver.ts";
 import {
   OPENCODE_2_RESPONSES,
@@ -62,6 +50,18 @@ import {
   replayOpenCodeServer,
 } from "./probeResponses.fixture.ts";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
+import * as Exit from "effect/Exit";
+import * as Scope from "effect/Scope";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
+import { OPENCODE_TRIAL_GO_API_KEY } from "./OpenCodeTrialConfig.ts";
 import { appThread } from "@t3tools/provider-testing/adapterHarness";
 
 const serverStarts: Array<string> = [];
@@ -1347,6 +1347,11 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           }>
         ).filter((skill) => skill.id !== "plum"),
       });
+      // A real skill file under a top-level /builtin directory keeps its path.
+      const allSkills = OPENCODE_2_WORKSPACE_RESPONSES["/api/skill"].body.replace(
+        "/work/.opencode/",
+        "/builtin/work/.opencode/",
+      );
       const http = HttpClient.make((request) => {
         const path = new URL(request.url).pathname;
         const json = (body: string) =>
@@ -1375,13 +1380,13 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           case "/api/provider":
           case "/api/model":
             return afterScan('{"location":{"directory":"/work"},"data":[]}');
+          case "/api/model/default":
+            return afterScan('{"location":{"directory":"/work"}}');
           case "/api/command":
             return json(OPENCODE_2_WORKSPACE_RESPONSES["/api/command"].body);
           case "/api/skill":
             return Deferred.isDone(scanEnded).pipe(
-              Effect.flatMap((done) =>
-                json(done ? OPENCODE_2_WORKSPACE_RESPONSES["/api/skill"].body : builtinSkills),
-              ),
+              Effect.flatMap((done) => json(done ? allSkills : builtinSkills)),
             );
           default:
             return Effect.die(`Unexpected request: ${path}`);
@@ -1397,6 +1402,10 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       assert.include(
         skills.map((skill) => skill.name),
         "plum",
+      );
+      assert.deepEqual(
+        skills.map((skill) => skill.path),
+        ["skill://opencode", "/builtin/work/.opencode/skills/plum/SKILL.md", "skill://report"],
       );
     }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );

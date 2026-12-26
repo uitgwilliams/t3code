@@ -1,5 +1,5 @@
 import * as DateTime from "effect/DateTime";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -7,7 +7,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
-import type { SqlError } from "effect/sql/SqlError";
+import type * as SqlError from "effect/sql/SqlError";
 
 import { DeskError } from "./DeskError.ts";
 import * as DeskFence from "./DeskFence.ts";
@@ -41,8 +41,8 @@ interface Candidate extends Target {
 export class DeskClosure extends Context.Service<
   DeskClosure,
   {
-    readonly scan: () => Effect.Effect<void, DeskError | SqlError>;
-    readonly sweep: () => Effect.Effect<void, SqlError>;
+    readonly scan: () => Effect.Effect<void, DeskError | SqlError.SqlError>;
+    readonly sweep: () => Effect.Effect<void, SqlError.SqlError>;
   }
 >()("t3/desk/DeskClosure") {}
 

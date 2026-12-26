@@ -1,11 +1,9 @@
+import { IsoDateTime, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  IsoDateTime,
-  ProjectId,
   ScheduledTask,
   ScheduledTaskModelRoute,
   ScheduledTaskModelRouteHoldReason,
-  ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/scheduledTask";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
 

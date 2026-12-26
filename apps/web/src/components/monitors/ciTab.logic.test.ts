@@ -4,7 +4,7 @@ import type {
   MonitorsCiSlotHolds,
   MonitorsCiSnapshot,
   MonitorsCiState,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/monitorsCi";
 import { mSource } from "gt-react";
 import { describe, expect, it } from "vite-plus/test";
 import { formatElapsedSeconds } from "../../lib/formatElapsed";

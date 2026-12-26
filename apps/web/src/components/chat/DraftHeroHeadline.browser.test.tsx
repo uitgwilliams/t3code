@@ -1,27 +1,26 @@
-import { createMemoryHistory } from "@tanstack/react-router";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
-import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
-import {
-  ProjectId,
-  WS_METHODS,
-  type MonitorsCiSnapshot,
-  type MonitorsCiState,
-  type MonitorsFeedEvent,
-  type MonitorsSnapshot,
-  type ServerConfig,
-} from "@t3tools/contracts";
-import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import * as Stream from "effect/Stream";
-import { describe, expect, it, vi } from "vite-plus/test";
+import { expect, it, vi, describe } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
-
-import { AppRoot } from "~/AppRoot";
-// The draft route loads ChatView lazily; importing it here keeps its first transform out of the test's timeout.
 import "~/components/ChatView";
 import { DraftId, useComposerDraftStore } from "~/composerDraftStore";
-import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import {
+  ENVIRONMENT_ID,
+  PROJECT_ID,
+  answerRpc,
+  installFakeEnvironment,
+  type FakeDriver,
+  threadWithHistory,
+} from "../../../test/fakeEnvironment";
+import { openApp } from "../../../test/openApp";
+import { ConnectionTransientError } from "@t3tools/client-runtime/connection";
+import type { MonitorsCiSnapshot, MonitorsCiState } from "@t3tools/contracts/monitorsCi";
+import type { MonitorsFeedEvent, MonitorsSnapshot } from "@t3tools/contracts/monitors";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import * as Stream from "effect/Stream";
 import "~/index.css";
 import {
   MONITORS_POPOUT_NAME_PREFIX,
@@ -33,17 +32,13 @@ import {
 import { openMonitorMachine, useMonitorsUiStore } from "~/monitorsUiStore";
 import { applyPreviewServerSnapshot } from "~/previewStateStore";
 import { selectThreadRightPanelState, useRightPanelStore } from "~/rightPanelStore";
-import { getRouter } from "~/router";
 import { closeThreadPopout, openThreadPopout, threadPopoutWindow } from "~/threadPopoutStore";
-import {
-  ENVIRONMENT_ID,
-  PROJECT_ID,
-  answerRpc,
-  installFakeEnvironment,
-  threadWithHistory,
-  type FakeDriver,
-} from "../../../test/fakeEnvironment";
 import { act, render } from "../../../test/render";
+import { createMemoryHistory } from "@tanstack/react-router";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { AppRoot } from "~/AppRoot";
+import { __setClientSettingsForTests } from "~/hooks/useSettings";
+import { getRouter } from "~/router";
 
 const fixture = vi.hoisted(() => ({
   monitors: false,
@@ -139,22 +134,13 @@ it("starting without a project moves focus to the newly mounted General trigger"
   using _scratchRpc = answerRpc(WS_METHODS.projectsEnsureScratch, () =>
     Effect.succeed({ projectId: scratchProjectId }),
   );
-  __setClientSettingsForTests({
-    ...DEFAULT_CLIENT_SETTINGS,
-    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
-  });
 
   const emptyDraft = DraftId.make("draft-scratch-focus-empty");
   useComposerDraftStore
     .getState()
     .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, PROJECT_ID), emptyDraft);
 
-  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${emptyDraft}`] }));
-  await router.load();
-  await using _app = await render(<AppRoot router={router} />, {
-    // AppRoot brings its own router.
-    router: false,
-  });
+  await using _app = await openApp(`/draft/${emptyDraft}`);
 
   const startScratchButton = page.getByRole("button", { name: "or start without a project" });
   await expect.element(startScratchButton).toBeVisible();
@@ -178,19 +164,13 @@ it("lays a right-to-left project name out right to left in the project tooltip",
   using _environment = installFakeEnvironment([], {
     extraProjects: [{ id: rtlProjectId, title: projectTitle }],
   });
-  __setClientSettingsForTests({
-    ...DEFAULT_CLIENT_SETTINGS,
-    onboardingCompletedAt: "2026-01-01T00:00:00.000Z",
-  });
 
   const draftId = DraftId.make("draft-rtl-project-tooltip");
   useComposerDraftStore
     .getState()
     .setProjectDraftThreadId(scopeProjectRef(ENVIRONMENT_ID, rtlProjectId), draftId);
 
-  const router = getRouter(createMemoryHistory({ initialEntries: [`/draft/${draftId}`] }));
-  await router.load();
-  await using _app = await render(<AppRoot router={router} />, { router: false });
+  await using _app = await openApp(`/draft/${draftId}`);
 
   const trigger = page.getByRole("combobox", { name: projectTitle });
   await expect.element(trigger).toBeVisible();

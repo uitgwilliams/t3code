@@ -1,4 +1,4 @@
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { useLocation, useNavigate } from "@tanstack/react-router";
 import { composerRequiresModifier } from "@t3tools/client-runtime/composer-shortcut-context";
 import { useAtomValue } from "@effect/atom-react";

@@ -1,26 +1,20 @@
 import { useMessages, msg } from "gt-react";
-import { pendingRequestResponseError } from "@t3tools/client-runtime/errors";
-
-import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId, RuntimeRequestId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment";
+import type {
+  ProviderApprovalDecision,
+  UserInputAttachments,
+} from "@t3tools/contracts/providerPolicy";
 import {
-  AuthOrchestrationOperateScope,
-  type EnvironmentId,
-  type ProviderApprovalDecision,
-  type RuntimeRequestId,
-  type ScopedThreadRef,
-  type ThreadId,
-  type UserInputAttachments,
-  type UserInputAnswerSources,
-} from "@t3tools/contracts";
-import {
-  derivePendingThreadRequests,
-  onThreadRequestsResolved,
+  type PendingThreadRequests,
   questionAnswerModel,
   seedUserInputDraftAnswers,
   userInputDraftKey,
+  onThreadRequestsResolved,
 } from "@t3tools/client-runtime/state/thread-requests";
-import { useEffect, useRef, useState, type RefObject, type SetStateAction } from "react";
+import { useRef, useState, type RefObject, type SetStateAction, useEffect } from "react";
 import { useShallow } from "zustand/react/shallow";
 import {
   type ComposerThreadDraftState,
@@ -35,11 +29,11 @@ import {
 } from "../../lib/attachmentUploadQueue";
 import { composerDraftContentChanged } from "./composerSend.logic";
 import {
-  buildPendingUserInputAnswerSources,
   buildPendingUserInputAnswers,
   setPendingUserInputCustomAnswer,
   togglePendingUserInputOptionSelection,
   type PendingUserInputDraftAnswer,
+  buildPendingUserInputAnswerSources,
 } from "@t3tools/client-runtime/state/pending-user-input";
 import {
   carryDisplacedCustomAnswerIntoPrompt,
@@ -64,17 +58,19 @@ import {
   derivePendingUserInputs,
   type PendingUserInput,
 } from "../../session-logic";
-import { appAtomRegistry } from "../../rpc/atomRegistry";
 import { readEnvironmentScope } from "../../state/session";
-import { environmentThreadDetails, threadEnvironment } from "../../state/threads";
+import { threadEnvironment, environmentThreadDetails } from "../../state/threads";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { toastManager } from "../ui/toast";
-
-import type { RequestErrorOwner } from "../ChatView.logic";
 import type { ChatComposerHandle } from "./ChatComposer";
 import { returnPreparingComposerImagesFromThread } from "./preparingComposerImages";
 import { notifyIfDraftWorkPending } from "./pendingDraftWork";
+import { pendingRequestResponseError } from "@t3tools/client-runtime/errors";
+import type { AtomCommandResult } from "@t3tools/client-runtime/state/runtime";
+import type { UserInputAnswerSources } from "@t3tools/contracts/orchestrationV2";
+import { appAtomRegistry } from "../../rpc/atomRegistry";
+import type { RequestErrorOwner } from "../ChatView.logic";
 
 const EMPTY_PENDING_USER_INPUT_ANSWERS: Record<string, PendingUserInputDraftAnswer> = {};
 const NO_PENDING_REQUESTS = { approvals: [], userInputs: [] } as const;
@@ -348,7 +344,9 @@ export function createPendingResponseErrors() {
 export function usePendingThreadRequests(input: {
   readonly environmentId: EnvironmentId;
   readonly activeThreadId: ThreadId | null;
-  readonly serverProjection: ThreadStructure | null;
+  readonly serverProjection: Pick<ThreadStructure, "thread"> | null;
+  /** The thread's pending requests, read apart from `serverProjection` so tool calls leave it be. */
+  readonly pendingRequests: PendingThreadRequests | null;
   readonly supportsQuestionAttachments: boolean;
   readonly composerDraftTarget: ScopedThreadRef | DraftId;
   readonly setComposerDraftPrompt: (target: ScopedThreadRef | DraftId, prompt: string) => void;
@@ -361,6 +359,7 @@ export function usePendingThreadRequests(input: {
     environmentId,
     activeThreadId,
     serverProjection,
+    pendingRequests: threadPendingRequests,
     supportsQuestionAttachments,
     composerDraftTarget,
     setComposerDraftPrompt,
@@ -399,8 +398,10 @@ export function usePendingThreadRequests(input: {
   const setPendingUserInputAnswersByRequestId = usePendingUserInputAnswers.setState;
   const setPendingUserInputQuestionIndexByRequestId = usePendingUserInputQuestionIndex.setState;
   const pendingRequests =
-    serverProjection !== null && serverProjection.thread.id === activeThreadId
-      ? derivePendingThreadRequests(serverProjection)
+    serverProjection !== null &&
+    serverProjection.thread.id === activeThreadId &&
+    threadPendingRequests !== null
+      ? threadPendingRequests
       : NO_PENDING_REQUESTS;
   // The projection changes on every streamed event, so shared empties keep the
   // composer and approval panel from re-rendering while nothing is pending.

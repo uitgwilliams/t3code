@@ -1,5 +1,5 @@
 import * as Option from "effect/Option";
-import { HttpServerRequest } from "effect/http";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 const FORWARDED_HOST_PATTERN = /^[a-z0-9.\-:[\]]+$/i;
 

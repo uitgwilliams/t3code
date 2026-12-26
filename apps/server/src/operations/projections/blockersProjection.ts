@@ -1,4 +1,4 @@
-import type { OperationsViewResult } from "@t3tools/contracts";
+import type { OperationsViewResult } from "@t3tools/contracts/operations/m1";
 
 import { rowPosition } from "../viewBudget.ts";
 import type { kanbanProjection } from "./kanbanProjection.ts";

@@ -5,11 +5,7 @@ import {
   EventId,
   MessageId,
   NodeId,
-  type OrchestrationV2Run,
-  type OrchestrationV2ThreadProjection,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -17,11 +13,15 @@ import {
   RunId,
   RuntimeRequestId,
   ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2Run,
+  OrchestrationV2ThreadProjection,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { applyToProjection, emptyProjection } from "./ProjectionStore.ts";
 import { planThreadDeletion } from "./ThreadDeletion.ts";
@@ -309,7 +309,7 @@ it.effect("queues provider and resource cleanup and preserves an earlier deletio
   }).pipe(Effect.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)))),
 );
 
-it.effect("ends the running provider turn of a run it cancels", () =>
+it.effect("ends the running provider turn and thread of a run it cancels", () =>
   Effect.gen(function* () {
     const base = makeProjection();
     const runningRun = base.runs.find((run) => run.status === "running")!;
@@ -326,6 +326,25 @@ it.effect("ends the running provider turn of a run it cancels", () =>
           status: "running",
           startedAt: createdAt,
           completedAt: null,
+        },
+      ],
+      providerThreads: [
+        {
+          id: providerThreadId,
+          driver,
+          providerInstanceId,
+          providerSessionId: null,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          status: "active",
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt,
+          updatedAt: createdAt,
         },
       ],
     };
@@ -345,5 +364,6 @@ it.effect("ends the running provider turn of a run it cancels", () =>
       usageStatus: "unavailable",
       hasSubagents: false,
     });
+    assert.equal(deleted.providerThreads[0]?.status, "idle");
   }).pipe(Effect.provide(IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)))),
 );

@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
-import { type EnvironmentId, type MonitorMachine, type MonitorsSnapshot } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { MonitorMachine, MonitorsSnapshot } from "@t3tools/contracts/monitors";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { T, useGT } from "gt-react";
 import {
   ActivityIcon,

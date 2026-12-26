@@ -1,8 +1,6 @@
-import {
-  UPDATE_MIRROR_CHECK_INTERVAL_MS,
-  type StagedUpdate,
-  type ServerSelfUpdateCapability,
-} from "@t3tools/contracts";
+import { UPDATE_MIRROR_CHECK_INTERVAL_MS } from "@t3tools/contracts/server";
+import type { StagedUpdate } from "@t3tools/contracts/stagedUpdate";
+import type { ServerSelfUpdateCapability } from "@t3tools/contracts/environment";
 import {
   cliReleaseChannelOf,
   crossesReleaseTrack,
@@ -49,6 +47,8 @@ export const startBackgroundStaging = Effect.fn("BackgroundStaging.start")(funct
   readonly enabled: Effect.Effect<boolean>;
   readonly recheck: Stream.Stream<void>;
   readonly newestVersion: Effect.Effect<string | undefined>;
+  /** A version this machine's preflight turned down; only an explicit retry fetches it again. */
+  readonly isRefused?: (version: string) => boolean;
   readonly prepare: (
     version: string,
     progress: (percent: number) => Effect.Effect<void>,
@@ -133,6 +133,7 @@ export const startBackgroundStaging = Effect.fn("BackgroundStaging.start")(funct
     if (previous?.version === version) {
       if (previous.status === "downloading") return;
       if (previous.status === "ready" && (yield* input.cached(version))) return;
+      if (previous.status === "failed" && input.isRefused?.(version) === true) return;
       if (previous.retryAt !== undefined && Date.parse(previous.retryAt) > now) return;
     }
     if (yield* input.enabled) yield* start(version);

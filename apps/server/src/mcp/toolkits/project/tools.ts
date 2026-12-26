@@ -1,34 +1,42 @@
 import { McpAttachmentInput } from "../attachment/input.ts";
 import {
-  clampedPositiveInt,
   GitRefName,
+  NonBlankString,
   NonNegativeInt,
-  ModelSelection,
-  PROJECT_TRACKED_FOLDERS_MAX,
   TrimmedNonEmptyString,
   ThreadId,
   RunId,
+  ProjectId,
+} from "@t3tools/contracts/baseSchemas";
+import { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
   OrchestrationV2DelegatedFrom,
   OrchestrationV2WorkflowOrigin,
   OrchestrationV2RunStatus,
-  RuntimeMode,
-  ProviderInteractionMode,
-  Project,
-  OrchestratorMcpProjectListResponse,
-  OrchestratorMcpResponseDetail,
-  ProjectCreatePayload,
-  ProjectUpdatePayload,
-  ProjectId,
+} from "@t3tools/contracts/orchestrationV2";
+import {
+  clampedPositiveInt,
   OrchestratorMcpClientRequestId,
-  OrchestratorMcpLogicalRequestId,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   OrchestratorMcpModelSelection,
-  SourceControlCloneRepositoryInput,
-  SourceControlCloneRepositoryResult,
   OrchestratorMcpThreadImportInput,
   OrchestratorMcpThreadImportResult,
-} from "@t3tools/contracts";
+  OrchestratorMcpProjectListResponse,
+  OrchestratorMcpResponseDetail,
+  OrchestratorMcpLogicalRequestId,
+} from "@t3tools/contracts/orchestratorMcp";
+import {
+  PROJECT_TRACKED_FOLDERS_MAX,
+  Project,
+  ProjectCreatePayload,
+  ProjectUpdatePayload,
+} from "@t3tools/contracts/project";
+import { RuntimeMode, ProviderInteractionMode } from "@t3tools/contracts/providerPolicy";
+import {
+  SourceControlCloneRepositoryInput,
+  SourceControlCloneRepositoryResult,
+} from "@t3tools/contracts/sourceControl";
 import * as FileSystem from "effect/FileSystem";
 import * as DocumentText from "../../../provider/DocumentText.ts";
 import * as ServerConfig from "../../../config.ts";
@@ -40,17 +48,19 @@ import * as ThreadLaunchService from "../../../orchestration-v2/ThreadLaunchServ
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
-import { McpSchema, Tool, Toolkit } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ProjectCloneTracker from "../../../project/ProjectCloneTracker.ts";
 import * as ManagedProjectFolders from "../../../project/ManagedProjectFolders.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as SourceControlRepositoryService from "../../../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../../../vcs/GitVcsDriver.ts";
+import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as Path from "effect/Path";
 import * as CommandReceiptStore from "../../../orchestration-v2/CommandReceiptStore.ts";
 import * as LogicalMcpRequests from "../../LogicalMcpRequests.ts";
-import * as McpInvocationContext from "../../McpInvocationContext.ts";
 
 const shared = {
   success: Project,
@@ -64,6 +74,10 @@ const shared = {
     SecureRandom.SecureRandom,
   ],
 };
+/**
+ * A listed project. Clients outside a thread get every `Project` field. An agent's rows only
+ * identify the project; `t3_project_read` returns the rest.
+ */
 const ProjectListTool = Tool.make("t3_project_list", {
   ...shared,
   description: "List projects. Pages can shift.",
@@ -156,7 +170,7 @@ const ThreadLaunchWorkspaceStrategy = Schema.Union([
     branch: Schema.optional(GitRefName),
     startFromOrigin: Schema.optional(Schema.Boolean),
     repositories: Schema.optional(
-      Schema.Array(Schema.Struct({ path: TrimmedNonEmptyString }))
+      Schema.Array(Schema.Struct({ path: NonBlankString }))
         .check(Schema.isMaxLength(PROJECT_TRACKED_FOLDERS_MAX))
         .annotate({
           description: "Tracked Git folders to give a worktree. Default: all, or none above 8.",

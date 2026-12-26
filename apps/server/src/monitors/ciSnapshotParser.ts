@@ -5,7 +5,7 @@ import {
   type MonitorsCiSlotHolds,
   type MonitorsCiSlotHoldsCoverage,
   type MonitorsCiSourcedNumber,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/monitorsCi";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 

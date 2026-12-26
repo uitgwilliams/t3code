@@ -3,29 +3,28 @@ import { WebSocket } from "@effect/platform-node/NodeWS";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Bind an isolated WebSocket dispatch fixture.
 import * as NodeHttp from "node:http";
 import { assert, it } from "@effect/vitest";
+import { AuthOrchestrationOperateScope, AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import {
-  AuthOrchestrationOperateScope,
-  AuthOrchestrationReadScope,
   AuthSessionId,
   CommandId,
-  type DeskReservation,
   EnvironmentId,
   EventId,
   MessageId,
   NodeId,
-  ORCHESTRATION_PROTOCOL_QUERY_PARAM,
-  ORCHESTRATION_PROTOCOL_VERSION,
-  ORCHESTRATION_V2_WS_METHODS,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
-  WS_METHODS,
-  WsRpcGroup,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type { DeskReservation } from "@t3tools/contracts/desk";
+import {
+  ORCHESTRATION_PROTOCOL_QUERY_PARAM,
+  ORCHESTRATION_PROTOCOL_VERSION,
+} from "@t3tools/contracts/environment";
+import { ORCHESTRATION_V2_WS_METHODS } from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { WS_METHODS, WsRpcGroup } from "@t3tools/contracts/rpc";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -34,10 +33,13 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { Headers, HttpRouter, HttpServer } from "effect/http";
+import * as HttpServer from "effect/http/HttpServer";
+import * as HttpRouter from "effect/http/HttpRouter";
+import * as Headers from "effect/http/Headers";
 import * as Layer from "effect/Layer";
 import * as Queue from "effect/Queue";
-import { RpcMessage, RpcServer } from "effect/rpc";
+import * as RpcMessage from "effect/rpc/RpcMessage";
+import * as RpcServer from "effect/rpc/RpcServer";
 import * as RpcTest from "effect/rpc/RpcTest";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
@@ -666,7 +668,7 @@ it.effect("shares one OperationsRefreshHub across two WebSocket connections", ()
         profileReporter: Effect.succeed(() => Effect.void),
       }),
       Layer.mock(DeskRelay.DeskRelay)({}),
-      Layer.mock(OrchestrationEventStore.OrchestrationEventStore)({
+      unusedService(OrchestrationEventStore.OrchestrationEventStore, {
         latestAgentSequence: () => Effect.succeed(0),
       }),
       Layer.mock(Orchestrator.OrchestratorV2)({

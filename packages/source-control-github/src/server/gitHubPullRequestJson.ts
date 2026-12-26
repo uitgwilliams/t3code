@@ -3,8 +3,7 @@ import * as Cause from "effect/Cause";
 import * as Exit from "effect/Exit";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
-import type { PullRequestRepoWorkflowRun } from "@t3tools/contracts";
-import { GraphQL } from "effect/graphql";
+import * as GraphQL from "effect/graphql/GraphQL";
 import type {
   PullRequestStackMembership,
   PullRequestActor,
@@ -37,7 +36,8 @@ import type {
   PullRequestLabelCandidateList,
   PullRequestState,
   PullRequestThreadComment,
-} from "@t3tools/contracts";
+  PullRequestRepoWorkflowRun,
+} from "@t3tools/contracts/pullRequest";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import {
@@ -45,35 +45,43 @@ import {
   rollupCheckStatuses,
 } from "@t3tools/source-control-core/server/pullRequestChecks";
 import type { ProviderChangeRequestSummary } from "@t3tools/source-control-core/server/PullRequestProvider";
-
 import type * as GitHubSchema from "../../schema/github.graphql.ts";
 import {
+  type PullRequestSummaryFieldsBase,
+  type PullRequestWatchFingerprintRepositoryPullRequestPullRequest as WatchedPullRequest,
   PullRequestSummary,
-  PullRequestSummaryFields,
   PullRequestSummaryWithStacks,
   PullRequestSummaryWithStacksRepositoryPullRequestPullRequest,
-  type PullRequestWatchFingerprintRepositoryPullRequestPullRequest as WatchedPullRequest,
   type PullRequestWatchFingerprintWithReadyEventsRepositoryPullRequestPullRequest as WatchedPullRequestWithReadyEvents,
+  PullRequestSummaryFields,
 } from "./pullRequestBatches.graphql.ts";
 import {
-  CheckRunStateCount,
   PageInfo as ListingPageInfo,
   PullRequestList,
   PullRequestRow,
-  PullRequestRowStack,
+  PullRequestRowLegacy,
+  PullRequestListLegacy,
+  PullRequestSearchLegacy,
+  PullRequestRowDotCom,
   PullRequestSearch,
+  PullRequestSearchMoved,
   PullRequestSearchWithStacks,
+  CheckRunStateCount,
   StatusCheckRollup,
   StatusContextStateCount,
 } from "./pullRequestListings.graphql.ts";
-import type { PullRequestActionSummary } from "./pullRequestMutations.graphql.ts";
+import type { PullRequestActionSummaryBase } from "./pullRequestMutations.graphql.ts";
 import type {
   CheckContext,
+  DeploymentReviewers,
   LabelCandidates,
   PullRequestActivity,
+  PullRequestActivityLegacy,
   PullRequestCommitStats,
   PullRequestCheckContexts,
+  PullRequestCheckContextsLegacy,
   PullRequestCore,
+  PullRequestCoreLegacy,
   PullRequestFilesViewed,
   PullRequestFileStats,
   PullRequestHeads,
@@ -86,19 +94,26 @@ import type {
   RepositoryReferences,
   ReferenceCandidate,
   ReviewerCandidates,
+  ReviewerCandidatesLegacy,
+  SubjectPermissions,
   ViewerPermissions,
+  WaitingWorkflowRuns,
 } from "./pullRequestReads.graphql.ts";
 import type {
   ConversationComment,
   ConversationThreads,
   ConversationThreadComments,
   PullRequestConversation,
-  ReactionGroup,
+  PullRequestConversationLegacy,
+  Reactions,
+  Reactors,
+  ReactorNames,
   ReviewDismissals,
   ReviewThreadComments,
   ReviewThreadPage,
   ReviewThreadPages,
   ReviewThreads,
+  ReviewThreadsLegacy,
   ThreadComment,
 } from "./pullRequestReviews.graphql.ts";
 
@@ -148,6 +163,11 @@ interface LatestReviewFields {
   readonly isMinimized?: boolean | undefined;
 }
 
+interface VerdictReviewFields {
+  readonly latestReviews: Parameters<typeof nodesOf<LatestReviewFields>>[0];
+  readonly latestOpinionatedReviews: Parameters<typeof nodesOf<LatestReviewFields>>[0];
+}
+
 /** Run numbers count up per workflow file, whatever its name; database ids exceed int32. */
 interface WorkflowRunFields {
   readonly event: string;
@@ -166,6 +186,7 @@ interface CheckFields {
   readonly description?: string | null | undefined;
   readonly detailsUrl?: string | null | undefined;
   readonly targetUrl?: string | null | undefined;
+  readonly pendingDeploymentRequest?: DeploymentReviewers | null | undefined;
   /** Empty for app-owned runs; absent for commit statuses. */
   readonly workflowName?: string | null | undefined;
   /** Absent for commit statuses and app-owned runs. */
@@ -217,6 +238,10 @@ export function gitHubReactionContent(
   return GITHUB_REACTION_BY_CONTENT[content];
 }
 
+/** With the names only where the read asked for them. */
+type ReactionGroup = NonNullable<Reactions["reactionGroups"]>[number] &
+  Partial<NonNullable<Reactors["reactionGroups"]>[number]>;
+
 /** Keep the viewer in counts, not actors, to avoid duplicating 'You'. */
 export function toReactions(
   groups: ReadonlyArray<ReactionGroup> | null | undefined,
@@ -227,7 +252,7 @@ export function toReactions(
   for (const group of groups ?? []) {
     const content = REACTION_CONTENT_BY_GITHUB[trimmed(group.content)?.toUpperCase() ?? ""];
     if (content === undefined) continue;
-    const logins = nodesOf(group.reactors).flatMap((node) =>
+    const logins = nodesOf(group.named).flatMap((node) =>
       "login" in node ? (trimmed(node.login) ?? []) : [],
     );
     const count = Math.max(group.reactors.totalCount, logins.length);
@@ -241,8 +266,25 @@ export function toReactions(
   return reactions;
 }
 
+/** Whether somebody other than the viewer, who is never named, is behind these totals. */
+export const hasReactorsToName = (reactions: ReadonlyArray<PullRequestReaction> | undefined) =>
+  reactions?.some(({ count, viewerHasReacted }) => count > (viewerHasReacted ? 1 : 0)) === true;
+
+export function toNamedReactions(
+  result: ReactorNames.Result,
+): ReadonlyArray<readonly [id: string, reactions: ReadonlyArray<PullRequestReaction>]> {
+  const viewer = trimmed(result.viewer.login);
+  return result.nodes.flatMap((node) =>
+    // A partial answer can miss the groups of a remark, which then keeps the totals that it has.
+    node !== null && "reactionGroups" in node && node.reactionGroups !== null
+      ? [[node.id, toReactions(node.reactionGroups, viewer)] as const]
+      : [],
+  );
+}
+
 const RawWorkflowRunSchema = Schema.Struct({
   id: Schema.Int,
+  node_id: Schema.optional(Schema.String),
   run_attempt: Schema.optional(Schema.Int),
   pull_requests: Schema.optional(Schema.Array(Schema.Struct({ number: Schema.Int }))),
   name: Schema.optional(Schema.NullOr(Schema.String)),
@@ -302,7 +344,9 @@ export function toPullRequestNodeId(result: {
   return result.repository?.pullRequest?.id ?? null;
 }
 
-export function isSubjectOfPullRequest(result: PullRequestSubject.Result): boolean {
+export function isSubjectOfPullRequest(
+  result: PullRequestSubject.Result | SubjectPermissions.Result,
+): boolean {
   const expected = result.repository?.pullRequest?.id ?? null;
   const node = result.node;
   const actual =
@@ -439,6 +483,15 @@ export interface GitHubWorkflowRunApproval {
   readonly runAttempt?: number;
 }
 
+export type GitHubUnfinishedWorkflowRun = GitHubWorkflowRunApproval & {
+  readonly status: "pending" | "action-required";
+};
+
+/** `waitingNodeId` names a run that may only wait for an environment's reviewers. */
+export type UnfinishedWorkflowRunRead = GitHubUnfinishedWorkflowRun & {
+  readonly waitingNodeId?: string;
+};
+
 export interface GitHubPullRequestHead {
   readonly number: number;
   readonly headSha: string;
@@ -500,16 +553,6 @@ function toRequestedTeam(raw: object | null | undefined): PullRequestActor | nul
 }
 
 function toCommitActor(raw: {
-  readonly email?: string | null | undefined;
-  readonly login?: string | null | undefined;
-  readonly name?: string | null | undefined;
-}): PullRequestActor | null {
-  // Unlinked commit signatures have no login; preserve name/email so co-authors remain visible.
-  const login = trimmed(raw.login) ?? trimmed(raw.name) ?? trimmed(raw.email);
-  return login === null ? null : { login, name: trimmed(raw.name), avatarUrl: null };
-}
-
-function toGraphqlCommitActor(raw: {
   readonly name?: string | null | undefined;
   readonly avatarUrl?: string | null | undefined;
   readonly user?: { readonly login?: string | null | undefined } | null | undefined;
@@ -586,7 +629,7 @@ function autoMergeFields(
 }
 
 export function toPullRequestActionSummary(
-  raw: PullRequestActionSummary | null | undefined,
+  raw: PullRequestActionSummaryBase | null | undefined,
 ): ProviderChangeRequestSummary | undefined {
   if (raw == null) return undefined;
   return {
@@ -604,6 +647,15 @@ export function toPullRequestActionSummary(
     headSha: raw.headRefOid,
     ...autoMergeFields(raw),
   };
+}
+
+/**
+ * A reviewer's later comment replaces their verdict in `latestReviews`, while
+ * `latestOpinionatedReviews` leaves out reviewers without push access, so a verdict in either
+ * counts.
+ */
+function verdictReviewsOf(pr: VerdictReviewFields): ReadonlyArray<LatestReviewFields> {
+  return [...nodesOf(pr.latestReviews), ...nodesOf(pr.latestOpinionatedReviews)];
 }
 
 /**
@@ -665,8 +717,12 @@ function hasTeamReviewRequest(raw: ReadonlyArray<ReviewRequestFields> | undefine
   );
 }
 
+const hasDeploymentReviewers = (check: Pick<CheckFields, "pendingDeploymentRequest">) =>
+  (check.pendingDeploymentRequest?.reviewers.totalCount ?? 0) > 0;
+
 function toCheckStatus(raw: CheckFields): PullRequestCheckStatus {
   const status = raw.status?.trim().toUpperCase();
+  if (status === "WAITING" && hasDeploymentReviewers(raw)) return "action-required";
   if (status !== undefined && status !== "COMPLETED" && status !== "") {
     return "pending";
   }
@@ -696,6 +752,8 @@ function toCheckStatus(raw: CheckFields): PullRequestCheckStatus {
 const UNSET_TIMESTAMP = "0001-01-01T00:00:00Z";
 
 const STILL_RUNNING = "9999-12-31T23:59:59Z";
+// A reviewer hold outranks finished runs but yields to a same-named job still running.
+const STILL_HELD = "9999-12-31T23:59:58Z";
 
 function realTimestamp(value: string | null | undefined): string | null {
   const at = trimmed(value);
@@ -709,10 +767,10 @@ function isNamelessCheck(raw: CheckFields): boolean {
 const PULL_REQUEST_EVENTS = new Set(["pull_request", "pull_request_target"]);
 
 /**
- * Unfinished runs outrank finished runs of the same check across push/PR workflows. A newer pull
- * request run of a workflow supersedes the older one's cancelled checks, whose names can differ
- * (an unexpanded matrix). Other events can run one commit in different scopes (a branch and a
- * tag, dispatch inputs), so their runs replace nothing.
+ * Unfinished runs, reviewer-held ones included, outrank finished runs of the same check across
+ * push/PR workflows. A newer pull request run of a workflow supersedes the older one's cancelled
+ * checks, whose names can differ (an unexpanded matrix). Other events can run one commit in
+ * different scopes (a branch and a tag, dispatch inputs), so their runs replace nothing.
  */
 function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): ReadonlyArray<{
   readonly check: PullRequestCheck;
@@ -760,7 +818,12 @@ function toCheckEntries(raw: ReadonlyArray<CheckFields> | null | undefined): Rea
           ...(typeof check.isRequired === "boolean" ? { required: check.isRequired } : {}),
         },
         workflowName: trimmed(check.workflowName),
-        at: status === "pending" ? STILL_RUNNING : (completedAt ?? startedAt),
+        at:
+          status === "pending"
+            ? STILL_RUNNING
+            : check.status?.trim().toUpperCase() === "WAITING"
+              ? STILL_HELD
+              : (completedAt ?? startedAt),
       },
     ];
   });
@@ -798,7 +861,7 @@ interface RemarkFields {
   readonly author: ActorFields | null;
   readonly body: string;
   readonly url: string | null;
-  readonly isMinimized: boolean;
+  readonly isMinimized?: boolean;
 }
 
 // Hidden (minimized) remarks are left out, as github.com collapses them: a maintainer marked them
@@ -850,22 +913,6 @@ function toComments(raw: {
   return [...issueComments, ...reviews].toSorted((left, right) =>
     left.createdAt.localeCompare(right.createdAt),
   );
-}
-
-function toCommits(
-  commits: ReadonlyArray<{
-    readonly oid: string;
-    readonly messageHeadline: string;
-    readonly committedDate: string;
-    readonly authors: ReadonlyArray<Parameters<typeof toCommitActor>[0]>;
-  }>,
-): ReadonlyArray<PullRequestCommit> {
-  return commits.map((commit) => ({
-    oid: commit.oid,
-    messageHeadline: commit.messageHeadline,
-    committedDate: commit.committedDate,
-    authors: commit.authors.flatMap((author) => toCommitActor(author) ?? []),
-  }));
 }
 
 function toListItem(raw: ListItemFields): GitHubPullRequestListItem {
@@ -949,16 +996,20 @@ const LenientRollupCommits = Schema.Struct({
   ),
 });
 
-const LenientPullRequestRow = Schema.Struct({
-  ...PullRequestRow.fields,
-  commits: LenientRollupCommits,
+const LenientPullRequestRowChecks = Schema.Struct({ commits: LenientRollupCommits });
+
+const LenientPullRequestRowDotCom = Schema.Struct({
+  ...PullRequestRowDotCom.fields,
+  statusCheckRollup: Schema.NullOr(LenientStatusCheckRollup),
 });
 
 const LenientSummarizedPullRequest = Schema.Struct({
   ...PullRequestSummaryFields.fields,
   commits: LenientRollupCommits,
 });
-type SummarizedPullRequest = typeof LenientSummarizedPullRequest.Type;
+type SummarizedPullRequest = Omit<PullRequestSummaryFieldsBase, "commits"> & {
+  readonly commits: typeof LenientRollupCommits.Type;
+};
 
 const LenientSummarizedPullRequestWithStacks = Schema.Struct({
   ...PullRequestSummaryWithStacksRepositoryPullRequestPullRequest.fields,
@@ -992,8 +1043,10 @@ const decodeUnknownList = decodeJsonResult(Schema.Array(Schema.Unknown));
 const decodeWorkflowRuns = decodeJsonResult(RawWorkflowRunsSchema);
 const decodeRepoWorkflowRuns = decodeJsonResult(RawRepoWorkflowRunsSchema);
 const decodeFileEntry = Schema.decodeUnknownExit(RawPullRequestFileSchema);
-const decodeRow = Schema.decodeUnknownExit(LenientPullRequestRow);
-const decodeRowStack = Schema.decodeUnknownExit(PullRequestRowStack);
+const decodeRow = Schema.decodeUnknownExit(PullRequestRow);
+const decodeLegacyRow = Schema.decodeUnknownExit(PullRequestRowLegacy);
+const decodeRowDotCom = Schema.decodeUnknownExit(LenientPullRequestRowDotCom);
+const decodeRowChecks = Schema.decodeUnknownExit(LenientPullRequestRowChecks);
 
 /** Decode rows individually so one invalid node cannot blank the entire listing. */
 const LenientRows = Schema.Struct({
@@ -1007,15 +1060,38 @@ export const LenientPullRequestSearch = GraphQL.query(PullRequestSearch.name, {
   result: Schema.Struct({ search: LenientRows }),
 });
 
+export const LenientPullRequestSearchLegacy = GraphQL.query(PullRequestSearchLegacy.name, {
+  document: PullRequestSearchLegacy.document,
+  variables: PullRequestSearchLegacy.variables,
+  result: Schema.Struct({ search: LenientRows }),
+});
+
 export const LenientPullRequestSearchWithStacks = GraphQL.query(PullRequestSearchWithStacks.name, {
   document: PullRequestSearchWithStacks.document,
   variables: PullRequestSearchWithStacks.variables,
   result: Schema.Struct({ search: LenientRows }),
 });
 
+export const LenientPullRequestSearchMoved = GraphQL.query(PullRequestSearchMoved.name, {
+  document: PullRequestSearchMoved.document,
+  variables: PullRequestSearchMoved.variables,
+  result: Schema.Struct({
+    search: LenientRows,
+    moved: Schema.Struct({ nodes: LenientRows.fields.nodes }),
+  }),
+});
+
 export const LenientPullRequestList = GraphQL.query(PullRequestList.name, {
   document: PullRequestList.document,
   variables: PullRequestList.variables,
+  result: Schema.Struct({
+    repository: Schema.NullOr(Schema.Struct({ pullRequests: LenientRows })),
+  }),
+});
+
+export const LenientPullRequestListLegacy = GraphQL.query(PullRequestListLegacy.name, {
+  document: PullRequestListLegacy.document,
+  variables: PullRequestListLegacy.variables,
   result: Schema.Struct({
     repository: Schema.NullOr(Schema.Struct({ pullRequests: LenientRows })),
   }),
@@ -1029,6 +1105,7 @@ export function toPullRequestRows(
     | { readonly pageInfo: PageInfoFields; readonly nodes: ReadonlyArray<unknown> | null }
     | null
     | undefined,
+  legacy = false,
 ): {
   readonly rows: ReadonlyArray<{
     readonly item: GitHubPullRequestListItem;
@@ -1040,7 +1117,7 @@ export function toPullRequestRows(
 } {
   const nodes = connection?.nodes ?? [];
   return {
-    rows: nodes.flatMap((entry) => toRow(entry) ?? []),
+    rows: nodes.flatMap((entry) => toRow(entry, legacy) ?? []),
     rawCount: nodes.length,
     hasNextPage: connection?.pageInfo.hasNextPage === true,
     endCursor: nextCursorOf(connection?.pageInfo),
@@ -1049,12 +1126,14 @@ export function toPullRequestRows(
 
 function toRow(
   entry: unknown,
+  legacy: boolean,
 ): { readonly item: GitHubPullRequestListItem; readonly repository: string | null } | null {
-  const decodedNode = decodeRow(entry);
+  const decodedNode = legacy ? decodeLegacyRow(entry) : decodeRow(entry);
   if (!Exit.isSuccess(decodedNode)) return null;
   const node = decodedNode.value;
-  const decodedStack = decodeRowStack(entry);
-  const stack = Exit.isSuccess(decodedStack) ? toStackMembership(decodedStack.value) : undefined;
+  const dotCom = decodeRowDotCom(entry);
+  const stack = Exit.isSuccess(dotCom) ? toStackMembership(dotCom.value) : undefined;
+  const checks = decodeRowChecks(entry);
   const reviewRequests = nodesOf(node.reviewRequests).flatMap(
     (request): ReadonlyArray<ReviewRequestFields> => {
       const reviewer = request.requestedReviewer;
@@ -1070,10 +1149,14 @@ function toRow(
       nodeId: node.id,
       ...toListItem({
         ...node,
-        latestReviews: nodesOf(node.latestReviews),
+        latestReviews: verdictReviewsOf(node),
         reviewRequests,
         labels: nodesOf(node.labels),
-        statusCheckRollup: rollupStates(node.commits),
+        statusCheckRollup: Exit.isSuccess(dotCom)
+          ? rollupStates([dotCom.value])
+          : Exit.isSuccess(checks)
+            ? commitRollupStates(checks.value.commits)
+            : [],
       }),
       ...(stack === undefined ? {} : { stack }),
     },
@@ -1081,21 +1164,18 @@ function toRow(
   };
 }
 
-function rollupStates(commits: {
-  readonly nodes: ReadonlyArray<{
-    readonly commit: {
-      readonly statusCheckRollup: {
-        readonly state: string;
-        readonly contexts?: {
-          readonly checkRunCountsByState?: StateCounts | undefined;
-          readonly statusContextCountsByState?: StateCounts | undefined;
-        } | null;
-      } | null;
-    };
-  } | null> | null;
-}): ReadonlyArray<CheckFields> {
-  return nodesOf(commits).flatMap((commitNode): ReadonlyArray<CheckFields> => {
-    const rollup = commitNode.commit.statusCheckRollup;
+type RolledUp = {
+  readonly statusCheckRollup: {
+    readonly state: string;
+    readonly contexts?: {
+      readonly checkRunCountsByState?: StateCounts | undefined;
+      readonly statusContextCountsByState?: StateCounts | undefined;
+    } | null;
+  } | null;
+};
+
+function rollupStates(nodes: ReadonlyArray<RolledUp>): ReadonlyArray<CheckFields> {
+  return nodes.flatMap(({ statusCheckRollup: rollup }): ReadonlyArray<CheckFields> => {
     if (rollup === null) return [];
     const state = trimmed(rollup.state);
     if (state === null) return [];
@@ -1114,6 +1194,10 @@ function rollupStates(commits: {
     return [{ state }];
   });
 }
+
+const commitRollupStates = (commits: {
+  readonly nodes: ReadonlyArray<{ readonly commit: RolledUp } | null> | null;
+}) => rollupStates(nodesOf(commits).map(({ commit }) => commit));
 
 export interface GitHubPullRequestSearchItem extends GitHubPullRequestListItem {
   readonly repository: string;
@@ -1176,7 +1260,7 @@ export interface GitHubPullRequestSummary {
 }
 
 export function toPullRequestSummary(
-  pr: SummarizedPullRequest & Parameters<typeof toStackMembership>[0],
+  pr: SummarizedPullRequest & VerdictReviewFields & Parameters<typeof toStackMembership>[0],
 ): GitHubPullRequestSummary {
   return {
     number: pr.number,
@@ -1193,8 +1277,8 @@ export function toPullRequestSummary(
     additions: pr.additions,
     deletions: pr.deletions,
     changedFiles: pr.changedFiles,
-    reviewDecision: toReviewDecisionWithReviews(pr.reviewDecision, nodesOf(pr.latestReviews)),
-    checksState: rollupChecksState(rollupStates(pr.commits)),
+    reviewDecision: toReviewDecisionWithReviews(pr.reviewDecision, verdictReviewsOf(pr)),
+    checksState: rollupChecksState(commitRollupStates(pr.commits)),
     mergeability: toMergeability(pr.mergeable),
     ...(pr.stack === undefined ? {} : { stack: toStackMembership(pr) ?? null }),
   };
@@ -1264,11 +1348,20 @@ export interface GitHubPullRequestCore extends GitHubPullRequestDetail {
   };
   readonly comparison: GitHubBaseComparison | null;
   readonly checksTruncated: boolean;
+  /** The head's workflow runs, when they came with the checks. Absent, they are still to be read. */
+  readonly workflowRuns?: GitHubHeadWorkflowRuns | undefined;
 }
+
+export interface GitHubHeadWorkflowRuns {
+  readonly awaitingApproval: boolean;
+  readonly unfinished: ReadonlyArray<UnfinishedWorkflowRunRead>;
+}
+
+type CoreResult = PullRequestCore.Result | PullRequestCoreLegacy.Result;
 
 type CoreRequestedReviewer = NonNullable<
   NonNullable<
-    NonNullable<NonNullable<PullRequestCore.Result["repository"]>["pullRequest"]>["reviewRequests"]
+    NonNullable<NonNullable<CoreResult["repository"]>["pullRequest"]>["reviewRequests"]
   >["nodes"]
 >[number];
 
@@ -1299,13 +1392,13 @@ export function toRepositoryMergeCapabilities(
   };
 }
 
-export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullRequestCore | null {
+export function toPullRequestCore(result: CoreResult): GitHubPullRequestCore | null {
   const repository = result.repository;
   const pr = repository?.pullRequest;
   if (repository == null || pr == null) return null;
   const rollup = nodesOf(pr.commits)[0]?.commit.statusCheckRollup;
   const contexts = rollup?.contexts;
-  const removal = nodesOf(pr.mergeQueueRemovals).at(-1);
+  const removal = "mergeQueueRemovals" in pr ? nodesOf(pr.mergeQueueRemovals).at(-1) : undefined;
   const readyEvent = nodesOf(pr.readyForReviewEvents).at(-1);
   const readyForReviewAt =
     pr.isDraft || readyEvent === undefined || !("createdAt" in readyEvent)
@@ -1377,12 +1470,14 @@ export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullReq
       canDeleteBranch: toCanWrite(pr.headRepository?.viewerPermission) && pr.headRef !== null,
       canTriage: toCanTriage(repository.viewerPermission),
       ...toPullRequestViewerFields(pr),
-      canMergeNow: IMMEDIATELY_MERGEABLE.has(pr.mergeStateStatus),
+      ...("mergeStateStatus" in pr
+        ? { canMergeNow: IMMEDIATELY_MERGEABLE.has(pr.mergeStateStatus) }
+        : { mergeOnlyUpdate: true }),
       mergeCapabilities: toRepositoryMergeCapabilities(repository),
       autoMergeAllowed: repository.autoMergeAllowed,
     },
     comparison:
-      pr.state !== "OPEN" || pr.baseRef?.compare == null
+      pr.state !== "OPEN" || !("viewerCanUpdateBranch" in pr) || pr.baseRef?.compare == null
         ? null
         : {
             behindBy: pr.baseRef.compare.behindBy,
@@ -1422,10 +1517,13 @@ const UNFINISHED_WORKFLOW_RUN_STATUSES = new Set([
   "in_progress",
 ]);
 
+export const workflowRunIdOf = (url: string | null) =>
+  url?.match(/\/actions\/runs\/(\d+)(?:\/|$)/)?.[1] ?? null;
+
 /** Workflow runs GitHub has not finished, which may have no check runs on the head yet. */
 export function decodeUnfinishedWorkflowRunsJson(
   raw: string,
-): Result.Result<ReadonlyArray<GitHubWorkflowRunApproval>, DecodeFailure> {
+): Result.Result<ReadonlyArray<UnfinishedWorkflowRunRead>, DecodeFailure> {
   const decoded = decodeWorkflowRuns(raw);
   if (!Result.isSuccess(decoded)) return Result.fail(decoded.failure);
   return Result.succeed(
@@ -1440,6 +1538,8 @@ export function decodeUnfinishedWorkflowRunsJson(
         ...(run.run_attempt !== undefined && run.run_attempt > 1
           ? { runAttempt: run.run_attempt }
           : {}),
+        status: "pending" as const,
+        ...(run.status === "waiting" && run.node_id ? { waitingNodeId: run.node_id } : {}),
       })),
   );
 }
@@ -1477,6 +1577,79 @@ export function decodeRepoWorkflowRunsJson(
   return Result.succeed(runs);
 }
 
+/**
+ * The same runs from the check suites of the head commit. Undefined unless the suites are complete
+ * and name every run: GitHub withholds a run from a credential that cannot read Actions.
+ */
+export function toHeadWorkflowRuns(
+  result: PullRequestCheckContexts.Result,
+): GitHubHeadWorkflowRuns | undefined {
+  const suites = nodesOf(result.repository?.pullRequest?.commits)[0]?.commit.checkSuites;
+  const nodes = nodesOf(suites);
+  if (suites == null || nodes.length !== suites.totalCount) return undefined;
+  const unfinished: UnfinishedWorkflowRunRead[] = [];
+  let awaitingApproval = false;
+  for (const { status, conclusion, workflowRun: run } of nodes) {
+    if (run === null) return undefined;
+    awaitingApproval ||= conclusion === "ACTION_REQUIRED";
+    if (!UNFINISHED_WORKFLOW_RUN_STATUSES.has(status.toLowerCase())) continue;
+    const id = Number(workflowRunIdOf(run.url));
+    if (!Number.isSafeInteger(id) || id <= 0) return undefined;
+    unfinished.push({
+      pullRequestNumbers: [],
+      id,
+      name: trimmed(run.workflow.name) ?? `Workflow run ${id}`,
+      url: run.url,
+      queued: status !== "IN_PROGRESS",
+      ...(run.runAttempt > 1 ? { runAttempt: run.runAttempt } : {}),
+      status: "pending",
+      ...(status === "WAITING" ? { waitingNodeId: run.id } : {}),
+    });
+  }
+  return { awaitingApproval, unfinished };
+}
+
+export interface GitHubPullRequestChecksRead {
+  readonly state: PullRequestState;
+  readonly headSha: string;
+  readonly checks: ReadonlyArray<PullRequestCheck>;
+  readonly workflowRuns: GitHubHeadWorkflowRuns;
+}
+
+/** Null when one page of checks and suites does not tell the whole story. */
+export function toPullRequestChecksRead(
+  result: PullRequestCheckContexts.Result,
+): GitHubPullRequestChecksRead | null {
+  const pr = result.repository?.pullRequest;
+  const page = toPullRequestCheckContextsPage(result);
+  const workflowRuns = toHeadWorkflowRuns(result);
+  if (pr == null || page === null || page.nextCursor !== null) return null;
+  // An approval is only told from another pull request's by its branch, which the detail has.
+  if (workflowRuns === undefined || workflowRuns.awaitingApproval) return null;
+  return {
+    state: toState(pr),
+    headSha: page.headSha,
+    checks: pullRequestChecksFromContexts(page.contexts).checks,
+    workflowRuns,
+  };
+}
+
+/** Jobs held for reviewers, by the node ID of each run that waits on nothing else. */
+export function toJobsAwaitingReview(result: WaitingWorkflowRuns.Result) {
+  return new Map(
+    nodesOf(result).flatMap((run) => {
+      if (run.__typename !== "WorkflowRun") return [];
+      const waiting = run.checkSuite.checkRuns;
+      const jobs = nodesOf(waiting);
+      return jobs.length > 0 &&
+        jobs.length === waiting?.totalCount &&
+        jobs.every(hasDeploymentReviewers)
+        ? [[run.id, jobs] as const]
+        : [];
+    }),
+  );
+}
+
 export function toPullRequestHeads(result: PullRequestHeads.Result): {
   readonly heads: ReadonlyArray<GitHubPullRequestHead>;
   readonly nextCursor: string | null;
@@ -1503,7 +1676,7 @@ export interface GitHubPullRequestActivityPage {
 }
 
 export function toPullRequestActivityPage(
-  result: PullRequestActivity.Result,
+  result: PullRequestActivity.Result | PullRequestActivityLegacy.Result,
 ): GitHubPullRequestActivityPage | null {
   const pr = result.repository?.pullRequest;
   if (pr == null) return null;
@@ -1515,15 +1688,12 @@ export function toPullRequestActivityPage(
     ...(pr.commits === undefined
       ? {}
       : {
-          commits: toCommits(
-            nodesOf(pr.commits).map(({ commit }) => ({
-              ...commit,
-              authors: nodesOf(commit.authors).map((author) => ({
-                ...author,
-                login: author.user?.login ?? null,
-              })),
-            })),
-          ),
+          commits: nodesOf(pr.commits).map(({ commit }) => ({
+            oid: commit.oid,
+            messageHeadline: commit.messageHeadline,
+            committedDate: commit.committedDate,
+            authors: nodesOf(commit.authors).flatMap((author) => toCommitActor(author) ?? []),
+          })),
         }),
     remarks: toComments({ comments: nodesOf(pr.comments), reviews: nodesOf(pr.reviews) }),
     nextCommentsCursor: nextCursorOf(pr.comments?.pageInfo),
@@ -1568,7 +1738,7 @@ function toCheckContexts(nodes: ReadonlyArray<CheckContext>): ReadonlyArray<GitH
 }
 
 export function toPullRequestCheckContextsPage(
-  result: PullRequestCheckContexts.Result | PullRequestCore.Result,
+  result: PullRequestCheckContexts.Result | PullRequestCheckContextsLegacy.Result | CoreResult,
 ): {
   readonly headSha: string;
   readonly contexts: ReadonlyArray<GitHubCheckContext>;
@@ -1599,17 +1769,12 @@ export interface GitHubReviewThreadComments {
   readonly truncated: boolean;
   readonly reviewThreadsTruncated: boolean;
   readonly reactions: ReadonlyArray<PullRequestReaction>;
+  /** Of issue comments and reviews, and of every remark whose reactors could be named. */
   readonly reactionsById: ReadonlyMap<string, ReadonlyArray<PullRequestReaction>>;
   readonly editedAtById: ReadonlyMap<string, string>;
   readonly reviewers: ReadonlyArray<PullRequestActor>;
   readonly avatarsByLogin: ReadonlyMap<string, string>;
   readonly botLogins: ReadonlySet<string>;
-  /**
-   * Empty wherever the read never happened (an install too old for the field, a degraded page),
-   * which the caller reads as "keep the `gh pr view` list" rather than as "this pull request has
-   * no commits".
-   */
-  readonly commits: ReadonlyArray<PullRequestCommit>;
   readonly viewer: { readonly canUpdate: boolean; readonly didAuthor: boolean };
 }
 
@@ -1628,7 +1793,6 @@ export interface GitHubReviewThreadPage {
   readonly reviewers: ReadonlyArray<PullRequestActor>;
   readonly avatarsByLogin: ReadonlyMap<string, string>;
   readonly botLogins: ReadonlySet<string>;
-  readonly commits: ReadonlyArray<PullRequestCommit>;
   readonly viewer: { readonly canUpdate: boolean; readonly didAuthor: boolean };
   readonly dismissalsByReviewId: ReadonlyMap<string, string>;
   readonly nextDismissalCursor: string | null;
@@ -1764,7 +1928,9 @@ export function toLaterReviewThreadPage(
   return { threads: entries, nextCursor, ...collectActors(authors) };
 }
 
-export function toReviewThreadPage(result: ReviewThreads.Result): GitHubReviewThreadPage | null {
+export function toReviewThreadPage(
+  result: ReviewThreads.Result | ReviewThreadsLegacy.Result,
+): GitHubReviewThreadPage | null {
   const pullRequest = result.repository?.pullRequest;
   if (pullRequest == null) return null;
   const viewer = trimmed(result.viewer.login);
@@ -1773,7 +1939,9 @@ export function toReviewThreadPage(result: ReviewThreads.Result): GitHubReviewTh
     (node): ActorFields | null => node.requestedReviewer,
   );
   // Someone whose review was hidden is not listed as a reviewer.
-  const latestReviews = nodesOf(pullRequest.latestReviews).filter((node) => !node.isMinimized);
+  const latestReviews = nodesOf(pullRequest.latestReviews).filter(
+    (node) => !("isMinimized" in node && node.isMinimized),
+  );
   const comments = nodesOf(pullRequest.comments);
   const reviews = nodesOf(pullRequest.reviews);
   const { avatarsByLogin, botLogins } = collectActors([
@@ -1788,19 +1956,6 @@ export function toReviewThreadPage(result: ReviewThreads.Result): GitHubReviewTh
   for (const raw of [...requestedReviewers, ...latestReviews.map((node) => node.author)]) {
     const actor = toActor(raw) ?? toRequestedTeam(raw);
     if (actor !== null && !reviewers.has(actor.login)) reviewers.set(actor.login, actor);
-  }
-  const commits: PullRequestCommit[] = [];
-  for (const { commit } of nodesOf(pullRequest.commits)) {
-    const oid = trimmed(commit.oid);
-    if (oid === null) continue;
-    const committedDate = trimmed(commit.committedDate);
-    if (committedDate === null) continue;
-    commits.push({
-      oid,
-      messageHeadline: commit.messageHeadline,
-      committedDate,
-      authors: nodesOf(commit.authors).flatMap((author) => toGraphqlCommitActor(author) ?? []),
-    });
   }
   const reactionsById = new Map<string, ReadonlyArray<PullRequestReaction>>();
   const editedAtById = new Map<string, string>();
@@ -1821,14 +1976,15 @@ export function toReviewThreadPage(result: ReviewThreads.Result): GitHubReviewTh
     reviewers: [...reviewers.values()],
     avatarsByLogin,
     botLogins,
-    commits,
     viewer: toPullRequestViewerFields(pullRequest),
     dismissalsByReviewId: toDismissalEntries(pullRequest.reviewDismissals),
     nextDismissalCursor: nextCursorOf(pullRequest.reviewDismissals.pageInfo),
   };
 }
 
-export function toConversationPage(result: PullRequestConversation.Result) {
+export function toConversationPage(
+  result: PullRequestConversation.Result | PullRequestConversationLegacy.Result,
+) {
   const pr = result.repository?.pullRequest;
   if (pr == null) return null;
   return {
@@ -1909,7 +2065,7 @@ export interface GitHubBaseComparison {
 
 /** assignableUsers avoids push/read:org requirements. Keep requested outsiders/apps removable. */
 export function toReviewerCandidates(
-  result: ReviewerCandidates.Result,
+  result: ReviewerCandidates.Result | ReviewerCandidatesLegacy.Result,
   query?: string,
 ): PullRequestReviewerCandidateList | null {
   const repository = result.repository;
@@ -2105,12 +2261,16 @@ export interface GitHubViewerAccess {
   readonly didAuthor: boolean;
   /** Permitted and update needed; false also covers current branches. Absent if unread. */
   readonly canUpdateBranch?: boolean;
+  readonly mergeOnlyUpdate?: boolean;
   /** Detail-only readiness; omitted by the lightweight action permission read. */
   readonly canMergeNow?: boolean;
   readonly approvalAdvisory?: boolean;
+  readonly headSha?: string | undefined;
 }
 
-export function toViewerPermissions(result: ViewerPermissions.Result): GitHubViewerAccess | null {
+export function toViewerPermissions(
+  result: ViewerPermissions.Result | SubjectPermissions.Result,
+): GitHubViewerAccess | null {
   const repository = result.repository;
   if (repository == null) return null;
   return {
@@ -2119,6 +2279,7 @@ export function toViewerPermissions(result: ViewerPermissions.Result): GitHubVie
     canDeleteBranch: toCanWrite(repository.pullRequest?.headRepository?.viewerPermission),
     canTriage: toCanTriage(repository.viewerPermission),
     ...toPullRequestViewerFields(repository.pullRequest),
+    headSha: repository.pullRequest?.headRefOid,
   };
 }
 

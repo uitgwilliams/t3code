@@ -1,20 +1,20 @@
-import { LeadMissingBadge } from "./SidebarLeadGroup";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import type { ContextMenuSource, EnvironmentMachineKind } from "@t3tools/contracts";
+import type { ContextMenuSource } from "@t3tools/contracts/ipc";
 import { ChevronDownIcon, PinIcon, PlusIcon } from "lucide-react";
 import { T, useGT, Var } from "gt-react";
 import { memo, useState } from "react";
-
 import { observeResize } from "~/lib/observeResize";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 import type { SidebarProjectSnapshot } from "../../sidebarProjectGrouping";
-import { useLocalEnvironmentId, usePrimaryEnvironmentId } from "../../state/environments";
 import { useUiStateStore } from "../../uiStateStore";
-import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Button } from "../ui/button";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { LeadMissingBadge } from "./SidebarLeadGroup";
+import type { EnvironmentMachineKind } from "@t3tools/contracts/environment";
+import { useLocalEnvironmentId, usePrimaryEnvironmentId } from "../../state/environments";
+import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { SidebarAggregateRings } from "./SidebarAggregateRings";
 import {
   hasAnyAggregateRingCounts,

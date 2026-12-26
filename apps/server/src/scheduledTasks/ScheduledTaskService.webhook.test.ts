@@ -1,38 +1,33 @@
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect's Crypto has no createHmac.
 import * as NodeCrypto from "node:crypto";
-
 import { assert, it } from "@effect/vitest";
-import {
-  type ManagedPolicyDocument,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  ScheduledTaskUpsertInput,
-  SecretRequestError,
-  type ServerProvider,
-  type ServerSettings as ServerSettingsData,
-  ThreadId,
-} from "@t3tools/contracts";
-import type { DeepPartial } from "@t3tools/shared/Struct";
+import { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
+import { ScheduledTaskUpsertInput } from "@t3tools/contracts/scheduledTask";
+import { SecretRequestError } from "@t3tools/contracts/secretRequest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
-import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-
 import type * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
-import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import {
   makeScheduledTaskServiceLayer,
   makeStubLaunchResult,
 } from "../../testkit/ScheduledTaskHarness.ts";
 import * as ScheduledTaskService from "./ScheduledTaskService.ts";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type { ServerProvider } from "@t3tools/contracts/server";
+import type { ServerSettings as ServerSettingsData } from "@t3tools/contracts/settings";
+import type { DeepPartial } from "@t3tools/shared/Struct";
+import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { decodeHeldRoute } from "./strictTimerRecovery.ts";
 
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
@@ -226,6 +221,15 @@ it.effect("dispatches exactly the rendered prompt and logs the delivery", () =>
       });
       assert.equal(delivery.body, new TextDecoder().decode(pullRequestBody));
       assert.equal(delivery.renderedPrompt, launched.initialMessage?.text);
+      const {
+        query: _query,
+        headers: _headers,
+        body: _body,
+        bodyTruncated: _bodyTruncated,
+        renderedPrompt: _renderedPrompt,
+        ...summary
+      } = delivery;
+      assert.deepEqual(deliveries[0], summary);
 
       yield* service.triggerWebhook(requestFor(task));
       const next = framed.exec((yield* Queue.take(launches)).initialMessage?.text ?? "")?.[1];

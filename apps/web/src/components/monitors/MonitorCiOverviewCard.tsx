@@ -1,4 +1,4 @@
-import type { MonitorsCiSnapshot, MonitorsCiState } from "@t3tools/contracts";
+import type { MonitorsCiSnapshot, MonitorsCiState } from "@t3tools/contracts/monitorsCi";
 import { useGT, useMessages } from "gt-react";
 import { ChevronRightIcon } from "lucide-react";
 import { memo } from "react";

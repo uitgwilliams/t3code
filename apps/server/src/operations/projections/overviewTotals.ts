@@ -1,4 +1,5 @@
-import type { OperationsSummary, ProjectId } from "@t3tools/contracts";
+import type { OperationsSummary } from "@t3tools/contracts/operations/m1";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type * as Effect from "effect/Effect";
 
 import type { loadOperationsData } from "../OperationsLoader.ts";

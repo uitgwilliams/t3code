@@ -1,20 +1,14 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
+import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import {
-  AuthOrchestrationOperateScope,
   AuthSessionId,
   CommandId,
-  DEFAULT_SERVER_SETTINGS,
   EnvironmentId,
   EventId,
-  MAX_OPEN_POSTED_USER_INPUT_CARDS,
   MessageId,
   NodeId,
-  ORCHESTRATION_V2_WS_METHODS,
-  OrchestrationV2Command,
   ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
@@ -23,10 +17,17 @@ import {
   RuntimeRequestId,
   ThreadId,
   TurnItemId,
-  WsRpcGroup,
+} from "@t3tools/contracts/baseSchemas";
+import { DEFAULT_SERVER_SETTINGS } from "@t3tools/contracts/settings";
+import {
+  MAX_OPEN_POSTED_USER_INPUT_CARDS,
+  ORCHESTRATION_V2_WS_METHODS,
+  OrchestrationV2Command,
   type OrchestrationV2RuntimeRequest,
   type OrchestrationV2UserInputQuestion,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { WsRpcGroup } from "@t3tools/contracts/rpc";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as DateTime from "effect/DateTime";
@@ -1360,7 +1361,8 @@ it.effect.each([false, true] as const)(
       const settleRunning = yield* seedRunningTurn(`a2-settle-run-${enabled}`);
       yield* seedCodexAsyncCard({ seeded: settleRunning, key: `a2-settle-run-${enabled}` });
       const deferred = yield* management
-        .settleThread({
+        .closeThread({
+          action: "settle",
           threadId: settleRunning.threadId,
           commandId: CommandId.make(`cmd:a2-settle-run-${enabled}`),
           byOwnAgent: true,
@@ -1465,7 +1467,8 @@ it.effect(
         }),
       );
       const immediateErr = yield* management
-        .settleThread({
+        .closeThread({
+          action: "settle",
           threadId: activeSettle.threadId,
           commandId: CommandId.make("cmd:agent-settle-own"),
           byOwnAgent: true,
@@ -1481,7 +1484,8 @@ it.effect(
       yield* seedLiveCard({ seeded: liveSettle, key: "agent-settle-live" });
       assert.deepEqual(
         yield* management
-          .settleThread({
+          .closeThread({
+            action: "settle",
             threadId: liveSettle.threadId,
             commandId: CommandId.make("cmd:agent-settle-live-own"),
             byOwnAgent: true,

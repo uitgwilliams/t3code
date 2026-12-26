@@ -1,6 +1,7 @@
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
-import { isListedThreadLineage, type ContextMenuItem } from "@t3tools/contracts";
+import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
+import type { ContextMenuItem } from "@t3tools/contracts/ipc";
 import { msg } from "gt-react";
 
 import type { MessageResolver } from "../../i18n/messages";

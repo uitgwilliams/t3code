@@ -1,4 +1,4 @@
-import { IDLE_COMPACTION_TEXT } from "@t3tools/contracts";
+import { IDLE_COMPACTION_TEXT } from "@t3tools/contracts/orchestrationV2";
 import type * as SqlClient from "effect/sql/SqlClient";
 
 export const trimmedMessageText = (sql: SqlClient.SqlClient, alias: string) =>

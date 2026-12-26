@@ -1,11 +1,9 @@
-import {
-  isProviderNativeSubagentThread,
-  type ExecutionEnvironmentCapabilities,
-  type ThreadId,
-  type ThreadPullRequestKey,
-} from "@t3tools/contracts";
+import type { ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { ExecutionEnvironmentCapabilities } from "@t3tools/contracts/environment";
+import type { ThreadPullRequestKey } from "@t3tools/contracts/threadPullRequest";
 import type { EnvironmentThreadShell } from "./state/models.ts";
 import { normalizeThreadPullRequestKey } from "./threadPullRequests.ts";
+import { isProviderNativeSubagentThread } from "@t3tools/contracts/orchestrationV2";
 
 /** "unsupported" until the environment's server config has loaded. */
 export function threadPullRequestLinkMode(

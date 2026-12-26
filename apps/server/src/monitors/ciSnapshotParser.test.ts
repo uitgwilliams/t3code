@@ -1,4 +1,4 @@
-import { MonitorsFeedEvent } from "@t3tools/contracts";
+import { MonitorsFeedEvent } from "@t3tools/contracts/monitors";
 import { describe, expect, it } from "@effect/vitest";
 import * as Schema from "effect/Schema";
 

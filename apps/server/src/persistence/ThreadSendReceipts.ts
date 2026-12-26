@@ -1,10 +1,6 @@
-import type {
-  CommandId,
-  MessageId,
-  OrchestrationV2ConversationMessage,
-  OrchestratorMcpThreadSendReceipt,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { CommandId, MessageId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2ConversationMessage } from "@t3tools/contracts/orchestrationV2";
+import type { OrchestratorMcpThreadSendReceipt } from "@t3tools/contracts/orchestratorMcp";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";

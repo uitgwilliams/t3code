@@ -1,11 +1,11 @@
+import type { MessageId } from "@t3tools/contracts/baseSchemas";
 import {
   latestProviderTurnForAttempt,
-  type MessageId,
+  withMessageSenderNote,
   type OrchestrationV2ConversationMessage,
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
-  withMessageSenderNote,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type { ProviderAdapterSessionRuntime } from "@t3tools/provider-core/server/ProviderAdapter";
 
@@ -58,6 +58,40 @@ export function withMessageReferences<Message extends PromptMessage>(
   if (!isThreadMessage(message, opensThread)) return message;
   const text = threadMessageReference(message);
   return text.length < message.text.length ? { ...message, text } : message;
+}
+
+export function isLaunchCompletion(
+  message: Pick<OrchestrationV2ConversationMessage, "creationSource" | "notification">,
+) {
+  return (
+    message.creationSource === "server" &&
+    message.notification?.source.kind === "system" &&
+    message.notification.source.launchedThreadId !== undefined
+  );
+}
+
+export function isLaunchNoticeItem(item: OrchestrationV2TurnItem) {
+  return (
+    item.type === "notification" &&
+    item.source.kind === "system" &&
+    item.source.launchedThreadId !== undefined
+  );
+}
+
+export function isUnreadSteer(item: OrchestrationV2TurnItem) {
+  if (item.type === "notification") {
+    return (
+      (isLaunchNoticeItem(item) && item.status === "pending") ||
+      // A pull request watch wake stays unread until a turn confirms or replaces it.
+      (item.steerMessageId !== undefined &&
+        (item.status === "pending" || item.status === "cancelled"))
+    );
+  }
+  return (
+    item.type === "user_message" &&
+    item.status === "pending" &&
+    (item.inputIntent === "steer" || item.inputIntent === "promoted_queued_to_steer")
+  );
 }
 
 export function isBufferedProviderNotification(

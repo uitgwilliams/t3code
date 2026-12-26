@@ -1,9 +1,9 @@
 import "~/index.css";
-import {
-  type RoleRoutingValidateDraftInput,
-  type RoleRoutingValidateDraftResult,
-  type RoleRoutingView,
-} from "@t3tools/contracts";
+import type {
+  RoleRoutingValidateDraftInput,
+  RoleRoutingValidateDraftResult,
+  RoleRoutingView,
+} from "@t3tools/contracts/roleRouting";
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { Dialog, DialogPopup } from "~/components/ui/dialog";

@@ -1,4 +1,4 @@
-import type { OrchestrationV2ProviderTurn } from "@t3tools/contracts";
+import type { OrchestrationV2ProviderTurn } from "@t3tools/contracts/orchestrationV2";
 
 const UNAVAILABLE_TURN_TOKEN_USAGE = {
   usageScope: "main_agent",

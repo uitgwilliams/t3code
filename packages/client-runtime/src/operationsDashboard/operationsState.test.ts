@@ -1,19 +1,15 @@
 import { describe, expect, it, vi } from "@effect/vitest";
-import {
-  AuthOrchestrationReadScope,
-  AuthSessionId,
-  EnvironmentId,
-  ProjectId,
-  ProviderDriverKind,
-  ThreadId,
-  type AuthSessionState,
-  type OperationsStreamEvent,
-  type OperationsSummary,
-  type OperationsViewInput,
-  type OperationsViewResult,
-  type ServerConfig,
-  WS_METHODS,
-} from "@t3tools/contracts";
+import { AuthOrchestrationReadScope, type AuthSessionState } from "@t3tools/contracts/auth";
+import { AuthSessionId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type {
+  OperationsStreamEvent,
+  OperationsSummary,
+  OperationsViewResult,
+} from "@t3tools/contracts/operations/m1";
+import type { OperationsViewInput } from "@t3tools/contracts/operations/common";
+import type { ServerConfig } from "@t3tools/contracts/server";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -24,7 +20,9 @@ import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import type { ConnectionCatalogEntry } from "../connection/catalog.ts";
 import {

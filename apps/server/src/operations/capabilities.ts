@@ -1,4 +1,4 @@
-import type { OperationsCapabilities } from "@t3tools/contracts";
+import type { OperationsCapabilities } from "@t3tools/contracts/operations/common";
 
 export const capabilities = {
   read: true,

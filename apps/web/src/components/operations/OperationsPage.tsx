@@ -1,7 +1,7 @@
 import { useAtomRefresh, useAtomValue } from "@effect/atom-react";
 import { Link, getRouteApi } from "@tanstack/react-router";
 import { createOperationsDashboardAtoms } from "@t3tools/client-runtime/operations-dashboard/state";
-import type { EnvironmentId } from "@t3tools/contracts";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { T, useGT, useMessages, msg } from "gt-react";
 import { useSyncExternalStore, type ReactNode } from "react";
 import { isElectron } from "../../env";

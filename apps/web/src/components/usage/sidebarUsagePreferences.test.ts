@@ -1,4 +1,4 @@
-import { ProviderDriverKind } from "@t3tools/contracts";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { LimitPoolWindow } from "@t3tools/shared/usageLimits";
 import * as Schema from "effect/Schema";
 import { expect, it } from "vite-plus/test";

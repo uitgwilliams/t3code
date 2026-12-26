@@ -15,8 +15,8 @@ import {
   type PullRequestChecksState,
   type PullRequestRepoWorkflowRun,
   type PullRequestState,
-  type ThreadPullRequestLink,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/pullRequest";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 
 export const CI_RECENT_WINDOW_MS = 24 * 60 * 60 * 1_000;
 const CI_SETTLED_BACKGROUND_REFRESH_INTERVAL_MS = 5 * 60_000;

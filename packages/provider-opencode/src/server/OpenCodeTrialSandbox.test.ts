@@ -23,7 +23,11 @@ import * as Sandbox from "./OpenCodeTrialSandbox.ts";
 import { openTrialNetwork, trialGoBaseUrl } from "./OpenCodeTrialNetwork.ts";
 import { prepareWorktree, trialGit } from "./OpenCodeTrialWorktree.ts";
 import type { Permission } from "@opencode/client/effect";
-import { OpenCodeTrialSandboxMode, ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts";
+import {
+  OpenCodeTrialSandboxMode,
+  ProviderInteractionMode,
+  RuntimeMode,
+} from "@t3tools/contracts/providerPolicy";
 
 const fakeCli = `#!/bin/sh
 case "$1" in

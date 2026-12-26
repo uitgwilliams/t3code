@@ -1,10 +1,10 @@
-import { RunId, ThreadId, TurnItemId, type OrchestrationV2TurnItem } from "@t3tools/contracts";
+import { RunId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2TurnItem } from "@t3tools/contracts/orchestrationV2";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
-
+import { providerErrorPresentation } from "@t3tools/client-runtime/work-log/presentation";
 import {
   deriveTimelineEntriesFromVisibleTurnItems,
-  providerErrorPresentation,
   workEntryDisplayIndicatesToolFailure,
 } from "./session-logic";
 import {
@@ -115,14 +115,14 @@ describe("runtime diagnostics in the v2 work log", () => {
     ).toMatchObject([{ kind: "work", groupedEntries: [{ id: item.id }] }]);
     expect(workEntryDisplayLabel(entry, undefined)).toBe("Rate limited (429): retrying (1/5)");
     expect(workEntryDisplayIndicatesToolFailure(entry)).toBe(false);
-    expect(providerErrorPresentation(item, undefined, updatedAt)).toEqual({
+    expect(providerErrorPresentation(item, undefined, undefined, updatedAt)).toEqual({
       label: "Rate limited (429): retrying in 4m 16s (1/5)",
       detail: message,
     });
-    expect(providerErrorPresentation(item, undefined, updatedAt + 61_000).label).toBe(
+    expect(providerErrorPresentation(item, undefined, undefined, updatedAt + 61_000).label).toBe(
       "Rate limited (429): retrying in 3m 15s (1/5)",
     );
-    expect(providerErrorPresentation(item, undefined, updatedAt + 256_000).label).toBe(
+    expect(providerErrorPresentation(item, undefined, undefined, updatedAt + 256_000).label).toBe(
       "Rate limited (429): retrying (1/5)",
     );
 

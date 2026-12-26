@@ -15,7 +15,7 @@ import {
   type RoleRoutingValidateDraftInput,
   type RoleRoutingValidateDraftResult,
   type RoleRoutingView,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/roleRouting";
 import * as NodeUtil from "node:util";
 import * as Schema from "effect/Schema";
 import * as DateTime from "effect/DateTime";

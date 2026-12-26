@@ -11,7 +11,7 @@ import {
   setProjectLeadUnlocked,
 } from "@t3tools/client-runtime/state/threads";
 import { applyClaudePromptEffortPrefix } from "@t3tools/shared/model";
-import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { describe, expect, it } from "vite-plus/test";
 import { makeThreadFixture } from "../../test-fixtures";
 import {

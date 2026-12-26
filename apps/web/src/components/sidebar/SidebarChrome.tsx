@@ -1,18 +1,18 @@
 import {
-  ActivityIcon,
-  ClipboardListIcon,
   ArrowLeftIcon,
   ArrowRightIcon,
   ChartNoAxesColumnIcon,
   SettingsIcon,
+  GiftIcon,
+  ActivityIcon,
+  ClipboardListIcon,
 } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, memo } from "react";
 import { T, useGT } from "gt-react";
-import { memo } from "react";
-import { Link, useLocation, useNavigate } from "@tanstack/react-router";
-
+import { Link, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
+import { isHomeDraftOpen } from "../../homeDraft";
 import { shortcutLabelForCommand } from "../../keybindings";
 import {
   navigateHistory,
@@ -21,6 +21,7 @@ import {
 } from "../../navigationHistory";
 import { hasMcpFailuresAtom } from "../../state/presentation";
 import { primaryServerKeybindingsAtom } from "../../state/server";
+import { useWrappedUnopened } from "../../state/wrappedNotice";
 import { cn } from "../../lib/utils";
 import { T3Wordmark } from "../T3Wordmark";
 import {
@@ -39,19 +40,19 @@ import {
   SidebarTrigger,
   useSidebarMobile,
 } from "../ui/sidebar";
-import { useEnvironments } from "../../state/environments";
-import { useMonitorsAccess } from "../monitors/monitors.logic";
-import { revealMonitorsPopout } from "../../monitorsPopoutStore";
-import { useMonitorsUiStore } from "../../monitorsUiStore";
-import { offersOperations } from "../operations/overview.logic";
 import { isSidebarUtilityPage, useNavigateToMainApp } from "./mainAppLocation";
-import { SidebarUsageCounters } from "./SidebarUsageCounters";
 import { SidebarThreadUndoNotice } from "./SidebarThreadUndoNotice";
 import { SidebarHostPressureWarning } from "./SidebarHostPressureWarning";
 import { SidebarProviderUpdatePill } from "./SidebarProviderUpdatePill";
 import { SidebarUpdateArchitectureWarning, SidebarUpdatePill } from "./SidebarUpdatePill";
 import { observeResize } from "~/lib/observeResize";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { useEnvironments } from "../../state/environments";
+import { useMonitorsAccess } from "../monitors/monitors.logic";
+import { revealMonitorsPopout } from "../../monitorsPopoutStore";
+import { useMonitorsUiStore } from "../../monitorsUiStore";
+import { offersOperations } from "../operations/overview.logic";
+import { SidebarUsageCounters } from "./SidebarUsageCounters";
 
 export const SidebarChromeHeader = memo(function SidebarChromeHeader({
   isElectron,
@@ -218,6 +219,7 @@ function HistoryNavigationButton({
 
 function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
   const gt = useGT();
+  const router = useRouter();
   return (
     <Link
       aria-label={gt`G3 Code home`}
@@ -225,6 +227,12 @@ function SidebarBrand({ onBackdrop }: { onBackdrop: boolean }) {
         "relative z-10 ml-[var(--workspace-titlebar-content-left)] hidden h-7 w-fit min-w-0 shrink-0 items-center overflow-hidden rounded-md outline-hidden ring-ring focus-visible:ring-2 focus-visible:ring-inset md:flex",
         onBackdrop ? "text-white" : "text-foreground",
       )}
+      onClick={(event) => {
+        // Modified clicks open another tab or window.
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        // Home would replace itself with this same draft, leaving a duplicate Back stop.
+        if (isHomeDraftOpen(router)) event.preventDefault();
+      }}
       to="/"
     >
       <SidebarBrandMark onBackdrop={onBackdrop} />
@@ -261,7 +269,8 @@ function SidebarUtilityItem({
   className?: string;
 }) {
   return (
-    <SidebarMenuItem className={cn("shrink-0", className)}>
+    // Shrinks only when the footer row runs out of room.
+    <SidebarMenuItem className={cn("min-w-0 *:max-w-full", className)}>
       <SharedTooltipTrigger
         render={
           <SidebarMenuButton aria-label={label} onClick={onClick} size="icon">
@@ -284,6 +293,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
   });
   const hasOperations = useEnvironments().environments.some(offersOperations);
   const hasMcpFailures = useAtomValue(hasMcpFailuresAtom);
+  const isWrappedUnopened = useWrappedUnopened();
   const closeMobileSidebar = () => {
     if (isMobile) {
       setOpenMobile(false);
@@ -299,6 +309,11 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
       setOpenMobile(false);
     }
     void navigate({ to: "/usage", search: refreshLimits ? { refreshLimits: true } : {} });
+  };
+
+  const handleWrappedClick = () => {
+    closeMobileSidebar();
+    void navigate({ to: "/wrapped" });
   };
 
   const handleBackClick = () => {
@@ -340,6 +355,24 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
             closeMobileSidebar();
             void navigate({ to: "/operations" });
           }}
+        />
+      )}
+      {isOnUtilityPage ? null : (
+        <SidebarUtilityItem
+          className="[inset-inline-start:var(--sidebar-update-unused-width,0px)]"
+          icon={
+            <>
+              <GiftIcon />
+              {isWrappedUnopened ? (
+                <span
+                  aria-hidden
+                  className="absolute right-1 top-1 size-2 rounded-full bg-primary ring-2 ring-sidebar"
+                />
+              ) : null}
+            </>
+          }
+          label={gt`Wrapped 2026`}
+          onClick={handleWrappedClick}
         />
       )}
       <SidebarThreadUndoNotice />

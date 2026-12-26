@@ -1,11 +1,10 @@
+import type { PullRequestCheck } from "@t3tools/contracts/pullRequest";
+import { useLiveRefresh } from "./useLiveRefresh";
 import {
   resolvePullRequestPanelChecksPolling,
   type PullRequestChecksTiming,
 } from "@t3tools/client-runtime/pull-request-checks";
-import type { AsyncResult } from "effect/reactivity";
-import type { PullRequestCheck } from "@t3tools/contracts";
-
-import { useLiveRefresh } from "./useLiveRefresh";
+import type * as AsyncResult from "effect/reactivity/AsyncResult";
 
 export const isSettledWithoutChecks = (result: AsyncResult.AsyncResult<unknown, unknown>) =>
   result._tag === "Success" && result.value === null;

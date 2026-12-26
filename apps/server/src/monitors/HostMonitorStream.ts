@@ -1,4 +1,4 @@
-import { HostMonitorSample } from "@t3tools/contracts";
+import { HostMonitorSample } from "@t3tools/contracts/monitors";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";

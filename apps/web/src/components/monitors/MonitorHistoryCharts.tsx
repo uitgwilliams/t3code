@@ -1,4 +1,4 @@
-import type { MonitorHistory } from "@t3tools/contracts";
+import type { MonitorHistory } from "@t3tools/contracts/monitors";
 import { useGT } from "gt-react";
 import { useState } from "react";
 import { useNowSecond } from "../../hooks/useNowSecond";

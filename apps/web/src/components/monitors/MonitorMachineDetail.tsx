@@ -1,4 +1,4 @@
-import type { HostMonitorSample, MonitorsSnapshot } from "@t3tools/contracts";
+import type { HostMonitorSample, MonitorsSnapshot } from "@t3tools/contracts/monitors";
 import { useGT, useMessages } from "gt-react";
 import { useState, type ReactNode } from "react";
 import { formatBytes, formatFixed } from "../../lib/formatBytes";
