@@ -12,12 +12,19 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as FiberSet from "effect/FiberSet";
+import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as TestClock from "effect/testing/TestClock";
 import { AgentUnwatchRun, agentUnwatchItemPrefix } from "./delegatedTaskWatch.ts";
+import * as EffectWorker from "./EffectWorker.ts";
+import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
@@ -815,6 +822,55 @@ it.effect("retries an unread final watch notice once after its thread is unarchi
   );
 });
 
+it.effect(
+  "retries a side chat's unread final notice when unarchiving its parent restores it",
+  () => {
+    const main = Thread.ref("cascade-parent");
+    const side = Thread.ref("cascade-side");
+    const earlier = Thread.ref("cascade-archived-earlier");
+    const unreadNotice = (t: ThreadId): ReadonlyArray<Steps> => {
+      const { capture, notice } = endedNotice(t);
+      return [
+        Story.when(Thread.fork(main, t, { sideChat: true }), Thread.send(t, "side work")),
+        Story.call(Provider.forkThread, { threadId: t }),
+        Story.succeed(Provider.forkThread),
+        Story.turnStarts(t, /side work/),
+        Story.when(watch(t, true)),
+        capture,
+        Story.when(notice),
+        Story.call(Provider.steerTurn, { threadId: t, text: "Pull request merged" }),
+        Story.succeed(Provider.steerTurn),
+      ];
+    };
+    const stopsAndUnloads = (t: ThreadId): ReadonlyArray<Steps> => [
+      Story.turnInterrupts(t),
+      Story.call(Provider.unloadThread, { threadId: t }),
+      Story.succeed(Provider.unloadThread),
+    ];
+    return story(
+      Story.runningTurn(main, "first"),
+      Story.emit(Provider.turnCompleted(main)),
+      ...unreadNotice(earlier),
+      Story.when(Thread.archive(earlier)),
+      ...stopsAndUnloads(earlier),
+      Story.advance("1 second"),
+      ...unreadNotice(side),
+      Story.when(Thread.archive(main)),
+      Story.call(Provider.unloadThread, { threadId: main }),
+      Story.succeed(Provider.unloadThread),
+      ...stopsAndUnloads(side),
+      Story.when(Thread.unarchive(main)),
+      Story.turnStarts(side, "Pull request merged"),
+      Story.emit(Provider.turnCompleted(side)),
+      Story.reconcile(),
+      Story.runs(side, ["interrupted", "completed"]),
+      // Archived on its own before its parent, so it stays archived with its notice unread.
+      Story.runs(earlier, ["interrupted"]),
+      Story.projection(earlier, ({ thread }) => assert.isNotNull(thread.archivedAt)),
+    );
+  },
+);
+
 // Coverage only: each skip leaves the source run without a continuation. The hand-off to
 // `recoverDelegatedTask` after a skip is covered by the story for a changed provider.
 it.effect.each([
@@ -967,7 +1023,7 @@ const endedNotice = (threadId: ThreadId) => {
             startedAt: startedAt!,
             watch: null,
             wake: {
-              messageId: MessageId.make("message:pr-watch:ended"),
+              messageId: MessageId.make(`message:pr-watch:ended:${threadId}`),
               text: "Pull request merged",
               notification: {
                 source: { kind: "monitor" },
@@ -997,8 +1053,9 @@ const endedNotice = (threadId: ThreadId) => {
   return { capture, notice, agentSettle };
 };
 
-// Coverage only.
-it.effect("delivers a final watch-ended notice that beats the agent's own settle", () => {
+// Coverage only: sends the raw command, so it shows the settle being refused while the run is
+// active, not the deferred settle that `settleThread` starts for the thread's own agent.
+it.effect("delivers a final watch-ended notice that beats a raw settle command", () => {
   const t = Thread.ref("ended-then-settle");
   const { capture, notice, agentSettle } = endedNotice(t);
   return Story.make({ name: "ended-then-settle" })(
@@ -1039,3 +1096,211 @@ it.effect("sends no watch-ended notice after the agent's own settle ended the wa
     Story.projection(t, ({ thread }) => assert.equal(thread.settledOverride, "settled")),
   );
 });
+
+/**
+ * Runs a thread whose own agent asked to settle, with the real `ThreadManagementService`. Unlike a
+ * story, `quiet` leaves the turn-end checkpoint capture due, so the deferred settle goes first.
+ */
+const ownAgentSettle = Effect.fn("ownAgentSettle")(function* (name: string) {
+  const threadId = ThreadId.make(`thread:${name}`);
+  const instanceId = ProviderInstanceId.make("codex");
+  const quiescence = Quiescence.makeController();
+  const calls = Calls.make(quiescence.tracker);
+  const turns = new Map<ThreadId, StubAdapter.StubTurn>();
+  const serverSettings = {
+    providerInstances: { codex: { driver: ProviderDriverKind.make("codex"), enabled: true } },
+  };
+  const layerDatabase = SqlitePersistence.layerMemory;
+  const services = yield* Layer.build(
+    ThreadManagementService.layer.pipe(
+      Layer.provideMerge(
+        ProviderReplayHarness.layerWithRegistry(
+          { name },
+          ProviderAdapterRegistry.layerFromAdapters([
+            StubAdapter.make({ key: instanceId, config: {}, calls, turns }),
+          ]),
+          { databaseLayer: layerDatabase, runEffectWorker: false, serverSettings },
+        ),
+      ),
+      Layer.provideMerge(ServerSettings.layerTest(serverSettings)),
+      Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
+      Layer.provide(Layer.succeed(Quiescence.Quiescence, quiescence.tracker)),
+    ),
+  );
+  const orchestrator = Context.get(services, Orchestrator.OrchestratorV2);
+  const worker = Context.get(services, EffectWorker.OrchestrationEffectWorkerV2);
+  const eventSink = Context.get(services, EventSink.EventSinkV2);
+  const threads = Context.get(services, ThreadManagementService.ThreadManagementService);
+  const workers = yield* FiberSet.make<unknown, unknown>();
+
+  /** Lets everything but outbox effects finish. */
+  const quiet = Effect.gen(function* () {
+    for (let turn = 0, last = -1; turn < 64; turn += 1) {
+      yield* Effect.yieldNow;
+      yield* quiescence.awaitIdle;
+      const sequence = yield* eventSink.latestSequence();
+      if (sequence !== last) turn = 0;
+      last = sequence;
+    }
+  });
+  const drain = Effect.gen(function* () {
+    yield* quiet;
+    while (Option.isSome(yield* worker.nextClaimableAt())) {
+      yield* FiberSet.run(
+        workers,
+        quiescence.tracker
+          .busy(worker.runOnce())
+          .pipe(Effect.provideService(Quiescence.Quiescence, quiescence.tracker)),
+        { startImmediately: true },
+      );
+      yield* quiet;
+    }
+  });
+  let ids = 0;
+  const context: CommandContext = {
+    orchestrator,
+    defaultModel: { instanceId, model: "test-model" },
+    defaultProjectId: ProjectId.make(`project:${name}`),
+    nextCommandId: (prefix) => CommandId.make(`${name}:${prefix}:${++ids}`),
+    nextMessageId: (prefix) => MessageId.make(`${name}:${prefix}:${++ids}`),
+  };
+  const send = Effect.fnUntraced(function* (builder: CommandBuilder) {
+    assert.isUndefined(builder.peerId);
+    if (builder.peerId !== undefined) return;
+    yield* orchestrator.dispatch(yield* builder.build(context, threadId));
+  });
+  const emit = Effect.fnUntraced(function* (event: ProviderEventBuilder) {
+    const turn = turns.get(threadId)!;
+    yield* Queue.offerAll(turn.session, (yield* event.build(turn, context)).events);
+    yield* quiet;
+  });
+  const starts = Effect.fnUntraced(function* (text: string) {
+    yield* drain;
+    yield* calls.check(Provider.startTurn, { threadId, text });
+    yield* calls.answer(Provider.startTurn, () => Exit.succeed(undefined));
+    yield* drain;
+    yield* emit(Provider.turnRunning(threadId));
+    yield* drain;
+  });
+  const steers = Effect.fnUntraced(function* (text: string) {
+    yield* drain;
+    yield* calls.check(Provider.steerTurn, { threadId, text });
+    yield* calls.answer(Provider.steerTurn, () => Exit.succeed(undefined));
+    yield* drain;
+  });
+  // A watch as old as the request counts as started after it, so the clock moves first.
+  const settle = TestClock.adjust(1).pipe(
+    Effect.andThen(
+      threads.settleThread({
+        threadId,
+        commandId: CommandId.make(`${name}:settle`),
+        byOwnAgent: true,
+      }),
+    ),
+    Effect.map((result) => assert.deepEqual(result, { settlesWhenTurnEnds: true })),
+  );
+  const state = orchestrator.getThreadProjection(threadId).pipe(
+    Effect.map(({ thread, runs }) => ({
+      settled: thread.settledOverride === "settled",
+      runs: runs.map((run) => run.status),
+      captured: runs[0]?.checkpointId !== null,
+    })),
+  );
+  yield* send(Thread.create(threadId));
+  yield* send(Thread.send(threadId, "first"));
+  yield* starts("first");
+  yield* send(watch(threadId, true));
+  return { threadId, context, calls, send, emit, starts, steers, drain, settle, state };
+});
+
+const captureEnded = Effect.fnUntraced(function* (
+  { capture, notice }: ReturnType<typeof endedNotice>,
+  { context, threadId }: Effect.Success<ReturnType<typeof ownAgentSettle>>,
+) {
+  if (capture._tag === "Projection") {
+    capture.check(yield* projectionOf(context.orchestrator, threadId));
+  }
+  return notice;
+});
+
+it.effect("delivers an unread final notice before the agent's own deferred settle", () =>
+  Effect.gen(function* () {
+    const t = yield* ownAgentSettle("deferred-settle-notice");
+    const notice = yield* captureEnded(endedNotice(t.threadId), t);
+    yield* t.settle;
+    yield* t.send(notice);
+    yield* t.steers("Pull request merged");
+    yield* t.emit(Provider.turnCompleted(t.threadId));
+    assert.deepEqual(yield* t.state, { settled: false, runs: ["completed"], captured: false });
+
+    // The notice was never read, so it gets its own turn, once; the settle follows that turn.
+    yield* t.starts("Pull request merged");
+    assert.isFalse((yield* t.state).settled);
+    yield* t.emit(Provider.turnCompleted(t.threadId));
+    yield* t.drain;
+    assert.deepEqual(yield* t.state, {
+      settled: true,
+      runs: ["completed", "completed"],
+      captured: true,
+    });
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "delivers a final notice left unread in a wake's own turn before the deferred settle",
+  () =>
+    Effect.gen(function* () {
+      const t = yield* ownAgentSettle("deferred-settle-second-notice");
+      yield* t.send(read(t.threadId, "old head", true));
+      const notice = yield* captureEnded(endedNotice(t.threadId), t);
+      yield* t.settle;
+      yield* t.send(read(t.threadId, "old head", false));
+      yield* t.steers("old head passed");
+      yield* t.emit(Provider.turnCompleted(t.threadId));
+      yield* t.starts("old head passed");
+      yield* t.send(notice);
+      yield* t.steers("Pull request merged");
+      yield* t.emit(Provider.turnCompleted(t.threadId));
+      assert.isFalse((yield* t.state).settled);
+
+      yield* t.starts("Pull request merged");
+      yield* t.emit(Provider.turnCompleted(t.threadId));
+      yield* t.drain;
+      assert.deepEqual(yield* t.state, {
+        settled: true,
+        runs: ["completed", "completed", "completed"],
+        captured: true,
+      });
+    }).pipe(Effect.scoped),
+);
+
+it.effect("settles before the checkpoint capture when no notice is unread", () =>
+  Effect.gen(function* () {
+    const t = yield* ownAgentSettle("deferred-settle-plain");
+    yield* t.settle;
+    yield* t.emit(Provider.turnCompleted(t.threadId));
+    assert.deepEqual(yield* t.state, { settled: true, runs: ["completed"], captured: false });
+  }).pipe(Effect.scoped),
+);
+
+it.effect("settles as soon as recovery drops a stale unread notice", () =>
+  Effect.gen(function* () {
+    const t = yield* ownAgentSettle("deferred-settle-stale");
+    yield* t.send(read(t.threadId, "old head", true));
+    yield* t.settle;
+    yield* t.send(read(t.threadId, "old head", false));
+    yield* t.steers("old head passed");
+    // A push makes the unread result stale.
+    yield* t.send(read(t.threadId, "new head", true));
+    yield* t.emit(Provider.turnCompleted(t.threadId));
+    assert.isFalse((yield* t.state).settled);
+    yield* t.drain;
+    assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
+    // No clock moved, so the settle did not wait for its timeout.
+    assert.deepEqual(yield* t.state, {
+      settled: true,
+      runs: ["completed", "cancelled"],
+      captured: true,
+    });
+  }).pipe(Effect.scoped),
+);

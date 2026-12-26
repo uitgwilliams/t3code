@@ -21640,18 +21640,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
     }
 
-    // Wakes left unread while the thread was archived get their one retry now.
+    // Wakes left unread while a thread was archived get their one retry now. Unarchiving also
+    // restores side chats, whose locks this command holds, so each retry waits for its own lock.
     if (command.type === "thread.unarchive") {
-      yield* requeueUnreadSteers(command.threadId).pipe(
-        Effect.catchCause((cause) =>
-          Cause.hasInterruptsOnly(cause)
-            ? Effect.interrupt
-            : Effect.logWarning("Failed to requeue unread steers after unarchive", {
-                threadId: command.threadId,
+      for (const { event } of committed.storedEvents) {
+        if (event.type !== "thread.unarchived") continue;
+        const { threadId } = event;
+        yield* threadReactions.run(
+          threadId,
+          threadDispatch.withLock(threadId, requeueUnreadSteers(threadId)).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("Failed to requeue unread steers after unarchive", {
+                threadId,
                 cause,
               }),
-        ),
-      );
+            ),
+          ),
+        );
+      }
     }
 
     // A read after a push releases the wakes held for it, as does a stopped or unlinked watch. The

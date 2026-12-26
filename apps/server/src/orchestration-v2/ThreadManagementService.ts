@@ -1782,6 +1782,14 @@ const make = Effect.gen(function* () {
         )
           return true;
       }
+      // A settled thread drops the wakes its runs never read, so their retry goes first. The retry
+      // updates a run, which tries this again.
+      const { turnItems: unread } = yield* getProjectThreadRecords(input, ["turnItems"], {
+        turnItemRunIds: [run.id, ...later.map((candidate) => candidate.id)],
+        turnItemTypes: ["notification"],
+        unreadSteersOnly: true,
+      });
+      if (unread.length > 0) return false;
       const latest = latestRun(records);
       if (latest === undefined) return true;
       return yield* dispatch({
