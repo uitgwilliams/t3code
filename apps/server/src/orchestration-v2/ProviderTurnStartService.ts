@@ -144,6 +144,9 @@ class WorktreeSetupScriptFailedError extends Schema.TaggedError<WorktreeSetupScr
   }
 }
 
+export const hasTrialOption = (selection: OrchestrationV2Run["modelSelection"]) =>
+  selection.options?.some((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION) === true;
+
 /** Runs that ended without completing: their provider turn may still project as running. */
 const NON_COMPLETING_TERMINAL_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
   "failed",
@@ -1554,8 +1557,6 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const hasTrialOption = (selection: OrchestrationV2Run["modelSelection"]) =>
-        selection.options?.some((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION) === true;
       const resolveTrialWorktree = Effect.gen(function* () {
         const { thread, runs } = projection;
         const firstRun = runs[0];

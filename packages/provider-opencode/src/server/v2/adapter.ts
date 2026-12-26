@@ -5407,15 +5407,21 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           // session.command neither accepts nor returns our ID; record the preceding history boundary.
           const newest = yield* client.message.list({ sessionID, order: "desc", limit: 1 });
           const before = newest.data[0]?.id ?? null;
-          if (!(yield* sending)) return;
-          turn.before = before;
-          if (newest.cursor.previous !== undefined || before === null) {
-            turn.providerTurn = {
-              ...turn.providerTurn,
-              nativeTurnRef: ref(COMMAND_CURSOR + (newest.cursor.previous ?? ""), "weak"),
-            };
-          }
+          const sendingCommand = sending.pipe(
+            Effect.map((admitted) => {
+              if (!admitted) return false;
+              turn.before = before;
+              if (newest.cursor.previous !== undefined || before === null) {
+                turn.providerTurn = {
+                  ...turn.providerTurn,
+                  nativeTurnRef: ref(COMMAND_CURSOR + (newest.cursor.previous ?? ""), "weak"),
+                };
+              }
+              return true;
+            }),
+          );
           if (goalCommand?.type === "pause" || goalCommand?.type === "clear") {
+            if (!(yield* sendingCommand)) return;
             // OpenCode rejects pausing or clearing a missing goal; Codex treats that as a no-op.
             yield* client.session.command({ sessionID, ...command }).pipe(
               Effect.catchIf(
@@ -5428,8 +5434,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           }
           // The reply waits for the whole execution, which may wait on a question this turn must answer.
           const commandStart = yield* Deferred.make<void>();
-          commandStarts.set(sessionId, commandStart);
-          const reply = yield* client.session.command({ sessionID, ...command }).pipe(
+          // A fork starts later, so the check belongs inside it.
+          const reply = yield* Effect.gen(function* () {
+            if (!(yield* sendingCommand)) return false;
+            commandStarts.set(sessionId, commandStart);
+            yield* client.session.command({ sessionID, ...command });
+            return true;
+          }).pipe(
             Effect.tapCause((cause) =>
               Deferred.isDoneUnsafe(commandStart)
                 ? Effect.logWarning("OpenCode command failed after it started.", cause)
@@ -5449,7 +5460,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           );
           // Once started, the execution's events own the turn.
           if (Option.isNone(replied)) return;
-          yield* replied.value;
+          if (!(yield* replied.value)) return;
           // A command that never prompts the model starts no execution, so no event ends its turn.
           const idle = () => state.active === turn && !busy.has(sessionId);
           if (!idle()) return;
