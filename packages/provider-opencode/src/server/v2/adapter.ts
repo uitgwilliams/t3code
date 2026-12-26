@@ -700,6 +700,8 @@ const CLEAR_PROMPT_REJECTIONS: ReadonlySet<string> = new Set([
   "UnauthorizedError",
   "CommandNotFoundError",
   "SkillNotFoundError",
+  // Only a refused trial raises this, before anything is sent.
+  "OpenCodeRuntimeError",
 ]);
 
 export const OPENCODE_2_STILL_STOPPING =
@@ -913,6 +915,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         }),
       );
     };
+    // Run last before a call that creates, loads or spends. A revocation landing between this check
+    // and OpenCode receiving the request cannot be caught.
+    const recheckTrial = initial.trial?.checkAdmission ?? Effect.void;
     const supportsNativeGoals = () => compareSemverVersions(connection.version, "2.2.5") >= 0;
     nativeGoalSupport = supportsNativeGoals();
     const goalHoldsTurn = (state: ThreadState) =>
@@ -4356,10 +4361,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       );
     });
 
+    let trialRefused = false;
     const reconnect = Effect.gen(function* () {
       // Release the borrow on every failure, including reconnect interruption, so spawned servers can idle-stop.
       const scope = yield* Scope.make();
       const { next, stream } = yield* Effect.gen(function* () {
+        yield* recheckTrial.pipe(Effect.onError(() => Effect.sync(() => (trialRefused = true))));
         const next = yield* borrow(initial.server).pipe(Effect.provideService(Scope.Scope, scope));
         const events = next.events.pipe(Effect.provideService(Scope.Scope, scope));
         return { next, stream: yield* whileAlive(next.processExit, events) };
@@ -4408,9 +4415,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       Effect.retry({
         times: RECONNECT_ATTEMPTS - 1,
         schedule: Schedule.spaced(RECONNECT_DELAY),
-        ...(connection.processExit === undefined
-          ? {}
-          : { while: (error: unknown) => !isPermanentRecoveryError(error) }),
+        while: (error: unknown) =>
+          !trialRefused &&
+          (connection.processExit === undefined || !isPermanentRecoveryError(error)),
       }),
     );
 
@@ -5363,11 +5370,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       turn: ActiveTurn,
     ) {
       const sessionID = Session.ID.make(sessionId);
-      const sending = () => {
-        if (state.active !== turn || turn.interrupted) return false;
-        turn.unsent = false;
-        return true;
-      };
+      const sending = recheckTrial.pipe(
+        Effect.map(() => {
+          if (state.active !== turn || turn.interrupted) return false;
+          turn.unsent = false;
+          return true;
+        }),
+      );
       const finishControl = lock.withPermit(
         Effect.suspend(() =>
           state.active === turn ? finishTurn(state, { status: "completed" }) : Effect.void,
@@ -5378,12 +5387,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       const id = turnPromptId(sessionId, turnInput.attemptId);
       const goalCommand = supportsNativeGoals() ? parseGoalCommand(turnInput.message) : null;
       if (goalCommand?.type === "show") {
-        if (!sending()) return;
+        if (!(yield* sending)) return;
         yield* readGoal(state);
         return yield* finishControl;
       }
       if (bare && text === "/compact") {
-        if (!sending()) return;
+        if (!(yield* sending)) return;
         return yield* client.session.compact({ sessionID, id }).pipe(Effect.asVoid);
       }
       const location = { directory: turnInput.runtimePolicy.cwd ?? host.paths.cwd };
@@ -5398,7 +5407,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           // session.command neither accepts nor returns our ID; record the preceding history boundary.
           const newest = yield* client.message.list({ sessionID, order: "desc", limit: 1 });
           const before = newest.data[0]?.id ?? null;
-          if (!sending()) return;
+          if (!(yield* sending)) return;
           turn.before = before;
           if (newest.cursor.previous !== undefined || before === null) {
             turn.providerTurn = {
@@ -5508,7 +5517,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       const skills = yield* skillsMentioned(location, text);
       const files = yield* promptFiles(turnInput.message.attachments);
       const messageText = turnInput.resume ? "" : yield* promptText(turnInput);
-      if (!sending()) return;
+      if (!(yield* sending)) return;
       return yield* client.session
         .prompt({
           sessionID,
@@ -5563,7 +5572,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           }
           const directory = threadInput.runtimePolicy.cwd ?? host.paths.cwd;
           const policy = threadInput.runtimePolicy;
-          const permissions = yield* rulesFor(
+          const recheckedRulesFor = (...args: Parameters<typeof rulesFor>) =>
+            Effect.tap(rulesFor(...args), () => recheckTrial);
+          const permissions = yield* recheckedRulesFor(
             { directory, agent: "build", grants: [] },
             policy,
             threadInput.threadId,
@@ -5633,6 +5644,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           if (threadInput.runtimePolicy !== undefined) {
             yield* readModelsOnce(threadInput.runtimePolicy.cwd);
           }
+          yield* recheckTrial;
           const native = yield* client.session.get({ sessionID: Session.ID.make(sessionId) });
           const providerThread: OrchestrationV2ProviderThread = {
             ...threadInput.providerThread,
@@ -5875,6 +5887,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
               detail: `OpenCode turn ${steerInput.providerTurnId} is not active`,
             });
           }
+          if (steerInput.modelSelection !== undefined) {
+            yield* checkSelection(steerInput.modelSelection, turn.input.runtimePolicy.cwd);
+          }
           if (initial.trial !== undefined) {
             yield* initial.trial.checkAdmission;
             yield* initial.trial.sandbox.checkInputs(
@@ -5924,14 +5939,17 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           const settled = yield* lock.withPermit(
             Effect.gen(function* () {
               if (turn.settledInbox.has(inboxID)) return true;
-              if (state.active !== turn || turn.interrupted) {
+              const release = Effect.gen(function* () {
                 releaseSubmission(false);
-                if (state.active === turn) {
-                  if (turn.interrupted && turn.heldEnd !== undefined) {
-                    turn.heldEnd = { status: "interrupted" };
-                  }
-                  yield* endIfSettled(state, turn);
+                if (state.active !== turn) return;
+                if (turn.interrupted && turn.heldEnd !== undefined) {
+                  turn.heldEnd = { status: "interrupted" };
                 }
+                yield* endIfSettled(state, turn);
+              });
+              yield* recheckTrial.pipe(Effect.onError(() => release));
+              if (state.active !== turn || turn.interrupted) {
+                yield* release;
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                   driver: OPENCODE_PROVIDER,
                   detail: `OpenCode turn ${steerInput.providerTurnId} is not active`,

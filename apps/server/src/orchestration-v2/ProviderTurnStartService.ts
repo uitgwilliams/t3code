@@ -1607,6 +1607,22 @@ export const layer: Layer.Layer<
         });
         return;
       }
+      if (
+        !trial &&
+        providerThread.driver === "opencode" &&
+        projection.runs.some(
+          (earlier) => earlier.ordinal < run.ordinal && hasTrialOption(earlier.modelSelection),
+        )
+      ) {
+        yield* settleStartFailure({
+          signal: "opencode-trial-follow-up-refused",
+          title: "OpenCode trial follow-up refused",
+          error: new Error(
+            "This thread ran an OpenCode trial, so OpenCode cannot continue it outside the trial. Start a new thread instead.",
+          ),
+        });
+        return;
+      }
       const resolvedRuntimePolicy = {
         ...resolvedPolicy.success,
         ...(openCodeTrialWorktree === undefined ? {} : { openCodeTrialWorktree }),
