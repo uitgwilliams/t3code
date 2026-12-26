@@ -47,14 +47,25 @@ describe("OpenCode2Client event subscription", () => {
   );
 });
 
-describe("OpenCode2Client step events", () => {
-  it.effect("passes on a step it cannot decode, with its session when readable", () =>
+describe("OpenCode2Client cost events", () => {
+  it.effect("passes on a cost event it cannot decode, with its session when usable", () =>
     Effect.gen(function* () {
       const frames = [
         { type: "session.step.started", data: { sessionID: "ses_x" } },
         { type: "session.step.ended", data: { sessionID: "ses_x", cost: "free" } },
         { type: "session.step.failed", data: {} },
+        { type: "session.step.ended", data: null },
+        ...[null, 7, "", "bad"].map((sessionID) => ({
+          type: "session.step.ended",
+          data: { sessionID },
+        })),
+        { type: "session.compaction.failed", data: { sessionID: "ses_x" } },
+        { type: "session.tool.called", data: { sessionID: "ses_x" } },
+        { type: "session.created", data: { sessionID: "ses_child", parentID: "ses_x" } },
+        { type: "session.created", data: { sessionID: "ses_child", parentID: 7 } },
         { type: "session.step.hologram", data: { sessionID: "ses_x" } },
+        { type: "session.execution.succeeded", data: { sessionID: "bad" } },
+        { type: "session.execution.started", data: { sessionID: null } },
       ];
       const transport = Layer.succeed(
         HttpClient.HttpClient,
@@ -77,9 +88,17 @@ describe("OpenCode2Client step events", () => {
         password: "test-password",
       });
       assert.deepStrictEqual(yield* (yield* events).pipe(Stream.runCollect), [
-        { type: "unreadable.step", sessionID: "ses_x" },
-        { type: "unreadable.step", sessionID: "ses_x" },
-        { type: "unreadable.step", sessionID: undefined },
+        { type: "unreadable.cost", sessionID: "ses_x", step: true },
+        { type: "unreadable.cost", sessionID: "ses_x", step: true },
+        ...Array.from({ length: 6 }, () => ({
+          type: "unreadable.cost" as const,
+          sessionID: undefined,
+          step: true,
+        })),
+        { type: "unreadable.cost", sessionID: "ses_x", step: false },
+        { type: "unreadable.cost", sessionID: "ses_x", step: false },
+        { type: "unreadable.cost", sessionID: "ses_x", step: false },
+        { type: "unreadable.cost", sessionID: undefined, step: false },
       ]);
     }),
   );

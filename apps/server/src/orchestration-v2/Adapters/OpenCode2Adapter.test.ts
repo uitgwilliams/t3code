@@ -3653,18 +3653,19 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
   );
 
   const usage = { input: 100, output: 20, reasoning: 0, cache: { read: 0, write: 0 } };
+  const noUsage = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
   const costed = (msg: string, cost = 0) => [stepStarted(msg), stepEnded(usage, "stop", msg, cost)];
   // A cost that is not a number fails the schema, so the client reports the frame as unreadable.
-  const unreadableStep = (sessionID?: string) =>
+  const unreadableStep = (sessionID?: unknown) =>
     ev("session.step.ended", { ...(sessionID === undefined ? {} : { sessionID }), cost: "free" });
-  const compacted = (cost?: number) => [
+  const compacted = (cost?: number, tokens = usage) => [
     ev("session.compaction.started", { sessionID: SESSION, reason: "auto", recent: "" }),
     ev("session.compaction.ended", {
       sessionID: SESSION,
       reason: "auto",
       text: "Summary",
       recent: "",
-      ...(cost === undefined ? {} : { cost }),
+      ...(cost === undefined ? {} : { cost, tokens }),
     }),
   ];
   const stepWithoutCost = (type: "session.step.ended" | "session.step.failed") =>
@@ -3702,6 +3703,65 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       total: 0.25,
     },
     {
+      name: "a zero-cost step has no tokens",
+      steps: [...costed("msg_a"), stepStarted("msg_b"), stepEnded(noUsage, "stop", "msg_b")],
+      complete: false,
+      total: 0,
+    },
+    {
+      name: "a zero-cost step has only cached tokens",
+      steps: [
+        stepStarted("msg_a"),
+        stepEnded({ ...noUsage, cache: { read: 9, write: 0 } }, "stop", "msg_a"),
+      ],
+      complete: true,
+      total: 0,
+    },
+    {
+      name: "one step lost its start and another its end",
+      steps: [stepEnded(usage, "stop", "msg_a", 0.5), stepStarted("msg_b")],
+      complete: false,
+      total: 0.5,
+    },
+    {
+      name: "a step ended twice",
+      steps: [...costed("msg_a", 0.5), stepEnded(usage, "stop", "msg_a", 0.5)],
+      complete: false,
+      total: 1,
+    },
+    {
+      name: "a step started twice",
+      steps: [stepStarted("msg_a"), ...costed("msg_a")],
+      complete: false,
+      total: 0,
+    },
+    {
+      name: "a session was created under it without a subagent call",
+      steps: [ev("session.created", childCreated(CHILD)), ...costed("msg_a")],
+      complete: false,
+      total: 0,
+    },
+    {
+      name: "an unrelated session was created",
+      steps: [
+        ev("session.created", childCreated(CHILD, { parentID: undefined })),
+        ev("session.created", childCreated(CHILD, { parentID: "ses_other" })),
+        ...costed("msg_a"),
+      ],
+      complete: true,
+      total: 0,
+    },
+    {
+      name: "another session and an unknown event type were unreadable",
+      steps: [
+        ...costed("msg_a"),
+        unreadableStep("ses_other"),
+        ev("session.step.hologram", { sessionID: SESSION }),
+      ],
+      complete: true,
+      total: 0,
+    },
+    {
       name: "a step never ended",
       steps: [...costed("msg_a"), stepStarted("msg_b")],
       complete: false,
@@ -3721,6 +3781,12 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       name: "a free compaction ran",
       steps: [...compacted(0), ...costed("msg_a")],
       complete: true,
+      total: 0,
+    },
+    {
+      name: "a zero-cost compaction has no tokens",
+      steps: [...compacted(0, noUsage), ...costed("msg_a")],
+      complete: false,
       total: 0,
     },
     {
@@ -3753,27 +3819,123 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     }),
   );
 
-  it.effect.each([{ sessionID: SESSION }, { sessionID: undefined }])(
-    "marks usage partial for an unreadable step (session $sessionID)",
-    ({ sessionID }) =>
+  it.effect.each([
+    { type: "session.compaction.started" },
+    { type: "session.compaction.ended" },
+    { type: "session.compaction.failed" },
+    { type: "session.tool.input.started" },
+    { type: "session.tool.called" },
+    { type: "session.created", parentID: SESSION },
+  ])("keeps tokens complete but not the cost for an unreadable $type", ({ type, ...data }) =>
+    Effect.gen(function* () {
+      const { harness, thread } = yield* openResumed([
+        ...promptSeq(),
+        ...costed("msg_a"),
+        ev(type, { sessionID: "parentID" in data ? CHILD : SESSION, ...data }),
+        execOk(),
+      ]);
+      yield* thread.turn("hi");
+      const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
+      assert.deepInclude(settled?.turnTokenUsage, {
+        usageStatus: "complete",
+        hasSubagents: false,
+        rawCostComplete: false,
+      });
+    }),
+  );
+
+  it.effect.each(
+    (["continuation", "prompt"] as const).flatMap((owner) => [
+      { owner, name: "nothing else", extra: [], complete: true, status: "complete" as const },
+      {
+        owner,
+        name: "an unreadable step with no session",
+        extra: [unreadableStep(null)],
+        complete: false,
+        status: "partial" as const,
+      },
+      {
+        owner,
+        name: "an unreadable step in another session",
+        extra: [unreadableStep("ses_other")],
+        complete: true,
+        status: "complete" as const,
+      },
+      {
+        owner,
+        name: "a session created under it",
+        extra: [ev("session.created", childCreated(CHILD))],
+        complete: false,
+        status: "complete" as const,
+      },
+    ]),
+  )(
+    "says whether a held run's cost is complete after $name ($owner)",
+    ({ owner, extra, complete, status }) =>
       Effect.gen(function* () {
+        const OTHER = "ses_other00000000000000000000";
+        const offered =
+          yield* Deferred.make<ProviderContinuationRequests.ProviderContinuationRequest>();
         const { harness, thread } = yield* openResumed([
-          ...promptSeq(),
+          ...reqData("session.get", { sessionID: OTHER }, sessionInfo({ id: OTHER })),
+          ...openRequests([], [], OTHER),
+          execStart(),
           ...costed("msg_a"),
-          stepStarted("msg_b"),
-          unreadableStep(sessionID),
-          ...costed("msg_c"),
-          execOk(),
-        ]);
-        yield* thread.turn("hi");
-        const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
-        assert.equal(settled?.status, "completed");
-        assert.deepInclude(settled?.turnTokenUsage, {
-          usageStatus: "partial",
-          rawCostComplete: false,
+          ...extra,
+          ...(owner === "continuation" ? [execOk()] : []),
+          // Another thread's event shows the run above is held before the turn starts.
+          modelSel(OTHER, "held"),
+          ...(owner === "prompt" ? [...promptSeq(), execOk()] : []),
+        ]).pipe(offerLayer((r) => Deferred.succeed(offered, r).pipe(Effect.asVoid)));
+        yield* harness.ensureThread({
+          threadId,
+          existingProviderThread: {
+            ...thread.currentProviderThread(),
+            id: ProviderThreadId.make("provider-thread:opencode2-adapter:other"),
+            nativeThreadRef: { driver: OPENCODE_PROVIDER, nativeId: OTHER, strength: "strong" },
+          },
         });
-        assert.isUndefined(settled?.turnTokenUsage?.models);
+        yield* harness.awaitEventOf(
+          "provider_thread.updated",
+          (e) => e.providerThread.nativeMetadata?.modelSelection?.model === "opencode/held",
+        );
+        const offer = yield* Deferred.await(offered);
+        if (owner === "prompt") yield* thread.turn("hi");
+        else yield* (yield* startContinuation(thread, offer)).awaitTerminal();
+        const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
+        assert.deepInclude(settled?.turnTokenUsage, {
+          usageStatus: status,
+          rawCostComplete: complete,
+        });
       }),
+  );
+
+  it.effect.each([
+    { sessionID: SESSION },
+    { sessionID: undefined },
+    { sessionID: null },
+    { sessionID: 7 },
+    { sessionID: "" },
+    { sessionID: "bad" },
+  ])("marks usage partial for an unreadable step (session $sessionID)", ({ sessionID }) =>
+    Effect.gen(function* () {
+      const { harness, thread } = yield* openResumed([
+        ...promptSeq(),
+        ...costed("msg_a"),
+        stepStarted("msg_b"),
+        unreadableStep(sessionID),
+        ...costed("msg_c"),
+        execOk(),
+      ]);
+      yield* thread.turn("hi");
+      const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
+      assert.equal(settled?.status, "completed");
+      assert.deepInclude(settled?.turnTokenUsage, {
+        usageStatus: "partial",
+        rawCostComplete: false,
+      });
+      assert.isUndefined(settled?.turnTokenUsage?.models);
+    }),
   );
 
   it.effect("leaves rawCostComplete absent on a stored record without it", () =>

@@ -182,7 +182,8 @@ interface ActiveTurn {
   };
   // Steps OpenCode started; a step that ends without tokens leaves the total partial.
   startedSteps: number;
-  endedSteps: number;
+  /** Assistant message IDs of started steps that have not ended. */
+  readonly openSteps: Set<string>;
   // A step frame this build could not decode, so the turn's totals may miss it.
   unreadableStep: boolean;
   // A model call's cost is unknown or not in rawCostUsd.
@@ -792,10 +793,9 @@ const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["s
     // A turn that did not complete may have lost steps, so its cost cannot be told.
     rawCostComplete:
       status === "completed" &&
-      turn.endedSteps > 0 &&
-      turn.endedSteps >= turn.startedSteps &&
+      turn.usage.rawCostUsd !== undefined &&
+      turn.openSteps.size === 0 &&
       !turn.costMissing &&
-      !turn.unreadableStep &&
       !turn.missedEvents &&
       !turn.usedSubagents &&
       turn.compaction === undefined,
@@ -827,6 +827,13 @@ const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["s
         ...cost,
       };
 };
+
+// OpenCode also reports 0 when the provider sent no usage, so 0 needs tokens to count as a cost.
+const costIsKnown = (cost = -1, tokens?: Tokens) =>
+  cost > 0 ||
+  (cost === 0 &&
+    tokens !== undefined &&
+    tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write > 0);
 
 const stepTokenUsage = (step: Tokens, maxTokens: number | undefined, updatedAt: DateTime.Utc) => ({
   usedTokens: step.input + step.cache.read + step.cache.write + step.output,
@@ -1915,7 +1922,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         rawCostUsd: undefined,
       },
       startedSteps: 0,
-      endedSteps: 0,
+      openSteps: new Set(),
       unreadableStep: false,
       costMissing: false,
       missedEvents: false,
@@ -3163,7 +3170,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     const sessionOfEvent = (event: OpenCode2Client.OpenCode2StreamEvent) =>
       event.type === "unreadable.execution.ended" ||
       event.type === "unreadable.execution.started" ||
-      event.type === "unreadable.step"
+      event.type === "unreadable.cost"
         ? event.sessionID
         : event.type === "form.created"
           ? event.data.form.sessionID
@@ -3367,30 +3374,30 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             startedAt: yield* DateTime.now,
           };
           return yield* emitCompaction(state, turn, "running");
-        // Compaction cost is not summed into rawCostUsd, so only a reported zero keeps it complete.
+        // Compaction cost is not summed into rawCostUsd, so only a known zero keeps it complete.
         case "session.compaction.ended":
-          if (event.data.cost !== 0) turn.costMissing = true;
+          if (event.data.cost !== 0 || !costIsKnown(0, event.data.tokens)) turn.costMissing = true;
           return yield* emitCompaction(state, turn, "completed", event.data.text);
         case "session.compaction.failed":
-          if (event.data.cost !== 0) turn.costMissing = true;
+          if (event.data.cost !== 0 || !costIsKnown(0, event.data.tokens)) turn.costMissing = true;
           return yield* emitCompaction(state, turn, "failed");
         case "session.step.started":
           turn.startedSteps += 1;
+          if (turn.openSteps.has(event.data.assistantMessageID)) turn.costMissing = true;
+          turn.openSteps.add(event.data.assistantMessageID);
           turn.models.add(`${event.data.model.providerID}/${event.data.model.id}`);
           return;
-        case "unreadable.step":
-          turn.unreadableStep = true;
+        case "unreadable.cost":
+          turn.costMissing = true;
+          turn.unreadableStep ||= event.step;
           return;
         case "session.step.ended":
         case "session.step.failed": {
-          turn.endedSteps += 1;
-          const cost = event.data.cost;
-          if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
+          const { cost, tokens } = event.data;
+          const wasOpen = turn.openSteps.delete(event.data.assistantMessageID);
+          if (!wasOpen || !costIsKnown(cost, tokens)) turn.costMissing = true;
+          if (cost !== undefined && cost >= 0)
             turn.usage.rawCostUsd = (turn.usage.rawCostUsd ?? 0) + cost;
-          } else {
-            turn.costMissing = true;
-          }
-          const tokens = event.data.tokens;
           if (tokens === undefined) return;
           turn.steps += 1;
           turn.lastStep = tokens;
@@ -3710,6 +3717,24 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         : undefined;
     };
 
+    // Held wakes replay events by session, so each gets the loss tied to its own sessions.
+    const loseCost = (step: boolean, sessionId?: string) => {
+      for (const state of threads.values()) {
+        if (sessionId !== undefined && state.sessionId !== sessionId) continue;
+        if (state.active !== undefined) {
+          state.active.costMissing = true;
+          state.active.unreadableStep ||= step;
+        }
+        for (const wake of state.wakes) {
+          // First, because the wake's own end may already be held and nothing after it counts.
+          wake.events.unshift({ type: "unreadable.cost", sessionID: state.sessionId, step });
+          if (sessionId !== undefined) continue;
+          for (const sessionID of wake.children)
+            wake.events.push({ type: "unreadable.cost", sessionID, step });
+        }
+      }
+    };
+
     // Undelivered steers start another execution owned by this turn; Stop starts nothing.
     const endExecution = Effect.fnUntraced(function* (
       state: ThreadState,
@@ -3839,6 +3864,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         }
       }
       if (event.type === "session.created" && event.data.parentID !== undefined) {
+        loseCost(false, event.data.parentID);
         const strayCaller = strays.get(event.data.parentID);
         if (strayCaller !== undefined) {
           strays.set(event.data.sessionID, strayCaller);
@@ -3880,12 +3906,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         ended.unsettled = false;
         return;
       }
-      // With no session to tie it to, any running turn may have lost this step.
-      if (event.type === "unreadable.step" && event.sessionID === undefined) {
-        for (const state of threads.values()) {
-          if (state.active !== undefined) state.active.unreadableStep = true;
-        }
-        return;
+      // With no session to tie it to, any running or held turn may have lost this cost.
+      if (event.type === "unreadable.cost" && event.sessionID === undefined) {
+        return loseCost(event.step);
       }
       if (event.type === "unreadable.execution.started") {
         const turn = threads.get(event.sessionID)?.active;
