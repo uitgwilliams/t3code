@@ -94,6 +94,7 @@ const reply = (operation: string, data: unknown): ProviderReplayEntry => ({
 });
 const req = (op: string, input?: unknown, res: unknown = null) => [out(op, input), reply(op, res)];
 const reqData = (op: string, input: unknown, data: unknown) => req(op, input, { data });
+let eventCount = 0;
 const ev = (
   type: string,
   data: Record<string, unknown>,
@@ -104,7 +105,7 @@ const ev = (
   frame: {
     type: "sdk.event",
     event: {
-      id: `evt_${type.replaceAll(".", "")}0000`,
+      id: `evt_${type.replaceAll(".", "")}${String(eventCount++).padStart(4, "0")}`,
       created: 1,
       type,
       ...(type.startsWith("rpc.") ? { location: { directory: WORK } } : {}),
@@ -234,11 +235,12 @@ const stepStarted = (
   msg = ASSISTANT,
   label?: string,
   model: Record<string, unknown> = defaultModel,
+  sid = SESSION,
 ) =>
   ev(
     "session.step.started",
     {
-      sessionID: SESSION,
+      sessionID: sid,
       assistantMessageID: msg,
       agent: "build",
       model,
@@ -246,9 +248,15 @@ const stepStarted = (
     },
     label,
   );
-const stepEnded = (tokens: Record<string, unknown>, finish = "stop", msg = ASSISTANT, cost = 0) =>
+const stepEnded = (
+  tokens: Record<string, unknown>,
+  finish = "stop",
+  msg = ASSISTANT,
+  cost = 0,
+  sid = SESSION,
+) =>
   ev("session.step.ended", {
-    sessionID: SESSION,
+    sessionID: sid,
     assistantMessageID: msg,
     finish,
     cost,
@@ -3654,7 +3662,11 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
 
   const usage = { input: 100, output: 20, reasoning: 0, cache: { read: 0, write: 0 } };
   const noUsage = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
-  const costed = (msg: string, cost = 0) => [stepStarted(msg), stepEnded(usage, "stop", msg, cost)];
+  const costed = (msg: string, cost = 0, sid = SESSION) => [
+    stepStarted(msg, undefined, defaultModel, sid),
+    stepEnded(usage, "stop", msg, cost, sid),
+  ];
+  const paidStep = costed("msg_a", 0.5);
   // A cost that is not a number fails the schema, so the client reports the frame as unreadable.
   const unreadableStep = (sessionID?: unknown) =>
     ev("session.step.ended", { ...(sessionID === undefined ? {} : { sessionID }), cost: "free" });
@@ -3722,6 +3734,20 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       steps: [stepEnded(usage, "stop", "msg_a", 0.5), stepStarted("msg_b")],
       complete: false,
       total: 0.5,
+    },
+    {
+      name: "the same step events arrived twice",
+      steps: [...paidStep, ...paidStep],
+      complete: true,
+      total: 0.5,
+      input: 100,
+    },
+    {
+      name: "a retry reused the assistant message ID",
+      steps: [...costed("msg_a", 0.5), ...costed("msg_a", 0.25)],
+      complete: true,
+      total: 0.75,
+      input: 200,
     },
     {
       name: "a step ended twice",
@@ -3807,15 +3833,93 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       complete: false,
       total: 0,
     },
-  ])("says whether rawCostUsd covers the turn when $name", ({ steps, complete, total }) =>
+  ])(
+    "says whether rawCostUsd covers the turn when $name",
+    ({ steps, complete, total, ...expected }) =>
+      Effect.gen(function* () {
+        const { harness, thread } = yield* openResumed([...promptSeq(), ...steps, execOk()]);
+        yield* thread.turn("hi");
+        const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
+        assert.deepInclude(settled?.turnTokenUsage, {
+          rawCostComplete: complete,
+          rawCostUsd: total,
+          ...("input" in expected ? { inputTokens: expected.input } : {}),
+        });
+      }),
+  );
+
+  const reuse = toolOf(SESSION, "call-again");
+  const reuseMetadata = { sessionID: CHILD, status: "running" };
+  it.effect.each([
+    {
+      name: "progress names the child",
+      event: ev("session.tool.progress", { ...reuse, metadata: reuseMetadata }),
+      subagents: true,
+    },
+    { name: "success names the child", event: returnedRunning("call-again"), subagents: true },
+    {
+      name: "failure names the child",
+      event: ev(
+        "session.tool.failed",
+        {
+          ...reuse,
+          error: { type: "unknown", message: "boom" },
+          metadata: reuseMetadata,
+          executed: true,
+        },
+        undefined,
+        2,
+      ),
+      subagents: true,
+    },
+    {
+      name: "progress names no session",
+      event: ev("session.tool.progress", { ...reuse, metadata: { shellID: "sh_a" } }),
+      subagents: false,
+    },
+    {
+      name: "progress names the turn's own session",
+      event: ev("session.tool.progress", { ...reuse, metadata: { sessionID: SESSION } }),
+      subagents: false,
+    },
+  ])("counts a reused subagent whose call start was lost when $name", ({ event, subagents }) =>
     Effect.gen(function* () {
-      const { harness, thread } = yield* openResumed([...promptSeq(), ...steps, execOk()]);
+      const { harness, thread } = yield* openResumed([
+        ...promptSeq(),
+        ...subagentStart(SESSION, "call-first", CHILD, "Sleep", false),
+        execStart(CHILD),
+        execOk(CHILD),
+        ev(
+          "session.tool.success",
+          {
+            ...toolOf(SESSION, "call-first"),
+            content: [{ type: "text", text: "Done." }],
+            metadata: { sessionID: CHILD, status: "completed" },
+            executed: true,
+          },
+          undefined,
+          2,
+        ),
+        execOk(),
+        ...promptSeq(),
+        ev("session.tool.called", { ...reuse, input: { prompt: "also" }, executed: false }),
+        event,
+        ...costed("msg_b", 0.5),
+        execOk(),
+      ]);
       yield* thread.turn("hi");
+      const items = () =>
+        new Set(harness.turnItems().flatMap((item) => (item.type === "subagent" ? [item.id] : [])));
+      const before = items();
+      assert.equal(before.size, 1);
+      yield* thread.turn("again");
       const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
       assert.deepInclude(settled?.turnTokenUsage, {
-        rawCostComplete: complete,
-        rawCostUsd: total,
+        hasSubagents: subagents,
+        rawCostComplete: !subagents,
+        rawCostUsd: 0.5,
       });
+      assert.deepEqual(items(), before);
     }),
   );
 
@@ -3841,6 +3945,175 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         hasSubagents: false,
         rawCostComplete: false,
       });
+    }),
+  );
+
+  // Opens the thread after `held` was handled with no T3 turn running.
+  const openHeld = Effect.fnUntraced(function* (
+    held: ReadonlyArray<ProviderReplayEntry>,
+    after: ReadonlyArray<ProviderReplayEntry> = [],
+  ) {
+    const OTHER = "ses_other00000000000000000000";
+    const offers =
+      yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
+    const { harness, thread } = yield* openResumed([
+      ...reqData("session.get", { sessionID: OTHER }, sessionInfo({ id: OTHER })),
+      ...openRequests([], [], OTHER),
+      ...held,
+      // Another thread's event shows the runs above are held before the turn starts.
+      modelSel(OTHER, "held"),
+      ...after,
+    ]).pipe(offerLayer((r) => Queue.offer(offers, r).pipe(Effect.asVoid)));
+    yield* harness.ensureThread({
+      threadId,
+      existingProviderThread: {
+        ...thread.currentProviderThread(),
+        id: ProviderThreadId.make("provider-thread:opencode2-adapter:other"),
+        nativeThreadRef: { driver: OPENCODE_PROVIDER, nativeId: OTHER, strength: "strong" },
+      },
+    });
+    yield* harness.awaitEventOf(
+      "provider_thread.updated",
+      (e) => e.providerThread.nativeMetadata?.modelSelection?.model === "opencode/held",
+    );
+    return { harness, thread, offers };
+  });
+
+  it.effect.each(
+    (["continuation", "prompt"] as const).flatMap((owner) => [
+      { owner, name: "nothing else", extra: [], complete: true, status: "complete" as const },
+      {
+        owner,
+        name: "an unreadable step with no session",
+        extra: [unreadableStep(null)],
+        complete: false,
+        status: "partial" as const,
+      },
+      {
+        owner,
+        name: "a session created under the child",
+        extra: [ev("session.created", childCreated("ses_grandchild", { parentID: CHILD }))],
+        complete: false,
+        status: "complete" as const,
+      },
+    ]),
+  )(
+    "says whether a held child's cost is complete after $name ($owner)",
+    ({ owner, extra, complete, status }) =>
+      Effect.gen(function* () {
+        const { harness, thread, offers } = yield* openHeld(
+          [
+            execStart(),
+            ...subagentStart(SESSION, "call-background", CHILD, "Sleep"),
+            execStart(CHILD),
+            ...costed("msg_child", 0.5, CHILD),
+            ...extra,
+            execOk(CHILD),
+            ...(owner === "continuation" ? [execOk()] : []),
+          ],
+          owner === "prompt" ? [...promptSeq(), execOk()] : [],
+        );
+        const offer = yield* Queue.take(offers);
+        if (owner === "prompt") yield* thread.turn("hi");
+        else yield* (yield* startContinuation(thread, offer)).awaitTerminal();
+        const child = harness
+          .providerTurns()
+          .findLast(
+            (t) => t.completedAt !== null && t.nativeTurnRef?.nativeId?.startsWith(CHILD) === true,
+          );
+        assert.deepInclude(child?.turnTokenUsage, {
+          usageStatus: status,
+          rawCostComplete: complete,
+          rawCostUsd: 0.5,
+        });
+      }),
+  );
+
+  it.effect("marks a child reused by a later held run when a step with no session was lost", () =>
+    Effect.gen(function* () {
+      const again = toolOf(SESSION, "call-again");
+      const returned = (call: string) =>
+        ev(
+          "session.tool.success",
+          {
+            ...toolOf(SESSION, call),
+            content: [{ type: "text", text: "Done." }],
+            metadata: { sessionID: CHILD, status: "completed" },
+            executed: true,
+          },
+          undefined,
+          2,
+        );
+      const { harness, thread, offers } = yield* openHeld(
+        [
+          execStart(),
+          ...subagentStart(SESSION, "call-first", CHILD, "Sleep", false),
+          execStart(CHILD),
+          ...costed("msg_first", 0.25, CHILD),
+          execOk(CHILD),
+          returned("call-first"),
+          execOk(),
+          execStart(),
+          ev("session.tool.input.started", { ...again, name: "subagent" }),
+          ev("session.tool.called", {
+            ...again,
+            name: "subagent",
+            input: { description: "Again", prompt: "also", sessionID: CHILD },
+            executed: false,
+          }),
+          ev("session.tool.progress", {
+            ...again,
+            metadata: { sessionID: CHILD, status: "running" },
+          }),
+          execStart(CHILD),
+          ...costed("msg_second", 0.5, CHILD),
+          unreadableStep(null),
+          execOk(CHILD),
+          returned("call-again"),
+          execOk(),
+        ],
+        req("session.update", { sessionID: CHILD, permissions: "<any>" }),
+      );
+      for (const suffix of ["first", "second"]) {
+        const run = yield* startContinuation(thread, yield* Queue.take(offers), suffix);
+        yield* harness.awaitEventOf(
+          "provider_turn.updated",
+          (e) =>
+            e.providerTurn.runAttemptId === run.input.attemptId &&
+            e.providerTurn.completedAt !== null,
+        );
+      }
+      const second = harness.providerTurns().find((t) => t.turnTokenUsage?.rawCostUsd === 0.5);
+      assert.deepInclude(second?.turnTokenUsage, {
+        usageStatus: "partial",
+        rawCostComplete: false,
+      });
+    }),
+  );
+
+  it.effect("ties a created session to the held run that created it", () =>
+    Effect.gen(function* () {
+      const { harness, thread, offers } = yield* openHeld([
+        execStart(),
+        ...costed("msg_a"),
+        execOk(),
+        execStart(),
+        ...costed("msg_b"),
+        ev("session.created", childCreated(CHILD)),
+        execOk(),
+      ]);
+      const complete = [];
+      for (const suffix of ["first", "second"]) {
+        const run = yield* startContinuation(thread, yield* Queue.take(offers), suffix);
+        const ended = yield* harness.awaitEventOf(
+          "provider_turn.updated",
+          (e) =>
+            e.providerTurn.runAttemptId === run.input.attemptId &&
+            e.providerTurn.completedAt !== null,
+        );
+        complete.push(ended.providerTurn.turnTokenUsage?.rawCostComplete);
+      }
+      assert.deepEqual(complete, [true, false]);
     }),
   );
 
@@ -3873,33 +4146,16 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     "says whether a held run's cost is complete after $name ($owner)",
     ({ owner, extra, complete, status }) =>
       Effect.gen(function* () {
-        const OTHER = "ses_other00000000000000000000";
-        const offered =
-          yield* Deferred.make<ProviderContinuationRequests.ProviderContinuationRequest>();
-        const { harness, thread } = yield* openResumed([
-          ...reqData("session.get", { sessionID: OTHER }, sessionInfo({ id: OTHER })),
-          ...openRequests([], [], OTHER),
-          execStart(),
-          ...costed("msg_a"),
-          ...extra,
-          ...(owner === "continuation" ? [execOk()] : []),
-          // Another thread's event shows the run above is held before the turn starts.
-          modelSel(OTHER, "held"),
-          ...(owner === "prompt" ? [...promptSeq(), execOk()] : []),
-        ]).pipe(offerLayer((r) => Deferred.succeed(offered, r).pipe(Effect.asVoid)));
-        yield* harness.ensureThread({
-          threadId,
-          existingProviderThread: {
-            ...thread.currentProviderThread(),
-            id: ProviderThreadId.make("provider-thread:opencode2-adapter:other"),
-            nativeThreadRef: { driver: OPENCODE_PROVIDER, nativeId: OTHER, strength: "strong" },
-          },
-        });
-        yield* harness.awaitEventOf(
-          "provider_thread.updated",
-          (e) => e.providerThread.nativeMetadata?.modelSelection?.model === "opencode/held",
+        const { harness, thread, offers } = yield* openHeld(
+          [
+            execStart(),
+            ...costed("msg_a"),
+            ...extra,
+            ...(owner === "continuation" ? [execOk()] : []),
+          ],
+          owner === "prompt" ? [...promptSeq(), execOk()] : [],
         );
-        const offer = yield* Deferred.await(offered);
+        const offer = yield* Queue.take(offers);
         if (owner === "prompt") yield* thread.turn("hi");
         else yield* (yield* startContinuation(thread, offer)).awaitTerminal();
         const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);

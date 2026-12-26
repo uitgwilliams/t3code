@@ -250,6 +250,8 @@ interface Wake {
   readonly reports: Array<BackgroundWorkReport>;
   readonly detail: string | null;
   dropped: boolean;
+  /** An unreadable event with no session arrived while this was held, so any turn it replays may have paid. */
+  lost: { step: boolean } | undefined;
   readonly after: string | undefined;
   readonly first: string | undefined;
   readonly children: Set<string>;
@@ -828,6 +830,12 @@ const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["s
       };
 };
 
+const markCostLost = (turn: ActiveTurn | undefined, lost: { step: boolean } | undefined) => {
+  if (turn === undefined || lost === undefined) return;
+  turn.costMissing = true;
+  turn.unreadableStep ||= lost.step;
+};
+
 // OpenCode also reports 0 when the provider sent no usage, so 0 needs tokens to count as a cost.
 const costIsKnown = (cost = -1, tokens?: Tokens) =>
   cost > 0 ||
@@ -1051,6 +1059,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     const strays = new Map<string, ThreadState>();
     const busy = new Set<string>();
     const commandStarts = new Map<string, Deferred.Deferred<void>>();
+    const stepEvents = new Set<string>();
     const pending = new Map<RuntimeRequestId, PendingRequest>();
     const lock = yield* Semaphore.make(1);
     const clearing = new Map<string, Deferred.Deferred<void>>();
@@ -2610,6 +2619,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       turn.before = subagent.queued;
       subagent.queued = undefined;
       child.active = turn;
+      markCostLost(turn, replaying?.lost);
       child.sessionScopedBackground = false;
       yield* emit({
         type: "node.updated",
@@ -2785,6 +2795,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       }
       // Read before the open compaction is closed: its cost never arrived.
       const usage = turnTokenUsage(turn, terminal.status);
+      turn.openSteps.clear();
       yield* emitCompaction(state, turn, terminal.status === "failed" ? "failed" : "interrupted");
       yield* emitRetry(
         state,
@@ -3228,6 +3239,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         yield* emitRetry(state, turn, "completed");
         turn.retry = undefined;
       }
+      // A child session in a tool's metadata shows a subagent even when the call's start was lost.
+      if (
+        event.type === "session.tool.progress" ||
+        event.type === "session.tool.success" ||
+        event.type === "session.tool.failed"
+      ) {
+        const childId = stringField(event.data.metadata, "sessionID");
+        if (childId !== undefined && childId !== state.sessionId) turn.usedSubagents = true;
+      }
       switch (event.type) {
         case "session.text.started":
         case "session.reasoning.started":
@@ -3251,6 +3271,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         case "session.tool.called": {
           const call = state.calls.get(event.data.id);
           if (call !== undefined) {
+            turn.usedSubagents = true;
             const { input } = event.data;
             call.prompt = stringField(input, "prompt") ?? call.prompt;
             call.title = stringField(input, "description") ?? call.title;
@@ -3388,9 +3409,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           turn.models.add(`${event.data.model.providerID}/${event.data.model.id}`);
           return;
         case "unreadable.cost":
-          turn.costMissing = true;
-          turn.unreadableStep ||= event.step;
-          return;
+          return markCostLost(turn, event);
         case "session.step.ended":
         case "session.step.failed": {
           const { cost, tokens } = event.data;
@@ -3481,6 +3500,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         reports: delivered.map((entry) => entry.report),
         detail: delivered.length === 0 ? null : delivered.map((entry) => entry.text).join("\n\n"),
         dropped: false,
+        lost: undefined,
         after: delivered.at(-1)?.inboxId,
         first: leading ?? delivered[0]?.inboxId,
         children: new Set(),
@@ -3717,21 +3737,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         : undefined;
     };
 
-    // Held wakes replay events by session, so each gets the loss tied to its own sessions.
-    const loseCost = (step: boolean, sessionId?: string) => {
+    // With no session to tie it to, any running or held turn may have lost this cost.
+    const loseCost = (step: boolean) => {
       for (const state of threads.values()) {
-        if (sessionId !== undefined && state.sessionId !== sessionId) continue;
-        if (state.active !== undefined) {
-          state.active.costMissing = true;
-          state.active.unreadableStep ||= step;
-        }
-        for (const wake of state.wakes) {
-          // First, because the wake's own end may already be held and nothing after it counts.
-          wake.events.unshift({ type: "unreadable.cost", sessionID: state.sessionId, step });
-          if (sessionId !== undefined) continue;
-          for (const sessionID of wake.children)
-            wake.events.push({ type: "unreadable.cost", sessionID, step });
-        }
+        markCostLost(state.active, { step });
+        for (const wake of state.wakes) wake.lost = { step: step || wake.lost?.step === true };
       }
     };
 
@@ -3784,6 +3794,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     });
 
     const handleEvent = Effect.fnUntraced(function* (event: OpenCode2Client.OpenCode2StreamEvent) {
+      if (
+        event.type === "session.step.started" ||
+        event.type === "session.step.ended" ||
+        event.type === "session.step.failed"
+      ) {
+        // A repeated event is not another model call. A retry can reuse the assistant ID, never the event ID.
+        if (stepEvents.has(event.id)) return;
+        stepEvents.add(event.id);
+        if (stepEvents.size > 1024) stepEvents.delete(stepEvents.values().next().value!);
+      }
       if (event.type === "model.updated") {
         const target = event.location?.directory;
         if (target === undefined) {
@@ -3864,7 +3884,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         }
       }
       if (event.type === "session.created" && event.data.parentID !== undefined) {
-        loseCost(false, event.data.parentID);
         const strayCaller = strays.get(event.data.parentID);
         if (strayCaller !== undefined) {
           strays.set(event.data.sessionID, strayCaller);
@@ -3874,7 +3893,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         if (owner !== undefined) {
           childOwners.set(event.data.sessionID, owner);
           announced.set(event.data.sessionID, event.data);
-          holderOf(event.data.parentID)?.wakes.at(-1)?.children.add(event.data.sessionID);
+          // The parent's turn at this point, running or held, caused spend its own steps do not show.
+          const lost = {
+            type: "unreadable.cost",
+            sessionID: event.data.parentID,
+            step: false,
+          } as const;
+          const held = holderOf(event.data.parentID)?.wakes.at(-1);
+          if (held === undefined) return yield* route(lost, event.data.parentID);
+          held.children.add(event.data.sessionID);
+          held.events.push(lost);
         }
         return;
       }
@@ -3906,7 +3934,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         ended.unsettled = false;
         return;
       }
-      // With no session to tie it to, any running or held turn may have lost this cost.
       if (event.type === "unreadable.cost" && event.sessionID === undefined) {
         return loseCost(event.step);
       }
@@ -5212,8 +5239,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       return turn;
     });
 
-    const replay = Effect.fnUntraced(function* (wake: Wake) {
+    const replay = Effect.fnUntraced(function* (state: ThreadState, wake: Wake) {
       wake.dropped = true;
+      markCostLost(state.active, wake.lost);
       replaying = wake;
       yield* Effect.forEach(wake.events, (event) => route(event, sessionOfEvent(event), true), {
         discard: true,
@@ -5265,7 +5293,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       const wake = state.wakes.at(-1);
       if (wake?.running !== true) return;
       state.wakes.pop();
-      yield* replay(wake);
+      yield* replay(state, wake);
       for (const session of sessionsOf(state).toReversed()) yield* syncRoster(session);
       yield* syncRosterAncestors(state);
     });
@@ -5292,7 +5320,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             turn.providerTurn = { ...turn.providerTurn, nativeTurnRef: ref(wake.first, "weak") };
           }
           if (wake.running) state.unsettled = false;
-          yield* replay(wake);
+          yield* replay(state, wake);
           for (const session of sessionsOf(state).toReversed()) yield* syncRoster(session);
           yield* syncRosterAncestors(state);
         }),
