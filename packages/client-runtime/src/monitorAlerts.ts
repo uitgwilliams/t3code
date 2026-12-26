@@ -3,7 +3,10 @@ import type { HostPressureKind } from "@t3tools/contracts/resourceTelemetry";
 import type { MonitorAlertSettings } from "@t3tools/contracts/settings";
 
 export type MonitorAlertItem = MonitorAlertsState["active"][number];
-export type MonitorAlertCantTellItem = MonitorAlertsState["cantTell"][number];
+export type MonitorAlertCantTellItem = MonitorAlertsState["cantTell"][number] & {
+  readonly value?: number | null;
+  readonly announcedAtMs?: number;
+};
 export type MonitorAlertTone = "warn" | "off";
 
 export interface MonitorAlertNumericLimit {
@@ -78,10 +81,30 @@ export function partitionMonitorAlerts(
   if (state == null) return { active: [], snoozed: [], cantTell: [], count: 0, badgeTone: null };
   const active: Array<MonitorAlertItem> = [];
   const snoozed: Array<MonitorAlertItem> = [];
-  const activeIds = new Set<string>();
+  const cantTell: Array<MonitorAlertCantTellItem> = [];
+  const seenIds = new Set<string>();
   for (const alert of state.active) {
-    activeIds.add(alert.id);
-    (isMonitorAlertSnoozed(alert, nowMs) ? snoozed : active).push(alert);
+    seenIds.add(alert.id);
+    if (isMonitorAlertSnoozed(alert, nowMs)) {
+      snoozed.push(alert);
+    } else if (alert.cantTell) {
+      cantTell.push({
+        id: alert.id,
+        rule: alert.rule,
+        machineId: alert.machineId,
+        target: alert.target,
+        value: alert.value,
+        announcedAtMs: alert.announcedAtMs,
+      });
+    } else {
+      active.push(alert);
+    }
+  }
+  for (const item of state.cantTell) {
+    if (!seenIds.has(item.id)) {
+      seenIds.add(item.id);
+      cantTell.push(item);
+    }
   }
   active.sort(
     (a, b) =>
@@ -90,9 +113,7 @@ export function partitionMonitorAlerts(
       byId(a, b),
   );
   snoozed.sort((a, b) => (a.snoozedUntilMs ?? 0) - (b.snoozedUntilMs ?? 0) || byId(a, b));
-  const cantTell = state.cantTell
-    .filter((item) => !activeIds.has(item.id))
-    .sort((a, b) => RULE_ORDER.indexOf(a.rule) - RULE_ORDER.indexOf(b.rule) || byId(a, b));
+  cantTell.sort((a, b) => RULE_ORDER.indexOf(a.rule) - RULE_ORDER.indexOf(b.rule) || byId(a, b));
   const badgeTone =
     active.length === 0
       ? null

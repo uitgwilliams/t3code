@@ -1,6 +1,6 @@
 import { partitionMonitorAlerts } from "@t3tools/client-runtime/state/server";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { MonitorAlertsState } from "@t3tools/contracts/monitors";
+import type { MonitorAlertsState, MonitorsFeedState } from "@t3tools/contracts/monitors";
 import { DEFAULT_SERVER_SETTINGS, type ServerSettingsPatch } from "@t3tools/contracts/settings";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { useGT, useMessages } from "gt-react";
@@ -18,6 +18,7 @@ import {
   reportMonitorAlertActionFailure,
   type MonitorAlertsView,
 } from "./MonitorAlertsPopover";
+import { MonitorReadings } from "./MonitorsWorkspace";
 
 const NOW = Date.UTC(2026, 11, 26, 15, 30, 0);
 const ENV_ID = EnvironmentId.make("primary");
@@ -245,6 +246,286 @@ describe("MonitorAlertsPopoverView", () => {
     await expect.element(screen.getByText("Low disk (7% free)")).toBeVisible();
     await screen.getByRole("button", { name: "1 more" }).click();
     expect(opened).toEqual(["popover"]);
+  });
+
+  it("keeps an active cantTell alert quiet without counting, colouring the bell, or showing in the banner", async () => {
+    const unavailableState: MonitorAlertsState = {
+      active: [
+        {
+          id: "diskSpace:local:/",
+          rule: "diskSpace",
+          machineId: "local",
+          target: "/",
+          value: 7,
+          announcedAtMs: NOW - 10 * 60_000,
+          cantTell: true,
+          snoozedUntilMs: null,
+        },
+        {
+          id: "temperature:local:",
+          rule: "temperature",
+          machineId: "local",
+          target: null,
+          value: 93,
+          announcedAtMs: NOW - 5 * 60_000,
+          cantTell: true,
+          snoozedUntilMs: NOW + 60 * 60_000,
+        },
+      ],
+      cantTell: [
+        { id: "diskSpace:local:/", rule: "diskSpace", machineId: "local", target: "/" },
+        { id: "temperature:local:", rule: "temperature", machineId: "local", target: null },
+      ],
+    };
+
+    const renderBoth = (state: MonitorAlertsState) => {
+      const alerts = makeView(state);
+      return (
+        <>
+          <MonitorAlertsPopoverView
+            alerts={alerts}
+            machines={MACHINES}
+            open={true}
+            onOpenChange={() => {}}
+            onViewTab={() => {}}
+            canSnooze={true}
+            busyId={null}
+            nowMs={NOW}
+            onSnooze={() => {}}
+            onUnsnooze={() => {}}
+          />
+          <MonitorOverviewAlertBanner
+            alerts={alerts}
+            machines={MACHINES}
+            onViewTab={() => {}}
+            onOpenAlerts={() => {}}
+            nowMs={NOW}
+          />
+        </>
+      );
+    };
+
+    await using screen = await render(renderBoth(unavailableState));
+    await expect.element(screen.getByRole("button", { name: "Alerts, none" })).toBeVisible();
+    await expect.element(screen.getByRole("status")).not.toBeInTheDocument();
+    await expect.element(page.getByText("No active alerts")).toBeVisible();
+    await expect
+      .element(page.getByText("Everything watched is within its limits."))
+      .not.toBeInTheDocument();
+    await expect.element(page.getByText("Can't check right now")).toBeVisible();
+    await expect.element(page.getByText("Disk space · Server · /")).toBeVisible();
+    await expect.element(page.getByText(/Last known: 7% free · Since /)).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Snooze 1 h" })).not.toBeInTheDocument();
+    // Snoozed cantTell stays under Snoozed and does not duplicate under Can't check right now.
+    await expect.element(page.getByText("High temperature (93 °C)")).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Undo" })).toBeVisible();
+    await expect.element(page.getByText("Temperature · Server")).not.toBeInTheDocument();
+
+    // Near-miss: when the disk reading becomes fresh again, it counts and shows in the banner.
+    const freshState: MonitorAlertsState = {
+      active: [{ ...unavailableState.active[0]!, cantTell: false }, unavailableState.active[1]!],
+      cantTell: [unavailableState.cantTell[1]!],
+    };
+    await screen.rerender(renderBoth(freshState));
+    await expect.element(screen.getByRole("button", { name: "Alerts, 1 active" })).toBeVisible();
+    await expect.element(screen.getByRole("status")).toBeVisible();
+    await expect.element(page.getByText("Disk space · Server · /")).not.toBeInTheDocument();
+  });
+
+  it("moves keyboard focus to the opened tab when Overview's View activates", async () => {
+    const feed = AsyncResult.success<MonitorsFeedState>({
+      type: "snapshot",
+      machines: [
+        {
+          id: "local",
+          label: "Server",
+          status: "live",
+          reason: null,
+          ageMs: 0,
+          latest: null,
+          history: { recent: [], minute: [] },
+        },
+      ],
+      ci: null,
+    });
+
+    function Harness({ alerts }: { alerts: MonitorAlertsView }) {
+      const [tab, setTab] = useState("overview");
+      return (
+        <MonitorReadings
+          environmentId={ENV_ID}
+          connected={true}
+          tab={tab}
+          onTab={setTab}
+          feed={feed}
+          alerts={alerts}
+          onOpenAlerts={() => {}}
+          onBackFromSettings={() => {}}
+        />
+      );
+    }
+
+    const jobAlert = makeView({
+      active: [
+        {
+          id: "jobWaiting::",
+          rule: "jobWaiting",
+          machineId: null,
+          target: null,
+          value: 18,
+          announcedAtMs: NOW - 60_000,
+          cantTell: false,
+          snoozedUntilMs: null,
+        },
+      ],
+      cantTell: [],
+    });
+
+    await using screen = await render(<Harness alerts={jobAlert} />);
+    const ciView = screen.getByRole("button", { name: "View" });
+    (ciView.element() as HTMLButtonElement).focus();
+    await userEvent.keyboard("{Enter}");
+    const ciTab = screen.getByRole("button", { name: "CI" });
+    await expect.element(ciTab).toHaveFocus();
+    await expect.element(ciTab).toHaveAttribute("aria-pressed", "true");
+
+    // Machine alert focuses its host tab.
+    const diskAlert = makeView({
+      active: [
+        {
+          id: "diskSpace:local:/",
+          rule: "diskSpace",
+          machineId: "local",
+          target: "/",
+          value: 7,
+          announcedAtMs: NOW - 60_000,
+          cantTell: false,
+          snoozedUntilMs: null,
+        },
+      ],
+      cantTell: [],
+    });
+    await screen.rerender(<Harness key="machine" alerts={diskAlert} />);
+    const machineView = screen.getByRole("button", { name: "View" });
+    (machineView.element() as HTMLButtonElement).focus();
+    await userEvent.keyboard("{Enter}");
+    const serverTab = screen.getByRole("button", { name: "Server" });
+    await expect.element(serverTab).toHaveFocus();
+    await expect.element(serverTab).toHaveAttribute("aria-pressed", "true");
+
+    // Near-miss: an alert whose machine is absent stays on Overview without dropping focus.
+    const missingMachineAlert = makeView({
+      active: [
+        {
+          id: "diskSpace:missing:/",
+          rule: "diskSpace",
+          machineId: "missing",
+          target: "/",
+          value: 7,
+          announcedAtMs: NOW - 60_000,
+          cantTell: false,
+          snoozedUntilMs: null,
+        },
+      ],
+      cantTell: [],
+    });
+    await screen.rerender(<Harness key="missing" alerts={missingMachineAlert} />);
+    const stayView = screen.getByRole("button", { name: "View" });
+    (stayView.element() as HTMLButtonElement).focus();
+    await userEvent.keyboard("{Enter}");
+    await expect.element(stayView).toHaveFocus();
+  });
+
+  it("wraps long mount names instead of clipping in the banner and every popover row", async () => {
+    const activeMount = "/mnt/very_long_single_component_backup_storage_volume_partition_alpha";
+    const snoozedMount = "/mnt/very_long_single_component_backup_storage_volume_partition_beta";
+    const cantTellMount = "/mnt/very_long_single_component_backup_storage_volume_partition_gamma";
+    const alerts = makeView({
+      active: [
+        {
+          id: `diskSpace:local:${activeMount}`,
+          rule: "diskSpace",
+          machineId: "local",
+          target: activeMount,
+          value: 7,
+          announcedAtMs: NOW - 10 * 60_000,
+          cantTell: false,
+          snoozedUntilMs: null,
+        },
+        {
+          id: `diskSpace:local:${snoozedMount}`,
+          rule: "diskSpace",
+          machineId: "local",
+          target: snoozedMount,
+          value: 8,
+          announcedAtMs: NOW - 5 * 60_000,
+          cantTell: false,
+          snoozedUntilMs: NOW + 60 * 60_000,
+        },
+        {
+          id: `diskSpace:local:${cantTellMount}`,
+          rule: "diskSpace",
+          machineId: "local",
+          target: cantTellMount,
+          value: 9,
+          announcedAtMs: NOW - 15 * 60_000,
+          cantTell: true,
+          snoozedUntilMs: null,
+        },
+      ],
+      cantTell: [
+        {
+          id: `diskSpace:local:${cantTellMount}`,
+          rule: "diskSpace",
+          machineId: "local",
+          target: cantTellMount,
+        },
+        { id: "diskSpace:local:/", rule: "diskSpace", machineId: "local", target: "/" },
+      ],
+    });
+
+    await using _screen = await render(
+      <div className="w-60">
+        <MonitorOverviewAlertBanner
+          alerts={alerts}
+          machines={MACHINES}
+          onViewTab={() => {}}
+          onOpenAlerts={() => {}}
+          nowMs={NOW}
+        />
+        <MonitorAlertsPopoverView
+          alerts={alerts}
+          machines={MACHINES}
+          open={true}
+          onOpenChange={() => {}}
+          onViewTab={() => {}}
+          canSnooze={true}
+          busyId={null}
+          nowMs={NOW}
+          onSnooze={() => {}}
+          onUnsnooze={() => {}}
+        />
+      </div>,
+    );
+
+    const expectWraps = (element: HTMLElement) => {
+      const style = getComputedStyle(element);
+      expect(style.whiteSpace).not.toBe("nowrap");
+      expect(style.overflowWrap).toBe("anywhere");
+      expect(element.scrollWidth).toBeLessThanOrEqual(element.clientWidth + 1);
+    };
+
+    // Banner + popover active row both show activeMount; verify both wrap without clipping.
+    const activeMatches = page.getByText(new RegExp(activeMount)).elements() as Array<HTMLElement>;
+    expect(activeMatches).toHaveLength(2);
+    for (const el of activeMatches) expectWraps(el);
+
+    expectWraps(page.getByText(new RegExp(snoozedMount)).element() as HTMLElement);
+    expectWraps(page.getByText(new RegExp(cantTellMount)).element() as HTMLElement);
+
+    // Near-miss: short mount stays readable without horizontal overflow.
+    const shortRow = page.getByText("Disk space · Server · /").element() as HTMLElement;
+    expect(shortRow.scrollWidth).toBeLessThanOrEqual(shortRow.clientWidth + 1);
   });
 });
 

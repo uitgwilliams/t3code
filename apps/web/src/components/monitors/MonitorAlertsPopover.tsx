@@ -116,22 +116,25 @@ export function reportMonitorAlertActionFailure(
   });
 }
 
+function formatAlertValue(gt: GT, rule: MonitorAlertRule, value: number | null) {
+  if (value === null) return null;
+  return rule === "jobWaiting" || rule === "machineUnreachable"
+    ? gt`${{ minutes: Math.round(value) }} min`
+    : rule === "diskSpace"
+      ? gt`${{ percent: formatFixed(value, 0) }}% free`
+      : rule === "temperature"
+        ? gt`${{ celsius: formatFixed(value, 0) }} °C`
+        : gt`${{ percent: formatFixed(value, 0) }}%`;
+}
+
 function alertHeadline(
   gt: GT,
   m: Messages,
   { rule, value }: Pick<MonitorAlertItem, "rule" | "value">,
 ) {
   const name = m(RULE_NAME[rule][0]);
-  if (value === null) return name;
-  const formatted =
-    rule === "jobWaiting" || rule === "machineUnreachable"
-      ? gt`${{ minutes: Math.round(value) }} min`
-      : rule === "diskSpace"
-        ? gt`${{ percent: formatFixed(value, 0) }}% free`
-        : rule === "temperature"
-          ? gt`${{ celsius: formatFixed(value, 0) }} °C`
-          : gt`${{ percent: formatFixed(value, 0) }}%`;
-  return `${name} (${formatted})`;
+  const formatted = formatAlertValue(gt, rule, value);
+  return formatted === null ? name : `${name} (${formatted})`;
 }
 
 function alertWhere(
@@ -192,7 +195,7 @@ export function MonitorOverviewAlertBanner(p: {
       </span>
       <div className="min-w-0 flex-1">
         <p className="font-medium text-foreground">{alertHeadline(gt, m, top)}</p>
-        <p className="text-muted-foreground">{gt`${{ where }} · Since ${{ since }}`}</p>
+        <p className="wrap-anywhere text-muted-foreground">{gt`${{ where }} · Since ${{ since }}`}</p>
       </div>
       <Button size="xs" variant="ghost" onClick={onAction}>
         {more > 0 ? (
@@ -264,12 +267,7 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
                     </span>
                     <div className="min-w-0 flex-1 space-y-1">
                       <p className="font-medium text-foreground">{alertHeadline(gt, m, item)}</p>
-                      <p className="text-muted-foreground">{gt`${{ where }} · Since ${{ since }}`}</p>
-                      {item.cantTell && (
-                        <p className="text-muted-foreground">
-                          {gt`Last known reading; latest check is unavailable.`}
-                        </p>
-                      )}
+                      <p className="wrap-anywhere text-muted-foreground">{gt`${{ where }} · Since ${{ since }}`}</p>
                       <div className="flex flex-wrap gap-1 pt-0.5">
                         <Button
                           size="xs"
@@ -315,7 +313,9 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
                     >
                       <div className="min-w-0 flex-1">
                         <p className="truncate font-medium">{alertHeadline(gt, m, item)}</p>
-                        <p>{until ? gt`${{ where }} · Until ${{ until }}` : where}</p>
+                        <p className="wrap-anywhere">
+                          {until ? gt`${{ where }} · Until ${{ until }}` : where}
+                        </p>
                       </div>
                       {p.canSnooze && (
                         <Button
@@ -337,14 +337,35 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
             <section className="border-t border-border/60 pt-2 text-muted-foreground">
               <h3 className="mb-1 font-medium">{gt`Can't check right now`}</h3>
               <ul className="space-y-1">
-                {p.alerts.cantTell.map((item) => (
-                  <li key={item.id} className="flex items-baseline gap-1.5">
-                    <span aria-hidden>○</span>
-                    <span className="min-w-0 flex-1 truncate">
-                      {gt`${{ rule: m(RULE_NAME[item.rule][1]) }} · ${{ where: alertWhere(gt, item, labels) }}`}
-                    </span>
-                  </li>
-                ))}
+                {p.alerts.cantTell.map((item) => {
+                  const lastValue =
+                    item.announcedAtMs !== undefined
+                      ? formatAlertValue(gt, item.rule, item.value ?? null)
+                      : null;
+                  const since =
+                    item.announcedAtMs !== undefined
+                      ? formatTime(item.announcedAtMs, fmt, p.nowMs, m)
+                      : null;
+                  return (
+                    <li key={item.id} className="flex items-baseline gap-1.5">
+                      <span aria-hidden className="shrink-0">
+                        ○
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="wrap-anywhere">
+                          {gt`${{ rule: m(RULE_NAME[item.rule][1]) }} · ${{ where: alertWhere(gt, item, labels) }}`}
+                        </p>
+                        {since !== null && (
+                          <p className="wrap-anywhere">
+                            {lastValue !== null
+                              ? gt`Last known: ${{ value: lastValue }} · Since ${{ since }}`
+                              : gt`Last known · Since ${{ since }}`}
+                          </p>
+                        )}
+                      </div>
+                    </li>
+                  );
+                })}
               </ul>
             </section>
           )}

@@ -131,6 +131,92 @@ describe("partitionMonitorAlerts", () => {
     expect(cantTellOnly.cantTell).toHaveLength(1);
   });
 
+  it("moves unsnoozed active cantTell alerts into cantTell once with last known details while keeping snoozed under snoozed and host pressure shown", () => {
+    const state: MonitorAlertsState = {
+      active: [
+        alert({
+          id: "diskSpace:local:/",
+          rule: "diskSpace",
+          target: "/",
+          value: 7,
+          announcedAtMs: NOW - 120_000,
+          cantTell: true,
+        }),
+        alert({
+          id: "temperature:local:",
+          rule: "temperature",
+          value: 94,
+          announcedAtMs: NOW - 60_000,
+          cantTell: true,
+          snoozedUntilMs: NOW + 3_600_000,
+        }),
+        alert({
+          id: "memoryPressure:local:",
+          rule: "memoryPressure",
+          value: 25,
+          announcedAtMs: NOW - 90_000,
+          cantTell: true,
+        }),
+      ],
+      cantTell: [
+        { id: "diskSpace:local:/", rule: "diskSpace", machineId: "local", target: "/" },
+        { id: "temperature:local:", rule: "temperature", machineId: "local", target: null },
+        { id: "memoryPressure:local:", rule: "memoryPressure", machineId: "local", target: null },
+      ],
+    };
+
+    const result = partitionMonitorAlerts(state, NOW);
+    expect(result.count).toBe(0);
+    expect(result.badgeTone).toBeNull();
+    expect(result.active).toEqual([]);
+    expect(result.snoozed.map((item) => item.id)).toEqual(["temperature:local:"]);
+    expect(result.cantTell).toEqual([
+      {
+        id: "diskSpace:local:/",
+        rule: "diskSpace",
+        machineId: "local",
+        target: "/",
+        value: 7,
+        announcedAtMs: NOW - 120_000,
+      },
+      {
+        id: "memoryPressure:local:",
+        rule: "memoryPressure",
+        machineId: "local",
+        target: null,
+        value: 25,
+        announcedAtMs: NOW - 90_000,
+      },
+    ]);
+    expect(
+      filterHostPressureKindsForMonitorAlerts(["memory", "disk", "io", "cpu"], state, "local"),
+    ).toEqual(["memory", "disk", "io", "cpu"]);
+
+    // Near-miss: once the snooze expires while cantTell is still true, it moves to cantTell, not active.
+    const expiredSnooze = partitionMonitorAlerts(state, NOW + 3_600_000);
+    expect(expiredSnooze.count).toBe(0);
+    expect(expiredSnooze.badgeTone).toBeNull();
+    expect(expiredSnooze.snoozed).toEqual([]);
+    expect(expiredSnooze.cantTell.map((item) => item.id)).toEqual([
+      "diskSpace:local:/",
+      "temperature:local:",
+      "memoryPressure:local:",
+    ]);
+
+    // Near-miss: a fresh active alert alongside cantTell still counts and colours the badge.
+    const mixed = partitionMonitorAlerts(
+      {
+        ...state,
+        active: [{ ...state.active[0]!, cantTell: false }, state.active[1]!, state.active[2]!],
+      },
+      NOW,
+    );
+    expect(mixed.count).toBe(1);
+    expect(mixed.badgeTone).toBe("warn");
+    expect(mixed.active.map((item) => item.id)).toEqual(["diskSpace:local:/"]);
+    expect(mixed.cantTell.map((item) => item.id)).toEqual(["memoryPressure:local:"]);
+  });
+
   it("checks snooze expiry strictly against nowMs", () => {
     expect(isMonitorAlertSnoozed({ snoozedUntilMs: null }, NOW)).toBe(false);
     expect(isMonitorAlertSnoozed({ snoozedUntilMs: NOW }, NOW)).toBe(false);
