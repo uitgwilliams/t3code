@@ -255,7 +255,12 @@ describe("one-time CI reads", () => {
   it.effect("judges the age of an open view's snapshot at the time of the call", () => {
     const { layer } = scriptedReads(
       Promise.resolve(
-        payloadRead({ active_repos: ["example/app"], repo_checked_at: { "example/app": 990 } }),
+        payloadRead({
+          active_repos: ["example/app"],
+          repo_checked_at: { "example/app": 990 },
+          recent: ["bad"],
+          jobs: [{ id: 1, repo: "example/app", status: "in_progress" }, "bad-job"],
+        }),
       ),
       hangingRead(),
     );
@@ -264,18 +269,77 @@ describe("one-time CI reads", () => {
       yield* TestClock.setTime(1_145_000);
       const source = yield* CiSnapshot.CiSnapshotSource;
       const viewer = yield* openViewer(source);
-      expect(yield* Queue.take(viewer.events)).not.toHaveProperty("repoChecks");
+      const shown = yield* Queue.take(viewer.events);
+      expect(shown).not.toHaveProperty("repoChecks");
+      expect(shown).not.toHaveProperty("droppedJobRows");
       const fresh = yield* source.current();
-      expect(fresh).toMatchObject({ state: "ok" });
+      expect(fresh).toMatchObject({ state: "ok", droppedJobRows: 1 });
       expect(fresh.repoChecks).toEqual({
         atMs: new Map([["example/app", 990_000]]),
         complete: true,
       });
       yield* TestClock.adjust("36 seconds");
-      expect(yield* source.current()).toMatchObject({ state: "stale", staleCause: "age" });
+      expect(yield* source.current()).toMatchObject({
+        state: "stale",
+        staleCause: "age",
+        droppedJobRows: 1,
+      });
       expect(yield* Queue.size(viewer.events)).toBe(0);
     }).pipe(Effect.provide(layer));
   });
+
+  it.effect("carries droppedJobRows on direct, failed, and unconfigured reads", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1_000_000);
+      const { layer } = scriptedReads(
+        Promise.resolve(payloadRead({ recent: ["bad"], jobs: ["bad-job"] })),
+        Promise.resolve({ kind: "ok", bytes: Buffer.from("{corrupt", "utf8") }),
+        Promise.resolve({ kind: "read_error" }),
+      );
+      yield* Effect.gen(function* () {
+        const source = yield* CiSnapshot.CiSnapshotSource;
+        expect(yield* source.current()).toMatchObject({ state: "ok", droppedJobRows: 1 });
+        expect(yield* source.current()).toMatchObject({
+          state: "parse_error",
+          repoChecks: null,
+          droppedJobRows: null,
+        });
+        expect(yield* source.current()).toMatchObject({
+          state: "read_error",
+          repoChecks: null,
+          droppedJobRows: null,
+        });
+      }).pipe(Effect.provide(layer));
+
+      const unconfigured = yield* Effect.gen(function* () {
+        const source = yield* CiSnapshot.CiSnapshotSource;
+        return yield* source.current();
+      }).pipe(Effect.provide(envLayer()));
+      expect(unconfigured).toMatchObject({
+        state: "unconfigured",
+        repoChecks: null,
+        droppedJobRows: null,
+      });
+
+      const failedView = scriptedReads(
+        Promise.resolve(payloadRead({ jobs: [] })),
+        Promise.resolve({ kind: "ok", bytes: Buffer.from("{corrupt", "utf8") }),
+      );
+      yield* Effect.gen(function* () {
+        const source = yield* CiSnapshot.CiSnapshotSource;
+        const viewer = yield* openViewer(source);
+        expect((yield* Queue.take(viewer.events)).state).toBe("ok");
+        expect(yield* source.current()).toMatchObject({ state: "ok", droppedJobRows: 0 });
+        yield* TestClock.adjust("30 seconds");
+        expect((yield* Queue.take(viewer.events)).state).toBe("parse_error");
+        expect(yield* source.current()).toMatchObject({
+          state: "parse_error",
+          repoChecks: null,
+          droppedJobRows: null,
+        });
+      }).pipe(Effect.provide(failedView.layer));
+    }),
+  );
 });
 
 describe("CiSnapshotSource", () => {

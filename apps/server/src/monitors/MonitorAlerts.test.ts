@@ -85,6 +85,7 @@ const unconfigured: CiSnapshotSource.CiCurrentState = {
   snapshot: null,
   lastGoodAtMs: null,
   repoChecks: null,
+  droppedJobRows: null,
 };
 
 const fixture = () => {
@@ -227,7 +228,7 @@ describe("monitor alerts", () => {
   });
 
   it.effect("checks once a minute, and does nothing at all with every rule off", () => {
-    const { environment, start, reads } = fixture();
+    const { environment, start, reads, machine } = fixture();
     return Effect.gen(function* () {
       const settings = yield* ServerSettings.ServerSettingsService;
       const alerts = yield* start;
@@ -241,8 +242,14 @@ describe("monitor alerts", () => {
       yield* TestClock.adjust("10 minutes");
       expect(reads).toEqual({ machine: 12, ci: 11 });
 
+      machine.latest = { ...sample, sampledAtMs: 20 * 60_000 };
       yield* settings.updateSettings({ monitorAlerts: DEFAULT_SERVER_SETTINGS.monitorAlerts });
-      yield* client.until(isAnnounced);
+      const reenabled = yield* client.until(({ active }) =>
+        active.some((alert) => alert.id === DISK_ID && !alert.cantTell),
+      );
+      expect(reenabled.active).toMatchObject([
+        { id: DISK_ID, announcedAtMs: 20 * 60_000, cantTell: false },
+      ]);
     }).pipe(Effect.provide(Layer.merge(environment, reachableSettings)));
   });
 
