@@ -2173,3 +2173,267 @@ it.live.skipIf(!symlinksSupported)(
       }),
     ),
 );
+
+it.live(
+  "refuses task-folder restore when the drive disappears while waiting on the layout lock (F-1, R-2)",
+  () =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, run, project, writeLayout, createFor } = yield* layoutProject;
+        const tmp = path.dirname(project);
+        const worktreesDirectory = path.join(tmp, "drive", "worktrees");
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({ worktreesDirectory });
+        yield* writeLayout("create-init", "remove-init");
+        state.workspaceRoot = project;
+        yield* approveLayoutCommands;
+        const first = yield* createFor("first");
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        const firstFolder = (yield* taskFolders.find(first!.worktree.path))!;
+
+        // Replace layout script with one that signals via FIFO and waits on a release FIFO on the
+        // first invocation, so the second invocation (restore) passes preflight and waits on the lock.
+        const startedFifo = path.join(tmp, "layout-started.fifo");
+        const releaseFifo = path.join(tmp, "layout-release.fifo");
+        const gateFlag = path.join(tmp, "layout-gate-used");
+        for (const fifo of [startedFifo, releaseFifo]) {
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve, reject) =>
+                NodeChildProcess.execFile("mkfifo", [fifo], (error) =>
+                  error ? reject(error) : resolve(),
+                ),
+              ),
+          );
+        }
+        yield* fileSystem.writeFileString(
+          path.join(project, "t3.json"),
+          JSON.stringify({
+            worktreeLayout: {
+              create: `if [ ! -f "${gateFlag}" ]; then touch "${gateFlag}"; echo go > "${startedFifo}"; cat "${releaseFifo}" >/dev/null; fi; mkdir -p "$(dirname "$T3_WORKTREE_PROJECT_PATH")" && (git worktree add -q "$T3_WORKTREE_PROJECT_PATH" "$T3_WORKTREE_BRANCH" 2>/dev/null || git worktree add -q -b "$T3_WORKTREE_BRANCH" "$T3_WORKTREE_PROJECT_PATH")`,
+              remove: "true",
+            },
+          }),
+        );
+        yield* approveLayoutCommands;
+
+        // Remove firstFolder's checkout so restore will need to run the layout command.
+        yield* fileSystem.remove(firstFolder.projectPath, { recursive: true });
+        yield* run(project, "worktree", "prune");
+
+        // Hold the project's layout lock with a concurrent creation, and wait for restore to pass
+        // approval + preflight before unplugging the drive and releasing the lock.
+        const approvalRead = yield* Queue.unbounded<void>();
+        state.onApprovalRead = Queue.offer(approvalRead, undefined);
+        const holderFiber = yield* Effect.forkChild(createFor("holder"));
+        yield* Effect.promise(() => NodeFSP.readFile(startedFifo, "utf8"));
+        yield* Queue.clear(approvalRead);
+
+        const restoreFiber = yield* Effect.forkChild(
+          taskFolders.restore({
+            taskFolder: firstFolder,
+            branch: "first",
+            projectCommands: "permitted",
+            recreate: () => Effect.die("must not fall through to recreate"),
+          }),
+        );
+        yield* Queue.take(approvalRead);
+        // Acquiring the guard semaphore after approval lets restore finish preflight and park on layoutLocks.
+        const guard = yield* makeWorktreeRootGuard;
+        yield* guard.claim(firstFolder.root);
+        yield* Effect.yieldNow;
+        yield* fileSystem.rename(worktreesDirectory, `${worktreesDirectory}-unplugged`);
+        yield* Effect.promise(() => NodeFSP.writeFile(releaseFifo, "go\n"));
+
+        yield* Fiber.join(holderFiber).pipe(Effect.ignore);
+        const refusal = yield* Fiber.join(restoreFiber).pipe(Effect.flip);
+        assert.include(refusal.message, "is not available");
+        assert.isFalse(yield* fileSystem.exists(firstFolder.projectPath));
+      }),
+    ),
+);
+
+it.live(
+  "refuses task-folder creation before allocating when a mapped repository path is on an unplugged nested location (F-1, R-2)",
+  () =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, run, repository } = yield* fixture;
+        const api = yield* repository("shop/api");
+        const web = yield* repository("shop/web");
+        state.workspaceRoot = path.join(tmp, "shop");
+        state.trackedFolders = tracked(api, web);
+        const worktreesDirectory = path.join(tmp, "drive", "worktrees");
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({ worktreesDirectory });
+
+        // Create and remove a first folder to learn the deterministic root path for branch "nested-fail".
+        const probe = yield* create("nested-fail", [{ path: api }, { path: web }]);
+        const expectedRoot = probe.taskFolder.root;
+        const expectedWeb = probe.taskFolder.repositories.find(
+          (r) => r.repositoryPath === web,
+        )!.worktreePath;
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        yield* taskFolders.remove({
+          root: expectedRoot,
+          force: true,
+          forget: true,
+          deleteBranch: "nested-fail",
+          projectCommands: "permitted",
+        });
+
+        // Record a nested custom location at the mapped web path, then unplug only that nested location.
+        const guard = yield* makeWorktreeRootGuard;
+        yield* guard.claim(expectedWeb, expectedWeb);
+        yield* fileSystem.rename(expectedWeb, `${expectedWeb}-unplugged`);
+        yield* fileSystem.remove(expectedRoot, { recursive: true });
+
+        let claimed = false;
+        const plan = (yield* taskFolders.plan({
+          projectId,
+          repositories: [{ path: api }, { path: web }],
+        }))!;
+        const refusal = yield* taskFolders
+          .create({
+            plan,
+            branch: "nested-fail",
+            projectStart: { refName: "main", baseRefName: "main" },
+            startFromOrigin: false,
+            projectCommands: "permitted",
+            onClaimed: () =>
+              Effect.sync(() => {
+                claimed = true;
+              }),
+          })
+          .pipe(Effect.flip);
+        assert.include(refusal.message, "is not available");
+        // Preflight must refuse BEFORE allocating the task root or claiming/storing the folder.
+        assert.isFalse(claimed);
+        assert.isFalse(yield* fileSystem.exists(expectedRoot));
+        assert.isNull(yield* taskFolders.find(expectedRoot));
+        assert.equal(yield* run(api, "branch", "--list", "nested-fail"), "");
+        assert.equal(yield* run(web, "branch", "--list", "nested-fail"), "");
+      }),
+    ),
+);
+
+it.live.skipIf(!symlinksSupported)(
+  "addRepository still replaces a project folder symlink on a marked custom location (F-3, R-3)",
+  () =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, run, repository, isLink } = yield* fixture;
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        const shop = path.join(tmp, "shop");
+        const api = yield* repository("shop/api");
+        yield* fileSystem.makeDirectory(path.join(shop, "tools"), { recursive: true });
+        yield* fileSystem.writeFileString(path.join(shop, "tools", "run.sh"), "#!/bin/sh\n");
+        state.workspaceRoot = shop;
+        const worktreesDirectory = path.join(tmp, "drive", "worktrees");
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({ worktreesDirectory });
+        const { taskFolder } = yield* create("feature", [{ path: api }]);
+        assert.isTrue(yield* isLink(path.join(taskFolder.root, "tools")));
+        state.thread = { worktreePath: taskFolder.root, branch: "feature" };
+        const late = yield* repository("shop/tools/late");
+
+        yield* taskFolders.addRepository({ threadId, repositoryPath: late });
+        assert.equal(
+          yield* run(
+            path.join(taskFolder.root, "tools", "late"),
+            "symbolic-ref",
+            "--short",
+            "HEAD",
+          ),
+          "feature",
+        );
+      }),
+    ),
+);
+
+it.live(
+  "task rollback preserves another owner's branch after a pre-branch guard refusal while deleting its own (F-6, R-5)",
+  () =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, run, repository } = yield* fixture;
+        const project = yield* repository("shop");
+        const api = yield* repository("shop/api");
+        state.workspaceRoot = project;
+        state.trackedFolders = tracked(api);
+        const worktreesDirectory = path.join(tmp, "drive", "worktrees");
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({ worktreesDirectory });
+        // Create `project`'s worktree on the mounted drive; once claimed, record `api`'s mapped
+        // path as a nested custom location, unplug only that nested location, and let another
+        // owner create `race-branch` in `api` before `api`'s createWorktree hits the guard.
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        const guard = yield* makeWorktreeRootGuard;
+        const plan = (yield* taskFolders.plan({ projectId, repositories: [{ path: api }] }))!;
+        let otherBranchCreated = false;
+        const refusal = yield* taskFolders
+          .create({
+            plan,
+            branch: "race-branch",
+            projectStart: { refName: "main", baseRefName: "main" },
+            startFromOrigin: false,
+            projectCommands: "permitted",
+            projectProgress: {
+              onWorktreeClaimed: (projectWorktreePath) => {
+                const nestedApi = path.join(projectWorktreePath, "api");
+                return fileSystem.makeDirectory(nestedApi, { recursive: true }).pipe(
+                  Effect.andThen(guard.claim(nestedApi, nestedApi)),
+                  Effect.andThen(fileSystem.rename(nestedApi, `${nestedApi}-unplugged`)),
+                  Effect.andThen(run(api, "branch", "race-branch")),
+                  Effect.andThen(
+                    Effect.sync(() => {
+                      otherBranchCreated = true;
+                    }),
+                  ),
+                  Effect.orDie,
+                );
+              },
+            },
+          })
+          .pipe(Effect.flip);
+
+        assert.isTrue(otherBranchCreated);
+        assert.include(refusal.message, "is not available");
+        // Another owner's branch in `api` MUST survive rollback.
+        assert.equal(yield* run(api, "branch", "--list", "race-branch"), "race-branch");
+        // The branch THIS attempt created in `project` MUST still be rolled back.
+        assert.equal(yield* run(project, "branch", "--list", "race-branch"), "");
+      }),
+    ),
+);
+
+it.live(
+  "healthy task folder with a damaged marker or corrupt record still restores without blocking (F-7, R-6)",
+  () =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, repository } = yield* fixture;
+        const config = yield* ServerConfig.ServerConfig;
+        const project = yield* repository("shop");
+        const api = yield* repository("shop/api");
+        state.workspaceRoot = project;
+        state.trackedFolders = tracked(api);
+        const worktreesDirectory = path.join(tmp, "drive", "worktrees");
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({ worktreesDirectory });
+        const { taskFolder, branch } = yield* create("healthy", [{ path: api }]);
+
+        // Damage the marker and add an unrelated corrupt record.
+        const marker = path.join(worktreesDirectory, ".t3-worktrees-root");
+        yield* fileSystem.remove(marker);
+        yield* fileSystem.writeFileString(
+          path.join(config.stateDir, "worktree-roots", "corrupt-record"),
+          "{not-json",
+        );
+
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        yield* taskFolders.restore({
+          taskFolder,
+          branch,
+          projectCommands: "permitted",
+          recreate: () => Effect.die("healthy folder needs no recreate"),
+        });
+        assert.isFalse(yield* fileSystem.exists(marker));
+      }),
+    ),
+);

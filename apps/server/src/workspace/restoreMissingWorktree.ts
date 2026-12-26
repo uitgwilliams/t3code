@@ -20,7 +20,7 @@ import { linkedAdminDir, REMOVAL_MARK, undoStoppedRemoval } from "../vcs/worktre
 import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
-import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
+import { findWorktreeRootUnavailableError, makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { withWorkspaceLease } from "./workspaceLease.ts";
 import * as TaskFolders from "./TaskFolders.ts";
@@ -35,7 +35,10 @@ export class WorktreeRecreateError extends Schema.TaggedError<WorktreeRecreateEr
   },
 ) {
   override get message(): string {
-    return `Could not recreate the worktree for branch '${this.branch}' at ${this.worktreePath}.`;
+    return (
+      findWorktreeRootUnavailableError(this.cause)?.message ??
+      `Could not recreate the worktree for branch '${this.branch}' at ${this.worktreePath}.`
+    );
   }
 }
 

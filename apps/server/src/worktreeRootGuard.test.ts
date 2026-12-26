@@ -1,9 +1,11 @@
-// oxlint-disable effecttsgo/node-builtin-import -- sets up SQLite thread-history fixtures and checks query plans.
+// oxlint-disable effecttsgo/node-builtin-import -- sets up SQLite thread-history fixtures, checkout cloner and checks query plans.
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeSqlite from "node:sqlite";
 
 import * as PlatformNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { assert, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -11,11 +13,20 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
+import * as ChildProcess from "effect/process/ChildProcess";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 
+import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as ServerConfig from "./config.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
+import * as ManagedPolicy from "./policy/ManagedPolicy.ts";
+import * as ServerSettings from "./serverSettings.ts";
+import * as CheckoutCloner from "./vcs/CheckoutCloner.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
+import { makeWorktreeCheckoutCache } from "./vcs/worktreeCheckoutCache.ts";
 import {
   makeWorktreeRootGuard,
   WORKTREE_ROOT_CONFIRM,
@@ -390,19 +401,7 @@ it.live(
   "protects nested, policy-only, and recorded locations under unreadable settings or records (F-1, S-5)",
   () =>
     run(
-      ({
-        fileSystem,
-        path,
-        config,
-        parent,
-        cwd,
-        drive,
-        create,
-        refused,
-        saveSettings,
-        unplug,
-        branches,
-      }) =>
+      ({ fileSystem, path, config, cwd, drive, create, refused, saveSettings, unplug, branches }) =>
         Effect.gen(function* () {
           const nested = path.join(config.worktreesDir, "mounted");
           yield* create("first", nested);
@@ -418,21 +417,14 @@ it.live(
           assert.isTrue(yield* fileSystem.exists(yield* create("default-ok", "")));
 
           // Policy-only root is enforced when unplugged.
-          const policyPath = path.join(parent, "policy.json");
-          yield* fileSystem.writeFileString(
-            policyPath,
-            JSON.stringify({
-              schemaVersion: 1,
-              organization: "Example Corp",
-              settings: { worktreesDirectory: { value: drive, locked: true } },
-            }),
-          );
           yield* saveSettings("{}");
           const policyDriver = yield* GitVcsDriver.make.pipe(
             Effect.provide(
-              ConfigProvider.layer(
-                ConfigProvider.fromEnv({ env: { T3CODE_DEV_MANAGED_POLICY_PATH: policyPath } }),
-              ),
+              ManagedPolicy.layerTest({
+                schemaVersion: 1,
+                organization: "Example Corp",
+                settings: { worktreesDirectory: { value: drive, locked: true } },
+              }),
             ),
           );
           const made = yield* policyDriver.createWorktree(
@@ -515,4 +507,377 @@ it.live("leaves removal and pruning behavior unchanged in Part A (A-5)", () =>
       assert.notInclude(listed, "refs/heads/part-a-prune");
     }),
   ),
+);
+
+it.live(
+  "refuses legacy adoption and confirmation when the folder is swapped before marker publication (F-2, R-1)",
+  () =>
+    run(({ fileSystem, path, config, drive, create, refused, branches }) =>
+      Effect.gen(function* () {
+        const database = new NodeSqlite.DatabaseSync(config.dbPath);
+        database.exec("CREATE TABLE orchestration_v2_projection_threads (payload_json TEXT)");
+        database
+          .prepare("INSERT INTO orchestration_v2_projection_threads VALUES (?)")
+          .run(JSON.stringify({ worktreePath: path.join(drive, "old", "wt") }));
+        database.close();
+
+        // Case A: legacy directory vanishes right before marker write / mkdir; guard must never recreate it.
+        yield* fileSystem.makeDirectory(path.join(drive, "old"), { recursive: true });
+        let swappedMissing = false;
+        const swapOnWrite = (
+          action: () => Effect.Effect<void, PlatformError.PlatformError>,
+        ): FileSystem.FileSystem => ({
+          ...fileSystem,
+          makeDirectory: (target, options) =>
+            (!swappedMissing && path.resolve(target) === path.resolve(drive)
+              ? Effect.sync(() => {
+                  swappedMissing = true;
+                }).pipe(Effect.andThen(action()))
+              : Effect.void
+            ).pipe(Effect.andThen(fileSystem.makeDirectory(target, options))),
+          writeFileString: (target, data, options) =>
+            (!swappedMissing && path.resolve(path.dirname(target)) === path.resolve(drive)
+              ? Effect.sync(() => {
+                  swappedMissing = true;
+                }).pipe(Effect.andThen(action()))
+              : Effect.void
+            ).pipe(Effect.andThen(fileSystem.writeFileString(target, data, options))),
+        });
+        const swapToMissing = yield* makeWorktreeRootGuard.pipe(
+          Effect.provideService(
+            FileSystem.FileSystem,
+            swapOnWrite(() => fileSystem.rename(drive, `${drive}-gone`)),
+          ),
+        );
+        yield* refused(swapToMissing.claim(path.join(drive, "repo", "a"), drive));
+        assert.isTrue(swappedMissing);
+        assert.isFalse(yield* fileSystem.exists(drive));
+        assert.isFalse(yield* fileSystem.exists(path.join(config.stateDir, "worktree-roots")));
+
+        // Case B: legacy directory is replaced by an empty directory before marker publication completes.
+        yield* fileSystem.rename(`${drive}-gone`, drive);
+        swappedMissing = false;
+        const swapToReplacement = yield* makeWorktreeRootGuard.pipe(
+          Effect.provideService(
+            FileSystem.FileSystem,
+            swapOnWrite(() =>
+              fileSystem
+                .rename(drive, `${drive}-orig`)
+                .pipe(Effect.andThen(fileSystem.makeDirectory(drive))),
+            ),
+          ),
+        );
+        yield* refused(swapToReplacement.claim(path.join(drive, "repo", "b"), drive));
+        assert.isTrue(swappedMissing);
+        assert.isFalse(yield* fileSystem.exists(path.join(config.stateDir, "worktree-roots")));
+        // Subsequent real Git driver invocation must still refuse and leave no branch.
+        yield* refused(create("after-swap"));
+        assert.notInclude(yield* branches, "after-swap");
+
+        // Case C: confirmation file read on original folder, swapped before marker publish.
+        yield* fileSystem.remove(drive, { recursive: true });
+        yield* fileSystem.rename(`${drive}-orig`, drive);
+        yield* create("recorded-first");
+        yield* fileSystem.remove(path.join(drive, WORKTREE_ROOT_MARKER));
+        const confirmFile = path.join(drive, WORKTREE_ROOT_CONFIRM);
+        yield* fileSystem.writeFileString(confirmFile, "");
+        swappedMissing = false;
+        const swapAfterConfirm = yield* makeWorktreeRootGuard.pipe(
+          Effect.provideService(
+            FileSystem.FileSystem,
+            swapOnWrite(() =>
+              fileSystem
+                .rename(drive, `${drive}-confirmed-orig`)
+                .pipe(Effect.andThen(fileSystem.makeDirectory(drive))),
+            ),
+          ),
+        );
+        yield* refused(swapAfterConfirm.claim(path.join(drive, "repo", "c"), drive));
+        assert.isTrue(swappedMissing);
+        yield* refused(create("after-confirm-swap"));
+        assert.notInclude(yield* branches, "after-confirm-swap");
+      }),
+    ),
+);
+
+it.live.skipIf(!symlinksSupported)(
+  "refuses a descendant symlink pointing outside the marked location and refuses a symlinked marker (F-3, R-3)",
+  () =>
+    run(({ fileSystem, path, parent, cwd, drive, create, refused, branches }) =>
+      Effect.gen(function* () {
+        yield* create("initial-on-drive");
+        const otherDisk = path.join(parent, "other-disk");
+        const otherRepo = path.join(otherDisk, path.basename(cwd));
+        yield* fileSystem.makeDirectory(otherRepo, { recursive: true });
+
+        // Descendant symlink under marked drive pointing to another location.
+        const driveRepo = path.join(drive, path.basename(cwd));
+        yield* fileSystem.remove(driveRepo, { recursive: true });
+        yield* fileSystem.symlink(otherRepo, driveRepo);
+
+        yield* refused(create("detour-branch", drive));
+        assert.notInclude(yield* branches, "detour-branch");
+        assert.deepStrictEqual(yield* fileSystem.readDirectory(otherRepo), []);
+
+        // Symlinked marker file on another custom root must be refused, never read through the link.
+        const linkedMarkerDrive = path.join(parent, "linked-marker-drive");
+        yield* fileSystem.makeDirectory(linkedMarkerDrive);
+        yield* fileSystem.symlink(
+          path.join(drive, WORKTREE_ROOT_MARKER),
+          path.join(linkedMarkerDrive, WORKTREE_ROOT_MARKER),
+        );
+        yield* refused(create("symlink-marker-branch", linkedMarkerDrive));
+        assert.notInclude(yield* branches, "symlink-marker-branch");
+      }),
+    ),
+);
+
+it.live(
+  "rechecks location before checkout-cache parent mkdir and registration without falling back (F-4, R-2)",
+  () =>
+    run(({ fileSystem, path, config, cwd, drive, refused, unplug, branches }) =>
+      Effect.gen(function* () {
+        const cloner = (source: string, destination: string) =>
+          Effect.try({
+            try: () => void NodeChildProcess.execFileSync("cp", ["-a", source, destination]),
+            catch: (cause) => new CheckoutCloner.CheckoutCloneError({ source, destination, cause }),
+          });
+        const baseDriver = yield* GitVcsDriver.make.pipe(
+          Effect.provideService(CheckoutCloner.CheckoutCloner, cloner),
+        );
+        const warmPath = (yield* baseDriver.createWorktree(
+          { cwd, path: null, refName: "main", newRefName: "cache-seed" },
+          { worktreesDirectory: drive, fastCheckout: false },
+        )).worktree.path;
+        const cache = (yield* makeWorktreeCheckoutCache({
+          cacheDir: config.worktreeCheckoutCacheDir,
+          execute: baseDriver.execute,
+        }).pipe(Effect.provideService(CheckoutCloner.CheckoutCloner, cloner)))!;
+        yield* cache
+          .build(warmPath, 0, "0")
+          .pipe(Effect.provideService(CheckoutCloner.CheckoutCloner, cloner));
+
+        // Unplug the drive during cache bucket discovery, right before cache parent mkdir.
+        let unpluggedBeforeMkdir = false;
+        const cacheDriver = yield* GitVcsDriver.make.pipe(
+          Effect.provideService(CheckoutCloner.CheckoutCloner, cloner),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            readDirectory: (target, options) =>
+              fileSystem.readDirectory(target, options).pipe(
+                Effect.tap(() =>
+                  !unpluggedBeforeMkdir &&
+                  path.resolve(target).startsWith(path.resolve(config.worktreeCheckoutCacheDir))
+                    ? Effect.sync(() => {
+                        unpluggedBeforeMkdir = true;
+                      }).pipe(Effect.andThen(unplug()))
+                    : Effect.void,
+                ),
+              ),
+          }),
+        );
+        yield* refused(
+          cacheDriver.createWorktree(
+            { cwd, path: null, refName: "main", newRefName: "cache-unplugged" },
+            { worktreesDirectory: drive, fastCheckout: true },
+          ),
+        );
+        assert.isTrue(unpluggedBeforeMkdir);
+        assert.isFalse(yield* fileSystem.exists(drive));
+        assert.notInclude(yield* branches, "cache-unplugged");
+      }),
+    ),
+);
+
+it.live("rechecks location before stock git worktree add retry after delay (F-4, R-2)", () =>
+  run(({ fileSystem, cwd, drive, create, refused, unplug, branches }) =>
+    Effect.gen(function* () {
+      yield* create("seed-for-retry");
+      const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+      let worktreeAddCalls = 0;
+      const spawner = ChildProcessSpawner.make((command) => {
+        if (
+          ChildProcess.isStandardCommand(command) &&
+          command.args.includes("worktree") &&
+          command.args.includes("add") &&
+          !command.args.includes("-h")
+        ) {
+          worktreeAddCalls += 1;
+          if (worktreeAddCalls === 1) {
+            return unplug().pipe(
+              Effect.orDie,
+              Effect.as({
+                pid: ChildProcessSpawner.ProcessId(1),
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(128)),
+                isRunning: Effect.succeed(false),
+                kill: () => Effect.void,
+                stdin: { [Symbol.toStringTag]: "Sink" } as never,
+                stdout: Stream.empty,
+                stderr: Stream.make(
+                  new TextEncoder().encode(
+                    "fatal: failed to read .git/worktrees/other/commondir: No such file or directory\n",
+                  ),
+                ),
+                all: Stream.empty,
+                getInputFd: () => ({ [Symbol.toStringTag]: "Sink" }) as never,
+                getOutputFd: () => Stream.empty,
+              } as unknown as ChildProcessSpawner.ChildProcessHandle),
+            );
+          }
+        }
+        return delegate.spawn(command);
+      });
+      const retryDriver = yield* GitVcsDriver.make.pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+      );
+      yield* refused(
+        retryDriver.createWorktree(
+          { cwd, path: null, refName: "main", newRefName: "retry-unplugged" },
+          { worktreesDirectory: drive },
+        ),
+      );
+      assert.equal(worktreeAddCalls, 1);
+      assert.isFalse(yield* fileSystem.exists(drive));
+      assert.notInclude(yield* branches, "retry-unplugged");
+    }),
+  ),
+);
+
+it.live(
+  "keeps a custom location differing only by letter case from default on macOS (F-5, R-4)",
+  () =>
+    run(({ fileSystem, path, config, parent, cwd, refused, unplug, branches }) =>
+      Effect.gen(function* () {
+        const lowerDefault = path.join(parent, "worktrees");
+        const upperCustom = path.join(parent, "Worktrees");
+        yield* fileSystem.makeDirectory(lowerDefault, { recursive: true });
+        const darwinConfig = { ...config, worktreesDir: lowerDefault };
+        const darwinDriver = yield* GitVcsDriver.make.pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(ServerConfig.ServerConfig, darwinConfig),
+        );
+        const created = yield* darwinDriver.createWorktree(
+          { cwd, path: null, refName: "main", newRefName: "case-first" },
+          { worktreesDirectory: upperCustom },
+        );
+        assert.isTrue(yield* fileSystem.exists(created.worktree.path));
+        assert.isTrue(yield* fileSystem.exists(path.join(upperCustom, WORKTREE_ROOT_MARKER)));
+
+        yield* unplug(upperCustom);
+        yield* refused(
+          darwinDriver.createWorktree(
+            { cwd, path: null, refName: "main", newRefName: "case-second" },
+            { worktreesDirectory: upperCustom },
+          ),
+        );
+        assert.isFalse(yield* fileSystem.exists(upperCustom));
+        assert.notInclude(yield* branches, "case-second");
+      }),
+    ),
+);
+
+it.live(
+  "uses the running server's live managed policy under malformed settings without a second policy loader (F-9, R-8)",
+  () =>
+    run(({ fileSystem, path, config, parent, refused, saveSettings }) =>
+      Effect.gen(function* () {
+        const nested = path.join(config.worktreesDir, "managed-nested");
+        const bogusPolicyPath = path.join(parent, "nonexistent-policy.json");
+        yield* saveSettings('{ "worktreesDirectory": ');
+
+        const liveLayer = ServerSettings.layer.pipe(
+          Layer.provideMerge(
+            ManagedPolicy.layerTest({
+              schemaVersion: 1,
+              organization: "Example Corp",
+              settings: { worktreesDirectory: { value: nested, locked: true } },
+            }),
+          ),
+          Layer.provide(ServerSecretStore.layer),
+          Layer.provide(SqlitePersistence.layerMemory),
+        );
+        const guard = yield* makeWorktreeRootGuard.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              liveLayer,
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({
+                  env: { T3CODE_DEV_MANAGED_POLICY_PATH: bogusPolicyPath },
+                }),
+              ),
+            ),
+          ),
+        );
+        // Pre-marker, policy-only nested root with broken settings.json must refuse, not fall back to default.
+        yield* refused(guard.claim(path.join(nested, "restore")));
+        assert.isFalse(yield* fileSystem.exists(nested));
+      }),
+    ),
+);
+
+it.live("default-only worktree creation reads settings at most once (F-11, R-8)", () =>
+  run(({ fileSystem, path, config, cwd, saveSettings }) =>
+    Effect.gen(function* () {
+      yield* saveSettings("{}");
+      let settingsReads = 0;
+      const countingDriver = yield* GitVcsDriver.make.pipe(
+        Effect.provideService(FileSystem.FileSystem, {
+          ...fileSystem,
+          readFileString: (target, encoding) => {
+            if (path.resolve(target) === path.resolve(config.settingsPath)) settingsReads += 1;
+            return fileSystem.readFileString(target, encoding);
+          },
+        }),
+      );
+      const created = yield* countingDriver.createWorktree(
+        { cwd, path: null, refName: "main", newRefName: "default-io" },
+        { worktreesDirectory: "" },
+      );
+      assert.isTrue(yield* fileSystem.exists(created.worktree.path));
+      assert.isAtMost(settingsReads, 1);
+    }),
+  ),
+);
+
+it.live(
+  "removes an empty marker left by our own failed write and explains how to clear an abandoned one (F-12, R-9)",
+  () =>
+    run(({ fileSystem, path, drive, create, refused }) =>
+      Effect.gen(function* () {
+        const marker = path.join(drive, WORKTREE_ROOT_MARKER);
+        yield* fileSystem.makeDirectory(drive);
+        yield* fileSystem.writeFileString(marker, "");
+        const emptyMsg = yield* refused(create("abandoned-empty"));
+        assert.include(emptyMsg, "try again");
+        assert.include(emptyMsg, WORKTREE_ROOT_MARKER);
+        yield* fileSystem.remove(marker);
+
+        // Simulate a volume without hard links where our wx fallback opens a 0-byte marker then fails.
+        const failedGuard = yield* makeWorktreeRootGuard.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            link: (from) => fileSystem.link(from, path.join(drive, "no-such-dir", "link")),
+            writeFileString: (target, content, options) => {
+              if (path.resolve(target) === path.resolve(marker) && options?.flag === "wx") {
+                return fileSystem.writeFileString(target, "").pipe(
+                  Effect.andThen(
+                    Effect.fail(
+                      PlatformError.systemError({
+                        _tag: "Unknown",
+                        module: "FileSystem",
+                        method: "writeFileString",
+                        description: "ENOSPC",
+                      }),
+                    ),
+                  ),
+                );
+              }
+              return fileSystem.writeFileString(target, content, options);
+            },
+          }),
+        );
+        yield* refused(failedGuard.claim(path.join(drive, "repo", "x"), drive));
+        assert.isFalse(yield* fileSystem.exists(marker));
+      }),
+    ),
 );

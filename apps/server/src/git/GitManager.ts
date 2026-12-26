@@ -99,7 +99,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { extractBranchNameFromRemoteRef } from "./remoteRefs.ts";
 import { detachStackFrame } from "./detachStackFrame.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { isWorktreeRootUnavailableError } from "../worktreeRootGuard.ts";
+import { findWorktreeRootUnavailableError } from "../worktreeRootGuard.ts";
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isAliasOfUpstreamHead, isNonRepositoryGitStderr } from "../vcs/GitVcsDriverCore.ts";
@@ -1148,6 +1148,10 @@ export const make = Effect.gen(function* () {
   const readWorktreeCreationSettings = serverSettingsService.getSettings.pipe(
     Effect.map((settings) => ({
       worktreesDirectory: settings.worktreesDirectory,
+      knownWorktreesDirectories: [
+        settings.worktreesDirectory,
+        ...settings.previousWorktreesDirectories,
+      ],
       fastCheckout: settings.fastWorktreeCheckout,
     })),
     Effect.orElseSucceed(() => ({ worktreesDirectory: "", fastCheckout: false })),
@@ -4815,7 +4819,7 @@ export const make = Effect.gen(function* () {
             // Git words the refusal differently when the new worktree gets the deleted one's path,
             // so the entry decides, not the reason. A locked entry stays and the refusal is reported.
             GitCommandError: (error) =>
-              isWorktreeRootUnavailableError(error.cause)
+              findWorktreeRootUnavailableError(error) !== null
                 ? Effect.fail(error)
                 : releaseDeletedWorktree().pipe(
                     Effect.orElseSucceed(() => false),

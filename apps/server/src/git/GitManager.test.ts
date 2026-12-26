@@ -5757,6 +5757,9 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         expect(unplugged).toBe(true);
         expect(refusal.message).toContain("is not available");
         expect(NodeFS.existsSync(drive)).toBe(false);
+        expect(
+          gitCommands.some((cmd) => cmd.includes("for-each-ref --format=%(worktreepath)")),
+        ).toBe(false);
         expect(gitCommands.some((cmd) => cmd.includes("worktree remove"))).toBe(false);
       }),
   );

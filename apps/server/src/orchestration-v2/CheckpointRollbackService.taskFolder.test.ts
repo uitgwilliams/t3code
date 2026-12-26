@@ -747,3 +747,26 @@ it.live("a rewind marks a linked project folder's discarded root checkpoints sta
     }),
   ),
 );
+
+it.live(
+  "surfaces the worktree location recovery message when task-folder rollback hits an unplugged drive (F-8, R-7)",
+  () =>
+    withThread({ projectIsRepository: true }, (thread) =>
+      Effect.gen(function* () {
+        const { path, folders, write, taskFolder, fileSystem } = thread;
+        yield* thread.turn(1, write(path.join(folders.api, "a.txt"), "1"));
+        yield* thread.turn(2, write(path.join(folders.api, "a.txt"), "2"));
+
+        // Mark taskFolder.root as a recorded custom root, then unplug it.
+        const guard = yield* (yield* Effect.promise(() => import("../worktreeRootGuard.ts")))
+          .makeWorktreeRootGuard;
+        yield* guard.claim(taskFolder.root, taskFolder.root);
+        yield* fileSystem.rename(taskFolder.root, `${taskFolder.root}-unplugged`);
+
+        const refusal = yield* thread.rewind(1).pipe(Effect.flip);
+        const clientMessage = CheckpointRollbackService.rollbackFailureClientMessage(refusal);
+        assert.include(clientMessage, "is not available");
+        assert.include(clientMessage, "Settings → Worktrees");
+      }),
+    ),
+);

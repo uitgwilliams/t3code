@@ -645,6 +645,8 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     readonly checkoutWorkers: string;
     readonly lockReason?: string | undefined;
     readonly prepared?: PreparedCheckout | undefined;
+    /** Runs right before creating the parent folder and again right before `git worktree add`. */
+    readonly beforeWrite?: Effect.Effect<void, GitCommandError> | undefined;
   }) {
     if (!(yield* gitSupported)) return null;
     const worktreePath = path.resolve(input.cwd, input.worktreePath);
@@ -654,6 +656,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     if (entries.length === 0) return null;
     // A clone only works within one volume.
     const parent = path.dirname(worktreePath);
+    if (input.beforeWrite) yield* input.beforeWrite;
     yield* fileSystem.makeDirectory(parent, { recursive: true }).pipe(Effect.ignore);
     const [bucketInfo, parentInfo] = yield* Effect.all([
       fileSystem.stat(requested.bucket),
@@ -753,6 +756,7 @@ export const makeWorktreeCheckoutCache = Effect.fn("WorktreeCheckoutCache.make")
     // Registration and the rollback that undoes it can't be separated by an interruption.
     const target = yield* Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
+        if (input.beforeWrite) yield* restore(input.beforeWrite);
         const registered = yield* git("register", input.cwd, [
           "worktree",
           "add",

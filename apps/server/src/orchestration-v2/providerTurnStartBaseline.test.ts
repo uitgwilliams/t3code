@@ -23,20 +23,51 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import { findBaselineSourceOrdinal } from "./ProviderTurnStartService.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import {
   makeCapturingCodexAdapter,
   type CapturedTurn,
 } from "../../testkit/CapturingCodexAdapter.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as ProviderTurnStartFixtures from "../../testkit/ProviderTurnStartFixtures.ts";
+import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
+import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProjectService from "../project/ProjectService.ts";
+import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
+import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { layerThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
+import { WORKTREE_ROOT_MARKER } from "../worktreeRootGuard.ts";
+import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as CommandOutputRecorder from "../../testkit/CommandOutputRecorder.ts";
+import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
+import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
+import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
+import * as RuntimeLayer from "./runtimeLayer.ts";
+import * as RuntimePolicy from "./RuntimePolicy.ts";
+import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 
 const now = DateTime.makeUnsafe(0);
 const threadId = ThreadId.make("baseline");
@@ -316,6 +347,212 @@ it.effect(
           );
           assert.notInclude(ordinaryAgentPrompt, scheduledReply);
           assert.include(ordinaryAgentPrompt, "Yes, deploy #42");
+        }).pipe(Effect.provide(layer));
+      }),
+    ),
+);
+
+it.effect(
+  "surfaces the worktree location recovery message when resume fails on an unplugged drive (F-8, R-7)",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const capturedTurns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+        const modelSelection = { instanceId, model: "gpt-5.4" } as const;
+        const database = SqlitePersistence.layerMemory;
+        const configLayer = ServerConfig.layerTest(process.cwd(), {
+          prefix: "t3-turn-start-location-",
+        }).pipe(Layer.provideMerge(NodeServices.layer));
+        const workspaceBase = yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          return yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "t3-f8-workspace-" }),
+          );
+        }).pipe(Effect.provide(NodeServices.layer));
+        const workspaceRoot = `${workspaceBase}/repo`;
+        const drive = `${workspaceBase}/drive`;
+        const worktreePath = `${drive}/repo/feature`;
+        const projectId = ProjectId.make("project:f8-turn-start-location");
+        const createdAt = "2026-12-26T00:00:00.000Z";
+        const settingsLayer = ServerSettings.layerTest({ worktreesDirectory: drive });
+        const mcpSessions = Layer.effect(
+          McpProviderSessions.McpProviderSessions,
+          Effect.map(McpProviderSessions.McpProviderSessions, (s) => ({
+            ...s,
+            set: () => Effect.void,
+          })),
+        ).pipe(Layer.provide(McpProviderSessions.layer));
+        const mcpRegistry = McpSessionRegistryTestkit.layer;
+        const projectServiceLayer = Layer.succeed(ProjectService.ProjectService, {
+          getById: (id: typeof projectId) =>
+            Effect.succeed(
+              id === projectId
+                ? Option.some({
+                    id: projectId,
+                    title: "Location project",
+                    workspaceRoot,
+                    defaultModelSelection: modelSelection,
+                    scripts: [],
+                    trackedFolders: [],
+                    createdAt,
+                    updatedAt: createdAt,
+                  })
+                : Option.none(),
+            ),
+        } as unknown as ProjectService.ProjectService["Service"]);
+        const resolvePolicy: RuntimePolicy.RuntimePolicyV2["Service"]["resolve"] = (input) =>
+          Effect.succeed({
+            runtimeMode: input.thread.runtimeMode,
+            interactionMode: input.thread.interactionMode,
+            cwd: input.thread.worktreePath ?? workspaceRoot,
+          });
+        const leaves = Layer.mergeAll(
+          ProviderAdapterRegistry.layerFromAdapters([
+            makeCapturingCodexAdapter(capturedTurns, { response: "unreachable", modelSelection }),
+          ]).pipe(Layer.provide(Layer.merge(ProviderContinuationRequests.layer, mcpSessions))),
+          ProviderContinuationRequests.layer,
+          Layer.succeed(RuntimePolicy.RuntimePolicyV2, {
+            resolve: resolvePolicy,
+          } as unknown as RuntimePolicy.RuntimePolicyV2["Service"]),
+          ProjectionStore.layer,
+          CommandOutputRecorder.layer.pipe(
+            Layer.provide(Layer.merge(RuntimeLayer.layerEventSink, ProjectionStore.layer)),
+          ),
+          TextGeneration.layer.pipe(
+            Layer.provide(
+              Layer.mergeAll(
+                ProviderInstanceRegistry.layerEmpty,
+                Layer.effect(
+                  SourceControlProviderRegistry.SourceControlProviderRegistry,
+                  SourceControlProviderRegistry.makeWithProviders([]),
+                ).pipe(
+                  Layer.provide(
+                    Layer.mergeAll(
+                      VcsDriverRegistry.layer.pipe(Layer.provide(VcsProcess.layer)),
+                      TestSourceControlHost.layer(),
+                    ),
+                  ),
+                ),
+                ProviderInstallationGate.layer,
+                FetchHttpClient.layer,
+              ),
+            ),
+          ),
+          layerThreadWorktreeRestore,
+        );
+        const layer = Layer.mergeAll(
+          RuntimeLayer.layerCore,
+          RuntimeLayer.layerEventSink,
+          EffectOutbox.layer,
+          PreviewAgentActivity.layer,
+          ThreadCommandExecutor.layer,
+          WorktreeSetupTracker.layer,
+          ProjectStore.layer,
+        ).pipe(
+          Layer.provideMerge(leaves),
+          Layer.provide(
+            CheckpointStore.layer.pipe(
+              Layer.provide(VcsDriverRegistry.layer),
+              Layer.provide(VcsProcess.layer),
+            ),
+          ),
+          Layer.provide(
+            Layer.succeed(ProjectSetupScriptRunner.ProjectSetupScriptRunner, {
+              runForThread: () => Effect.succeed({ status: "no-script" as const }),
+            }),
+          ),
+          Layer.provide(projectServiceLayer),
+          Layer.provide(ProviderTurnStartFixtures.layerRealGit),
+          Layer.provide(ProviderTurnStartFixtures.layerNoTaskFolders),
+          Layer.provide(
+            Layer.mergeAll(
+              ProviderInstanceRegistry.layerEmpty,
+              mcpSessions,
+              mcpRegistry,
+              settingsLayer,
+              configLayer,
+            ),
+          ),
+          Layer.provide(database),
+          Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        );
+
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const projects = yield* ProjectStore.ProjectStoreV2;
+          const projections = yield* ProjectionStore.ProjectionStoreV2;
+          const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+          yield* fs.makeDirectory(workspaceRoot, { recursive: true });
+          // An empty marker on the configured drive makes restoreMissingWorktree refuse with
+          // WorktreeRootUnavailableError while worktreePath is absent on disk.
+          yield* fs.makeDirectory(drive, { recursive: true });
+          yield* fs.writeFileString(path.join(drive, WORKTREE_ROOT_MARKER), "");
+
+          yield* projects.apply({
+            aggregateKind: "project",
+            aggregateId: projectId,
+            sequence: 1,
+            occurredAt: createdAt,
+            eventId: EventId.make("event:project:f8-turn-start-location"),
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "project.created",
+            payload: {
+              projectId,
+              title: "Location project",
+              workspaceRoot,
+              defaultModelSelection: modelSelection,
+              scripts: [],
+              createdAt,
+              updatedAt: createdAt,
+            },
+          });
+
+          const targetThreadId = ThreadId.make("thread:f8-unplugged-resume");
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("create:f8"),
+            threadId: targetThreadId,
+            projectId,
+            title: "Unplugged resume",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: "feature/unplugged",
+            worktreePath,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("run:f8"),
+            threadId: targetThreadId,
+            messageId: MessageId.make("msg:f8"),
+            text: "Resume on unplugged drive",
+            attachments: [],
+            modelSelection,
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+          // EffectWorker retries turn-start failures with backoff before settling with willRetry=false.
+          for (let attempt = 0; attempt < 5; attempt++) {
+            yield* worker.drain();
+            yield* TestClock.adjust("30 seconds");
+          }
+          yield* worker.drain();
+
+          const { turnItems } = yield* projections.getThreadRecords(targetThreadId, ["turnItems"]);
+          const errorItem = turnItems.find((item) => item.type === "error");
+          assert.isDefined(errorItem);
+          const failureMessage = errorItem!.type === "error" ? errorItem!.failure.message : "";
+          assert.include(failureMessage, "is not available");
+          assert.include(failureMessage, "Settings → Worktrees");
+          assert.notInclude(failureMessage, "workspace folder no longer exists");
         }).pipe(Effect.provide(layer));
       }),
     ),

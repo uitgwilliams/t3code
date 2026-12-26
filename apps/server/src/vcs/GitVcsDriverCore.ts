@@ -349,6 +349,8 @@ interface ExecuteGitOptions {
   raisesOomScore?: boolean | undefined;
   // Runs once more when it failed and printed only this. For a failure that changed nothing.
   runsAgainAfter?: RegExp | undefined;
+  // Runs immediately before each attempt, including any retry after `runsAgainAfter`.
+  beforeAttempt?: Effect.Effect<void, GitCommandError> | undefined;
 }
 
 function parseBranchAb(value: string): { ahead: number; behind: number } {
@@ -2201,11 +2203,12 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ...(options.pushes ? { pushes: true } : {}),
       ...(options.raisesOomScore ? { raisesOomScore: true } : {}),
     });
-    return run.pipe(
+    const attempt = options.beforeAttempt ? Effect.andThen(options.beforeAttempt, run) : run;
+    return attempt.pipe(
       Effect.filterOrElse(
         ({ exitCode, stdout, stderr }) =>
           exitCode === 0 || options.runsAgainAfter?.test(stdout + stderr) !== true,
-        () => Effect.delay(run, "50 millis"),
+        () => Effect.delay(attempt, "50 millis"),
       ),
       Effect.flatMap((result) => {
         if (options.allowNonZeroExit || result.exitCode === 0) {
@@ -10899,10 +10902,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       detail: cause.message,
       cause,
     });
-  const claimRoot = (cwd: string, target: string, setting?: string) =>
-    worktreeRootGuard.claim(target, setting).pipe(Effect.mapError(rootError(cwd)));
 
-  /** Chooses the final worktree path and checks its location before any Git write. */
+  /** Chooses the base worktree path without writing anything. */
   const locateWorktree = Effect.fn("locateWorktree")(function* (
     input: VcsCreateWorktreeInput,
     options: GitVcsDriver.CreateWorktreeOptions | undefined,
@@ -10935,11 +10936,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
     const targetBranch = input.newRefName ?? input.refName;
     const resolveWorktreePath = Effect.gen(function* () {
-      if (input.path != null) {
-        const chosen = path.resolve(input.cwd, input.path);
-        yield* claimRoot(input.cwd, chosen, options?.worktreesDirectory);
-        return { basePath: chosen, chosen };
-      }
+      if (input.path != null) return path.resolve(input.cwd, input.path);
       // Resolve sub/.. before taking the basename.
       const repoName = path.basename(path.resolve(input.cwd));
       const parentDir = resolveWorktreesDirectory(
@@ -10964,13 +10961,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         if (Buffer.byteLength(prefix + character) > 23) break;
         prefix += character;
       }
-      const basePath = path.resolve(
-        input.cwd,
-        path.join(parentDir, repoName, `${prefix}-${Hex.encode(hash).slice(0, 16)}`),
-      );
-      const chosen = yield* chooseFreePath(basePath);
-      yield* claimRoot(input.cwd, chosen, options?.worktreesDirectory);
-      return { basePath, chosen };
+      const basePath = path.join(parentDir, repoName, `${prefix}-${Hex.encode(hash).slice(0, 16)}`);
+      return path.resolve(input.cwd, basePath);
     });
     return yield* resolveWorktreePath;
   });
@@ -10980,7 +10972,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     options: GitVcsDriver.CreateWorktreeOptions | undefined,
     resolveCommonDir: ReturnType<typeof readGitCommonDir>,
   ) {
-    const { basePath } = yield* locateWorktree(input, options, resolveCommonDir);
+    const basePath = yield* locateWorktree(input, options, resolveCommonDir);
     const targetBranch = input.newRefName ?? input.refName;
     const newRefName = input.newRefName;
     // Read sparse patterns before the branch exists so a missing pattern file leaves nothing behind.
@@ -11045,8 +11037,17 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       `${yield* resolveCommonDir}\0${targetBranch}`,
       Effect.gen(function* () {
         const worktreePath = input.path != null ? basePath : yield* chooseFreePath(basePath);
-        yield* claimRoot(input.cwd, worktreePath, options?.worktreesDirectory);
+        const setting = input.path == null ? (options?.worktreesDirectory ?? "") : "";
+        const extra = [
+          ...(options?.knownWorktreesDirectories ?? []),
+          ...(options?.worktreesDirectory ? [options.worktreesDirectory] : []),
+        ];
+        const snap = yield* worktreeRootGuard.snapshot(setting, extra);
+        const checkLocation = worktreeRootGuard
+          .claim(worktreePath, setting, extra, snap)
+          .pipe(Effect.mapError(rootError(input.cwd)));
         if (newRefName) {
+          yield* checkLocation;
           // Kept apart from the checkout so the shared-config lock only covers the tracking write.
           yield* createBranchAt(
             "GitVcsDriver.createWorktree.createBranch",
@@ -11070,7 +11071,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           const { commitSha } = yield* resolveCommit({ cwd: input.cwd, revision: ref });
           if (commitSha === early.commitSha) {
             yield* Deferred.await(early.ready).pipe(Effect.ignore);
-            yield* claimRoot(input.cwd, worktreePath, options?.worktreesDirectory);
+            yield* checkLocation;
           }
           // Only one move can succeed, so neither a second send nor its deletion can share it.
           const used = Deferred.await(early.ready).pipe(
@@ -11086,7 +11087,6 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           if (commitSha === early.commitSha && (yield* Effect.isSuccess(used)))
             return { worktreePath, cloned: null };
         }
-        if (newRefName) yield* claimRoot(input.cwd, worktreePath, options?.worktreesDirectory);
         const stockCheckout = executeGitWithStableDiagnostics(
           "GitVcsDriver.createWorktree",
           input.cwd,
@@ -11104,6 +11104,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           {
             fallbackErrorDetail: "git worktree add failed",
             runsAgainAfter: STOPPED_AT_UNFINISHED_WORKTREE,
+            beforeAttempt: checkLocation,
             // Large checkouts and post-checkout hooks can legitimately run for many
             // minutes; a fixed deadline kills them and leaves an orphaned worktree.
             timeoutMs: null,
@@ -11156,6 +11157,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
                   refName: checkoutRef,
                   checkoutWorkers,
                   lockReason,
+                  beforeWrite: checkLocation,
                 })
                 .pipe(
                   Effect.filterOrElse(
@@ -12500,8 +12502,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
     }),
     claimWorktreePath: Effect.fnUntraced(function* (input, options) {
-      if (!options.worktreesDirectory && !(yield* worktreeRootGuard.mayHaveCustomRoot)) return null;
-      return (yield* locateWorktree(input, options, readGitCommonDir(input.cwd))).chosen;
+      const setting = options.worktreesDirectory ?? "";
+      const extra = [...(options.knownWorktreesDirectories ?? []), ...(setting ? [setting] : [])];
+      const snap = yield* worktreeRootGuard.snapshot(setting, extra);
+      if (!snap.hasCustom) return null;
+      const basePath = yield* locateWorktree(input, options, readGitCommonDir(input.cwd));
+      const chosen = input.path != null ? basePath : yield* chooseFreePath(basePath);
+      yield* worktreeRootGuard
+        .claim(chosen, setting, extra, snap)
+        .pipe(Effect.mapError(rootError(input.cwd)));
+      return chosen;
     }),
     prepareWorktreeCheckout: checkoutCache?.prepare ?? (() => Effect.succeed(Effect.succeed(null))),
     updateWorktreeSubmodules,

@@ -202,6 +202,8 @@ export interface CreateWorktreeOptions {
   /** Null or omitted defers to the checkout's t3.json. */
   readonly submodules?: WorktreeSubmodules | null;
   readonly worktreesDirectory?: string;
+  /** Additional custom worktree directories from the running server's effective settings/policy. */
+  readonly knownWorktreesDirectories?: ReadonlyArray<string>;
   /** Clone the checkout from the macOS worktree checkout cache. */
   readonly fastCheckout?: boolean;
   /** From `prepareWorktreeCheckout`; its scope must stay open until the worktree exists. */

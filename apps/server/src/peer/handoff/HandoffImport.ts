@@ -207,8 +207,7 @@ const make = Effect.gen(function* () {
         .claim(worktreePath, worktreesSetting)
         .pipe(
           Effect.mapError(
-            (cause) =>
-              new HandoffGit.HandoffGitStepError({ step: "worktree", detail: cause.message }),
+            (c) => new HandoffGit.HandoffGitStepError({ step: "worktree", detail: c.message }),
           ),
         );
       const applied = yield* git

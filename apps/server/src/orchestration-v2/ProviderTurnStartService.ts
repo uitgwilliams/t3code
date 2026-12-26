@@ -50,6 +50,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Struct from "effect/Struct";
 import * as EffectAcpErrors from "effect-acp/errors";
 import * as ServerConfig from "../config.ts";
+import { findWorktreeRootUnavailableError } from "../worktreeRootGuard.ts";
 import {
   CLAUDE_PROVIDER,
   CLAUDE_QUERY_ENDED_BEFORE_TURN_DETAIL,
@@ -1523,7 +1524,9 @@ export const layer: Layer.Layer<
         const { worktreePath } = projection.thread;
         // Git can refuse the checkout, e.g. while the branch is checked out in the project folder.
         // A folder still missing gets the same recovery as one the provider finds missing.
+        const unavailable = findWorktreeRootUnavailableError(recreateResult.failure);
         const stillMissing =
+          unavailable === null &&
           worktreePath !== null &&
           !(yield* fileSystem.exists(worktreePath).pipe(Effect.orElseSucceed(() => true)));
         yield* settleStartFailure({
@@ -1532,7 +1535,7 @@ export const layer: Layer.Layer<
           error: recreateResult.failure,
           ...(stillMissing
             ? { code: WORKSPACE_MISSING_ERROR_CODE, message: missingWorkspaceMessage(worktreePath) }
-            : { message: recreateResult.failure.message }),
+            : { message: unavailable?.message ?? recreateResult.failure.message }),
         });
         return;
       }
