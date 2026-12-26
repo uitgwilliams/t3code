@@ -175,6 +175,7 @@ import {
   type GitHubViewerAccess,
   IMMEDIATELY_MERGEABLE,
   decodeRepoWorkflowRunsJson,
+  withoutStaleQueuedRuns,
   LenientPullRequestSummary,
   LenientPullRequestSummaryWithStacks,
 } from "./gitHubPullRequestJson.ts";
@@ -1726,7 +1727,7 @@ export const make = Effect.gen(function* () {
             host,
             operation,
             path: `repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}/actions/runs?status=${status}&per_page=100`,
-            decode: (raw) => decodeRepoWorkflowRunsJson(raw, observedAt),
+            decode: decodeRepoWorkflowRunsJson,
           }),
         { concurrency: 2 },
       ).pipe(
@@ -1738,7 +1739,9 @@ export const make = Effect.gen(function* () {
       );
       if (running == null || queued == null) return null;
       // A run can start between the two reads. Keep its running observation if both returned it.
-      const byId = new Map([...queued, ...running].map((run) => [run.id, run]));
+      const byId = new Map(
+        [...withoutStaleQueuedRuns(queued, observedAt), ...running].map((run) => [run.id, run]),
+      );
       return { runs: [...byId.values()].sort(comparePullRequestRepoWorkflowRuns), observedAt };
     }),
     {

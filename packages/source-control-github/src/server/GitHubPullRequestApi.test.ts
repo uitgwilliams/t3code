@@ -1,6 +1,8 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { afterEach, assert, expect, it, vi } from "@effect/vitest";
+import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
@@ -1522,6 +1524,43 @@ layer("GitHubPullRequestApi.layer", (it) => {
         "repos/acme/queue/actions/runs?status=in_progress&per_page=100",
         "repos/acme/queue/actions/runs?status=queued&per_page=100",
       ]);
+    }),
+  );
+
+  it.effect("drops a run queued for over a day from an unchanged queue", () =>
+    Effect.gen(function* () {
+      const api = yield* GitHubPullRequestApi.GitHubPullRequestApi;
+      const almostADayAgo = (yield* Clock.currentTimeMillis) - (24 * 60 - 15) * 60_000;
+      const queue = encodeJson({
+        total_count: 1,
+        workflow_runs: [
+          {
+            id: 51,
+            status: "queued",
+            created_at: DateTime.formatIso(DateTime.makeUnsafe(almostADayAgo)),
+          },
+        ],
+      });
+      mockedExecute.mockImplementation((call) => {
+        if (call.kind === "rest" && call.ifNoneMatch !== undefined) {
+          return Effect.succeed(output("", false, false, {}, 304));
+        }
+        const queued = call.kind === "rest" && call.path.includes("status=queued");
+        return Effect.succeed(
+          output(queued ? queue : encodeJson({ total_count: 0, workflow_runs: [] }), false, false, {
+            etag: 'W/"v1"',
+          }),
+        );
+      });
+      const read = api.listRepoWorkflowRuns({
+        cwd: "/w",
+        host: "github.com",
+        repository: "acme/stuck-queue",
+      });
+      expect((yield* read)?.runs.map((run) => run.id)).toEqual([51]);
+      yield* TestClock.adjust("30 minutes");
+      expect((yield* read)?.runs).toEqual([]);
+      expect(restCallsTo("status=queued").at(-1)).toMatchObject({ ifNoneMatch: 'W/"v1"' });
     }),
   );
 

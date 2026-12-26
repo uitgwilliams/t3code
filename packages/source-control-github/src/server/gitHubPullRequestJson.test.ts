@@ -9,6 +9,7 @@ import {
   toPullRequestWatchFingerprint,
   decodePullRequestFilesJson,
   decodeRepoWorkflowRunsJson,
+  withoutStaleQueuedRuns,
   decodePullRequestStacksJson,
   LenientPullRequestList,
   reviewThreadConversation,
@@ -58,9 +59,10 @@ it("omits attempts queued for over a day while retaining running runs", () => {
         run(5, "queued", "2026-12-07T12:00:00Z", 2, overADayAgo),
       ],
     }),
-    now,
   );
-  expect(Result.isSuccess(decoded) && decoded.success?.map((item) => item.id)).toEqual([2, 3, 4]);
+  const runs = (Result.isSuccess(decoded) && decoded.success) || [];
+  expect(runs).toHaveLength(5);
+  expect(withoutStaleQueuedRuns(runs, now).map((item) => item.id)).toEqual([2, 3, 4]);
 });
 
 const through =
