@@ -1,16 +1,10 @@
 import { RegistryContext } from "@effect/atom-react";
 import { Fragment } from "react";
 import { scopeThreadRef, scopedThreadKey } from "@t3tools/client-runtime/environment";
-import {
-  DEFAULT_CLIENT_SETTINGS,
-  EnvironmentId,
-  ProjectId,
-  ProviderDriverKind,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
-} from "@t3tools/contracts";
-import { AtomRegistry } from "effect/reactivity";
+import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
+import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import {
   ChevronDownIcon,
   CircleAlertIcon,

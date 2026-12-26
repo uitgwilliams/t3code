@@ -2,7 +2,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 // oxlint-disable effecttsgo/node-builtin-import -- Checked opens require O_NOFOLLOW and descriptor-relative paths.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
-import type { DeskReservation } from "@t3tools/contracts";
+import type { DeskReservation } from "@t3tools/contracts/desk";
 import * as Effect from "effect/Effect";
 
 import { deskSha256, parseDeskJson } from "./DeskJson.ts";

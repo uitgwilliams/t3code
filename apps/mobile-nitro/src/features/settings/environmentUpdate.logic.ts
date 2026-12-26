@@ -2,7 +2,7 @@ import {
   resolveServerUpdateOffer,
   type ServerUpdateState,
 } from "@t3tools/client-runtime/state/server";
-import type { ServerConfig } from "@t3tools/contracts";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { cliReleaseChannelOf, newestCliReleaseVersion } from "@t3tools/shared/cliRelease";
 import { compareSemverVersions } from "@t3tools/shared/semver";
 import * as Schema from "effect/Schema";

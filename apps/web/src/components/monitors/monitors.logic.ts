@@ -1,4 +1,5 @@
-import { AuthDiagnosticsReadScope, type MonitorMachine } from "@t3tools/contracts";
+import { AuthDiagnosticsReadScope } from "@t3tools/contracts/auth";
+import type { MonitorMachine } from "@t3tools/contracts/monitors";
 import { useOwnerWindow } from "../../lib/ownerWindow";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useEnvironmentPresentation } from "../../state/presentation";

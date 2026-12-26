@@ -1,17 +1,21 @@
 import {
   AuthOrchestrationReadScope,
   EnvironmentAuthorizationError,
-  EnvironmentId,
-  WS_METHODS,
   sessionGrantsScope,
   type AuthSessionState,
-  type OperationsStreamEvent,
-  type OperationsSubscribeInput,
-  type OperationsSummary,
-  type OperationsSummaryInput,
-  type OperationsViewInput,
-  type OperationsViewResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { WS_METHODS } from "@t3tools/contracts/rpc";
+import type {
+  OperationsStreamEvent,
+  OperationsSummary,
+  OperationsViewResult,
+} from "@t3tools/contracts/operations/m1";
+import type {
+  OperationsSubscribeInput,
+  OperationsSummaryInput,
+  OperationsViewInput,
+} from "@t3tools/contracts/operations/common";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
@@ -21,7 +25,9 @@ import * as Queue from "effect/Queue";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
-import { AsyncResult, Atom, AtomRegistry } from "effect/reactivity";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as Atom from "effect/reactivity/Atom";
 
 import * as EnvironmentRegistry from "../connection/registry.ts";
 import { connectionRouteId, connectionRoutes } from "../connection/routes.ts";

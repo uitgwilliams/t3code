@@ -1,4 +1,4 @@
-import type { MonitorHistory } from "@t3tools/contracts";
+import type { MonitorHistory } from "@t3tools/contracts/monitors";
 import { describe, expect, it } from "vite-plus/test";
 import {
   changeProcessSort,

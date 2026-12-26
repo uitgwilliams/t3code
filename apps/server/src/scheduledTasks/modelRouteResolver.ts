@@ -1,19 +1,22 @@
 import {
   ANTIGRAVITY_DEFAULT_MODEL,
-  type ModelSelection,
-  type ProjectId,
-  ProviderInstanceId,
   ProviderOptionSelection,
   ProviderOptionSelections,
+} from "@t3tools/contracts/model";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import {
+  type ProjectId,
   type ScheduledTaskId,
-  type ScheduledTaskModelRoute,
-  type ScheduledTaskModelRouteHoldReason,
-  type ServerProvider,
   type ThreadId,
   TrimmedNonEmptyString,
-  isProviderAvailable,
-  resolveProjectProviderInstanceEnabled,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type {
+  ScheduledTaskModelRoute,
+  ScheduledTaskModelRouteHoldReason,
+} from "@t3tools/contracts/scheduledTask";
+import { type ServerProvider, isProviderAvailable } from "@t3tools/contracts/server";
+import { resolveProjectProviderInstanceEnabled } from "@t3tools/contracts/settings";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
 import { createModelSelection } from "@t3tools/shared/model";
 import * as Duration from "effect/Duration";

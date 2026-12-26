@@ -1,12 +1,7 @@
-import type {
-  EnvironmentId,
-  OperationsViewResult,
-  OrchestrationV2RunStatus,
-  ProjectId,
-  RunId,
-  ThreadId,
-  ThreadPullRequestLink,
-} from "@t3tools/contracts";
+import type { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type { OperationsViewResult } from "@t3tools/contracts/operations/m1";
+import type { OrchestrationV2RunStatus } from "@t3tools/contracts/orchestrationV2";
+import type { ThreadPullRequestLink } from "@t3tools/contracts/threadPullRequest";
 import { parseGitRemoteRepository } from "@t3tools/shared/git";
 import type * as Effect from "effect/Effect";
 

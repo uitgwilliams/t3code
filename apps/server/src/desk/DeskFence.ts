@@ -1,12 +1,14 @@
 import {
   type CommandId,
-  type DeskAdvanceGeneration,
-  type DeskBootstrapFence,
-  type DeskFenceRow,
   type EnvironmentId,
   ProjectId,
   type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  DeskAdvanceGeneration,
+  DeskBootstrapFence,
+  DeskFenceRow,
+} from "@t3tools/contracts/desk";
 import * as Clock from "effect/Clock";
 import * as Config from "effect/Config";
 import * as Context from "effect/Context";
@@ -15,7 +17,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import type { SqlError } from "effect/sql/SqlError";
+import type * as SqlError from "effect/sql/SqlError";
 
 import { DeskError } from "./DeskError.ts";
 
@@ -45,7 +47,7 @@ export class DeskFence extends Context.Service<
     readonly isLiveRoot: (
       threadId: ThreadId,
       projectId: ProjectId,
-    ) => Effect.Effect<boolean, SqlError>;
+    ) => Effect.Effect<boolean, SqlError.SqlError>;
     readonly bootstrap: (input: DeskBootstrapFence) => Effect.Effect<DeskFenceRow, DeskError>;
     readonly advance: (input: DeskAdvanceGeneration) => Effect.Effect<DeskFenceRow, DeskError>;
   }

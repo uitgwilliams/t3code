@@ -1,4 +1,4 @@
-import type { MonitorsCiBairHost, MonitorsCiSnapshot } from "@t3tools/contracts";
+import type { MonitorsCiBairHost, MonitorsCiSnapshot } from "@t3tools/contracts/monitorsCi";
 import { part, plural, useGT, useMessages } from "gt-react";
 import { memo } from "react";
 import { useOpenLink } from "../../browser/useOpenLink";

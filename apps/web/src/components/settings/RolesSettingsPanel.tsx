@@ -1,13 +1,13 @@
 import { useAtomValue } from "@effect/atom-react";
+import { AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import {
-  AuthOrchestrationReadScope,
   RoleRoutingScopeId,
-  type EnvironmentId,
   type RoleRoutingRole,
   type RoleRoutingValidateDraftInput,
   type RoleRoutingValidateDraftResult,
   type RoleRoutingView,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/roleRouting";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   resolveRoleRoutingCache,
   rolesForScope,

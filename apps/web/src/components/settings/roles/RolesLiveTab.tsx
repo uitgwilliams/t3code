@@ -3,7 +3,7 @@ import {
   type RoleRoutingRole,
   type RoleRoutingScope,
   type RoleRoutingView,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/roleRouting";
 import {
   activeRouterGaps,
   openCodeJobs,

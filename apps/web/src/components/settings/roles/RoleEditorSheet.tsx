@@ -5,7 +5,7 @@ import type {
   RoleRoutingValidateDraftInput,
   RoleRoutingValidateDraftResult,
   RoleRoutingView,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/roleRouting";
 import {
   buildValidateDraftInput,
   draftTargetFromOption,
