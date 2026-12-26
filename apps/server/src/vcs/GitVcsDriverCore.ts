@@ -11886,6 +11886,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       worktreePath: target,
       force: input.force === true,
       allowUntracked: input.allowUntracked === true,
+      checkForget: worktreeRootGuard.checkForget,
       execute,
       run: (args, cwd) =>
         executeGitWithStableDiagnostics("GitVcsDriver.removeWorktree", cwd, args, {
@@ -11985,15 +11986,90 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         ["-c", "status.showUntrackedFiles=refuse", "worktree", "remove", "--", target],
         { timeoutMs: 15_000, allowNonZeroExit: true },
       );
+    const pruneFailure = (result: GitVcsDriver.ExecuteGitResult) =>
+      new GitCommandError({
+        operation: "GitVcsDriver.pruneWorktrees",
+        command: "git worktree remove",
+        cwd: input.cwd,
+        detail: result.stderr.trim() || "git worktree remove failed",
+        ...(result.exitCode === null ? {} : { exitCode: result.exitCode }),
+        stdoutLength: result.stdout.length,
+        stderrLength: result.stderr.length,
+      });
     const target = path.resolve(input.cwd, input.path);
-    const reason = `t3-forget ${target}`;
-    const { stderr } = yield* forget(target);
-    if (stderr.includes("/.git' does not exist") || stderr.includes(reason)) {
-      yield* withWorktreeCreationLock(reason, forgetEmptied(input.cwd, target, reason));
+    if (!(yield* worktreeRootGuard.mayHaveCustomRoot)) {
+      const reason = `t3-forget ${target}`;
+      const result = yield* forget(target);
+      if (result.stderr.includes("/.git' does not exist") || result.stderr.includes(reason)) {
+        yield* withWorktreeCreationLock(reason, forgetEmptied(input.cwd, target, reason));
+      } else if (result.stderr.includes("cannot remove a locked working tree")) {
+        return yield* pruneFailure(result);
+      }
+      const held =
+        input.branch === undefined ? null : yield* readBranchWorktree(input.cwd, input.branch);
+      if (held) {
+        const heldResult = yield* forget(held);
+        if (heldResult.stderr.includes("cannot remove a locked working tree"))
+          return yield* pruneFailure(heldResult);
+      }
+      return;
     }
+
+    const listed = yield* executeWorktreeList("GitVcsDriver.pruneWorktrees.list", input.cwd, [], {
+      timeoutMs: 15_000,
+      allowNonZeroExit: true,
+      maxOutputBytes: 16 * 1024 * 1024,
+    });
+    const listFailed = listed.exitCode !== 0 || listed.stdoutTruncated;
+    const registeredPaths: string[] = [];
+    let branchRegistered: string | null = null;
+    if (!listFailed) {
+      let current: string | null = null;
+      const wantRef = input.branch === undefined ? null : `branch refs/heads/${input.branch}`;
+      for (const line of listed.stdout.split("\0")) {
+        if (line === "") current = null;
+        else if (line.startsWith("worktree "))
+          registeredPaths.push((current = line.slice("worktree ".length)));
+        else if (current !== null && line === wantRef) branchRegistered = current;
+      }
+    }
+    const foldPath = (p: string) => {
+      const normalized = path.normalize(path.resolve(p));
+      return hostPlatform === "win32" || hostPlatform === "darwin"
+        ? normalized.toLowerCase()
+        : normalized;
+    };
+    const targetKeys = new Set([
+      foldPath(target),
+      foldPath(yield* worktreeRootGuard.resolveLocation(target)),
+    ]);
+    const matchedTarget = listFailed
+      ? target
+      : (registeredPaths.find((p) => targetKeys.has(foldPath(p))) ?? null);
     const held =
-      input.branch === undefined ? null : yield* readBranchWorktree(input.cwd, input.branch);
-    if (held) yield* forget(held);
+      input.branch === undefined
+        ? null
+        : (branchRegistered ?? ((yield* readBranchWorktree(input.cwd, input.branch)) || null));
+    const candidates = new Map<string, string>();
+    for (const candidate of [matchedTarget, held]) {
+      if (candidate !== null) candidates.set(foldPath(candidate), candidate);
+    }
+
+    const existsSafe = (p: string) => fileSystem.exists(p).pipe(Effect.orElseSucceed(() => true));
+    for (const candidate of candidates.values()) {
+      const present = yield* existsSafe(candidate);
+      if (present && (yield* existsSafe(path.join(candidate, ".git")))) continue;
+      yield* worktreeRootGuard.checkForget(candidate).pipe(Effect.mapError(rootError(input.cwd)));
+      if (present || (yield* existsSafe(candidate))) continue;
+      const result = yield* forget(candidate);
+      if (
+        result.exitCode === 0 ||
+        isMissingWorktreeStderr(result.stderr) ||
+        (yield* existsSafe(candidate))
+      )
+        continue;
+      return yield* pruneFailure(result);
+    }
   });
 
   const deleteLocalBranch: GitVcsDriver.GitVcsDriver["Service"]["deleteLocalBranch"] = Effect.fn(

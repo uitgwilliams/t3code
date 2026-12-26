@@ -3189,7 +3189,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           });
           const driver = yield* makeGitVcsDriverCore().pipe(
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            Effect.provide(layerServerConfig),
+            Effect.provide(Layer.fresh(layerServerConfig)),
           );
           const error =
             action === "switch"
@@ -3638,7 +3638,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           });
           const driver = yield* makeGitVcsDriverCore().pipe(
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            Effect.provide(layerServerConfig),
+            Effect.provide(Layer.fresh(layerServerConfig)),
           );
 
           const preview = yield* driver.getReviewDiffPreview({
@@ -3690,7 +3690,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           );
           const driver = yield* makeGitVcsDriverCore().pipe(
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            Effect.provide(layerServerConfig),
+            Effect.provide(Layer.fresh(layerServerConfig)),
           );
           const full = yield* driver
             .getReviewDiffPreview({ cwd, sourceKind: "working-tree" })
@@ -9349,7 +9349,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           );
           const driver = yield* makeGitVcsDriverCore().pipe(
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            Effect.provide(layerServerConfig),
+            Effect.provide(Layer.fresh(layerServerConfig)),
           );
           const finished = yield* Ref.make<ReadonlyArray<{ ok: boolean; detail: string | null }>>(
             [],
@@ -9779,7 +9779,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           );
           const driver = yield* makeGitVcsDriverCore().pipe(
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            Effect.provide(layerServerConfig),
+            Effect.provide(Layer.fresh(layerServerConfig)),
           );
 
           yield* driver.removeWorktree({ cwd, path: worktreePath });
@@ -10092,7 +10092,9 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const livePath = pathService.join(worktreesRoot, "live");
         const awayPath = pathService.join(worktreesRoot, "away");
         const emptiedPath = pathService.join(worktreesRoot, "emptied");
-        const driver = yield* GitVcsDriver.GitVcsDriver;
+        const driver = yield* GitVcsDriver.make.pipe(
+          Effect.provide(Layer.fresh(layerServerConfig)),
+        );
 
         for (const [path, name] of [
           [stalePath, "feature/stale"],
@@ -10200,7 +10202,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           );
           const driver = yield* makeGitVcsDriverCore().pipe(
             Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-            Effect.provide(layerServerConfig),
+            Effect.provide(Layer.fresh(layerServerConfig)),
           );
 
           const result = yield* Effect.result(driver.removeWorktree({ cwd, path: worktreePath }));

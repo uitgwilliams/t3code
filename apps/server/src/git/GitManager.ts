@@ -99,7 +99,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { extractBranchNameFromRemoteRef } from "./remoteRefs.ts";
 import { detachStackFrame } from "./detachStackFrame.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { isWorktreeRootUnavailableError } from "../worktreeRootGuard.ts";
+import { findWorktreeRootUnavailableError } from "../worktreeRootGuard.ts";
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isAliasOfUpstreamHead, isNonRepositoryGitStderr } from "../vcs/GitVcsDriverCore.ts";
@@ -4781,13 +4781,8 @@ export const make = Effect.gen(function* () {
         ) {
           return false;
         }
-        yield* gitCore.execute({
-          operation: "GitManager.preparePullRequestThread.releaseWorktree",
-          cwd: input.cwd,
-          args: ["worktree", "remove", "--", reservedPath],
-          timeoutMs: 15_000,
-        });
-        return true;
+        yield* gitCore.pruneWorktrees({ cwd: input.cwd, path: reservedPath });
+        return !(yield* fileSystem.exists(reservedPath).pipe(Effect.orElseSucceed(() => true)));
       });
 
       const createPullRequestWorktree = Effect.fn("createPullRequestWorktree")(function* (
@@ -4815,10 +4810,13 @@ export const make = Effect.gen(function* () {
             // Git words the refusal differently when the new worktree gets the deleted one's path,
             // so the entry decides, not the reason. A locked entry stays and the refusal is reported.
             GitCommandError: (error) =>
-              isWorktreeRootUnavailableError(error.cause)
+              findWorktreeRootUnavailableError(error) !== null
                 ? Effect.fail(error)
                 : releaseDeletedWorktree().pipe(
-                    Effect.orElseSucceed(() => false),
+                    Effect.catchIf(
+                      (releaseError) => findWorktreeRootUnavailableError(releaseError) === null,
+                      () => Effect.succeed(false),
+                    ),
                     Effect.flatMap((released) => (released ? create : Effect.fail(error))),
                   ),
           }),

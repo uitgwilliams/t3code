@@ -68,6 +68,7 @@ import { forkParked } from "./serverActivation.ts";
 import * as Settings from "./serverSettings.ts";
 import * as TerminalManager from "./terminal/Manager.ts";
 import { isFilesystemRoot, managedWorktreesDirectories } from "./worktreesDirectory.ts";
+import { findWorktreeRootUnavailableError, makeWorktreeRootGuard } from "./worktreeRootGuard.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
 import * as GitVcsDriver from "./vcs/GitVcsDriver.ts";
 import { isNonRepositoryGitStderr } from "./vcs/GitVcsDriverCore.ts";
@@ -586,6 +587,7 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const taskFolders = yield* TaskFolders.TaskFolders;
+  const rootGuard = yield* makeWorktreeRootGuard;
   const platform = yield* HostProcess.Platform;
   const limits: StorageCleanupSweepLimits = {
     ...DEFAULT_SWEEP_LIMITS,
@@ -2457,8 +2459,28 @@ const make = Effect.gen(function* () {
         if (commits === null) return "unpublished commits";
         const unpublished = yield* commitsOutsideRemotes(commonDir, commits, [], commonDir);
         if (unpublished?.length !== 0) return "unpublished commits";
+        const rootRefusal = yield* rootGuard.checkForget(expected).pipe(
+          Effect.as<string | null>(null),
+          Effect.catch((error) => Effect.succeed(error.message)),
+        );
+        if (rootRefusal !== null) return rootRefusal;
         if (yield* fs.exists(worktree)) return "worktree path is in use";
-        yield* fs.remove(adminDir, { recursive: true });
+        if (yield* rootGuard.mayHaveCustomRoot) {
+          yield* cleanupGit(
+            [
+              `--git-dir=${commonDir}`,
+              "-c",
+              "status.showUntrackedFiles=refuse",
+              "worktree",
+              "remove",
+              "--",
+              expected,
+            ],
+            commonDir,
+          );
+        } else {
+          yield* fs.remove(adminDir, { recursive: true });
+        }
         entries.push({
           ...entry,
           outcome: "removed",
@@ -4113,16 +4135,27 @@ const make = Effect.gen(function* () {
             const repository = yield* worktreeRepository(worktreePath);
             const blockedBeforeRemoval = yield* blockedSinceCheck(true);
             if (blockedBeforeRemoval !== null) return keep(blockedBeforeRemoval);
-            yield* removeLinkedWorktree({
+            const rootRefusal = yield* removeLinkedWorktree({
               operation: "StorageCleanup.cleanupGit",
               cwd: repository,
               worktreePath,
               // Git requires force for submodules; recursive checks above cannot make removal atomic.
               force: submodules.force,
               allowUntracked: settings.worktreeKeepWhen === "tracked-changes",
+              checkForget: rootGuard.checkForget,
               execute: git.execute,
               run: cleanupGit,
-            }).pipe(Effect.tapError(() => noteLeftover(adminDir, entry)));
+            }).pipe(
+              Effect.as<string | null>(null),
+              Effect.catch((error) => {
+                const unavailable = findWorktreeRootUnavailableError(error);
+                return unavailable !== null
+                  ? Effect.succeed(unavailable.message)
+                  : Effect.fail(error);
+              }),
+              Effect.tapError(() => noteLeftover(adminDir, entry)),
+            );
+            if (rootRefusal !== null) return keep(rootRefusal);
             entries.push({ ...entry, outcome: "removed", reason: sentence(removalReason), bytes });
             yield* gitManager.invalidateStatus(project.workspaceRoot);
             // Preserve branch/path so ProviderTurnStartService can recreate the checkout on resume.

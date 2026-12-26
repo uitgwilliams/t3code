@@ -38,7 +38,16 @@ export class WorktreeRootUnavailableError extends Schema.TaggedError<WorktreeRoo
       : `${base} If this is the right folder, put an empty file named ${WORKTREE_ROOT_CONFIRM} in it.`;
   }
 }
-export const isWorktreeRootUnavailableError = Schema.is(WorktreeRootUnavailableError);
+const isWorktreeRootUnavailableError = Schema.is(WorktreeRootUnavailableError);
+export const findWorktreeRootUnavailableError = (
+  cause: unknown,
+  depth = 4,
+): WorktreeRootUnavailableError | null =>
+  isWorktreeRootUnavailableError(cause)
+    ? cause
+    : depth > 0 && typeof cause === "object" && cause !== null && "cause" in cause
+      ? findWorktreeRootUnavailableError((cause as { readonly cause: unknown }).cause, depth - 1)
+      : null;
 
 const notFound = (e: { readonly reason: { readonly _tag: string } }) =>
   e.reason._tag === "NotFound";
@@ -283,5 +292,45 @@ export const makeWorktreeRootGuard = Effect.gen(function* () {
     }
   }, checks.withPermits(1));
 
-  return { claim, mayHaveCustomRoot: Effect.map(knownRoots(""), (k) => k.hasCustom) };
+  const checkForget = Effect.fnUntraced(function* (target: string) {
+    const { directories, records, recordsUnread, settingsUnread, hasCustom } =
+      yield* knownRoots("");
+    if (!hasCustom) return;
+    const unreadable = err(
+      target,
+      `T3's settings or its records in ${recordsDir} could not be read`,
+      false,
+    );
+    if (recordsUnread || settingsUnread) return yield* unreadable;
+    const lexical = path.resolve(target);
+    const real = yield* location(lexical);
+    const defaultReal = yield* location(defaultRoot);
+    const inDefault =
+      (contains(defaultRoot, lexical) || contains(defaultReal, lexical)) &&
+      contains(defaultReal, real) &&
+      fold(real) !== fold(defaultReal);
+    const customDirs = new Set<string>();
+    for (const root of directories) {
+      customDirs.add(root);
+      customDirs.add(yield* location(root));
+    }
+    for (const rec of records) {
+      customDirs.add(rec.path);
+      customDirs.add(rec.realPath);
+    }
+    const inCustom = [...customDirs].some((dir) => contains(dir, lexical) || contains(dir, real));
+    if (inDefault && !inCustom) return;
+    return yield* err(
+      target,
+      "its folder is missing outside the default worktrees folder, so T3 will not forget its Git registration (if you deleted it on purpose, run `git worktree prune`)",
+      false,
+    );
+  }, checks.withPermits(1));
+
+  return {
+    claim,
+    checkForget,
+    resolveLocation: location,
+    mayHaveCustomRoot: Effect.map(knownRoots(""), (k) => k.hasCustom),
+  };
 });

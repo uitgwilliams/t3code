@@ -2173,3 +2173,123 @@ it.live.skipIf(!symlinksSupported)(
       }),
     ),
 );
+
+it.live(
+  "keeps task mapping, Git registrations, and skips teardown when checkouts are missing in a custom, nested custom, or locked location (B-4, F-2)",
+  () =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, repository, run } = yield* fixture;
+        const project = yield* repository("shop");
+        const lib = yield* repository("shop/vendor/lib");
+        const tornDown = path.join(tmp, "torn-down");
+        yield* fileSystem.writeFileString(
+          path.join(project, "t3.json"),
+          JSON.stringify({
+            worktreeLayout: {
+              remove: `node -e "require('fs').writeFileSync(${JSON.stringify(tornDown)}, 'ran')"`,
+            },
+          }),
+        );
+        state.workspaceRoot = project;
+        state.trackedFolders = tracked(lib);
+        yield* approveLayoutCommands;
+        const taskFolders = yield* TaskFolders.TaskFolders;
+
+        // 1. Whole task folder on an unplugged custom drive: remove reports kept, teardown skipped,
+        // Git registrations and task-folder store mapping survive, removeWorktree fails.
+        const drive = path.join(tmp, "custom-drive");
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+          worktreesDirectory: drive,
+        });
+        const customTask = yield* create("custom-remove", [{ path: lib }]);
+        yield* fileSystem.rename(drive, `${drive}-unplugged`);
+
+        const customResult = yield* taskFolders.remove({
+          root: customTask.taskFolder.root,
+          force: true,
+          forget: true,
+          projectCommands: "permitted",
+        });
+        assert.isNotEmpty(customResult.kept);
+        assert.isTrue(customResult.kept.some((entry) => entry.reason.includes("is not available")));
+        assert.isFalse(yield* fileSystem.exists(tornDown));
+        assert.deepEqual(
+          yield* taskFolders.find(customTask.taskFolder.root),
+          customTask.taskFolder,
+        );
+        assert.include(yield* run(project, "worktree", "list", "--porcelain"), "custom-remove");
+        assert.include(yield* run(lib, "worktree", "list", "--porcelain"), "custom-remove");
+
+        const explicitRefusal = yield* taskFolders
+          .removeWorktree({
+            cwd: project,
+            path: customTask.taskFolder.root,
+            force: true,
+            projectCommands: "permitted",
+          })
+          .pipe(Effect.flip);
+        assert.include(explicitRefusal.message, "is not available");
+        assert.deepEqual(
+          yield* taskFolders.find(customTask.taskFolder.root),
+          customTask.taskFolder,
+        );
+
+        // 2. Task folder in default location with a nested custom repository whose drive is away.
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+          worktreesDirectory: "",
+        });
+        const nestedTask = yield* create("nested-remove", [{ path: lib }]);
+        const nestedCheckout = nestedTask.taskFolder.repositories[0]!.worktreePath;
+        yield* (yield* makeWorktreeRootGuard).claim(nestedCheckout, nestedCheckout);
+        yield* fileSystem.rename(nestedCheckout, `${nestedCheckout}-unplugged`);
+
+        const nestedResult = yield* taskFolders.remove({
+          root: nestedTask.taskFolder.root,
+          force: true,
+          forget: true,
+          projectCommands: "permitted",
+        });
+        assert.isTrue(
+          nestedResult.kept.some(
+            (entry) => entry.path === nestedCheckout && entry.reason.includes("is not available"),
+          ),
+        );
+        assert.isFalse(yield* fileSystem.exists(tornDown));
+        assert.isNotNull(yield* taskFolders.find(nestedTask.taskFolder.root));
+        assert.include(yield* run(lib, "worktree", "list", "--porcelain"), "nested-remove");
+
+        // 3. Task folder in default location with a missing locked checkout: prune fails and keeps mapping.
+        const lockedTask = yield* create("locked-remove", [{ path: lib }]);
+        const lockedCheckout = lockedTask.taskFolder.repositories[0]!.worktreePath;
+        yield* run(lib, "worktree", "lock", "--reason", "hold", lockedCheckout);
+        yield* fileSystem.remove(lockedCheckout, { recursive: true });
+
+        const lockedResult = yield* taskFolders.remove({
+          root: lockedTask.taskFolder.root,
+          force: true,
+          forget: true,
+          projectCommands: "permitted",
+        });
+        assert.isTrue(
+          lockedResult.kept.some(
+            (entry) => entry.path === lockedCheckout && entry.reason.includes("locked"),
+          ),
+        );
+        assert.isNotNull(yield* taskFolders.find(lockedTask.taskFolder.root));
+        assert.include(yield* run(lib, "worktree", "list", "--porcelain"), "locked-remove");
+
+        // Near miss: a missing unlocked checkout in the default folder IS forgotten and removed.
+        yield* run(lib, "worktree", "unlock", lockedCheckout);
+        const defaultRemoved = yield* taskFolders.remove({
+          root: lockedTask.taskFolder.root,
+          force: true,
+          forget: true,
+          projectCommands: "permitted",
+        });
+        assert.isEmpty(defaultRemoved.kept);
+        assert.isNull(yield* taskFolders.find(lockedTask.taskFolder.root));
+        assert.notInclude(yield* run(lib, "worktree", "list", "--porcelain"), "locked-remove");
+      }),
+    ),
+);

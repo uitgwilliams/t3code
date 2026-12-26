@@ -350,3 +350,60 @@ it.effect.skipIf(!symlinksSupported)(
       ),
     ),
 );
+
+it.effect(
+  "refuses rollback restore when an old registration sits in a custom location until pruned (B-5, B-6)",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const config = yield* ServerConfig.ServerConfig;
+      const parent = yield* fs.realPath(
+        yield* fs.makeTempDirectoryScoped({ prefix: "t3-rollback-custom-stale-" }),
+      );
+      const workspaceRoot = path.join(parent, "repo");
+      const drive = path.join(parent, "drive");
+      const worktreePath = path.join(drive, "repo", "feature");
+
+      yield* Effect.gen(function* () {
+        const vcsProcess = yield* VcsProcess.VcsProcess;
+        const git = (...args: ReadonlyArray<string>) =>
+          vcsProcess.run({
+            operation: "CheckpointRollbackService.test.stale",
+            command: "git",
+            cwd: workspaceRoot,
+            args,
+          });
+        yield* fs.makeDirectory(workspaceRoot);
+        yield* git("init", "-b", "main");
+        yield* git("config", "user.email", "rollback@example.test");
+        yield* git("config", "user.name", "Rollback");
+        yield* git("commit", "--allow-empty", "-m", "initial");
+        yield* (yield* makeWorktreeRootGuard).claim(drive, drive);
+        yield* git("worktree", "add", "-b", branch, worktreePath);
+        yield* seedThread(workspaceRoot, worktreePath);
+        // Hand-delete the checkout while the custom drive is mounted and marked.
+        yield* fs.remove(worktreePath, { recursive: true });
+
+        const service = yield* CheckpointRollbackService.CheckpointRollbackServiceV2;
+        const refusal = yield* service
+          .execute({ threadId, providerThreadId, checkpointId, scopeId, restoreFiles: true })
+          .pipe(Effect.flip);
+
+        const clientMessage = CheckpointRollbackService.rollbackFailureClientMessage(refusal);
+        assert.include(clientMessage, "Settings → Worktrees");
+        assert.include(clientMessage, "git worktree prune");
+        assert.include(
+          (yield* git("worktree", "list", "--porcelain")).stdout,
+          `branch refs/heads/${branch}`,
+        );
+      }).pipe(Effect.provide(makeRollbackLayer({ config, worktreesDirectory: drive })));
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-rollback-custom-stale-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+);

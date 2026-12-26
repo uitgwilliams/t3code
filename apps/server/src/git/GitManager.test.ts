@@ -5761,6 +5761,64 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       }),
   );
 
+  it.effect(
+    "does not forget a missing custom worktree via releaseDeletedWorktree when preparing a PR thread (B-1, B-5)",
+    () =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(repoDir);
+        const originDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", originDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(repoDir, ["checkout", "-b", "feature/pr-reserved"]);
+        NodeFS.writeFileSync(NodePath.join(repoDir, "reserved.txt"), "reserved\n");
+        yield* runGit(repoDir, ["add", "reserved.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "PR branch"]);
+        yield* runGit(repoDir, ["push", "origin", "HEAD:refs/pull/84/head"]);
+        yield* runGit(repoDir, ["checkout", "main"]);
+
+        const drive = yield* makeTempDir("t3code-drive-reserved-");
+        const reservedWorktree = NodePath.join(drive, "reserved");
+        yield* runGit(repoDir, ["worktree", "add", reservedWorktree, "feature/pr-reserved"]);
+
+        const { manager } = yield* makeManager({
+          providerScenario: {
+            pullRequest: {
+              number: 84,
+              title: "Reserved PR",
+              url: "https://github.com/pingdotgg/codething-mvp/pull/84",
+              baseRefName: "main",
+              headRefName: "feature/pr-reserved",
+              state: "open",
+            },
+          },
+          serverSettings: {
+            worktreesDirectory: "",
+            previousWorktreesDirectories: [drive],
+          },
+          beforeStart: (guard) =>
+            guard
+              .claim(drive, drive)
+              .pipe(
+                Effect.andThen(Effect.sync(() => NodeFS.renameSync(drive, `${drive}-unplugged`))),
+                Effect.orDie,
+              ),
+        });
+
+        const refusal = yield* preparePullRequestThread(manager, {
+          cwd: repoDir,
+          reference: "84",
+          mode: "worktree",
+        }).pipe(Effect.flip);
+
+        expect(refusal.message).toContain("is not available");
+        expect(refusal.message).toContain("git worktree prune");
+        expect((yield* runGit(repoDir, ["worktree", "list", "--porcelain"])).stdout).toContain(
+          "refs/heads/feature/pr-reserved",
+        );
+      }),
+  );
+
   it.effect.each([
     { localBranch: "ahead", expectedHead: "local", isOnPullRequestHead: false },
     { localBranch: "behind", expectedHead: "pull request", isOnPullRequestHead: true },

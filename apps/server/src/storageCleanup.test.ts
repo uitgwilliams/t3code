@@ -43,6 +43,7 @@ import type { TerminalSummary } from "@t3tools/contracts/terminal";
 import { XcodeGitLocation } from "@t3tools/shared/shell";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ServerConfig from "./config.ts";
+import { makeWorktreeRootGuard } from "./worktreeRootGuard.ts";
 import * as StorageCleanup from "./storageCleanup.ts";
 import { storageCleanupPullRequestMerged, storageCleanupThreadIdle } from "./storageCleanup.ts";
 import * as CheckpointCaptureIndex from "./vcs/checkpointCaptureIndex.ts";
@@ -7461,5 +7462,116 @@ describe("bounded storage cleanup sweeps", () => {
           ),
       );
     });
+
+    it.live(
+      "keeps registration and reports kept when a custom drive disappears after the final activity check (B-2, F-12)",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            const fixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnDelete: true,
+              worktreeAfterDays: null,
+              worktreeSettledAfterDays: null,
+            });
+            const customDrive = yield* fixture.fs.realPath(
+              yield* fixture.fs.makeTempDirectoryScoped({ prefix: "cleanup-lost-drive-" }),
+            );
+            const customWorktree = `${customDrive}/feature-lost`;
+            yield* fixture.command(fixture.repo, [
+              "worktree",
+              "add",
+              "-b",
+              "feature-lost",
+              customWorktree,
+            ]);
+            fixture.setSettings({ worktreesDirectory: customDrive });
+            yield* (yield* makeWorktreeRootGuard)
+              .claim(customDrive, customDrive)
+              .pipe(Effect.provideService(ServerConfig.ServerConfig, fixture.config));
+            // Stopped session on the worktree exercises blockedSinceCheck -> isLive right before removal.
+            fixture.setOpenSessionCwd(customWorktree);
+            fixture.setSessionLive(false);
+            fixture.setThreads([]);
+            fixture.setDeletedThreads([
+              shell({
+                id: ThreadId.make("lost-drive-thread"),
+                branch: "feature-lost",
+                worktreePath: customWorktree,
+                deletedAt: at(-20 * DAY_MS),
+              }),
+            ]);
+
+            let sawRepository = false;
+            let unplugged = false;
+            fixture.setOnGitExecute((input) => {
+              if (input.operation === "StorageCleanup.worktreeRepository") sawRepository = true;
+              return Effect.void;
+            });
+            fixture.setOnLiveCheck(
+              Effect.suspend(() => {
+                if (!sawRepository || unplugged) return Effect.void;
+                unplugged = true;
+                return fixture.fs
+                  .rename(customDrive, `${customDrive}-unplugged`)
+                  .pipe(Effect.orDie);
+              }),
+            );
+
+            const report = yield* fixture.service.runNow;
+            expect(unplugged).toBe(true);
+            expect(report.entries.find((entry) => entry.path === customWorktree)).toMatchObject({
+              outcome: "kept",
+              reason: expect.stringContaining("Settings → Worktrees"),
+            });
+            const listed = (yield* fixture.command(fixture.repo, [
+              "worktree",
+              "list",
+              "--porcelain",
+            ])).stdout;
+            expect(listed).toContain("refs/heads/feature-lost");
+            expect(
+              yield* fixture.fs.exists(`${fixture.config.stateDir}/storage-cleanup-leftovers.json`),
+            ).toBe(false);
+
+            // retryLeftovers also refuses to delete leftover Git metadata on an empty mount point (B-1).
+            yield* fixture.fs.rename(`${customDrive}-unplugged`, customDrive);
+            const adminDir = (yield* fixture.command(customWorktree, [
+              "rev-parse",
+              "--absolute-git-dir",
+            ])).stdout.trim();
+            yield* fixture.fs.rename(customDrive, `${customDrive}-unplugged`);
+            yield* fixture.fs.makeDirectory(customDrive, { recursive: true });
+            yield* fixture.fs.writeFileString(
+              `${fixture.config.stateDir}/storage-cleanup-leftovers.json`,
+              JSON.stringify([
+                {
+                  adminDir,
+                  entry: {
+                    kind: "worktree",
+                    outcome: "kept",
+                    reason: "Leftover",
+                    path: customWorktree,
+                    projectPath: fixture.repo,
+                    threadId: ThreadId.make("lost-drive-thread"),
+                    threadTitle: "Lost",
+                    bytes: null,
+                    files: null,
+                  },
+                },
+              ]),
+            );
+            fixture.setDeletedThreads([]);
+            const retryReport = yield* fixture.service.runNow;
+            expect(
+              retryReport.entries.find((entry) => entry.path === customWorktree),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: expect.stringContaining("Settings → Worktrees"),
+            });
+            expect(yield* fixture.fs.exists(adminDir)).toBe(true);
+          }),
+        ),
+    );
   });
 });

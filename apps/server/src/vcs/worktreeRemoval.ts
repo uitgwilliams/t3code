@@ -11,6 +11,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Stream from "effect/Stream";
 
 import { parseGitfileTarget } from "../project/worktreeContainer.ts";
+import type { WorktreeRootUnavailableError } from "../worktreeRootGuard.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 
 const INDEX_LIST_MAX_BYTES = 64 * 1024 * 1024;
@@ -216,6 +217,7 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
   readonly worktreePath: string;
   readonly force: boolean;
   readonly allowUntracked?: boolean;
+  readonly checkForget: (worktreePath: string) => Effect.Effect<void, WorktreeRootUnavailableError>;
   readonly execute: GitVcsDriver.GitVcsDriver["Service"]["execute"];
   readonly run: (args: ReadonlyArray<string>, cwd: string) => Effect.Effect<A, E, R>;
 }) {
@@ -264,6 +266,18 @@ export const removeLinkedWorktree = Effect.fn("WorktreeRemoval.removeLinkedWorkt
     Effect.orElseSucceed(() => false),
   );
   if (!linked) {
+    yield* input.checkForget(path.resolve(input.cwd, input.worktreePath)).pipe(
+      Effect.mapError(
+        (cause) =>
+          new GitCommandError({
+            operation: input.operation,
+            command: "git worktree remove",
+            cwd: input.cwd,
+            detail: cause.message,
+            cause,
+          }),
+      ),
+    );
     return yield* input.run(
       [
         // Git's own check honors status.showUntrackedFiles=no and would delete untracked files.

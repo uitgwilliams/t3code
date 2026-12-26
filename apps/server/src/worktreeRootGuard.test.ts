@@ -501,18 +501,234 @@ it.live("looks thread history up through its covering index (D-7)", () =>
   ),
 );
 
-it.live("leaves removal and pruning behavior unchanged in Part A (A-5)", () =>
-  run(({ driver, cwd, create, unplug, registered }) =>
+it.live(
+  "refuses core removal and pruning of missing custom checkouts, including mounted/empty-marker roots, while removing present ones (B-1, B-2, F-11)",
+  () =>
+    run(({ fileSystem, path, driver, cwd, drive, create, refused, unplug, plugIn, registered }) =>
+      Effect.gen(function* () {
+        const missing = yield* create("part-b-missing");
+        const mounted = yield* create("part-b-mounted");
+        const present = yield* create("part-b-present");
+
+        // Unplugged drive: missing folder and empty mount point both refuse remove and prune.
+        yield* unplug();
+        const removeMsg = yield* refused(
+          driver.removeWorktree({ cwd, path: missing, force: true }),
+        );
+        assert.include(removeMsg, "git worktree prune");
+        assert.notInclude(removeMsg, WORKTREE_ROOT_CONFIRM);
+        const pruneMsg = yield* refused(
+          driver.pruneWorktrees({ cwd, path: missing, branch: "part-b-missing" }),
+        );
+        assert.include(pruneMsg, "git worktree prune");
+        assert.include(yield* registered, "refs/heads/part-b-missing");
+
+        // Empty mount point with an empty marker file never authorizes forgetting (F-11).
+        yield* fileSystem.makeDirectory(missing, { recursive: true });
+        yield* fileSystem.writeFileString(path.join(drive, WORKTREE_ROOT_MARKER), "");
+        yield* refused(driver.removeWorktree({ cwd, path: missing, force: true }));
+        yield* refused(driver.pruneWorktrees({ cwd, path: missing, branch: "part-b-missing" }));
+        assert.include(yield* registered, "refs/heads/part-b-missing");
+
+        // Reconnect drive: deleting a checkout by hand under a mounted, marked custom root
+        // still refuses forgetting (B-1 dropped marker evidence for forgetting).
+        yield* fileSystem.remove(drive, { recursive: true });
+        yield* plugIn();
+        yield* fileSystem.remove(mounted, { recursive: true });
+        yield* refused(driver.removeWorktree({ cwd, path: mounted, force: true }));
+        yield* refused(driver.pruneWorktrees({ cwd, path: mounted, branch: "part-b-mounted" }));
+        assert.include(yield* registered, "refs/heads/part-b-mounted");
+
+        // Near miss: an ordinary present checkout under a custom folder is still removed.
+        yield* driver.removeWorktree({ cwd, path: present, force: true });
+        assert.isFalse(yield* fileSystem.exists(present));
+        assert.notInclude(yield* registered, "refs/heads/part-b-present");
+      }),
+    ),
+);
+
+it.live(
+  "refuses pruning and removal under policy-only roots, broken settings, corrupt records, nested roots, and repointed aliases (F-1, F-3)",
+  () =>
+    run(
+      ({
+        fileSystem,
+        path,
+        config,
+        parent,
+        cwd,
+        drive,
+        driver,
+        create,
+        refused,
+        saveSettings,
+        unplug,
+        registered,
+      }) =>
+        Effect.gen(function* () {
+          // Nested custom folder inside default + sibling default checkout.
+          const nested = path.join(config.worktreesDir, "nested-custom");
+          const nestedCheckout = yield* create("nested-branch", nested);
+          const defaultCheckout = yield* create("default-branch", "");
+          yield* unplug(nested);
+          yield* fileSystem.remove(defaultCheckout, { recursive: true });
+
+          // Nested custom checkout refuses both removeWorktree and pruneWorktrees (F-3).
+          yield* refused(driver.removeWorktree({ cwd, path: nestedCheckout, force: true }));
+          yield* refused(
+            driver.pruneWorktrees({ cwd, path: nestedCheckout, branch: "nested-branch" }),
+          );
+          assert.include(yield* registered, "refs/heads/nested-branch");
+
+          // Broken settings fail closed even for a default-folder checkout (F-1).
+          yield* saveSettings('{ "worktreesDirectory": ');
+          yield* refused(driver.removeWorktree({ cwd, path: defaultCheckout, force: true }));
+          yield* refused(
+            driver.pruneWorktrees({ cwd, path: defaultCheckout, branch: "default-branch" }),
+          );
+          assert.include(yield* registered, "refs/heads/default-branch");
+
+          // With readable settings, near miss: missing checkout in the default folder IS forgotten.
+          yield* saveSettings("{}");
+          yield* driver.pruneWorktrees({ cwd, path: defaultCheckout, branch: "default-branch" });
+          assert.notInclude(yield* registered, "refs/heads/default-branch");
+          assert.include(yield* registered, "refs/heads/nested-branch");
+
+          // Repointed symlink alias: old physical path stays protected even when marker moved (F-3).
+          if (symlinksSupported) {
+            const oldMount = path.join(config.worktreesDir, "old-mount");
+            const newMount = path.join(parent, "new-mount");
+            const alias = path.join(parent, "alias-root");
+            yield* fileSystem.makeDirectory(oldMount, { recursive: true });
+            yield* fileSystem.symlink(oldMount, alias);
+            const viaAlias = yield* create("alias-branch", alias);
+            const physical = path.join(oldMount, path.relative(alias, viaAlias));
+            yield* fileSystem.rename(oldMount, newMount);
+            yield* fileSystem.remove(alias);
+            yield* fileSystem.symlink(newMount, alias);
+            yield* refused(driver.removeWorktree({ cwd, path: physical, force: true }));
+            yield* refused(driver.pruneWorktrees({ cwd, path: physical, branch: "alias-branch" }));
+            assert.include(yield* registered, "refs/heads/alias-branch");
+          }
+
+          // Policy-only custom root refuses pruning when unplugged (F-1).
+          const policyPath = path.join(parent, "policy-prune.json");
+          yield* fileSystem.writeFileString(
+            policyPath,
+            JSON.stringify({
+              schemaVersion: 1,
+              organization: "Example Corp",
+              settings: { worktreesDirectory: { value: drive, locked: true } },
+            }),
+          );
+          const policyDriver = yield* GitVcsDriver.make.pipe(
+            Effect.provide(
+              ConfigProvider.layer(
+                ConfigProvider.fromEnv({ env: { T3CODE_DEV_MANAGED_POLICY_PATH: policyPath } }),
+              ),
+            ),
+          );
+          const policyCreated = yield* policyDriver.createWorktree(
+            { cwd, path: null, refName: "main", newRefName: "policy-prune" },
+            { worktreesDirectory: drive },
+          );
+          yield* unplug(drive);
+          yield* refused(
+            policyDriver.pruneWorktrees({
+              cwd,
+              path: policyCreated.worktree.path,
+              branch: "policy-prune",
+            }),
+          );
+          assert.include(yield* registered, "refs/heads/policy-prune");
+
+          // Corrupt record file fails closed even for default-folder removal/prune (F-1).
+          const default2 = yield* create("default-corrupt", "");
+          yield* fileSystem.remove(default2, { recursive: true });
+          yield* fileSystem.writeFileString(
+            path.join(config.stateDir, "worktree-roots", "bad-record"),
+            "{corrupt",
+          );
+          yield* refused(driver.removeWorktree({ cwd, path: default2, force: true }));
+          yield* refused(driver.pruneWorktrees({ cwd, path: default2, branch: "default-corrupt" }));
+          assert.include(yield* registered, "refs/heads/default-corrupt");
+        }),
+    ),
+);
+
+it.live(
+  "keeps malformed gitdir backlinks, locked entries, and reappearing folders untouched during targeted prune (B-3, F-9, F-13)",
+  () =>
+    run(({ fileSystem, path, config, cwd, drive, driver, git, create, registered }) =>
+      Effect.gen(function* () {
+        // Seed one known custom root so mixed-root targeted pruning is active.
+        yield* create("custom-present", drive);
+
+        // Malformed gitdir backlink: admin directory must survive pruning (F-9).
+        const badPath = path.join(config.worktreesDir, "repo", "bad-link");
+        yield* git("worktree", "add", "--detach", badPath);
+        const badGitFile = (yield* fileSystem.readFileString(path.join(badPath, ".git"))).trim();
+        const badAdmin = path.resolve(badPath, badGitFile.slice("gitdir: ".length));
+        yield* fileSystem.writeFileString(
+          path.join(badAdmin, "gitdir"),
+          `${path.join(badPath, "not-a-gitfile")}\n`,
+        );
+        yield* fileSystem.remove(badPath, { recursive: true });
+        yield* driver.pruneWorktrees({ cwd, path: badPath });
+        assert.isTrue(yield* fileSystem.exists(badAdmin));
+
+        // Locked missing entry in default folder: prune refuses and keeps registration (B-4, F-9).
+        const lockedPath = yield* create("locked-default", "");
+        yield* git("worktree", "lock", "--reason", "keep-entry", lockedPath);
+        yield* fileSystem.remove(lockedPath, { recursive: true });
+        const lockFailure = yield* driver
+          .pruneWorktrees({ cwd, path: lockedPath, branch: "locked-default" })
+          .pipe(Effect.flip);
+        assert.include(lockFailure.message, "locked");
+        assert.include(yield* registered, "refs/heads/locked-default");
+
+        // Folder reappears after the initial absence check, before git worktree remove (B-3, F-13).
+        const reappearing = yield* create("reappearing", "");
+        const parked = `${reappearing}-parked`;
+        yield* fileSystem.rename(reappearing, parked);
+        let existsChecks = 0;
+        const reappearingDriver = yield* GitVcsDriver.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            exists: (target) => {
+              if (target === reappearing) {
+                existsChecks++;
+                if (existsChecks === 2) {
+                  return fileSystem
+                    .rename(parked, reappearing)
+                    .pipe(Effect.andThen(fileSystem.exists(target)));
+                }
+              }
+              return fileSystem.exists(target);
+            },
+          }),
+        );
+        yield* reappearingDriver.pruneWorktrees({
+          cwd,
+          path: reappearing,
+          branch: "reappearing",
+        });
+        assert.isAtLeast(existsChecks, 2);
+        assert.isTrue(yield* fileSystem.exists(path.join(reappearing, ".git")));
+        assert.include(yield* registered, "refs/heads/reappearing");
+      }),
+    ),
+);
+
+it.live("preserves default-only prune behavior without touching the database (F-6)", () =>
+  run(({ fileSystem, path, config, cwd, driver, create, registered }) =>
     Effect.gen(function* () {
-      const target = yield* create("part-a-remove");
-      const pruned = yield* create("part-a-prune");
-      yield* unplug();
-      // Part A does not block removeWorktree or pruneWorktrees (deferred to Part B).
-      yield* driver.removeWorktree({ cwd, path: target, force: true });
-      yield* driver.pruneWorktrees({ cwd, path: pruned, branch: "part-a-prune" });
-      const listed = yield* registered;
-      assert.notInclude(listed, "refs/heads/part-a-remove");
-      assert.notInclude(listed, "refs/heads/part-a-prune");
+      const target = yield* create("default-only-prune", "");
+      yield* fileSystem.remove(target, { recursive: true });
+      yield* driver.pruneWorktrees({ cwd, path: target, branch: "default-only-prune" });
+      assert.notInclude(yield* registered, "refs/heads/default-only-prune");
+      assert.isFalse(yield* fileSystem.exists(path.join(config.stateDir, "worktree-roots")));
+      assert.isFalse(yield* fileSystem.exists(config.dbPath));
     }),
   ),
 );
