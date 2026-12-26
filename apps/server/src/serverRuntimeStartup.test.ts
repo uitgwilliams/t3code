@@ -13,6 +13,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   RuntimeRequestId,
+  ScheduledTaskUpsertInput,
   ThreadId,
   TrimmedNonEmptyString,
   VcsProcessSpawnError,
@@ -20,6 +21,7 @@ import {
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
@@ -35,9 +37,17 @@ import * as NetAddress from "effect/net/NetAddress";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 
+import { type CapturedTurn, makeCapturingCodexAdapter } from "../testkit/CapturingCodexAdapter.ts";
 import * as ProviderTurnStartServiceTestkit from "../testkit/ProviderTurnStartFixtures.ts";
+import {
+  makeScheduledTaskServiceLayer,
+  type ScheduledTaskDepsOptions,
+} from "../testkit/ScheduledTaskHarness.ts";
 import * as EnvironmentAuth from "./auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "./auth/ServerSecretStore.ts";
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
@@ -80,6 +90,7 @@ import * as WorktreeSetupTracker from "./project/WorktreeSetupTracker.ts";
 import * as ProviderInstallationGate from "./provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "./provider/ProviderInstanceRegistry.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
+import * as ScheduledTaskService from "./scheduledTasks/ScheduledTaskService.ts";
 import { ServerActivation } from "./serverActivation.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerRuntimeStartup from "./serverRuntimeStartup.ts";
@@ -377,6 +388,10 @@ const layerStartupDependencies = (options: {
     layerAuth,
     layerServerEnvironment,
     ServerLifecycleEvents.layer,
+    Layer.succeed(
+      ScheduledTaskService.ScheduledTimers,
+      ScheduledTaskService.ScheduledTimers.of({ stop: Effect.void }),
+    ),
     layerGit,
     layerWorkflow,
     Keybindings.layer.pipe(Layer.provide(layerCoreBase)),
@@ -967,4 +982,252 @@ it.effect("automatic pull only updates enabled, behind, clean default-branch che
     ).pipe(Effect.provide([git, workflow]));
     assert.deepStrictEqual(pulled, ["/inherited"]);
   }),
+);
+
+const decodeUpsertInput = Schema.decodeEffect(ScheduledTaskUpsertInput);
+const shutdownThreadId = ThreadId.make("shutdown-steer");
+const shutdownModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+const scheduledPrompt = "Update the notes.";
+
+/** One server process on `sql`: the scheduler, orchestrator and sessions, plus the real startup. */
+const startScheduledServer = (
+  sql: SqlClient.SqlClient,
+  cwd: string,
+  harness: Pick<ScheduledTaskDepsOptions, "decorateThreadManagement" | "wrapProjectionStore"> = {},
+) =>
+  Effect.gen(function* () {
+    const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+    const sessionClosed = yield* Deferred.make<void>();
+    const base = makeCapturingCodexAdapter(turns, {
+      response: "done",
+      modelSelection: shutdownModel,
+      holdTurn: Effect.never,
+    });
+    const adapter: ProviderAdapter.ProviderAdapter["Service"] = {
+      ...base,
+      openSession: (input) =>
+        Effect.addFinalizer(() => Deferred.succeed(sessionClosed, undefined)).pipe(
+          Effect.andThen(base.openSession(input)),
+        ),
+    };
+    const servicesScope = yield* Scope.make();
+    yield* Effect.addFinalizer(() => Scope.close(servicesScope, Exit.void));
+    const startupScope = yield* Scope.make();
+    yield* Effect.addFinalizer(() => Scope.close(startupScope, Exit.void));
+    const dependencies = yield* Layer.buildWithScope(
+      Layer.fresh(layerStartupDependencies({ cwd })),
+      servicesScope,
+    );
+    const services = yield* Layer.buildWithScope(
+      Layer.fresh(makeScheduledTaskServiceLayer({ sql, adapters: [adapter], ...harness })),
+      servicesScope,
+    );
+    const context = Context.merge(dependencies, services);
+    const startup = yield* Layer.buildWithScope(
+      Layer.fresh(ServerRuntimeStartup.layerWithOptions()),
+      startupScope,
+    ).pipe(Effect.provide(context));
+    yield* Effect.gen(function* () {
+      const service = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+      yield* service.markHttpListening;
+      yield* service.awaitCommandReady;
+    }).pipe(Effect.provide(startup));
+    return {
+      context,
+      turns,
+      sessionClosed,
+      /** The startup's own finalizer, with the scheduler and sessions still up. */
+      runShutdownHook: Scope.close(startupScope, Exit.void),
+      exit: Scope.close(servicesScope, Exit.void),
+    };
+  });
+
+/** A turn running on the thread, and a one-time task due in a minute that joins it. */
+const seedRunningTurnAndTask = Effect.fn("seedRunningTurnAndTask")(function* (cwd: string) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const projectId = ProjectId.make("shutdown-project");
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    createdBy: "user",
+    creationSource: "web",
+    commandId: CommandId.make("shutdown:create"),
+    threadId: shutdownThreadId,
+    projectId,
+    title: "Shutdown",
+    modelSelection: shutdownModel,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: cwd,
+  });
+  yield* orchestrator.dispatch({
+    type: "message.dispatch",
+    createdBy: "user",
+    creationSource: "web",
+    commandId: CommandId.make("shutdown:active"),
+    threadId: shutdownThreadId,
+    messageId: MessageId.make("shutdown:active"),
+    text: "active",
+    attachments: [],
+    modelSelection: shutdownModel,
+    dispatchMode: { type: "start_immediately" },
+  });
+  const turnRunning = orchestrator
+    .getThreadProjection(shutdownThreadId)
+    .pipe(
+      Effect.map(
+        ({ runs, providerTurns }) =>
+          runs[0]?.status === "running" && providerTurns[0]?.status === "running",
+      ),
+    );
+  yield* TestClock.adjust("1 second").pipe(
+    Effect.andThen(turnRunning),
+    Effect.repeat({ until: (running) => running, times: 30 }),
+    Effect.tap((running) => Effect.sync(() => assert.isTrue(running))),
+  );
+  const service = yield* ScheduledTaskService.ScheduledTaskService;
+  const now = yield* DateTime.now;
+  yield* service.upsert(
+    yield* decodeUpsertInput({
+      title: "Nightly notes",
+      prompt: scheduledPrompt,
+      enabled: true,
+      schedule: { type: "once", runAt: DateTime.formatIso(DateTime.add(now, { minutes: 1 })) },
+      projectId,
+      threadId: shutdownThreadId,
+      sendMode: "auto",
+      workspaceStrategy: { type: "root" },
+      modelSelection: shutdownModel,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+    }),
+  );
+});
+
+const readScheduledRow = (sql: SqlClient.SqlClient) =>
+  sql<{ readonly status: string; readonly runCount: number; readonly error: string | null }>`
+    SELECT last_run_status AS "status", run_count AS "runCount", last_run_error AS "error"
+    FROM scheduled_tasks
+  `.pipe(Effect.map((rows) => rows[0]));
+
+const scheduledMessages = Effect.gen(function* () {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const { messages } = yield* orchestrator.getThreadProjection(shutdownThreadId);
+  return messages.filter((message) => message.text === scheduledPrompt).length;
+});
+
+const withShutdownFixture = <A, E>(
+  test: (sql: SqlClient.SqlClient, cwd: string) => Effect.Effect<A, E, Scope.Scope>,
+) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-07-01T08:00:00.000Z"));
+    const fs = yield* FileSystem.FileSystem;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-shutdown-hook-" });
+    yield* test(yield* SqlClient.SqlClient, cwd);
+  }).pipe(Effect.scoped, Effect.provide([NodeServices.layer, Sqlite.layerMemory]));
+
+it.effect("the shutdown hook leaves a one-time steer it cuts off to run once after restart", () =>
+  withShutdownFixture((sql, cwd) =>
+    Effect.gen(function* () {
+      const armed = yield* Ref.make(false);
+      const reached = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const server = yield* startScheduledServer(sql, cwd, {
+        // The orchestrator reads this just before it looks the provider session up.
+        wrapProjectionStore: (store) => ({
+          ...store,
+          hasRunInterruptRequest: (threadId, runId) =>
+            Ref.get(armed).pipe(
+              Effect.flatMap((hold) =>
+                hold
+                  ? Deferred.succeed(reached, undefined).pipe(
+                      Effect.andThen(Deferred.await(release)),
+                    )
+                  : Effect.void,
+              ),
+              Effect.andThen(store.hasRunInterruptRequest(threadId, runId)),
+            ),
+        }),
+      });
+      yield* seedRunningTurnAndTask(cwd).pipe(Effect.provide(server.context));
+      yield* Ref.set(armed, true);
+      yield* TestClock.adjust("66 seconds");
+      yield* Deferred.await(reached);
+      yield* Deferred.await(server.sessionClosed).pipe(
+        Effect.andThen(Deferred.succeed(release, undefined)),
+        Effect.forkScoped,
+      );
+      yield* server.runShutdownHook;
+      yield* TestClock.adjust("6 seconds");
+      assert.deepInclude(yield* readScheduledRow(sql), { status: "running", runCount: 0 });
+      yield* server.exit;
+      assert.deepInclude(yield* readScheduledRow(sql), { status: "running", runCount: 0 });
+
+      const next = yield* startScheduledServer(sql, cwd);
+      yield* TestClock.adjust("6 seconds");
+      yield* TestClock.adjust("6 seconds");
+      assert.deepInclude(yield* readScheduledRow(sql), { status: "succeeded", runCount: 1 });
+      assert.equal(yield* scheduledMessages.pipe(Effect.provide(next.context)), 1);
+    }),
+  ),
+);
+
+it.effect("the shutdown hook leaves a prompt accepted just before it as sent", () =>
+  withShutdownFixture((sql, cwd) =>
+    Effect.gen(function* () {
+      const accepted = yield* Deferred.make<void>();
+      const server = yield* startScheduledServer(sql, cwd, {
+        decorateThreadManagement: (real) => ({
+          ...real,
+          sendToThread: (input) =>
+            real.sendToThread(input).pipe(
+              Effect.tap(() => Deferred.succeed(accepted, undefined)),
+              Effect.andThen(Effect.never),
+            ),
+        }),
+      });
+      yield* seedRunningTurnAndTask(cwd).pipe(Effect.provide(server.context));
+      yield* TestClock.adjust("66 seconds");
+      yield* Deferred.await(accepted);
+      yield* server.runShutdownHook;
+      yield* server.exit;
+
+      const next = yield* startScheduledServer(sql, cwd);
+      yield* TestClock.adjust("6 seconds");
+      yield* TestClock.adjust("6 seconds");
+      assert.equal(yield* scheduledMessages.pipe(Effect.provide(next.context)), 1);
+      assert.notEqual((yield* readScheduledRow(sql))?.status, "running");
+    }),
+  ),
+);
+
+it.effect("the shutdown hook closes sessions 2 seconds after a timed run ignores it", () =>
+  withShutdownFixture((sql, cwd) =>
+    Effect.gen(function* () {
+      const reached = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const server = yield* startScheduledServer(sql, cwd, {
+        decorateThreadManagement: (real) => ({
+          ...real,
+          sendToThread: () =>
+            Deferred.succeed(reached, undefined).pipe(
+              Effect.andThen(Deferred.await(release)),
+              Effect.andThen(Effect.die("released")),
+              Effect.uninterruptible,
+            ),
+        }),
+      });
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+      yield* seedRunningTurnAndTask(cwd).pipe(Effect.provide(server.context));
+      yield* TestClock.adjust("66 seconds");
+      yield* Deferred.await(reached);
+      const hook = yield* Effect.forkScoped(server.runShutdownHook);
+      yield* TestClock.adjust("1900 millis");
+      assert.isFalse(yield* Deferred.isDone(server.sessionClosed));
+      yield* TestClock.adjust("100 millis");
+      yield* Fiber.join(hook);
+      assert.isTrue(yield* Deferred.isDone(server.sessionClosed));
+      assert.deepInclude(yield* readScheduledRow(sql), { status: "running", runCount: 0 });
+    }),
+  ),
 );
