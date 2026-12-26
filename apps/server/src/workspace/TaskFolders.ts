@@ -66,6 +66,7 @@ import {
   type RemoveEmptyDirectoryError,
 } from "../vcs/removeEmptyDirectory.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
+import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
@@ -459,6 +460,7 @@ const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const config = yield* ServerConfig.ServerConfig;
   const settings = yield* ServerSettings.ServerSettingsService;
+  const rootGuard = yield* makeWorktreeRootGuard;
   const projects = yield* ProjectStore.ProjectStoreV2;
   const git = yield* GitWorkflowService.GitWorkflowService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
@@ -993,13 +995,24 @@ const make = Effect.gen(function* () {
       return true;
     });
 
+  const checkRoot = (operation: "create" | "add-repository", target: string, setting?: string) =>
+    rootGuard
+      .claim(target, setting)
+      .pipe(
+        Effect.mapError(
+          (cause) => new TaskFolderError({ operation, detail: cause.message, cause }),
+        ),
+      );
+
   const allocateRoot = Effect.fn("TaskFolders.allocateRoot")(function* (
     taskPlan: TaskFolderPlan,
     branch: string,
   ) {
+    const { worktreesDirectory } = yield* settings.getSettings.pipe(
+      Effect.orElseSucceed(() => ({ worktreesDirectory: "" })),
+    );
     const parent = resolveWorktreesDirectory(
-      (yield* settings.getSettings.pipe(Effect.orElseSucceed(() => ({ worktreesDirectory: "" }))))
-        .worktreesDirectory,
+      worktreesDirectory,
       config.worktreesDir,
       path,
       yield* HostProcess.HomeDirectory,
@@ -1027,12 +1040,14 @@ const make = Effect.gen(function* () {
       `${prefix}-${Hex.encode(hash).slice(0, 16)}`,
     );
     const allocateFailed = fail("create", "Could not create the worktree folder");
-    yield* fileSystem
-      .makeDirectory(path.dirname(base), { recursive: true })
-      .pipe(Effect.mapError(allocateFailed));
     // Made here, not just found free: two creations on one branch must not share a folder.
     for (let suffix = 1; ; suffix++) {
       const root = suffix === 1 ? base : `${base}-${suffix}`;
+      if (yield* exists(root)) continue;
+      yield* checkRoot("create", root, worktreesDirectory);
+      yield* fileSystem
+        .makeDirectory(path.dirname(root), { recursive: true })
+        .pipe(Effect.mapError(allocateFailed));
       const claimed = yield* fileSystem.makeDirectory(root).pipe(
         Effect.as(true),
         Effect.catchIf(
@@ -1801,6 +1816,7 @@ const make = Effect.gen(function* () {
             `${folder.name} lies outside the folders this thread's worktree was laid out for. Start a new worktree thread to include it.`,
           );
         const worktreePath = mapped(taskFolder, repositoryPath);
+        yield* checkRoot("add-repository", worktreePath);
         const insideLinkedProject =
           !taskFolder.projectIsWorktree &&
           isWithinRoot(path, repositoryPath, taskFolder.projectRoot) &&
@@ -2092,6 +2108,9 @@ const make = Effect.gen(function* () {
     projectCommands,
     recreate,
   }) {
+    const checkouts = taskFolder.repositories.map((repository) => repository.worktreePath);
+    for (const target of [taskFolder.root, taskFolder.projectPath, ...checkouts])
+      yield* checkRoot("create", target);
     const restoreFailed = fail("create", "Could not restore the worktrees");
     const unlinked = yield* Effect.filter(taskFolder.repositories, (repository) =>
       linkedGitDir(repository).pipe(Effect.map((gitDir) => gitDir === null)),

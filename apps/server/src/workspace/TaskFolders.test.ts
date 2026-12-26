@@ -8,6 +8,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFSP from "node:fs/promises";
 import type * as NodeNet from "node:net";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import { assert, it } from "@effect/vitest";
 import { EventId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
@@ -28,6 +29,8 @@ import { makeThread, threadCreatedEvent } from "../../testkit/PersistenceFixture
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolders from "./TaskFolders.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
@@ -1981,4 +1984,192 @@ it.live.each([
       assert.deepEqual((yield* taskFolders.find(taskFolder.root))?.repositories, []);
     }),
   ),
+);
+
+it.live("makes no task folder while its custom location is missing (C-4)", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, run, repository } = yield* fixture;
+      const api = yield* repository("shop/api");
+      const web = yield* repository("shop/web");
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(api, web);
+      const worktreesDirectory = path.join(tmp, "drive", "worktrees");
+      yield* (yield* ServerSettings.ServerSettingsService).updateSettings({ worktreesDirectory });
+      const made = yield* create("first", [{ path: api }]);
+      state.thread = { worktreePath: made.taskFolder.root, branch: made.branch };
+      yield* fileSystem.rename(worktreesDirectory, `${worktreesDirectory}-unplugged`);
+
+      const taskFolders = yield* TaskFolders.TaskFolders;
+      const creation = yield* create("second", [{ path: api }]).pipe(Effect.flip);
+      const added = yield* taskFolders
+        .addRepository({ threadId, repositoryPath: web })
+        .pipe(Effect.flip);
+      const restored = yield* taskFolders
+        .restore({
+          taskFolder: made.taskFolder,
+          branch: made.branch,
+          projectCommands: "permitted",
+          recreate: () => Effect.die("must not recreate"),
+        })
+        .pipe(Effect.flip);
+
+      for (const error of [creation, added, restored]) {
+        assert.include(String((error as { readonly detail?: string }).detail), "not available");
+      }
+      assert.equal(yield* fileSystem.exists(worktreesDirectory), false);
+      assert.equal(yield* run(api, "branch", "--list", "second"), "");
+      assert.equal(yield* run(web, "branch", "--list", "first"), "");
+    }),
+  ),
+);
+
+it.live("checks the -2 task-folder collision root before creating it (A-2)", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, run, repository } = yield* fixture;
+      const api = yield* repository("shop/api");
+      state.workspaceRoot = path.join(tmp, "shop");
+      state.trackedFolders = tracked(api);
+      const worktreesDirectory = path.join(tmp, "drive", "worktrees");
+      yield* (yield* ServerSettings.ServerSettingsService).updateSettings({ worktreesDirectory });
+      const first = yield* create("collide");
+      // Free the branch while leaving the base folder occupied so allocation picks `-2`.
+      yield* run(
+        api,
+        "worktree",
+        "remove",
+        "--force",
+        first.taskFolder.repositories[0]!.worktreePath,
+      );
+      yield* run(api, "branch", "-D", "collide");
+      yield* fileSystem.makeDirectory(first.taskFolder.root, { recursive: true });
+      const secondRoot = `${first.taskFolder.root}-2`;
+      const guard = yield* makeWorktreeRootGuard;
+      yield* guard.claim(secondRoot, secondRoot);
+      yield* fileSystem.rename(secondRoot, `${secondRoot}-unplugged`);
+
+      const refusal = yield* create("collide").pipe(Effect.flip);
+      assert.include(String((refusal as { readonly detail?: string }).detail), "is not available");
+      assert.isFalse(yield* fileSystem.exists(secondRoot));
+      assert.equal(yield* run(api, "branch", "--list", "collide"), "");
+    }),
+  ),
+);
+
+it.live("restores nothing while the location of one of its checkouts is missing (A-4)", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, repository } = yield* fixture;
+      const project = yield* repository("shop");
+      const lib = yield* repository("shop/vendor/lib");
+      state.workspaceRoot = project;
+      state.trackedFolders = tracked(lib);
+      const { taskFolder, branch } = yield* create("first", [{ path: lib }]);
+      const checkout = taskFolder.repositories[0]!.worktreePath;
+      yield* (yield* makeWorktreeRootGuard).claim(checkout, checkout);
+      yield* fileSystem.rename(checkout, path.join(tmp, "unplugged"));
+      yield* fileSystem.remove(taskFolder.projectPath, { recursive: true });
+      const taskFolders = yield* TaskFolders.TaskFolders;
+
+      const refusal = yield* taskFolders
+        .restore({
+          taskFolder,
+          branch,
+          projectCommands: "permitted",
+          recreate: () => Effect.die("must not recreate"),
+        })
+        .pipe(Effect.flip);
+
+      assert.include(refusal.message, "is not available");
+      assert.isFalse(yield* fileSystem.exists(taskFolder.projectPath));
+      assert.deepEqual(yield* taskFolders.find(taskFolder.root), taskFolder);
+    }),
+  ),
+);
+
+it.live("restores nothing from a different folder at its location's path (A-4)", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, repository } = yield* fixture;
+      const project = yield* repository("shop");
+      const lib = yield* repository("shop/vendor/lib");
+      state.workspaceRoot = project;
+      state.trackedFolders = tracked(lib);
+      const worktreesDirectory = path.join(tmp, "drive", "worktrees");
+      yield* (yield* ServerSettings.ServerSettingsService).updateSettings({ worktreesDirectory });
+      const { taskFolder, branch } = yield* create("first", [{ path: lib }]);
+      assert.lengthOf(taskFolder.repositories, 1);
+      state.trackedFolders = [];
+      yield* fileSystem.writeFileString(
+        path.join(project, "t3.json"),
+        JSON.stringify({ ignoreRepositories: ["vendor/lib"] }),
+      );
+      yield* fileSystem.rename(worktreesDirectory, `${worktreesDirectory}-unplugged`);
+      yield* fileSystem.makeDirectory(path.join(taskFolder.repositories[0]!.worktreePath, ".git"), {
+        recursive: true,
+      });
+      const taskFolders = yield* TaskFolders.TaskFolders;
+
+      const refusal = yield* taskFolders
+        .restore({
+          taskFolder,
+          branch,
+          projectCommands: "permitted",
+          recreate: () => Effect.die("must not recreate"),
+        })
+        .pipe(Effect.flip);
+
+      assert.include(refusal.message, "is not available");
+      assert.deepEqual(yield* taskFolders.find(taskFolder.root), taskFolder);
+    }),
+  ),
+);
+
+it.live.skipIf(!symlinksSupported)(
+  "restores nothing at an old physical path when its alias moved to the remounted drive (A-1, A-4)",
+  () =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, repository } = yield* fixture;
+        const project = yield* repository("shop");
+        const lib = yield* repository("shop/vendor/lib");
+        state.workspaceRoot = project;
+        state.trackedFolders = tracked(lib);
+        const oldMount = path.join(tmp, "mount-a");
+        const movedMount = path.join(tmp, "mount-b");
+        const alias = path.join(tmp, "alias-wt");
+        yield* fileSystem.makeDirectory(oldMount, { recursive: true });
+        yield* fileSystem.symlink(oldMount, alias);
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({
+          worktreesDirectory: alias,
+        });
+        const { taskFolder, branch } = yield* create("first", [{ path: lib }]);
+        const physicalFolder = {
+          ...taskFolder,
+          root: path.join(oldMount, path.relative(alias, taskFolder.root)),
+          projectPath: path.join(oldMount, path.relative(alias, taskFolder.projectPath)),
+          repositories: taskFolder.repositories.map((repo) => ({
+            ...repo,
+            worktreePath: path.join(oldMount, path.relative(alias, repo.worktreePath)),
+          })),
+        };
+        yield* fileSystem.rename(oldMount, movedMount);
+        yield* fileSystem.remove(alias);
+        yield* fileSystem.symlink(movedMount, alias);
+        const taskFolders = yield* TaskFolders.TaskFolders;
+
+        const refusal = yield* taskFolders
+          .restore({
+            taskFolder: physicalFolder,
+            branch,
+            projectCommands: "permitted",
+            recreate: () => Effect.die("must not recreate"),
+          })
+          .pipe(Effect.flip);
+
+        assert.include(refusal.message, "is not available");
+        assert.isFalse(yield* fileSystem.exists(oldMount));
+      }),
+    ),
 );

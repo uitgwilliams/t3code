@@ -429,7 +429,55 @@ it.layer(layerBase, { excludeTestServices: true })("PullRequestReviewGuideServic
         cwd.startsWith(path.join(worktreesDirectory, "review-guide-")),
         `checkout ${cwd} is outside ${worktreesDirectory}`,
       );
-      assert.deepStrictEqual(yield* fs.readDirectory(worktreesDirectory), []);
+      // Only the folder's marker stays behind.
+      assert.deepStrictEqual(yield* fs.readDirectory(worktreesDirectory), [".t3-worktrees-root"]);
+    }),
+  );
+
+  it.effect("makes no checkout when the worktree location goes away during the fetch", () =>
+    Effect.gen(function* () {
+      const repositories = yield* makeRepositories;
+      const fs = yield* FileSystem.FileSystem;
+      const driver = yield* GitVcsDriver.GitVcsDriver;
+      const worktreesDirectory = `${repositories.root}/drive`;
+      yield* git(repositories.workspace, ["update-ref", "-d", "refs/remotes/origin/feature"]);
+      let unplugged = false;
+      const service = yield* makeService({
+        ...repositories,
+        stored: yield* Deferred.make<void>(),
+        worktreesDirectory,
+        identity: {
+          ...ACME_APP,
+          canonicalKey: "github.com/acme/drive-lost",
+          displayName: "acme/drive-lost",
+          name: "drive-lost",
+        },
+        gitDriver: {
+          ...driver,
+          execute: (call) =>
+            Effect.gen(function* () {
+              if (call.args[0] === "fetch" && !unplugged) {
+                unplugged = true;
+                yield* fs
+                  .rename(worktreesDirectory, `${worktreesDirectory}-unplugged`)
+                  .pipe(Effect.orDie);
+              }
+              return yield* driver.execute(call);
+            }),
+        },
+        generate: () => Effect.die("must not generate"),
+      });
+      const guideReference = { ...reference, repository: "acme/drive-lost" };
+      const runs = yield* watchRuns;
+      yield* runs.generate(service, guideReference);
+      const { run } = yield* runs.settled(service, guideReference);
+
+      assert.isTrue(unplugged);
+      assert.strictEqual(run?._tag, "Failed");
+      assert.include(run?._tag === "Failed" ? run.detail : "", "is not available");
+      assert.isFalse(yield* fs.exists(worktreesDirectory));
+      const checkouts = yield* git(repositories.workspace, ["worktree", "list"]);
+      assert.lengthOf(checkouts.trim().split("\n"), 1);
     }),
   );
 

@@ -99,6 +99,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { extractBranchNameFromRemoteRef } from "./remoteRefs.ts";
 import { detachStackFrame } from "./detachStackFrame.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { isWorktreeRootUnavailableError } from "../worktreeRootGuard.ts";
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isAliasOfUpstreamHead, isNonRepositoryGitStderr } from "../vcs/GitVcsDriverCore.ts";
@@ -4790,17 +4791,19 @@ export const make = Effect.gen(function* () {
       });
 
       const createPullRequestWorktree = Effect.fn("createPullRequestWorktree")(function* (
+        creationSettings: Effect.Success<typeof readWorktreeCreationSettings>,
+        worktreePath: string | null,
         onWorktreeClaimed?: (path: string) => Effect.Effect<void>,
       ) {
         const create = gitCore.createWorktree(
           {
             cwd: input.cwd,
             refName: localPullRequestBranch,
-            path: null,
+            path: worktreePath,
           },
           {
             ...(onWorktreeClaimed ? { progress: { onWorktreeClaimed } } : {}),
-            ...(yield* readWorktreeCreationSettings),
+            ...creationSettings,
             submodules: yield* projectSettingsFor(input).pipe(
               Effect.map(({ settings }) => settings.worktreeSubmodules),
               Effect.orElseSucceed(() => null),
@@ -4812,10 +4815,12 @@ export const make = Effect.gen(function* () {
             // Git words the refusal differently when the new worktree gets the deleted one's path,
             // so the entry decides, not the reason. A locked entry stays and the refusal is reported.
             GitCommandError: (error) =>
-              releaseDeletedWorktree().pipe(
-                Effect.orElseSucceed(() => false),
-                Effect.flatMap((released) => (released ? create : Effect.fail(error))),
-              ),
+              isWorktreeRootUnavailableError(error.cause)
+                ? Effect.fail(error)
+                : releaseDeletedWorktree().pipe(
+                    Effect.orElseSucceed(() => false),
+                    Effect.flatMap((released) => (released ? create : Effect.fail(error))),
+                  ),
           }),
         );
       });
@@ -4838,10 +4843,11 @@ export const make = Effect.gen(function* () {
             "This PR branch is already checked out in the main repo. Use Local, or switch the main repo off that branch before creating a worktree thread.",
         });
       }
+      const creationSettings = yield* readWorktreeCreationSettings;
       // Materializing would force this branch onto the head.
       if (existingBranchBeforeFetch !== null) {
         let isOnPullRequestHead = false;
-        const worktree = yield* createPullRequestWorktree((cwd) =>
+        const worktree = yield* createPullRequestWorktree(creationSettings, null, (cwd) =>
           refreshNewWorktree(cwd).pipe(
             Effect.catch((error) =>
               Effect.logWarning(
@@ -4869,6 +4875,11 @@ export const make = Effect.gen(function* () {
         };
       }
 
+      // Before the branch is made: choose and check the final path, and carry it to creation.
+      const claimedWorktreePath = yield* gitCore.claimWorktreePath(
+        { cwd: input.cwd, refName: localPullRequestBranch, path: null },
+        creationSettings,
+      );
       const settledHeadCommit =
         settledHeadSha === null
           ? null
@@ -4905,7 +4916,7 @@ export const make = Effect.gen(function* () {
         });
       }
 
-      const worktree = yield* createPullRequestWorktree();
+      const worktree = yield* createPullRequestWorktree(creationSettings, claimedWorktreePath);
       yield* configurePullRequestHeadUpstream(
         worktree.worktree.path,
         pullRequestWithRemoteInfo,

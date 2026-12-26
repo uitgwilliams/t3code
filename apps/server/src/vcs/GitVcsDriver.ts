@@ -554,6 +554,11 @@ export class GitVcsDriver extends Context.Service<
       input: VcsCreateWorktreeInput,
       options?: CreateWorktreeOptions,
     ) => Effect.Effect<VcsCreateWorktreeResult, GitCommandError>;
+    /** Chooses and checks the worktree path before a caller writes a branch, returning it. */
+    readonly claimWorktreePath: (
+      input: VcsCreateWorktreeInput,
+      options: CreateWorktreeOptions,
+    ) => Effect.Effect<string | null, GitCommandError>;
     /**
      * Starts cloning the cached checkout nearest `refName`, so a caller that must first fetch the
      * worktree's commit has the files by then. Returns at once, and closing the scope deletes a
