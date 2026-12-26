@@ -1260,6 +1260,8 @@ export const make = Effect.gen(function* () {
 
   let lastPersistAtMs: number | null = null;
   let persistFailures = 0;
+  // Set while only the summary is waiting, apart from the scan cache's own schedule.
+  let summaryBlockedAtMs: number | null = null;
   let cacheRetentionDays = Infinity;
   let persistedRetentionDays: number | undefined;
   let closed = false;
@@ -1273,6 +1275,9 @@ export const make = Effect.gen(function* () {
   });
 
   const nextPersistDelayMs = (now: number): number => {
+    if (!cacheDirty && summaryBlockedAtMs !== null) {
+      return Math.max(0, SCAN_CACHE_PERSIST_INTERVAL_MS - Math.max(0, now - summaryBlockedAtMs));
+    }
     if (lastPersistAtMs === null) return 0;
     const elapsedMs = Math.max(0, now - lastPersistAtMs);
     const urgent =
@@ -1294,6 +1299,7 @@ export const make = Effect.gen(function* () {
   // Clear dirty before encoding to retain concurrent changes; restore it on failure for retry.
   const runPersist: Effect.Effect<void> = Effect.gen(function* () {
     if (!cacheDirty && !summaryCacheDirty) return;
+    let summarySaved = false;
     if (cacheDirty) {
       const attemptStartedAtMs = yield* Clock.currentTimeMillis;
       if (cacheDirty) {
@@ -1380,6 +1386,11 @@ export const make = Effect.gen(function* () {
           };
           yield* encodePersistedSummaryCache(payload).pipe(
             Effect.flatMap((contents) => writeCacheFile(summaryCachePath, contents)),
+            Effect.tap(() =>
+              Effect.sync(() => {
+                summarySaved = true;
+              }),
+            ),
             Effect.catchCause(() =>
               Effect.sync(() => {
                 summaryCacheDirty = true;
@@ -1389,6 +1400,8 @@ export const make = Effect.gen(function* () {
         }
       }
     }
+    summaryBlockedAtMs =
+      summaryCacheDirty && !cacheDirty && !summarySaved ? yield* Clock.currentTimeMillis : null;
   }).pipe(persistLock.withPermit, Effect.withSpan("UsageService.persistCaches"));
 
   const hasDirtyPersist = () => cacheDirty || summaryCacheDirty;

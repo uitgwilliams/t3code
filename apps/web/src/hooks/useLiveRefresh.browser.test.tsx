@@ -56,6 +56,34 @@ describe("useLiveRefresh", () => {
     expect(refresh).toHaveBeenCalledTimes(1);
   });
 
+  it("reads on the 5 minute tick after a focus refresh only with coalescing off", async () => {
+    const plain = vi.fn();
+    const coalesced = vi.fn();
+    using _timers = fakeTimers({ now: 1_000_000 });
+    await using _screen = await render(
+      <>
+        <Probe refresh={plain} viewKey="focus-plain" intervalMs={300_000} />
+        <Probe
+          refresh={coalesced}
+          viewKey="focus-coalesced"
+          intervalMs={300_000}
+          coalesceInterval
+        />
+      </>,
+      { router: false },
+    );
+
+    await act(() => vi.advanceTimersByTime(20_000));
+    await act(() => window.dispatchEvent(new Event("focus")));
+    expect(plain).toHaveBeenCalledTimes(1);
+    expect(coalesced).toHaveBeenCalledTimes(1);
+
+    await act(() => vi.advanceTimersByTime(280_000));
+    expect(plain).toHaveBeenCalledTimes(2);
+    // The control: 280s since the focus read is under the 290s coalescing asks for.
+    expect(coalesced).toHaveBeenCalledTimes(1);
+  });
+
   it("with intervalMs null, never refreshes on a timer", async () => {
     const periodic = vi.fn();
     const untimed = vi.fn();

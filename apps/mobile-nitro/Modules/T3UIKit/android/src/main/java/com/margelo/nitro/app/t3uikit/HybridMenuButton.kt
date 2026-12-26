@@ -1,5 +1,10 @@
 package com.margelo.nitro.app.t3uikit
 
+import android.view.View
+import android.widget.Button
+import androidx.core.view.AccessibilityDelegateCompat
+import androidx.core.view.ViewCompat
+import androidx.core.view.accessibility.AccessibilityNodeInfoCompat
 import com.margelo.nitro.core.Callback
 import com.margelo.nitro.core.callAndForget
 import com.margelo.nitro.renderer.AndroidHost
@@ -50,6 +55,12 @@ private constructor(
     view.isClickable = true
     view.isLongClickable = true
     view.foreground = feedback.drawable
+    ViewCompat.setAccessibilityDelegate(view, object : AccessibilityDelegateCompat() {
+      override fun onInitializeAccessibilityNodeInfo(host: View, info: AccessibilityNodeInfoCompat) {
+        super.onInitializeAccessibilityNodeInfo(host, info)
+        if (accessibilityTitle.isNotEmpty()) info.className = Button::class.java.name
+      }
+    })
     view.setOnClickListener {
       if (opensOnLongPress) {
         onPressListener?.callAndForget()

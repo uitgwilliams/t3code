@@ -2,7 +2,6 @@ import { minuteTick, toServerClock } from "@t3tools/client-runtime/clock";
 import {
   PULL_REQUEST_DRAFT_REFRESH_INTERVAL_MS,
   pullRequestCheckDisplayName,
-  pullRequestChecksRefreshIntervalMs,
   shouldPollPullRequestChecks,
   shouldPollPullRequestDraftState,
 } from "@t3tools/client-runtime/pull-request-checks";
@@ -47,6 +46,7 @@ import {
   partitionThreadCiHistory,
   selectHeaderFailedCiEntries,
   selectThreadCiLead,
+  threadCiChecksRefreshSchedule,
   type CiProgressClockAnchor,
   type CiProgressHighWater,
   type ThreadCiState,
@@ -166,9 +166,13 @@ function repoKey(link: ThreadPullRequestLink) {
 function ThreadCiChecksRefresh({
   entry,
   environmentId,
+  state,
+  headline,
 }: {
   entry: Entry;
   environmentId: EnvironmentId;
+  state: ThreadCiState;
+  headline: boolean;
 }) {
   const { atom, reference, link, summary, checks, timing, result } = entry;
   const query = useEnvironmentQueryRefresh(atom);
@@ -188,8 +192,13 @@ function ThreadCiChecksRefresh({
     {
       key,
       enabled: shouldPollPullRequestChecks({ checks, ...timing }),
-      coalesceInterval: true,
-      intervalMs: pullRequestChecksRefreshIntervalMs(checks, timing),
+      ...threadCiChecksRefreshSchedule({
+        checks,
+        timing,
+        state,
+        headline,
+        reportedStates: [link.snapshot?.checksState, summary?.checksState],
+      }),
     },
   );
   useLiveRefresh(
@@ -720,11 +729,13 @@ export function ThreadCiProgress({
 
   return (
     <ComposerBanner.Root detached className="mb-1">
-      {entries.map((entry) => (
+      {resolvedEntries.map((item) => (
         <ThreadCiChecksRefresh
-          key={threadPullRequestKeyOf(entry.link)}
-          entry={entry}
+          key={threadPullRequestKeyOf(item.link)}
+          entry={item.entry}
           environmentId={environmentId}
+          state={item.state}
+          headline={item === lead}
         />
       ))}
       <details className="group/ci" onToggle={(event) => setExpanded(event.currentTarget.open)}>
