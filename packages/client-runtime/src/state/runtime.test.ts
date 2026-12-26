@@ -53,9 +53,14 @@ import {
   squashAtomCommandFailure,
   type QueryAnswerHandler,
 } from "./runtime.ts";
-import type { MonitorMachine, MonitorsFeedEvent } from "@t3tools/contracts/monitors";
+import { AuthDiagnosticsReadScope, EnvironmentAuthorizationError } from "@t3tools/contracts/auth";
+import type {
+  MonitorAlertsState,
+  MonitorMachine,
+  MonitorsFeedEvent,
+} from "@t3tools/contracts/monitors";
 import type { MonitorsCiState } from "@t3tools/contracts/monitorsCi";
-import { createMonitorsFeedAtomFamily } from "./server.ts";
+import { createMonitorAlertsAtomFamily, createMonitorsFeedAtomFamily } from "./server.ts";
 
 const QUERY_ENVIRONMENT = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("query-environment"),
@@ -2065,6 +2070,95 @@ it.effect(
       });
       yield* Queue.offer(events, { type: "ci", ci: ciOk });
       expect(yield* Queue.take(states)).toEqual({ label: "Host B", historyLen: 0, ciState: "ok" });
+    }),
+);
+
+it.effect(
+  "monitorAlerts does not start the 2-second feed and stays quiet on older or unauthorized servers",
+  () =>
+    Effect.gen(function* () {
+      const harness = yield* makeEnvironmentQueryHarness(Effect.void);
+      const feedStarts = yield* Queue.unbounded<void>();
+      const alertEvents = yield* Queue.unbounded<MonitorAlertsState>();
+      const observed = yield* Queue.unbounded<MonitorAlertsState | null>();
+      let failed = false;
+
+      const makeSession = (
+        alertsStream: () => Stream.Stream<MonitorAlertsState, EnvironmentAuthorizationError>,
+      ): RpcSession.RpcSession => ({
+        ...QUERY_RPC_SESSION,
+        client: {
+          [WS_METHODS.subscribeMonitors]: () =>
+            Stream.fromEffect(Queue.offer(feedStarts, undefined)).pipe(Stream.drain),
+          [WS_METHODS.subscribeMonitorAlerts]: alertsStream,
+        } as unknown as RpcSession.RpcSession["client"],
+      });
+
+      // Older server: rejects with Unknown request tag defect.
+      yield* SubscriptionRef.set(
+        harness.supervisorSession,
+        Option.some(
+          makeSession(() => Stream.die(new Error("Unknown request tag: monitors.subscribeAlerts"))),
+        ),
+      );
+      const monitorAlerts = createMonitorAlertsAtomFamily(harness.runtime);
+      const atom = monitorAlerts({ environmentId: QUERY_ENVIRONMENT.environmentId, input: {} });
+      const registry = AtomRegistry.make();
+      const unsubscribe = registry.subscribe(atom, (result) => {
+        if (AsyncResult.isFailure(result)) failed = true;
+        if (AsyncResult.isSuccess(result)) Queue.offerUnsafe(observed, result.value);
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          unsubscribe();
+          registry.dispose();
+        }),
+      );
+
+      expect(yield* Queue.take(observed)).toBeNull();
+      expect(failed).toBe(false);
+      expect(yield* Queue.size(feedStarts)).toBe(0);
+
+      // Reconnect to a newer server: receives alerts without starting monitors.subscribe.
+      yield* SubscriptionRef.set(
+        harness.supervisorSession,
+        Option.some(makeSession(() => Stream.fromQueue(alertEvents))),
+      );
+      const sampleState: MonitorAlertsState = {
+        active: [
+          {
+            id: "temperature:local:",
+            rule: "temperature",
+            machineId: "local",
+            target: null,
+            value: 93,
+            announcedAtMs: 1000,
+            cantTell: false,
+            snoozedUntilMs: null,
+          },
+        ],
+        cantTell: [],
+      };
+      yield* Queue.offer(alertEvents, sampleState);
+      expect(yield* Queue.take(observed)).toEqual(sampleState);
+      expect(yield* Queue.size(feedStarts)).toBe(0);
+
+      // Session without diagnostics permission: clears stale alerts quietly without failing.
+      yield* SubscriptionRef.set(
+        harness.supervisorSession,
+        Option.some(
+          makeSession(() =>
+            Stream.fail(
+              new EnvironmentAuthorizationError({
+                requiredScope: AuthDiagnosticsReadScope,
+                message: "Forbidden",
+              }),
+            ),
+          ),
+        ),
+      );
+      expect(yield* Queue.take(observed)).toBeNull();
+      expect(failed).toBe(false);
     }),
 );
 

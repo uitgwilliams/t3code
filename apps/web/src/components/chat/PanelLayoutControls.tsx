@@ -6,7 +6,7 @@ import {
   Maximize2Icon,
   Minimize2Icon,
 } from "lucide-react";
-import { useGT } from "gt-react";
+import { part, plural, useGT } from "gt-react";
 import { memo, type ReactNode, useLayoutEffect, useRef } from "react";
 
 import { cn } from "~/lib/utils";
@@ -17,6 +17,7 @@ import type { ThreadPanelPresentation } from "../../rightPanelLayout";
 import { PopoverCreateHandle, PopoverTrigger } from "../ui/popover";
 import { useMobileSidebarSheetMounted } from "../ui/sidebar";
 import { useMainWindowMonitorsAvailable } from "../monitors/monitors.logic";
+import { MonitorAlertCountBadge, useMonitorAlerts } from "../monitors/MonitorAlertsPopover";
 import { toggleMonitorsDock, useMonitorsUiStore } from "../../monitorsUiStore";
 import { Toggle } from "../ui/toggle";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -66,9 +67,20 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
 }: PanelLayoutControlsProps) {
   const gt = useGT();
   const monitorsAvailable = useMainWindowMonitorsAvailable();
+  const { count: monitorAlertCount, badgeTone: monitorAlertTone } = useMonitorAlerts();
   const mode = useMonitorsUiStore((state) => state.mode);
   const ownerDocument = useOwnerWindow().document;
   const monitorsDocked = monitorsAvailable && mode === "docked";
+  const monitorsLabel =
+    monitorAlertCount > 0
+      ? gt`${plural(
+          { count: monitorAlertCount },
+          {
+            one: part`Toggle Monitors, ${{ count: monitorAlertCount }} alert`,
+            other: part`Toggle Monitors, ${{ count: monitorAlertCount }} alerts`,
+          },
+        )}`
+      : gt`Toggle Monitors`;
   const closeFromPanelByPointer = useRef(false);
   const threadPanelToggle = (
     <Toggle
@@ -137,20 +149,21 @@ export const PanelLayoutControls = memo(function PanelLayoutControls({
       ) : null}
       {showRightPanelControl && monitorsAvailable && (
         <SharedTooltipTrigger
-          render={<span className="flex shrink-0" />}
-          label={gt`Toggle Monitors`}
+          render={<span className="relative flex shrink-0" />}
+          label={monitorsLabel}
           side="bottom"
         >
           <Toggle
             className="shrink-0 [-webkit-app-region:no-drag]"
             pressed={monitorsDocked}
             onPressedChange={toggleMonitorsDock}
-            aria-label={gt`Toggle Monitors`}
+            aria-label={monitorsLabel}
             variant="ghost"
             size="sm"
           >
             <ActivityIcon className="size-4" />
           </Toggle>
+          <MonitorAlertCountBadge count={monitorAlertCount} tone={monitorAlertTone} corner />
         </SharedTooltipTrigger>
       )}
       {showRightPanelControl ? (
