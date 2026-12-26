@@ -34,23 +34,26 @@ import {
   ReviewThreads,
 } from "./pullRequestReviews.graphql.ts";
 
-it("omits queued runs created over a day ago while retaining running runs", () => {
+it("omits attempts queued for over a day while retaining running runs", () => {
   const now = Date.parse("2026-12-09T12:00:00Z");
-  const run = (id: number, status: string, created_at: string) => ({
-    id,
-    status,
-    created_at,
-    updated_at: "2026-12-09T12:00:00Z",
-    run_attempt: 2,
-  });
+  const overADayAgo = "2026-12-08T11:59:59.999Z";
+  const exactlyADayAgo = "2026-12-08T12:00:00.000Z";
+  const run = (
+    id: number,
+    status: string,
+    created_at: string,
+    run_attempt = 1,
+    updated_at = "2026-12-09T11:59:00Z",
+  ) => ({ id, status, created_at, updated_at, run_attempt });
   const decoded = decodeRepoWorkflowRunsJson(
     JSON.stringify({
-      total_count: 4,
+      total_count: 5,
       workflow_runs: [
-        run(1, "queued", "2026-12-08T11:59:59.999Z"),
-        run(2, "queued", "2026-12-08T12:00:00.001Z"),
-        run(3, "in_progress", "2026-12-08T11:59:59.999Z"),
-        run(4, "queued", "2026-12-08T12:00:00.000Z"),
+        run(1, "queued", overADayAgo),
+        run(2, "queued", exactlyADayAgo),
+        run(3, "in_progress", overADayAgo),
+        run(4, "queued", "2026-12-07T12:00:00Z", 2),
+        run(5, "queued", "2026-12-07T12:00:00Z", 2, overADayAgo),
       ],
     }),
     now,

@@ -1455,8 +1455,6 @@ export function decodeRepoWorkflowRunsJson(
   const runs: PullRequestRepoWorkflowRun[] = [];
   for (const run of workflow_runs) {
     if (run.status !== "in_progress" && run.status !== "queued") continue;
-    const createdAt = Date.parse(run.created_at ?? "");
-    if (run.status === "queued" && observedAt - createdAt > 24 * 60 * 60 * 1_000) continue;
     const startedAt = Date.parse(run.run_started_at ?? "");
     const queuedAt = Date.parse(
       (run.run_attempt ?? 1) > 1 && run.status === "queued"
@@ -1464,6 +1462,8 @@ export function decodeRepoWorkflowRunsJson(
         : (run.created_at ?? ""),
     );
     if (!Number.isFinite(queuedAt)) return Result.succeed(null);
+    // GitHub can leave a run queued forever. A re-run keeps its old created_at, so age this attempt.
+    if (run.status === "queued" && observedAt - queuedAt > 24 * 60 * 60 * 1_000) continue;
     runs.push({
       id: run.id,
       status: run.status === "in_progress" ? "running" : "queued",
