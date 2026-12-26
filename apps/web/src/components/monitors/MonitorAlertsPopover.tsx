@@ -1,10 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import {
-  atomCommandFailureMessage,
-  isAtomCommandInterrupted,
-} from "@t3tools/client-runtime/state/runtime";
-import {
   monitorAlertTargetTab,
   monitorAlertTone,
   partitionMonitorAlerts,
@@ -20,18 +16,15 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { BellIcon } from "lucide-react";
-import { useState } from "react";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useClientSettings } from "../../hooks/useSettings";
 import { formatFixed } from "../../lib/formatBytes";
 import { cn } from "../../lib/utils";
 import { serverEnvironment } from "../../state/server";
-import { useAtomCommand } from "../../state/use-atom-command";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../../timestampFormat";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
-import { toastManager } from "../ui/toast";
 import { useMonitorsAccess } from "./monitors.logic";
 
 export type MonitorMachineLabel = { readonly id: string; readonly label: string };
@@ -105,21 +98,6 @@ export function MonitorAlertCountBadge(p: {
   ) : (
     badge
   );
-}
-
-export function reportMonitorAlertActionFailure(
-  kind: "snooze" | "unsnooze",
-  result: AsyncResult.AsyncResult<unknown, unknown>,
-  gt: GT,
-  m: Messages,
-) {
-  if (!AsyncResult.isFailure(result) || isAtomCommandInterrupted(result)) return;
-  const detail = atomCommandFailureMessage(result, m);
-  toastManager.add({
-    type: "error",
-    title: kind === "snooze" ? gt`Could not snooze alert` : gt`Could not unsnooze alert`,
-    ...(detail ? { description: detail } : {}),
-  });
 }
 
 function formatAlertValue(gt: GT, rule: MonitorAlertRule, value: number | null) {
@@ -220,11 +198,7 @@ type PopoverProps = {
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onViewTab: (tab: string) => void;
-  readonly canSnooze: boolean;
-  readonly busyId: string | null;
   readonly nowMs: number;
-  readonly onSnooze: (id: string) => void;
-  readonly onUnsnooze: (id: string) => void;
 };
 
 export function MonitorAlertsPopoverView(p: PopoverProps) {
@@ -284,16 +258,6 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
                         >
                           <T context="verb, opens the tab for an alert">View</T>
                         </Button>
-                        {p.canSnooze && (
-                          <Button
-                            size="xs"
-                            variant="ghost"
-                            disabled={p.busyId === item.id}
-                            onClick={() => p.onSnooze(item.id)}
-                          >
-                            {gt`Snooze 1 h`}
-                          </Button>
-                        )}
                       </div>
                     </div>
                   </li>
@@ -322,16 +286,6 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
                           {until ? gt`${{ where }} · Until ${{ until }}` : where}
                         </p>
                       </div>
-                      {p.canSnooze && (
-                        <Button
-                          size="xs"
-                          variant="ghost"
-                          disabled={p.busyId === item.id}
-                          onClick={() => p.onUnsnooze(item.id)}
-                        >
-                          <T context="verb, cancels an alert snooze">Undo</T>
-                        </Button>
-                      )}
                     </li>
                   );
                 })}
@@ -386,29 +340,6 @@ export function MonitorAlertsPopover({
 }: Pick<PopoverProps, "alerts" | "machines" | "open" | "onOpenChange" | "onViewTab"> & {
   readonly environmentId: EnvironmentId;
 }) {
-  const gt = useGT();
-  const m = useMessages();
   const nowMs = useServerNowMinute(environmentId);
-  const canSnooze = useAtomValue(
-    serverEnvironment.snoozeMonitorAlert.permissionAtom(environmentId),
-  );
-  const snooze = useAtomCommand(serverEnvironment.snoozeMonitorAlert, { reportFailure: false });
-  const unsnooze = useAtomCommand(serverEnvironment.unsnoozeMonitorAlert, { reportFailure: false });
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const run = async (id: string, kind: "snooze" | "unsnooze") => {
-    setBusyId(id);
-    const result = await (kind === "snooze" ? snooze : unsnooze)({ environmentId, input: { id } });
-    setBusyId((current) => (current === id ? null : current));
-    reportMonitorAlertActionFailure(kind, result, gt, m);
-  };
-  return (
-    <MonitorAlertsPopoverView
-      {...props}
-      canSnooze={canSnooze}
-      busyId={busyId}
-      nowMs={nowMs}
-      onSnooze={(id) => void run(id, "snooze")}
-      onUnsnooze={(id) => void run(id, "unsnooze")}
-    />
-  );
+  return <MonitorAlertsPopoverView {...props} nowMs={nowMs} />;
 }

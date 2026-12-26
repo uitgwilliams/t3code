@@ -5,7 +5,6 @@ import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { MonitorAlertsState, MonitorsFeedState } from "@t3tools/contracts/monitors";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
-import { useGT, useMessages } from "gt-react";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -13,12 +12,10 @@ import { page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 import { act, fakeTimers, render } from "../../../test/render";
 import { serverEnvironment } from "../../state/server";
-import { toastManager } from "../ui/toast";
 import {
   MonitorAlertsPopover,
   MonitorAlertsPopoverView,
   MonitorOverviewAlertBanner,
-  reportMonitorAlertActionFailure,
   useMonitorAlertsForEnvironment,
   type MonitorAlertsView,
 } from "./MonitorAlertsPopover";
@@ -40,8 +37,7 @@ function makeView(state: MonitorAlertsState | null, connected = true): MonitorAl
 }
 
 describe("MonitorAlertsPopoverView", () => {
-  it("lists active, snoozed, and quiet cantTell items, gates Snooze/Undo, and toasts failures", async () => {
-    using toastAdd = vi.spyOn(toastManager, "add");
+  it("lists active, snoozed, and quiet cantTell items", async () => {
     const state: MonitorAlertsState = {
       active: [
         {
@@ -67,73 +63,21 @@ describe("MonitorAlertsPopoverView", () => {
       ],
       cantTell: [{ id: "diskSpace:local:/", rule: "diskSpace", machineId: "local", target: "/" }],
     };
-    const actions: Array<string> = [];
-    function Harness({ canSnooze, fail }: { canSnooze: boolean; fail?: boolean }) {
-      const gt = useGT();
-      const m = useMessages();
-      const [open, setOpen] = useState(true);
-      return (
-        <MonitorAlertsPopoverView
-          alerts={makeView(state)}
-          machines={MACHINES}
-          open={open}
-          onOpenChange={setOpen}
-          onViewTab={(tab) => actions.push(`tab:${tab}`)}
-          canSnooze={canSnooze}
-          busyId={null}
-          nowMs={NOW}
-          onSnooze={(id) => {
-            actions.push(`snooze:${id}`);
-            if (fail) {
-              reportMonitorAlertActionFailure(
-                "snooze",
-                AsyncResult.fail(new Error("Permission denied")),
-                gt,
-                m,
-              );
-            }
-          }}
-          onUnsnooze={(id) => {
-            actions.push(`unsnooze:${id}`);
-            if (fail) {
-              reportMonitorAlertActionFailure(
-                "unsnooze",
-                AsyncResult.fail(new Error("Server unavailable")),
-                gt,
-                m,
-              );
-            }
-          }}
-        />
-      );
-    }
-
-    await using screen = await render(<Harness canSnooze={true} fail={true} />);
+    await using screen = await render(
+      <MonitorAlertsPopoverView
+        alerts={makeView(state)}
+        machines={MACHINES}
+        open={true}
+        onOpenChange={() => {}}
+        onViewTab={() => {}}
+        nowMs={NOW}
+      />,
+    );
     await expect.element(screen.getByRole("button", { name: "Alerts, 1 active" })).toBeVisible();
     await expect.element(page.getByText("Job waiting (18 min)")).toBeVisible();
     await expect.element(page.getByText("High temperature (93 °C)")).toBeVisible();
     await expect.element(page.getByText("Can't check right now")).toBeVisible();
     await expect.element(page.getByText("Disk space · Server · /")).toBeVisible();
-
-    await page.getByRole("button", { name: "Snooze 1 h" }).click();
-    await page.getByRole("button", { name: "Undo" }).click();
-    expect(actions).toEqual(["snooze:jobWaiting::", "unsnooze:temperature:local:"]);
-    expect(toastAdd).toHaveBeenCalledWith({
-      type: "error",
-      title: "Could not snooze alert",
-      description: "Permission denied",
-    });
-    expect(toastAdd).toHaveBeenCalledWith({
-      type: "error",
-      title: "Could not unsnooze alert",
-      description: "Server unavailable",
-    });
-    // Failed actions report via toast only, with no inline alert banner inside the popover.
-    await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
-
-    await screen.rerender(<Harness canSnooze={false} />);
-    await expect.element(page.getByRole("button", { name: "Snooze 1 h" })).not.toBeInTheDocument();
-    await expect.element(page.getByRole("button", { name: "Undo" })).not.toBeInTheDocument();
   });
 
   it("shows 'Everything watched is within its limits.' only when all lists are empty", async () => {
@@ -165,11 +109,7 @@ describe("MonitorAlertsPopoverView", () => {
         open={true}
         onOpenChange={() => {}}
         onViewTab={() => {}}
-        canSnooze={true}
-        busyId={null}
         nowMs={NOW}
-        onSnooze={() => {}}
-        onUnsnooze={() => {}}
       />
     );
 
@@ -227,11 +167,7 @@ describe("MonitorAlertsPopoverView", () => {
           open={false}
           onOpenChange={() => {}}
           onViewTab={() => {}}
-          canSnooze={true}
-          busyId={null}
           nowMs={NOW}
-          onSnooze={() => {}}
-          onUnsnooze={() => {}}
         />
         <MonitorOverviewAlertBanner
           alerts={alerts}
@@ -288,11 +224,7 @@ describe("MonitorAlertsPopoverView", () => {
             open={true}
             onOpenChange={() => {}}
             onViewTab={() => {}}
-            canSnooze={true}
-            busyId={null}
             nowMs={NOW}
-            onSnooze={() => {}}
-            onUnsnooze={() => {}}
           />
           <MonitorOverviewAlertBanner
             alerts={alerts}
@@ -315,10 +247,8 @@ describe("MonitorAlertsPopoverView", () => {
     await expect.element(page.getByText("Can't check right now")).toBeVisible();
     await expect.element(page.getByText("Disk space · Server · /")).toBeVisible();
     await expect.element(page.getByText(/Last known: 7% free · Since /)).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Snooze 1 h" })).not.toBeInTheDocument();
     // Snoozed cantTell stays under Snoozed and does not duplicate under Can't check right now.
     await expect.element(page.getByText("High temperature (93 °C)")).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Undo" })).toBeVisible();
     await expect.element(page.getByText("Temperature · Server")).not.toBeInTheDocument();
 
     // Near-miss: when the disk reading becomes fresh again, it counts and shows in the banner.
@@ -497,11 +427,7 @@ describe("MonitorAlertsPopoverView", () => {
           open={true}
           onOpenChange={() => {}}
           onViewTab={() => {}}
-          canSnooze={true}
-          busyId={null}
           nowMs={NOW}
-          onSnooze={() => {}}
-          onUnsnooze={() => {}}
         />
       </div>,
     );
@@ -585,7 +511,6 @@ describe("MonitorAlertsPopoverView", () => {
             serverEnvironment.monitorAlerts({ environmentId: skewEnv, input: {} }),
             AsyncResult.success(snoozedState),
           ],
-          [serverEnvironment.snoozeMonitorAlert.permissionAtom(skewEnv), true],
         ],
       });
       using _registry = { [Symbol.dispose]: () => registry.dispose() };
@@ -596,23 +521,19 @@ describe("MonitorAlertsPopoverView", () => {
         </RegistryContext.Provider>,
       );
 
-      // Right after snoozing: under Snoozed with Undo, count excluded, same-day Until label.
+      // Right after snoozing: under Snoozed, count excluded, same-day Until label.
       await expect.element(screen.getByRole("button", { name: "Alerts, none" })).toBeVisible();
       await expect.element(page.getByText("Snoozed")).toBeVisible();
-      await expect.element(page.getByRole("button", { name: "Undo" })).toBeVisible();
       await expect.element(screen.getByRole("status")).not.toBeInTheDocument();
       await expect.element(page.getByText(/tomorrow/i)).not.toBeInTheDocument();
 
       // 5 minutes before the server deadline (client is already past deadline when 5 min ahead).
       await act(() => vi.advanceTimersByTime(55 * 60_000));
       await expect.element(screen.getByRole("button", { name: "Alerts, none" })).toBeVisible();
-      await expect.element(page.getByRole("button", { name: "Undo" })).toBeVisible();
 
       // At the server deadline (client is still 65 min before deadline when 65 min behind).
       await act(() => vi.advanceTimersByTime(5 * 60_000));
       await expect.element(screen.getByRole("button", { name: "Alerts, 1 active" })).toBeVisible();
-      await expect.element(page.getByRole("button", { name: "Snooze 1 h" })).toBeVisible();
-      await expect.element(page.getByRole("button", { name: "Undo" })).not.toBeInTheDocument();
       await expect.element(screen.getByRole("status")).toBeVisible();
       await expect.element(page.getByText(/yesterday/i)).not.toBeInTheDocument();
     };
