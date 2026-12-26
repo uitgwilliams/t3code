@@ -5130,7 +5130,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* TestClock.adjust("1 second");
         yield* recovery.reconcile("startup");
         assert.deepEqual(yield* notices(threadId), [
-          "Cancelled because the server restarted before the provider accepted this prompt. It was already sent again 3 times, the maximum, and will not be sent again automatically.",
+          "Cancelled because the server restarted before the provider accepted this prompt. T3 Code already tried to send it again 3 times, the maximum, and will not try again automatically.",
         ]);
         assert.deepEqual(yield* notices(otherThreadId), [
           "Cancelled because the server restarted before the provider work completed.",
