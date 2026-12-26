@@ -507,7 +507,8 @@ describe("monitor alert rules", () => {
       ),
     ).toBe("can't tell");
 
-    // Intentional states stay clear even with valid_until: 0 and no or expired heartbeat.
+    // Intentional states stay clear even with valid_until: 0 and no or expired heartbeat,
+    // as long as the row carries a real live time; no time at all is can't tell.
     for (const state of ["standby", "maintenance", "draining"] as const) {
       const noHb = {
         host: "runner-a",
@@ -518,7 +519,8 @@ describe("monitor alert rules", () => {
         last_successful_poll: null,
       };
       const oldHb = { ...noHb, last_successful_poll: (T0 - 900 * SECOND) / 1000 };
-      const minimal = { host: "runner-a", state };
+      const measuredOnly = { host: "runner-a", state, measured_at: T0 / 1000 };
+      const noTime = { host: "runner-a", state };
       expect(about(monitor().check(T0, ciState(T0, { hosts: [noHb] })), "controllerFailure")).toBe(
         "clear",
       );
@@ -526,9 +528,270 @@ describe("monitor alert rules", () => {
         "clear",
       );
       expect(
-        about(monitor().check(T0, ciState(T0, { hosts: [minimal] })), "controllerFailure"),
+        about(monitor().check(T0, ciState(T0, { hosts: [measuredOnly] })), "controllerFailure"),
       ).toBe("clear");
+      expect(
+        about(monitor().check(T0, ciState(T0, { hosts: [noTime] })), "controllerFailure"),
+      ).toBe("can't tell");
     }
+  });
+
+  it("requires a real live time for controller rows across down, active, and intentional states", () => {
+    const withPriorFailure = (row: Record<string, unknown>, evalAtMs = T0) => {
+      const server = monitor();
+      const failAt = T0 - 10 * SECOND;
+      server.check(
+        failAt,
+        ciState(failAt, {
+          hosts: [
+            controllerRow("runner-a", "failed", failAt, {
+              last_successful_poll: null,
+              valid_until: 0,
+            }),
+          ],
+        }),
+      );
+      return server.check(evalAtMs, ciState(T0, { hosts: [row] }));
+    };
+
+    // No time at all neither raises nor clears.
+    for (const state of [
+      "stopped",
+      "failed",
+      "idle",
+      "busy",
+      "standby",
+      "maintenance",
+      "draining",
+    ]) {
+      const bare = { host: "runner-a", state };
+      expect(about(monitor().check(T0, ciState(T0, { hosts: [bare] })), "controllerFailure")).toBe(
+        "can't tell",
+      );
+      expect(withPriorFailure(bare).active).toMatchObject([
+        { rule: "controllerFailure", target: "runner-a", cantTell: true },
+      ]);
+    }
+
+    // Unreadable measured_at is can't tell even next to a live occupancy deadline.
+    for (const row of [
+      controllerRow("runner-a", "stopped", T0, {
+        measured_at: "bad",
+        valid_until: 0,
+        last_successful_poll: null,
+      }),
+      controllerRow("runner-a", "standby", T0, {
+        measured_at: "bad",
+        valid_until: 0,
+        last_successful_poll: null,
+      }),
+      controllerRow("runner-a", "idle", T0, { measured_at: "bad" }),
+      controllerRow("runner-a", "stopped", T0, {
+        measured_at: 0,
+        valid_until: 0,
+        last_successful_poll: null,
+      }),
+      controllerRow("runner-a", "stopped", T0, { valid_until: "bad", last_successful_poll: null }),
+    ]) {
+      expect(about(monitor().check(T0, ciState(T0, { hosts: [row] })), "controllerFailure")).toBe(
+        "can't tell",
+      );
+      expect(withPriorFailure(row).active).toMatchObject([
+        { rule: "controllerFailure", target: "runner-a", cantTell: true },
+      ]);
+    }
+
+    // Without occupancy_valid_until, an expired or zero valid_until overrides recent measured_at.
+    for (const expiredValidUntil of [(T0 - SECOND) / 1000, 0]) {
+      for (const state of ["stopped", "failed", "standby", "idle"] as const) {
+        const row = {
+          host: "runner-a",
+          state,
+          measured_at: T0 / 1000,
+          valid_until: expiredValidUntil,
+          ...(state === "idle" ? { last_successful_poll: T0 / 1000 } : {}),
+        };
+        expect(about(monitor().check(T0, ciState(T0, { hosts: [row] })), "controllerFailure")).toBe(
+          "can't tell",
+        );
+        expect(withPriorFailure(row).active).toMatchObject([
+          { rule: "controllerFailure", target: "runner-a", cantTell: true },
+        ]);
+      }
+    }
+
+    // Near-miss controls: without occupancy_valid_until, a live valid_until proves down and intentional rows.
+    const liveStopped = {
+      host: "runner-a",
+      state: "stopped",
+      measured_at: T0 / 1000,
+      valid_until: (T0 + SECOND) / 1000,
+    };
+    const liveStandby = {
+      host: "runner-a",
+      state: "standby",
+      valid_until: (T0 + SECOND) / 1000,
+    };
+    expect(
+      about(
+        monitor().check(T0 + SECOND, ciState(T0, { hosts: [liveStopped] })),
+        "controllerFailure",
+      ),
+    ).toBe("alert");
+    expect(
+      about(
+        monitor().check(T0 + SECOND + 1, ciState(T0, { hosts: [liveStopped] })),
+        "controllerFailure",
+      ),
+    ).toBe("can't tell");
+    expect(withPriorFailure(liveStandby, T0 + SECOND).active).toEqual([]);
+    expect(withPriorFailure(liveStandby, T0 + SECOND + 1).active).toMatchObject([
+      { rule: "controllerFailure", target: "runner-a", cantTell: true },
+    ]);
+
+    // Full publisher stopped and intentional rows with live occupancy_valid_until and valid_until: 0 still count.
+    const fullStopped = {
+      host: "runner-a",
+      state: "stopped",
+      measured_at: T0 / 1000,
+      occupancy_valid_until: (T0 + SECOND) / 1000,
+      valid_until: 0,
+      last_successful_poll: null,
+    };
+    const fullStandby = { ...fullStopped, state: "standby" };
+    expect(
+      about(
+        monitor().check(T0 + SECOND, ciState(T0, { hosts: [fullStopped] })),
+        "controllerFailure",
+      ),
+    ).toBe("alert");
+    expect(withPriorFailure(fullStandby, T0 + SECOND).active).toEqual([]);
+    expect(withPriorFailure(fullStandby, T0 + SECOND + 1).active).toMatchObject([
+      { rule: "controllerFailure", target: "runner-a", cantTell: true },
+    ]);
+  });
+
+  it("requires a readable last_successful_poll for active controller rows even with a live valid_until", () => {
+    for (const state of ["idle", "busy"] as const) {
+      for (const badPoll of [undefined, null, "bad", 0] as const) {
+        const row: Record<string, unknown> = {
+          host: "runner-a",
+          state,
+          measured_at: T0 / 1000,
+          occupancy_valid_until: (T0 + 5 * MINUTE) / 1000,
+          valid_until: (T0 + 5 * MINUTE) / 1000,
+        };
+        if (badPoll !== undefined) row.last_successful_poll = badPoll;
+
+        const server = monitor();
+        expect(about(server.check(T0, ciState(T0, { hosts: [row] })), "controllerFailure")).toBe(
+          "can't tell",
+        );
+        server.check(
+          T0 + SECOND,
+          ciState(T0 + SECOND, {
+            hosts: [
+              controllerRow("runner-a", "failed", T0 + SECOND, {
+                last_successful_poll: null,
+                valid_until: 0,
+              }),
+            ],
+          }),
+        );
+        expect(
+          server.check(T0 + 2 * SECOND, ciState(T0 + 2 * SECOND, { hosts: [row] })).active,
+        ).toMatchObject([{ rule: "controllerFailure", target: "runner-a", cantTell: true }]);
+      }
+
+      // Near-miss control: the same row with a readable last_successful_poll clears the prior failure.
+      const server = monitor();
+      server.check(
+        T0,
+        ciState(T0, {
+          hosts: [
+            controllerRow("runner-a", "failed", T0, {
+              last_successful_poll: null,
+              valid_until: 0,
+            }),
+          ],
+        }),
+      );
+      expect(
+        server.check(
+          T0 + SECOND,
+          ciState(T0 + SECOND, { hosts: [controllerRow("runner-a", state, T0 + SECOND)] }),
+        ).active,
+      ).toEqual([]);
+    }
+  });
+
+  it("never clears a controller when the parser dropped rows over its cap, while a kept down row still raises", () => {
+    const padding = (count: number) =>
+      Array.from({ length: count }, (_, index) =>
+        controllerRow(`runner-${String(index + 1).padStart(2, "0")}`, "idle", T0),
+      );
+
+    // 65 valid rows: parser keeps 64 and drops the 65th (which could contradict kept rows).
+    const truncatedClear = monitor();
+    const failAt = T0 - 10 * SECOND;
+    truncatedClear.check(
+      failAt,
+      ciState(failAt, {
+        hosts: [
+          controllerRow("runner-a", "failed", failAt, {
+            last_successful_poll: null,
+            valid_until: 0,
+          }),
+        ],
+      }),
+    );
+    const overCapWithIdle = ciState(T0, {
+      hosts: [
+        controllerRow("runner-a", "idle", T0),
+        ...padding(63),
+        controllerRow("runner-a", "failed", T0, { last_successful_poll: null, valid_until: 0 }),
+      ],
+    });
+    expect(overCapWithIdle.snapshot!.pools!.bair!.items).toHaveLength(64);
+    expect(overCapWithIdle.snapshot!.pools!.bair!.total).toBe(65);
+    expect(truncatedClear.check(T0, overCapWithIdle).active).toMatchObject([
+      { rule: "controllerFailure", target: "runner-a", announcedAtMs: failAt, cantTell: true },
+    ]);
+
+    // A kept fresh down row still raises even when rows were dropped over the cap.
+    const overCapWithDown = ciState(T0, {
+      hosts: [
+        controllerRow("runner-b", "failed", T0, { last_successful_poll: null, valid_until: 0 }),
+        ...padding(64),
+      ],
+    });
+    const overCapDownState = monitor().check(T0, overCapWithDown);
+    expect(overCapDownState.active).toMatchObject([
+      { rule: "controllerFailure", target: "runner-b", cantTell: false },
+    ]);
+    expect(overCapDownState.cantTell).toContainEqual(
+      expect.objectContaining({ rule: "controllerFailure", target: "runner-01" }),
+    );
+
+    // Near-miss control: exactly 64 valid rows (at the cap, none dropped) clears normally.
+    const atCap = monitor();
+    atCap.check(
+      failAt,
+      ciState(failAt, {
+        hosts: [
+          controllerRow("runner-a", "failed", failAt, {
+            last_successful_poll: null,
+            valid_until: 0,
+          }),
+        ],
+      }),
+    );
+    const atCapState = atCap.check(
+      T0,
+      ciState(T0, { hosts: [controllerRow("runner-a", "idle", T0), ...padding(63)] }),
+    );
+    expect(atCapState.active).toEqual([]);
+    expect(atCapState.cantTell.filter(({ rule }) => rule === "controllerFailure")).toEqual([]);
   });
 
   it("treats active controller rows without a heartbeat time as can't tell", () => {
@@ -615,7 +878,7 @@ describe("monitor alert rules", () => {
       { ...freshIdle, occupancy_valid_until: "bad" },
       { ...freshIdle, valid_until: "bad" },
       { ...freshIdle, measured_at: (T0 + 61 * SECOND) / 1000 },
-      { host: "runner-a", state: "idle", last_successful_poll: (T0 + 61 * SECOND) / 1000 },
+      { ...freshIdle, last_successful_poll: (T0 + 61 * SECOND) / 1000 },
       { host: "runner-a", state: "failed", measured_at: "bad" },
     ]) {
       expect(about(monitor().check(T0, ciState(T0, { hosts: [bad] })), "controllerFailure")).toBe(

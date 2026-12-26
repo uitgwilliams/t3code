@@ -206,34 +206,33 @@ function controllerRowState(
   if (!isDown && !CLEAR_CONTROLLER_STATES.has(state)) return "unknown";
 
   const occupancyValidUntilMs = validity?.occupancyValidUntilMs ?? null;
+  const validUntilMs = validity?.validUntilMs ?? null;
   const measuredAtMs = validity?.measuredAtMs ?? row.measuredAtMs;
-  if (occupancyValidUntilMs !== null) {
-    if (
-      !isDeadlineLive(occupancyValidUntilMs, nowMs) ||
-      (measuredAtMs !== null && measuredAtMs - nowMs > CLOCK_SKEW_MS)
-    ) {
-      return "unknown";
-    }
+  if (
+    (measuredAtMs !== null && (measuredAtMs <= 0 || measuredAtMs - nowMs > CLOCK_SKEW_MS)) ||
+    (validUntilMs !== null && validUntilMs < 0)
+  ) {
+    return "unknown";
+  }
+
+  const rowDeadlineMs = occupancyValidUntilMs ?? validUntilMs;
+  if (rowDeadlineMs !== null) {
+    if (!isDeadlineLive(rowDeadlineMs, nowMs)) return "unknown";
   } else if (
-    measuredAtMs !== null &&
+    measuredAtMs === null ||
     !isWithinWindow(measuredAtMs, CONTROLLER_ROW_FRESH_MS, nowMs)
   ) {
     return "unknown";
   }
 
   if (ACTIVE_CONTROLLER_STATES.has(state)) {
-    const validUntilMs = validity?.validUntilMs ?? null;
+    const pollAtMs = row.lastSuccessfulPollAtMs;
+    if (pollAtMs === null || pollAtMs <= 0 || pollAtMs - nowMs > CLOCK_SKEW_MS) {
+      return "unknown";
+    }
     if (validUntilMs !== null) {
-      if (
-        !isDeadlineLive(validUntilMs, nowMs) ||
-        (row.lastSuccessfulPollAtMs !== null && row.lastSuccessfulPollAtMs - nowMs > CLOCK_SKEW_MS)
-      ) {
-        return "unknown";
-      }
-    } else if (
-      row.lastSuccessfulPollAtMs === null ||
-      !isWithinWindow(row.lastSuccessfulPollAtMs, CONTROLLER_HEARTBEAT_FRESH_MS, nowMs)
-    ) {
+      if (!isDeadlineLive(validUntilMs, nowMs)) return "unknown";
+    } else if (!isWithinWindow(pollAtMs, CONTROLLER_HEARTBEAT_FRESH_MS, nowMs)) {
       return "unknown";
     }
   }
@@ -297,15 +296,16 @@ function ciReadings(
     readings.push({ ...waiting, state: "clear", atMs: oldestCheckMs });
   }
 
-  const hosts = snapshot.pools?.bair?.items;
-  if (hosts === undefined) {
+  const bair = snapshot.pools?.bair;
+  if (bair == null) {
     readings.push({ ...controllers, target: null, state: "unknown" });
   } else {
+    const truncated = bair.items.length < bair.total;
     const rowsByHost = new Map<
       string,
       Array<{ readonly state: "problem" | "clear" | "unknown"; readonly atMs: number }>
     >();
-    for (const [index, row] of hosts.entries()) {
+    for (const [index, row] of bair.items.entries()) {
       const state = controllerRowState(row, ci.controllerValidity?.[index], nowMs);
       const atMs =
         row.measuredAtMs !== null && row.measuredAtMs > 0 ? row.measuredAtMs : snapshot.updatedAtMs;
@@ -325,7 +325,7 @@ function ciReadings(
           alertAfterMs: rules.controllerFailure.minutes * MINUTE_MS,
           value: null,
         });
-      } else if (rows.every(({ state }) => state === "clear")) {
+      } else if (!truncated && rows.every(({ state }) => state === "clear")) {
         readings.push({
           ...controllers,
           target,
