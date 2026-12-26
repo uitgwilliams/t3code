@@ -489,12 +489,10 @@ export const make = Effect.gen(function* () {
           )
           .map((message) => message.id),
       );
-      // A possibly sent trial stays recorded, including when a workflow could resend it.
+      // Keep the original row for any trial that may have reached the provider.
       const endedTrials = new Map(
         stored.runs.flatMap((run) =>
-          hasTrialOption(run.modelSelection) &&
-          (retryableMessageIds.has(run.userMessageId) || systemMessageIds.has(run.userMessageId)) &&
-          possiblySentRunIds.has(run.id)
+          hasTrialOption(run.modelSelection) && possiblySentRunIds.has(run.id)
             ? [[run.id, run] as const]
             : [],
         ),

@@ -1,6 +1,13 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { CommandId, EventId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EventId,
+  MessageId,
+  ProjectId,
+  ScheduledTaskId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ThreadProjection } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
@@ -218,16 +225,35 @@ it.effect("keeps the original worktree admission across completed trial turns", 
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
-it.effect("still resends an agent's trial with its selection", () =>
+it.effect("cancels a possibly sent agent trial and tells its parent once", () =>
   Effect.gen(function* () {
     const parent = Thread.ref("trial-parent");
     const child = Thread.ref("trial-child");
+    let startedAt: OrchestrationV2ThreadProjection["runs"][number]["startedAt"] = null;
     yield* story(
       ...sentTrial(parent, child, "agent", yield* makeWorktree),
+      Story.projection(child, ({ runs }) => {
+        startedAt = runs[0]!.startedAt;
+        assert.isNotNull(startedAt);
+      }),
       restart,
-      Story.turnStarts(child, /Trial work/),
-      Story.runs(child, ["running"]),
-      Story.projection(child, ({ runs }) => assert.deepEqual(runs[0]?.modelSelection, trialModel)),
+      Story.projection(child, ({ runs }) => {
+        assert.lengthOf(runs, 1);
+        assert.include(runs[0], { status: "cancelled" });
+        assert.deepEqual(runs[0]?.modelSelection, trialModel);
+        assert.deepEqual(runs[0]?.startedAt, startedAt);
+      }),
+      Story.turnStarts(parent, /cancelled/i),
+      Story.emit(Provider.turnCompleted(parent)),
+      restart,
+      Story.runs(child, ["cancelled"]),
+      Story.runs(parent, ["completed", "completed"]),
+      Story.projection(parent, ({ messages }) =>
+        assert.lengthOf(
+          messages.filter((message) => message.delegatedCompletion !== undefined),
+          1,
+        ),
+      ),
     );
   }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
@@ -290,109 +316,164 @@ it.effect.each([
   );
 });
 
-const workflowRecoveryLayer = Layer.merge(
-  WorkflowStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
-  ProviderReplayHarness.layerWithRegistry(
-    { name: "opencode-trial-workflow-recovery" },
-    ProviderAdapterRegistry.layerFromAdapters([
+const recoveryLayer = (continueThreadsAfterServerUpdate: boolean) =>
+  Layer.merge(
+    WorkflowStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
+    ProviderReplayHarness.layerWithRegistry(
+      { name: "opencode-trial-recovery" },
+      ProviderAdapterRegistry.layerFromAdapters([
+        {
+          instanceId: openCodeModel.instanceId,
+          driver: ProviderDriverKind.make("opencode"),
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: () => Effect.die("Recovery must not open a provider session"),
+        },
+      ]),
       {
-        instanceId: openCodeModel.instanceId,
-        driver: ProviderDriverKind.make("opencode"),
-        getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
-        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
-        openSession: () => Effect.die("Recovery must not open a provider session"),
-      },
-    ]),
-    {
-      databaseLayer: SqlitePersistence.layerMemory,
-      runEffectWorker: false,
-      continueThreadsAfterServerUpdate: true,
-      settings: {
-        providerInstances: {
-          [openCodeModel.instanceId]: {
-            driver: ProviderDriverKind.make("opencode"),
-            enabled: true,
+        databaseLayer: SqlitePersistence.layerMemory,
+        runEffectWorker: false,
+        continueThreadsAfterServerUpdate,
+        settings: {
+          providerInstances: {
+            [openCodeModel.instanceId]: {
+              driver: ProviderDriverKind.make("opencode"),
+              enabled: true,
+            },
           },
         },
       },
-    },
-  ),
-);
+    ),
+  );
 
-it.effect("cancels a possibly sent trial step before workflow recovery can resend it", () =>
-  Effect.gen(function* () {
-    const orchestrator = yield* Orchestrator.OrchestratorV2;
-    const workflowStore = yield* WorkflowStore.WorkflowStore;
-    const events = yield* EventSink.EventSinkV2;
-    const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
-    const outbox = yield* EffectOutbox.EffectOutboxV2;
-    const threadId = ThreadId.make("trial-workflow");
-    const messageId = MessageId.make("trial-workflow-step");
-    const projectId = ProjectId.make("trial-workflow");
-    yield* orchestrator.dispatch({
-      type: "thread.create",
-      commandId: CommandId.make("trial-workflow:create"),
-      threadId,
-      projectId,
-      title: "Trial workflow",
-      modelSelection: trialModel,
-      runtimeMode: "full-access",
-      interactionMode: "default",
-      branch: null,
-      worktreePath: null,
+it.effect.each([
+  {
+    source: "workflow step",
+    continuations: true,
+    shutdown: false,
+    message: { createdBy: "system", creationSource: "server" },
+  },
+  {
+    source: "schedule after a crash",
+    continuations: true,
+    shutdown: false,
+    message: {
       createdBy: "user",
-      creationSource: "web",
-    });
-    yield* workflowStore.runStarted({
-      runId: "trial-workflow",
-      workflow: "workflow",
-      version: 1,
-      engineTag: "workflow@1",
-      idempotencyKey: "trial-workflow",
-      input: {},
-    });
-    yield* workflowStore.stepStarted("trial-workflow", "step", "agent", messageId);
-    yield* orchestrator.dispatch({
-      type: "message.dispatch",
-      commandId: CommandId.make("trial-workflow:send"),
-      threadId,
-      messageId,
-      text: "Do the step",
-      attachments: [],
-      modelSelection: trialModel,
-      dispatchMode: { type: "queue_after_active" },
-      createdBy: "system",
       creationSource: "server",
-    });
-    const [run] = (yield* orchestrator.getThreadProjection(threadId)).runs;
-    assert.isDefined(run);
-    assert.equal(run.status, "starting");
-    const now = yield* DateTime.now;
-    yield* events.write({
-      events: [
-        {
-          id: EventId.make("trial-workflow:running"),
-          type: "run.updated",
-          threadId,
-          runId: run.id,
-          providerInstanceId: run.providerInstanceId,
-          occurredAt: now,
-          payload: { ...run, status: "running", startedAt: now },
-        },
-      ],
-    });
-    yield* recovery.recover;
-    const { runs, turnItems } = yield* orchestrator.getThreadProjection(threadId);
-    assert.equal(runs[0]?.status, "cancelled");
-    assert.deepEqual(runs[0]?.modelSelection, trialModel);
-    assert.deepEqual(runs[0]?.startedAt, now);
-    assert.include(
-      turnItems.map((item) => item.title),
-      "Server restarted",
-    );
-    assert.deepEqual(
-      yield* outbox.listByCommandId(CommandId.make(`command:restart-resend:${run.id}`)),
-      [],
-    );
-  }).pipe(Effect.provide(workflowRecoveryLayer)),
+      scheduledTaskId: ScheduledTaskId.make("trial-schedule"),
+    },
+  },
+  {
+    source: "schedule after a clean shutdown",
+    continuations: true,
+    shutdown: true,
+    message: {
+      createdBy: "user",
+      creationSource: "server",
+      scheduledTaskId: ScheduledTaskId.make("trial-schedule"),
+    },
+  },
+  {
+    source: "PR wake with continuation disabled",
+    continuations: false,
+    shutdown: false,
+    message: {
+      createdBy: "agent",
+      creationSource: "server",
+      notification: {
+        source: { kind: "monitor" },
+        outcome: "updated",
+        summary: "Check the PR",
+      },
+    },
+  },
+] as const)(
+  "cancels a possibly sent trial from a $source without resending",
+  ({ source, continuations, shutdown, message }) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const events = yield* EventSink.EventSinkV2;
+      const recovery = yield* Recovery.ProviderRuntimeRecoveryService;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make("trial-recovery");
+      const messageId = MessageId.make("trial-recovery-step");
+      const projectId = ProjectId.make("trial-recovery");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("trial-recovery:create"),
+        threadId,
+        projectId,
+        title: "Trial workflow",
+        modelSelection: trialModel,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      if (source === "workflow step") {
+        const workflowStore = yield* WorkflowStore.WorkflowStore;
+        yield* workflowStore.runStarted({
+          runId: "trial-recovery",
+          workflow: "workflow",
+          version: 1,
+          engineTag: "workflow@1",
+          idempotencyKey: "trial-recovery",
+          input: {},
+        });
+        yield* workflowStore.stepStarted("trial-recovery", "step", "agent", messageId);
+      }
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("trial-recovery:send"),
+        threadId,
+        messageId,
+        text: "Check the PR",
+        attachments: [],
+        modelSelection: trialModel,
+        dispatchMode: { type: "queue_after_active" },
+        ...message,
+      });
+      const initial = yield* orchestrator.getThreadProjection(threadId);
+      const [run] = initial.runs;
+      assert.deepEqual(initial.providerTurns, []);
+      assert.isDefined(run);
+      assert.equal(run.status, "starting");
+      const now = yield* DateTime.now;
+      yield* events.write({
+        events: [
+          {
+            id: EventId.make("trial-recovery:running"),
+            type: "run.updated",
+            threadId,
+            runId: run.id,
+            providerInstanceId: run.providerInstanceId,
+            occurredAt: now,
+            payload: { ...run, status: "running", startedAt: now },
+          },
+        ],
+      });
+      const resendId = CommandId.make(`command:restart-resend:${run.id}`);
+      if (shutdown) {
+        yield* recovery.reconcile("shutdown");
+        assert.deepEqual(yield* outbox.listByCommandId(resendId), []);
+      }
+      yield* recovery.recover;
+      const { runs, turnItems } = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(runs[0]?.status, "cancelled");
+      assert.deepEqual(runs[0]?.modelSelection, trialModel);
+      assert.deepEqual(runs[0]?.startedAt, now);
+      assert.include(
+        turnItems.map((item) => item.title),
+        shutdown ? "Server shut down" : "Server restarted",
+      );
+      assert.deepEqual(yield* outbox.listByCommandId(resendId), []);
+
+      yield* recovery.recover;
+      const recoveredAgain = yield* orchestrator.getThreadProjection(threadId);
+      assert.deepEqual(recoveredAgain.runs, runs);
+      assert.deepEqual(recoveredAgain.turnItems, turnItems);
+      assert.deepEqual(yield* outbox.listByCommandId(resendId), []);
+    }).pipe(Effect.provide(recoveryLayer(continuations))),
 );
