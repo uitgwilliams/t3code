@@ -115,7 +115,11 @@ function validGlob(glob: string): boolean {
     );
 }
 
-export function checkTrialConfig(data: unknown, model: string) {
+/**
+ * Admits one model at one level. The config's categories cannot be told apart here (T3 does not
+ * know which task a trial is), so any enabled, live category of the model's arm may allow it.
+ */
+export function checkTrialConfig(data: unknown, model: string, level: string | undefined) {
   if (data === null) return Result.fail("config-unavailable" as const);
   const decoded = decode(data, { onExcessProperty: "error" });
   if (Option.isNone(decoded) || decoded.value.arms["v4-pro"] !== undefined)
@@ -135,6 +139,7 @@ export function checkTrialConfig(data: unknown, model: string) {
 
   const liveRates = new Map<string, number>();
   let admitted = false;
+  let levelAdmitted = false;
   for (const arm of Object.values(config.arms)) {
     if (arm === undefined) continue;
     for (const [name, cell] of Object.entries(arm.categories)) {
@@ -153,8 +158,12 @@ export function checkTrialConfig(data: unknown, model: string) {
         if (rate > 1) return Result.fail("invalid-config" as const);
         liveRates.set(name, rate);
       }
-      admitted ||= arm.model === model;
+      if (arm.model !== model) continue;
+      admitted = true;
+      // `retryVariant` admits nothing: T3 cannot tell a same-arm retry from a first try.
+      levelAdmitted ||= cell.assignmentMode === "live" && cell.variant === level;
     }
   }
-  return admitted ? Result.succeed(config) : Result.fail("model-not-admitted" as const);
+  if (!admitted) return Result.fail("model-not-admitted" as const);
+  return levelAdmitted ? Result.succeed(config) : Result.fail("level-not-admitted" as const);
 }

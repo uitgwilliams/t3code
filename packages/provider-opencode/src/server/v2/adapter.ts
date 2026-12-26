@@ -826,6 +826,7 @@ export type MakeTrialServer = (
   mode: OpenCodeTrialSandboxMode,
   policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
   model: string,
+  level: string | undefined,
 ) => Effect.Effect<TrialServer, OpenCodeRuntime.OpenCodeRuntimeError, Scope.Scope>;
 
 export const make = Effect.fn("OpenCode2Adapter.make")(function* (
@@ -878,6 +879,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     let connection = initial.connection;
     const trialMode = initial.trialMode;
     let trialSealed = false;
+    // Admission covered this level only, so a trial session never runs another one.
+    const trialLevel = OpenCodeRuntime.openCodeVariant(input.modelSelection);
     const checkSelection = (selection: ModelSelection, cwd: string | null) => {
       const selected = OpenCodeTrialSandbox.trialSandboxOption(selection);
       if (
@@ -887,8 +890,22 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             OpenCodeTrialSandbox.trialSandboxMode(selection) === trialMode &&
             selection.model === input.modelSelection.model &&
             cwd === input.runtimePolicy.cwd))
-      )
-        return Effect.void;
+      ) {
+        if (trialMode === undefined || OpenCodeRuntime.openCodeVariant(selection) === trialLevel)
+          return Effect.void;
+        return Effect.logWarning("OpenCode trial admission refused.", {
+          reason: "level-not-admitted",
+        }).pipe(
+          Effect.andThen(
+            Effect.fail(
+              new ProviderAdapter.ProviderAdapterProtocolError({
+                driver,
+                detail: "This OpenCode trial session does not admit a different level.",
+              }),
+            ),
+          ),
+        );
+      }
       return Effect.fail(
         new ProviderAdapter.ProviderAdapterProtocolError({
           driver,
@@ -923,8 +940,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     const directoryOf = (cwd: string | null | undefined) => cwd ?? host.paths.cwd;
     const windowOf = (cwd: string | null | undefined, model: string) =>
       contextWindows.get(directoryKey(directoryOf(cwd)))?.get(model);
+    // A trial sends exactly the admitted level; OpenCode rejects one it does not list.
     const listedModelRef = (selection: ModelSelection, cwd: string | null | undefined) =>
-      modelRef(selection, modelVariants.get(directoryKey(directoryOf(cwd)))?.get(selection.model));
+      modelRef(
+        selection,
+        trialMode === undefined
+          ? modelVariants.get(directoryKey(directoryOf(cwd)))?.get(selection.model)
+          : undefined,
+      );
     const now = yield* DateTime.now;
     let session: OrchestrationV2ProviderSession = {
       id: input.providerSessionId,
@@ -6405,7 +6428,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         const trial =
           trialMode === undefined || makeTrialServer === undefined
             ? undefined
-            : yield* makeTrialServer(trialMode, input.runtimePolicy, input.modelSelection.model);
+            : yield* makeTrialServer(
+                trialMode,
+                input.runtimePolicy,
+                input.modelSelection.model,
+                OpenCodeRuntime.openCodeVariant(input.modelSelection),
+              );
         const sessionServer = trial?.server ?? server;
         const scope = yield* Scope.make();
         yield* Effect.addFinalizer((exit) => Scope.close(scope, exit));
