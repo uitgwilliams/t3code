@@ -2042,13 +2042,15 @@ const make = Effect.gen(function* () {
           return true;
       }
       // A settled thread drops the pull request wakes its runs never read, so their retry goes
-      // first. The retry updates a run, which tries this again.
+      // first. The retry updates a run, which tries this again. Only these wakes carry a steer
+      // message ID; an unread launch notice does not hold the close.
       const { turnItems: unread } = yield* getProjectThreadRecords(input, ["turnItems"], {
         turnItemRunIds: [run.id, ...following.map((candidate) => candidate.id)],
         turnItemTypes: ["notification"],
         unreadSteersOnly: true,
       });
-      if (unread.length > 0) return false;
+      if (unread.some((item) => item.type === "notification" && item.steerMessageId !== undefined))
+        return false;
       const latest = latestRun(records);
       if (latest === undefined) return true;
       return yield* orchestrator
