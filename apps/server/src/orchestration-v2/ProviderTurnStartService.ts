@@ -263,6 +263,38 @@ export const findBaselineSourceOrdinal = Effect.fn("findBaselineSourceOrdinal")(
 const CUT_TURN_SETTLED = "cut-turn-settled";
 const RETRY_ADMISSION = "retry-admission";
 
+export const resolveIsProjectLead = Effect.fn("ProviderTurnStartService.resolveIsProjectLead")(
+  function* (
+    projects: Pick<ProjectStore.ProjectStoreV2["Service"], "get">,
+    thread: Pick<OrchestrationV2ThreadProjection["thread"], "id" | "projectId">,
+  ) {
+    return yield* projects.get(thread.projectId).pipe(
+      Effect.map((project) => Option.isSome(project) && project.value.leadThreadId === thread.id),
+      Effect.catchCause(() => Effect.succeed(false)),
+    );
+  },
+);
+
+export function withTurnProjectLead(
+  session: ProviderAdapter.ProviderAdapterSessionRuntime,
+  isProjectLead: boolean,
+): ProviderAdapter.ProviderAdapterSessionRuntime {
+  return {
+    ...session,
+    startTurn: (turnInput) => session.startTurn({ ...turnInput, isProjectLead }),
+    ...(session.resumeTurn === undefined
+      ? {}
+      : {
+          resumeTurn: (turnInput) => session.resumeTurn!({ ...turnInput, isProjectLead }),
+        }),
+    ...(session.compactThread === undefined
+      ? {}
+      : {
+          compactThread: (turnInput) => session.compactThread!({ ...turnInput, isProjectLead }),
+        }),
+  };
+}
+
 /**
  * The latest cancelled or interrupted turn when no adapter said whether it kept the request. Later
  * runs whose request the provider never got are passed over, since a session carries a stopped
@@ -1830,11 +1862,13 @@ export const layer: Layer.Layer<
         brokenNativeThread &&
         providerThread.nativeThreadRef !== null &&
         !(yield* providerSessions.isLive(providerSessionId));
+      const isProjectLead = yield* resolveIsProjectLead(projects, projection.thread);
       const sessionResult = yield* Effect.result(
         providerSessions.open({
           threadId: projection.thread.id,
           initialTurnAllowsPromptSuggestions: canSuggestPrompt({
             appThread: projection.thread,
+            isProjectLead,
             message,
             resume: manualResume,
             restartContinuationOfRunId: run.restartContinuationOfRunId,
@@ -1874,7 +1908,7 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const session = sessionResult.success;
+      const session = withTurnProjectLead(sessionResult.success, isProjectLead);
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       // A compaction carries no inline history, so with a full summary still pending the native
       // session holds none of the conversation: compacting it would summarize nothing.

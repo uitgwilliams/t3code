@@ -1,0 +1,413 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import { assert, describe, it } from "@effect/vitest";
+import {
+  EnvironmentId,
+  EventId,
+  MessageId,
+  NodeId,
+  ProjectId,
+  ProviderSessionId,
+  ProviderThreadId,
+  RunAttemptId,
+  RunId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2AppThread,
+  OrchestrationV2ProviderThread,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { canSuggestPrompt } from "@t3tools/provider-core/server/promptSuggestion";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
+
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as ProjectStore from "./ProjectStore.ts";
+import { resolveIsProjectLead, withTurnProjectLead } from "./ProviderTurnStartService.ts";
+
+const FIXED_ISO = "2026-03-24T00:00:00.000Z";
+const FIXED_TIME = DateTime.makeUnsafe(FIXED_ISO);
+
+const layerProjectStore = ProjectStore.layer.pipe(
+  Layer.provide(SqlitePersistence.layerMemory),
+  Layer.provide(NodeServices.layer),
+);
+
+const createProject = Effect.fn("ProviderTurnStartService.test.createProject")(function* (input: {
+  readonly projectId: ProjectId;
+  readonly title: string;
+  readonly workspaceRoot: string;
+  readonly leadThreadId?: ThreadId | null;
+}) {
+  const projects = yield* ProjectStore.ProjectStoreV2;
+  yield* projects.apply({
+    aggregateKind: "project",
+    aggregateId: input.projectId,
+    sequence: 1,
+    occurredAt: FIXED_ISO,
+    eventId: EventId.make(`event:project-created:${input.projectId}`),
+    commandId: null,
+    causationEventId: null,
+    correlationId: null,
+    metadata: {},
+    type: "project.created",
+    payload: {
+      projectId: input.projectId,
+      title: input.title,
+      workspaceRoot: input.workspaceRoot,
+      defaultModelSelection: null,
+      scripts: [],
+      createdAt: FIXED_ISO,
+      updatedAt: FIXED_ISO,
+    },
+  });
+  if (input.leadThreadId !== undefined) {
+    yield* projects.apply({
+      aggregateKind: "project",
+      aggregateId: input.projectId,
+      sequence: 2,
+      occurredAt: FIXED_ISO,
+      eventId: EventId.make(
+        `event:project-lead:${input.projectId}:${input.leadThreadId ?? "none"}`,
+      ),
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+      type: "project.meta-updated",
+      payload: {
+        projectId: input.projectId,
+        leadThreadId: input.leadThreadId,
+        updatedAt: FIXED_ISO,
+      },
+    });
+  }
+});
+
+const updateProjectLead = Effect.fn("ProviderTurnStartService.test.updateProjectLead")(
+  function* (input: {
+    readonly projectId: ProjectId;
+    readonly sequence: number;
+    readonly leadThreadId: ThreadId | null;
+  }) {
+    const projects = yield* ProjectStore.ProjectStoreV2;
+    yield* projects.apply({
+      aggregateKind: "project",
+      aggregateId: input.projectId,
+      sequence: input.sequence,
+      occurredAt: FIXED_ISO,
+      eventId: EventId.make(`event:project-lead:${input.projectId}:${input.sequence}`),
+      commandId: null,
+      causationEventId: null,
+      correlationId: null,
+      metadata: {},
+      type: "project.meta-updated",
+      payload: {
+        projectId: input.projectId,
+        leadThreadId: input.leadThreadId,
+        updatedAt: FIXED_ISO,
+      },
+    });
+  },
+);
+
+function makeThread(
+  overrides: Partial<OrchestrationV2AppThread> & {
+    readonly id: ThreadId;
+    readonly projectId: ProjectId;
+  },
+): OrchestrationV2AppThread {
+  const instanceId = ProviderInstanceId.make("codex");
+  return {
+    title: "Thread",
+    providerInstanceId: instanceId,
+    modelSelection: { instanceId, model: "gpt-5.4" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: {
+      parentThreadId: null,
+      relationshipToParent: null,
+      rootThreadId: overrides.id,
+    },
+    forkedFrom: null,
+    createdBy: "user",
+    creationSource: "web",
+    createdAt: FIXED_TIME,
+    updatedAt: FIXED_TIME,
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    lastVisitedAt: null,
+    deletedAt: null,
+    ...overrides,
+  };
+}
+
+const humanMessage = {
+  messageId: MessageId.make("message:human"),
+  text: "Check the failing test.",
+  attachments: [],
+  createdBy: "user" as const,
+  creationSource: "web" as const,
+};
+
+describe("resolveIsProjectLead", () => {
+  it.effect(
+    "matches only the thread's own project's stored leadThreadId and handles near misses and lead changes",
+    () =>
+      Effect.gen(function* () {
+        const projects = yield* ProjectStore.ProjectStoreV2;
+        const projectA = ProjectId.make("project:alpha");
+        const projectB = ProjectId.make("project:beta");
+        const leadA = ThreadId.make("thread:lead-a");
+        const ordinaryA = ThreadId.make("thread:ordinary-a");
+        const delegatedChildA = ThreadId.make("thread:child-a");
+        const foreignLeadInA = ThreadId.make("thread:lead-b-in-a");
+        const titleOnlyPm = ThreadId.make("thread:title-pm");
+
+        yield* createProject({
+          projectId: projectA,
+          title: "Alpha",
+          workspaceRoot: "/workspace/alpha",
+          leadThreadId: leadA,
+        });
+        yield* createProject({
+          projectId: projectB,
+          title: "Beta",
+          workspaceRoot: "/workspace/beta",
+          leadThreadId: foreignLeadInA,
+        });
+
+        const leadThread = makeThread({ id: leadA, projectId: projectA, title: "Alpha" });
+        const ordinaryThread = makeThread({
+          id: ordinaryA,
+          projectId: projectA,
+          title: "Feature work",
+        });
+        const delegatedChildThread = makeThread({
+          id: delegatedChildA,
+          projectId: projectA,
+          title: "Delegated worker",
+          lineage: {
+            parentThreadId: leadA,
+            relationshipToParent: "subagent",
+            rootThreadId: leadA,
+          },
+          delegatedFrom: {
+            environmentId: EnvironmentId.make("env:local"),
+            threadId: leadA,
+            title: "Alpha",
+          },
+        });
+        const foreignLeadThread = makeThread({
+          id: foreignLeadInA,
+          projectId: projectA,
+          title: "Lead of Beta",
+        });
+        const titleOnlyPmThread = makeThread({
+          id: titleOnlyPm,
+          projectId: projectA,
+          title: "PM - Project Manager",
+        });
+
+        // Registered lead of its own project.
+        const isLead = yield* resolveIsProjectLead(projects, leadThread);
+        assert.isTrue(isLead);
+        assert.isFalse(
+          canSuggestPrompt({ appThread: leadThread, isProjectLead: isLead, message: humanMessage }),
+        );
+
+        // Near miss 1: ordinary thread in the same project.
+        const isOrdinaryLead = yield* resolveIsProjectLead(projects, ordinaryThread);
+        assert.isFalse(isOrdinaryLead);
+        assert.isTrue(
+          canSuggestPrompt({
+            appThread: ordinaryThread,
+            isProjectLead: isOrdinaryLead,
+            message: humanMessage,
+          }),
+        );
+
+        // Near miss 2: delegated child of the lead in the same project.
+        const isChildLead = yield* resolveIsProjectLead(projects, delegatedChildThread);
+        assert.isFalse(isChildLead);
+        assert.isFalse(
+          canSuggestPrompt({
+            appThread: delegatedChildThread,
+            isProjectLead: isChildLead,
+            message: humanMessage,
+          }),
+        );
+
+        // Near miss 3: lead of another project whose own project has a different lead.
+        const isForeignLead = yield* resolveIsProjectLead(projects, foreignLeadThread);
+        assert.isFalse(isForeignLead);
+        assert.isTrue(
+          canSuggestPrompt({
+            appThread: foreignLeadThread,
+            isProjectLead: isForeignLead,
+            message: humanMessage,
+          }),
+        );
+
+        // S-2: thread title never marks a thread as lead.
+        const isTitleOnlyLead = yield* resolveIsProjectLead(projects, titleOnlyPmThread);
+        assert.isFalse(isTitleOnlyLead);
+        assert.isTrue(
+          canSuggestPrompt({
+            appThread: titleOnlyPmThread,
+            isProjectLead: isTitleOnlyLead,
+            message: humanMessage,
+          }),
+        );
+
+        // S-3: thread stops being lead without a server restart and gets suggestions back.
+        yield* updateProjectLead({ projectId: projectA, sequence: 3, leadThreadId: null });
+        const formerLead = yield* resolveIsProjectLead(projects, leadThread);
+        assert.isFalse(formerLead);
+        assert.isTrue(
+          canSuggestPrompt({
+            appThread: leadThread,
+            isProjectLead: formerLead,
+            message: humanMessage,
+          }),
+        );
+
+        // S-3: another thread becomes lead dynamically.
+        yield* updateProjectLead({ projectId: projectA, sequence: 4, leadThreadId: ordinaryA });
+        assert.isTrue(yield* resolveIsProjectLead(projects, ordinaryThread));
+        assert.isFalse(yield* resolveIsProjectLead(projects, leadThread));
+
+        // S-4: missing project falls back to false (today's behavior) without failing.
+        const orphanThread = makeThread({
+          id: ThreadId.make("thread:orphan"),
+          projectId: ProjectId.make("project:missing"),
+        });
+        assert.isFalse(yield* resolveIsProjectLead(projects, orphanThread));
+      }).pipe(Effect.provide(layerProjectStore)),
+  );
+
+  it.effect("falls back to today's behavior without failing when the project store errors", () =>
+    Effect.gen(function* () {
+      const unreadableProjects: Pick<ProjectStore.ProjectStoreV2["Service"], "get"> = {
+        get: () =>
+          Effect.fail(
+            new ProjectStore.ProjectStoreV2Error({
+              operation: "get",
+              cause: new Error("database locked"),
+            }),
+          ),
+      };
+      const thread = makeThread({
+        id: ThreadId.make("thread:lead-unreadable"),
+        projectId: ProjectId.make("project:unreadable"),
+      });
+      const isLead = yield* resolveIsProjectLead(unreadableProjects, thread);
+      assert.isFalse(isLead);
+      assert.isTrue(
+        canSuggestPrompt({ appThread: thread, isProjectLead: isLead, message: humanMessage }),
+      );
+    }),
+  );
+});
+
+describe("withTurnProjectLead", () => {
+  it.effect("attaches isProjectLead across startTurn, resumeTurn, and compactThread", () =>
+    Effect.gen(function* () {
+      const seenStart: Array<boolean | undefined> = [];
+      const seenResume: Array<boolean | undefined> = [];
+      const seenCompact: Array<boolean | undefined> = [];
+      const driver = ProviderDriverKind.make("codex");
+      const instanceId = ProviderInstanceId.make("codex");
+      const threadId = ThreadId.make("thread:lead");
+      const appThread = makeThread({ id: threadId, projectId: ProjectId.make("project:alpha") });
+      const providerThread: OrchestrationV2ProviderThread = {
+        id: ProviderThreadId.make("provider-thread:lead"),
+        driver,
+        providerInstanceId: instanceId,
+        providerSessionId: null,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        nativeThreadRef: null,
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: FIXED_TIME,
+        updatedAt: FIXED_TIME,
+      };
+      const baseSession = {
+        driver,
+        providerSession: {
+          id: ProviderSessionId.make("session:1"),
+          driver,
+          providerInstanceId: instanceId,
+          status: "ready",
+          capabilities:
+            {} as ProviderAdapter.ProviderAdapterSessionRuntime["providerSession"]["capabilities"],
+          createdAt: FIXED_TIME,
+          updatedAt: FIXED_TIME,
+        },
+        events: Stream.empty,
+        ensureThread: () => Effect.succeed(providerThread),
+        startTurn: (input: ProviderAdapter.ProviderAdapterTurnInput) =>
+          Effect.sync(() => {
+            seenStart.push(input.isProjectLead);
+          }),
+        resumeTurn: (input: ProviderAdapter.ProviderAdapterResumeTurnInput) =>
+          Effect.sync(() => {
+            seenResume.push(input.isProjectLead);
+          }),
+        compactThread: (input: ProviderAdapter.ProviderAdapterTurnInput) =>
+          Effect.sync(() => {
+            seenCompact.push(input.isProjectLead);
+          }),
+        steerTurn: () => Effect.void,
+        interruptTurn: () => Effect.void,
+        respondToRuntimeRequest: () => Effect.void,
+        close: Effect.void,
+      } as unknown as ProviderAdapter.ProviderAdapterSessionRuntime;
+
+      const baseTurnInput: ProviderAdapter.ProviderAdapterTurnInput = {
+        appThread,
+        threadId,
+        runId: RunId.make("run:1"),
+        runOrdinal: 1,
+        providerTurnOrdinal: 1,
+        attemptId: RunAttemptId.make("attempt:1"),
+        rootNodeId: NodeId.make("node:1"),
+        providerThread,
+        message: humanMessage,
+        modelSelection: appThread.modelSelection,
+        runtimePolicy: {
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          cwd: "/workspace",
+        },
+      };
+      const { message: _msg, ...resumeBase } = baseTurnInput;
+
+      const leadSession = withTurnProjectLead(baseSession, true);
+      yield* leadSession.startTurn(baseTurnInput);
+      yield* leadSession.resumeTurn!({ ...resumeBase, messageId: humanMessage.messageId });
+      yield* leadSession.compactThread!(baseTurnInput);
+
+      const ordinarySession = withTurnProjectLead(baseSession, false);
+      yield* ordinarySession.startTurn(baseTurnInput);
+      yield* ordinarySession.resumeTurn!({ ...resumeBase, messageId: humanMessage.messageId });
+      yield* ordinarySession.compactThread!(baseTurnInput);
+
+      assert.deepEqual(seenStart, [true, false]);
+      assert.deepEqual(seenResume, [true, false]);
+      assert.deepEqual(seenCompact, [true, false]);
+    }),
+  );
+});

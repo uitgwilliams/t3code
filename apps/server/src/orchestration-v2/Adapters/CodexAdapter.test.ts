@@ -2368,6 +2368,198 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
   );
 
   it.effect(
+    "suppresses Codex prompt suggestions for project leads and delegated threads while keeping ordinary, former-lead, and unreadable-lead turns",
+    () =>
+      Effect.gen(function* () {
+        let holdTurn: Deferred.Deferred<void> | undefined;
+        let activeSteerTurn:
+          | { readonly turnId: string; readonly providerTurnId: ProviderTurnId }
+          | undefined;
+        const sampleTurns: Array<string> = [];
+        const { harness, thread, controller } = yield* openCodexHarness({
+          scenario: "project-lead-suggestions",
+          promptSuggestions: Effect.succeed(true),
+          client: {
+            onTurnStart: ({ threadId, turnId, controller: ctrl }) =>
+              Effect.gen(function* () {
+                if (holdTurn !== undefined) {
+                  yield* ctrl.emitNotification("turn/started", {
+                    threadId,
+                    turn: { id: turnId, items: [], status: "inProgress", error: null },
+                  });
+                  yield* Deferred.await(holdTurn);
+                  yield* ctrl.emitNotification("turn/completed", {
+                    threadId,
+                    turn: { id: turnId, items: [], status: "completed", error: null },
+                  });
+                  return;
+                }
+                yield* ctrl.emitNotification("turn/started", {
+                  threadId,
+                  turn: { id: turnId, items: [], status: "inProgress", error: null },
+                });
+                yield* ctrl.emitNotification("turn/completed", {
+                  threadId,
+                  turn: { id: turnId, items: [], status: "completed", error: null },
+                });
+              }),
+            onRequest: (method, params, _ctrl, fallback) =>
+              method === "thread/sample"
+                ? Effect.sync(() => {
+                    const expectedTurnId = (params as { readonly expectedTurnId: string })
+                      .expectedTurnId;
+                    sampleTurns.push(expectedTurnId);
+                    return {
+                      sourceTurnId: expectedTurnId,
+                      responseId: `resp-${sampleTurns.length}`,
+                      text: `next step ${sampleTurns.length}`,
+                      inputTokens: 100,
+                      cachedInputTokens: 80,
+                      outputTokens: 6,
+                    };
+                  })
+                : fallback(),
+          },
+        });
+
+        let ordinal = 0;
+        const runTurn = (
+          text: string,
+          opts: {
+            readonly isProjectLead?: boolean;
+            readonly delegated?: boolean;
+            readonly createdBy?: "user" | "agent";
+            readonly creationSource?: "web" | "mcp";
+          } = {},
+        ) =>
+          Effect.gen(function* () {
+            ordinal += 1;
+            const runId = RunId.make(`run:codex-lead:${ordinal}`);
+            const attemptId = RunAttemptId.make(`attempt:codex-lead:${ordinal}`);
+            const parentId = ThreadId.make("thread:codex-lead-parent");
+            const appThread = opts.delegated
+              ? {
+                  ...thread.appThread,
+                  lineage: {
+                    parentThreadId: parentId,
+                    relationshipToParent: "subagent" as const,
+                    rootThreadId: parentId,
+                  },
+                  delegatedFrom: {
+                    environmentId: EnvironmentId.make("env:local"),
+                    threadId: parentId,
+                    title: "Project lead",
+                  },
+                }
+              : thread.appThread;
+            const input: ProviderAdapter.ProviderAdapterTurnInput = {
+              appThread,
+              ...(opts.isProjectLead === undefined ? {} : { isProjectLead: opts.isProjectLead }),
+              threadId: thread.threadId,
+              runId,
+              runOrdinal: ordinal,
+              providerTurnOrdinal: ordinal,
+              attemptId,
+              rootNodeId: NodeId.make(`node:codex-lead:${ordinal}`),
+              providerThread: thread.currentProviderThread(),
+              message: {
+                messageId: MessageId.make(`msg:codex-lead:${ordinal}`),
+                text,
+                attachments: [],
+                createdBy: opts.createdBy ?? "user",
+                creationSource: opts.creationSource ?? "web",
+              },
+              modelSelection: CODEX_TEST_MODEL_SELECTION,
+              runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+            };
+            yield* harness.session.startTurn(input);
+            return input;
+          });
+
+        // 1. Project lead turn (steered by a human): no thread/sample request, no suggestion.
+        holdTurn = yield* Deferred.make<void>();
+        const leadInput = yield* runTurn("Automated wake.", {
+          isProjectLead: true,
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const started = yield* harness.awaitEventOf(
+          "provider_turn.updated",
+          (event) => event.providerTurn.runAttemptId === leadInput.attemptId,
+        );
+        activeSteerTurn = {
+          turnId: started.providerTurn.nativeTurnRef?.nativeId ?? "",
+          providerTurnId: started.providerTurn.id,
+        };
+        assert.isNotEmpty(activeSteerTurn.turnId);
+        yield* harness.session.steerTurn({
+          threadId: leadInput.threadId,
+          runId: leadInput.runId,
+          providerThread: leadInput.providerThread,
+          providerTurnId: activeSteerTurn.providerTurnId,
+          message: {
+            messageId: MessageId.make("msg:codex-lead-steer"),
+            text: "Check the worker status instead.",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+        });
+        yield* Deferred.succeed(holdTurn, undefined);
+        holdTurn = undefined;
+        yield* harness.awaitEventOf("turn.terminal", (e) => e.runOrdinal === leadInput.runOrdinal);
+
+        // 2. Delegated child of the lead: no thread/sample request, no suggestion.
+        const delegatedInput = yield* runTurn("Run the build.", {
+          isProjectLead: false,
+          delegated: true,
+        });
+        yield* harness.awaitEventOf(
+          "turn.terminal",
+          (e) => e.runOrdinal === delegatedInput.runOrdinal,
+        );
+
+        // 3. Ordinary thread: sends thread/sample and emits suggestion.
+        const ordinaryInput = yield* runTurn("Add a helper.", { isProjectLead: false });
+        yield* harness.awaitEventOf(
+          "turn.terminal",
+          (e) => e.runOrdinal === ordinaryInput.runOrdinal,
+        );
+        const ordinarySuggestion = yield* harness.awaitEventOf(
+          "prompt_suggestion.updated",
+          (event) => event.runId === ordinaryInput.runId,
+        );
+        assert.equal(ordinarySuggestion.text, "next step 1");
+
+        // 4. Former lead (lead -> non-lead on same live session): requests again.
+        const pmAgain = yield* runTurn("Coordinate again.", { isProjectLead: true });
+        yield* harness.awaitEventOf("turn.terminal", (e) => e.runOrdinal === pmAgain.runOrdinal);
+        const formerLead = yield* runTurn("Back to normal work.", { isProjectLead: false });
+        yield* harness.awaitEventOf("turn.terminal", (e) => e.runOrdinal === formerLead.runOrdinal);
+        const formerLeadSuggestion = yield* harness.awaitEventOf(
+          "prompt_suggestion.updated",
+          (event) => event.runId === formerLead.runId,
+        );
+        assert.equal(formerLeadSuggestion.text, "next step 2");
+
+        // 5. Unreadable lead (omitted isProjectLead): today's behavior.
+        const unreadable = yield* runTurn("Check the diff.");
+        yield* harness.awaitEventOf("turn.terminal", (e) => e.runOrdinal === unreadable.runOrdinal);
+        const unreadableSuggestion = yield* harness.awaitEventOf(
+          "prompt_suggestion.updated",
+          (event) => event.runId === unreadable.runId,
+        );
+        assert.equal(unreadableSuggestion.text, "next step 3");
+
+        const sampleRequests = controller
+          .requests()
+          .filter((request) => request.method === "thread/sample");
+        assert.lengthOf(sampleRequests, 3);
+        assert.lengthOf(harness.eventsOf("prompt_suggestion.updated"), 3);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
     "keeps an asynchronous Codex question actionable after completion and reports billed usage",
     () =>
       Effect.gen(function* () {

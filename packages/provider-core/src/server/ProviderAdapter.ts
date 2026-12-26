@@ -678,6 +678,8 @@ export interface ProviderAdapterEnsureThreadInput {
 export interface ProviderAdapterTurnInput {
   readonly agentFeedback?: AgentFeedbackMode;
   readonly appThread: OrchestrationV2AppThread;
+  /** True when this thread is its project's stored lead (`project.leadThreadId === threadId`). */
+  readonly isProjectLead?: boolean;
   readonly threadId: ThreadId;
   readonly runId: RunId;
   readonly runOrdinal: number;

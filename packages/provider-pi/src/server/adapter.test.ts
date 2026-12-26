@@ -8,6 +8,8 @@ import {
   ProviderSessionId,
   ProviderThreadId,
   ProviderTurnId,
+  RunAttemptId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import { ChatAttachmentId, type ChatAttachment } from "@t3tools/contracts/chatAttachment";
@@ -3399,6 +3401,183 @@ describe("PiAdapter", () => {
         ),
       );
       assert.equal(yield* fs.readFileString(sessionFile), live);
+    }),
+  );
+
+  piTest(
+    "suppresses Pi prompt suggestion forks for project leads and delegated threads while allowing ordinary, former-lead, and unreadable-lead turns",
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const dir = yield* fs.makeTempDirectoryScoped();
+      const sessionFile = `${dir}/live-lead.jsonl`;
+      const live = [
+        JSON.stringify({ type: "session", version: 3, id: "s", cwd: dir }),
+        JSON.stringify(sessionMessage("u1", null, "user", 1)),
+        "",
+      ].join("\n");
+      yield* fs.writeFileString(sessionFile, live);
+      const fake = yield* makeFakePi({ initialSessionFile: sessionFile });
+      let suggestionIndex = 0;
+      const forkFake = yield* makeFakePi({
+        onPrompt: (_record, emit) =>
+          Effect.suspend(() => {
+            suggestionIndex += 1;
+            const text = `pi suggestion ${suggestionIndex}`;
+            return Effect.forEach(
+              [
+                pi.assistantStart,
+                pi.textDelta(text),
+                pi.textEnd(text),
+                pi.assistantEnd(text),
+                pi.settled(),
+              ],
+              (event) => emit(event),
+              { discard: true },
+            );
+          }),
+      });
+      let suggestionChecks = 0;
+      const { harness, thread } = yield* openPi({
+        fake,
+        forkFake,
+        model: "openai/model-a",
+        promptSuggestions: Effect.sync(() => {
+          suggestionChecks += 1;
+          return true;
+        }),
+      });
+
+      let ordinal = 0;
+      const buildInput = (
+        text: string,
+        opts: {
+          readonly isProjectLead?: boolean;
+          readonly delegated?: boolean;
+          readonly createdBy?: "user" | "agent";
+          readonly creationSource?: "web" | "mcp";
+        } = {},
+      ): ProviderAdapter.ProviderAdapterTurnInput => {
+        ordinal += 1;
+        const parentId = ThreadId.make("thread-pi-lead-parent");
+        const appThread = opts.delegated
+          ? {
+              ...thread.appThread,
+              lineage: {
+                parentThreadId: parentId,
+                relationshipToParent: "subagent" as const,
+                rootThreadId: parentId,
+              },
+              delegatedFrom: {
+                environmentId: EnvironmentId.make("env:local"),
+                threadId: parentId,
+                title: "Project lead",
+              },
+            }
+          : thread.appThread;
+        return {
+          appThread,
+          ...(opts.isProjectLead === undefined ? {} : { isProjectLead: opts.isProjectLead }),
+          threadId: THREAD_ID,
+          runId: RunId.make(`run:pi-lead:${ordinal}`),
+          runOrdinal: ordinal,
+          providerTurnOrdinal: ordinal,
+          attemptId: RunAttemptId.make(`attempt:pi-lead:${ordinal}`),
+          rootNodeId: NodeId.make(`node:pi-lead:${ordinal}`),
+          providerThread: thread.currentProviderThread(),
+          message: {
+            messageId: MessageId.make(`msg:pi-lead:${ordinal}`),
+            text,
+            attachments: [],
+            createdBy: opts.createdBy ?? "user",
+            creationSource: opts.creationSource ?? "web",
+          },
+          modelSelection: sel("openai/model-a"),
+          runtimePolicy: BASE_POLICY,
+        };
+      };
+
+      const completeTurn = (input: ProviderAdapter.ProviderAdapterTurnInput) =>
+        Effect.gen(function* () {
+          yield* harness.session.startTurn(input);
+          yield* fake.takeRequest("prompt");
+          yield* fake.emitTurnEnd();
+          yield* harness.awaitEventOf("turn.terminal", (e) => e.runOrdinal === input.runOrdinal);
+        });
+
+      // 1. Project lead turn (steered by a human): no fork spawned, no suggestion emitted.
+      const leadInput = buildInput("Automated wake.", {
+        isProjectLead: true,
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      yield* harness.session.startTurn(leadInput);
+      yield* fake.takeRequest("prompt");
+      yield* fake.emit(pi.agentStart);
+      const started = yield* harness.awaitEventOf(
+        "provider_turn.updated",
+        (e) => e.providerTurn.runAttemptId === leadInput.attemptId,
+      );
+      yield* harness.session.steerTurn({
+        threadId: leadInput.threadId,
+        runId: leadInput.runId,
+        providerThread: leadInput.providerThread,
+        providerTurnId: started.providerTurn.id,
+        message: {
+          messageId: MessageId.make("msg:pi-lead-steer"),
+          text: "Focus on worker status.",
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+        },
+      });
+      yield* fake.takeRequest("prompt");
+      yield* fake.emitTurnEnd();
+      yield* harness.awaitEventOf("turn.terminal", (e) => e.runOrdinal === leadInput.runOrdinal);
+      yield* TestClock.adjust(Duration.millis(1));
+      assert.equal(suggestionChecks, 0);
+
+      // 2. Delegated child of the lead: no fork spawned, no suggestion emitted.
+      const delegated = buildInput("Run the tests.", { isProjectLead: false, delegated: true });
+      yield* completeTurn(delegated);
+      yield* TestClock.adjust(Duration.millis(1));
+      assert.equal(suggestionChecks, 0);
+
+      // 3. Ordinary thread: spawns fork and emits suggestion.
+      const ordinary = buildInput("Add a helper.", { isProjectLead: false });
+      yield* completeTurn(ordinary);
+      const ordinarySuggestion = yield* harness.awaitEventOf(
+        "prompt_suggestion.updated",
+        (e) => e.runId === ordinary.runId,
+      );
+      assert.equal(ordinarySuggestion.text, "pi suggestion 1");
+      assert.equal(suggestionChecks, 1);
+
+      // 4. Former lead: lead again (no fork) -> non-lead again (spawns fork and emits suggestion).
+      const leadAgain = buildInput("Coordinate again.", { isProjectLead: true });
+      yield* completeTurn(leadAgain);
+      yield* TestClock.adjust(Duration.millis(1));
+      assert.equal(suggestionChecks, 1);
+      const formerLead = buildInput("Resume feature work.", { isProjectLead: false });
+      yield* completeTurn(formerLead);
+      const formerLeadSuggestion = yield* harness.awaitEventOf(
+        "prompt_suggestion.updated",
+        (e) => e.runId === formerLead.runId,
+      );
+      assert.equal(formerLeadSuggestion.text, "pi suggestion 2");
+      assert.equal(suggestionChecks, 2);
+
+      // 5. Unreadable lead (omitted isProjectLead): today's behavior.
+      const unreadable = buildInput("Check git status.");
+      yield* completeTurn(unreadable);
+      const unreadableSuggestion = yield* harness.awaitEventOf(
+        "prompt_suggestion.updated",
+        (e) => e.runId === unreadable.runId,
+      );
+      assert.equal(unreadableSuggestion.text, "pi suggestion 3");
+
+      assert.equal(suggestionChecks, 3);
+      assert.equal(suggestionIndex, 3);
+      assert.lengthOf(harness.eventsOf("prompt_suggestion.updated"), 3);
     }),
   );
 
