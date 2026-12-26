@@ -22,7 +22,6 @@ import { formatFixed } from "../../lib/formatBytes";
 import { cn } from "../../lib/utils";
 import { serverEnvironment } from "../../state/server";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../../timestampFormat";
-import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { useMonitorsAccess } from "./monitors.logic";
@@ -88,15 +87,19 @@ export function MonitorAlertCountBadge(p: {
   readonly corner?: boolean;
 }) {
   if (p.count <= 0) return null;
-  const badge = (
-    <Badge aria-hidden size="sm" variant={p.tone === "warn" ? "warning" : "secondary"}>
+  return (
+    <span
+      aria-hidden
+      className={cn(
+        "inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center whitespace-nowrap rounded-full border px-0.5 text-3xs leading-none font-semibold tabular-nums",
+        p.tone === "warn"
+          ? "border-warning-foreground bg-(--monitor-alert-fill) text-warning-foreground [--monitor-alert-fill:color-mix(in_srgb,var(--popover),var(--warning)_var(--monitor-alert-tint,8%))] dark:[--monitor-alert-tint:16%]"
+          : "border-muted-foreground bg-popover text-muted-foreground",
+        p.corner && "pointer-events-none absolute -top-0.5 right-0 translate-x-1/3",
+      )}
+    >
       {p.count}
-    </Badge>
-  );
-  return p.corner ? (
-    <span className="pointer-events-none absolute -top-1 -right-1">{badge}</span>
-  ) : (
-    badge
+    </span>
   );
 }
 

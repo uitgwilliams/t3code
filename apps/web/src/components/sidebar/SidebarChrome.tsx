@@ -145,7 +145,7 @@ function SidebarMonitorsLink() {
           </span>
           {count > 0 ? (
             <>
-              <span className="ms-auto">
+              <span className="ms-auto flex shrink-0">
                 <MonitorAlertCountBadge count={count} tone={badgeTone} />
               </span>
               <span className="sr-only">
