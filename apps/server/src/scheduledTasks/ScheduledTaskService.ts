@@ -3604,6 +3604,40 @@ export const layer = Layer.effect(
           });
         }
 
+        if (webhook !== undefined && persistedWebhook) {
+          // Replay reports what this delivery was sent with, even after the task is edited.
+          const { modelRoute, resolvedModelSelection, modelRouteFallback, modelRouteError } =
+            routeResolution;
+          const modelRouteJson =
+            modelRoute === null
+              ? null
+              : yield* encodeModelRouteJson(modelRoute).pipe(
+                  Effect.mapError((cause) =>
+                    taskError("Failed to encode the webhook run's model route.", cause),
+                  ),
+                );
+          const resolvedModelSelectionJson =
+            resolvedModelSelection === null
+              ? null
+              : yield* encodeModelSelectionJson(resolvedModelSelection).pipe(
+                  Effect.mapError((cause) =>
+                    taskError("Failed to encode the webhook run's model.", cause),
+                  ),
+                );
+          yield* sql`
+            UPDATE scheduled_tasks SET last_run_model_route_json = ${modelRouteJson},
+              last_run_resolved_model_selection_json = ${resolvedModelSelectionJson},
+              last_run_model_route_fallback = ${modelRouteFallback ? 1 : 0},
+              last_run_model_route_error = ${modelRouteError}
+            WHERE task_id = ${active.id} AND last_run_webhook_delivery_id = ${webhook.deliveryId}
+              AND last_run_status = 'running' AND last_run_at = ${startedAtIso}
+          `.pipe(
+            Effect.mapError((cause) =>
+              taskError("Failed to record the webhook run's model route.", cause),
+            ),
+          );
+        }
+
         const boundThreadId = active.threadId === null ? null : ThreadId.make(active.threadId);
         // The orchestrator queues a steer-or-start prompt that would not join the running turn as is.
         const boundMode = scheduledTaskEffectiveSendMode(active);
@@ -3796,6 +3830,11 @@ export const layer = Layer.effect(
             } else {
               const accepted = yield* reconcile(active, occurrence, strictRoute);
               if (accepted !== null) return yield* complete(accepted);
+              // Shutdown leaves the window running, so startup recovery decides its outcome.
+              if (persistedWebhook && Cause.hasInterruptsOnly(result.cause)) {
+                if (webhook !== undefined) yield* Ref.set(webhook.disposition, "reconcile");
+                return yield* Effect.failCause(result.cause);
+              }
             }
             const error = Cause.findErrorOption(result.cause);
             if (Option.isSome(error) && isStrictRouteProjectChanged(error.value)) {
@@ -6068,17 +6107,28 @@ export const layer = Layer.effect(
                 if (receipt !== undefined) {
                   const threadId = receipt.aggregate_id;
                   const messageId = MessageId.make(`scheduled-task-message:${fireKey}`);
-                  // The run history keeps the route and model this occurrence was sent with.
-                  const [routes] = yield* sql<{ route: string | null }>`
-                    SELECT COALESCE(last_run_model_route_json, model_route_json) AS route
-                    FROM scheduled_tasks WHERE task_id = ${taskId}
+                  // Only this delivery's own record counts; a missing one stays unknown.
+                  const [record] = yield* sql<{
+                    route: string | null;
+                    resolved: string | null;
+                    fallback: number;
+                    error: string | null;
+                  }>`
+                    SELECT last_run_model_route_json AS route,
+                      last_run_resolved_model_selection_json AS resolved,
+                      last_run_model_route_fallback AS fallback,
+                      last_run_model_route_error AS error
+                    FROM scheduled_tasks
+                    WHERE task_id = ${taskId} AND last_run_webhook_delivery_id = ${entry.delivery_id}
                   `.pipe(NodeSqliteClient.readOnly);
                   const modelRoute =
-                    routes === undefined || routes.route === null
+                    record === undefined || record.route === null
                       ? null
-                      : yield* decodeModelRouteJson(routes.route).pipe(
+                      : yield* decodeModelRouteJson(record.route).pipe(
                           Effect.orElseSucceed(() => null),
                         );
+                  const modelRouteFallback = modelRoute === null ? 0 : (record?.fallback ?? 0);
+                  const modelRouteError = modelRoute === null ? null : (record?.error ?? null);
                   const { routeResolution } = yield* acceptedOccurrenceOutcome(
                     {
                       fireKey,
@@ -6092,10 +6142,16 @@ export const layer = Layer.effect(
                   );
                   const modelRouteJson =
                     modelRoute === null ? null : yield* encodeModelRouteJson(modelRoute);
+                  // A fallback run records no resolved model, the same as a normal completion.
                   const resolvedModelSelectionJson =
-                    routeResolution.resolvedModelSelection === null
+                    modelRoute === null || modelRouteFallback === 1
                       ? null
-                      : yield* encodeModelSelectionJson(routeResolution.resolvedModelSelection);
+                      : (record?.resolved ??
+                        (routeResolution.resolvedModelSelection === null
+                          ? null
+                          : yield* encodeModelSelectionJson(
+                              routeResolution.resolvedModelSelection,
+                            )));
                   const completedAtIso = iso(yield* localNow);
                   const recorded = yield* sql.withTransaction(
                     Effect.gen(function* () {
@@ -6115,7 +6171,9 @@ export const layer = Layer.effect(
                           thread_id = ${recoveredWebhookThread}, pending_outcome_thread_id = ${threadId},
                           pending_outcome_message_id = ${messageId},
                           last_run_model_route_json = ${modelRouteJson},
-                          last_run_resolved_model_selection_json = ${resolvedModelSelectionJson}
+                          last_run_resolved_model_selection_json = ${resolvedModelSelectionJson},
+                          last_run_model_route_fallback = ${modelRouteFallback},
+                          last_run_model_route_error = ${modelRouteError}
                         WHERE task_id = ${taskId} AND last_run_webhook_delivery_id = ${entry.delivery_id}
                         RETURNING last_run_at
                       `;
@@ -6132,8 +6190,8 @@ export const layer = Layer.effect(
                         threadId,
                         modelRouteJson,
                         resolvedModelSelectionJson,
-                        modelRouteFallback: 0,
-                        modelRouteError: null,
+                        modelRouteFallback,
+                        modelRouteError,
                       });
                       return { startedAtIso: latest.last_run_at, runRowId };
                     }),

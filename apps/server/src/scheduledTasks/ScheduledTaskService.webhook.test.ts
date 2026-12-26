@@ -5,6 +5,7 @@ import { ThreadId } from "@t3tools/contracts/baseSchemas";
 import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import { ScheduledTaskUpsertInput } from "@t3tools/contracts/scheduledTask";
 import { SecretRequestError } from "@t3tools/contracts/secretRequest";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -99,6 +100,7 @@ const withService = <A, E>(
   }) => Effect.Effect<A, E, never>,
   options: {
     readonly failLaunches?: { remaining: number };
+    readonly launchCause?: Cause.Cause<never>;
     readonly gate?: Deferred.Deferred<void>;
     readonly onWebhookOriginRead?: Effect.Effect<void>;
     readonly sql?: SqlClient.SqlClient;
@@ -157,6 +159,9 @@ const withService = <A, E>(
                   if (options.failLaunches && options.failLaunches.remaining-- > 0)
                     throw new Error("injected start failure");
                 }),
+              ),
+              Effect.andThen(
+                options.launchCause ? Effect.failCause(options.launchCause) : Effect.void,
               ),
               Effect.as(makeStubLaunchResult(threadId, input, false)),
             );
@@ -1698,4 +1703,389 @@ it.effect(
         },
       );
     }),
+);
+
+const routedModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-6.1-terra" };
+
+const routedService = {
+  settings: { scheduledTaskModelRouteCommand: ["/usr/local/bin/router"] },
+  providers: [
+    {
+      driver: ProviderDriverKind.make("codex"),
+      instanceId: routedModel.instanceId,
+      enabled: true,
+      installed: true,
+      version: "1.0.0",
+      status: "ready",
+      auth: { status: "authenticated" },
+      checkedAt: "2026-12-01T00:00:00.000Z",
+      models: [
+        {
+          slug: routedModel.model,
+          name: "GPT 6.1 Terra",
+          aliases: [],
+          isCustom: false,
+          capabilities: { optionDescriptors: [] },
+        },
+      ],
+      slashCommands: [],
+      skills: [],
+    },
+  ] satisfies ReadonlyArray<ServerProvider>,
+  spawner: Layer.succeed(
+    ChildProcessSpawner.ChildProcessSpawner,
+    ChildProcessSpawner.make((command) => {
+      if (command._tag !== "StandardCommand") return Effect.die("Expected StandardCommand");
+      const arg = (name: string) => command.args[command.args.indexOf(name) + 1];
+      const payload = {
+        action: "run",
+        allow: true,
+        ok: true,
+        scheduled_task: arg("--scheduled-task"),
+        run: arg("--run"),
+        role: arg("--role"),
+        target: { providerInstanceId: routedModel.instanceId, model: routedModel.model },
+      };
+      return Effect.succeed(
+        ChildProcessSpawner.makeHandle({
+          pid: ChildProcessSpawner.ProcessId(91),
+          exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+          exitStatus: Effect.die("unused"),
+          isRunning: Effect.succeed(false),
+          kill: () => Effect.void,
+          unref: Effect.die("unused"),
+          stdin: null as never,
+          stdout: Stream.succeed(new TextEncoder().encode(JSON.stringify(payload))),
+          stderr: Stream.empty,
+          all: Stream.empty,
+          getInputFd: () => null as never,
+          getOutputFd: () => Stream.empty,
+        }),
+      );
+    }),
+  ),
+};
+
+const coalescedTaskInput = (modelRoute: unknown) =>
+  webhookTaskInput({
+    ...(modelRoute === undefined ? {} : { modelRoute }),
+    schedule: {
+      type: "webhook",
+      dedupe: {
+        replayKey: "{{body}}",
+        coalesceKey: "{{body}}",
+        coalesceWindowSeconds: 10,
+      },
+    },
+  });
+
+const acceptLaunch = (sql: SqlClient.SqlClient, input: LaunchInput) =>
+  sql`
+    INSERT INTO orchestration_command_receipts
+      (command_id, aggregate_kind, aggregate_id, command_type, accepted_at, result_sequence, status, error)
+    VALUES (${input.commandId}, 'thread', 'thread-1', 'thread.create',
+      '2026-12-01T00:00:00.000Z', 1, 'accepted', NULL)
+  `.pipe(Effect.orDie, Effect.asVoid);
+
+/** Stops the service while a coalesced delivery's dispatch is still waiting for its reply. */
+const shutDownDuringDispatch = (
+  sql: SqlClient.SqlClient,
+  modelRoute: unknown,
+  options: Pick<
+    NonNullable<Parameters<typeof withService>[1]>,
+    "settings" | "providers" | "spawner"
+  >,
+  whileSuspended: (
+    service: ScheduledTaskService.ScheduledTaskService["Service"],
+    launch: LaunchInput,
+  ) => Effect.Effect<void>,
+) =>
+  Effect.gen(function* () {
+    const workers = new Map<string, Effect.Effect<void>>();
+    const gate = yield* Deferred.make<void>();
+    return yield* withService(
+      ({ service, launches }) =>
+        Effect.gen(function* () {
+          const { task } = yield* service.upsert(yield* coalescedTaskInput(modelRoute));
+          yield* service.triggerWebhook(requestFor(task, { relayDeliveryId: "suspended" }));
+          yield* TestClock.adjust("10 seconds");
+          yield* workers.get("webhook-coalescing")!;
+          const launch = yield* Queue.take(launches);
+          yield* whileSuspended(service, launch);
+          return { task, launch };
+        }),
+      { ...options, sql, workers, gate },
+    );
+  });
+
+it.effect("a strict webhook interrupted by shutdown is delivered exactly once after restart", () =>
+  withService(({ sql }) =>
+    Effect.gen(function* () {
+      const { task, launch } = yield* shutDownDuringDispatch(
+        sql,
+        { role: "report", strict: true },
+        routedService,
+        () => Effect.void,
+      );
+      assert.deepEqual(yield* sql`SELECT state FROM scheduled_task_webhook_pending`, [
+        { state: "running" },
+      ]);
+      assert.deepEqual(
+        yield* sql`SELECT last_run_status, run_count FROM scheduled_tasks WHERE task_id = ${task.id}`,
+        [{ last_run_status: "running", run_count: 0 }],
+      );
+      assert.lengthOf(yield* sql`SELECT 1 FROM scheduled_task_webhook_replay_keys`, 1);
+      assert.lengthOf(yield* sql`SELECT 1 FROM scheduled_task_webhook_relay_deliveries`, 1);
+      assert.lengthOf(yield* sql`SELECT 1 FROM scheduled_task_runs`, 0);
+
+      const workers = new Map<string, Effect.Effect<void>>();
+      yield* withService(
+        ({ service, launches }) =>
+          Effect.gen(function* () {
+            yield* drainPendingDispatch(workers);
+            assert.equal((yield* Queue.take(launches)).commandId, launch.commandId);
+            yield* workers.get("webhook-coalescing")!;
+            assert.equal(yield* Queue.size(launches), 0);
+            assert.lengthOf(yield* sql`SELECT 1 FROM scheduled_task_webhook_pending`, 0);
+            const { runs } = yield* service.listRuns({ id: task.id });
+            assert.lengthOf(runs, 1);
+            assert.equal(runs[0]!.status, "succeeded");
+            assert.equal((yield* service.find(task.id))?.runCount, 1);
+          }),
+        { ...routedService, sql, workers },
+      );
+    }),
+  ),
+);
+
+it.effect("a strict webhook whose dispatch is only interrupted keeps its delivery claim", () => {
+  const workers = new Map<string, Effect.Effect<void>>();
+  return withService(
+    ({ service, sql }) =>
+      Effect.gen(function* () {
+        const { task } = yield* service.upsert(
+          yield* coalescedTaskInput({ role: "report", strict: true }),
+        );
+        yield* service.triggerWebhook(requestFor(task));
+        yield* TestClock.adjust("10 seconds");
+        yield* drainPendingDispatch(workers);
+        assert.deepEqual(yield* sql`SELECT state FROM scheduled_task_webhook_pending`, [
+          { state: "running" },
+        ]);
+        assert.equal((yield* service.find(task.id))?.lastRunStatus, "running");
+        assert.lengthOf(yield* sql`SELECT 1 FROM scheduled_task_webhook_replay_keys`, 1);
+        assert.lengthOf((yield* service.listRuns({ id: task.id })).runs, 0);
+      }),
+    { ...routedService, workers, launchCause: Cause.interrupt() },
+  );
+});
+
+it.effect.each([
+  ["failure", Cause.die(new Error("dispatch broke"))],
+  [
+    "failure with an interruption",
+    Cause.combine(Cause.die(new Error("dispatch broke")), Cause.interrupt()),
+  ],
+] as const)("a strict webhook dispatch %s fails and releases its claim", ([, launchCause]) => {
+  const workers = new Map<string, Effect.Effect<void>>();
+  return withService(
+    ({ service, sql }) =>
+      Effect.gen(function* () {
+        const { task } = yield* service.upsert(
+          yield* coalescedTaskInput({ role: "report", strict: true }),
+        );
+        yield* service.triggerWebhook(requestFor(task));
+        yield* TestClock.adjust("10 seconds");
+        yield* drainPendingDispatch(workers);
+        const { runs } = yield* service.listRuns({ id: task.id });
+        assert.lengthOf(runs, 1);
+        assert.include(runs[0]!, { status: "failed", threadId: null });
+        assert.lengthOf(yield* sql`SELECT 1 FROM scheduled_task_webhook_pending`, 0);
+        assert.lengthOf(yield* sql`SELECT 1 FROM scheduled_task_webhook_replay_keys`, 0);
+      }),
+    { ...routedService, workers, launchCause },
+  );
+});
+
+it.effect("a strict webhook accepted before shutdown completes at the first receipt check", () =>
+  withService(({ service, sql }) =>
+    Effect.gen(function* () {
+      const { task } = yield* shutDownDuringDispatch(
+        sql,
+        { role: "report", strict: true },
+        routedService,
+        (_, launch) => acceptLaunch(sql, launch),
+      );
+      const { runs } = yield* service.listRuns({ id: task.id });
+      assert.lengthOf(runs, 1);
+      assert.include(runs[0]!, { status: "succeeded", threadId: ThreadId.make("thread-1") });
+      assert.deepEqual(runs[0]!.modelRoute, { role: "report", strict: true });
+      assert.deepEqual(yield* sql`SELECT state FROM scheduled_task_webhook_pending`, [
+        { state: "completed" },
+      ]);
+    }),
+  ),
+);
+
+const originalRoute = { role: "report" };
+const recordedRoute = {
+  modelRoute: originalRoute,
+  resolvedModelSelection: routedModel,
+  modelRouteFallback: false,
+  modelRouteError: null,
+};
+const unrecordedRoute = {
+  modelRoute: null,
+  resolvedModelSelection: null,
+  modelRouteFallback: false,
+  modelRouteError: null,
+};
+
+it.effect.each([
+  {
+    name: "its original route after the task's route was edited",
+    route: originalRoute,
+    edited: { role: "orchestrator" },
+    options: routedService,
+    expected: recordedRoute,
+  },
+  {
+    name: "its original route after the task's route was cleared",
+    route: originalRoute,
+    edited: null,
+    options: routedService,
+    expected: recordedRoute,
+  },
+  {
+    name: "no route after one was added to the task",
+    route: undefined,
+    edited: originalRoute,
+    options: routedService,
+    expected: unrecordedRoute,
+  },
+  {
+    name: "the fallback its dispatch used",
+    route: originalRoute,
+    edited: originalRoute,
+    options: {},
+    expected: {
+      modelRoute: originalRoute,
+      resolvedModelSelection: null,
+      modelRouteFallback: true,
+      modelRouteError: "resolver not configured",
+    },
+  },
+  {
+    name: "no route for a running row saved without one",
+    route: originalRoute,
+    edited: originalRoute,
+    options: routedService,
+    forgetRecord: true,
+    expected: unrecordedRoute,
+  },
+  {
+    name: "its strict route",
+    route: { role: "report", strict: true },
+    edited: { role: "orchestrator" },
+    options: routedService,
+    strict: true,
+    expected: { modelRoute: { role: "report", strict: true }, modelRouteFallback: false },
+  },
+])("replaying an accepted webhook reports $name", (testCase) =>
+  withService(({ sql }) =>
+    Effect.gen(function* () {
+      const { task, launch } = yield* shutDownDuringDispatch(
+        sql,
+        testCase.route,
+        testCase.options,
+        (service, input) =>
+          Effect.gen(function* () {
+            yield* service.upsert(yield* coalescedTaskInput(testCase.edited));
+            if (testCase.strict !== true) yield* acceptLaunch(sql, input);
+          }).pipe(Effect.orDie),
+      );
+      if (testCase.forgetRecord === true) {
+        yield* sql`UPDATE scheduled_tasks SET last_run_model_route_json = NULL,
+          last_run_resolved_model_selection_json = NULL WHERE task_id = ${task.id}`;
+      }
+      const workers = new Map<string, Effect.Effect<void>>();
+      yield* withService(
+        ({ service, launches }) =>
+          Effect.gen(function* () {
+            if (testCase.strict === true) {
+              yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'running'`;
+              yield* acceptLaunch(sql, launch);
+            }
+            yield* drainPendingDispatch(workers);
+            assert.equal(yield* Queue.size(launches), 0);
+            const { runs } = yield* service.listRuns({ id: task.id });
+            const replayed = runs.find(({ status }) => status === "succeeded");
+            assert.isDefined(replayed);
+            assert.deepInclude(replayed!, testCase.expected as never);
+            const stored = yield* service.find(task.id);
+            assert.equal(stored?.lastRunStatus, "succeeded");
+            assert.equal(
+              stored?.modelRouteFallback,
+              testCase.expected.modelRoute === null
+                ? undefined
+                : testCase.expected.modelRouteFallback,
+            );
+          }),
+        { ...testCase.options, sql, workers },
+      );
+    }),
+  ),
+);
+
+it.effect("replaying an older coalesced webhook keeps the newer run's details", () =>
+  withService(({ sql }) =>
+    Effect.gen(function* () {
+      const { task, launch } = yield* shutDownDuringDispatch(
+        sql,
+        originalRoute,
+        routedService,
+        (_, input) => acceptLaunch(sql, input),
+      );
+      // Park the older window so the newer delivery owns the task's last run.
+      const older = "delivery:relay:suspended";
+      yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'pending', due_at = 1e15`;
+      const workers = new Map<string, Effect.Effect<void>>();
+      yield* withService(
+        ({ service, launches }) =>
+          Effect.gen(function* () {
+            const body = new TextEncoder().encode('{"pull_request":{"url":"newer"}}');
+            yield* service.triggerWebhook(
+              requestFor(task, {
+                body,
+                bodyText: new TextDecoder().decode(body),
+                relayDeliveryId: "newer",
+              }),
+            );
+            yield* TestClock.adjust("10 seconds");
+            yield* drainPendingDispatch(workers);
+            assert.notEqual((yield* Queue.take(launches)).commandId, launch.commandId);
+            const details = sql`SELECT last_run_at, last_run_webhook_delivery_id,
+              last_run_model_route_json, last_run_resolved_model_selection_json,
+              last_run_model_route_fallback, last_run_model_route_error
+              FROM scheduled_tasks WHERE task_id = ${task.id}`;
+            const newer = yield* details;
+            assert.equal(newer[0]?.last_run_webhook_delivery_id, "delivery:relay:newer");
+
+            const runCount = (yield* service.find(task.id))!.runCount;
+            yield* sql`UPDATE scheduled_task_webhook_pending SET state = 'running', due_at = 0
+              WHERE delivery_id = ${older}`;
+            yield* service.triggerWebhook(requestFor(task, { relayDeliveryId: "wake" }));
+            yield* drainPendingDispatch(workers);
+            assert.lengthOf(
+              yield* sql`SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id = ${older}`,
+              0,
+            );
+            assert.equal(yield* Queue.size(launches), 0);
+            assert.deepEqual(yield* details, newer);
+            assert.equal((yield* service.find(task.id))?.runCount, runCount + 1);
+          }),
+        { ...routedService, sql, workers },
+      );
+    }),
+  ),
 );

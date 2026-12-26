@@ -805,12 +805,20 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
     }),
   );
 
-  it.effect.each(["pending", "action-required"] as const)("recovers %s watches", (initialStatus) =>
+  const recoveries = [
+    ["pending", "moving"],
+    ["action-required", "moving"],
+    ["pending", "unchanged"],
+    ["action-required", "unchanged"],
+  ] as const;
+  it.effect.each(recoveries)("recovers %s watches, rerun %s", ([initialStatus, fingerprint]) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-      const threadId = ThreadId.make(`runtime-pull-request-watch-owed-${initialStatus}`);
-      const projectId = ProjectId.make(`pr-watch-owed-project-${initialStatus}`);
+      const threadId = ThreadId.make(
+        `runtime-pull-request-watch-owed-${initialStatus}-${fingerprint}`,
+      );
+      const projectId = ProjectId.make(`pr-watch-owed-project-${initialStatus}-${fingerprint}`);
       yield* seedProject({
         projectId,
         title: "Watch owed",
@@ -822,7 +830,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         type: "thread.create",
         createdBy: "user",
         creationSource: "web",
-        commandId: CommandId.make(`pr-watch-owed-create-${initialStatus}`),
+        commandId: CommandId.make(`pr-watch-owed-create-${initialStatus}-${fingerprint}`),
         threadId,
         projectId,
         title: "Watch owed",
@@ -835,7 +843,7 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       const watch = (on: boolean, id: string) =>
         orchestrator.dispatch({
           type: "thread.pull-request.watch",
-          commandId: CommandId.make(`pr-watch-owed-${initialStatus}-${id}`),
+          commandId: CommandId.make(`pr-watch-owed-${initialStatus}-${fingerprint}-${id}`),
           threadId,
           host: "github.com",
           repository: "pingdotgg/t3code",
@@ -855,7 +863,10 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         layerWatchSource({
           // GitHub's check rollup can stay unchanged while gated workflows have no jobs.
           watchFingerprint: () =>
-            Effect.sync(() => ({ status: `attempt-${runAttempt}`, remarks: "" })),
+            Effect.sync(() => ({
+              status: fingerprint === "moving" ? `attempt-${runAttempt}` : fingerprint,
+              remarks: "",
+            })),
           detail: () =>
             Effect.sync(() => ({
               ...watchedPullRequestDetail({
@@ -950,6 +961,13 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
       yield* TestClock.adjust("10 minutes");
       yield* restarted.sweep;
       yield* worker.drain();
+      if (fingerprint === "unchanged") {
+        // Nothing announces this rerun, so only the slower full read can find it.
+        assert.deepEqual(yield* summaries, ["#12: checks passed"]);
+        yield* TestClock.adjust("20 minutes");
+        yield* restarted.sweep;
+        yield* worker.drain();
+      }
       assert.deepEqual(yield* summaries, ["#12: checks passed", "#12: checks passed"]);
       yield* watch(false, "end-rerun");
     }),
