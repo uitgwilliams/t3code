@@ -273,7 +273,7 @@ export const resolveIsProjectLead = Effect.fn("ProviderTurnStartService.resolveI
   ) {
     return yield* projects.get(thread.projectId).pipe(
       Effect.map((project) => Option.isSome(project) && project.value.leadThreadId === thread.id),
-      Effect.catchCause(() => Effect.succeed(false)),
+      Effect.catchTags({ ProjectStoreV2Error: () => Effect.succeed(false) }),
     );
   },
 );

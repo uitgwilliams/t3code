@@ -3552,7 +3552,7 @@ describe("PiAdapter", () => {
       assert.equal(ordinarySuggestion.text, "pi suggestion 1");
       assert.equal(suggestionChecks, 1);
 
-      // 4. Former lead: lead again (no fork) -> non-lead again (spawns fork and emits suggestion).
+      // 4. Promotion takes effect on the next turn (no fork) and demotion restores suggestions on the next turn.
       const leadAgain = buildInput("Coordinate again.", { isProjectLead: true });
       yield* completeTurn(leadAgain);
       yield* TestClock.adjust(Duration.millis(1));
@@ -3566,7 +3566,7 @@ describe("PiAdapter", () => {
       assert.equal(formerLeadSuggestion.text, "pi suggestion 2");
       assert.equal(suggestionChecks, 2);
 
-      // 5. Unreadable lead (omitted isProjectLead): today's behavior.
+      // 5. Unreadable lead (omitted isProjectLead): default behavior.
       const unreadable = buildInput("Check git status.");
       yield* completeTurn(unreadable);
       const unreadableSuggestion = yield* harness.awaitEventOf(

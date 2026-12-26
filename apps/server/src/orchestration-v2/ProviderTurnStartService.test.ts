@@ -20,8 +20,10 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import { canSuggestPrompt } from "@t3tools/provider-core/server/promptSuggestion";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
@@ -258,7 +260,7 @@ describe("resolveIsProjectLead", () => {
           }),
         );
 
-        // S-2: thread title never marks a thread as lead.
+        // Thread title alone never marks a thread as lead.
         const isTitleOnlyLead = yield* resolveIsProjectLead(projects, titleOnlyPmThread);
         assert.isFalse(isTitleOnlyLead);
         assert.isTrue(
@@ -269,7 +271,7 @@ describe("resolveIsProjectLead", () => {
           }),
         );
 
-        // S-3: thread stops being lead without a server restart and gets suggestions back.
+        // Thread stops being lead: the next turn start read sees false without a server restart.
         yield* updateProjectLead({ projectId: projectA, sequence: 3, leadThreadId: null });
         const formerLead = yield* resolveIsProjectLead(projects, leadThread);
         assert.isFalse(formerLead);
@@ -281,12 +283,12 @@ describe("resolveIsProjectLead", () => {
           }),
         );
 
-        // S-3: another thread becomes lead dynamically.
+        // Another thread becomes lead and is picked up on its next turn start.
         yield* updateProjectLead({ projectId: projectA, sequence: 4, leadThreadId: ordinaryA });
         assert.isTrue(yield* resolveIsProjectLead(projects, ordinaryThread));
         assert.isFalse(yield* resolveIsProjectLead(projects, leadThread));
 
-        // S-4: missing project falls back to false (today's behavior) without failing.
+        // Missing project falls back to false without failing.
         const orphanThread = makeThread({
           id: ThreadId.make("thread:orphan"),
           projectId: ProjectId.make("project:missing"),
@@ -295,27 +297,47 @@ describe("resolveIsProjectLead", () => {
       }).pipe(Effect.provide(layerProjectStore)),
   );
 
-  it.effect("falls back to today's behavior without failing when the project store errors", () =>
-    Effect.gen(function* () {
-      const unreadableProjects: Pick<ProjectStore.ProjectStoreV2["Service"], "get"> = {
-        get: () =>
-          Effect.fail(
-            new ProjectStore.ProjectStoreV2Error({
-              operation: "get",
-              cause: new Error("database locked"),
-            }),
-          ),
-      };
-      const thread = makeThread({
-        id: ThreadId.make("thread:lead-unreadable"),
-        projectId: ProjectId.make("project:unreadable"),
-      });
-      const isLead = yield* resolveIsProjectLead(unreadableProjects, thread);
-      assert.isFalse(isLead);
-      assert.isTrue(
-        canSuggestPrompt({ appThread: thread, isProjectLead: isLead, message: humanMessage }),
-      );
-    }),
+  it.effect(
+    "falls back to false on a typed ProjectStoreV2Error without hiding defects or interrupts",
+    () =>
+      Effect.gen(function* () {
+        const thread = makeThread({
+          id: ThreadId.make("thread:lead-unreadable"),
+          projectId: ProjectId.make("project:unreadable"),
+        });
+        const unreadableProjects: Pick<ProjectStore.ProjectStoreV2["Service"], "get"> = {
+          get: () =>
+            Effect.fail(
+              new ProjectStore.ProjectStoreV2Error({
+                operation: "get",
+                cause: new Error("database locked"),
+              }),
+            ),
+        };
+        const isLead = yield* resolveIsProjectLead(unreadableProjects, thread);
+        assert.isFalse(isLead);
+        assert.isTrue(
+          canSuggestPrompt({ appThread: thread, isProjectLead: isLead, message: humanMessage }),
+        );
+
+        const defect = new Error("unexpected project store defect");
+        const defectExit = yield* Effect.exit(
+          resolveIsProjectLead({ get: () => Effect.die(defect) }, thread),
+        );
+        assert.isTrue(Exit.isFailure(defectExit));
+        if (Exit.isFailure(defectExit)) {
+          assert.isTrue(Cause.hasDies(defectExit.cause));
+          assert.strictEqual(Cause.squash(defectExit.cause), defect);
+        }
+
+        const interruptExit = yield* Effect.exit(
+          resolveIsProjectLead({ get: () => Effect.interrupt }, thread),
+        );
+        assert.isTrue(Exit.isFailure(interruptExit));
+        if (Exit.isFailure(interruptExit)) {
+          assert.isTrue(Cause.hasInterruptsOnly(interruptExit.cause));
+        }
+      }),
   );
 });
 

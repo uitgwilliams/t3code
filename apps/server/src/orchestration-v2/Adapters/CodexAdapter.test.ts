@@ -2531,9 +2531,15 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         );
         assert.equal(ordinarySuggestion.text, "next step 1");
 
-        // 4. Former lead (lead -> non-lead on same live session): requests again.
+        // 4. Promotion takes effect on the next turn (no thread/sample), and demotion restores
+        // suggestions on the next turn.
         const pmAgain = yield* runTurn("Coordinate again.", { isProjectLead: true });
         yield* harness.awaitEventOf("turn.terminal", (e) => e.runOrdinal === pmAgain.runOrdinal);
+        assert.lengthOf(
+          controller.requests().filter((request) => request.method === "thread/sample"),
+          1,
+        );
+        assert.lengthOf(harness.eventsOf("prompt_suggestion.updated"), 1);
         const formerLead = yield* runTurn("Back to normal work.", { isProjectLead: false });
         yield* harness.awaitEventOf("turn.terminal", (e) => e.runOrdinal === formerLead.runOrdinal);
         const formerLeadSuggestion = yield* harness.awaitEventOf(
@@ -2542,7 +2548,7 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
         );
         assert.equal(formerLeadSuggestion.text, "next step 2");
 
-        // 5. Unreadable lead (omitted isProjectLead): today's behavior.
+        // 5. Unreadable lead (omitted isProjectLead): default behavior.
         const unreadable = yield* runTurn("Check the diff.");
         yield* harness.awaitEventOf("turn.terminal", (e) => e.runOrdinal === unreadable.runOrdinal);
         const unreadableSuggestion = yield* harness.awaitEventOf(
@@ -2556,6 +2562,127 @@ describe("CodexAdapter model, approvals, MCP & steering", () => {
           .filter((request) => request.method === "thread/sample");
         assert.lengthOf(sampleRequests, 3);
         assert.lengthOf(harness.eventsOf("prompt_suggestion.updated"), 3);
+      }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "applies project lead promotion on the next Codex turn and restores suggestions on the next turn after demotion",
+    () =>
+      Effect.gen(function* () {
+        let holdTurn: Deferred.Deferred<void> | undefined;
+        let sampleCount = 0;
+        const { harness, thread, controller } = yield* openCodexHarness({
+          scenario: "project-lead-next-turn",
+          promptSuggestions: Effect.succeed(true),
+          client: {
+            onTurnStart: ({ threadId, turnId, controller: ctrl }) =>
+              Effect.gen(function* () {
+                yield* ctrl.emitNotification("turn/started", {
+                  threadId,
+                  turn: { id: turnId, items: [], status: "inProgress", error: null },
+                });
+                if (holdTurn !== undefined) {
+                  yield* Deferred.await(holdTurn);
+                }
+                yield* ctrl.emitNotification("turn/completed", {
+                  threadId,
+                  turn: { id: turnId, items: [], status: "completed", error: null },
+                });
+              }),
+            onRequest: (method, params, _ctrl, fallback) =>
+              method === "thread/sample"
+                ? Effect.sync(() => {
+                    sampleCount += 1;
+                    return {
+                      sourceTurnId: (params as { readonly expectedTurnId: string }).expectedTurnId,
+                      responseId: `resp-next-${sampleCount}`,
+                      text: `next turn suggestion ${sampleCount}`,
+                      inputTokens: 100,
+                      cachedInputTokens: 80,
+                      outputTokens: 6,
+                    };
+                  })
+                : fallback(),
+          },
+        });
+
+        let ordinal = 0;
+        const startTurn = (text: string, isProjectLead: boolean) => {
+          ordinal += 1;
+          const input: ProviderAdapter.ProviderAdapterTurnInput = {
+            appThread: thread.appThread,
+            isProjectLead,
+            threadId: thread.threadId,
+            runId: RunId.make(`run:codex-next-turn:${ordinal}`),
+            runOrdinal: ordinal,
+            providerTurnOrdinal: ordinal,
+            attemptId: RunAttemptId.make(`attempt:codex-next-turn:${ordinal}`),
+            rootNodeId: NodeId.make(`node:codex-next-turn:${ordinal}`),
+            providerThread: thread.currentProviderThread(),
+            message: {
+              messageId: MessageId.make(`msg:codex-next-turn:${ordinal}`),
+              text,
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+            modelSelection: CODEX_TEST_MODEL_SELECTION,
+            runtimePolicy: CODEX_TEST_RUNTIME_POLICY,
+          };
+          return harness.session.startTurn(input).pipe(Effect.as(input));
+        };
+
+        // Turn 1 starts while ordinary; even if the thread is promoted before turn 1 ends,
+        // turn 1 keeps its start-time eligibility and promotion takes effect on turn 2.
+        holdTurn = yield* Deferred.make<void>();
+        const ordinaryTurn = yield* startTurn("Start ordinary work.", false);
+        yield* harness.awaitEventOf(
+          "provider_turn.updated",
+          (event) => event.providerTurn.runAttemptId === ordinaryTurn.attemptId,
+        );
+        yield* Deferred.succeed(holdTurn, undefined);
+        holdTurn = undefined;
+        yield* harness.awaitEventOf(
+          "turn.terminal",
+          (e) => e.runOrdinal === ordinaryTurn.runOrdinal,
+        );
+        const firstSuggestion = yield* harness.awaitEventOf(
+          "prompt_suggestion.updated",
+          (e) => e.runId === ordinaryTurn.runId,
+        );
+        assert.equal(firstSuggestion.text, "next turn suggestion 1");
+
+        // Turn 2 starts after promotion: no thread/sample request, no new suggestion.
+        const promotedTurn = yield* startTurn("Now acting as lead.", true);
+        yield* harness.awaitEventOf(
+          "turn.terminal",
+          (e) => e.runOrdinal === promotedTurn.runOrdinal,
+        );
+        assert.lengthOf(
+          controller.requests().filter((request) => request.method === "thread/sample"),
+          1,
+        );
+        assert.lengthOf(harness.eventsOf("prompt_suggestion.updated"), 1);
+
+        // Turn 3 starts after demotion: suggestions resume on this next turn.
+        const demotedTurn = yield* startTurn("Demoted back to ordinary.", false);
+        yield* harness.awaitEventOf(
+          "turn.terminal",
+          (e) => e.runOrdinal === demotedTurn.runOrdinal,
+        );
+        const restoredSuggestion = yield* harness.awaitEventOf(
+          "prompt_suggestion.updated",
+          (e) => e.runId === demotedTurn.runId,
+        );
+        assert.equal(restoredSuggestion.text, "next turn suggestion 2");
+        assert.lengthOf(
+          controller.requests().filter((request) => request.method === "thread/sample"),
+          2,
+        );
+        assert.deepEqual(
+          harness.eventsOf("prompt_suggestion.updated").map((event) => event.text),
+          ["next turn suggestion 1", "next turn suggestion 2"],
+        );
       }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 

@@ -149,213 +149,253 @@ describe("acpUnnamedTextEndsInsideCode", () => {
 });
 
 describe("ACP project lead prompt suggestions", () => {
+  const driver = ProviderDriverKind.make("acp-test");
+  const instanceId = ProviderInstanceId.make("acp-test");
+  const modelSelection = { instanceId, model: "default" } as const;
+  const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    cwd: process.cwd(),
+  });
+
+  const openAcpSuggestionSession = Effect.fn("AcpPromptSuggestionsTest.openSession")(function* (
+    label: string,
+    initialTurnAllowsPromptSuggestions: boolean,
+    explicitThreadId?: ThreadId,
+  ) {
+    const runtimeInputs: Array<FakeAcpRuntimeAttachment> = [];
+    const controllers: Array<FakeAcpRuntimeController> = [];
+    const adapter = yield* makeAcpAdapter({
+      instanceId,
+      selfInvocation: { command: process.execPath, entrypoint: undefined },
+      flavor: {
+        driver,
+        capabilities: AcpProviderCapabilities,
+        makeRuntime: (runtimeInput) =>
+          Effect.gen(function* () {
+            runtimeInputs.push(runtimeInput);
+            const fake = yield* makeFakeAcpRuntime({
+              sessionId: `acp-session-${label}`,
+              initializeResult: defaultAcpInitializeResult({
+                protocolVersion: 2,
+                agentCapabilities: {
+                  loadSession: true,
+                  sessionCapabilities: { resume: {}, fork: {}, close: {} },
+                  promptCapabilities: { image: false, audio: false, embeddedContext: true },
+                },
+              }),
+              onPrompt: () => Effect.succeed({ stopReason: "end_turn" as const }),
+            });
+            controllers.push(fake.controller);
+            yield* Effect.addFinalizer(() => fake.controller.close());
+            return fake.attach(runtimeInput);
+          }),
+      },
+    });
+
+    const threadId = explicitThreadId ?? ThreadId.make(`thread-acp-${label}`);
+    const session = yield* adapter.openSession({
+      threadId,
+      providerSessionId: ProviderSessionId.make(`provider-session-${label}`),
+      modelSelection,
+      runtimePolicy,
+      initialTurnAllowsPromptSuggestions,
+      promptSuggestions: Effect.succeed(true),
+    });
+    const recorded = yield* Ref.make<ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>>([]);
+    const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
+    yield* session.events.pipe(
+      Stream.runForEach((event) =>
+        Ref.update(recorded, (list) => [...list, event]).pipe(
+          Effect.andThen(Queue.offer(eventQueue, event)),
+        ),
+      ),
+      Effect.forkScoped,
+    );
+    const providerThread = yield* session.ensureThread({
+      threadId,
+      title: `ACP ${label}`,
+      modelSelection,
+      runtimePolicy,
+    });
+    const awaitEvent = <T extends ProviderAdapter.ProviderAdapterEvent["type"]>(
+      type: T,
+      pred: (
+        event: Extract<ProviderAdapter.ProviderAdapterEvent, { readonly type: T }>,
+      ) => boolean = () => true,
+    ) =>
+      Effect.gen(function* () {
+        while (true) {
+          const event = yield* Queue.take(eventQueue);
+          if (event.type === type) {
+            const typed = event as Extract<
+              ProviderAdapter.ProviderAdapterEvent,
+              { readonly type: T }
+            >;
+            if (pred(typed)) return typed;
+          }
+        }
+      });
+
+    let ordinal = 0;
+    const runTurn = (
+      text: string,
+      opts: {
+        readonly isProjectLead?: boolean;
+        readonly delegated?: boolean;
+      } = {},
+    ) =>
+      Effect.gen(function* () {
+        ordinal += 1;
+        const runId = RunId.make(`run:acp:${label}:${ordinal}`);
+        const parentId = ThreadId.make("thread-acp-lead-parent");
+        const appThread: OrchestrationV2AppThread = {
+          id: threadId,
+          projectId: ProjectId.make("project:acp"),
+          title: `ACP ${label}`,
+          providerInstanceId: instanceId,
+          modelSelection,
+          runtimeMode: runtimePolicy.runtimeMode,
+          interactionMode: runtimePolicy.interactionMode,
+          branch: null,
+          worktreePath: null,
+          activeProviderThreadId: providerThread.id,
+          lineage: opts.delegated
+            ? {
+                parentThreadId: parentId,
+                relationshipToParent: "subagent",
+                rootThreadId: parentId,
+              }
+            : {
+                parentThreadId: null,
+                relationshipToParent: null,
+                rootThreadId: threadId,
+              },
+          ...(opts.delegated
+            ? {
+                delegatedFrom: {
+                  environmentId: EnvironmentId.make("env:local"),
+                  threadId: parentId,
+                  title: "Project lead",
+                },
+              }
+            : {}),
+          forkedFrom: null,
+          createdBy: "user",
+          creationSource: "web",
+          createdAt: FIXED_TIME,
+          updatedAt: FIXED_TIME,
+          archivedAt: null,
+          settledOverride: null,
+          settledAt: null,
+          lastVisitedAt: null,
+          deletedAt: null,
+        };
+        const turnInput: ProviderAdapter.ProviderAdapterTurnInput = {
+          appThread,
+          ...(opts.isProjectLead === undefined ? {} : { isProjectLead: opts.isProjectLead }),
+          threadId,
+          runId,
+          runOrdinal: ordinal,
+          providerTurnOrdinal: ordinal,
+          attemptId: RunAttemptId.make(`attempt:acp:${label}:${ordinal}`),
+          rootNodeId: NodeId.make(`node:acp:${label}:${ordinal}`),
+          providerThread,
+          message: {
+            messageId: MessageId.make(`msg:acp:${label}:${ordinal}`),
+            text,
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection,
+          runtimePolicy,
+        };
+        yield* session.startTurn(turnInput);
+        yield* awaitEvent("turn.terminal", (e) => e.runOrdinal === ordinal);
+        return turnInput;
+      });
+
+    const emitSuggestion = (text: string) => {
+      const ctrl = controllers[0]!;
+      return ctrl.emitSessionUpdate({
+        sessionUpdate: "prompt_suggestions_update",
+        suggestions: [
+          {
+            prompt: [{ type: "text", text } satisfies EffectAcpSchema.ContentBlock],
+          },
+        ],
+      });
+    };
+
+    const suggestions = () =>
+      Ref.get(recorded).pipe(
+        Effect.map((list) =>
+          list.flatMap((event) => (event.type === "prompt_suggestion.updated" ? [event] : [])),
+        ),
+      );
+
+    return {
+      runtimeInputs,
+      runTurn,
+      emitSuggestion,
+      awaitEvent,
+      suggestions,
+    };
+  });
+
   it.effect(
-    "omits the ACP capability for project-lead opens and suppresses lead and delegated suggestions while allowing ordinary, former-lead, and unreadable-lead turns",
+    "never asks for the ACP capability when opened as lead and asks for it again when a former lead's session reopens",
     () =>
       Effect.gen(function* () {
-        const driver = ProviderDriverKind.make("acp-test");
-        const instanceId = ProviderInstanceId.make("acp-test");
-        const modelSelection = { instanceId, model: "default" } as const;
-        const runtimePolicy = ProviderAdapter.ProviderAdapterRuntimePolicy.make({
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          cwd: process.cwd(),
-        });
-
-        const openSession = Effect.fn("AcpPromptSuggestionsTest.openSession")(function* (
-          label: string,
-          initialTurnAllowsPromptSuggestions: boolean,
-        ) {
-          const runtimeInputs: Array<FakeAcpRuntimeAttachment> = [];
-          const controllers: Array<FakeAcpRuntimeController> = [];
-          const adapter = yield* makeAcpAdapter({
-            instanceId,
-            selfInvocation: { command: process.execPath, entrypoint: undefined },
-            flavor: {
-              driver,
-              capabilities: AcpProviderCapabilities,
-              makeRuntime: (runtimeInput) =>
-                Effect.gen(function* () {
-                  runtimeInputs.push(runtimeInput);
-                  const fake = yield* makeFakeAcpRuntime({
-                    sessionId: `acp-session-${label}`,
-                    initializeResult: defaultAcpInitializeResult({
-                      protocolVersion: 2,
-                      agentCapabilities: {
-                        loadSession: true,
-                        sessionCapabilities: { resume: {}, fork: {}, close: {} },
-                        promptCapabilities: { image: false, audio: false, embeddedContext: true },
-                      },
-                    }),
-                    onPrompt: () => Effect.succeed({ stopReason: "end_turn" as const }),
-                  });
-                  controllers.push(fake.controller);
-                  yield* Effect.addFinalizer(() => fake.controller.close());
-                  return fake.attach(runtimeInput);
-                }),
-            },
-          });
-
-          const threadId = ThreadId.make(`thread-acp-${label}`);
-          const session = yield* adapter.openSession({
-            threadId,
-            providerSessionId: ProviderSessionId.make(`provider-session-${label}`),
-            modelSelection,
-            runtimePolicy,
-            initialTurnAllowsPromptSuggestions,
-            promptSuggestions: Effect.succeed(true),
-          });
-          const recorded = yield* Ref.make<ReadonlyArray<ProviderAdapter.ProviderAdapterEvent>>([]);
-          const eventQueue = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterEvent>();
-          yield* session.events.pipe(
-            Stream.runForEach((event) =>
-              Ref.update(recorded, (list) => [...list, event]).pipe(
-                Effect.andThen(Queue.offer(eventQueue, event)),
-              ),
-            ),
-            Effect.forkScoped,
-          );
-          const providerThread = yield* session.ensureThread({
-            threadId,
-            title: `ACP ${label}`,
-            modelSelection,
-            runtimePolicy,
-          });
-          const awaitEvent = <T extends ProviderAdapter.ProviderAdapterEvent["type"]>(
-            type: T,
-            pred: (
-              event: Extract<ProviderAdapter.ProviderAdapterEvent, { readonly type: T }>,
-            ) => boolean = () => true,
-          ) =>
-            Effect.gen(function* () {
-              while (true) {
-                const event = yield* Queue.take(eventQueue);
-                if (event.type === type) {
-                  const typed = event as Extract<
-                    ProviderAdapter.ProviderAdapterEvent,
-                    { readonly type: T }
-                  >;
-                  if (pred(typed)) return typed;
-                }
-              }
-            });
-
-          let ordinal = 0;
-          const runTurn = (
-            text: string,
-            opts: {
-              readonly isProjectLead?: boolean;
-              readonly delegated?: boolean;
-            } = {},
-          ) =>
-            Effect.gen(function* () {
-              ordinal += 1;
-              const runId = RunId.make(`run:acp:${label}:${ordinal}`);
-              const parentId = ThreadId.make("thread-acp-lead-parent");
-              const appThread: OrchestrationV2AppThread = {
-                id: threadId,
-                projectId: ProjectId.make("project:acp"),
-                title: `ACP ${label}`,
-                providerInstanceId: instanceId,
-                modelSelection,
-                runtimeMode: runtimePolicy.runtimeMode,
-                interactionMode: runtimePolicy.interactionMode,
-                branch: null,
-                worktreePath: null,
-                activeProviderThreadId: providerThread.id,
-                lineage: opts.delegated
-                  ? {
-                      parentThreadId: parentId,
-                      relationshipToParent: "subagent",
-                      rootThreadId: parentId,
-                    }
-                  : {
-                      parentThreadId: null,
-                      relationshipToParent: null,
-                      rootThreadId: threadId,
-                    },
-                ...(opts.delegated
-                  ? {
-                      delegatedFrom: {
-                        environmentId: EnvironmentId.make("env:local"),
-                        threadId: parentId,
-                        title: "Project lead",
-                      },
-                    }
-                  : {}),
-                forkedFrom: null,
-                createdBy: "user",
-                creationSource: "web",
-                createdAt: FIXED_TIME,
-                updatedAt: FIXED_TIME,
-                archivedAt: null,
-                settledOverride: null,
-                settledAt: null,
-                lastVisitedAt: null,
-                deletedAt: null,
-              };
-              const turnInput: ProviderAdapter.ProviderAdapterTurnInput = {
-                appThread,
-                ...(opts.isProjectLead === undefined ? {} : { isProjectLead: opts.isProjectLead }),
-                threadId,
-                runId,
-                runOrdinal: ordinal,
-                providerTurnOrdinal: ordinal,
-                attemptId: RunAttemptId.make(`attempt:acp:${label}:${ordinal}`),
-                rootNodeId: NodeId.make(`node:acp:${label}:${ordinal}`),
-                providerThread,
-                message: {
-                  messageId: MessageId.make(`msg:acp:${label}:${ordinal}`),
-                  text,
-                  attachments: [],
-                  createdBy: "user",
-                  creationSource: "web",
-                },
-                modelSelection,
-                runtimePolicy,
-              };
-              yield* session.startTurn(turnInput);
-              yield* awaitEvent("turn.terminal", (e) => e.runOrdinal === ordinal);
-              return turnInput;
-            });
-
-          const emitSuggestion = (text: string) => {
-            const ctrl = controllers[0]!;
-            return ctrl.emitSessionUpdate({
-              sessionUpdate: "prompt_suggestions_update",
-              suggestions: [
-                {
-                  prompt: [{ type: "text", text } satisfies EffectAcpSchema.ContentBlock],
-                },
-              ],
-            });
-          };
-
-          const suggestions = () =>
-            Ref.get(recorded).pipe(
-              Effect.map((list) =>
-                list.flatMap((event) =>
-                  event.type === "prompt_suggestion.updated" ? [event] : [],
-                ),
-              ),
+        const threadId = ThreadId.make("thread-acp-lead-reopen");
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const leadOpen = yield* openAcpSuggestionSession("lead-open", false, threadId);
+            assert.isUndefined(
+              leadOpen.runtimeInputs[0]?.clientCapabilities?.session?.promptSuggestions,
             );
-
-          return { runtimeInputs, runTurn, emitSuggestion, awaitEvent, suggestions };
-        });
-
-        // 1. Project-lead session open: capability is NOT advertised to the agent.
-        const leadOpen = yield* openSession("lead-open", false);
-        assert.isUndefined(
-          leadOpen.runtimeInputs[0]?.clientCapabilities?.session?.promptSuggestions,
+            yield* leadOpen.runTurn("Coordinate the team.", { isProjectLead: true });
+            yield* leadOpen.emitSuggestion("should not be offered");
+            // Demotion while this session stays open does not renegotiate or reopen.
+            yield* leadOpen.runTurn("Demoted while session stays open.", { isProjectLead: false });
+            yield* leadOpen.emitSuggestion("still suppressed until session reopens");
+            yield* leadOpen.runTurn("Drain turn.", { isProjectLead: false });
+            assert.lengthOf(leadOpen.runtimeInputs, 1);
+            assert.isEmpty(yield* leadOpen.suggestions());
+          }),
         );
-        yield* leadOpen.runTurn("Coordinate the team.", { isProjectLead: true });
-        yield* leadOpen.emitSuggestion("should not be offered");
-        // Drain by running one more turn.
-        yield* leadOpen.runTurn("Check progress.", { isProjectLead: true });
-        assert.isEmpty(yield* leadOpen.suggestions());
 
-        // 2. Live session with capability enabled: ordinary -> PM -> delegated -> former PM -> unreadable.
-        const live = yield* openSession("live", true);
+        // Reopening the former lead's session asks for the capability again and offers suggestions.
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            const reopened = yield* openAcpSuggestionSession("lead-reopened", true, threadId);
+            assert.deepEqual(reopened.runtimeInputs[0]?.clientCapabilities?.session, {
+              promptSuggestions: {},
+            });
+            const formerLeadTurn = yield* reopened.runTurn("Back to coding.", {
+              isProjectLead: false,
+            });
+            yield* reopened.emitSuggestion("run check changed");
+            const offered = yield* reopened.awaitEvent(
+              "prompt_suggestion.updated",
+              (e) => e.runId === formerLeadTurn.runId,
+            );
+            assert.equal(offered.text, "run check changed");
+            assert.deepEqual(
+              (yield* reopened.suggestions()).map((e) => e.text),
+              ["run check changed"],
+            );
+          }),
+        );
+      }).pipe(Effect.provide(layerAcpTest)),
+  );
+
+  it.effect(
+    "hides suggestions after live promotion and for delegated turns without reopening an active ACP session",
+    () =>
+      Effect.gen(function* () {
+        const live = yield* openAcpSuggestionSession("live", true);
         assert.deepEqual(live.runtimeInputs[0]?.clientCapabilities?.session, {
           promptSuggestions: {},
         });
@@ -368,24 +408,15 @@ describe("ACP project lead prompt suggestions", () => {
         );
         assert.equal(offeredOrdinary.text, "add unit tests");
 
-        // Becomes project lead mid-session: drops suggestion.
+        // Promoted to lead in this live session: agent is not reopened, and any emitted suggestion is hidden.
         yield* live.runTurn("Triage worker updates.", { isProjectLead: true });
         yield* live.emitSuggestion("lead suggestion must drop");
 
-        // Delegated child: drops suggestion.
+        // Delegated child: hidden.
         yield* live.runTurn("Run the build.", { isProjectLead: false, delegated: true });
         yield* live.emitSuggestion("delegated suggestion must drop");
 
-        // Former lead: offers suggestion again!
-        const formerLead = yield* live.runTurn("Back to coding.", { isProjectLead: false });
-        yield* live.emitSuggestion("run check changed");
-        const offeredFormerLead = yield* live.awaitEvent(
-          "prompt_suggestion.updated",
-          (e) => e.runId === formerLead.runId,
-        );
-        assert.equal(offeredFormerLead.text, "run check changed");
-
-        // Unreadable lead (omitted isProjectLead): today's behavior.
+        // Unreadable lead (omitted isProjectLead): default behavior.
         const unreadable = yield* live.runTurn("Check the diff.");
         yield* live.emitSuggestion("commit the change");
         const offeredUnreadable = yield* live.awaitEvent(
@@ -394,9 +425,10 @@ describe("ACP project lead prompt suggestions", () => {
         );
         assert.equal(offeredUnreadable.text, "commit the change");
 
+        assert.lengthOf(live.runtimeInputs, 1);
         assert.deepEqual(
           (yield* live.suggestions()).map((e) => e.text),
-          ["add unit tests", "run check changed", "commit the change"],
+          ["add unit tests", "commit the change"],
         );
       }).pipe(Effect.scoped, Effect.provide(layerAcpTest)),
   );
