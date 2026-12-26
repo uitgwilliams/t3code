@@ -16,14 +16,6 @@ const RULE_ORDER: ReadonlyArray<MonitorAlertRule> = [
   "memoryPressure",
   "cpuPressure",
 ];
-// `disk` is null: `HostPressure.disk` checks T3's data/worktrees volumes without naming a mount,
-// so it cannot be matched to a per-mount `diskSpace` alert `target`.
-const PRESSURE_TO_RULE: Readonly<Record<HostPressureKind, MonitorAlertRule | null>> = {
-  memory: "memoryPressure",
-  cpu: "cpuPressure",
-  disk: null,
-  io: null,
-};
 
 export const monitorAlertTone = (rule: MonitorAlertRule): MonitorAlertTone =>
   rule === "machineUnreachable" ? "off" : "warn";
@@ -50,20 +42,11 @@ export function partitionMonitorAlerts(
   const seenIds = new Set<string>();
   for (const alert of state.active) {
     seenIds.add(alert.id);
-    if (isMonitorAlertSnoozed(alert, nowMs)) {
-      snoozed.push(alert);
-    } else if (alert.cantTell) {
-      cantTell.push({
-        id: alert.id,
-        rule: alert.rule,
-        machineId: alert.machineId,
-        target: alert.target,
-        value: alert.value,
-        announcedAtMs: alert.announcedAtMs,
-      });
-    } else {
-      active.push(alert);
-    }
+    if (isMonitorAlertSnoozed(alert, nowMs)) snoozed.push(alert);
+    else if (alert.cantTell) {
+      const { id, rule, machineId, target, value, announcedAtMs } = alert;
+      cantTell.push({ id, rule, machineId, target, value, announcedAtMs });
+    } else active.push(alert);
   }
   for (const item of state.cantTell) {
     if (!seenIds.has(item.id)) {
@@ -99,19 +82,17 @@ export const monitorAlertTargetTab = (
       : "overview";
 
 /**
- * Suppresses host-wide `memory` and `cpu` pressure warnings covered by a fresh (`!cantTell`)
- * Monitors alert (active or snoozed) on the same host. `disk`, `io`, disabled rules, `cantTell`
- * alerts, missing permission, and older servers stay shown so no warning is lost.
+ * Suppresses host-wide `cpu` warnings covered by a fresh (`!cantTell`) `cpuPressure` alert on the
+ * same host. `memory` (which can reflect an agents cgroup limit), `disk`, `io`, `cantTell`, and
+ * unavailable alerts stay shown so no warning is lost.
  */
 export function filterHostPressureKindsForMonitorAlerts(
   kinds: ReadonlyArray<HostPressureKind>,
   alerts: MonitorAlertsState | null | undefined,
   machineId = "local",
 ): ReadonlyArray<HostPressureKind> {
-  if (alerts == null || alerts.active.length === 0) return kinds;
-  const covered = new Set(
-    alerts.active.filter((a) => a.machineId === machineId && !a.cantTell).map((a) => a.rule),
-  );
-  if (covered.size === 0) return kinds;
-  return kinds.filter((k) => PRESSURE_TO_RULE[k] === null || !covered.has(PRESSURE_TO_RULE[k]!));
+  return kinds.includes("cpu") &&
+    alerts?.active.some((a) => a.rule === "cpuPressure" && a.machineId === machineId && !a.cantTell)
+    ? kinds.filter((k) => k !== "cpu")
+    : kinds;
 }

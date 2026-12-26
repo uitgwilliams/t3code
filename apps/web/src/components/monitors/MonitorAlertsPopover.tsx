@@ -1,4 +1,5 @@
 import { useAtomValue } from "@effect/atom-react";
+import { toServerClock } from "@t3tools/client-runtime/clock";
 import {
   atomCommandFailureMessage,
   isAtomCommandInterrupted,
@@ -57,6 +58,11 @@ const RULE_NAME: Readonly<Record<MonitorAlertRule, readonly [string, string]>> =
   cpuPressure: [msg("CPU pressure"), msg("CPU pressure")],
 };
 
+const useServerNowMinute = (environmentId: EnvironmentId | null) => {
+  const nowMs = Date.parse(`${useNowMinute()}:00Z`);
+  return environmentId === null ? nowMs : toServerClock(environmentId, nowMs);
+};
+
 /** Reads `monitors.subscribeAlerts` without starting the 2-second monitors feed. */
 export function useMonitorAlertsForEnvironment(
   environmentId: EnvironmentId | null,
@@ -67,7 +73,7 @@ export function useMonitorAlertsForEnvironment(
       ? EMPTY_ALERTS_ATOM
       : serverEnvironment.monitorAlerts({ environmentId, input: {} }),
   );
-  const nowMs = Date.parse(`${useNowMinute()}:00Z`);
+  const nowMs = useServerNowMinute(environmentId);
   const state = connected ? AsyncResult.getOrElse(result, () => null) : null;
   return {
     environmentId,
@@ -170,8 +176,8 @@ export function MonitorOverviewAlertBanner(p: {
   const gt = useGT();
   const m = useMessages();
   const fmt = useClientSettings((s) => s.timestampFormat);
-  const nowMinute = useNowMinute();
-  const nowMs = p.nowMs ?? Date.parse(`${nowMinute}:00Z`);
+  const serverNowMs = useServerNowMinute(p.alerts.environmentId);
+  const nowMs = p.nowMs ?? serverNowMs;
   const top = p.alerts.active[0];
   if (!top) return null;
   const labels = new Map(p.machines.map((x) => [x.id, x.label]));
@@ -382,7 +388,7 @@ export function MonitorAlertsPopover({
 }) {
   const gt = useGT();
   const m = useMessages();
-  const nowMs = Date.parse(`${useNowMinute()}:00Z`);
+  const nowMs = useServerNowMinute(environmentId);
   const canSnooze = useAtomValue(
     serverEnvironment.snoozeMonitorAlert.permissionAtom(environmentId),
   );

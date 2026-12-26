@@ -236,10 +236,15 @@ describe("filterHostPressureKindsForMonitorAlerts", () => {
     ).toEqual(allKinds);
   });
 
-  it("suppresses fresh active or snoozed memory/cpu on the same host, never disk, io, other hosts, or cantTell alerts", () => {
+  it("suppresses only fresh active or snoozed cpu on the same host, never memory, disk, io, other hosts, or cantTell alerts", () => {
     const state: MonitorAlertsState = {
       active: [
-        alert({ id: "memoryPressure:local:", rule: "memoryPressure", snoozedUntilMs: null }),
+        // Host-wide memoryPressure never hides sidebar memory (which can come from agents cgroup limits).
+        alert({
+          id: "memoryPressure:local:",
+          rule: "memoryPressure",
+          snoozedUntilMs: NOW + 60_000,
+        }),
         // Disk mounts cannot be matched to HostPressure.disk, so disk stays shown.
         alert({
           id: "diskSpace:local:/",
@@ -260,12 +265,13 @@ describe("filterHostPressureKindsForMonitorAlerts", () => {
       cantTell: [],
     };
     expect(filterHostPressureKindsForMonitorAlerts(allKinds, state, "local")).toEqual([
+      "memory",
       "disk",
       "io",
       "cpu",
     ]);
 
-    // A fresh snoozed cpuPressure alert on the same host does suppress cpu.
+    // A fresh active or snoozed cpuPressure alert on the same host suppresses only cpu.
     const snoozedCpu: MonitorAlertsState = {
       active: [
         alert({
@@ -273,6 +279,12 @@ describe("filterHostPressureKindsForMonitorAlerts", () => {
           rule: "cpuPressure",
           cantTell: false,
           snoozedUntilMs: NOW + 60_000,
+        }),
+        alert({
+          id: "memoryPressure:local:",
+          rule: "memoryPressure",
+          cantTell: false,
+          snoozedUntilMs: null,
         }),
       ],
       cantTell: [],

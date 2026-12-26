@@ -196,7 +196,44 @@ describe("SidebarHostPressureWarning", () => {
       .not.toBeInTheDocument();
   });
 
-  it("suppresses only fresh covered memory/cpu alerts and keeps disk, cantTell, and unauthorized warnings", async () => {
+  it("keeps the sidebar memory warning when a host memory alert is snoozed during a severe agents memory warning", async () => {
+    using _cleanup = {
+      [Symbol.dispose]: () => {
+        state.primaryId = null;
+        state.monitorAlerts = null;
+        state.canReadDiagnostics = true;
+      },
+    };
+    setup({ cups: { memory: "severe" } });
+    const cupsId = EnvironmentId.make("cups");
+    const machine = state.configs.get(cupsId)!;
+    state.configs.set(cupsId, {
+      ...machine,
+      environment: { ...machine.environment, capabilities: { monitors: true } },
+    });
+    state.primaryId = cupsId;
+    state.monitorAlerts = {
+      active: [
+        {
+          id: "memoryPressure:local:",
+          rule: "memoryPressure",
+          machineId: "local",
+          target: null,
+          value: 25,
+          announcedAtMs: 1_000,
+          cantTell: false,
+          snoozedUntilMs: 9_999_999_999_999,
+        },
+      ],
+      cantTell: [],
+    };
+    await using screen = await render(<SidebarProvider>{warning}</SidebarProvider>);
+    await expect
+      .element(screen.getByRole("button", { name: "cups is low on memory" }))
+      .toBeVisible();
+  });
+
+  it("suppresses only fresh covered cpu alerts and keeps memory, disk, cantTell, and unauthorized warnings", async () => {
     using _cleanup = {
       [Symbol.dispose]: () => {
         state.primaryId = null;
@@ -215,11 +252,11 @@ describe("SidebarHostPressureWarning", () => {
     state.monitorAlerts = {
       active: [
         {
-          id: "memoryPressure:local:",
-          rule: "memoryPressure",
+          id: "cpuPressure:local:",
+          rule: "cpuPressure",
           machineId: "local",
           target: null,
-          value: 25,
+          value: 65,
           announcedAtMs: 1_000,
           cantTell: false,
           snoozedUntilMs: null,
@@ -227,27 +264,35 @@ describe("SidebarHostPressureWarning", () => {
       ],
       cantTell: [],
     };
-    // Memory is covered by Monitors, while CPU (off in Monitors) still warns here.
+    // CPU is covered by Monitors, while memory stays visible here.
     await using screen = await render(<SidebarProvider>{warning}</SidebarProvider>);
-    await expect.element(screen.getByRole("button", { name: "cups is overloaded" })).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "cups is low on memory" }))
+      .toBeVisible();
 
-    // Snoozed fresh alert stays suppressed here so the user's snooze is respected.
+    // Snoozed fresh cpuPressure alert stays suppressed here so the user's snooze is respected.
     state.monitorAlerts = {
       active: [{ ...state.monitorAlerts.active[0]!, snoozedUntilMs: 9_999_999_999_999 }],
       cantTell: [],
     };
     await screen.rerender(<SidebarProvider key="snoozed">{warning}</SidebarProvider>);
-    await expect.element(screen.getByRole("button", { name: "cups is overloaded" })).toBeVisible();
+    await expect
+      .element(screen.getByRole("button", { name: "cups is low on memory" }))
+      .toBeVisible();
 
-    // If Monitors' alert becomes cantTell, keep the live sidebar memory warning.
+    // If Monitors' cpuPressure alert becomes cantTell, keep the live sidebar CPU warning.
+    setup({ cups: { cpu: "severe" } });
+    const cpuMachine = state.configs.get(cupsId)!;
+    state.configs.set(cupsId, {
+      ...cpuMachine,
+      environment: { ...cpuMachine.environment, capabilities: { monitors: true } },
+    });
     state.monitorAlerts = {
       active: [{ ...state.monitorAlerts.active[0]!, cantTell: true, snoozedUntilMs: null }],
       cantTell: [],
     };
     await screen.rerender(<SidebarProvider key="cant-tell">{warning}</SidebarProvider>);
-    await expect
-      .element(screen.getByRole("button", { name: "cups is low on memory" }))
-      .toBeVisible();
+    await expect.element(screen.getByRole("button", { name: "cups is overloaded" })).toBeVisible();
 
     // Disk alerts cannot be matched by mount to HostPressure.disk, so disk always stays shown.
     setup({ cups: { disk: "severe" } });
@@ -276,21 +321,21 @@ describe("SidebarHostPressureWarning", () => {
       .element(screen.getByRole("button", { name: "cups is almost out of disk space" }))
       .toBeVisible();
 
-    // Without diagnostics permission, Monitors cannot warn so the memory warning stays visible.
-    setup({ cups: { memory: "severe" } });
-    const memMachine = state.configs.get(cupsId)!;
+    // Without diagnostics permission, Monitors cannot warn so the CPU warning stays visible.
+    setup({ cups: { cpu: "severe" } });
+    const unauthMachine = state.configs.get(cupsId)!;
     state.configs.set(cupsId, {
-      ...memMachine,
-      environment: { ...memMachine.environment, capabilities: { monitors: true } },
+      ...unauthMachine,
+      environment: { ...unauthMachine.environment, capabilities: { monitors: true } },
     });
     state.monitorAlerts = {
       active: [
         {
-          id: "memoryPressure:local:",
-          rule: "memoryPressure",
+          id: "cpuPressure:local:",
+          rule: "cpuPressure",
           machineId: "local",
           target: null,
-          value: 25,
+          value: 65,
           announcedAtMs: 1_000,
           cantTell: false,
           snoozedUntilMs: null,
@@ -300,8 +345,6 @@ describe("SidebarHostPressureWarning", () => {
     };
     state.canReadDiagnostics = false;
     await screen.rerender(<SidebarProvider key="no-scope">{warning}</SidebarProvider>);
-    await expect
-      .element(screen.getByRole("button", { name: "cups is low on memory" }))
-      .toBeVisible();
+    await expect.element(screen.getByRole("button", { name: "cups is overloaded" })).toBeVisible();
   });
 });

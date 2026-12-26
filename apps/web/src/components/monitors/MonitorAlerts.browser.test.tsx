@@ -1,19 +1,25 @@
+import { RegistryContext } from "@effect/atom-react";
+import { recordServerClock } from "@t3tools/client-runtime/clock";
 import { partitionMonitorAlerts } from "@t3tools/client-runtime/state/server";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { MonitorAlertsState, MonitorsFeedState } from "@t3tools/contracts/monitors";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { useGT, useMessages } from "gt-react";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
-import { render } from "../../../test/render";
+import { act, fakeTimers, render } from "../../../test/render";
+import { serverEnvironment } from "../../state/server";
 import { toastManager } from "../ui/toast";
 import {
+  MonitorAlertsPopover,
   MonitorAlertsPopoverView,
   MonitorOverviewAlertBanner,
   reportMonitorAlertActionFailure,
+  useMonitorAlertsForEnvironment,
   type MonitorAlertsView,
 } from "./MonitorAlertsPopover";
 import { MonitorReadings } from "./MonitorsWorkspace";
@@ -518,5 +524,102 @@ describe("MonitorAlertsPopoverView", () => {
     // Near-miss: short mount stays readable without horizontal overflow.
     const shortRow = page.getByText("Disk space · Server · /").element() as HTMLElement;
     expect(shortRow.scrollWidth).toBeLessThanOrEqual(shortRow.clientWidth + 1);
+  });
+
+  it("uses the server clock for snooze expiry and relative day labels when client clock is skewed", async () => {
+    const serverStart = new Date(2026, 11, 27, 0, 10, 0).getTime();
+    const snoozedState: MonitorAlertsState = {
+      active: [
+        {
+          id: "temperature:local:",
+          rule: "temperature",
+          machineId: "local",
+          target: null,
+          value: 93,
+          announcedAtMs: serverStart - 5 * 60_000,
+          cantTell: false,
+          snoozedUntilMs: serverStart + 60 * 60_000,
+        },
+      ],
+      cantTell: [],
+    };
+    const skewEnv = EnvironmentId.make("skew-env");
+    function SkewHarness() {
+      const alerts = useMonitorAlertsForEnvironment(skewEnv, true);
+      return (
+        <>
+          <MonitorAlertsPopover
+            environmentId={skewEnv}
+            alerts={alerts}
+            machines={MACHINES}
+            open={true}
+            onOpenChange={() => {}}
+            onViewTab={() => {}}
+          />
+          <MonitorOverviewAlertBanner
+            alerts={alerts}
+            machines={MACHINES}
+            onViewTab={() => {}}
+            onOpenAlerts={() => {}}
+          />
+        </>
+      );
+    }
+
+    using _cleanup = {
+      [Symbol.dispose]: () => {
+        recordServerClock(skewEnv, { serverTimeMs: undefined, requestedAtMs: 0, receivedAtMs: 0 });
+      },
+    };
+    const runSkewScenario = async (clientOffsetMinutes: number) => {
+      const clientStart = serverStart + clientOffsetMinutes * 60_000;
+      using _timers = fakeTimers({ now: clientStart });
+      recordServerClock(skewEnv, {
+        serverTimeMs: serverStart,
+        requestedAtMs: clientStart,
+        receivedAtMs: clientStart,
+      });
+      const registry = AtomRegistry.make({
+        initialValues: [
+          [
+            serverEnvironment.monitorAlerts({ environmentId: skewEnv, input: {} }),
+            AsyncResult.success(snoozedState),
+          ],
+          [serverEnvironment.snoozeMonitorAlert.permissionAtom(skewEnv), true],
+        ],
+      });
+      using _registry = { [Symbol.dispose]: () => registry.dispose() };
+
+      await using screen = await render(
+        <RegistryContext.Provider value={registry}>
+          <SkewHarness />
+        </RegistryContext.Provider>,
+      );
+
+      // Right after snoozing: under Snoozed with Undo, count excluded, same-day Until label.
+      await expect.element(screen.getByRole("button", { name: "Alerts, none" })).toBeVisible();
+      await expect.element(page.getByText("Snoozed")).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Undo" })).toBeVisible();
+      await expect.element(screen.getByRole("status")).not.toBeInTheDocument();
+      await expect.element(page.getByText(/tomorrow/i)).not.toBeInTheDocument();
+
+      // 5 minutes before the server deadline (client is already past deadline when 5 min ahead).
+      await act(() => vi.advanceTimersByTime(55 * 60_000));
+      await expect.element(screen.getByRole("button", { name: "Alerts, none" })).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Undo" })).toBeVisible();
+
+      // At the server deadline (client is still 65 min before deadline when 65 min behind).
+      await act(() => vi.advanceTimersByTime(5 * 60_000));
+      await expect.element(screen.getByRole("button", { name: "Alerts, 1 active" })).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Snooze 1 h" })).toBeVisible();
+      await expect.element(page.getByRole("button", { name: "Undo" })).not.toBeInTheDocument();
+      await expect.element(screen.getByRole("status")).toBeVisible();
+      await expect.element(page.getByText(/yesterday/i)).not.toBeInTheDocument();
+    };
+
+    // Client 5 minutes ahead of server.
+    await runSkewScenario(5);
+    // Client 65 minutes behind server.
+    await runSkewScenario(-65);
   });
 });
