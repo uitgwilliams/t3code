@@ -573,8 +573,11 @@ it.each([208, 256])("groups the update states and Settings at %i px", async (wid
   await publish(null);
   await expect.element(running).not.toBeInTheDocument();
   const button = operations.element();
+  // Wrapped takes its place again once nothing else needs the room.
+  const wrapped = screen.getByRole("button", { name: "Wrapped 2026" }).element();
   const settings = screen.getByRole("button", { name: "Settings" }).element();
-  expect(inlineGap(button, settings)).toBeCloseTo(footerGap(button), 1);
+  expect(inlineGap(button, wrapped)).toBeCloseTo(footerGap(button), 1);
+  expect(inlineGap(wrapped, settings)).toBeCloseTo(footerGap(button), 1);
 });
 
 it.each([
@@ -622,8 +625,11 @@ it.each([208, 256])(
     await publish(null);
     await expect.element(mirror).not.toBeInTheDocument();
     const button = operations.element();
+    // Wrapped takes its place again once nothing else needs the room.
+    const wrapped = screen.getByRole("button", { name: "Wrapped 2026" }).element();
     const settings = screen.getByRole("button", { name: "Settings" }).element();
-    expect(inlineGap(button, settings)).toBeCloseTo(footerGap(button), 1);
+    expect(inlineGap(button, wrapped)).toBeCloseTo(footerGap(button), 1);
+    expect(inlineGap(wrapped, settings)).toBeCloseTo(footerGap(button), 1);
   },
 );
 

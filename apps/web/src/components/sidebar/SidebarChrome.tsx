@@ -359,7 +359,8 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
       )}
       {isOnUtilityPage ? null : (
         <SidebarUtilityItem
-          className="[inset-inline-start:var(--sidebar-update-unused-width,0px)]"
+          // In a narrow sidebar, gives its room to an undo, update or memory item before Settings.
+          className="[inset-inline-start:var(--sidebar-update-unused-width,0px)] @max-[18rem]:not-nth-last-2:hidden"
           icon={
             <>
               <GiftIcon />
