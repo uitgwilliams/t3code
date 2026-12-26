@@ -511,12 +511,14 @@ const runOrderedV2StartupPhases = Effect.fn("serverRuntimeStartup.runOrderedV2St
     ImportError,
     RecoveryError,
     AnswerError,
+    PullRequestWakeError,
     DelegationError,
     WorkerError,
     BootstrapError,
     ImportContext,
     RecoveryContext,
     AnswerContext,
+    PullRequestWakeContext,
     DelegationContext,
     WorkerContext,
     BootstrapContext,
@@ -524,6 +526,11 @@ const runOrderedV2StartupPhases = Effect.fn("serverRuntimeStartup.runOrderedV2St
     readonly importLegacyShells: Effect.Effect<Import, ImportError, ImportContext>;
     readonly recover: Effect.Effect<Recovery, RecoveryError, RecoveryContext>;
     readonly startCardAnswers: Effect.Effect<void, AnswerError, AnswerContext>;
+    readonly startPullRequestWakes: Effect.Effect<
+      void,
+      PullRequestWakeError,
+      PullRequestWakeContext
+    >;
     readonly recoverDelegatedTasks: Effect.Effect<void, DelegationError, DelegationContext>;
     readonly startEffectWorker: Effect.Effect<void, WorkerError, WorkerContext>;
     readonly autoBootstrap: Effect.Effect<Bootstrap, BootstrapError, BootstrapContext>;
@@ -531,6 +538,7 @@ const runOrderedV2StartupPhases = Effect.fn("serverRuntimeStartup.runOrderedV2St
     yield* input.importLegacyShells;
     const recovery = yield* input.recover;
     yield* input.startCardAnswers;
+    yield* input.startPullRequestWakes;
     yield* input.recoverDelegatedTasks;
     yield* input.startEffectWorker;
     const bootstrap = yield* input.autoBootstrap;
@@ -657,6 +665,10 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
       startCardAnswers: runStartupPhase(
         "orchestration-v2.card-answers.start",
         orchestrator.startRecoveredCardAnswers,
+      ),
+      startPullRequestWakes: runStartupPhase(
+        "orchestration-v2.pull-request-wakes.start",
+        orchestrator.startRecoveredPullRequestWakes,
       ),
       recoverDelegatedTasks: runStartupPhase(
         "orchestration-v2.delegated-tasks.recover",

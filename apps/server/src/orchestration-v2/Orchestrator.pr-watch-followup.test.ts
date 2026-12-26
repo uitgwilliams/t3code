@@ -12,6 +12,7 @@ import type {
   OrchestrationV2ServerCommand,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -28,6 +29,7 @@ import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import { continueRestartedRun } from "./RestartContinuation.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -1102,14 +1104,29 @@ it.effect("sends no watch-ended notice after the agent's own settle ended the wa
  * Runs a thread whose own agent asked to settle, with the real `ThreadManagementService`. Unlike a
  * story, `quiet` leaves the turn-end checkpoint capture due, so the deferred settle goes first.
  */
-const ownAgentSettle = Effect.fn("ownAgentSettle")(function* (name: string) {
+const ownAgentSettle = Effect.fn("ownAgentSettle")(function* (
+  name: string,
+  options?: {
+    readonly continueThreadsAfterServerUpdate?: boolean;
+    readonly supportsPassiveSteering?: boolean;
+    readonly providerInstances?: NonNullable<
+      Parameters<typeof ServerSettings.layerTest>[0]
+    >["providerInstances"];
+  },
+) {
   const threadId = ThreadId.make(`thread:${name}`);
   const instanceId = ProviderInstanceId.make("codex");
   const quiescence = Quiescence.makeController();
   const calls = Calls.make(quiescence.tracker);
   const turns = new Map<ThreadId, StubAdapter.StubTurn>();
   const serverSettings = {
-    providerInstances: { codex: { driver: ProviderDriverKind.make("codex"), enabled: true } },
+    ...(options?.continueThreadsAfterServerUpdate === undefined
+      ? {}
+      : { continueThreadsAfterServerUpdate: options.continueThreadsAfterServerUpdate }),
+    providerInstances: {
+      codex: { driver: ProviderDriverKind.make("codex"), enabled: true },
+      ...options?.providerInstances,
+    },
   };
   const layerDatabase = SqlitePersistence.layerMemory;
   const services = yield* Layer.build(
@@ -1118,7 +1135,19 @@ const ownAgentSettle = Effect.fn("ownAgentSettle")(function* (name: string) {
         ProviderReplayHarness.layerWithRegistry(
           { name },
           ProviderAdapterRegistry.layerFromAdapters([
-            StubAdapter.make({ key: instanceId, config: {}, calls, turns }),
+            StubAdapter.make({
+              key: instanceId,
+              config:
+                options?.supportsPassiveSteering === undefined
+                  ? {}
+                  : {
+                      capabilities: {
+                        turns: { supportsPassiveSteering: options.supportsPassiveSteering },
+                      },
+                    },
+              calls,
+              turns,
+            }),
           ]),
           { databaseLayer: layerDatabase, runEffectWorker: false, serverSettings },
         ),
@@ -1129,6 +1158,10 @@ const ownAgentSettle = Effect.fn("ownAgentSettle")(function* (name: string) {
     ),
   );
   const orchestrator = Context.get(services, Orchestrator.OrchestratorV2);
+  const recovery = Context.get(
+    services,
+    ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService,
+  );
   const worker = Context.get(services, EffectWorker.OrchestrationEffectWorkerV2);
   const eventSink = Context.get(services, EventSink.EventSinkV2);
   const threads = Context.get(services, ThreadManagementService.ThreadManagementService);
@@ -1201,6 +1234,16 @@ const ownAgentSettle = Effect.fn("ownAgentSettle")(function* (name: string) {
     ),
     Effect.map((result) => assert.deepEqual(result, { settlesWhenTurnEnds: true })),
   );
+  const archive = TestClock.adjust(1).pipe(
+    Effect.andThen(
+      threads.closeThread({
+        action: "archive",
+        threadId,
+        commandId: CommandId.make(`${name}:archive`),
+        byOwnAgent: true,
+      }),
+    ),
+  );
   const state = orchestrator.getThreadProjection(threadId).pipe(
     Effect.map(({ thread, runs }) => ({
       settled: thread.settledOverride === "settled",
@@ -1212,7 +1255,25 @@ const ownAgentSettle = Effect.fn("ownAgentSettle")(function* (name: string) {
   yield* send(Thread.send(threadId, "first"));
   yield* starts("first");
   yield* send(watch(threadId, true));
-  return { threadId, context, calls, send, emit, starts, steers, drain, settle, state };
+  const reconcile = (trigger: "startup" | "shutdown") => recovery.reconcile(trigger);
+  const startPrWakes = orchestrator.startRecoveredPullRequestWakes;
+  return {
+    threadId,
+    context,
+    calls,
+    send,
+    emit,
+    starts,
+    steers,
+    drain,
+    settle,
+    archive,
+    state,
+    reconcile,
+    startPrWakes,
+    eventSink,
+    orchestrator,
+  };
 });
 
 const captureEnded = Effect.fnUntraced(function* (
@@ -1392,4 +1453,596 @@ it.effect("an unread check starts no turn if the thread stays archived", () =>
     assert.deepEqual((yield* t.state).runs, ["completed"]);
     assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
   }).pipe(Effect.scoped),
+);
+
+it.effect.each([
+  { how: "crash" as const, continuation: false },
+  { how: "crash" as const, continuation: true },
+  { how: "clean" as const, continuation: false },
+  { how: "clean" as const, continuation: true },
+])(
+  "keeps an unaccepted starting PR wake across a $how restart (continuation: $continuation)",
+  ({ how, continuation }) =>
+    Effect.gen(function* () {
+      const t = yield* ownAgentSettle(`unaccepted-pr-wake-${how}-${continuation}`, {
+        continueThreadsAfterServerUpdate: continuation,
+        supportsPassiveSteering: false,
+      });
+      const { threadId } = t;
+      yield* t.send(read(threadId, "head-a", true));
+      yield* t.emit(Provider.turnCompleted(threadId));
+      yield* t.drain;
+
+      // PR wake starts on an idle thread; restart before EffectWorker sends it to the provider.
+      yield* t.send(read(threadId, "head-a", false));
+      const before = yield* projectionOf(t.orchestrator, threadId);
+      const wakeBefore = before.runs[1]!;
+      assert.deepEqual([wakeBefore.status, wakeBefore.startedAt], ["starting", null]);
+
+      if (how === "clean") yield* t.reconcile("shutdown");
+      yield* t.reconcile("startup");
+      const afterReconcile = yield* projectionOf(t.orchestrator, threadId);
+      assert.deepEqual(
+        afterReconcile.runs.map((r) => [r.id, r.userMessageId, r.status, r.queueHeld === true]),
+        [
+          [before.runs[0]!.id, before.runs[0]!.userMessageId, "completed", false],
+          [wakeBefore.id, wakeBefore.userMessageId, "queued", false],
+        ],
+      );
+
+      yield* t.startPrWakes;
+      yield* t.starts("head-a passed");
+      yield* t.emit(Provider.turnCompleted(threadId));
+      yield* t.drain;
+      const done = yield* projectionOf(t.orchestrator, threadId);
+      assert.deepEqual(
+        done.runs.map((r) => [r.id, r.userMessageId, r.status]),
+        [
+          [before.runs[0]!.id, before.runs[0]!.userMessageId, "completed"],
+          [wakeBefore.id, wakeBefore.userMessageId, "completed"],
+        ],
+      );
+      assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "cancels a PR wake whose provider acceptance cannot be known instead of delivering twice",
+  () => {
+    const s = Story.make({
+      name: "pr-wake-unknown-acceptance",
+      continueThreadsAfterServerUpdate: true,
+      providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+    });
+    const t = Thread.ref("unknown-accept");
+    return s(
+      Story.runningTurn(t, "work"),
+      Story.when(watch(t, true), read(t, "head-a", true)),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.when(read(t, "head-a", false)),
+      // startTurn is already in flight (run is marked running, no providerTurn stored yet).
+      Story.call(Provider.startTurn, { threadId: t, text: "head-a passed" }),
+      Story.runs(t, ["completed", "running"]),
+      Story.reconcile("startup", { abortInFlightCalls: true }),
+      Story.advance("10 minutes"),
+      Story.runs(t, ["completed", "cancelled"]),
+    );
+  },
+);
+
+it.effect("cancels a possibly-sent trial PR wake and preserves trial start history", () =>
+  Effect.gen(function* () {
+    const t = yield* ownAgentSettle("trial-pr-wake-possibly-sent", {
+      continueThreadsAfterServerUpdate: true,
+      supportsPassiveSteering: false,
+    });
+    const { threadId } = t;
+    const trialSelection = {
+      instanceId: ProviderInstanceId.make("codex"),
+      model: "test-model",
+      options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" }],
+    };
+    yield* t.send(read(threadId, "head-a", true));
+    yield* t.emit(Provider.turnCompleted(threadId));
+    yield* t.drain;
+    yield* t.send(read(threadId, "head-a", false));
+    const before = yield* projectionOf(t.orchestrator, threadId);
+    const wakeRun = before.runs[1]!;
+    const startedAt = yield* DateTime.now;
+    yield* t.eventSink.write({
+      events: [
+        {
+          id: EventId.make("trial-pr-wake:running"),
+          type: "run.updated",
+          threadId,
+          runId: wakeRun.id,
+          providerInstanceId: wakeRun.providerInstanceId,
+          occurredAt: startedAt,
+          payload: { ...wakeRun, modelSelection: trialSelection, status: "running", startedAt },
+        },
+      ],
+    });
+    yield* t.reconcile("startup");
+    yield* t.startPrWakes;
+    yield* t.drain;
+    const after = yield* projectionOf(t.orchestrator, threadId);
+    assert.equal(after.runs[1]?.status, "cancelled");
+    assert.deepEqual(after.runs[1]?.modelSelection, trialSelection);
+    assert.isNotNull(after.runs[1]?.startedAt);
+    assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("does not resume an accepted running PR wake when continuation is off", () => {
+  const s = Story.make({
+    name: "pr-wake-accepted-cont-off",
+    continueThreadsAfterServerUpdate: false,
+    providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+  });
+  const t = Thread.ref("accepted-off");
+  return s(
+    Story.runningTurn(t, "work"),
+    Story.when(watch(t, true), read(t, "head-a", true)),
+    Story.emit(Provider.turnCompleted(t)),
+    Story.when(read(t, "head-a", false)),
+    Story.turnStarts(t, "head-a passed"),
+    Story.reconcile("startup", { abortInFlightCalls: true }),
+    Story.advance("10 minutes"),
+    Story.runs(t, ["completed", "cancelled"]),
+  );
+});
+
+it.effect.each(["crash", "clean"] as const)(
+  "starts a queued PR wake after %s restart (continuation off) while keeping user and agent holds",
+  (how) =>
+    Effect.gen(function* () {
+      const t = yield* ownAgentSettle(`queued-pr-wake-off-${how}`, {
+        continueThreadsAfterServerUpdate: false,
+        supportsPassiveSteering: false,
+      });
+      const { threadId } = t;
+      yield* t.send(read(threadId, "head-a", true));
+      yield* t.send(Thread.queue(threadId, "user follow-up"));
+      yield* t.send(
+        Thread.queue(threadId, "agent note", { createdBy: "agent", creationSource: "mcp" }),
+      );
+      yield* t.send(read(threadId, "head-a", false));
+      yield* t.drain;
+
+      if (how === "clean") yield* t.reconcile("shutdown");
+      yield* t.reconcile("startup");
+      const recovered = yield* projectionOf(t.orchestrator, threadId);
+      assert.deepEqual(
+        recovered.runs.map((r) => [r.status, r.queueHeld === true]),
+        [
+          ["cancelled", false],
+          ["queued", true],
+          ["queued", true],
+          ["queued", false],
+        ],
+      );
+
+      yield* t.startPrWakes;
+      yield* t.starts("head-a passed");
+      yield* t.emit(Provider.turnCompleted(threadId));
+      yield* t.drain;
+      // Completing the PR wake must not release the held user or non-PR agent messages.
+      const done = yield* projectionOf(t.orchestrator, threadId);
+      assert.deepEqual(
+        done.runs.map((r) => [r.status, r.queueHeld === true]),
+        [
+          ["cancelled", false],
+          ["queued", true],
+          ["queued", true],
+          ["completed", false],
+        ],
+      );
+      assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "runs a queued PR wake after the restart continuation finishes when continuation is on",
+  () => {
+    const s = Story.make({
+      name: "pr-wake-after-continuation",
+      continueThreadsAfterServerUpdate: true,
+      providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+    });
+    const t = Thread.ref("after-cont");
+    return s(
+      Story.runningTurn(t, "work"),
+      Story.when(watch(t, true), read(t, "head-a", true)),
+      Story.when(read(t, "head-a", false)),
+      Story.runs(t, ["running", "queued"]),
+      Story.reconcile("startup", { abortInFlightCalls: true }),
+      // Continuation runs first, then the queued PR wake runs automatically.
+      Story.turnStarts(t, /Continue where you left off/),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "head-a passed"),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.runs(t, ["cancelled", "completed", "completed"]),
+    );
+  },
+);
+
+it.effect("starts a queued PR wake when a restart continuation is skipped", () =>
+  Effect.gen(function* () {
+    const t = yield* ownAgentSettle("pr-wake-skipped-continuation", {
+      continueThreadsAfterServerUpdate: true,
+      supportsPassiveSteering: false,
+    });
+    const { threadId } = t;
+    yield* t.send(read(threadId, "head-a", true));
+    yield* t.send(read(threadId, "head-a", false));
+    yield* t.drain;
+    const activeRun = (yield* projectionOf(t.orchestrator, threadId)).runs[0]!;
+    yield* t.reconcile("startup");
+    // Simulate a continuation skipped (e.g. restart-limit) by calling recoverDelegatedTask directly.
+    yield* t.orchestrator.recoverDelegatedTask(threadId, { sourceRunId: activeRun.id });
+    yield* t.starts("head-a passed");
+    yield* t.emit(Provider.turnCompleted(threadId));
+    yield* t.drain;
+    assert.deepEqual(
+      (yield* projectionOf(t.orchestrator, threadId)).runs.map((r) => r.status),
+      ["cancelled", "completed"],
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect("delivers a PR wake at most once across two restarts and repeated reconciles", () =>
+  Effect.gen(function* () {
+    const t = yield* ownAgentSettle("pr-wake-two-restarts", {
+      continueThreadsAfterServerUpdate: false,
+      supportsPassiveSteering: false,
+    });
+    const { threadId } = t;
+    yield* t.send(read(threadId, "head-a", true));
+    yield* t.send(read(threadId, "head-a", false));
+    const wakeMessageId = (yield* projectionOf(t.orchestrator, threadId)).runs[1]!.userMessageId;
+
+    // Restart 1 + startup starts the wake (status: starting, provider never called yet).
+    yield* t.reconcile("startup");
+    yield* t.reconcile("startup");
+    yield* t.startPrWakes;
+    yield* t.startPrWakes;
+    assert.deepEqual(
+      (yield* projectionOf(t.orchestrator, threadId)).runs.map((r) => r.status),
+      ["cancelled", "starting"],
+    );
+
+    // Restart 2 before the provider accepts the prompt -> back to queued, same message id.
+    yield* t.reconcile("shutdown");
+    yield* t.reconcile("startup");
+    yield* t.startPrWakes;
+    yield* t.starts("head-a passed");
+    yield* t.emit(Provider.turnCompleted(threadId));
+    yield* t.drain;
+
+    const finalProjection = yield* projectionOf(t.orchestrator, threadId);
+    assert.deepEqual(
+      finalProjection.runs.map((r) => [r.userMessageId, r.status]),
+      [
+        [finalProjection.runs[0]!.userMessageId, "cancelled"],
+        [wakeMessageId, "completed"],
+      ],
+    );
+    assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("cancels a stale queued PR wake at startup with zero provider turns", () =>
+  Effect.gen(function* () {
+    const t = yield* ownAgentSettle("pr-wake-stale-at-startup", {
+      continueThreadsAfterServerUpdate: false,
+      supportsPassiveSteering: false,
+    });
+    const { threadId } = t;
+    yield* t.send(read(threadId, "head-a", true));
+    yield* t.send(read(threadId, "head-a", false));
+    yield* t.reconcile("startup");
+    // A newer head arrived before startup promoted the older queued wake.
+    yield* t.send(read(threadId, "head-b", true));
+    yield* t.startPrWakes;
+    yield* t.drain;
+    assert.deepEqual(
+      (yield* projectionOf(t.orchestrator, threadId)).runs.map((r) => r.status),
+      ["cancelled", "cancelled"],
+    );
+    assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
+  }).pipe(Effect.scoped),
+);
+
+it.effect("trims a stale pull request out of a combined queued PR wake at startup", () =>
+  Effect.gen(function* () {
+    const t = yield* ownAgentSettle("pr-wake-trimmed-at-startup", {
+      continueThreadsAfterServerUpdate: false,
+      supportsPassiveSteering: false,
+    });
+    const { threadId } = t;
+    const pr2 = { host: "github.com", repository: "example/project", number: 2 };
+    const { runs } = yield* projectionOf(t.orchestrator, threadId);
+    yield* t.orchestrator.dispatch({
+      type: "thread.pull-request.watch",
+      commandId: CommandId.make("trim:watch-pr2"),
+      threadId,
+      ...pr2,
+      watching: true,
+      expectedRunId: runs.at(-1)?.id ?? null,
+      checksPending: true,
+      link: { url: "https://github.com/example/project/pull/2", source: "agent" },
+    });
+    const watches = threadPullRequestsOf((yield* projectionOf(t.orchestrator, threadId)).thread);
+    const w1 = watches.find((link) => link.number === 1)?.watch;
+    const w2 = watches.find((link) => link.number === 2)?.watch;
+    assert.isDefined(w1);
+    assert.isDefined(w2);
+    yield* t.orchestrator.dispatch({
+      type: "thread.pull-request-watch.sync",
+      commandId: CommandId.make("trim:combined-wake"),
+      threadId,
+      ...pr,
+      startedAt: w1!.startedAt,
+      watch: { ...w1!, headSha: "head-1", checksPending: false, passed: true },
+      others: [
+        {
+          ...pr2,
+          startedAt: w2!.startedAt,
+          watch: { ...w2!, headSha: "head-2", checksPending: false, passed: true },
+        },
+      ],
+      wake: {
+        messageId: MessageId.make("message:pr-watch:combined"),
+        text: "PR #1 passed\n\nPR #2 passed",
+        notification: {
+          source: { kind: "monitor" },
+          summary: "2 pull requests updated",
+          outcome: "completed",
+        },
+        sections: [
+          { text: "PR #1 passed", summary: "PR #1 passed", outcome: "completed" },
+          { text: "PR #2 passed", summary: "PR #2 passed", outcome: "completed" },
+        ],
+      },
+    });
+    yield* t.reconcile("startup");
+    // Unwatch PR #1 before startup promotes the combined wake; only PR #2 remains current.
+    yield* t.send(watch(threadId, false, false));
+    yield* t.startPrWakes;
+    yield* t.starts("PR #2 passed");
+    yield* t.emit(Provider.turnCompleted(threadId));
+    yield* t.drain;
+    assert.deepEqual(
+      (yield* projectionOf(t.orchestrator, threadId)).runs.map((r) => r.status),
+      ["cancelled", "completed"],
+    );
+  }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "starts a queued PR wake once after a provider error on a non-PR turn and keeps other holds",
+  () => {
+    const s = Story.make({
+      name: "pr-wake-after-provider-error",
+      continueThreadsAfterServerUpdate: false,
+      providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+    });
+    const t = Thread.ref("d3-non-pr");
+    return s(
+      Story.runningTurn(t, "work"),
+      Story.when(watch(t, true), read(t, "head-a", true)),
+      Story.when(Thread.queue(t, "user follow-up")),
+      Story.when(Thread.queue(t, "agent note", { createdBy: "agent", creationSource: "mcp" })),
+      Story.when(read(t, "head-a", false)),
+      Story.emit(Provider.turnFailed(t, { message: "provider exploded" })),
+      Story.turnStarts(t, "head-a passed"),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.runs(t, ["failed", "queued:held", "queued:held", "completed"]),
+    );
+  },
+);
+
+it.effect("starts an unread steered PR wake once after a provider error on a non-PR turn", () => {
+  const s = Story.make({
+    name: "pr-wake-steered-after-provider-error",
+    continueThreadsAfterServerUpdate: false,
+    providers: { codex: { capabilities: { turns: { supportsPassiveSteering: true } } } },
+  });
+  const t = Thread.ref("d3-steered");
+  return s(
+    Story.runningTurn(t, "work"),
+    Story.when(watch(t, true), read(t, "head-a", true)),
+    Story.when(read(t, "head-a", false)),
+    Story.call(Provider.steerTurn, { threadId: t, text: "head-a passed" }),
+    Story.succeed(Provider.steerTurn),
+    Story.emit(Provider.turnFailed(t, { message: "provider exploded" })),
+    Story.turnStarts(t, "head-a passed"),
+    Story.emit(Provider.turnCompleted(t)),
+    Story.runs(t, ["failed", "completed"]),
+  );
+});
+
+it.effect("holds a queued PR wake when the failed turn was itself a PR wake", () => {
+  const s = Story.make({
+    name: "pr-wake-failed-holds-next",
+    continueThreadsAfterServerUpdate: false,
+    providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+  });
+  const t = Thread.ref("d3-pr-failed");
+  return s(
+    Story.runningTurn(t, "work"),
+    Story.when(watch(t, true), read(t, "head-a", true)),
+    Story.emit(Provider.turnCompleted(t)),
+    Story.when(read(t, "head-a", false)),
+    Story.turnStarts(t, "head-a passed"),
+    Story.when(read(t, "head-b", true)),
+    Story.when(read(t, "head-b", false)),
+    Story.emit(Provider.turnFailed(t, { message: "provider exploded" })),
+    Story.advance("10 minutes"),
+    Story.runs(t, ["completed", "failed", "queued:held"]),
+  );
+});
+
+it.effect(
+  "keeps usage_limit, Stop hold, and validation_error behavior unchanged for PR wakes",
+  () => {
+    const s = Story.make({
+      name: "pr-wake-controls",
+      continueThreadsAfterServerUpdate: false,
+      providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+    });
+    const limited = Thread.ref("limited");
+    const stopped = Thread.ref("stopped");
+    const validated = Thread.ref("validated");
+    return s(
+      // usage_limit: PR wake waits without starting.
+      Story.runningTurn(limited, "work"),
+      Story.when(watch(limited, true), read(limited, "head-a", true)),
+      Story.when(read(limited, "head-a", false)),
+      Story.emit(
+        Provider.turnFailed(limited, {
+          message: "limit",
+          class: "usage_limit",
+          resetInMs: 3_600_000,
+        }),
+      ),
+      Story.advance("2 hours"),
+      Story.runs(limited, ["failed", "queued"]),
+      // Stop: holds queued PR wake and ends the watch; stays held across restart.
+      Story.runningTurn(stopped, "work"),
+      Story.when(watch(stopped, true), read(stopped, "head-b", true)),
+      Story.when(read(stopped, "head-b", false)),
+      Story.when(Thread.stop(stopped)),
+      Story.call(Provider.interruptTurn, { threadId: stopped }),
+      Story.succeed(Provider.interruptTurn),
+      Story.emit(Provider.turnInterrupted(stopped)),
+      Story.runs(stopped, ["interrupted", "queued:held"]),
+      Story.reconcile("startup"),
+      Story.runs(stopped, ["interrupted", "queued:held"]),
+      // validation_error: does not hold the queue (PR wake and user message both proceed as before).
+      Story.runningTurn(validated, "work"),
+      Story.when(watch(validated, true), read(validated, "head-c", true)),
+      Story.when(Thread.queue(validated, "user after validation")),
+      Story.when(read(validated, "head-c", false)),
+      Story.emit(
+        Provider.turnFailed(validated, {
+          message: "bad input",
+          class: "validation_error",
+        }),
+      ),
+      Story.turnStarts(validated, "head-c passed"),
+      Story.emit(Provider.turnCompleted(validated)),
+      Story.turnStarts(validated, "user after validation"),
+      Story.emit(Provider.turnCompleted(validated)),
+      Story.runs(validated, ["failed", "completed", "completed"]),
+    );
+  },
+);
+
+it.effect(
+  "holds a queued PR wake when its provider instance is disabled or its worktree is missing",
+  () =>
+    Effect.gen(function* () {
+      // Disabled instance: holds queued PR wake after failure and at startup.
+      const disabled = yield* ownAgentSettle("pr-wake-disabled-instance", {
+        continueThreadsAfterServerUpdate: false,
+        supportsPassiveSteering: false,
+        providerInstances: {
+          [ProviderInstanceId.make("codex")]: {
+            driver: ProviderDriverKind.make("codex"),
+            enabled: false,
+          },
+        },
+      });
+      yield* disabled.send(read(disabled.threadId, "head-a", true));
+      yield* disabled.send(read(disabled.threadId, "head-a", false));
+      yield* disabled.emit(
+        Provider.turnFailed(disabled.threadId, { message: "provider exploded" }),
+      );
+      yield* disabled.drain;
+      assert.deepEqual(
+        (yield* projectionOf(disabled.orchestrator, disabled.threadId)).runs.map((r) => [
+          r.status,
+          r.queueHeld === true,
+        ]),
+        [
+          ["failed", false],
+          ["queued", true],
+        ],
+      );
+      assert.isEmpty(disabled.calls.pending().filter(({ op }) => op === "startTurn"));
+
+      // Missing worktree: holds queued PR wake across restart and does not start at startup.
+      const missing = yield* ownAgentSettle("pr-wake-missing-worktree", {
+        continueThreadsAfterServerUpdate: false,
+        supportsPassiveSteering: false,
+      });
+      yield* missing.send(read(missing.threadId, "head-a", true));
+      yield* missing.send(read(missing.threadId, "head-a", false));
+      const runsBefore = (yield* projectionOf(missing.orchestrator, missing.threadId)).runs;
+      const firstRun = runsBefore[0]!;
+      yield* missing.eventSink.write({
+        events: [
+          {
+            id: EventId.make("missing-wt:prep"),
+            type: "run.updated",
+            threadId: missing.threadId,
+            runId: firstRun.id,
+            providerInstanceId: firstRun.providerInstanceId,
+            occurredAt: yield* DateTime.now,
+            payload: {
+              ...firstRun,
+              status: "preparing",
+              startedAt: null,
+              workspacePreparation: { type: "worktree", baseRef: "main" },
+            },
+          },
+        ],
+      });
+      yield* missing.reconcile("startup");
+      yield* missing.startPrWakes;
+      yield* missing.drain;
+      assert.deepEqual(
+        (yield* projectionOf(missing.orchestrator, missing.threadId)).runs.map((r) => [
+          r.status,
+          r.queueHeld === true,
+        ]),
+        [
+          ["interrupted", false],
+          ["queued", true],
+        ],
+      );
+      assert.isEmpty(missing.calls.pending().filter(({ op }) => op === "startTurn"));
+    }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "manual archive and restore supersedes a deferred self-archive waiting on an unread PR notice",
+  () =>
+    Effect.gen(function* () {
+      const t = yield* ownAgentSettle("deferred-archive-manual-restore");
+      const { threadId } = t;
+      const notice = yield* captureEnded(endedNotice(threadId), t);
+      const res = yield* t.archive;
+      assert.deepEqual(res, { archivesWhenTurnEnds: true });
+      yield* t.send(notice);
+      yield* t.steers("Pull request merged");
+      yield* t.emit(Provider.turnCompleted(threadId));
+      yield* t.send(Thread.archive(threadId));
+      yield* t.drain;
+      yield* t.calls.check(Provider.unloadThread, { threadId });
+      yield* t.calls.answer(Provider.unloadThread, () => Exit.succeed(undefined));
+      yield* t.drain;
+      yield* t.send(Thread.unarchive(threadId));
+      yield* t.starts("Pull request merged");
+      yield* t.emit(Provider.turnCompleted(threadId));
+      yield* t.drain;
+      const projection = yield* projectionOf(t.orchestrator, threadId);
+      assert.isNull(projection.thread.archivedAt);
+      assert.deepEqual(
+        projection.runs.map((r) => r.status),
+        ["completed", "completed"],
+      );
+      assert.isEmpty(t.calls.pending().filter(({ op }) => op === "unloadThread"));
+    }).pipe(Effect.scoped),
 );

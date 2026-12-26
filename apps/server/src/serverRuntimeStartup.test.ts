@@ -688,6 +688,319 @@ it.effect("starts only a card's unsent answer at startup with restart continuati
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "starts recovered pull request wakes at startup while honoring holds and continuations",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-startup-pr-wake-" });
+      const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+      const adapter = {
+        instanceId: modelSelection.instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+        openSession: () => Effect.die("the effect worker stays parked"),
+      } as ProviderAdapter.ProviderAdapter["Service"];
+      const pr = { host: "github.com", repository: "example/project", number: 1 };
+
+      const seedPrThread = (
+        orchestrator: Orchestrator.OrchestratorV2["Service"],
+        name: string,
+        options: {
+          readonly active?: boolean;
+          readonly queuedPerson?: boolean;
+          readonly queuedAgent?: boolean;
+          readonly headSha?: string;
+          readonly ended?: boolean;
+        } = {},
+      ) =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make(name);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:create`),
+            threadId,
+            projectId: ProjectId.make(`${threadId}:project`),
+            title: name,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+          if (options.active === true) {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`${threadId}:active`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:active`),
+              text: "active",
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: "start_immediately" },
+            });
+          }
+          const latestRunId =
+            (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)?.id ?? null;
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`${threadId}:watch`),
+            threadId,
+            ...pr,
+            watching: true,
+            expectedRunId: latestRunId,
+            checksPending: true,
+            link: { url: "https://github.com/example/project/pull/1", source: "agent" },
+          });
+          const activeWatch = (yield* orchestrator.getThreadProjection(threadId)).thread
+            .pullRequests?.[0]?.watch;
+          assert.isDefined(activeWatch);
+          const headSha = options.headSha ?? "head-a";
+          if (options.queuedPerson === true) {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`${threadId}:person`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:person`),
+              text: "person",
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: "queue_after_active" },
+            });
+          }
+          if (options.queuedAgent === true) {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId: CommandId.make(`${threadId}:agent`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:agent`),
+              text: "agent",
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: "queue_after_active" },
+            });
+          }
+          const wakeId = MessageId.make(`message:pr-watch:${name}:${headSha}`);
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make(`${threadId}:wake`),
+            threadId,
+            ...pr,
+            startedAt: activeWatch!.startedAt,
+            watch:
+              options.ended === true
+                ? null
+                : { ...activeWatch!, headSha, checksPending: false, passed: true },
+            ...(options.ended === true ? { endedWatch: { ...activeWatch!, headSha } } : {}),
+            wake: {
+              messageId: wakeId,
+              text: `${headSha} passed`,
+              notification: {
+                source: { kind: "monitor" },
+                summary: "Checks passed",
+                outcome: "completed",
+              },
+            },
+          });
+          return { threadId, wakeId };
+        });
+
+      // Continuation off: unsent starting & queued wakes start; held/settled/archived/unwatched do not.
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const runsOf = (threadId: ThreadId) =>
+          Effect.map(orchestrator.getThreadProjection(threadId), (p) =>
+            p.runs.map((r) => [r.userMessageId, r.status, r.queueHeld === true]),
+          );
+
+        const unsent = yield* seedPrThread(orchestrator, "pr-unsent");
+        const queued = yield* seedPrThread(orchestrator, "pr-queued", {
+          active: true,
+          queuedPerson: true,
+          queuedAgent: true,
+        });
+        const alreadyHeld = yield* seedPrThread(orchestrator, "pr-held", { active: true });
+        const heldWakeRun = (yield* orchestrator.getThreadProjection(
+          alreadyHeld.threadId,
+        )).runs.find((run) => run.userMessageId === alreadyHeld.wakeId)!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("pr-held:hold"),
+              type: "run.updated",
+              threadId: alreadyHeld.threadId,
+              runId: heldWakeRun.id,
+              occurredAt: yield* DateTime.now,
+              payload: { ...heldWakeRun, queueHeld: true },
+            },
+          ],
+        });
+        const settled = yield* seedPrThread(orchestrator, "pr-settled", {
+          active: true,
+          ended: true,
+        });
+        const settledProjection = yield* orchestrator.getThreadProjection(settled.threadId);
+        const settledActive = settledProjection.runs[0]!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("pr-settled:done"),
+              type: "run.updated",
+              threadId: settled.threadId,
+              runId: settledActive.id,
+              occurredAt: yield* DateTime.now,
+              payload: { ...settledActive, status: "completed", completedAt: yield* DateTime.now },
+            },
+            {
+              id: EventId.make("pr-settled:settle"),
+              type: "thread.settled",
+              threadId: settled.threadId,
+              occurredAt: yield* DateTime.now,
+              payload: {
+                ...settledProjection.thread,
+                settledOverride: "settled",
+                settledAt: yield* DateTime.now,
+              },
+            },
+          ],
+        });
+        const archived = yield* seedPrThread(orchestrator, "pr-archived", {
+          active: true,
+          ended: true,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("pr-archived:archive"),
+          threadId: archived.threadId,
+        });
+        const unwatched = yield* seedPrThread(orchestrator, "pr-unwatched", { active: true });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("pr-unwatched:unwatch"),
+          threadId: unwatched.threadId,
+          ...pr,
+          watching: false,
+        });
+
+        yield* TestClock.adjust("1 second");
+        yield* Effect.gen(function* () {
+          const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+          yield* startup.markHttpListening;
+          yield* startup.awaitCommandReady;
+
+          assert.sameDeepMembers(yield* runsOf(unsent.threadId), [
+            [unsent.wakeId, "starting", false],
+          ]);
+          assert.sameDeepMembers(yield* runsOf(queued.threadId), [
+            [`${queued.threadId}:active`, "queued", true],
+            [`${queued.threadId}:person`, "queued", true],
+            [`${queued.threadId}:agent`, "queued", true],
+            [queued.wakeId, "starting", false],
+          ]);
+          assert.sameDeepMembers(yield* runsOf(alreadyHeld.threadId), [
+            [`${alreadyHeld.threadId}:active`, "queued", true],
+            [alreadyHeld.wakeId, "queued", true],
+          ]);
+          assert.sameDeepMembers(yield* runsOf(settled.threadId), [
+            [`${settled.threadId}:active`, "completed", false],
+            [settled.wakeId, "queued", true],
+          ]);
+          assert.sameDeepMembers(yield* runsOf(archived.threadId), [
+            [`${archived.threadId}:active`, "queued", true],
+            [archived.wakeId, "cancelled", false],
+          ]);
+          assert.sameDeepMembers(yield* runsOf(unwatched.threadId), [
+            [`${unwatched.threadId}:active`, "queued", true],
+            [unwatched.wakeId, "cancelled", false],
+          ]);
+
+          for (const { threadId } of [unsent, queued]) {
+            const started = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.status === "starting",
+            );
+            const effects = yield* outbox.listByCommandId(
+              CommandId.make(`command:system:start-queued:${started?.id}`),
+            );
+            assert.deepEqual(
+              effects.map((effect) => [effect.request.type, effect.status]),
+              [["provider-turn.start", "pending"]],
+            );
+          }
+          assert.deepEqual(
+            yield* outbox.listByCommandId(
+              CommandId.make(
+                `command:system:start-queued:${(yield* orchestrator.getThreadProjection(unwatched.threadId)).runs.find((r) => r.userMessageId === unwatched.wakeId)?.id}`,
+              ),
+            ),
+            [],
+          );
+        }).pipe(Effect.provide(ServerRuntimeStartup.layerWithOptions()));
+      }).pipe(
+        Effect.provide(
+          layerStartupDependencies({
+            cwd,
+            adapters: [adapter],
+            settings: { continueThreadsAfterServerUpdate: false },
+          }),
+        ),
+        Effect.provideService(ServerActivation, Effect.never),
+      );
+
+      // Continuation on: a pending restart continuation runs before a queued PR wake starts.
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const withContinuation = yield* seedPrThread(orchestrator, "pr-wait-cont", {
+          active: true,
+        });
+        const activeRun = (yield* orchestrator.getThreadProjection(
+          withContinuation.threadId,
+        )).runs.find((r) => r.userMessageId === `${withContinuation.threadId}:active`)!;
+        yield* outbox.enqueue([
+          {
+            id: `effect:restart-continuation:${activeRun.id}`,
+            commandId: CommandId.make("command:restart-prepare:test"),
+            threadId: withContinuation.threadId,
+            request: {
+              type: "provider-runtime.continue",
+              sourceRunId: activeRun.id,
+              processLossCount: 0,
+            },
+          },
+        ]);
+        yield* TestClock.adjust("1 second");
+        yield* Effect.gen(function* () {
+          const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+          yield* startup.markHttpListening;
+          yield* startup.awaitCommandReady;
+          const runs = (yield* orchestrator.getThreadProjection(withContinuation.threadId)).runs;
+          const wakeRun = runs.find((r) => r.userMessageId === withContinuation.wakeId);
+          assert.deepEqual([wakeRun?.status, wakeRun?.queueHeld === true], ["queued", false]);
+        }).pipe(Effect.provide(ServerRuntimeStartup.layerWithOptions()));
+      }).pipe(
+        Effect.provide(
+          layerStartupDependencies({
+            cwd,
+            adapters: [adapter],
+            settings: { continueThreadsAfterServerUpdate: true },
+          }),
+        ),
+        Effect.provideService(ServerActivation, Effect.never),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("parks automatic pull until activation without delaying command readiness", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

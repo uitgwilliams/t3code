@@ -36,6 +36,7 @@ import {
   restartStopRequested,
 } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification, isUnreadSteer } from "./NotificationMailbox.ts";
+import { isPullRequestWatchWake } from "./Orchestrator.ts";
 import { hasTrialOption } from "./ProviderTurnStartService.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import {
@@ -452,6 +453,9 @@ export const make = Effect.gen(function* () {
       const bufferedMessageIds = new Set(
         queuedMessages.filter(isBufferedProviderNotification).map((message) => message.id),
       );
+      const prWakeMessageIds = new Set(
+        queuedMessages.filter(isPullRequestWatchWake).map((message) => message.id),
+      );
       // The CLI and agents launch threads for the user too. A delegated task or a workflow step
       // reports its cancelled run to whoever waits for it instead.
       const launchedForUser =
@@ -493,7 +497,9 @@ export const make = Effect.gen(function* () {
       const endedTrials = new Map(
         stored.runs.flatMap((run) =>
           hasTrialOption(run.modelSelection) &&
-          (retryableMessageIds.has(run.userMessageId) || systemMessageIds.has(run.userMessageId)) &&
+          (retryableMessageIds.has(run.userMessageId) ||
+            systemMessageIds.has(run.userMessageId) ||
+            prWakeMessageIds.has(run.userMessageId)) &&
           possiblySentRunIds.has(run.id)
             ? [[run.id, run] as const]
             : [],
@@ -617,9 +623,14 @@ export const make = Effect.gen(function* () {
       }
       const retryableRuns = unstartedRuns.filter(
         (run) =>
-          retryableMessageIds.has(run.userMessageId) &&
+          (retryableMessageIds.has(run.userMessageId) ||
+            // Only a wake never handed to the provider returns to the queue; unknown delivery stays cancelled.
+            (prWakeMessageIds.has(run.userMessageId) && !possiblySentRunIds.has(run.id))) &&
           !endedTrials.has(run.id) &&
           !resentRuns.includes(run),
+      );
+      const retryablePrWakeRunIds = new Set(
+        retryableRuns.filter((run) => prWakeMessageIds.has(run.userMessageId)).map((run) => run.id),
       );
       const keptRuns = [...retryableRuns, ...resentRuns];
       for (const run of keptRuns) {
@@ -676,7 +687,7 @@ export const make = Effect.gen(function* () {
           ? []
           : (yield* projections
               .getThreadRecords(projection.thread.id, ["turnItems"], {
-                turnItemTypes: ["user_message"],
+                turnItemTypes: ["user_message", "notification"],
                 turnItemRunIds: retryableRuns.map((run) => run.id),
               })
               .pipe(
@@ -690,22 +701,45 @@ export const make = Effect.gen(function* () {
                 ),
               )).turnItems;
       for (const item of retryableItems) {
-        if (item.type !== "user_message" || !retryableMessageIds.has(item.messageId)) continue;
-        events.push({
-          id: yield* allocateEventId(),
-          type: "turn-item.updated",
-          threadId: projection.thread.id,
-          ...(item.runId === null ? {} : { runId: item.runId }),
-          occurredAt: now,
-          payload: {
-            ...item,
-            inputIntent: "queued_turn",
-            status: "pending",
-            startedAt: null,
-            completedAt: null,
-            updatedAt: now,
-          },
-        });
+        if (item.type === "user_message" && retryableMessageIds.has(item.messageId)) {
+          events.push({
+            id: yield* allocateEventId(),
+            type: "turn-item.updated",
+            threadId: projection.thread.id,
+            ...(item.runId === null ? {} : { runId: item.runId }),
+            occurredAt: now,
+            payload: {
+              ...item,
+              inputIntent: "queued_turn",
+              status: "pending",
+              startedAt: null,
+              completedAt: null,
+              updatedAt: now,
+            },
+          });
+          continue;
+        }
+        if (
+          item.type === "notification" &&
+          item.runId !== null &&
+          retryablePrWakeRunIds.has(item.runId) &&
+          item.status !== "cancelled"
+        ) {
+          events.push({
+            id: yield* allocateEventId(),
+            type: "turn-item.updated",
+            threadId: projection.thread.id,
+            runId: item.runId,
+            ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+            occurredAt: now,
+            payload: {
+              ...item,
+              status: "cancelled",
+              completedAt: now,
+              updatedAt: now,
+            },
+          });
+        }
       }
       runs = runs
         .filter((run) => !keptRuns.some((kept) => kept.id === run.id))
@@ -714,16 +748,22 @@ export const make = Effect.gen(function* () {
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
-      // A person's answer to a card stays due to start, unless the provider may have taken it
-      // already, a Stop was still ending a run, or the thread's worktree was never created.
-      const unsentAnswers = heldRuns.filter(
+      // A person's card answer or an active thread's PR wake stays due to start, unless the
+      // provider may have taken it already, a Stop was ending a run, or the worktree is missing.
+      const threadAllowsRecoveredPrWakes =
+        projection.thread.archivedAt === null &&
+        projection.thread.deletedAt === null &&
+        projection.thread.settledOverride !== "settled" &&
+        projection.thread.settledAt === null;
+      const unsentDueRuns = heldRuns.filter(
         (run) =>
-          run.answersRuntimeRequestId !== undefined &&
           run.queueHeld !== true &&
-          !possiblySentRunIds.has(run.id),
+          !possiblySentRunIds.has(run.id) &&
+          (run.answersRuntimeRequestId !== undefined ||
+            (threadAllowsRecoveredPrWakes && prWakeMessageIds.has(run.userMessageId))),
       );
-      const answersDue =
-        unsentAnswers.length > 0 &&
+      const dueAllowed =
+        unsentDueRuns.length > 0 &&
         (yield* Effect.gen(function* () {
           for (const run of nonterminalRuns(projection)) {
             if (yield* restartStopRequested(projections.getThreadRecords, projection.thread, run))
@@ -733,7 +773,7 @@ export const make = Effect.gen(function* () {
           const all = yield* projections.getThreadRecords(projection.thread.id, ["runs"]);
           return !orchestrationV2WorktreePending(
             null,
-            all.runs.filter((run) => !unsentAnswers.some((answer) => answer.id === run.id)),
+            all.runs.filter((run) => !unsentDueRuns.some((due) => due.id === run.id)),
           );
         }).pipe(
           Effect.mapError(
@@ -745,13 +785,19 @@ export const make = Effect.gen(function* () {
               }),
           ),
         ));
-      const answerRunIds = new Set(answersDue ? unsentAnswers.map((run) => run.id) : []);
+      const dueRunIds = new Set(dueAllowed ? unsentDueRuns.map((run) => run.id) : []);
       for (const [index, run] of heldRuns.entries()) {
         if (bufferedMessageIds.has(run.userMessageId)) {
           runs.push(run);
           continue;
         }
-        if (run.queueHeld === true && retryableRuns.length === 0) continue;
+        const keepUnheld = dueRunIds.has(run.id);
+        if (
+          run.status === "queued" &&
+          retryableRuns.length === 0 &&
+          (run.queueHeld === true) === !keepUnheld
+        )
+          continue;
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -762,7 +808,7 @@ export const make = Effect.gen(function* () {
           payload: {
             ...run,
             status: "queued",
-            queueHeld: !answerRunIds.has(run.id),
+            queueHeld: !keepUnheld,
             ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
           },
         });

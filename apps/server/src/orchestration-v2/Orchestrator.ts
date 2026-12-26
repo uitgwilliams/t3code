@@ -577,6 +577,8 @@ export interface OrchestratorV2Shape {
   readonly resumeQueuedRuns: Effect.Effect<number, OrchestratorV2Error>;
   /** Startup calls this after recovery, which leaves only a person's unsent card answers due. */
   readonly startRecoveredCardAnswers: Effect.Effect<void>;
+  /** Startup calls this after recovery to start unheld PR watch wakes not waiting on a continuation. */
+  readonly startRecoveredPullRequestWakes: Effect.Effect<void>;
   readonly recoverDelegatedTasks: Effect.Effect<void>;
   readonly recoverDelegatedTask: (
     threadId: ThreadId,
@@ -3507,6 +3509,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly userStarted?: boolean;
         /** Start the next run only if it answers a card that a restart left open. */
         readonly cardAnswersOnly?: boolean;
+        /** Start the next run only if it is an unheld PR watch wake on an active thread. */
+        readonly pullRequestWakesOnly?: boolean;
+        /** Continuation source already settled (e.g. skipped), so it no longer blocks queued wakes. */
+        readonly settledContinuationOf?: RunId;
+        /** Second pass after holding non-exempt runs for a provider failure. */
+        readonly afterFailureHold?: boolean;
       },
     ) {
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
@@ -3520,11 +3528,30 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
+        (options?.pullRequestWakesOnly === true &&
+          (projection.thread.settledOverride === "settled" ||
+            projection.thread.settledAt !== null)) ||
         // A thread waiting to move, moving or moved starts nothing more here.
         (projection.thread.handoff !== undefined && projection.thread.handoff.state !== "failed") ||
         projection.runs.some(isActiveRun)
       ) {
         return;
+      }
+      if (options?.userStarted !== true) {
+        const hasPendingContinuation =
+          options?.settledContinuationOf === undefined
+            ? yield* effectOutbox
+                .hasPendingRestartContinuation(threadId)
+                .pipe(Effect.orElseSucceed(() => false))
+            : Option.isSome(
+                yield* Effect.findFirst(
+                  projection.runs.filter((run) => run.id !== options.settledContinuationOf),
+                  (run) => awaitsRestartContinuation(run).pipe(Effect.orElseSucceed(() => false)),
+                ),
+              );
+        if (hasPendingContinuation) {
+          return;
+        }
       }
 
       if (yield* cancelStaleQuestionWakes(projection)) {
@@ -3559,6 +3586,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         storedQueuedRun?.answersRuntimeRequestId === undefined
       )
         return;
+      if (options?.pullRequestWakesOnly === true) {
+        if (storedQueuedRun === undefined) return;
+        const wakeMessageId = storedQueuedRun.userMessageId;
+        const candidate = projection.messages.find((message) => message.id === wakeMessageId);
+        if (candidate === undefined || !isPullRequestWatchWake(candidate)) return;
+      }
       // A wake that outlived some of its pull requests tells only the current ones.
       const currentWake =
         storedQueuedRun === undefined
@@ -3611,10 +3644,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const failedRun = latestExecutedRun(projection.runs);
       // The process can exit after a run ends and before its run-end handler holds the queue.
       const latestRunEnded =
-        options?.latestRunEnded === true ||
-        (options?.cardAnswersOnly === true &&
-          failedRun?.completedAt != null &&
-          DateTime.isGreaterThanOrEqualTo(failedRun.completedAt, queuedRun.requestedAt));
+        options?.afterFailureHold === true
+          ? false
+          : options?.latestRunEnded === true ||
+            ((options?.cardAnswersOnly === true || options?.pullRequestWakesOnly === true) &&
+              failedRun?.completedAt != null &&
+              DateTime.isGreaterThanOrEqualTo(failedRun.completedAt, queuedRun.requestedAt));
       const endedRunId = latestRunEnded ? failedRun?.id : options?.endedRunId;
       const failedRunId =
         latestRunEnded && failedRun?.status === "failed" ? failedRun.id : options?.failedRunId;
@@ -3645,6 +3680,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           (failureClass === "provider_error" || failureClass === "transport_error")
             ? scheduledRunTaskId(failedRun, projection.turnItems)
             : undefined;
+        // Let a queued PR wake start once after a non-PR provider error; hold if the wake itself failed.
+        const failedMessage =
+          failedRun === null
+            ? undefined
+            : projection.messages.find((candidate) => candidate.id === failedRun.userMessageId);
+        const failedRunAllowsPrWake =
+          failedRun !== null &&
+          (failureClass === "provider_error" || failureClass === "transport_error") &&
+          (failedMessage !== undefined
+            ? !isPullRequestWatchWake(failedMessage)
+            : !failedRun.userMessageId.startsWith("message:pr-watch:"));
         const unheld =
           worktreeMissing || instanceDisabled
             ? []
@@ -3656,6 +3702,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   run.queueHeld !== true &&
                   message !== undefined &&
                   (isBufferedProviderNotification(message) ||
+                    (failedRunAllowsPrWake && isPullRequestWatchWake(message)) ||
                     (run.freshContext === true &&
                       failedTaskId !== undefined &&
                       message.scheduledTaskId === failedTaskId))
@@ -4536,7 +4583,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     startNextQueuedRunOnce(...args).pipe(
       Effect.flatMap((runLeftUnheld) =>
         runLeftUnheld === true && args[1]?.cardAnswersOnly !== true
-          ? startNextQueuedRunOnce(args[0])
+          ? startNextQueuedRunOnce(args[0], {
+              afterFailureHold: true,
+              ...(args[1]?.pullRequestWakesOnly === true ? { pullRequestWakesOnly: true } : {}),
+              ...(args[1]?.settledContinuationOf === undefined
+                ? {}
+                : { settledContinuationOf: args[1].settledContinuationOf }),
+            })
           : Effect.void,
       ),
     );
@@ -4662,6 +4715,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       worktreeSetupPending(projection)
     )
       return;
+    const completedMessage = yield* projectionStore.getRunMessage(threadId, completedRunId);
+    // A PR wake that bypassed held messages does not release what was held before it.
+    if (completedMessage != null && isPullRequestWatchWake(completedMessage)) return;
     const { messages } = projection;
     const unattended = new Set(
       messages
@@ -5078,6 +5134,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       Effect.logWarning("Failed to read card answers after recovery", { cause }),
     ),
     Effect.withSpan("Orchestrator.startRecoveredCardAnswers"),
+  );
+
+  const startRecoveredPullRequestWakes = Effect.gen(function* () {
+    for (const threadId of yield* projectionStore.getRecoveryThreadIds("pr-wakes")) {
+      yield* threadDispatch
+        .withLock(threadId, startNextQueuedRun(threadId, { pullRequestWakesOnly: true }))
+        .pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Failed to start a pull request wake after recovery", {
+              threadId,
+              cause,
+            }),
+          ),
+        );
+    }
+  }).pipe(
+    Effect.catch((cause) =>
+      Effect.logWarning("Failed to read pull request wakes after recovery", { cause }),
+    ),
+    Effect.withSpan("Orchestrator.startRecoveredPullRequestWakes"),
   );
 
   const dispatchDelegatedTaskCompletionDeliveryResolution = Effect.fn(
@@ -23579,7 +23655,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           yield* endRestartLoad(threadId, sourceRunId);
           yield* threadDispatch.withLock(
             threadId,
-            requeueUnreadSteers(threadId, undefined, sourceRunId),
+            requeueUnreadSteers(threadId, undefined, sourceRunId).pipe(
+              Effect.andThen(
+                startNextQueuedRun(threadId, {
+                  latestRunEnded: true,
+                  pullRequestWakesOnly: true,
+                  settledContinuationOf: sourceRunId,
+                }),
+              ),
+            ),
           );
         }
       }
@@ -23785,6 +23869,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   return OrchestratorV2.of({
     resumeQueuedRuns,
     startRecoveredCardAnswers,
+    startRecoveredPullRequestWakes,
     recoverDelegatedTasks,
     recoverDelegatedTask,
     cancelDelegatedTask,
@@ -23943,6 +24028,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             return "applied" as const;
           }
           if (thread.archivedAt !== null) return "superseded" as const;
+          if (
+            Option.isSome(
+              yield* eventSink
+                .stream({
+                  threadId: input.threadId,
+                  afterSequence: input.requestedSequence,
+                  throughSequence: latestSequence,
+                  eventType: "thread.archived",
+                })
+                .pipe(
+                  Stream.runHead,
+                  Effect.mapError((cause) => new OrchestratorDomainEventStreamError({ cause })),
+                ),
+            )
+          ) {
+            return "superseded" as const;
+          }
           if (yield* selfArchiveIsHeld(input.threadId, input.expectedLatestRunId)) {
             return yield* new OrchestratorDispatchError({
               commandId: input.commandId,
