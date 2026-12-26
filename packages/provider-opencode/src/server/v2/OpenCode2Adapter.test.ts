@@ -117,6 +117,7 @@ const openAdapter = Effect.fn("openAdapter")(function* (options: {
     url: BASE_URL,
     version: "2.0.28",
     external: false,
+    environment: {},
     processExit: Effect.never,
   };
   const server = OpenCode2Server.OpenCode2Server.of({
