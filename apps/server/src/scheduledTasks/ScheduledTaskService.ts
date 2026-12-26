@@ -3639,14 +3639,20 @@ export const layer = Layer.effect(
                   ? manualRunToken !== null
                     ? resumeManualOnPoll(task.id, startedAtIso, manualRunToken)
                     : Effect.void
-                  : releaseStuckRun(
-                      task,
-                      startedAtIso,
-                      trigger,
-                      errorMessage(cause),
-                      webhook?.deliveryId,
-                      preserveManualHoldNextRunAt,
-                    ),
+                  : // Shutdown cut the run off. Its row stays running, so startup recovers it
+                    // as after a crash. An interrupt from anywhere else releases it below.
+                    trigger === "scheduled" &&
+                      Cause.hasInterruptsOnly(cause) &&
+                      serviceScope.state._tag === "Closed"
+                    ? Effect.void
+                    : releaseStuckRun(
+                        task,
+                        startedAtIso,
+                        trigger,
+                        errorMessage(cause),
+                        webhook?.deliveryId,
+                        preserveManualHoldNextRunAt,
+                      ),
         ),
       );
 
@@ -4034,6 +4040,14 @@ export const layer = Layer.effect(
                 slot = isMissedFixedTimeRun(task.schedule, dueAt, now)
                   ? currentFixedTimeSlot(task.schedule, now)
                   : dueAt;
+              }
+              if (slot !== null && DateTime.toEpochMillis(slot) !== DateTime.toEpochMillis(dueAt)) {
+                yield* Effect.logInfo("Skipping schedule task run", {
+                  taskId: task.id,
+                  reason: "missed",
+                  missedRunAt: task.nextRunAt,
+                  rescheduledTo: iso(slot),
+                });
               }
               return yield* slot === null
                 ? rescheduleMissedRun(
