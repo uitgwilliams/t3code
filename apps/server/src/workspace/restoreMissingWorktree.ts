@@ -23,6 +23,7 @@ import { scratchFolderRoot } from "../project/ManagedProjectFolders.ts";
 import { parseGitfileTarget } from "../project/worktreeContainer.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
+import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 import { isWithinRoot } from "./KnownWorkspaces.ts";
 import { withWorkspaceLease } from "./workspaceLease.ts";
 import * as TaskFolders from "./TaskFolders.ts";
@@ -142,6 +143,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
   const gitWorkflow = yield* GitWorkflowService.GitWorkflowService;
   const projects = yield* ProjectService.ProjectService;
   const isManagedWorktreePath = yield* makeIsManagedWorktreePath;
+  const rootGuard = yield* makeWorktreeRootGuard;
   const serverConfig = yield* ServerConfig.ServerConfig;
 
   // Storage cleanup prunes idle No project folders, which have no branch to restore from.
@@ -170,17 +172,16 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
   // `git worktree add` refuses a non-empty target but accepts an empty one. Keep the folder
   // itself: Windows cannot remove a folder that is still a terminal's or provider's cwd.
   const clearLeftovers = (worktreePath: string) =>
-    fileSystem
-      .readDirectory(worktreePath)
-      .pipe(
-        Effect.flatMap((entries) =>
-          Effect.forEach(
-            entries,
-            (entry) => fileSystem.remove(path.join(worktreePath, entry), { recursive: true }),
-            { discard: true },
-          ),
+    rootGuard.claim(worktreePath).pipe(
+      Effect.andThen(fileSystem.readDirectory(worktreePath)),
+      Effect.flatMap((entries) =>
+        Effect.forEach(
+          entries,
+          (entry) => fileSystem.remove(path.join(worktreePath, entry), { recursive: true }),
+          { discard: true },
         ),
-      );
+      ),
+    );
   const taskFolders = yield* TaskFolders.TaskFolders;
   const pendingSubmodulesMark = Effect.fn("restoreMissingWorktree.pendingSubmodulesMark")(
     function* (worktreePath: string) {
@@ -249,6 +250,7 @@ export const makeRestoreMissingWorktree = Effect.fn("makeRestoreMissingWorktree"
     createWorktreeOptions: GitVcsDriver.CreateWorktreeOptions,
   ) {
     const { cwd, worktreePath, branch } = input;
+    yield* rootGuard.claim(worktreePath);
     yield* gitWorkflow.pruneWorktrees({ cwd });
     const localBranchNames = yield* gitWorkflow.listLocalBranchNames(cwd);
     if (localBranchNames.includes(branch)) {

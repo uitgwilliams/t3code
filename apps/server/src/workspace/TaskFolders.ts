@@ -969,22 +969,17 @@ const make = Effect.gen(function* () {
       return true;
     });
 
-  // Before any folder is made: a custom worktree location may be on a drive that is not there.
-  const claimRoot = Effect.fnUntraced(function* (
-    operation: "create" | "add-repository",
+  // Before any change: a custom worktree location may be on a drive that is not there.
+  const checkRoot = Effect.fnUntraced(function* (
+    operation: "create" | "add-repository" | "remove",
     target: string,
+    setting?: string,
   ) {
-    const current = yield* settings.getSettings.pipe(
-      Effect.map((value) => value.worktreesDirectory),
-      Effect.orElseSucceed(() => ""),
+    yield* (
+      operation === "remove" ? rootGuard.checkRemoval(target) : rootGuard.claim(target, setting)
+    ).pipe(
+      Effect.mapError((cause) => new TaskFolderError({ operation, detail: cause.message, cause })),
     );
-    yield* rootGuard
-      .claim(target, current)
-      .pipe(
-        Effect.mapError(
-          (cause) => new TaskFolderError({ operation, detail: cause.message, cause }),
-        ),
-      );
   });
 
   const allocateRoot = Effect.fn("TaskFolders.allocateRoot")(function* (
@@ -1022,7 +1017,7 @@ const make = Effect.gen(function* () {
       path.basename(taskPlan.anchor) || "workspace",
       `${prefix}-${Hex.encode(hash).slice(0, 16)}`,
     );
-    yield* claimRoot("create", base);
+    yield* checkRoot("create", base, worktreesDirectory);
     const allocateFailed = fail("create", "Could not create the worktree folder");
     yield* fileSystem
       .makeDirectory(path.dirname(base), { recursive: true })
@@ -1075,6 +1070,9 @@ const make = Effect.gen(function* () {
     /** False when the folder's layout command never started: nothing to tear down. */
     laidOut = !neverLaidOut.has(taskFolder.root),
   ) {
+    // Again before each change below: on a missing drive every checkout looks removed already.
+    const checkStillThere = checkRoot("remove", taskFolder.root);
+    yield* checkStillThere;
     const removed: string[] = [];
     const kept: Array<{ path: string; reason: string }> = [];
     let remaining = taskFolder.repositories;
@@ -1123,7 +1121,9 @@ const make = Effect.gen(function* () {
     // Teardown can take minutes. A thread may have joined before Git gets its turn.
     if (input.checkUnused) yield* input.checkUnused;
     const removeOne = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
-      if (!(yield* exists(checkout.worktreePath))) {
+      const present = yield* exists(checkout.worktreePath);
+      yield* checkStillThere;
+      if (!present) {
         // Before layout, a missing checkout is one Git never made. A prune then could delete a
         // concurrent `git worktree add`'s folder before Git locks it.
         // An inspected removal may only delete metadata it has verified.
@@ -1218,6 +1218,7 @@ const make = Effect.gen(function* () {
       else kept.push({ path: projectPath, reason: "has files that exist only in this folder" });
     }
     if (kept.length === 0) {
+      yield* checkStillThere;
       let rootGone = yield* removeLinks(taskFolder.root).pipe(Effect.orElseSucceed(() => false));
       if (!rootGone && input.force && input.inspect === undefined) {
         rootGone = yield* fileSystem.remove(taskFolder.root, { recursive: true, force: true }).pipe(
@@ -1744,7 +1745,7 @@ const make = Effect.gen(function* () {
             `${folder.name} lies outside the folders this thread's worktree was laid out for. Start a new worktree thread to include it.`,
           );
         const worktreePath = mapped(taskFolder, repositoryPath);
-        yield* claimRoot("add-repository", worktreePath);
+        yield* checkRoot("add-repository", worktreePath);
         const insideLinkedProject =
           !taskFolder.projectIsWorktree &&
           isWithinRoot(path, repositoryPath, taskFolder.projectRoot) &&
@@ -1977,6 +1978,7 @@ const make = Effect.gen(function* () {
     projectCommands,
     recreate,
   }) {
+    yield* checkRoot("create", taskFolder.root);
     const restoreFailed = fail("create", "Could not restore the worktrees");
     // A project that lays its own folder out rebuilds it; whatever is still missing after that
     // comes back as a plain checkout below.
@@ -2016,7 +2018,6 @@ const make = Effect.gen(function* () {
       [taskFolder.projectPath, ...repositories.map((entry) => entry.worktreePath)],
       exists,
     );
-    if (present.includes(false)) yield* claimRoot("create", taskFolder.root);
     const layout = present.includes(false)
       ? yield* layoutCommand(taskFolder, "create", projectCommands)
       : null;

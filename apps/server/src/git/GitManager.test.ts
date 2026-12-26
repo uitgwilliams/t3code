@@ -82,6 +82,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 import * as GitManager from "./GitManager.ts";
 
 /** A change request the fake host reports. Omitted fields read as an open, undated request. */
@@ -705,6 +706,8 @@ function makeManager(input?: {
   providers?: ReadonlyArray<ServerProvider>;
   serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
   setupScriptRunner?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"];
+  /** Runs against the manager's own state directory before it is made. */
+  beforeStart?: (guard: Effect.Success<typeof makeWorktreeRootGuard>) => Effect.Effect<void>;
   defaultBranchRead?: Deferred.Deferred<void>;
   gitCommands?: string[];
   gitSpawnGate?: {
@@ -851,8 +854,13 @@ function makeManager(input?: {
     if (input?.seed !== undefined) {
       yield* input.seed.pipe(Effect.provideContext(stores), Effect.orDie);
     }
-    const manager = yield* GitManager.make.pipe(
-      Effect.provide(layerManager),
+    const beforeStart = input?.beforeStart ?? (() => Effect.void);
+    // Built in the test's scope: the state directory has to outlive this effect.
+    const services = yield* Layer.build(layerManager);
+    const manager = yield* makeWorktreeRootGuard.pipe(
+      Effect.flatMap(beforeStart),
+      Effect.andThen(GitManager.make),
+      Effect.provideContext(services),
       Effect.provideContext(stores),
     );
     return { manager, providerCalls };
@@ -5403,6 +5411,65 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         (yield* runGit(result.worktreePath as string, ["rev-parse", "HEAD"])).stdout.trim(),
       ).toBe((yield* runGit(repoDir, ["rev-parse", "fork-seed/feature/pr-fork"])).stdout.trim());
     }),
+  );
+
+  it.effect.each(["an invalid location", "a missing location at the new worktree"] as const)(
+    "makes no pull request branch for %s",
+    (location) =>
+      Effect.gen(function* () {
+        const repoDir = yield* makeTempDir("t3code-git-manager-");
+        yield* initRepo(repoDir);
+        const originDir = yield* createBareRemote();
+        yield* runGit(repoDir, ["remote", "add", "origin", originDir]);
+        yield* runGit(repoDir, ["push", "-u", "origin", "main"]);
+        yield* runGit(repoDir, ["checkout", "-b", "feature/pr-refused"]);
+        NodeFS.writeFileSync(NodePath.join(repoDir, "refused.txt"), "refused\n");
+        yield* runGit(repoDir, ["add", "refused.txt"]);
+        yield* runGit(repoDir, ["commit", "-m", "PR branch"]);
+        yield* runGit(repoDir, ["push", "origin", "HEAD:refs/pull/82/head"]);
+        yield* runGit(repoDir, ["checkout", "main"]);
+        yield* runGit(repoDir, ["branch", "-D", "feature/pr-refused"]);
+        const drive = yield* makeTempDir("t3code-drive-");
+        // A location used earlier, mounted inside the current one where this repository's go.
+        const mounted = NodePath.join(drive, NodePath.basename(repoDir));
+
+        const { manager } = yield* makeManager({
+          providerScenario: {
+            pullRequest: {
+              number: 82,
+              title: "Refused PR",
+              url: "https://github.com/pingdotgg/codething-mvp/pull/82",
+              baseRefName: "main",
+              headRefName: "feature/pr-refused",
+              state: "open",
+            },
+          },
+          serverSettings: {
+            worktreesDirectory: location === "an invalid location" ? "not/absolute" : drive,
+          },
+          beforeStart: (guard) =>
+            location === "an invalid location"
+              ? Effect.void
+              : guard
+                  .claim(mounted, mounted)
+                  .pipe(
+                    Effect.andThen(
+                      Effect.sync(() => NodeFS.renameSync(mounted, `${mounted}-unplugged`)),
+                    ),
+                    Effect.orDie,
+                  ),
+        });
+
+        const refusal = yield* preparePullRequestThread(manager, {
+          cwd: repoDir,
+          reference: "82",
+          mode: "worktree",
+        }).pipe(Effect.flip);
+
+        expect(refusal.message).toContain("is not available");
+        expect((yield* runGit(repoDir, ["branch", "--list", "*pr-refused*"])).stdout).toBe("");
+        expect(NodeFS.existsSync(mounted)).toBe(false);
+      }),
   );
 
   it.effect.each([

@@ -1032,6 +1032,90 @@ it.live("makes no task folder while its custom location is missing", () =>
   ),
 );
 
+it.live("keeps a task folder and its records while its location is missing", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, repository, worktreeCount } = yield* fixture;
+      const project = yield* repository("shop");
+      const api = yield* repository("api");
+      state.workspaceRoot = project;
+      state.trackedFolders = tracked(api);
+      const worktreesDirectory = path.join(tmp, "drive", "worktrees");
+      yield* (yield* ServerSettings.ServerSettingsService).updateSettings({ worktreesDirectory });
+      const { taskFolder } = yield* create("first");
+      const taskFolders = yield* TaskFolders.TaskFolders;
+      const removeFolder = taskFolders.remove({
+        root: taskFolder.root,
+        force: true,
+        forget: true,
+        projectCommands: "permitted",
+      });
+      yield* fileSystem.rename(worktreesDirectory, `${worktreesDirectory}-unplugged`);
+
+      const refusals = [
+        yield* Effect.flip(removeFolder),
+        yield* taskFolders
+          .removeWorktree({
+            cwd: project,
+            path: taskFolder.projectPath,
+            force: true,
+            projectCommands: "permitted",
+          })
+          .pipe(Effect.flip),
+      ];
+
+      for (const error of refusals) assert.include(error.message, "is not available");
+      assert.deepEqual(yield* taskFolders.find(taskFolder.root), taskFolder);
+      for (const folder of [project, api]) assert.equal(yield* worktreeCount(folder), 2);
+
+      yield* fileSystem.rename(`${worktreesDirectory}-unplugged`, worktreesDirectory);
+      assert.deepEqual((yield* removeFolder).kept, []);
+      assert.isNull(yield* taskFolders.find(taskFolder.root));
+      for (const folder of [project, api]) assert.equal(yield* worktreeCount(folder), 1);
+    }),
+  ),
+);
+
+it.live("restores nothing from a different folder at its location's path", () =>
+  withState((state) =>
+    Effect.gen(function* () {
+      const { fileSystem, path, tmp, repository } = yield* fixture;
+      const project = yield* repository("shop");
+      const lib = yield* repository("shop/vendor/lib");
+      state.workspaceRoot = project;
+      state.trackedFolders = tracked(lib);
+      const worktreesDirectory = path.join(tmp, "drive", "worktrees");
+      yield* (yield* ServerSettings.ServerSettingsService).updateSettings({ worktreesDirectory });
+      const { taskFolder, branch } = yield* create("first", [{ path: lib }]);
+      assert.lengthOf(taskFolder.repositories, 1);
+      // Since then a package manager owns it, so a restore drops a clone in its place.
+      state.trackedFolders = [];
+      yield* fileSystem.writeFileString(
+        path.join(project, "t3.json"),
+        JSON.stringify({ ignoreRepositories: ["vendor/lib"] }),
+      );
+      yield* fileSystem.rename(worktreesDirectory, `${worktreesDirectory}-unplugged`);
+      // Another drive at the same path, holding a clone where the thread had its checkout.
+      yield* fileSystem.makeDirectory(path.join(taskFolder.repositories[0]!.worktreePath, ".git"), {
+        recursive: true,
+      });
+      const taskFolders = yield* TaskFolders.TaskFolders;
+
+      const refusal = yield* taskFolders
+        .restore({
+          taskFolder,
+          branch,
+          projectCommands: "permitted",
+          recreate: () => Effect.die("must not recreate"),
+        })
+        .pipe(Effect.flip);
+
+      assert.include(refusal.message, "is not available");
+      assert.deepEqual(yield* taskFolders.find(taskFolder.root), taskFolder);
+    }),
+  ),
+);
+
 it.live("removes what it created when one repository fails", () =>
   withState((state) =>
     Effect.gen(function* () {

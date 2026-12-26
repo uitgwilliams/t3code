@@ -70,7 +70,7 @@ import {
 } from "./VcsProcess.ts";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 import { removeLinkedWorktree, WORKTREE_REMOVE_TIMEOUT_MS } from "./worktreeRemoval.ts";
-import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
+import { makeWorktreeRootGuard, type WorktreeRootUnavailableError } from "../worktreeRootGuard.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import {
   parseRemoteNames,
@@ -9958,6 +9958,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     }
   });
 
+  const rootUnavailable =
+    (operation: string, command: string, cwd: string) => (cause: WorktreeRootUnavailableError) =>
+      new GitCommandError({
+        operation: `GitVcsDriver.${operation}`,
+        command,
+        cwd,
+        detail: cause.message,
+        cause,
+      });
+
   const createWorktree = Effect.fn("createWorktree")(function* (
     input: VcsCreateWorktreeInput,
     options: GitVcsDriver.CreateWorktreeOptions | undefined,
@@ -9991,18 +10001,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const targetBranch = input.newRefName ?? input.refName;
     // Before the branch exists, so a disconnected worktree drive leaves nothing behind.
     const claimRoot = (target: string) =>
-      worktreeRootGuard.claim(target, options?.worktreesDirectory).pipe(
-        Effect.mapError(
-          (cause) =>
-            new GitCommandError({
-              operation: "GitVcsDriver.createWorktree",
-              command: "git worktree add",
-              cwd: input.cwd,
-              detail: cause.message,
-              cause,
-            }),
-        ),
-      );
+      worktreeRootGuard
+        .claim(target, options?.worktreesDirectory)
+        .pipe(Effect.mapError(rootUnavailable("createWorktree", "git worktree add", input.cwd)));
     const resolveWorktreePath = Effect.gen(function* () {
       if (input.path != null) {
         yield* claimRoot(path.resolve(input.cwd, input.path));
@@ -10836,6 +10837,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // folder than this path. Resolving it once keeps Git, the folder deletion
     // in removeLinkedWorktree, and the leftover cleanup below on one directory.
     const target = path.resolve(input.cwd, input.path);
+    // Git unregisters a worktree whose folder is missing, and a disconnected drive's are.
+    yield* worktreeRootGuard
+      .checkRemoval(target)
+      .pipe(Effect.mapError(rootUnavailable("removeWorktree", "git worktree remove", input.cwd)));
     yield* FiberMap.remove(indexRefreshes, target);
     const result = yield* removeLinkedWorktree({
       operation: "GitVcsDriver.removeWorktree",
@@ -10900,32 +10905,45 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     });
   });
 
+  // One registration at a time, and only where the folder that held the checkout is there.
+  const forgetMissingWorktrees = Effect.fn("forgetMissingWorktrees")(function* (cwd: string) {
+    const commonDir = yield* readGitCommonDir(cwd);
+    if (commonDir === null) return;
+    const registrations = path.join(commonDir, "worktrees");
+    const names = yield* fileSystem
+      .readDirectory(registrations)
+      .pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
+    for (const name of names) {
+      const adminDir = path.join(registrations, name);
+      const forgetIfMissing = Effect.gen(function* () {
+        // Read in this order: Git holds the lock from before `gitdir` until the checkout is there.
+        const isGone = Effect.gen(function* () {
+          if (yield* fileSystem.exists(path.join(adminDir, "locked"))) return null;
+          const gitdir = yield* fileSystem.readFileString(path.join(adminDir, "gitdir"));
+          const gitFile = path.resolve(adminDir, gitdir.replace(/\r?\n$/, ""));
+          return (yield* fileSystem.exists(gitFile)) ? null : path.dirname(gitFile);
+        });
+        const checkout = yield* isGone;
+        if (checkout === null || !(yield* worktreeRootGuard.isAvailable(checkout))) return;
+        if ((yield* isGone) !== checkout) return;
+        // Git does not unregister a checkout whose emptied folder stands, as a restore leaves it.
+        if (yield* fileSystem.exists(checkout))
+          return yield* fileSystem.remove(adminDir, { recursive: true });
+        yield* runGit("GitVcsDriver.pruneWorktrees", cwd, ["worktree", "remove", "--", checkout]);
+      });
+      yield* forgetIfMissing.pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("a missing worktree stays registered", { cwd, adminDir, cause }),
+        ),
+      );
+    }
+  });
+
   const pruneWorktrees: GitVcsDriver.GitVcsDriver["Service"]["pruneWorktrees"] = Effect.fn(
     "pruneWorktrees",
   )(function* (input) {
-    // Pruning forgets every worktree whose folder is missing, and a disconnected drive's are.
-    const roots = yield* worktreeRootGuard.customRoots("");
-    if (roots.length > 0) {
-      const listed = yield* executeGit("GitVcsDriver.pruneWorktrees.list", input.cwd, [
-        "worktree",
-        "list",
-        "--porcelain",
-        "-z",
-      ]);
-      const unavailable = yield* worktreeRootGuard.findUnavailable(
-        roots,
-        listed.stdout
-          .split("\0")
-          .flatMap((line) => (line.startsWith("worktree ") ? [line.slice(9)] : [])),
-      );
-      if (unavailable !== null) {
-        yield* Effect.logWarning("git worktree prune skipped: a worktree location is missing", {
-          cwd: input.cwd,
-          root: unavailable,
-        });
-        return;
-      }
-    }
+    // A plain prune forgets every worktree whose folder is missing, and a disconnected drive's are.
+    if (yield* worktreeRootGuard.mayHaveCustomRoot) return yield* forgetMissingWorktrees(input.cwd);
     yield* executeGit("GitVcsDriver.pruneWorktrees", input.cwd, ["worktree", "prune"], {
       timeoutMs: 15_000,
       fallbackErrorDetail: "git worktree prune failed",

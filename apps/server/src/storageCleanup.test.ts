@@ -2892,6 +2892,7 @@ describe("orphan worktree reports", () => {
           const customFolder = yield* fs.realPath(
             yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-real-worktrees-" }),
           );
+          yield* (yield* makeWorktreeRootGuard).claim(customFolder, customFolder);
           const realWorktree = `${customFolder}/seeded`;
           yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "seeded", realWorktree]);
           fixture.setSettings({ worktreesDirectory: customFolder });
@@ -2943,6 +2944,44 @@ describe("orphan worktree reports", () => {
         expect(yield* fs.exists(worktree)).toBe(true);
       }),
     ),
+  );
+
+  it.live.each(["stays", "goes away"] as const)(
+    "checks again before removing from a custom worktrees folder that %s during the sweep",
+    (drive) =>
+      runCleanupTest(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const fixture = yield* cleanupFixture();
+          const customFolder = yield* fs.realPath(
+            yield* fs.makeTempDirectoryScoped({ prefix: "cleanup-drive-" }),
+          );
+          yield* (yield* makeWorktreeRootGuard).claim(customFolder, customFolder);
+          const worktree = `${customFolder}/elsewhere`;
+          yield* fixture.command(fixture.repo, ["worktree", "add", "-b", "elsewhere", worktree]);
+          fixture.setSettings({ worktreesDirectory: customFolder });
+          fixture.setThreads([shell({ branch: "elsewhere", worktreePath: worktree })]);
+          fixture.setStoredWorktreePaths([worktree]);
+          let inspected = false;
+          fixture.setOnGitExecute((input) =>
+            Effect.gen(function* () {
+              if (input.cwd !== worktree || drive === "stays") return;
+              inspected = true;
+              yield* fs
+                .writeFileString(`${customFolder}/${WORKTREE_ROOT_MARKER}`, "another-drive")
+                .pipe(Effect.orDie);
+            }),
+          );
+
+          const { entries } = yield* fixture.service.runNow;
+
+          expect(inspected).toBe(drive === "goes away");
+          expect(entries.find((entry) => entry.path === worktree)?.outcome).toBe(
+            drive === "stays" ? "removed" : "kept",
+          );
+          expect(yield* fs.exists(worktree)).toBe(drive !== "stays");
+        }),
+      ),
   );
 
   it.live.each([["win32", "cwd"]] as const)(

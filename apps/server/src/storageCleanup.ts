@@ -2203,6 +2203,7 @@ const make = Effect.gen(function* () {
         if (commits === null) return "unpublished commits";
         const unpublished = yield* commitsOutsideRemotes(commonDir, commits, [], commonDir);
         if (unpublished?.length !== 0) return "unpublished commits";
+        if (!(yield* rootGuard.isAvailable(expected))) return "worktree location is not available";
         if (yield* fs.exists(worktree)) return "worktree path is in use";
         yield* fs.remove(adminDir, { recursive: true });
         entries.push({
@@ -3728,6 +3729,8 @@ const make = Effect.gen(function* () {
             const repository = yield* worktreeRepository(worktreePath);
             const blockedBeforeRemoval = yield* blockedSinceCheck(true);
             if (blockedBeforeRemoval !== null) return keep(blockedBeforeRemoval);
+            if (!(yield* rootGuard.isAvailable(worktreePath)))
+              return keep("worktree location is not available");
             yield* removeLinkedWorktree({
               operation: "StorageCleanup.cleanupGit",
               cwd: repository,

@@ -168,7 +168,7 @@ const make = Effect.gen(function* () {
           "The worktree location must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.",
       });
     }
-    yield* rootGuard.claim(checkoutParent, worktreesDirectory).pipe(
+    const claimRoot = rootGuard.claim(checkoutParent, worktreesDirectory).pipe(
       Effect.mapError(
         (cause) =>
           new PullRequestOperationError({
@@ -178,6 +178,7 @@ const make = Effect.gen(function* () {
           }),
       ),
     );
+    yield* claimRoot;
     // Identity names can be stale; the identity keeps a remote's URL before or after insteadOf.
     const names = yield* git
       .execute({
@@ -329,6 +330,8 @@ const make = Effect.gen(function* () {
       },
       { concurrency: 4 },
     );
+    // Fetching can take minutes, long enough for the drive to go.
+    yield* claimRoot;
     const directory = yield* fileSystem.makeDirectory(checkoutParent, { recursive: true }).pipe(
       Effect.andThen(
         fileSystem.makeTempDirectoryScoped({
@@ -346,6 +349,7 @@ const make = Effect.gen(function* () {
       ),
     );
     const path = `${directory}/checkout`;
+    yield* claimRoot;
     yield* git.execute({
       operation: "PullRequestReviewGuideService.addWorktree",
       cwd: workspaceRoot,
