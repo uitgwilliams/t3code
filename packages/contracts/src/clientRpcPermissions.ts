@@ -53,6 +53,10 @@ export const CLIENT_GUARDED_RPC_SCOPES = {
   [WS_METHODS.serverListTextGeneratorModels]: AuthSettingsWriteScope,
   [WS_METHODS.serverRefreshProviders]: AuthOrchestrationReadScope,
   [WS_METHODS.subscribeMonitors]: AuthDiagnosticsReadScope,
+  [WS_METHODS.subscribeMonitorAlerts]: AuthDiagnosticsReadScope,
+  // A snooze hides an alert from everyone, as turning its rule off in settings does.
+  [WS_METHODS.monitorsSnoozeAlert]: AuthSettingsWriteScope,
+  [WS_METHODS.monitorsUnsnoozeAlert]: AuthSettingsWriteScope,
   [WS_METHODS.roleRoutingValidateDraft]: AuthOrchestrationReadScope,
   [WS_METHODS.roleRoutingSetRole]: AuthProvidersManageScope,
   [WS_METHODS.roleRoutingSetPreset]: AuthProvidersManageScope,

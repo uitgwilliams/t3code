@@ -163,6 +163,120 @@ describe("readBoundedSnapshotFile", () => {
   );
 });
 
+it.effect("reads once for a caller that is not watching", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const dir = yield* fs.makeTempDirectoryScoped({ prefix: "ci-current-" });
+    const filePath = NodePath.join(dir, "snapshot.json");
+    yield* Effect.promise(() => writeAtomic(filePath, validPayload()));
+    const { layer, readsDone } = yield* deterministicEnvLayer(filePath);
+    yield* Effect.gen(function* () {
+      const source = yield* CiSnapshot.CiSnapshotSource;
+      yield* TestClock.setTime(1_000_000);
+      expect(yield* source.current()).toMatchObject({ state: "ok" });
+      yield* Queue.take(readsDone);
+      yield* TestClock.adjust("2 minutes");
+      expect(yield* Queue.size(readsDone)).toBe(0);
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+/** Each entry answers one read, in order. */
+const scriptedReads = (...answers: ReadonlyArray<Promise<CiSnapshot.CiFileReadResult>>) => {
+  const reads = { started: 0 };
+  const firstRead = Promise.withResolvers<void>();
+  const layer = envLayer("/example/snapshot.json").pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        Layer.succeed(CiSnapshot.CiSnapshotReader, () => {
+          firstRead.resolve();
+          return answers[reads.started++]!;
+        }),
+        Layer.succeed(DirectoryWatchBackend, {
+          watch: () => ({ on: () => {}, close: () => {} }),
+          statIdentity: () => "1:1",
+          realPath: (p) => Effect.succeed(p),
+        }),
+      ),
+    ),
+  );
+  return { reads, firstRead: firstRead.promise, layer };
+};
+const payloadRead = (overrides?: Record<string, unknown>) =>
+  ({ kind: "ok", bytes: Buffer.from(validPayload(overrides), "utf8") }) as const;
+const hangingRead = () => new Promise<never>(() => {});
+
+describe("one-time CI reads", () => {
+  it.effect("gives up a hanging read, and starts a new one at the next check", () => {
+    const { reads, layer } = scriptedReads(hangingRead(), Promise.resolve(payloadRead()));
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(1_000_000);
+      const source = yield* CiSnapshot.CiSnapshotSource;
+      const hanging = yield* source.current().pipe(Effect.forkScoped({ startImmediately: true }));
+      yield* TestClock.adjust("10 seconds");
+      expect(yield* Fiber.join(hanging)).toMatchObject({ state: "read_error" });
+      expect(yield* source.current()).toMatchObject({ state: "ok" });
+      expect(reads.started).toBe(2);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("starts no third read while two are stuck", () => {
+    const { reads, layer } = scriptedReads(hangingRead(), hangingRead());
+    return Effect.gen(function* () {
+      const source = yield* CiSnapshot.CiSnapshotSource;
+      for (let check = 0; check < 3; check++) {
+        const waiting = yield* source.current().pipe(Effect.forkScoped({ startImmediately: true }));
+        yield* TestClock.adjust("10 seconds");
+        expect(yield* Fiber.join(waiting)).toMatchObject({ state: "read_error" });
+      }
+      expect(reads.started).toBe(2);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("shares one read between two callers and an open view", () => {
+    const gate = Promise.withResolvers<CiSnapshot.CiFileReadResult>();
+    const { reads, firstRead, layer } = scriptedReads(gate.promise);
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(1_000_000);
+      const source = yield* CiSnapshot.CiSnapshotSource;
+      const viewer = yield* openViewer(source);
+      yield* Effect.promise(() => firstRead);
+      const callers = yield* Effect.all([source.current(), source.current()], {
+        concurrency: "unbounded",
+      }).pipe(Effect.forkScoped({ startImmediately: true }));
+      gate.resolve(payloadRead());
+      expect(yield* Fiber.join(callers)).toMatchObject([{ state: "ok" }, { state: "ok" }]);
+      expect((yield* Queue.take(viewer.events)).state).toBe("ok");
+      expect(reads.started).toBe(1);
+    }).pipe(Effect.provide(layer));
+  });
+
+  it.effect("judges the age of an open view's snapshot at the time of the call", () => {
+    const { layer } = scriptedReads(
+      Promise.resolve(
+        payloadRead({ active_repos: ["example/app"], repo_checked_at: { "example/app": 990 } }),
+      ),
+      hangingRead(),
+    );
+    return Effect.gen(function* () {
+      // 145 s old. It turns stale while the read after 30 s hangs.
+      yield* TestClock.setTime(1_145_000);
+      const source = yield* CiSnapshot.CiSnapshotSource;
+      const viewer = yield* openViewer(source);
+      expect(yield* Queue.take(viewer.events)).not.toHaveProperty("repoChecks");
+      const fresh = yield* source.current();
+      expect(fresh).toMatchObject({ state: "ok" });
+      expect(fresh.repoChecks).toEqual({
+        atMs: new Map([["example/app", 990_000]]),
+        complete: true,
+      });
+      yield* TestClock.adjust("36 seconds");
+      expect(yield* source.current()).toMatchObject({ state: "stale", staleCause: "age" });
+      expect(yield* Queue.size(viewer.events)).toBe(0);
+    }).pipe(Effect.provide(layer));
+  });
+});
+
 describe("CiSnapshotSource", () => {
   it.effect("returns unconfigured when unset or relative, logging once without the path", () =>
     Effect.gen(function* () {

@@ -56,6 +56,38 @@ const decodeLegacyStorageCleanupReport = Schema.decodeSync(
 );
 const decodeClaudeSettings = Schema.decodeUnknownSync(ClaudeSettings);
 
+describe("monitor alert settings", () => {
+  it("gives settings saved before alerts the default rules", () => {
+    expect(decodeServerSettings({}).monitorAlerts).toEqual({
+      jobWaiting: { enabled: true, minutes: 15 },
+      machineUnreachable: { enabled: true, minutes: 5 },
+      controllerFailure: { enabled: true, minutes: 0 },
+      diskSpace: { enabled: true, freePercent: 10 },
+      temperature: { enabled: true, celsius: 90, minutes: 2 },
+      memoryPressure: { enabled: true, percent: 20 },
+      cpuPressure: { enabled: false, percent: 40 },
+    });
+    expect(
+      decodeServerSettings({ monitorAlerts: { temperature: { celsius: 80 } } }).monitorAlerts
+        .temperature,
+    ).toEqual({ enabled: true, celsius: 80, minutes: 2 });
+  });
+
+  it.each([
+    { jobWaiting: { minutes: 0 } },
+    { machineUnreachable: { minutes: 1 } },
+    { controllerFailure: { minutes: -1 } },
+    { diskSpace: { freePercent: 100 } },
+    { temperature: { celsius: 121 } },
+    { temperature: { minutes: 11 } },
+    { memoryPressure: { percent: 0 } },
+    { cpuPressure: { percent: 100 } },
+  ])("refuses %j", (monitorAlerts) => {
+    expect(() => decodeServerSettings({ monitorAlerts })).toThrow();
+    expect(() => decodeServerSettingsPatch({ monitorAlerts })).toThrow();
+  });
+});
+
 describe("storage cleanup settings", () => {
   it("keeps cleanup disabled for existing installations", () => {
     expect(decodeServerSettings({}).worktreeCleanup).toBeNull();

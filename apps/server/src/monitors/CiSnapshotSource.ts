@@ -22,7 +22,7 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { DirectoryWatchBackend } from "../watchDirectoryReplacements.ts";
-import { parseCiSnapshot } from "./ciSnapshotParser.ts";
+import { parseCiSnapshot, type CiRepoChecks } from "./ciSnapshotParser.ts";
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const CHUNK_BYTES = 64 * 1024;
@@ -122,19 +122,21 @@ const applyHoldFreshness = (snapshot: MonitorsCiSnapshot, nowMs: number): Monito
     : snapshot;
 };
 
+export const snapshotStaleCause = (snapshot: MonitorsCiSnapshot, nowMs: number) =>
+  snapshot.updatedAtMs - nowMs > STALE_FUTURE_MS
+    ? ("future" as const)
+    : nowMs - snapshot.updatedAtMs > STALE_AGE_MS
+      ? ("age" as const)
+      : snapshot.pollFailed === true
+        ? ("poll_failed" as const)
+        : null;
+
 const evaluateFreshness = (
   snapshot: MonitorsCiSnapshot,
   nowMs: number,
   lastGoodAtMs: number,
 ): MonitorsCiState => {
-  const staleCause =
-    snapshot.updatedAtMs - nowMs > STALE_FUTURE_MS
-      ? ("future" as const)
-      : nowMs - snapshot.updatedAtMs > STALE_AGE_MS
-        ? ("age" as const)
-        : snapshot.pollFailed === true
-          ? ("poll_failed" as const)
-          : null;
+  const staleCause = snapshotStaleCause(snapshot, nowMs);
   return emptyState(staleCause === null ? "ok" : "stale", {
     staleCause,
     snapshot: applyHoldFreshness(snapshot, nowMs),
@@ -161,9 +163,18 @@ const nextCheckDelayMs = (
   return Math.max(100, Math.min(FALLBACK_MS, wait));
 };
 
+/** The repository checks stay on the server. Only the alert rules need them. */
+export interface CiCurrentState extends MonitorsCiState {
+  readonly repoChecks: CiRepoChecks | null;
+}
+
 export class CiSnapshotSource extends Context.Service<
   CiSnapshotSource,
-  { readonly subscribe: () => Stream.Stream<MonitorsCiState> }
+  {
+    readonly subscribe: () => Stream.Stream<MonitorsCiState>;
+    /** What an open view already has, judged again now, or else one read. Starts no watcher. */
+    readonly current: () => Effect.Effect<CiCurrentState>;
+  }
 >()("t3/monitors/CiSnapshotSource") {}
 
 const make = Effect.gen(function* () {
@@ -176,7 +187,13 @@ const make = Effect.gen(function* () {
     if (rawPath.length > 0) {
       yield* Effect.logWarning("Monitors CI snapshot path must be absolute; ignoring.");
     }
-    return CiSnapshotSource.of({ subscribe: () => Stream.succeed(emptyState("unconfigured")) });
+    const unconfigured = emptyState("unconfigured");
+    return CiSnapshotSource.of({
+      subscribe: () => Stream.succeed(unconfigured),
+      current: Effect.fn("CiSnapshotSource.current")(() =>
+        Effect.succeed({ ...unconfigured, repoChecks: null }),
+      ),
+    });
   }
   const parentDir = NodePath.dirname(rawPath);
   const fileName = NodePath.basename(rawPath);
@@ -196,7 +213,11 @@ const make = Effect.gen(function* () {
       readonly expectedVersion: typeof MONITORS_CI_EXPECTED_VERSION;
     };
   } | null = null;
-  let lastGood: { readonly snapshot: MonitorsCiSnapshot; readonly atMs: number } | null = null;
+  let lastGood: {
+    readonly snapshot: MonitorsCiSnapshot;
+    readonly repoChecks: CiRepoChecks | null;
+    readonly atMs: number;
+  } | null = null;
   let watchGen = 0;
   let activeWatchGen: number | null = null;
   let pendingRetryGen: number | null = null;
@@ -317,7 +338,7 @@ const make = Effect.gen(function* () {
     lastParseOk = parsed.kind === "ok";
     if (parsed.kind === "ok") {
       lastFailure = null;
-      lastGood = { snapshot: parsed.snapshot, atMs: nowMs };
+      lastGood = { snapshot: parsed.snapshot, repoChecks: parsed.repoChecks, atMs: nowMs };
       return yield* publish(myGen, evaluateFreshness(parsed.snapshot, nowMs, nowMs));
     }
     const ver =
@@ -428,7 +449,31 @@ const make = Effect.gen(function* () {
     return sub.latest === null ? updates : Stream.concat(Stream.succeed(sub.latest), updates);
   }, Stream.unwrap);
 
-  return CiSnapshotSource.of({ subscribe });
+  const current = Effect.fn("CiSnapshotSource.current")(
+    function* (): Effect.fn.Return<CiCurrentState> {
+      if (published === null) {
+        const result = yield* runRead(watchGen);
+        if (result.kind !== "ok") return { ...emptyState(result.kind), repoChecks: null };
+        const parsed = parseCiSnapshot(result.bytes);
+        if (parsed.kind !== "ok") return { ...emptyState(parsed.kind), repoChecks: null };
+        const nowMs = yield* Clock.currentTimeMillis;
+        return {
+          ...evaluateFreshness(parsed.snapshot, nowMs, nowMs),
+          repoChecks: parsed.repoChecks,
+        };
+      }
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (lastGood === null || (published.state !== "ok" && published.state !== "stale")) {
+        return { ...published, repoChecks: null };
+      }
+      return {
+        ...evaluateFreshness(lastGood.snapshot, nowMs, lastGood.atMs),
+        repoChecks: lastGood.repoChecks,
+      };
+    },
+  );
+
+  return CiSnapshotSource.of({ subscribe, current });
 });
 
 export const layer = Layer.effect(CiSnapshotSource, make);

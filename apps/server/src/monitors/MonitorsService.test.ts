@@ -2,6 +2,7 @@ import {
   appendMonitorHistory,
   EnvironmentId,
   type HostMonitorSample,
+  type MonitorAlertsState,
   type MonitorHistory,
   type MonitorsCiState,
   type MonitorsFeedEvent,
@@ -23,13 +24,20 @@ import * as Stream from "effect/Stream";
 import { ChildProcessSpawner } from "effect/process";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ResourceMonitorBinary from "../resourceTelemetry/ResourceMonitorBinary.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as CiSnapshotSource from "./CiSnapshotSource.ts";
 import { hostMonitorSamples } from "./HostMonitorStream.ts";
 import * as Monitors from "./MonitorsService.ts";
 
 type MachineEvent = Exclude<MonitorsFeedEvent, { type: "ci" }>;
+
+const alertsLayer = Layer.mergeAll(
+  ServerSettings.layerTest(),
+  ServerConfig.layerTest(process.cwd(), { prefix: "monitors-service-" }),
+);
 
 const sample: HostMonitorSample = {
   version: 1,
@@ -100,6 +108,23 @@ if (behavior === "old") {
   if (behavior === "version") process.stdout.write('{"version":2}\\n');
   if (behavior === "crash") emit(() => process.exit(4));
   if (behavior === "flap") emit(() => emit(() => emit(() => process.exit(4))));
+  if (behavior === "pressure-then-crash") {
+    sample.pressure = { ...sample.pressure, memory: { someAvg10: 99, fullAvg10: 0 } };
+    process.stdout.write(JSON.stringify(sample) + "\\n", () => process.exit(4));
+  }
+  // "hot 40000 100000 exit" is a hot sample at each time. The one at 160000 also has high memory.
+  if (behavior.startsWith("hot ")) {
+    sample.cpu = { ...sample.cpu, packageTempC: 95 };
+    for (const word of behavior.split(" ").slice(1)) {
+      if (word === "exit") return process.stdout.write("", () => process.exit(4));
+      sample.sampledAtMs = Number(word);
+      if (word === "160000") {
+        sample.pressure = { ...sample.pressure, memory: { someAvg10: 99, fullAvg10: 0 } };
+      }
+      process.stdout.write(JSON.stringify(sample) + "\\n");
+    }
+    setInterval(() => {}, 60000);
+  }
   if (behavior === "quiet") {
     emit();
     setInterval(() => {}, 60000);
@@ -184,6 +209,7 @@ if (behavior === "old") {
     summarySamples,
     setMode: (next: string) => fs.writeFileString(modeFile, next),
     layer: Monitors.layer.pipe(
+      Layer.provide(alertsLayer),
       Layer.provide(
         Layer.mergeAll(
           Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, observedSpawner),
@@ -237,6 +263,26 @@ const nextEvent = Effect.fn("Fixture.nextMonitorEvent")(function* (
 });
 
 describe("host monitor collector", () => {
+  it.effect("does not start the 2 s samples for a client that only follows alerts", (ctx) =>
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) === "win32")
+        return ctx.skip("The fake helper uses a shebang.");
+      const fake = yield* helper("steady");
+      yield* Effect.gen(function* () {
+        const service = yield* Monitors.MonitorsService;
+        yield* Queue.take(fake.launches);
+        yield* service.subscribeAlerts().pipe(Stream.runHead);
+        yield* Queue.take(fake.summarySamples);
+        // Short of the collector's own sample timeout, which would also relaunch it.
+        yield* TestClock.adjust("10 seconds");
+        // A live collector would have been a second launch.
+        expect(yield* Queue.size(fake.launches)).toBe(0);
+        yield* openViewer(service);
+        yield* Queue.take(fake.launches);
+      }).pipe(Effect.provide(fake.layer));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("shares one helper, keeps it across quick remounts, and returns to summary", (ctx) =>
     Effect.gen(function* () {
       if ((yield* HostProcess.Platform) === "win32")
@@ -1180,6 +1226,63 @@ it("keeps bounded scalar history at both resolutions", () => {
   expect(history.recent).toHaveLength(1);
 });
 
+it.effect("checks alerts on each sample and each failure of the collector", () =>
+  Effect.gen(function* () {
+    const fixture = yield* helper("pressure-then-crash");
+    yield* Effect.gen(function* () {
+      const service = yield* Monitors.MonitorsService;
+      const states = yield* Queue.unbounded<MonitorAlertsState>();
+      yield* service.subscribeAlerts().pipe(
+        Stream.runForEach((state) => Queue.offer(states, state)),
+        Effect.forkScoped,
+      );
+      // The test clock stands still, so no minute passes between the sample and the failure.
+      while (true) {
+        const { active } = yield* Queue.take(states);
+        if (active.length === 0 || !active[0]!.cantTell) continue;
+        expect(active).toMatchObject([{ rule: "memoryPressure", value: 99 }]);
+        break;
+      }
+    }).pipe(Effect.provide(fixture.layer));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  ["a failure between them", ["hot 40000 100000 exit", "hot 160000"], ["memoryPressure"]],
+  ["no failure", ["hot 40000 100000 160000"], ["memoryPressure", "temperature"]],
+] as const)("counts two hot minutes of samples with %s", ([, [first, next], expected]) =>
+  Effect.gen(function* () {
+    // The samples are at most 90 s old and 60 s ahead at this time.
+    yield* TestClock.setTime(120_000);
+    const fixture = yield* helper(first);
+    yield* Effect.gen(function* () {
+      const service = yield* Monitors.MonitorsService;
+      const states = yield* Queue.unbounded<MonitorAlertsState>();
+      yield* service.subscribeAlerts().pipe(
+        Stream.runForEach((state) => Queue.offer(states, state)),
+        Effect.forkScoped,
+      );
+      const until = Effect.fnUntraced(function* (matches: (state: MonitorAlertsState) => boolean) {
+        while (true) {
+          const state = yield* Queue.take(states);
+          if (matches(state)) return state;
+        }
+      });
+      const knowsHeat = ({ cantTell }: MonitorAlertsState) =>
+        cantTell.every(({ rule }) => rule !== "temperature");
+      if (next !== undefined) {
+        yield* until(({ cantTell }) => cantTell.length > 0);
+        yield* until(knowsHeat);
+        yield* fixture.setMode(next);
+        yield* until((state) => !knowsHeat(state));
+        yield* TestClock.adjust("1 second");
+      }
+      const { active } = yield* until((state) => state.active.length > 0);
+      expect(active.map(({ rule }) => rule)).toEqual(expected);
+    }).pipe(Effect.provide(fixture.layer));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect(
   "merges CI stream without blocking or reordering machine snapshots and releases on interrupt",
   () =>
@@ -1222,6 +1325,7 @@ it.effect(
               return Stream.fromEffect(Deferred.await(ciGate).pipe(Effect.as(ciState)));
             }),
           ),
+        current: () => Effect.succeed({ ...ciState, repoChecks: null }),
       });
       const stuckBinary = Layer.succeed(ResourceMonitorBinary.ResourceMonitorBinary, {
         resolve: Effect.never,
@@ -1240,7 +1344,7 @@ it.effect(
         }),
       });
       const layer = Monitors.layer.pipe(
-        Layer.provide(Layer.mergeAll(stuckBinary, testEnv, ciLayer)),
+        Layer.provide(Layer.mergeAll(stuckBinary, testEnv, ciLayer, alertsLayer)),
       );
       yield* Effect.gen(function* () {
         const service = yield* Monitors.MonitorsService;

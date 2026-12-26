@@ -250,6 +250,76 @@ it.effect(
     }),
 );
 
+it.effect("reads alerts with diagnostics access and snoozes only with settings write", () =>
+  Effect.gen(function* () {
+    const tested = [
+      WS_METHODS.subscribeMonitorAlerts,
+      WS_METHODS.monitorsSnoozeAlert,
+      WS_METHODS.monitorsUnsnoozeAlert,
+    ] as const;
+    const group = WsRpcGroup.omit(
+      ...[...WsRpcGroup.requests.keys()].filter(
+        (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, (typeof tested)[number]> =>
+          !(tested as ReadonlyArray<string>).includes(tag),
+      ),
+    );
+    const problem = {
+      id: "diskSpace:local:/data",
+      rule: "diskSpace",
+      machineId: "local",
+      target: "/data",
+    } as const;
+    const state = {
+      active: [{ ...problem, value: 1, announcedAtMs: 1, cantTell: false, snoozedUntilMs: null }],
+      cantTell: [],
+    };
+    let calls = 0;
+    const handled = Effect.sync(() => {
+      calls += 1;
+      return state;
+    });
+    const client = (scopes: ReadonlyArray<AuthEnvironmentScope>) =>
+      RpcTest.makeClient(group).pipe(
+        Effect.provide(
+          Layer.mergeAll(
+            group.toLayerHandler(WS_METHODS.subscribeMonitorAlerts, () =>
+              Stream.fromEffect(handled),
+            ),
+            group.toLayerHandler(WS_METHODS.monitorsSnoozeAlert, () => Effect.asVoid(handled)),
+            group.toLayerHandler(WS_METHODS.monitorsUnsnoozeAlert, () => Effect.asVoid(handled)),
+            RpcAuthorization.layer(scopes),
+          ),
+        ),
+      );
+
+    const unrelated = yield* client([AuthOrchestrationReadScope]);
+    expect(
+      yield* unrelated[WS_METHODS.subscribeMonitorAlerts]({}).pipe(Stream.runHead, Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthDiagnosticsReadScope });
+    const reader = yield* client([AuthDiagnosticsReadScope]);
+    for (const method of [WS_METHODS.monitorsSnoozeAlert, WS_METHODS.monitorsUnsnoozeAlert]) {
+      expect(yield* reader[method]({ id: "example" }).pipe(Effect.flip)).toMatchObject({
+        requiredPermission: AuthSettingsWriteScope,
+      });
+    }
+    expect(calls).toBe(0);
+
+    expect(yield* reader[WS_METHODS.subscribeMonitorAlerts]({}).pipe(Stream.runCollect)).toEqual([
+      state,
+    ]);
+    const writer = yield* client([AuthSettingsWriteScope]);
+    for (const method of [WS_METHODS.monitorsSnoozeAlert, WS_METHODS.monitorsUnsnoozeAlert]) {
+      expect(yield* writer[method]({ id: "example" })).toBeUndefined();
+      // The answer cannot carry alert data to a caller that may not read it.
+      expect(WsRpcGroup.requests.get(method)?.successSchema.ast._tag).toBe("Void");
+    }
+    expect(
+      yield* writer[WS_METHODS.subscribeMonitorAlerts]({}).pipe(Stream.runHead, Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthDiagnosticsReadScope });
+    expect(calls).toBe(3);
+  }),
+);
+
 it.effect(
   "holds Roles mutations before the handler unless the socket has direct owner authority",
   () =>

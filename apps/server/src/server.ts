@@ -975,7 +975,12 @@ const layerRuntimeDependencies = layerRuntimeCoreDependencies.pipe(
   Layer.provideMerge(
     MonitorsService.layer.pipe(
       Layer.provide(
-        Layer.mergeAll(ResourceMonitorBinary.layer, layerServerEnvironment, CiSnapshotSource.layer),
+        Layer.mergeAll(
+          ResourceMonitorBinary.layer,
+          layerServerEnvironment,
+          CiSnapshotSource.layer,
+          layerServerSettings,
+        ),
       ),
     ),
   ),

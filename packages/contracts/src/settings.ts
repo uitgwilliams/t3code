@@ -1477,6 +1477,74 @@ export const StorageCleanupSettings = Schema.Struct({
 });
 export type StorageCleanupSettings = typeof StorageCleanupSettings.Type;
 
+const alertMinutes = (minimum: number, maximum = 1440) =>
+  Schema.Int.check(Schema.isBetween({ minimum, maximum }));
+const AlertPercent = Schema.Finite.check(Schema.isBetween({ minimum: 1, maximum: 99 }));
+const AlertCelsius = Schema.Finite.check(Schema.isBetween({ minimum: 30, maximum: 120 }));
+// Idle machines report every 30 s, so a shorter limit would alert on ordinary delays.
+const MachineUnreachableMinutes = alertMinutes(2);
+// The server keeps 15 minutes of temperature samples to measure this against.
+const TemperatureMinutes = alertMinutes(0, 10);
+const alertRuleEnabled = (enabled: boolean) =>
+  Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(enabled)));
+const JobWaitingAlertRule = Schema.Struct({
+  enabled: alertRuleEnabled(true),
+  minutes: alertMinutes(1).pipe(Schema.withDecodingDefault(Effect.succeed(15))),
+});
+const MachineUnreachableAlertRule = Schema.Struct({
+  enabled: alertRuleEnabled(true),
+  minutes: MachineUnreachableMinutes.pipe(Schema.withDecodingDefault(Effect.succeed(5))),
+});
+const ControllerFailureAlertRule = Schema.Struct({
+  enabled: alertRuleEnabled(true),
+  minutes: alertMinutes(0).pipe(Schema.withDecodingDefault(Effect.succeed(0))),
+});
+const DiskSpaceAlertRule = Schema.Struct({
+  enabled: alertRuleEnabled(true),
+  freePercent: AlertPercent.pipe(Schema.withDecodingDefault(Effect.succeed(10))),
+});
+const TemperatureAlertRule = Schema.Struct({
+  enabled: alertRuleEnabled(true),
+  celsius: AlertCelsius.pipe(Schema.withDecodingDefault(Effect.succeed(90))),
+  minutes: TemperatureMinutes.pipe(Schema.withDecodingDefault(Effect.succeed(2))),
+});
+const MemoryPressureAlertRule = Schema.Struct({
+  enabled: alertRuleEnabled(true),
+  percent: AlertPercent.pipe(Schema.withDecodingDefault(Effect.succeed(20))),
+});
+const CpuPressureAlertRule = Schema.Struct({
+  enabled: alertRuleEnabled(false),
+  percent: AlertPercent.pipe(Schema.withDecodingDefault(Effect.succeed(40))),
+});
+
+const alertRulePatch = <const Fields extends Schema.Struct.Fields>(fields: Fields) =>
+  Schema.optionalKey(Schema.Struct({ enabled: Schema.optionalKey(Schema.Boolean), ...fields }));
+
+export const MonitorAlertSettings = Schema.Struct({
+  jobWaiting: JobWaitingAlertRule.pipe(
+    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(JobWaitingAlertRule)({}))),
+  ),
+  machineUnreachable: MachineUnreachableAlertRule.pipe(
+    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(MachineUnreachableAlertRule)({}))),
+  ),
+  controllerFailure: ControllerFailureAlertRule.pipe(
+    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(ControllerFailureAlertRule)({}))),
+  ),
+  diskSpace: DiskSpaceAlertRule.pipe(
+    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(DiskSpaceAlertRule)({}))),
+  ),
+  temperature: TemperatureAlertRule.pipe(
+    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(TemperatureAlertRule)({}))),
+  ),
+  memoryPressure: MemoryPressureAlertRule.pipe(
+    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(MemoryPressureAlertRule)({}))),
+  ),
+  cpuPressure: CpuPressureAlertRule.pipe(
+    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(CpuPressureAlertRule)({}))),
+  ),
+});
+export type MonitorAlertSettings = typeof MonitorAlertSettings.Type;
+
 export const DEFAULT_WORKFLOW_SKIPPED_RUNS_KEPT = 500;
 export const MAX_WORKFLOW_SKIPPED_RUNS_KEPT = 10_000;
 const WorkflowSkippedRunsKept = Schema.Int.check(
@@ -1524,6 +1592,9 @@ export const ServerSettings = Schema.Struct({
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
   worktreeCleanup: WorktreeCleanup.pipe(Schema.withDecodingDefault(Effect.succeed(null))),
+  monitorAlerts: MonitorAlertSettings.pipe(
+    Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(MonitorAlertSettings)({}))),
+  ),
   storageCleanup: StorageCleanupSettings.pipe(
     Schema.withDecodingDefault(Effect.succeed(Schema.decodeSync(StorageCleanupSettings)({}))),
   ),
@@ -2357,6 +2428,22 @@ export const ServerSettingsPatch = Schema.Struct({
         }),
       ]),
     ),
+  ),
+  monitorAlerts: Schema.optionalKey(
+    Schema.Struct({
+      jobWaiting: alertRulePatch({ minutes: Schema.optionalKey(alertMinutes(1)) }),
+      machineUnreachable: alertRulePatch({
+        minutes: Schema.optionalKey(MachineUnreachableMinutes),
+      }),
+      controllerFailure: alertRulePatch({ minutes: Schema.optionalKey(alertMinutes(0)) }),
+      diskSpace: alertRulePatch({ freePercent: Schema.optionalKey(AlertPercent) }),
+      temperature: alertRulePatch({
+        celsius: Schema.optionalKey(AlertCelsius),
+        minutes: Schema.optionalKey(TemperatureMinutes),
+      }),
+      memoryPressure: alertRulePatch({ percent: Schema.optionalKey(AlertPercent) }),
+      cpuPressure: alertRulePatch({ percent: Schema.optionalKey(AlertPercent) }),
+    }),
   ),
   storageCleanup: Schema.optionalKey(
     Schema.Struct({

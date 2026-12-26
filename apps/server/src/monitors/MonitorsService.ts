@@ -1,6 +1,7 @@
 import {
   appendMonitorHistory,
   type HostMonitorSample,
+  type MonitorAlertsState,
   type MonitorHistory,
   type MonitorMachine,
   type MonitorsFeedEvent,
@@ -21,6 +22,7 @@ import * as ResourceMonitorBinary from "../resourceTelemetry/ResourceMonitorBina
 import { subscribeBeforeSnapshotWithoutMutex } from "../utils/subscribeBeforeSnapshot.ts";
 import * as CiSnapshotSource from "./CiSnapshotSource.ts";
 import { hostMonitorSamples } from "./HostMonitorStream.ts";
+import * as MonitorAlerts from "./MonitorAlerts.ts";
 
 type FailureReason = NonNullable<MonitorMachine["reason"]>;
 type AttemptFailure = {
@@ -30,6 +32,7 @@ type AttemptFailure = {
   readonly stderr?: string;
 };
 
+const MACHINE_ID = "local";
 const STABLE_MS = 60_000;
 const AGE_TICK_MS = 5000;
 const LOG_INTERVAL_MS = 10 * 60_000;
@@ -56,7 +59,14 @@ function formatStderr(bytes: Uint8Array, trimmed: boolean): string {
 
 export class MonitorsService extends Context.Service<
   MonitorsService,
-  { readonly subscribe: () => Stream.Stream<MonitorsFeedEvent> }
+  {
+    readonly subscribe: () => Stream.Stream<MonitorsFeedEvent>;
+    /** Unlike `subscribe`, this does not count as an open view, so it starts no 2 s samples. */
+    readonly subscribeAlerts: () => Stream.Stream<MonitorAlertsState>;
+    /** Hides one problem from every client for an hour. An unknown id changes nothing. */
+    readonly snoozeAlert: (id: string) => Effect.Effect<void>;
+    readonly unsnoozeAlert: (id: string) => Effect.Effect<void>;
+  }
 >()("t3/monitors/MonitorsService") {}
 
 const make = Effect.gen(function* () {
@@ -71,6 +81,7 @@ const make = Effect.gen(function* () {
   let latest: HostMonitorSample | null = null;
   let lastSampleAtMs: number | null = null;
   let history: MonitorHistory = { recent: [], minute: [] };
+  let recentSinceFailure: MonitorHistory["recent"] = [];
   let status: MonitorMachine["status"] = "starting";
   let reason: MonitorMachine["reason"] = null;
   let delay = 1000;
@@ -84,11 +95,18 @@ const make = Effect.gen(function* () {
   } | null = null;
 
   const readMachine = Effect.map(Clock.currentTimeMillis, (now): Omit<MonitorMachine, "label"> => ({
-    id: "local",
+    id: MACHINE_ID,
     status,
     reason,
     ageMs: lastSampleAtMs === null ? null : Math.max(0, now - lastSampleAtMs),
     latest,
+  }));
+
+  const { machineChanged, ...alerts } = yield* MonitorAlerts.make(() => ({
+    id: MACHINE_ID,
+    latest,
+    failed: reason !== null,
+    recent: recentSinceFailure,
   }));
 
   const publish = Effect.fn("MonitorsService.publish")(function* (
@@ -101,10 +119,14 @@ const make = Effect.gen(function* () {
           latest = sample;
           lastSampleAtMs = yield* Clock.currentTimeMillis;
           history = appendMonitorHistory(history, sample);
+          const sinceFailure = { recent: recentSinceFailure, minute: [] };
+          recentSinceFailure = appendMonitorHistory(sinceFailure, sample).recent;
         }
+        if (failure !== null) recentSinceFailure = [];
         status = failure === null ? "live" : latest === null ? "unavailable" : "stale";
         reason = failure;
         yield* PubSub.publish(changes, yield* readMachine);
+        yield* machineChanged;
       }),
     );
   });
@@ -293,7 +315,7 @@ const make = Effect.gen(function* () {
     );
   }, Stream.unwrap);
 
-  return MonitorsService.of({ subscribe });
+  return MonitorsService.of({ subscribe, ...alerts });
 });
 
 export const layer = Layer.effect(MonitorsService, make);
