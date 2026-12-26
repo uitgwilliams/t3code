@@ -2293,3 +2293,109 @@ it.live(
       }),
     ),
 );
+
+it.live(
+  "keeps a missing locked or unreadable checkout when inspected and skips teardown with no custom location",
+  () =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, repository, run } = yield* fixture;
+        const project = yield* repository("shop");
+        const lib = yield* repository("shop/vendor/lib");
+        const tornDown = path.join(tmp, "torn-down-default");
+        state.workspaceRoot = project;
+        state.trackedFolders = tracked(lib);
+        const taskFolders = yield* TaskFolders.TaskFolders;
+
+        const created = yield* create("default-locked", [{ path: lib }]);
+        yield* fileSystem.writeFileString(
+          path.join(project, "t3.json"),
+          JSON.stringify({
+            worktreeLayout: {
+              create: "true",
+              remove: `node -e 'require("fs").writeFileSync(process.argv[1], "ran")' ${JSON.stringify(tornDown)}`,
+            },
+          }),
+        );
+        yield* approveLayoutCommands;
+        const libCheckout = created.taskFolder.repositories[0]!.worktreePath;
+        yield* run(lib, "worktree", "lock", "--reason", "hold", libCheckout);
+        yield* fileSystem.remove(libCheckout, { recursive: true });
+
+        const allowInspect = () =>
+          Effect.succeed({ keep: null, force: false, allowUntracked: false });
+
+        // 1. Inspected removal (storage cleanup path) with no custom location known:
+        // keeps locked missing checkout, preserves mapping, skips teardown, leaves Git metadata intact.
+        const inspectedLocked = yield* taskFolders.remove({
+          root: created.taskFolder.root,
+          force: false,
+          forget: true,
+          projectCommands: "permitted",
+          inspect: allowInspect,
+        });
+        assert.isTrue(
+          inspectedLocked.kept.some(
+            (entry) => entry.path === libCheckout && entry.reason.toLowerCase().includes("locked"),
+          ),
+        );
+        assert.isFalse(yield* fileSystem.exists(tornDown));
+        assert.deepEqual(yield* taskFolders.find(created.taskFolder.root), created.taskFolder);
+        assert.include(yield* run(lib, "worktree", "list", "--porcelain"), "default-locked");
+
+        // 2. Explicit removal with no custom location known also skips teardown when missing and locked.
+        const explicitLocked = yield* taskFolders.remove({
+          root: created.taskFolder.root,
+          force: true,
+          forget: true,
+          projectCommands: "permitted",
+        });
+        assert.isTrue(
+          explicitLocked.kept.some(
+            (entry) => entry.path === libCheckout && entry.reason.toLowerCase().includes("locked"),
+          ),
+        );
+        assert.isFalse(yield* fileSystem.exists(tornDown));
+        assert.deepEqual(yield* taskFolders.find(created.taskFolder.root), created.taskFolder);
+
+        // 3. Unreadable Git worktree listing when inspected fails closed and skips teardown.
+        yield* run(lib, "worktree", "unlock", libCheckout);
+        yield* fileSystem.rename(path.join(lib, ".git"), path.join(lib, ".git-away"));
+        const unreadable = yield* taskFolders
+          .remove({
+            root: created.taskFolder.root,
+            force: false,
+            forget: true,
+            projectCommands: "permitted",
+            inspect: allowInspect,
+          })
+          .pipe(
+            Effect.ensuring(
+              fileSystem
+                .rename(path.join(lib, ".git-away"), path.join(lib, ".git"))
+                .pipe(Effect.ignore),
+            ),
+          );
+        assert.isTrue(
+          unreadable.kept.some(
+            (entry) => entry.path === libCheckout && entry.reason.includes("could not be read"),
+          ),
+        );
+        assert.isFalse(yield* fileSystem.exists(tornDown));
+        assert.deepEqual(yield* taskFolders.find(created.taskFolder.root), created.taskFolder);
+
+        // Near-miss control: unlocked missing checkout when inspected forgets mapping without deleting Git metadata.
+        const inspectedUnlocked = yield* taskFolders.remove({
+          root: created.taskFolder.root,
+          force: false,
+          forget: true,
+          projectCommands: "permitted",
+          inspect: allowInspect,
+        });
+        assert.isEmpty(inspectedUnlocked.kept);
+        assert.isNull(yield* taskFolders.find(created.taskFolder.root));
+        assert.isTrue(yield* fileSystem.exists(tornDown));
+        assert.include(yield* run(lib, "worktree", "list", "--porcelain"), "default-locked");
+      }),
+    ),
+);

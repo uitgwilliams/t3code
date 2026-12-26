@@ -7573,5 +7573,95 @@ describe("bounded storage cleanup sweeps", () => {
           }),
         ),
     );
+
+    it.live(
+      "keeps a missing locked task-folder checkout and skips teardown with no custom location",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            const fixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnDelete: true,
+              worktreeAfterDays: null,
+              worktreeSettledAfterDays: null,
+            });
+            const apiPath = `${fixture.repo}/dist/api`;
+            yield* fixture.fs.makeDirectory(apiPath, { recursive: true });
+            yield* fixture.command(apiPath, ["init", "-b", "main"]);
+            yield* fixture.command(apiPath, ["config", "user.email", "cleanup@example.test"]);
+            yield* fixture.command(apiPath, ["config", "user.name", "Cleanup test"]);
+            yield* fixture.fs.writeFileString(`${apiPath}/tracked.txt`, "original\n");
+            yield* fixture.command(apiPath, ["add", "."]);
+            yield* fixture.command(apiPath, ["commit", "-m", "initial"]);
+            yield* fixture.command(apiPath, ["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+            const context = yield* Layer.build(
+              layerTaskFoldersWithGit({
+                refreshIndexBeforeReturning: true,
+                workspaceRoot: fixture.repo,
+                trackedFolders: [{ name: "api", path: apiPath }],
+                thread: null,
+              }).pipe(Layer.provide(NodeCrypto.layer)),
+            );
+            const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+            const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+            const { taskFolder } = yield* taskFolders.create({
+              plan: plan!,
+              branch: "task-locked",
+              projectStart: { refName: "main", baseRefName: "main" },
+              startFromOrigin: false,
+              projectCommands: "permitted",
+            });
+            const tornDown = `${fixture.config.stateDir}/torn-down-locked`;
+            yield* fixture.fs.writeFileString(
+              `${fixture.repo}/t3.json`,
+              JSON.stringify({
+                worktreeLayout: {
+                  create: "true",
+                  remove: `node -e 'require("fs").writeFileSync(process.argv[1], "ran")' ${JSON.stringify(tornDown)}`,
+                },
+              }),
+            );
+            yield* Effect.provideContext(approveLayoutCommands, context);
+            const apiCheckout = taskFolder.repositories[0]!.worktreePath;
+            yield* fixture.command(apiPath, ["worktree", "lock", "--reason", "hold", apiCheckout]);
+            yield* fixture.fs.remove(apiCheckout, { recursive: true });
+
+            fixture.setTaskFolders(taskFolders);
+            fixture.setThreads([]);
+            fixture.setDeletedThreads([
+              shell({
+                id: ThreadId.make("deleted-locked-task"),
+                branch: "task-locked",
+                worktreePath: taskFolder.root,
+                deletedAt: at(-20 * DAY_MS),
+              }),
+            ]);
+
+            const lockedReport = yield* fixture.service.runNow;
+            expect(lockedReport.entries.find((entry) => entry.path === apiCheckout)).toMatchObject({
+              outcome: "kept",
+              reason: expect.stringMatching(/locked/i),
+            });
+            expect(yield* taskFolders.find(taskFolder.root)).toEqual(taskFolder);
+            expect(yield* fixture.fs.exists(tornDown)).toBe(false);
+            expect(
+              (yield* fixture.command(apiPath, ["worktree", "list", "--porcelain"])).stdout,
+            ).toContain("task-locked");
+
+            // Near-miss control: once unlocked, storage cleanup forgets the mapping without deleting Git metadata.
+            yield* fixture.command(apiPath, ["worktree", "unlock", apiCheckout]);
+            const unlockedReport = yield* fixture.service.runNow;
+            expect(
+              unlockedReport.entries.find((entry) => entry.path === apiCheckout),
+            ).toBeUndefined();
+            expect(yield* taskFolders.find(taskFolder.root)).toBeNull();
+            expect(yield* fixture.fs.exists(tornDown)).toBe(true);
+            expect(
+              (yield* fixture.command(apiPath, ["worktree", "list", "--porcelain"])).stdout,
+            ).toContain("task-locked");
+          }),
+        ),
+    );
   });
 });

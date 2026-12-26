@@ -1098,6 +1098,46 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const missingLockRefusal = Effect.fnUntraced(function* (checkout: TaskFolderCheckout) {
+    const ceiling = path.dirname(yield* rootGuard.resolveLocation(checkout.repositoryPath));
+    const list = (args: ReadonlyArray<string>) =>
+      gitDriver
+        .execute({
+          operation: "TaskFolders.missingLockRefusal",
+          cwd: checkout.repositoryPath,
+          args,
+          env: { GIT_CEILING_DIRECTORIES: ceiling },
+          allowNonZeroExit: true,
+          maxOutputBytes: 16 * 1024 * 1024,
+        })
+        .pipe(Effect.orElseSucceed(() => null));
+    const nul = yield* list(["worktree", "list", "--porcelain", "-z"]);
+    const raw = nul?.exitCode === 0 ? nul : yield* list(["worktree", "list", "--porcelain"]);
+    if (!raw || raw.exitCode !== 0 || raw.stdoutTruncated)
+      return "Git worktree registration could not be read";
+    const stdout =
+      raw === nul ? raw.stdout : raw.stdout.replaceAll("\r\n", "\n").replaceAll("\n", "\0");
+    const norm = (p: string) => path.normalize(path.resolve(p));
+    const fold = (p: string) =>
+      hostPlatform === "win32" || hostPlatform === "darwin" ? p.toLowerCase() : p;
+    const target = norm(checkout.worktreePath);
+    const resolved = norm(yield* rootGuard.resolveLocation(checkout.worktreePath));
+    let resolvedLocked: boolean | null = null;
+    const folded: boolean[] = [];
+    for (const record of stdout.split("\0\0")) {
+      const [header, ...fields] = record.split("\0");
+      if (!header?.startsWith("worktree ")) continue;
+      const entry = norm(header.slice("worktree ".length));
+      const locked = fields.some((f) => f === "locked" || f.startsWith("locked "));
+      if (entry === target) return locked ? "Git worktree is locked" : null;
+      if (entry === resolved) resolvedLocked = locked;
+      if (fold(entry) === fold(target) || fold(entry) === fold(resolved)) folded.push(locked);
+    }
+    if (resolvedLocked !== null) return resolvedLocked ? "Git worktree is locked" : null;
+    if (folded.length > 1) return "Multiple registered worktrees match ignoring letter case";
+    return folded[0] ? "Git worktree is locked" : null;
+  });
+
   const removeLocked = Effect.fn("TaskFolders.remove")(function* (
     taskFolder: TaskFolder,
     input: Omit<Parameters<TaskFolders["Service"]["remove"]>[0], "root"> & {
@@ -1134,7 +1174,10 @@ const make = Effect.gen(function* () {
         if (input.checkUnused) yield* input.checkUnused;
         for (const checkout of checkouts) {
           if ((yield* missingForgetRefusal(checkout.worktreePath)) !== null) return false;
-          if (!(yield* exists(checkout.worktreePath))) continue;
+          if (!(yield* exists(checkout.worktreePath))) {
+            if ((yield* missingLockRefusal(checkout)) !== null) return false;
+            continue;
+          }
           if ((yield* inspect(checkout, "teardown")).keep !== null) return false;
         }
         if (!taskFolder.projectIsWorktree && (yield* missingForgetRefusal(taskFolder.projectPath)))
@@ -1180,6 +1223,12 @@ const make = Effect.gen(function* () {
               ),
             );
           if (!pruned) return false;
+        } else if (laidOut) {
+          const locked = yield* missingLockRefusal(checkout);
+          if (locked !== null) {
+            kept.push({ path: checkout.worktreePath, reason: locked });
+            return false;
+          }
         }
         const afterRefusal = (yield* exists(checkout.worktreePath))
           ? "worktree reappeared during removal"

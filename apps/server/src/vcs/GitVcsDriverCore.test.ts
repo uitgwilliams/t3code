@@ -9,6 +9,7 @@ import * as NodeURL from "node:url";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { AGENT_OOM_SCORE_ADJ } from "@t3tools/shared/AgentScope";
+import { XcodeGitLocation } from "@t3tools/shared/shell";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { assert, it, describe } from "@effect/vitest";
 import { afterAll, vi } from "vite-plus/test";
@@ -48,6 +49,7 @@ import {
 } from "@t3tools/contracts/review";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
 import * as ServerConfig from "../config.ts";
+import { makeWorktreeRootGuard } from "../worktreeRootGuard.ts";
 import {
   defaultCheckoutWorkers,
   isNonRepositoryGitStderr,
@@ -10131,6 +10133,66 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         yield* fileSystem.rename(`${awayPath}-unmounted`, awayPath);
         assert.equal(yield* git(awayPath, ["status", "--porcelain"]), "");
       }),
+    );
+
+    it.effect.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
+      "prefers exact path match and refuses ambiguous case-folded pruneWorktrees on darwin",
+      () =>
+        Effect.gen(function* () {
+          const cwd = yield* makeTmpDir();
+          const { initialBranch } = yield* initRepoWithCommit(cwd);
+          const pathService = yield* Path.Path;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const customRoot = yield* makeTmpDir("git-worktrees-custom-");
+          const darwinLayer = Layer.fresh(layerServerConfig).pipe(
+            Layer.provideMerge(Layer.succeed(HostProcess.Platform, "darwin")),
+            Layer.provideMerge(Layer.succeed(XcodeGitLocation, () => "/usr/bin/git")),
+          );
+
+          yield* Effect.gen(function* () {
+            const config = yield* ServerConfig.ServerConfig;
+            const guard = yield* makeWorktreeRootGuard;
+            yield* guard.claim(customRoot, customRoot);
+            const driver = yield* GitVcsDriver.make;
+            const upperPath = pathService.join(config.worktreesDir, "repo", "ABC");
+            const lowerPath = pathService.join(config.worktreesDir, "repo", "abc");
+            const mixedPath = pathService.join(config.worktreesDir, "repo", "Abc");
+            yield* driver.createWorktree({
+              cwd,
+              path: upperPath,
+              refName: initialBranch,
+              newRefName: "feature/upper",
+            });
+            yield* driver.createWorktree({
+              cwd,
+              path: lowerPath,
+              refName: initialBranch,
+              newRefName: "feature/lower",
+            });
+            yield* fileSystem.remove(upperPath, { recursive: true });
+            yield* fileSystem.remove(lowerPath, { recursive: true });
+
+            // Ambiguous case-folded path with no exact match: refuse and keep both registrations.
+            const ambiguous = yield* driver
+              .pruneWorktrees({ cwd, path: mixedPath })
+              .pipe(Effect.flip);
+            assert.include(ambiguous.message, "Multiple registered worktrees");
+            const afterAmbiguous = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+            assert.include(afterAmbiguous, "feature/upper");
+            assert.include(afterAmbiguous, "feature/lower");
+
+            // Exact match is preferred over an earlier case-folded registration.
+            yield* driver.pruneWorktrees({ cwd, path: lowerPath });
+            const afterExact = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+            assert.include(afterExact, "feature/upper");
+            assert.notInclude(afterExact, "feature/lower");
+
+            // Near-miss control: when only one case-folded match exists, it is still forgotten.
+            yield* driver.pruneWorktrees({ cwd, path: lowerPath });
+            const afterSingleFold = yield* git(cwd, ["worktree", "list", "--porcelain"]);
+            assert.notInclude(afterSingleFold, "feature/upper");
+          }).pipe(Effect.provide(darwinLayer));
+        }),
     );
 
     it.effect("removes a worktree when git worktree remove emits over 1 MB of output", () =>

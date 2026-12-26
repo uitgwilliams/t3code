@@ -12033,26 +12033,42 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         else if (current !== null && line === wantRef) branchRegistered = current;
       }
     }
-    const foldPath = (p: string) => {
-      const normalized = path.normalize(path.resolve(p));
-      return hostPlatform === "win32" || hostPlatform === "darwin"
-        ? normalized.toLowerCase()
-        : normalized;
-    };
-    const targetKeys = new Set([
-      foldPath(target),
-      foldPath(yield* worktreeRootGuard.resolveLocation(target)),
-    ]);
-    const matchedTarget = listFailed
-      ? target
-      : (registeredPaths.find((p) => targetKeys.has(foldPath(p))) ?? null);
+    const normPath = (p: string) => path.normalize(path.resolve(p));
+    const foldPath = (p: string) =>
+      hostPlatform === "win32" || hostPlatform === "darwin"
+        ? normPath(p).toLowerCase()
+        : normPath(p);
+    const resolvedTarget = yield* worktreeRootGuard.resolveLocation(target);
+    const exactTarget = normPath(target);
+    const exactResolved = normPath(resolvedTarget);
+    const foldedKeys = new Set([foldPath(target), foldPath(resolvedTarget)]);
+    let matchedTarget: string | null = target;
+    if (!listFailed) {
+      const exactMatch =
+        registeredPaths.find((p) => normPath(p) === exactTarget) ??
+        registeredPaths.find((p) => normPath(p) === exactResolved);
+      if (exactMatch !== undefined) {
+        matchedTarget = exactMatch;
+      } else {
+        const foldedMatches = registeredPaths.filter((p) => foldedKeys.has(foldPath(p)));
+        if (foldedMatches.length > 1) {
+          return yield* new GitCommandError({
+            operation: "GitVcsDriver.pruneWorktrees",
+            command: "git worktree list",
+            cwd: input.cwd,
+            detail: `Multiple registered worktrees match "${target}" ignoring letter case`,
+          });
+        }
+        matchedTarget = foldedMatches[0] ?? null;
+      }
+    }
     const held =
       input.branch === undefined
         ? null
         : (branchRegistered ?? ((yield* readBranchWorktree(input.cwd, input.branch)) || null));
     const candidates = new Map<string, string>();
     for (const candidate of [matchedTarget, held]) {
-      if (candidate !== null) candidates.set(foldPath(candidate), candidate);
+      if (candidate !== null) candidates.set(normPath(candidate), candidate);
     }
 
     const existsSafe = (p: string) => fileSystem.exists(p).pipe(Effect.orElseSucceed(() => true));
