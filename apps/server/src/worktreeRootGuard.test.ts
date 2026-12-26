@@ -881,3 +881,280 @@ it.live(
       }),
     ),
 );
+
+it.live(
+  "refuses if the folder or published marker changes between publish and record save, while concurrent first use succeeds (V-1, R-1)",
+  () =>
+    run(({ fileSystem, path, config, parent, drive, refused }) =>
+      Effect.gen(function* () {
+        const marker = path.join(drive, WORKTREE_ROOT_MARKER);
+        const recordsDir = path.join(config.stateDir, "worktree-roots");
+
+        // Case A: folder swapped with another folder carrying a foreign marker after publish and
+        // after pre-read verification, right before readRegular reads the marker.
+        let published = false;
+        let swapped = false;
+        const swapBeforeRead = yield* makeWorktreeRootGuard.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            link: (from, to) =>
+              fileSystem.link(from, to).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    if (path.resolve(to) === path.resolve(marker)) published = true;
+                  }),
+                ),
+              ),
+            lstat: (target) =>
+              (published && !swapped && path.resolve(target) === path.resolve(marker)
+                ? Effect.sync(() => {
+                    swapped = true;
+                  }).pipe(
+                    Effect.andThen(fileSystem.rename(drive, `${drive}-ours`)),
+                    Effect.andThen(fileSystem.makeDirectory(drive)),
+                    Effect.andThen(fileSystem.writeFileString(marker, "foreign-marker-id")),
+                  )
+                : Effect.void
+              ).pipe(Effect.andThen(fileSystem.lstat(target))),
+          }),
+        );
+        yield* refused(swapBeforeRead.claim(path.join(drive, "repo", "a"), drive));
+        assert.isTrue(swapped);
+        assert.isFalse(yield* fileSystem.exists(recordsDir));
+
+        // Case B: same directory inode, but marker replaced after this call published its own id.
+        const driveB = path.join(parent, "drive-replaced-marker");
+        const markerB = path.join(driveB, WORKTREE_ROOT_MARKER);
+        let publishedB = false;
+        let replacedB = false;
+        const replaceAfterPublish = yield* makeWorktreeRootGuard.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            link: (from, to) =>
+              fileSystem.link(from, to).pipe(
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    if (path.resolve(to) === path.resolve(markerB)) publishedB = true;
+                  }),
+                ),
+              ),
+            lstat: (target) =>
+              (publishedB && !replacedB && path.resolve(target) === path.resolve(markerB)
+                ? Effect.sync(() => {
+                    replacedB = true;
+                  }).pipe(
+                    Effect.andThen(fileSystem.remove(markerB, { force: true })),
+                    Effect.andThen(fileSystem.writeFileString(markerB, "unexpected-other-id")),
+                  )
+                : Effect.void
+              ).pipe(Effect.andThen(fileSystem.lstat(target))),
+          }),
+        );
+        yield* refused(replaceAfterPublish.claim(path.join(driveB, "repo", "b"), driveB));
+        assert.isTrue(replacedB);
+        assert.isFalse(yield* fileSystem.exists(recordsDir));
+
+        // Near miss 1: two T3 processes racing to mark the same new folder both succeed.
+        const sharedNew = path.join(parent, "drive-concurrent");
+        const guard1 = yield* makeWorktreeRootGuard;
+        const guard2 = yield* makeWorktreeRootGuard;
+        yield* Effect.all(
+          [
+            guard1.claim(path.join(sharedNew, "repo", "p1"), sharedNew),
+            guard2.claim(path.join(sharedNew, "repo", "p2"), sharedNew),
+          ],
+          { concurrency: "unbounded" },
+        );
+        assert.isNotEmpty(
+          yield* fileSystem.readFileString(path.join(sharedNew, WORKTREE_ROOT_MARKER)),
+        );
+
+        // Near miss 2: ordinary first use still succeeds and records its marker.
+        const fresh = path.join(parent, "drive-fresh");
+        yield* guard1.claim(path.join(fresh, "repo", "ok"), fresh);
+        assert.isNotEmpty(yield* fileSystem.readFileString(path.join(fresh, WORKTREE_ROOT_MARKER)));
+      }),
+    ),
+);
+
+it.live(
+  "does not let a case-only custom root block or create folders on case-sensitive macOS while still handling case-insensitive volumes (V-2, R-4)",
+  () =>
+    run(({ fileSystem, path, config, parent, cwd, refused, saveSettings }) =>
+      Effect.gen(function* () {
+        const lowerDefault = path.join(parent, "worktrees");
+        const upperCustom = path.join(parent, "Worktrees");
+        const recordsDir = path.join(config.stateDir, "worktree-roots");
+        yield* fileSystem.makeDirectory(lowerDefault, { recursive: true });
+        yield* saveSettings(
+          JSON.stringify({ worktreesDirectory: "", previousWorktreesDirectories: [upperCustom] }),
+        );
+        const darwinConfig = { ...config, worktreesDir: lowerDefault };
+        const darwinDriver = yield* GitVcsDriver.make.pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(ServerConfig.ServerConfig, darwinConfig),
+        );
+
+        // Case-sensitive macOS: unused non-existent /p/Worktrees must not block or be created by default write.
+        const def1 = yield* darwinDriver.createWorktree(
+          { cwd, path: null, refName: "main", newRefName: "default-case-unused" },
+          { worktreesDirectory: "" },
+        );
+        assert.isTrue(yield* fileSystem.exists(def1.worktree.path));
+        assert.isFalse(yield* fileSystem.exists(upperCustom));
+        assert.isFalse(yield* fileSystem.exists(recordsDir));
+
+        // Once /p/Worktrees exists and is marked, switching back to default "" must still work.
+        const cust1 = yield* darwinDriver.createWorktree(
+          { cwd, path: null, refName: "main", newRefName: "custom-case-marked" },
+          { worktreesDirectory: upperCustom },
+        );
+        assert.isTrue(yield* fileSystem.exists(cust1.worktree.path));
+        const def2 = yield* darwinDriver.createWorktree(
+          { cwd, path: null, refName: "main", newRefName: "default-after-marked-case" },
+          { worktreesDirectory: "" },
+        );
+        assert.isTrue(yield* fileSystem.exists(def2.worktree.path));
+
+        // Nothing is created before destination is known to belong there (neither default nor custom exists).
+        const freshLower = path.join(parent, "uncreated-wt");
+        const freshUpper = path.join(parent, "Uncreated-wt");
+        const freshGuard = yield* makeWorktreeRootGuard.pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(ServerConfig.ServerConfig, {
+            ...config,
+            worktreesDir: freshLower,
+            stateDir: path.join(parent, "fresh-state"),
+          }),
+        );
+        yield* refused(freshGuard.claim(path.join(freshLower, "repo", "wt"), "", [freshUpper]));
+        assert.isFalse(yield* fileSystem.exists(freshUpper));
+        assert.isFalse(
+          yield* fileSystem.exists(path.join(parent, "fresh-state", "worktree-roots")),
+        );
+
+        // Near misses on a volume that ignores letter case:
+        // map any casing of `ciRoot` onto one real directory so stat/realPath/reads share dev+ino.
+        const ciBase = path.join(parent, "ci-vol");
+        const ciCanonical = path.join(ciBase, "Worktrees");
+        const ciLower = path.join(ciBase, "worktrees");
+        yield* fileSystem.makeDirectory(ciBase, { recursive: true });
+        const mapCi = (target: string) => {
+          const resolved = path.resolve(target);
+          const lowerPrefix = ciLower.toLowerCase();
+          if (
+            resolved.toLowerCase() === lowerPrefix ||
+            resolved.toLowerCase().startsWith(`${lowerPrefix}${path.sep}`)
+          ) {
+            return `${ciCanonical}${resolved.slice(ciLower.length)}`;
+          }
+          return target;
+        };
+        const ciFs: FileSystem.FileSystem = {
+          ...fileSystem,
+          exists: (target) => fileSystem.exists(mapCi(target)),
+          stat: (target) => fileSystem.stat(mapCi(target)),
+          lstat: (target) => fileSystem.lstat(mapCi(target)),
+          realPath: (target) => fileSystem.realPath(mapCi(target)),
+          readDirectory: (target, options) => fileSystem.readDirectory(mapCi(target), options),
+          readFileString: (target, encoding) => fileSystem.readFileString(mapCi(target), encoding),
+          writeFileString: (target, data, options) =>
+            fileSystem.writeFileString(mapCi(target), data, options),
+          makeDirectory: (target, options) => fileSystem.makeDirectory(mapCi(target), options),
+          link: (from, to) => fileSystem.link(mapCi(from), mapCi(to)),
+          rename: (from, to) => fileSystem.rename(mapCi(from), mapCi(to)),
+          remove: (target, options) => fileSystem.remove(mapCi(target), options),
+        };
+        const ciState = path.join(parent, "ci-state");
+        const ciGuard = yield* makeWorktreeRootGuard.pipe(
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(FileSystem.FileSystem, ciFs),
+          Effect.provideService(ServerConfig.ServerConfig, {
+            ...config,
+            stateDir: ciState,
+            settingsPath: path.join(ciState, "settings.json"),
+          }),
+        );
+        // Case-only spelling of the same mounted folder succeeds.
+        yield* ciGuard.claim(path.join(ciCanonical, "repo", "a"), ciCanonical);
+        yield* ciGuard.claim(path.join(ciLower, "repo", "b"), ciCanonical);
+
+        // Missing drive with different case still refuses and creates nothing.
+        yield* fileSystem.rename(ciCanonical, `${ciCanonical}-unplugged`);
+        yield* refused(ciGuard.claim(path.join(ciLower, "repo", "c"), ""));
+        assert.isFalse(yield* fileSystem.exists(ciCanonical));
+        assert.isFalse(yield* fileSystem.exists(ciLower));
+      }),
+    ),
+);
+
+it.live(
+  "rechecks location right before checkout-cache register when drive is lost after parent mkdir (V-5, R-2)",
+  () =>
+    run(({ fileSystem, path, config, cwd, drive, refused, unplug, branches }) =>
+      Effect.gen(function* () {
+        const cloner = (source: string, destination: string) =>
+          Effect.try({
+            try: () => void NodeChildProcess.execFileSync("cp", ["-a", source, destination]),
+            catch: (cause) => new CheckoutCloner.CheckoutCloneError({ source, destination, cause }),
+          });
+        const baseDriver = yield* GitVcsDriver.make.pipe(
+          Effect.provideService(CheckoutCloner.CheckoutCloner, cloner),
+        );
+        const warmPath = (yield* baseDriver.createWorktree(
+          { cwd, path: null, refName: "main", newRefName: "cache-seed-v5" },
+          { worktreesDirectory: drive, fastCheckout: false },
+        )).worktree.path;
+        const cache = (yield* makeWorktreeCheckoutCache({
+          cacheDir: config.worktreeCheckoutCacheDir,
+          execute: baseDriver.execute,
+        }).pipe(Effect.provideService(CheckoutCloner.CheckoutCloner, cloner)))!;
+        yield* cache
+          .build(warmPath, 0, "0")
+          .pipe(Effect.provideService(CheckoutCloner.CheckoutCloner, cloner));
+
+        const expectedParent = path.join(drive, path.basename(cwd));
+        let unpluggedBeforeRegister = false;
+        let registerCalls = 0;
+        const delegate = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (
+            ChildProcess.isStandardCommand(command) &&
+            command.args.includes("worktree") &&
+            command.args.includes("add") &&
+            command.args.includes("--no-checkout")
+          ) {
+            registerCalls += 1;
+          }
+          return delegate.spawn(command);
+        });
+        const cacheDriver = yield* GitVcsDriver.make.pipe(
+          Effect.provideService(CheckoutCloner.CheckoutCloner, cloner),
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            stat: (target) =>
+              fileSystem.stat(target).pipe(
+                Effect.tap(() =>
+                  !unpluggedBeforeRegister && path.resolve(target) === path.resolve(expectedParent)
+                    ? Effect.sync(() => {
+                        unpluggedBeforeRegister = true;
+                      }).pipe(Effect.andThen(unplug()))
+                    : Effect.void,
+                ),
+              ),
+          }),
+        );
+        yield* refused(
+          cacheDriver.createWorktree(
+            { cwd, path: null, refName: "main", newRefName: "cache-lost-before-register" },
+            { worktreesDirectory: drive, fastCheckout: true },
+          ),
+        );
+        assert.isTrue(unpluggedBeforeRegister);
+        assert.equal(registerCalls, 0);
+        assert.isFalse(yield* fileSystem.exists(drive));
+        assert.notInclude(yield* branches, "cache-lost-before-register");
+      }),
+    ),
+);

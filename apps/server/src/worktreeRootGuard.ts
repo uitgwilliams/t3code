@@ -109,18 +109,17 @@ export const makeWorktreeRootGuard = Effect.gen(function* () {
   };
   const recordPath = (key: string) =>
     path.join(recordsDir, NodeCrypto.createHash("sha256").update(fold(key)).digest("hex"));
-  const sameFolder = Effect.fnUntraced(function* (a: string, b: string) {
-    const ia = yield* okOrNull(fs.stat(a));
-    const ib = ia ? yield* okOrNull(fs.stat(b)) : null;
-    return ia !== null && ib !== null && sameInfo(ia, ib, "Directory");
+  const sameFolder = Effect.fnUntraced(function* (a: string, b: string, missing = false) {
+    const [ia, ib] = yield* Effect.all([okOrNull(fs.stat(a)), okOrNull(fs.stat(b))]);
+    return ia ? ib !== null && sameInfo(ia, ib, "Directory") : missing && ib === null;
   });
-  const containsPhysical = (root: string, target: string) => {
+  const containsPhysical = (root: string, target: string, missing = false) => {
     if (contains(root, target, true)) return Effect.succeed(true);
     if (!caseFold || !contains(root, target)) return Effect.succeed(false);
     let p = target;
     for (const s of path.relative(fold(root), fold(target)).split(path.sep))
       if (s) p = path.dirname(p);
-    return sameFolder(root, p);
+    return sameFolder(root, p, missing);
   };
 
   // Links are followed even when they dangle, as on a missing drive; cycles refuse.
@@ -167,7 +166,7 @@ export const makeWorktreeRootGuard = Effect.gen(function* () {
     const isExists = (e: FsErr) => e.reason._tag === "AlreadyExists";
     const wx = () =>
       fs.writeFileString(file, content, { flag: "wx" }).pipe(
-        Effect.catchIf(isExists, () => Effect.void),
+        Effect.catchIf(isExists, () => Effect.succeed(null)),
         Effect.tapError(() =>
           Effect.flatMap(okOrNull(fs.lstat(file)), (s) =>
             s?.type === "File" && s.size === 0n
@@ -177,12 +176,12 @@ export const makeWorktreeRootGuard = Effect.gen(function* () {
         ),
       );
     const put = keep
-      ? Effect.catch(fs.link(tmp, file), (e) => (isExists(e) ? Effect.void : wx()))
+      ? Effect.catch(fs.link(tmp, file), (e) => (isExists(e) ? Effect.succeed(null) : wx()))
       : fs.rename(tmp, file);
-    yield* Effect.ensuring(
+    return yield* Effect.ensuring(
       Effect.andThen(fs.writeFileString(tmp, content), put),
       Effect.ignore(fs.remove(tmp, { force: true })),
-    );
+    ).pipe(Effect.map((v) => (v === null ? null : content)));
   });
 
   const mapErr = (folder: string, reason: string) => (c: unknown) =>
@@ -244,11 +243,11 @@ export const makeWorktreeRootGuard = Effect.gen(function* () {
           );
           const marker = path.join(dir.real, WORKTREE_ROOT_MARKER);
           if (j.dir) yield* same;
-          if (j.found === null) yield* writeWhole(marker, NodeCrypto.randomUUID(), true);
-          yield* same;
+          const want = j.found ?? (yield* writeWhole(marker, NodeCrypto.randomUUID(), true));
           const id = yield* readRegular(marker, j.folder);
+          yield* same;
           if (id === "") return yield* err(j.folder, EMPTY_MARKER, false);
-          if (id === null || (j.found !== null && id !== j.found)) return yield* changed;
+          if (id === null || (want !== null && id !== want)) return yield* changed;
           yield* fs.makeDirectory(recordsDir, { recursive: true });
           yield* writeWhole(
             recordPath(j.key),
@@ -320,11 +319,13 @@ export const makeWorktreeRootGuard = Effect.gen(function* () {
     for (const root of snap.directories) {
       const own = byPath.get(fold(root)) ?? null;
       const cur = yield* location(root);
-      if (contains(root, lexical)) add(root, root, own, [root, cur], true);
+      if (yield* containsPhysical(root, lexical, true)) add(root, root, own, [root, cur], true);
       else add(cur, own && fold(own.realPath) === fold(cur) ? root : cur, own, [root, cur]);
       if (own && fold(own.realPath) !== fold(cur) && fold(own.realPath) !== fold(root))
         add(own.realPath, own.realPath, own, [own.realPath]);
     }
+    const has = (d: string) => Effect.forEach([lexical, real], (t) => containsPhysical(d, t, true));
+    for (const [k, [d]] of holding) if (!(yield* has(d)).some(Boolean)) holding.delete(k);
     if (
       snap.settingsUnread &&
       (snap.setting !== "" ||
@@ -339,8 +340,7 @@ export const makeWorktreeRootGuard = Effect.gen(function* () {
       if (lexRoot && !(yield* Effect.forEach(dirs, (d) => containsPhysical(d, dest))).some(Boolean))
         return yield* err(lexRoot, "its target resolves outside this worktree location", false);
     });
-    const existing = judged.flatMap((j) => (j.dir ? [j.dir.real] : []));
-    if (existing.length === judged.length) yield* checkDest(existing, real);
+    yield* checkDest(yield* Effect.forEach(judged, (j) => location(j.dir?.real ?? j.folder)), real);
     yield* checkDest(yield* Effect.forEach(judged, commitRoot), yield* location(lexical));
   }, checks.withPermits(1));
 

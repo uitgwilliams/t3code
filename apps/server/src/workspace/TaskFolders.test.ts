@@ -2437,3 +2437,124 @@ it.live(
       }),
     ),
 );
+
+it.live.skipIf(!symlinksSupported)(
+  "rechecks location right before linkFolder during linked-project restore after discovery waits (V-3, R-2)",
+  () => {
+    const state: TaskFoldersTestState = { workspaceRoot: "", trackedFolders: [], thread: null };
+    let onStat: ((target: string) => Effect.Effect<void>) | null = null;
+    const wrappedLayer = layerTaskFoldersWithGit(state).pipe(
+      Layer.provideMerge(ProjectionStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory))),
+      Layer.provideMerge(
+        GitVcsDriver.layer.pipe(
+          Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-task-folders-" })),
+          Layer.provideMerge(
+            Layer.effect(
+              FileSystem.FileSystem,
+              Effect.map(FileSystem.FileSystem, (fs) => ({
+                ...fs,
+                stat: (target) =>
+                  fs.stat(target).pipe(Effect.tap(() => (onStat ? onStat(target) : Effect.void))),
+              })),
+            ).pipe(Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+          ),
+        ),
+      ),
+    );
+    return Effect.gen(function* () {
+      const { fileSystem, path, tmp, repository } = yield* fixture;
+      const shop = path.join(tmp, "shop");
+      const api = yield* repository("shop/api");
+      yield* fileSystem.makeDirectory(path.join(shop, "docs"), { recursive: true });
+      yield* fileSystem.writeFileString(path.join(shop, "docs", "readme.txt"), "hello\n");
+      state.workspaceRoot = shop;
+      state.trackedFolders = tracked(api);
+      const worktreesDirectory = path.join(tmp, "drive", "worktrees");
+      yield* (yield* ServerSettings.ServerSettingsService).updateSettings({ worktreesDirectory });
+
+      const taskFolders = yield* TaskFolders.TaskFolders;
+      const plan = (yield* taskFolders.plan({ projectId, repositories: [{ path: api }] }))!;
+      const created = yield* taskFolders.create({
+        plan,
+        branch: "linked-restore",
+        projectStart: { refName: "main", baseRefName: "main" },
+        startFromOrigin: false,
+        projectCommands: "permitted",
+      });
+      assert.isFalse(created.taskFolder.projectIsWorktree);
+      yield* fileSystem.remove(created.taskFolder.projectPath, { recursive: true });
+
+      let unplugged = false;
+      const apiGit = path.resolve(path.join(api, ".git"));
+      onStat = (target) =>
+        !unplugged && path.resolve(target) === apiGit
+          ? Effect.sync(() => {
+              unplugged = true;
+            }).pipe(
+              Effect.andThen(
+                fileSystem
+                  .rename(worktreesDirectory, `${worktreesDirectory}-unplugged`)
+                  .pipe(Effect.orDie),
+              ),
+            )
+          : Effect.void;
+
+      const refusal = yield* taskFolders
+        .restore({
+          taskFolder: created.taskFolder,
+          branch: "linked-restore",
+          projectCommands: "permitted",
+          recreate: () => Effect.die("must not reach recreate"),
+        })
+        .pipe(Effect.flip);
+      assert.isTrue(unplugged);
+      assert.include(refusal.message, "is not available");
+      assert.isFalse(yield* fileSystem.exists(created.taskFolder.projectPath));
+      assert.isFalse(yield* fileSystem.exists(worktreesDirectory));
+    }).pipe(Effect.scoped, Effect.provide(wrappedLayer));
+  },
+);
+
+it.live.skipIf(!symlinksSupported)(
+  "addRepository does not recreate a symlink inside an empty mount point after a location refusal (V-4, R-2)",
+  () =>
+    withState((state) =>
+      Effect.gen(function* () {
+        const { fileSystem, path, tmp, repository, isLink } = yield* fixture;
+        const taskFolders = yield* TaskFolders.TaskFolders;
+        const shop = path.join(tmp, "shop");
+        const api = yield* repository("shop/api");
+        yield* fileSystem.makeDirectory(path.join(shop, "tools"), { recursive: true });
+        yield* fileSystem.writeFileString(path.join(shop, "tools", "run.sh"), "#!/bin/sh\n");
+        state.workspaceRoot = shop;
+        const worktreesDirectory = path.join(tmp, "drive", "worktrees");
+        yield* (yield* ServerSettings.ServerSettingsService).updateSettings({ worktreesDirectory });
+        const { taskFolder } = yield* create("feature-v4", [{ path: api }]);
+        state.thread = { worktreePath: taskFolder.root, branch: "feature-v4" };
+        const late = yield* repository("shop/tools/late");
+        const worktreePath = path.join(taskFolder.root, "tools", "late");
+
+        let swappedToEmptyMount = false;
+        state.onBranchListing = Effect.suspend(() => {
+          if (swappedToEmptyMount) return Effect.void;
+          swappedToEmptyMount = true;
+          return fileSystem
+            .rename(worktreesDirectory, `${worktreesDirectory}-unplugged`)
+            .pipe(
+              Effect.andThen(
+                fileSystem.makeDirectory(path.dirname(worktreePath), { recursive: true }),
+              ),
+              Effect.orDie,
+            );
+        });
+
+        const refusal = yield* taskFolders
+          .addRepository({ threadId, repositoryPath: late })
+          .pipe(Effect.flip);
+        assert.isTrue(swappedToEmptyMount);
+        assert.include(refusal.message, "is not available");
+        assert.isFalse(yield* isLink(worktreePath));
+        assert.isFalse(yield* fileSystem.exists(worktreePath));
+      }),
+    ),
+);

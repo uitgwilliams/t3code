@@ -1882,7 +1882,7 @@ const make = Effect.gen(function* () {
           }
         }).pipe(
           // Git keeps a worktree whose post-checkout hook failed; nothing records it, so it goes.
-          Effect.onError(() =>
+          Effect.onError((cause) =>
             occupied(worktreePath).pipe(
               Effect.flatMap((left) =>
                 left
@@ -1894,7 +1894,9 @@ const make = Effect.gen(function* () {
                   : Effect.void,
               ),
               Effect.ignoreCause({ log: true }),
-              Effect.andThen(relink),
+              Effect.andThen(
+                findWorktreeRootUnavailableError(Cause.squash(cause)) ? Effect.void : relink,
+              ),
             ),
           ),
           Effect.mapError(fail("add-repository", `Could not create the ${folder.name} worktree`)),
@@ -2244,12 +2246,12 @@ const make = Effect.gen(function* () {
         repositoryPath: taskFolder.projectRoot,
       });
     } else if (!(yield* exists(taskFolder.projectPath))) {
-      yield* checkRoot("create", taskFolder.projectPath);
       const project = yield* readProject("create", taskFolder.projectId);
       const tracked = yield* Effect.filter(
         (yield* trackedFolders(project)).map((folder) => path.resolve(folder.path)),
         isRepository,
       );
+      yield* checkRoot("create", taskFolder.projectPath);
       // A recorded repository the project no longer tracks still gets its worktree, never a link.
       yield* linkFolder(taskFolder.projectRoot, taskFolder.projectPath, [
         ...tracked,
