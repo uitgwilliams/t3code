@@ -112,6 +112,19 @@ if (behavior === "old") {
     sample.pressure = { ...sample.pressure, memory: { someAvg10: 99, fullAvg10: 0 } };
     process.stdout.write(JSON.stringify(sample) + "\\n", () => process.exit(4));
   }
+  // "hot 40000 100000 exit" is a hot sample at each time. The one at 160000 also has high memory.
+  if (behavior.startsWith("hot ")) {
+    sample.cpu = { ...sample.cpu, packageTempC: 95 };
+    for (const word of behavior.split(" ").slice(1)) {
+      if (word === "exit") return process.stdout.write("", () => process.exit(4));
+      sample.sampledAtMs = Number(word);
+      if (word === "160000") {
+        sample.pressure = { ...sample.pressure, memory: { someAvg10: 99, fullAvg10: 0 } };
+      }
+      process.stdout.write(JSON.stringify(sample) + "\\n");
+    }
+    setInterval(() => {}, 60000);
+  }
   if (behavior === "quiet") {
     emit();
     setInterval(() => {}, 60000);
@@ -1230,6 +1243,42 @@ it.effect("checks alerts on each sample and each failure of the collector", () =
         expect(active).toMatchObject([{ rule: "memoryPressure", value: 99 }]);
         break;
       }
+    }).pipe(Effect.provide(fixture.layer));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each([
+  ["a failure between them", ["hot 40000 100000 exit", "hot 160000"], ["memoryPressure"]],
+  ["no failure", ["hot 40000 100000 160000"], ["memoryPressure", "temperature"]],
+] as const)("counts two hot minutes of samples with %s", ([, [first, next], expected]) =>
+  Effect.gen(function* () {
+    // The samples are at most 90 s old and 60 s ahead at this time.
+    yield* TestClock.setTime(120_000);
+    const fixture = yield* helper(first);
+    yield* Effect.gen(function* () {
+      const service = yield* Monitors.MonitorsService;
+      const states = yield* Queue.unbounded<MonitorAlertsState>();
+      yield* service.subscribeAlerts().pipe(
+        Stream.runForEach((state) => Queue.offer(states, state)),
+        Effect.forkScoped,
+      );
+      const until = Effect.fnUntraced(function* (matches: (state: MonitorAlertsState) => boolean) {
+        while (true) {
+          const state = yield* Queue.take(states);
+          if (matches(state)) return state;
+        }
+      });
+      const knowsHeat = ({ cantTell }: MonitorAlertsState) =>
+        cantTell.every(({ rule }) => rule !== "temperature");
+      if (next !== undefined) {
+        yield* until(({ cantTell }) => cantTell.length > 0);
+        yield* until(knowsHeat);
+        yield* fixture.setMode(next);
+        yield* until((state) => !knowsHeat(state));
+        yield* TestClock.adjust("1 second");
+      }
+      const { active } = yield* until((state) => state.active.length > 0);
+      expect(active.map(({ rule }) => rule)).toEqual(expected);
     }).pipe(Effect.provide(fixture.layer));
   }).pipe(Effect.provide(NodeServices.layer)),
 );

@@ -5,7 +5,7 @@ import type {
   MonitorAlertsState,
   MonitorHistory,
 } from "@t3tools/contracts";
-import type { CiCurrentState } from "./CiSnapshotSource.ts";
+import { type CiCurrentState, snapshotStaleCause } from "./CiSnapshotSource.ts";
 
 const MINUTE_MS = 60_000;
 /** Three missed idle samples. The shortest "not reachable" limit is longer than this. */
@@ -71,6 +71,7 @@ export interface MonitorAlertInputs {
     readonly latest: HostMonitorSample | null;
     /** The collector's last result was not a valid sample, so `latest` is older than it. */
     readonly failed: boolean;
+    /** Only samples since the collector last failed. Nobody saw what happened before that. */
     readonly recent: MonitorHistory["recent"];
   };
   /** Null when no enabled rule reads it. */
@@ -193,7 +194,8 @@ function ciReadings(
   const waiting = { rule: "jobWaiting", machineId: null, target: null } as const;
   const controllers = { rule: "controllerFailure", machineId: null } as const;
   const snapshot = ci.state === "ok" ? ci.snapshot : null;
-  if (snapshot === null) {
+  // Judged again here, because it can expire after it was read.
+  if (snapshot === null || snapshotStaleCause(snapshot, nowMs) !== null) {
     return [
       { ...waiting, state: "unknown" },
       { ...controllers, target: null, state: "unknown" },
@@ -206,14 +208,14 @@ function ciReadings(
   const waits = (snapshot.jobs?.items ?? [])
     .filter(({ status }) => WAITING_JOB_STATUSES.has(status.toLowerCase()))
     .map(({ repo, sinceMs }) => {
-      const atMs = (repo === null ? null : checks?.get(repo)) ?? null;
+      const atMs = (repo === null ? null : checks?.atMs.get(repo)) ?? null;
       return atMs === null || sinceMs === null ? null : { atMs, sinceMs, waitedMs: atMs - sinceMs };
     });
   const longest = waits
     .filter((wait) => wait !== null)
     .toSorted((left, right) => right.waitedMs - left.waitedMs)
     .at(0);
-  const checkTimes = [...(checks?.values() ?? [])];
+  const checkTimes = [...(checks?.atMs.values() ?? [])];
   if (longest !== undefined && longest.waitedMs >= alertAfterMs) {
     readings.push({
       ...waiting,
@@ -224,8 +226,8 @@ function ciReadings(
       value: longest.waitedMs / MINUTE_MS,
     });
   } else if (
-    checks === null ||
-    checkTimes.some((atMs) => atMs === null || nowMs - atMs > REPO_CHECK_FRESH_MS) ||
+    checks?.complete !== true ||
+    checkTimes.some((atMs) => nowMs - atMs > REPO_CHECK_FRESH_MS) ||
     snapshot.jobs === null ||
     snapshot.jobs.items.length < snapshot.jobs.total ||
     // A row that could not be read may have been a waiting job.
@@ -234,10 +236,7 @@ function ciReadings(
   ) {
     readings.push({ ...waiting, state: "unknown" });
   } else {
-    const oldestCheckMs = Math.min(
-      snapshot.updatedAtMs,
-      ...checkTimes.filter((atMs) => atMs !== null),
-    );
+    const oldestCheckMs = Math.min(snapshot.updatedAtMs, ...checkTimes);
     readings.push({ ...waiting, state: "clear", atMs: oldestCheckMs });
   }
 

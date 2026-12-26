@@ -122,19 +122,21 @@ const applyHoldFreshness = (snapshot: MonitorsCiSnapshot, nowMs: number): Monito
     : snapshot;
 };
 
+export const snapshotStaleCause = (snapshot: MonitorsCiSnapshot, nowMs: number) =>
+  snapshot.updatedAtMs - nowMs > STALE_FUTURE_MS
+    ? ("future" as const)
+    : nowMs - snapshot.updatedAtMs > STALE_AGE_MS
+      ? ("age" as const)
+      : snapshot.pollFailed === true
+        ? ("poll_failed" as const)
+        : null;
+
 const evaluateFreshness = (
   snapshot: MonitorsCiSnapshot,
   nowMs: number,
   lastGoodAtMs: number,
 ): MonitorsCiState => {
-  const staleCause =
-    snapshot.updatedAtMs - nowMs > STALE_FUTURE_MS
-      ? ("future" as const)
-      : nowMs - snapshot.updatedAtMs > STALE_AGE_MS
-        ? ("age" as const)
-        : snapshot.pollFailed === true
-          ? ("poll_failed" as const)
-          : null;
+  const staleCause = snapshotStaleCause(snapshot, nowMs);
   return emptyState(staleCause === null ? "ok" : "stale", {
     staleCause,
     snapshot: applyHoldFreshness(snapshot, nowMs),

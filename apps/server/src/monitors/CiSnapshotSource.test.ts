@@ -266,7 +266,10 @@ describe("one-time CI reads", () => {
       expect(yield* Queue.take(viewer.events)).not.toHaveProperty("repoChecks");
       const fresh = yield* source.current();
       expect(fresh).toMatchObject({ state: "ok" });
-      expect(fresh.repoChecks).toEqual(new Map([["example/app", 990_000]]));
+      expect(fresh.repoChecks).toEqual({
+        atMs: new Map([["example/app", 990_000]]),
+        complete: true,
+      });
       yield* TestClock.adjust("36 seconds");
       expect(yield* source.current()).toMatchObject({ state: "stale", staleCause: "age" });
       expect(yield* Queue.size(viewer.events)).toBe(0);

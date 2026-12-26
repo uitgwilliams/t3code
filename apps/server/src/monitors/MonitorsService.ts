@@ -81,6 +81,7 @@ const make = Effect.gen(function* () {
   let latest: HostMonitorSample | null = null;
   let lastSampleAtMs: number | null = null;
   let history: MonitorHistory = { recent: [], minute: [] };
+  let recentSinceFailure: MonitorHistory["recent"] = [];
   let status: MonitorMachine["status"] = "starting";
   let reason: MonitorMachine["reason"] = null;
   let delay = 1000;
@@ -105,7 +106,7 @@ const make = Effect.gen(function* () {
     id: MACHINE_ID,
     latest,
     failed: reason !== null,
-    recent: history.recent,
+    recent: recentSinceFailure,
   }));
 
   const publish = Effect.fn("MonitorsService.publish")(function* (
@@ -118,7 +119,10 @@ const make = Effect.gen(function* () {
           latest = sample;
           lastSampleAtMs = yield* Clock.currentTimeMillis;
           history = appendMonitorHistory(history, sample);
+          const sinceFailure = { recent: recentSinceFailure, minute: [] };
+          recentSinceFailure = appendMonitorHistory(sinceFailure, sample).recent;
         }
+        if (failure !== null) recentSinceFailure = [];
         status = failure === null ? "live" : latest === null ? "unavailable" : "stale";
         reason = failure;
         yield* PubSub.publish(changes, yield* readMachine);

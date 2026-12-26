@@ -441,22 +441,29 @@ const jobBase = (o: Record<string, unknown>) => ({
 });
 
 /**
- * When the publisher last checked each repository that is active or has a listed job. Null for one
- * that has no known check. The file's own time also moves when a repository was not checked.
+ * When the publisher last checked each repository that is active or has a listed job. The file's own
+ * time also moves when a repository was not checked.
  */
-export type CiRepoChecks = ReadonlyMap<string, number | null>;
+export interface CiRepoChecks {
+  readonly atMs: ReadonlyMap<string, number>;
+  /** False when one of those repositories could not be read or has no known check. */
+  readonly complete: boolean;
+}
 
 function parseRepoChecks(
   { repo_checked_at: checkedAt, active_repos: active }: Record<string, unknown>,
   jobs: MonitorsCiSnapshot["jobs"],
-): CiRepoChecks | null {
-  if (!isRec(checkedAt) || !Array.isArray(active) || active.length > CAP.repos) return null;
-  const checks = new Map<string, number | null>();
-  for (const name of [...active.map(repo), ...(jobs?.items ?? []).map((job) => job.repo)]) {
-    if (name === null) return null;
-    checks.set(name, Object.hasOwn(checkedAt, name) ? epochMs(checkedAt[name]) || null : null);
+): CiRepoChecks {
+  const checks = isRec(checkedAt) ? checkedAt : {};
+  const activeNames = Array.isArray(active) ? active.slice(0, CAP.repos).map(repo) : [];
+  const atMs = new Map<string, number>();
+  let complete = Array.isArray(active) && active.length <= CAP.repos;
+  for (const name of [...activeNames, ...(jobs?.items ?? []).map((job) => job.repo)]) {
+    const checkMs = name !== null && Object.hasOwn(checks, name) ? epochMs(checks[name]) : null;
+    if (name !== null && checkMs) atMs.set(name, checkMs);
+    else complete = false;
   }
-  return checks;
+  return { atMs, complete };
 }
 
 export function parseCiSnapshot(bytes: Uint8Array) {

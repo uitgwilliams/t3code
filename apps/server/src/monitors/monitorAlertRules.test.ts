@@ -347,6 +347,12 @@ describe("monitor alert rules", () => {
     }
   });
 
+  const manyRepos = (count: number) =>
+    Object.fromEntries([
+      ...Array.from({ length: count - 1 }, (_, index) => [`example/r${index}`, T0]),
+      [REPO, T0],
+    ]);
+
   it.each<[string, Record<string, number | undefined> | null, number, string]>([
     ["over the limit at its check", { [REPO]: T0 }, 15 * MINUTE, "alert"],
     ["over the limit only by the file's time", { [REPO]: T0 - MINUTE }, 15 * MINUTE, "clear"],
@@ -366,9 +372,47 @@ describe("monitor alert rules", () => {
       "alert",
     ],
     ["with no check times at all", null, 15 * MINUTE, "can't tell"],
+    [
+      "over the limit beside an unreadable name",
+      { "not a repository": T0, [REPO]: T0 },
+      15 * MINUTE,
+      "alert",
+    ],
+    [
+      "under the limit beside an unreadable name",
+      { "not a repository": T0, [REPO]: T0 },
+      0,
+      "can't tell",
+    ],
+    ["over the limit in a list over the cap", manyRepos(129), 15 * MINUTE, "alert"],
+    ["under the limit in a list over the cap", manyRepos(129), 0, "can't tell"],
+    ["under the limit in a list at the cap", manyRepos(128), 0, "clear"],
   ])("judges a job %s", (_, checkedAtMs, waitedMs, expected) => {
     const ci = ciState(T0, { jobs: [job(T0 - waitedMs)], checkedAtMs });
     expect(about(monitor().check(T0, ci), "jobWaiting")).toBe(expected);
+  });
+
+  it("alerts for a late job beside one whose repository cannot be read", () => {
+    const unreadable = { ...job(T0), id: 2, repo: "not a repository" };
+    const check = (waitedMs: number) => {
+      const ci = ciState(T0, { jobs: [unreadable, job(T0 - waitedMs)] });
+      return about(monitor().check(T0, ci), "jobWaiting");
+    };
+    expect(check(15 * MINUTE)).toBe("alert");
+    expect(check(0)).toBe("can't tell");
+  });
+
+  it("cannot tell about CI from a snapshot that expired after it was read", () => {
+    const hosts = [{ host: "runner-a", state: "failed" }];
+    const late = ciState(T0, { hosts, jobs: [job(T0 - 15 * MINUTE)] });
+    const quiet = ciState(T0);
+    const lastMs = T0 + 3 * MINUTE;
+    expect(rulesOf(monitor().check(lastMs, late))).toEqual(["controllerFailure", "jobWaiting"]);
+    expect(about(monitor().check(lastMs, quiet), "jobWaiting")).toBe("clear");
+    const expired = monitor().check(lastMs + 1, late);
+    expect(about(expired, "jobWaiting")).toBe("can't tell");
+    expect(about(expired, "controllerFailure")).toBe("can't tell");
+    expect(about(monitor().check(lastMs + 1, quiet), "jobWaiting")).toBe("can't tell");
   });
 
   it("starts the 10 clear minutes again after a failed sample between two checks", () => {

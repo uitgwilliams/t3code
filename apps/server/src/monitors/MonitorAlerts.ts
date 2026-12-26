@@ -7,9 +7,10 @@ import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
-import * as PubSub from "effect/PubSub";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -29,6 +30,8 @@ import {
 } from "./monitorAlertRules.ts";
 
 const CHECK_INTERVAL = Duration.minutes(1);
+/** Longer than a save that retries a locked file, which takes about two seconds. */
+const SAVE_WAIT = Duration.seconds(3);
 const SNOOZE_MS = Duration.toMillis(Duration.hours(1));
 const STATE_FILE = "monitor-alerts.json";
 
@@ -66,7 +69,12 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
   const { stateDir } = yield* ServerConfig.ServerConfig;
   const filePath = path.join(stateDir, STATE_FILE);
   const mutex = yield* Semaphore.make(1);
+  const scope = yield* Effect.scope;
 
+  /** Null while every rule is off or the settings are not known yet. */
+  let activeRules: MonitorAlertSettings | null = null;
+  let saving: Fiber.Fiber<void> | null = null;
+  let warnedAboutSave = false;
   let savedJson: string | null = null;
   let failedJson: string | null = null;
   let previousCheckAtMs: number | null = null;
@@ -90,52 +98,93 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
       }).pipe(Effect.as(NO_ALERTS));
     }),
   );
-  // Bounded, because a save on a stuck disk holds up the checks.
-  const machineResults = yield* PubSub.sliding<MonitorAlertInputs["machine"]>(128);
   const state = yield* SubscriptionRef.make(monitorAlertsState(entries));
 
-  const save = Effect.fn("MonitorAlerts.save")(function* (retry: boolean) {
-    const json = encodeEntries(entries);
-    if (json === savedJson || (json === failedJson && !retry)) return;
-    yield* writeFileStringAtomically({ filePath, contents: json }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(Path.Path, path),
-      Effect.matchEffect({
-        onSuccess: () =>
-          Effect.sync(() => {
-            savedJson = json;
-            failedJson = null;
-          }),
-        onFailure: (error) => {
-          const isRepeat = failedJson !== null;
-          failedJson = json;
-          if (isRepeat) return Effect.void;
-          return Effect.logWarning("Monitor alerts could not be saved; retrying every minute", {
-            reason: error.reason._tag,
-          });
-        },
-      }),
-    );
+  const warnAboutSave = Effect.fn("MonitorAlerts.warnAboutSave")(function* (reason: string) {
+    if (warnedAboutSave) return;
+    warnedAboutSave = true;
+    yield* Effect.logWarning("Monitor alerts could not be saved; trying again later", { reason });
   });
 
-  const update = Effect.fn("MonitorAlerts.update")(
-    function* (
-      next: (current: MonitorAlertEntries, nowMs: number) => MonitorAlertEntries,
-      retrySave = false,
-    ) {
-      entries = next(entries, yield* Clock.currentTimeMillis);
-      // Saved first, so a restart cannot announce again what a client has already seen. A failed
-      // save does not hide the problem: a full disk is one of the things to report.
-      yield* save(retrySave);
-      const nextState = monitorAlertsState(entries);
-      const currentState = yield* SubscriptionRef.get(state);
-      if (!isSameState(nextState, currentState)) {
+  const save = Effect.fn("MonitorAlerts.save")(
+    function* (json: string) {
+      yield* writeFileStringAtomically({ filePath, contents: json });
+      savedJson = json;
+      failedJson = null;
+      warnedAboutSave = false;
+    },
+    (effect, json) =>
+      effect.pipe(
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+        Effect.catch((error) => {
+          failedJson = json;
+          return warnAboutSave(error.reason._tag);
+        }),
+        Effect.ensuring(
+          Effect.sync(() => {
+            saving = null;
+          }),
+        ),
+      ),
+  );
+  // Stuck file work ignores an interrupt, so nothing may wait for a save to end. Registered before
+  // any other work of the scope, so that it runs last and no later save can start.
+  yield* Effect.addFinalizer(() => Effect.sync(() => saving?.interruptUnsafe()));
+
+  /**
+   * Saves first, so a restart cannot announce again what a client has already seen. A save that
+   * fails or hangs does not hide the problem: a full disk is one of the things to report.
+   */
+  const show: (retrySave: boolean) => Effect.Effect<void> = Effect.fn("MonitorAlerts.show")(
+    function* (retrySave: boolean) {
+      const shown = entries;
+      const json = encodeEntries(shown);
+      // One save at a time, so an older state never replaces a newer one.
+      if (saving === null && json !== savedJson && (json !== failedJson || retrySave)) {
+        const started = yield* Effect.forkDetach(save(json)).pipe(
+          Effect.tap((fiber) =>
+            Effect.sync(() => {
+              saving = fiber;
+            }),
+          ),
+          Effect.uninterruptible,
+        );
+        const ended = yield* Fiber.await(started).pipe(Effect.timeoutOption(SAVE_WAIT));
+        if (Option.isNone(ended)) {
+          yield* warnAboutSave("TimedOut");
+          // Changes from now on are shown without a save, so the newest is saved after this one.
+          yield* Fiber.await(started).pipe(
+            Effect.andThen(Effect.suspend(() => show(false))),
+            Effect.forkIn(scope),
+          );
+        }
+      }
+      const nextState = monitorAlertsState(shown);
+      if (!isSameState(nextState, yield* SubscriptionRef.get(state))) {
         yield* SubscriptionRef.set(state, nextState);
       }
     },
-    Effect.uninterruptible,
     mutex.withPermits(1),
   );
+
+  /** Never waits for a save. The returned fiber ends once clients can see the change. */
+  const update = Effect.fn("MonitorAlerts.update")(function* (
+    next: (current: MonitorAlertEntries, nowMs: number) => MonitorAlertEntries,
+    retrySave = false,
+  ) {
+    const nowMs = yield* Clock.currentTimeMillis;
+    entries = next(entries, nowMs);
+    return yield* Effect.forkIn(show(retrySave), scope);
+  }, Effect.uninterruptible);
+
+  const checkLevels = Effect.suspend(() => {
+    const rules = activeRules;
+    if (rules === null) return Effect.void;
+    return update((current, nowMs) =>
+      evaluateMachineLevels(readMachine(), rules, current, nowMs),
+    ).pipe(Effect.asVoid);
+  });
 
   const check = Effect.fn("MonitorAlerts.check")(function* (rules: MonitorAlertSettings) {
     const usesCi = rules.jobWaiting.enabled || rules.controllerFailure.enabled;
@@ -155,23 +204,15 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
 
   const watch = Effect.fn("MonitorAlerts.watch")(function* (rules: MonitorAlertSettings) {
     if (!Object.values(rules).some(({ enabled }) => enabled)) {
-      return yield* update(() => {
-        previousCheckAtMs = null;
-        return NO_ALERTS;
-      });
+      activeRules = null;
+      previousCheckAtMs = null;
+      yield* update(() => NO_ALERTS);
+      return;
     }
-    const checkLevels = (machine: MonitorAlertInputs["machine"]) =>
-      update((current, nowMs) => evaluateMachineLevels(machine, rules, current, nowMs));
-    const results = yield* PubSub.subscribe(machineResults);
-    yield* checkLevels(readMachine());
-    yield* Effect.all(
-      [
-        check(rules).pipe(Effect.repeat(Schedule.spaced(CHECK_INTERVAL))),
-        Stream.fromSubscription(results).pipe(Stream.runForEach(checkLevels)),
-      ],
-      { concurrency: "unbounded", discard: true },
-    );
-  }, Effect.scoped);
+    activeRules = rules;
+    yield* checkLevels;
+    yield* check(rules).pipe(Effect.repeat(Schedule.spaced(CHECK_INTERVAL)));
+  });
 
   let settingsFailed = false;
   const firstSettings = settings.getSettings.pipe(
@@ -200,15 +241,15 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
   }).pipe(Effect.ignore({ log: true }), Effect.forkScoped);
 
   return {
-    /** Checks the collector's newest result, a sample or a failure. Never waits for the check. */
-    machineChanged: Effect.suspend(() => PubSub.publish(machineResults, readMachine())),
+    /** Checks the collector's newest result, a sample or a failure. */
+    machineChanged: checkLevels,
     subscribeAlerts: (): Stream.Stream<MonitorAlertsState> => SubscriptionRef.changes(state),
     snoozeAlert: Effect.fn("MonitorAlerts.snoozeAlert")((id: string) =>
       update((current, nowMs) => {
         const entry = current.get(id);
         if (entry === undefined || entry.announcedAtMs === null) return current;
         return new Map(current).set(id, { ...entry, snoozedUntilMs: nowMs + SNOOZE_MS });
-      }),
+      }).pipe(Effect.flatMap(Fiber.join)),
     ),
     unsnoozeAlert: Effect.fn("MonitorAlerts.unsnoozeAlert")((id: string) =>
       update((current) => {
@@ -216,7 +257,7 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
         return entry === undefined
           ? current
           : new Map(current).set(id, { ...entry, snoozedUntilMs: null });
-      }),
+      }).pipe(Effect.flatMap(Fiber.join)),
     ),
   };
 });
