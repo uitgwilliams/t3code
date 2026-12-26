@@ -849,7 +849,12 @@ export const make = Effect.gen(function* () {
       ),
     );
     if (admission === "refused") {
-      return { accepted: false, completed: false };
+      // The check this waited for can start the background download first.
+      return !background &&
+        backgroundDownload !== undefined &&
+        backgroundDownload.pollUnsafe() === undefined
+        ? yield* Fiber.join(backgroundDownload)
+        : { accepted: false, completed: false };
     }
 
     const offered = yield* Ref.get(updateStateRef);
@@ -1353,6 +1358,29 @@ export const make = Effect.gen(function* () {
           state: yield* Ref.get(updateStateRef),
         };
       }
+    }
+    // A running check already dropped the missing archive from the state but still offers its version.
+    const droppedVersion = retained.availableVersion;
+    if (
+      retainedVersion === null &&
+      droppedVersion !== null &&
+      (expectedVersion === undefined || droppedVersion === expectedVersion) &&
+      Option.contains(yield* Ref.get(activeUpdateActionRef), "check") &&
+      (yield* downloadedFileMissing)
+    ) {
+      const download = yield* downloadAvailableUpdate("explicit", droppedVersion);
+      if (!download.completed) {
+        return {
+          accepted: download.accepted,
+          completed: false,
+          failed: download.accepted,
+          state: yield* Ref.get(updateStateRef),
+        };
+      }
+      return {
+        ...(yield* installDownloadedUpdate(droppedVersion)),
+        state: yield* Ref.get(updateStateRef),
+      };
     }
     const result = yield* installDownloadedUpdate(expectedVersion ?? retainedVersion ?? undefined);
     return {

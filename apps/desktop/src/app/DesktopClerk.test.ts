@@ -45,6 +45,7 @@ vi.mock("electron", () => ({
       getSwitchValue: () => "",
       hasSwitch: () => false,
     },
+    on: vi.fn(),
   },
   protocol: { registerSchemesAsPrivileged: registerSchemesMock },
 }));
