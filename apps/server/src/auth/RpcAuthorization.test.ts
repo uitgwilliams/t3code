@@ -263,7 +263,16 @@ it.effect("reads alerts with diagnostics access and snoozes only with settings w
           !(tested as ReadonlyArray<string>).includes(tag),
       ),
     );
-    const state = { active: [], cantTell: [] };
+    const problem = {
+      id: "diskSpace:local:/data",
+      rule: "diskSpace",
+      machineId: "local",
+      target: "/data",
+    } as const;
+    const state = {
+      active: [{ ...problem, value: 1, announcedAtMs: 1, cantTell: false, snoozedUntilMs: null }],
+      cantTell: [],
+    };
     let calls = 0;
     const handled = Effect.sync(() => {
       calls += 1;
@@ -276,8 +285,8 @@ it.effect("reads alerts with diagnostics access and snoozes only with settings w
             group.toLayerHandler(WS_METHODS.subscribeMonitorAlerts, () =>
               Stream.fromEffect(handled),
             ),
-            group.toLayerHandler(WS_METHODS.monitorsSnoozeAlert, () => handled),
-            group.toLayerHandler(WS_METHODS.monitorsUnsnoozeAlert, () => handled),
+            group.toLayerHandler(WS_METHODS.monitorsSnoozeAlert, () => Effect.asVoid(handled)),
+            group.toLayerHandler(WS_METHODS.monitorsUnsnoozeAlert, () => Effect.asVoid(handled)),
             RpcAuthorization.layer(scopes),
           ),
         ),
@@ -295,10 +304,18 @@ it.effect("reads alerts with diagnostics access and snoozes only with settings w
     }
     expect(calls).toBe(0);
 
-    yield* reader[WS_METHODS.subscribeMonitorAlerts]({}).pipe(Stream.runDrain);
+    expect(yield* reader[WS_METHODS.subscribeMonitorAlerts]({}).pipe(Stream.runCollect)).toEqual([
+      state,
+    ]);
     const writer = yield* client([AuthSettingsWriteScope]);
-    yield* writer[WS_METHODS.monitorsSnoozeAlert]({ id: "example" });
-    yield* writer[WS_METHODS.monitorsUnsnoozeAlert]({ id: "example" });
+    for (const method of [WS_METHODS.monitorsSnoozeAlert, WS_METHODS.monitorsUnsnoozeAlert]) {
+      expect(yield* writer[method]({ id: "example" })).toBeUndefined();
+      // The answer cannot carry alert data to a caller that may not read it.
+      expect(WsRpcGroup.requests.get(method)?.successSchema.ast._tag).toBe("Void");
+    }
+    expect(
+      yield* writer[WS_METHODS.subscribeMonitorAlerts]({}).pipe(Stream.runHead, Effect.flip),
+    ).toMatchObject({ requiredPermission: AuthDiagnosticsReadScope });
     expect(calls).toBe(3);
   }),
 );

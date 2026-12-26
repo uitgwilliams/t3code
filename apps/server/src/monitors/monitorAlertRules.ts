@@ -4,8 +4,8 @@ import type {
   MonitorAlertSettings,
   MonitorAlertsState,
   MonitorHistory,
-  MonitorsCiState,
 } from "@t3tools/contracts";
+import type { CiCurrentState } from "./CiSnapshotSource.ts";
 
 const MINUTE_MS = 60_000;
 /** Three missed idle samples. The shortest "not reachable" limit is longer than this. */
@@ -14,8 +14,18 @@ const CLOCK_SKEW_MS = 60_000;
 /** Checks run once a minute, so a longer gap means that this host slept or was stopped. */
 const LATE_CHECK_MS = 150_000;
 const CLEAR_MS = 10 * MINUTE_MS;
+const REPO_CHECK_FRESH_MS = 5 * MINUTE_MS;
 
 const WAITING_JOB_STATUSES = new Set(["queued", "waiting", "pending", "requested"]);
+/** Every other controller state, known or new, says neither. */
+const DOWN_CONTROLLER_STATES = new Set(["stopped", "failed"]);
+const CLEAR_CONTROLLER_STATES = new Set(["idle", "busy", "draining", "standby", "maintenance"]);
+const LEVEL_RULES = new Set<MonitorAlertRule>([
+  "temperature",
+  "memoryPressure",
+  "cpuPressure",
+  "diskSpace",
+]);
 
 interface Problem {
   readonly rule: MonitorAlertRule;
@@ -59,10 +69,12 @@ export interface MonitorAlertInputs {
   readonly machine: {
     readonly id: string;
     readonly latest: HostMonitorSample | null;
+    /** The collector's last result was not a valid sample, so `latest` is older than it. */
+    readonly failed: boolean;
     readonly recent: MonitorHistory["recent"];
   };
   /** Null when no enabled rule reads it. */
-  readonly ci: MonitorsCiState | null;
+  readonly ci: CiCurrentState | null;
 }
 
 const problemId = ({ rule, machineId, target }: Problem) =>
@@ -82,30 +94,36 @@ function hotSinceMs(recent: MonitorHistory["recent"], latestAtMs: number, celsiu
   return sinceMs;
 }
 
-function machineReadings(
-  { id: machineId, latest, recent }: MonitorAlertInputs["machine"],
+function reachableReading(
+  { id: machineId, latest }: MonitorAlertInputs["machine"],
   rules: MonitorAlertSettings,
   nowMs: number,
   lateCheck: boolean,
-): ReadonlyArray<Reading> {
-  const readings: Array<Reading> = [];
-  const sample = latest !== null && isFresh(latest.sampledAtMs, nowMs) ? latest : null;
-
+): Reading {
   const unreachable = { rule: "machineUnreachable", machineId, target: null } as const;
   if (latest === null || lateCheck || latest.sampledAtMs - nowMs > CLOCK_SKEW_MS) {
-    readings.push({ ...unreachable, state: "unknown" });
-  } else if (sample !== null) {
-    readings.push({ ...unreachable, state: "clear", atMs: sample.sampledAtMs });
-  } else {
-    readings.push({
-      ...unreachable,
-      state: "problem",
-      atMs: nowMs,
-      sinceMs: latest.sampledAtMs,
-      alertAfterMs: rules.machineUnreachable.minutes * MINUTE_MS,
-      value: (nowMs - latest.sampledAtMs) / MINUTE_MS,
-    });
+    return { ...unreachable, state: "unknown" };
   }
+  if (isFresh(latest.sampledAtMs, nowMs)) {
+    return { ...unreachable, state: "clear", atMs: latest.sampledAtMs };
+  }
+  return {
+    ...unreachable,
+    state: "problem",
+    atMs: nowMs,
+    sinceMs: latest.sampledAtMs,
+    alertAfterMs: rules.machineUnreachable.minutes * MINUTE_MS,
+    value: (nowMs - latest.sampledAtMs) / MINUTE_MS,
+  };
+}
+
+function levelReadings(
+  { id: machineId, latest, failed, recent }: MonitorAlertInputs["machine"],
+  rules: MonitorAlertSettings,
+  nowMs: number,
+): ReadonlyArray<Reading> {
+  const readings: Array<Reading> = [];
+  const sample = !failed && latest !== null && isFresh(latest.sampledAtMs, nowMs) ? latest : null;
 
   const addLevel = (
     rule: MonitorAlertRule,
@@ -152,10 +170,9 @@ function machineReadings(
     sample?.pressure.cpu?.someAvg60 ?? null,
     (value) => value >= rules.cpuPressure.percent,
   );
-  if (latest === null || latest.disks.length === 0) {
-    addLevel("diskSpace", null, null, () => false);
-  }
-  for (const disk of latest?.disks ?? []) {
+  const disks = sample?.disks ?? [];
+  if (disks.length === 0) addLevel("diskSpace", null, null, () => false);
+  for (const disk of disks) {
     addLevel(
       "diskSpace",
       disk.mount,
@@ -167,8 +184,9 @@ function machineReadings(
 }
 
 function ciReadings(
-  ci: MonitorsCiState | null,
+  ci: CiCurrentState | null,
   rules: MonitorAlertSettings,
+  nowMs: number,
 ): ReadonlyArray<Reading> {
   // A server without a CI snapshot has nothing to check, which differs from failing to check it.
   if (ci === null || ci.state === "unconfigured") return [];
@@ -181,33 +199,46 @@ function ciReadings(
       { ...controllers, target: null, state: "unknown" },
     ];
   }
-  const atMs = snapshot.updatedAtMs;
   const readings: Array<Reading> = [];
 
   const alertAfterMs = rules.jobWaiting.minutes * MINUTE_MS;
-  const waitingSince = (snapshot.jobs?.items ?? [])
+  const checks = ci.repoChecks;
+  const waits = (snapshot.jobs?.items ?? [])
     .filter(({ status }) => WAITING_JOB_STATUSES.has(status.toLowerCase()))
-    .map(({ sinceMs }) => sinceMs);
-  const oldestMs = Math.min(...waitingSince.filter((sinceMs) => sinceMs !== null));
-  if (atMs - oldestMs >= alertAfterMs) {
+    .map(({ repo, sinceMs }) => {
+      const atMs = (repo === null ? null : checks?.get(repo)) ?? null;
+      return atMs === null || sinceMs === null ? null : { atMs, sinceMs, waitedMs: atMs - sinceMs };
+    });
+  const longest = waits
+    .filter((wait) => wait !== null)
+    .toSorted((left, right) => right.waitedMs - left.waitedMs)
+    .at(0);
+  const checkTimes = [...(checks?.values() ?? [])];
+  if (longest !== undefined && longest.waitedMs >= alertAfterMs) {
     readings.push({
       ...waiting,
       state: "problem",
-      atMs,
-      sinceMs: oldestMs,
+      atMs: longest.atMs,
+      sinceMs: longest.sinceMs,
       alertAfterMs,
-      value: (atMs - oldestMs) / MINUTE_MS,
+      value: longest.waitedMs / MINUTE_MS,
     });
   } else if (
+    checks === null ||
+    checkTimes.some((atMs) => atMs === null || nowMs - atMs > REPO_CHECK_FRESH_MS) ||
     snapshot.jobs === null ||
     snapshot.jobs.items.length < snapshot.jobs.total ||
     // A row that could not be read may have been a waiting job.
     (snapshot.droppedRows ?? 0) > 0 ||
-    waitingSince.includes(null)
+    waits.includes(null)
   ) {
     readings.push({ ...waiting, state: "unknown" });
   } else {
-    readings.push({ ...waiting, state: "clear", atMs });
+    const oldestCheckMs = Math.min(
+      snapshot.updatedAtMs,
+      ...checkTimes.filter((atMs) => atMs !== null),
+    );
+    readings.push({ ...waiting, state: "clear", atMs: oldestCheckMs });
   }
 
   const hosts = snapshot.pools?.bair?.items;
@@ -216,25 +247,28 @@ function ciReadings(
   }
   const statesByHost = Map.groupBy(hosts ?? [], ({ host }) => host);
   for (const [target, rows] of statesByHost) {
-    const states = rows.map(({ state }) => state?.toLowerCase() ?? "unknown");
-    if (states.includes("failed")) {
+    const states = rows.map(({ state }) => state?.toLowerCase() ?? "");
+    if (states.some((state) => DOWN_CONTROLLER_STATES.has(state))) {
       readings.push({
         ...controllers,
         target,
         state: "problem",
-        atMs,
+        atMs: snapshot.updatedAtMs,
         sinceMs: null,
         alertAfterMs: rules.controllerFailure.minutes * MINUTE_MS,
         value: null,
       });
-    } else if (states.includes("unknown")) {
-      readings.push({ ...controllers, target, state: "unknown" });
+    } else if (states.every((state) => CLEAR_CONTROLLER_STATES.has(state))) {
+      readings.push({ ...controllers, target, state: "clear", atMs: snapshot.updatedAtMs });
     } else {
-      readings.push({ ...controllers, target, state: "clear", atMs });
+      readings.push({ ...controllers, target, state: "unknown" });
     }
   }
   return readings;
 }
+
+const liveSnooze = (entry: MonitorAlertEntry | undefined, nowMs: number) =>
+  entry?.snoozedUntilMs != null && entry.snoozedUntilMs > nowMs ? entry.snoozedUntilMs : null;
 
 function nextEntry(
   reading: Reading,
@@ -249,10 +283,7 @@ function nextEntry(
     target,
     announcedAtMs: previous?.announcedAtMs ?? null,
     active: previous?.active ?? false,
-    snoozedUntilMs:
-      previous?.snoozedUntilMs != null && previous.snoozedUntilMs > nowMs
-        ? previous.snoozedUntilMs
-        : null,
+    snoozedUntilMs: liveSnooze(previous, nowMs),
     clearSinceMs: null,
     failingSinceMs: null,
     cantTell: false,
@@ -281,44 +312,93 @@ function nextEntry(
   };
 }
 
-/** Turning a rule off forgets its problems. */
+/** Turning a rule off forgets its problems. Rules that were not checked keep what they had. */
+function nextEntries(
+  readings: ReadonlyArray<Reading>,
+  isChecked: (rule: MonitorAlertRule) => boolean,
+  rules: MonitorAlertSettings,
+  previous: MonitorAlertEntries,
+  nowMs: number,
+  lateCheck: boolean,
+): MonitorAlertEntries {
+  const entries = new Map<string, MonitorAlertEntry>();
+  const rulesWithTargets = new Set(
+    [...previous.values()].filter(({ target }) => target !== null).map(({ rule }) => rule),
+  );
+  for (const reading of readings) {
+    if (!rules[reading.rule].enabled) continue;
+    // The known disks or controllers below already say that they cannot be told.
+    if (reading.target === null && rulesWithTargets.has(reading.rule)) continue;
+    const id = problemId(reading);
+    entries.set(id, nextEntry(reading, previous.get(id), nowMs, lateCheck));
+  }
+  for (const [id, entry] of previous) {
+    if (entries.has(id) || !rules[entry.rule].enabled) continue;
+    const { rule, machineId, target } = entry;
+    const snoozedUntilMs = liveSnooze(entry, nowMs);
+    if (!isChecked(rule)) entries.set(id, { ...entry, snoozedUntilMs });
+    // A disk or controller that disappears has not been seen to recover.
+    else if (target !== null || entry.announcedAtMs !== null || snoozedUntilMs !== null) {
+      const missing: Reading = { rule, machineId, target, state: "unknown" };
+      entries.set(id, nextEntry(missing, entry, nowMs, lateCheck));
+    }
+  }
+  return entries;
+}
+
+/** Checks the rules about levels, on every result of the collector. */
+export function evaluateMachineLevels(
+  machine: MonitorAlertInputs["machine"],
+  rules: MonitorAlertSettings,
+  previous: MonitorAlertEntries,
+  nowMs: number,
+): MonitorAlertEntries {
+  const latestAtMs = machine.latest?.sampledAtMs ?? nowMs;
+  const before = machine.recent.findLast(({ sampledAtMs }) => sampledAtMs < latestAtMs);
+  const afterGap = before === undefined || latestAtMs - before.sampledAtMs > SAMPLE_FRESH_MS;
+  return nextEntries(
+    levelReadings(machine, rules, nowMs),
+    (rule) => LEVEL_RULES.has(rule),
+    rules,
+    previous,
+    nowMs,
+    afterGap,
+  );
+}
+
+/** Checks the other rules, once a minute. */
 export function evaluateMonitorAlerts(
-  inputs: MonitorAlertInputs,
+  { machine, ci }: MonitorAlertInputs,
   rules: MonitorAlertSettings,
   previous: MonitorAlertEntries,
   previousCheckAtMs: number | null,
   nowMs: number,
 ): MonitorAlertEntries {
   const lateCheck = previousCheckAtMs !== null && nowMs - previousCheckAtMs > LATE_CHECK_MS;
-  const entries = new Map<string, MonitorAlertEntry>();
-  const readings = [
-    ...machineReadings(inputs.machine, rules, nowMs, lateCheck),
-    ...ciReadings(inputs.ci, rules),
-  ];
-  for (const reading of readings) {
-    if (!rules[reading.rule].enabled) continue;
-    const id = problemId(reading);
-    entries.set(id, nextEntry(reading, previous.get(id), nowMs, lateCheck));
-  }
-  // A disk or controller that disappears after its alert has not been seen to recover.
-  for (const [id, entry] of previous) {
-    if (entries.has(id) || !rules[entry.rule].enabled) continue;
-    const { rule, machineId, target } = entry;
-    const missing = nextEntry(
-      { rule, machineId, target, state: "unknown" },
-      entry,
-      nowMs,
-      lateCheck,
-    );
-    if (missing.announcedAtMs !== null || missing.snoozedUntilMs !== null) entries.set(id, missing);
-  }
-  return entries;
+  // A collector that went silent gives no result to check, so its levels are given up here.
+  const silent = machine.latest === null || !isFresh(machine.latest.sampledAtMs, nowMs);
+  return nextEntries(
+    [
+      reachableReading(machine, rules, nowMs, lateCheck),
+      ...ciReadings(ci, rules, nowMs),
+      ...(silent ? levelReadings(machine, rules, nowMs) : []),
+    ],
+    (rule) => silent || !LEVEL_RULES.has(rule),
+    rules,
+    previous,
+    nowMs,
+    lateCheck,
+  );
 }
+
+/** One fixed order, so that a different order alone changes neither the file nor the clients. */
+const inOrder = (entries: MonitorAlertEntries) =>
+  [...entries].toSorted(([left], [right]) => (left < right ? -1 : 1));
 
 export function monitorAlertsState(entries: MonitorAlertEntries): MonitorAlertsState {
   const active: Array<MonitorAlertsState["active"][number]> = [];
   const cantTell: Array<MonitorAlertsState["cantTell"][number]> = [];
-  for (const [id, entry] of entries) {
+  for (const [id, entry] of inOrder(entries)) {
     const { rule, machineId, target, value, announcedAtMs, snoozedUntilMs } = entry;
     const problem = { id, rule, machineId, target };
     if (entry.active && announcedAtMs !== null) {
@@ -332,8 +412,8 @@ export function monitorAlertsState(entries: MonitorAlertEntries): MonitorAlertsS
 export const savedMonitorAlerts = (
   entries: MonitorAlertEntries,
 ): ReadonlyArray<SavedMonitorAlert> =>
-  [...entries.values()].flatMap(
-    ({ rule, machineId, target, announcedAtMs, active, snoozedUntilMs }) =>
+  inOrder(entries).flatMap(
+    ([, { rule, machineId, target, announcedAtMs, active, snoozedUntilMs }]) =>
       announcedAtMs === null && snoozedUntilMs === null
         ? []
         : [{ rule, machineId, target, announcedAtMs, active, snoozedUntilMs }],

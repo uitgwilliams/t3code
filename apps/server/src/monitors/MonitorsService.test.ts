@@ -2,6 +2,7 @@ import {
   appendMonitorHistory,
   EnvironmentId,
   type HostMonitorSample,
+  type MonitorAlertsState,
   type MonitorHistory,
   type MonitorsCiState,
   type MonitorsFeedEvent,
@@ -107,6 +108,10 @@ if (behavior === "old") {
   if (behavior === "version") process.stdout.write('{"version":2}\\n');
   if (behavior === "crash") emit(() => process.exit(4));
   if (behavior === "flap") emit(() => emit(() => emit(() => process.exit(4))));
+  if (behavior === "pressure-then-crash") {
+    sample.pressure = { ...sample.pressure, memory: { someAvg10: 99, fullAvg10: 0 } };
+    process.stdout.write(JSON.stringify(sample) + "\\n", () => process.exit(4));
+  }
   if (behavior === "quiet") {
     emit();
     setInterval(() => {}, 60000);
@@ -1208,6 +1213,27 @@ it("keeps bounded scalar history at both resolutions", () => {
   expect(history.recent).toHaveLength(1);
 });
 
+it.effect("checks alerts on each sample and each failure of the collector", () =>
+  Effect.gen(function* () {
+    const fixture = yield* helper("pressure-then-crash");
+    yield* Effect.gen(function* () {
+      const service = yield* Monitors.MonitorsService;
+      const states = yield* Queue.unbounded<MonitorAlertsState>();
+      yield* service.subscribeAlerts().pipe(
+        Stream.runForEach((state) => Queue.offer(states, state)),
+        Effect.forkScoped,
+      );
+      // The test clock stands still, so no minute passes between the sample and the failure.
+      while (true) {
+        const { active } = yield* Queue.take(states);
+        if (active.length === 0 || !active[0]!.cantTell) continue;
+        expect(active).toMatchObject([{ rule: "memoryPressure", value: 99 }]);
+        break;
+      }
+    }).pipe(Effect.provide(fixture.layer));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect(
   "merges CI stream without blocking or reordering machine snapshots and releases on interrupt",
   () =>
@@ -1250,7 +1276,7 @@ it.effect(
               return Stream.fromEffect(Deferred.await(ciGate).pipe(Effect.as(ciState)));
             }),
           ),
-        current: () => Effect.succeed(ciState),
+        current: () => Effect.succeed({ ...ciState, repoChecks: null }),
       });
       const stuckBinary = Layer.succeed(ResourceMonitorBinary.ResourceMonitorBinary, {
         resolve: Effect.never,

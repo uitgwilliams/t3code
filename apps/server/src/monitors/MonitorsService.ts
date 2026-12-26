@@ -64,8 +64,8 @@ export class MonitorsService extends Context.Service<
     /** Unlike `subscribe`, this does not count as an open view, so it starts no 2 s samples. */
     readonly subscribeAlerts: () => Stream.Stream<MonitorAlertsState>;
     /** Hides one problem from every client for an hour. An unknown id changes nothing. */
-    readonly snoozeAlert: (id: string) => Effect.Effect<MonitorAlertsState>;
-    readonly unsnoozeAlert: (id: string) => Effect.Effect<MonitorAlertsState>;
+    readonly snoozeAlert: (id: string) => Effect.Effect<void>;
+    readonly unsnoozeAlert: (id: string) => Effect.Effect<void>;
   }
 >()("t3/monitors/MonitorsService") {}
 
@@ -101,6 +101,13 @@ const make = Effect.gen(function* () {
     latest,
   }));
 
+  const { machineChanged, ...alerts } = yield* MonitorAlerts.make(() => ({
+    id: MACHINE_ID,
+    latest,
+    failed: reason !== null,
+    recent: history.recent,
+  }));
+
   const publish = Effect.fn("MonitorsService.publish")(function* (
     sample: HostMonitorSample | null,
     failure: FailureReason | null,
@@ -115,6 +122,7 @@ const make = Effect.gen(function* () {
         status = failure === null ? "live" : latest === null ? "unavailable" : "stale";
         reason = failure;
         yield* PubSub.publish(changes, yield* readMachine);
+        yield* machineChanged;
       }),
     );
   });
@@ -302,12 +310,6 @@ const make = Effect.gen(function* () {
       ),
     );
   }, Stream.unwrap);
-
-  const alerts = yield* MonitorAlerts.make(() => ({
-    id: MACHINE_ID,
-    latest,
-    recent: history.recent,
-  }));
 
   return MonitorsService.of({ subscribe, ...alerts });
 });

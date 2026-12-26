@@ -2,14 +2,16 @@ import {
   appendMonitorHistory,
   DEFAULT_SERVER_SETTINGS,
   type HostMonitorSample,
+  type MonitorAlertRule,
   type MonitorAlertSettings,
   type MonitorHistory,
-  type MonitorsCiState,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 
+import type { CiCurrentState } from "./CiSnapshotSource.ts";
 import { parseCiSnapshot } from "./ciSnapshotParser.ts";
 import {
+  evaluateMachineLevels,
   evaluateMonitorAlerts,
   monitorAlertsState,
   restoreMonitorAlerts,
@@ -73,14 +75,39 @@ const sample = (atMs: number, levels: Levels = {}): HostMonitorSample => {
   };
 };
 
+const REPO = "example/app";
+
 /** A CI snapshot as the parser publishes it. */
 const ciState = (
   atMs: number,
-  { jobs = [], hosts = [] }: { jobs?: unknown[]; hosts?: unknown[] } = {},
-): MonitorsCiState => {
+  {
+    jobs = [],
+    hosts = [],
+    checkedAtMs = { [REPO]: atMs },
+  }: {
+    jobs?: unknown[];
+    hosts?: unknown[];
+    checkedAtMs?: Record<string, number | undefined> | null;
+  } = {},
+): CiCurrentState => {
   const parsed = parseCiSnapshot(
     new TextEncoder().encode(
-      JSON.stringify({ version: 3, updated_at: atMs / 1000, jobs, pools: { bair: hosts } }),
+      JSON.stringify({
+        version: 3,
+        updated_at: atMs / 1000,
+        jobs,
+        pools: { bair: hosts },
+        active_repos: checkedAtMs === null ? undefined : Object.keys(checkedAtMs),
+        repo_checked_at:
+          checkedAtMs === null
+            ? undefined
+            : Object.fromEntries(
+                Object.entries(checkedAtMs).map(([repo, ms]) => [
+                  repo,
+                  ms === undefined ? undefined : ms / 1000,
+                ]),
+              ),
+      }),
     ),
   );
   if (parsed.kind !== "ok") throw new Error(parsed.kind);
@@ -91,9 +118,15 @@ const ciState = (
     expectedVersion: null,
     snapshot: parsed.snapshot,
     lastGoodAtMs: atMs,
+    repoChecks: parsed.repoChecks,
   };
 };
-const job = (sinceMs: number, status = "queued") => ({ id: 1, status, since: sinceMs / 1000 });
+const job = (sinceMs: number, status = "queued") => ({
+  id: 1,
+  repo: REPO,
+  status,
+  since: sinceMs / 1000,
+});
 
 /** One server's checks: what it holds between them and what clients see. */
 const monitor = (
@@ -104,9 +137,15 @@ const monitor = (
   let previousAtMs: number | null = null;
   let history: MonitorHistory = { recent: [], minute: [] };
   let latest: HostMonitorSample | null = null;
-  const check = (nowMs: number, ci: MonitorsCiState | null = null) => {
+  let failed = false;
+  const machine = () => ({ id: "local", latest, failed, recent: history.recent });
+  const result = (atMs: number) => {
+    entries = evaluateMachineLevels(machine(), rules, entries, atMs);
+    return monitorAlertsState(entries);
+  };
+  const check = (nowMs: number, ci: CiCurrentState | null = null) => {
     entries = evaluateMonitorAlerts(
-      { machine: { id: "local", latest, recent: history.recent }, ci },
+      { machine: machine(), ci },
       rules,
       entries,
       previousAtMs,
@@ -115,14 +154,25 @@ const monitor = (
     previousAtMs = nowMs;
     return monitorAlertsState(entries);
   };
-  const report = (atMs: number, levels?: Levels) => {
-    latest = sample(atMs, levels);
-    history = appendMonitorHistory(history, latest);
+  const receive = (next: HostMonitorSample) => {
+    latest = next;
+    failed = false;
+    history = appendMonitorHistory(history, next);
+    return result(next.sampledAtMs);
   };
+  const report = (atMs: number, levels?: Levels) => receive(sample(atMs, levels));
   return {
+    /** The once-a-minute check. */
     check,
+    /** One sample from the collector, between two minute checks. */
     report,
-    /** A fresh sample, checked as it arrives. */
+    receive,
+    /** A failed or invalid sample from the collector. */
+    fail: (atMs: number) => {
+      failed = true;
+      return result(atMs);
+    },
+    /** A sample that arrives together with a minute check. */
     at: (atMs: number, levels?: Levels) => {
       report(atMs, levels);
       return check(atMs);
@@ -257,17 +307,159 @@ describe("monitor alert rules", () => {
   it("alerts at once for a failed CI controller and names it", () => {
     const hosts = [
       { host: "runner-a", state: "failed" },
-      { host: "runner-b", state: "active" },
+      { host: "runner-b", state: "idle" },
     ];
     expect(monitor().check(T0, ciState(T0, { hosts })).active).toMatchObject([
       { rule: "controllerFailure", target: "runner-a" },
     ]);
   });
 
+  const about = (state: ReturnType<typeof monitorAlertsState>, rule: MonitorAlertRule) =>
+    state.active.some((alert) => alert.rule === rule)
+      ? "alert"
+      : state.cantTell.some((problem) => problem.rule === rule)
+        ? "can't tell"
+        : "clear";
+
+  it.each([
+    ["stopped", "alert"],
+    ["failed", "alert"],
+    ["idle", "clear"],
+    ["busy", "clear"],
+    ["draining", "clear"],
+    ["standby", "clear"],
+    ["maintenance", "clear"],
+    ["unknown", "can't tell"],
+    ["offline", "can't tell"],
+    ["unreachable", "can't tell"],
+    ["stale_heartbeat", "can't tell"],
+    ["some-new-word", "can't tell"],
+    [null, "can't tell"],
+  ])("reads the controller state %s as: %s", (state, expected) => {
+    const ci = ciState(T0, { hosts: [{ host: "runner-a", state }] });
+    expect(about(monitor().check(T0, ci), "controllerFailure")).toBe(expected);
+  });
+
+  it("does not count a waiting job without a date as waiting since 1970", () => {
+    for (const since of [0, -1, null]) {
+      const ci = ciState(T0, { jobs: [{ ...job(T0), since }] });
+      expect(about(monitor().check(T0, ci), "jobWaiting")).toBe("can't tell");
+    }
+  });
+
+  it.each<[string, Record<string, number | undefined> | null, number, string]>([
+    ["over the limit at its check", { [REPO]: T0 }, 15 * MINUTE, "alert"],
+    ["over the limit only by the file's time", { [REPO]: T0 - MINUTE }, 15 * MINUTE, "clear"],
+    ["checked exactly 5 minutes ago", { [REPO]: T0 - 5 * MINUTE }, 6 * MINUTE, "clear"],
+    ["checked over 5 minutes ago", { [REPO]: T0 - 5 * MINUTE - 1000 }, 6 * MINUTE, "can't tell"],
+    ["over the limit at an old check", { [REPO]: T0 - 9 * MINUTE }, 24 * MINUTE, "alert"],
+    [
+      "with another active repository not checked",
+      { [REPO]: T0, "example/b": undefined },
+      0,
+      "can't tell",
+    ],
+    [
+      "over the limit beside one not checked",
+      { [REPO]: T0, "example/b": undefined },
+      15 * MINUTE,
+      "alert",
+    ],
+    ["with no check times at all", null, 15 * MINUTE, "can't tell"],
+  ])("judges a job %s", (_, checkedAtMs, waitedMs, expected) => {
+    const ci = ciState(T0, { jobs: [job(T0 - waitedMs)], checkedAtMs });
+    expect(about(monitor().check(T0, ci), "jobWaiting")).toBe(expected);
+  });
+
+  it("starts the 10 clear minutes again after a failed sample between two checks", () => {
+    const clearAfter = (interrupt: (server: ReturnType<typeof monitor>, atMs: number) => void) => {
+      const server = monitor();
+      server.at(T0, { memory: 30 });
+      for (let atMs = T0 + MINUTE; atMs <= T0 + 11 * MINUTE; atMs += MINUTE) {
+        server.at(atMs);
+        if (atMs === T0 + 5 * MINUTE) interrupt(server, atMs + 10 * SECOND);
+        server.report(atMs + 30 * SECOND);
+      }
+      return server.saved();
+    };
+    expect(clearAfter((server, atMs) => server.fail(atMs))).toHaveLength(1);
+    expect(clearAfter((server, atMs) => server.report(atMs, { memory: 30 }))).toHaveLength(1);
+    expect(clearAfter((server, atMs) => server.report(atMs))).toEqual([]);
+  });
+
+  it("cannot tell about levels after a failed sample, and does not blame the machine", () => {
+    const server = monitor();
+    server.at(T0, { memory: 30 });
+    server.fail(T0 + 10 * SECOND);
+    const state = server.check(T0 + MINUTE);
+    expect(state.active).toMatchObject([{ rule: "memoryPressure", cantTell: true }]);
+    expect(about(state, "diskSpace")).toBe("can't tell");
+    expect(about(state, "machineUnreachable")).toBe("clear");
+  });
+
+  it("gives up the levels of a collector that went silent", () => {
+    const server = monitor();
+    server.at(T0);
+    expect(about(server.check(T0 + MINUTE), "diskSpace")).toBe("clear");
+    expect(about(server.check(T0 + 2 * MINUTE), "diskSpace")).toBe("can't tell");
+  });
+
+  it("cannot tell about a healthy disk that disappears, until it returns", () => {
+    const server = monitor();
+    const withoutDisks = (atMs: number) => ({ ...sample(atMs), disks: [] });
+    expect(server.check(T0).cantTell).toContainEqual(
+      expect.objectContaining({ rule: "diskSpace", target: null }),
+    );
+    expect(server.at(T0).cantTell).toEqual([]);
+    const missing = [{ rule: "diskSpace", target: "/data" }];
+    expect(server.receive(withoutDisks(T0 + 30 * SECOND)).cantTell).toMatchObject(missing);
+    expect(server.receive(withoutDisks(T0 + MINUTE)).cantTell).toMatchObject(missing);
+    expect(server.saved()).toEqual([]);
+    expect(server.at(T0 + 90 * SECOND).cantTell).toEqual([]);
+  });
+
+  it("cannot tell about a healthy controller that disappears, until its rule is off", () => {
+    const hosts = [{ host: "runner-a", state: "idle" }];
+    const before = evaluateMonitorAlerts(
+      {
+        machine: { id: "local", latest: null, failed: false, recent: [] },
+        ci: ciState(T0, { hosts }),
+      },
+      DEFAULTS,
+      new Map(),
+      null,
+      T0,
+    );
+    const after = (rules: MonitorAlertSettings) =>
+      monitor(rules, before)
+        .check(T0 + MINUTE, ciState(T0 + MINUTE))
+        .cantTell.filter(({ rule }) => rule === "controllerFailure");
+    expect(after(DEFAULTS)).toMatchObject([{ target: "runner-a" }]);
+    expect(after({ ...DEFAULTS, controllerFailure: { enabled: false, minutes: 0 } })).toEqual([]);
+  });
+
+  it("saves the same problems in the same order, however the sample lists them", () => {
+    const [disk] = sample(T0, { freePercent: 5 }).disks;
+    const disks = ["/a", "/b"].map((mount) => ({ ...disk!, mount }));
+    const saved = (order: typeof disks) => {
+      const server = monitor();
+      server.receive({ ...sample(T0), disks: order });
+      server.check(T0);
+      return server.saved();
+    };
+    expect(saved(disks)).toHaveLength(2);
+    expect(saved(disks.toReversed())).toEqual(saved(disks));
+  });
+
   it("cannot tell about CI from an unreadable snapshot, and ignores a server without one", () => {
     const server = monitor();
     server.check(T0, ciState(T0, { hosts: [{ host: "runner-a", state: "failed" }] }));
-    const unreadable = { ...ciState(T0), state: "read_error" as const, snapshot: null };
+    const unreadable = {
+      ...ciState(T0),
+      state: "read_error" as const,
+      snapshot: null,
+      repoChecks: null,
+    };
     expect(server.check(T0 + MINUTE, unreadable)).toMatchObject({
       active: [{ rule: "controllerFailure", cantTell: true }],
       cantTell: expect.arrayContaining([expect.objectContaining({ rule: "jobWaiting" })]),

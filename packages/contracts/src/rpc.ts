@@ -2977,13 +2977,13 @@ const WsSubscribeMonitorAlertsRpc = Rpc.make(WS_METHODS.subscribeMonitorAlerts, 
 
 const WsMonitorsSnoozeAlertRpc = Rpc.make(WS_METHODS.monitorsSnoozeAlert, {
   payload: MonitorAlertInput,
-  success: MonitorAlertsState,
+  success: Schema.Void,
   error: EnvironmentAuthorizationError,
 });
 
 const WsMonitorsUnsnoozeAlertRpc = Rpc.make(WS_METHODS.monitorsUnsnoozeAlert, {
   payload: MonitorAlertInput,
-  success: MonitorAlertsState,
+  success: Schema.Void,
   error: EnvironmentAuthorizationError,
 });
 

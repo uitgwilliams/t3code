@@ -1,25 +1,30 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
+  appendMonitorHistory,
   DEFAULT_SERVER_SETTINGS,
   type HostMonitorSample,
+  ServerSettingsError,
   type MonitorAlertsState,
-  type MonitorsCiState,
   type ServerSettingsPatch,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import type { Mutable } from "effect/Types";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CiSnapshotSource from "./CiSnapshotSource.ts";
 import * as MonitorAlerts from "./MonitorAlerts.ts";
+import type { MonitorAlertInputs } from "./monitorAlertRules.ts";
 
 const DISK_ID = "diskSpace:local:/data";
 
@@ -72,18 +77,24 @@ const ALL_OFF = {
   },
 } satisfies ServerSettingsPatch;
 
-const unconfigured: MonitorsCiState = {
+const unconfigured: CiSnapshotSource.CiCurrentState = {
   state: "unconfigured",
   staleCause: null,
   receivedVersion: null,
   expectedVersion: null,
   snapshot: null,
   lastGoodAtMs: null,
+  repoChecks: null,
 };
 
 const fixture = () => {
   const reads = { machine: 0, ci: 0 };
   const warnings: Array<unknown> = [];
+  const machine: Mutable<Omit<MonitorAlertInputs["machine"], "id">> = {
+    latest: sample,
+    failed: false,
+    recent: [],
+  };
   const environment = Layer.mergeAll(
     ServerConfig.layerTest(process.cwd(), { prefix: "monitor-alerts-" }),
     Layer.succeed(CiSnapshotSource.CiSnapshotSource, {
@@ -105,14 +116,12 @@ const fixture = () => {
   ).pipe(Layer.provideMerge(NodeServices.layer));
   const start = MonitorAlerts.make(() => {
     reads.machine += 1;
-    return { id: "local", latest: sample, recent: [] };
+    return { id: "local", ...machine };
   });
-  return { reads, warnings, environment, start };
+  return { reads, warnings, machine, environment, start };
 };
 
-const open = Effect.fn("Fixture.openAlerts")(function* (
-  alerts: Effect.Success<ReturnType<typeof fixture>["start"]>,
-) {
+const open = Effect.fn("Fixture.openAlerts")(function* (alerts: Alerts) {
   const states = yield* Queue.unbounded<MonitorAlertsState>();
   yield* alerts.subscribeAlerts().pipe(
     Stream.runForEach((state) => Queue.offer(states, state)),
@@ -141,6 +150,24 @@ const isAnnounced = ({ active }: MonitorAlertsState) => active.length > 0;
 /** Changes nothing, and answers only after a check in progress has finished and saved. */
 const UNKNOWN_ID = "none";
 
+type Alerts = Effect.Success<ReturnType<typeof fixture>["start"]>;
+/** What a client that connects now sees first. */
+const currentAlert = (alerts: Alerts) =>
+  alerts.unsnoozeAlert(UNKNOWN_ID).pipe(
+    Effect.andThen(alerts.subscribeAlerts().pipe(Stream.runHead)),
+    Effect.map((state) => Option.getOrThrow(state).active[0]),
+  );
+
+const statePath = Effect.gen(function* () {
+  const path = yield* Path.Path;
+  return path.join((yield* ServerConfig.ServerConfig).stateDir, "monitor-alerts.json");
+});
+const readSaved = Effect.gen(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const saved = yield* fs.readFileString(yield* statePath);
+  return JSON.parse(saved) as { alerts: ReadonlyArray<unknown> };
+});
+
 describe("monitor alerts", () => {
   it.effect("keeps an announced problem and its snooze across a restart", () => {
     const { environment, start } = fixture();
@@ -150,7 +177,8 @@ describe("monitor alerts", () => {
         const alerts = yield* start;
         const client = yield* open(alerts);
         yield* client.until(isAnnounced);
-        return (yield* alerts.snoozeAlert(DISK_ID)).active[0]!.snoozedUntilMs;
+        yield* alerts.snoozeAlert(DISK_ID);
+        return (yield* currentAlert(alerts))?.snoozedUntilMs;
       }).pipe(Effect.scoped);
       expect(snoozedUntilMs).toBe(1000 + 60 * 60_000);
 
@@ -166,9 +194,7 @@ describe("monitor alerts", () => {
     const { environment, start, warnings } = fixture();
     return Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const { stateDir } = yield* ServerConfig.ServerConfig;
-      yield* fs.writeFileString(path.join(stateDir, "monitor-alerts.json"), "{broken");
+      yield* fs.writeFileString(yield* statePath, "{broken");
       const run = Effect.gen(function* () {
         const alerts = yield* start;
         const client = yield* open(alerts);
@@ -201,9 +227,9 @@ describe("monitor alerts", () => {
 
       yield* alerts.snoozeAlert(DISK_ID);
       yield* TestClock.adjust("59 minutes");
-      expect((yield* alerts.snoozeAlert(UNKNOWN_ID)).active[0]?.snoozedUntilMs).toBe(3_600_000);
+      expect(yield* currentAlert(alerts)).toMatchObject({ snoozedUntilMs: 3_600_000 });
       yield* TestClock.adjust("1 minute");
-      expect((yield* alerts.snoozeAlert(UNKNOWN_ID)).active[0]?.snoozedUntilMs).toBeNull();
+      expect(yield* currentAlert(alerts)).toMatchObject({ snoozedUntilMs: null });
     }).pipe(Effect.provide(Layer.merge(environment, reachableSettings)));
   });
 
@@ -216,16 +242,157 @@ describe("monitor alerts", () => {
       yield* client.until(isAnnounced);
       yield* alerts.unsnoozeAlert(UNKNOWN_ID);
       yield* TestClock.adjust("10 minutes");
-      expect(reads).toEqual({ machine: 11, ci: 11 });
+      expect(reads).toEqual({ machine: 12, ci: 11 });
 
       yield* settings.updateSettings(ALL_OFF);
       yield* client.until(({ active, cantTell }) => active.length + cantTell.length === 0);
       yield* alerts.unsnoozeAlert(UNKNOWN_ID);
       yield* TestClock.adjust("10 minutes");
-      expect(reads).toEqual({ machine: 11, ci: 11 });
+      expect(reads).toEqual({ machine: 12, ci: 11 });
 
       yield* settings.updateSettings({ monitorAlerts: DEFAULT_SERVER_SETTINGS.monitorAlerts });
       yield* client.until(isAnnounced);
     }).pipe(Effect.provide(Layer.merge(environment, reachableSettings)));
+  });
+
+  it.effect("tells a caller that snoozes nothing about the alerts", () => {
+    const { environment, start } = fixture();
+    return Effect.gen(function* () {
+      const alerts = yield* start;
+      const client = yield* open(alerts);
+      yield* client.until(isAnnounced);
+      expect(yield* alerts.snoozeAlert(DISK_ID)).toBeUndefined();
+      yield* client.until(({ active }) => active[0]?.snoozedUntilMs === 3_600_000);
+      expect(yield* alerts.unsnoozeAlert(DISK_ID)).toBeUndefined();
+    }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
+  });
+
+  it.effect("has saved an alert by the time a client sees it", () => {
+    const { environment, start } = fixture();
+    return Effect.gen(function* () {
+      yield* TestClock.adjust("1 second");
+      const client = yield* open(yield* start);
+      yield* client.until(isAnnounced);
+      expect((yield* readSaved).alerts).toMatchObject([{ target: "/data", announcedAtMs: 1000 }]);
+    }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
+  });
+
+  it.effect("shows an alert it cannot save, and saves its first time a minute later", () => {
+    const { environment, start, warnings } = fixture();
+    return Effect.gen(function* () {
+      yield* TestClock.adjust("1 second");
+      const fs = yield* FileSystem.FileSystem;
+      const file = yield* statePath;
+      // A folder in the place of the file can be neither read nor replaced.
+      yield* fs.makeDirectory(file, { recursive: true });
+      const alerts = yield* start;
+      const client = yield* open(alerts);
+      yield* client.until(isAnnounced);
+      expect(warnings).toHaveLength(2);
+      yield* fs.remove(file, { recursive: true });
+      yield* TestClock.adjust("1 minute");
+      yield* alerts.unsnoozeAlert(UNKNOWN_ID);
+      expect((yield* readSaved).alerts).toMatchObject([{ target: "/data", announcedAtMs: 1000 }]);
+      expect(warnings).toHaveLength(2);
+    }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
+  });
+
+  it.effect("checks each result of the collector without waiting for the minute", () => {
+    const { environment, start, machine, reads } = fixture();
+    machine.latest = null;
+    return Effect.gen(function* () {
+      const alerts = yield* start;
+      const client = yield* open(alerts);
+      yield* client.until(({ cantTell }) => cantTell.length > 0);
+      machine.latest = sample;
+      yield* alerts.machineChanged;
+      yield* client.until(({ active }) => active[0]?.cantTell === false);
+      machine.failed = true;
+      yield* alerts.machineChanged;
+      yield* client.until(({ active }) => active[0]?.cantTell === true);
+      expect(reads.ci).toBe(1);
+    }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
+  });
+
+  it.effect("clears with no view open, and still undoes a snooze after that", () => {
+    const { environment, start, machine } = fixture();
+    return Effect.gen(function* () {
+      const alerts = yield* start;
+      const client = yield* open(alerts);
+      yield* client.until(isAnnounced);
+      yield* alerts.snoozeAlert(DISK_ID);
+      const [disk] = sample.disks;
+      for (let atMs = 30_000; atMs <= 11 * 60_000; atMs += 30_000) {
+        yield* TestClock.adjust("30 seconds");
+        const latest = { ...sample, sampledAtMs: atMs, disks: [{ ...disk!, freeBytes: 500 }] };
+        machine.recent = appendMonitorHistory(
+          { recent: machine.recent, minute: [] },
+          latest,
+        ).recent;
+        machine.latest = latest;
+        yield* alerts.machineChanged;
+        if (atMs !== 60_000) continue;
+        // The save is real file work, which the test clock would otherwise run ahead of.
+        yield* client.until(({ active }) => active.length === 0);
+        yield* alerts.unsnoozeAlert(UNKNOWN_ID);
+      }
+      yield* TestClock.adjust("1 minute");
+      yield* alerts.unsnoozeAlert(UNKNOWN_ID);
+      expect((yield* readSaved).alerts).toMatchObject([
+        { target: "/data", announcedAtMs: null, snoozedUntilMs: 3_600_000 },
+      ]);
+      yield* alerts.unsnoozeAlert(DISK_ID);
+      expect((yield* readSaved).alerts).toEqual([]);
+    }).pipe(Effect.provide(Layer.merge(environment, reachableSettings)));
+  });
+
+  const failingSettings = (failures: number) => {
+    const failedOnce = Deferred.makeUnsafe<void>();
+    let reads = 0;
+    const layer = Layer.effect(
+      ServerSettings.ServerSettingsService,
+      Effect.map(ServerSettings.ServerSettingsService, (settings) => ({
+        ...settings,
+        getSettings: Effect.suspend(() => {
+          reads += 1;
+          if (reads > failures) return settings.getSettings;
+          Deferred.doneUnsafe(failedOnce, Effect.void);
+          return Effect.fail(
+            new ServerSettingsError({
+              settingsPath: "settings.json",
+              operation: "read-secret",
+              cause: "example",
+            }),
+          );
+        }),
+      })),
+    ).pipe(Layer.provide(ServerSettings.layerTest()));
+    return { layer, failedOnce };
+  };
+
+  it.effect("reads settings again after a failed first read, and warns once", () => {
+    const { environment, start, warnings, machine } = fixture();
+    const { layer, failedOnce } = failingSettings(2);
+    machine.latest = { ...sample, sampledAtMs: 120_000 };
+    return Effect.gen(function* () {
+      const client = yield* open(yield* start);
+      yield* Deferred.await(failedOnce);
+      // One more than the failures, because the first wait may start after the clock moved.
+      for (let minute = 0; minute < 3; minute++) yield* TestClock.adjust("1 minute");
+      yield* client.until(isAnnounced);
+      expect(warnings).toHaveLength(1);
+    }).pipe(Effect.provide(Layer.merge(environment, layer)));
+  });
+
+  it.effect("uses a settings change while the first read keeps failing", () => {
+    const { environment, start } = fixture();
+    const { layer, failedOnce } = failingSettings(Infinity);
+    return Effect.gen(function* () {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const client = yield* open(yield* start);
+      yield* Deferred.await(failedOnce);
+      yield* settings.updateSettings({ monitorAlerts: { cpuPressure: { enabled: true } } });
+      yield* client.until(isAnnounced);
+    }).pipe(Effect.provide(Layer.merge(environment, layer)));
   });
 });

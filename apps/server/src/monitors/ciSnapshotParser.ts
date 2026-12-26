@@ -440,6 +440,25 @@ const jobBase = (o: Record<string, unknown>) => ({
   branch: branchText(o.branch, 120),
 });
 
+/**
+ * When the publisher last checked each repository that is active or has a listed job. Null for one
+ * that has no known check. The file's own time also moves when a repository was not checked.
+ */
+export type CiRepoChecks = ReadonlyMap<string, number | null>;
+
+function parseRepoChecks(
+  { repo_checked_at: checkedAt, active_repos: active }: Record<string, unknown>,
+  jobs: MonitorsCiSnapshot["jobs"],
+): CiRepoChecks | null {
+  if (!isRec(checkedAt) || !Array.isArray(active) || active.length > CAP.repos) return null;
+  const checks = new Map<string, number | null>();
+  for (const name of [...active.map(repo), ...(jobs?.items ?? []).map((job) => job.repo)]) {
+    if (name === null) return null;
+    checks.set(name, Object.hasOwn(checkedAt, name) ? epochMs(checkedAt[name]) || null : null);
+  }
+  return checks;
+}
+
 export function parseCiSnapshot(bytes: Uint8Array) {
   let raw: unknown;
   try {
@@ -531,7 +550,8 @@ export function parseCiSnapshot(bytes: Uint8Array) {
             pool: ident(item.pool, 40),
             runner: freeText(item.runner, 120),
             status,
-            sinceMs: epochMs(item.since),
+            // The publisher writes 0 for a job without a date.
+            sinceMs: epochMs(item.since) || null,
             estimateSec: durSec(item.estimate),
             bairHost: ident(item.bair_host, 80),
           };
@@ -571,5 +591,6 @@ export function parseCiSnapshot(bytes: Uint8Array) {
       recent,
       droppedRows,
     } satisfies MonitorsCiSnapshot,
+    repoChecks: parseRepoChecks(raw, jobs),
   } as const;
 }

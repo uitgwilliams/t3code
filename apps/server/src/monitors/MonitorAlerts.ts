@@ -9,6 +9,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
@@ -18,6 +19,7 @@ import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CiSnapshotSource from "./CiSnapshotSource.ts";
 import {
+  evaluateMachineLevels,
   evaluateMonitorAlerts,
   monitorAlertsState,
   restoreMonitorAlerts,
@@ -53,7 +55,7 @@ const encodeEntries = (entries: MonitorAlertEntries) =>
 const isSameState = Schema.toEquivalence(MonitorAlertsState);
 const NO_ALERTS: MonitorAlertEntries = new Map();
 
-/** Checks the alert rules once a minute against what the monitors already collect. */
+/** Checks the alert rules against what the monitors already collect. */
 export const make = Effect.fn("MonitorAlerts.make")(function* (
   readMachine: () => MonitorAlertInputs["machine"],
 ) {
@@ -66,11 +68,11 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
   const mutex = yield* Semaphore.make(1);
 
   let savedJson: string | null = null;
-  let saveFailed = false;
+  let failedJson: string | null = null;
   let previousCheckAtMs: number | null = null;
 
-  // An unreadable file must not stop the server. The next check replaces it, so a problem that is
-  // still there is announced once more and not on every start.
+  // An unreadable file must not stop the server. A problem that is still there is then announced
+  // once more, which is allowed: hiding it would be worse. The next check replaces the file.
   let entries = yield* fs.readFileString(filePath).pipe(
     Effect.flatMap(decodeSavedState),
     Effect.map(({ alerts }) => {
@@ -88,11 +90,13 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
       }).pipe(Effect.as(NO_ALERTS));
     }),
   );
+  // Bounded, because a save on a stuck disk holds up the checks.
+  const machineResults = yield* PubSub.sliding<MonitorAlertInputs["machine"]>(128);
   const state = yield* SubscriptionRef.make(monitorAlertsState(entries));
 
-  const save = Effect.fn("MonitorAlerts.save")(function* () {
+  const save = Effect.fn("MonitorAlerts.save")(function* (retry: boolean) {
     const json = encodeEntries(entries);
-    if (json === savedJson) return;
+    if (json === savedJson || (json === failedJson && !retry)) return;
     yield* writeFileStringAtomically({ filePath, contents: json }).pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
@@ -100,11 +104,12 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
         onSuccess: () =>
           Effect.sync(() => {
             savedJson = json;
-            saveFailed = false;
+            failedJson = null;
           }),
         onFailure: (error) => {
-          if (saveFailed) return Effect.void;
-          saveFailed = true;
+          const isRepeat = failedJson !== null;
+          failedJson = json;
+          if (isRepeat) return Effect.void;
           return Effect.logWarning("Monitor alerts could not be saved; retrying every minute", {
             reason: error.reason._tag,
           });
@@ -114,15 +119,19 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
   });
 
   const update = Effect.fn("MonitorAlerts.update")(
-    function* (next: (current: MonitorAlertEntries, nowMs: number) => MonitorAlertEntries) {
+    function* (
+      next: (current: MonitorAlertEntries, nowMs: number) => MonitorAlertEntries,
+      retrySave = false,
+    ) {
       entries = next(entries, yield* Clock.currentTimeMillis);
+      // Saved first, so a restart cannot announce again what a client has already seen. A failed
+      // save does not hide the problem: a full disk is one of the things to report.
+      yield* save(retrySave);
       const nextState = monitorAlertsState(entries);
       const currentState = yield* SubscriptionRef.get(state);
       if (!isSameState(nextState, currentState)) {
         yield* SubscriptionRef.set(state, nextState);
       }
-      yield* save();
-      return nextState;
     },
     Effect.uninterruptible,
     mutex.withPermits(1),
@@ -141,49 +150,73 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
       );
       previousCheckAtMs = nowMs;
       return next;
-    });
+    }, true);
   });
 
-  const watch = (rules: MonitorAlertSettings) => {
-    if (Object.values(rules).some(({ enabled }) => enabled)) {
-      return check(rules).pipe(Effect.repeat(Schedule.spaced(CHECK_INTERVAL)), Effect.asVoid);
+  const watch = Effect.fn("MonitorAlerts.watch")(function* (rules: MonitorAlertSettings) {
+    if (!Object.values(rules).some(({ enabled }) => enabled)) {
+      return yield* update(() => {
+        previousCheckAtMs = null;
+        return NO_ALERTS;
+      });
     }
-    return update(() => {
-      previousCheckAtMs = null;
-      return NO_ALERTS;
-    }).pipe(Effect.asVoid);
-  };
+    const checkLevels = (machine: MonitorAlertInputs["machine"]) =>
+      update((current, nowMs) => evaluateMachineLevels(machine, rules, current, nowMs));
+    const results = yield* PubSub.subscribe(machineResults);
+    yield* checkLevels(readMachine());
+    yield* Effect.all(
+      [
+        check(rules).pipe(Effect.repeat(Schedule.spaced(CHECK_INTERVAL))),
+        Stream.fromSubscription(results).pipe(Stream.runForEach(checkLevels)),
+      ],
+      { concurrency: "unbounded", discard: true },
+    );
+  }, Effect.scoped);
 
+  let settingsFailed = false;
+  const firstSettings = settings.getSettings.pipe(
+    Effect.tapError((error) => {
+      if (settingsFailed) return Effect.void;
+      settingsFailed = true;
+      return Effect.logWarning("Monitor alerts wait for settings that could not be read", {
+        error,
+      });
+    }),
+    // oxlint-disable-next-line t3code/no-unbounded-retry -- alerts must come back once settings can be read; a settings change or the service's scope ends it
+    Effect.retry(Schedule.spaced(CHECK_INTERVAL)),
+  );
   yield* Effect.gen(function* () {
     const changes = yield* settings.subscribeChanges;
-    const initial = yield* settings.getSettings;
-    yield* Stream.concat(Stream.succeed(initial), changes).pipe(
+    yield* Stream.concat(Stream.succeed(null), changes).pipe(
+      // A change replaces a first read that is still being retried.
+      Stream.switchMap((changed) =>
+        changed === null ? Stream.fromEffect(firstSettings) : Stream.succeed(changed),
+      ),
       Stream.map(({ monitorAlerts }) => monitorAlerts),
       Stream.changesWith((left, right) => JSON.stringify(left) === JSON.stringify(right)),
       Stream.switchMap((rules) => Stream.fromEffect(watch(rules))),
       Stream.runDrain,
     );
-  }).pipe(
-    Effect.catch((error) =>
-      Effect.logWarning("Monitor alerts are off because settings could not be read", { error }),
-    ),
-    Effect.forkScoped,
-  );
-
-  const setSnooze = (id: string, untilMs: (nowMs: number) => number | null) =>
-    update((current, nowMs) => {
-      const entry = current.get(id);
-      if (entry === undefined || entry.announcedAtMs === null) return current;
-      return new Map(current).set(id, { ...entry, snoozedUntilMs: untilMs(nowMs) });
-    });
+  }).pipe(Effect.ignore({ log: true }), Effect.forkScoped);
 
   return {
+    /** Checks the collector's newest result, a sample or a failure. Never waits for the check. */
+    machineChanged: Effect.suspend(() => PubSub.publish(machineResults, readMachine())),
     subscribeAlerts: (): Stream.Stream<MonitorAlertsState> => SubscriptionRef.changes(state),
     snoozeAlert: Effect.fn("MonitorAlerts.snoozeAlert")((id: string) =>
-      setSnooze(id, (nowMs) => nowMs + SNOOZE_MS),
+      update((current, nowMs) => {
+        const entry = current.get(id);
+        if (entry === undefined || entry.announcedAtMs === null) return current;
+        return new Map(current).set(id, { ...entry, snoozedUntilMs: nowMs + SNOOZE_MS });
+      }),
     ),
     unsnoozeAlert: Effect.fn("MonitorAlerts.unsnoozeAlert")((id: string) =>
-      setSnooze(id, () => null),
+      update((current) => {
+        const entry = current.get(id);
+        return entry === undefined
+          ? current
+          : new Map(current).set(id, { ...entry, snoozedUntilMs: null });
+      }),
     ),
   };
 });
