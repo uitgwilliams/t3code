@@ -63,6 +63,7 @@ import * as Keybindings from "./keybindings.ts";
 import * as McpSessionRegistryTestkit from "./mcp/McpSessionRegistry.testkit.ts";
 import * as CommandOutputHub from "./orchestration-v2/CommandOutputHub.ts";
 import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
+import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as ProviderAdapterRegistry from "./orchestration-v2/ProviderAdapterRegistry.ts";
@@ -1031,11 +1032,66 @@ const shutdownThreadId = ThreadId.make("shutdown-steer");
 const shutdownModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
 const scheduledPrompt = "Update the notes.";
 
+/** Watches the real effect worker and the real timers of one server through its shutdown. */
+const makeWorkerProbe = Effect.gen(function* () {
+  const waiting = yield* Ref.make(0);
+  const alive = yield* Deferred.make<void>();
+  const armed = yield* Ref.make(false);
+  const stopping = yield* Deferred.make<void>();
+  const release = yield* Deferred.make<void>();
+  const aliveAfterTimersStopped = yield* Ref.make<boolean | null>(null);
+  return {
+    alive,
+    armed,
+    stopping,
+    release,
+    aliveAfterTimersStopped,
+    /** Worker loops still waiting for work; zero once the worker has ended. */
+    waiting,
+    wrapWorker: (
+      real: EffectWorker.OrchestrationEffectWorkerV2["Service"],
+    ): EffectWorker.OrchestrationEffectWorkerV2["Service"] => ({
+      ...real,
+      awaitWork: (lane) =>
+        Effect.acquireUseRelease(
+          Ref.update(waiting, (count) => count + 1),
+          () => Deferred.succeed(alive, undefined).pipe(Effect.andThen(real.awaitWork(lane))),
+          () =>
+            Effect.gen(function* () {
+              // Once armed, the worker takes as long to stop as the test wants.
+              if (yield* Ref.get(armed)) {
+                yield* Deferred.succeed(stopping, undefined);
+                yield* Deferred.await(release);
+              }
+              yield* Ref.update(waiting, (count) => count - 1);
+            }),
+        ),
+    }),
+    wrapTimers: (
+      real: ScheduledTaskService.ScheduledTimers["Service"],
+    ): ScheduledTaskService.ScheduledTimers["Service"] => ({
+      stop: real.stop.pipe(
+        Effect.andThen(Deferred.isDone(stopping)),
+        Effect.flatMap((stopped) => Ref.set(aliveAfterTimersStopped, !stopped)),
+      ),
+    }),
+  };
+});
+
+interface ScheduledServerOptions extends Pick<
+  ScheduledTaskDepsOptions,
+  "decorateThreadManagement" | "wrapProjectionStore"
+> {
+  readonly probe?: Effect.Success<typeof makeWorkerProbe>;
+  /** Replaces the step that follows the worker's start; startup is then not awaited. */
+  readonly startRelay?: Effect.Effect<void>;
+}
+
 /** One server process on `sql`: the scheduler, orchestrator and sessions, plus the real startup. */
 const startScheduledServer = (
   sql: SqlClient.SqlClient,
   cwd: string,
-  harness: Pick<ScheduledTaskDepsOptions, "decorateThreadManagement" | "wrapProjectionStore"> = {},
+  { probe, startRelay, ...harness }: ScheduledServerOptions = {},
 ) =>
   Effect.gen(function* () {
     const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
@@ -1064,18 +1120,35 @@ const startScheduledServer = (
       Layer.fresh(makeScheduledTaskServiceLayer({ sql, adapters: [adapter], ...harness })),
       servicesScope,
     );
-    const context = Context.merge(dependencies, services);
+    let context = Context.merge(dependencies, services);
+    if (probe !== undefined) {
+      context = context.pipe(
+        Context.add(
+          EffectWorker.OrchestrationEffectWorkerV2,
+          probe.wrapWorker(Context.get(context, EffectWorker.OrchestrationEffectWorkerV2)),
+        ),
+        Context.add(
+          ScheduledTaskService.ScheduledTimers,
+          probe.wrapTimers(Context.get(context, ScheduledTaskService.ScheduledTimers)),
+        ),
+      );
+    }
+    if (startRelay !== undefined) {
+      context = Context.add(context, AgentAwarenessRelay.AgentAwarenessRelay, {
+        ...Context.get(context, AgentAwarenessRelay.AgentAwarenessRelay),
+        start: () => startRelay,
+      });
+    }
     const startup = yield* Layer.buildWithScope(
       Layer.fresh(ServerRuntimeStartup.layerWithOptions()),
       startupScope,
     ).pipe(Effect.provide(context));
-    yield* Effect.gen(function* () {
-      const service = yield* ServerRuntimeStartup.ServerRuntimeStartup;
-      yield* service.markHttpListening;
-      yield* service.awaitCommandReady;
-    }).pipe(Effect.provide(startup));
+    const service = Context.get(startup, ServerRuntimeStartup.ServerRuntimeStartup);
+    yield* service.markHttpListening;
+    if (startRelay === undefined) yield* service.awaitCommandReady;
     return {
       context,
+      awaitCommandReady: service.awaitCommandReady,
       turns,
       sessionClosed,
       /** The startup's own finalizer, with the scheduler and sessions still up. */
@@ -1270,6 +1343,66 @@ it.effect("the shutdown hook closes sessions 2 seconds after a timed run ignores
       yield* Fiber.join(hook);
       assert.isTrue(yield* Deferred.isDone(server.sessionClosed));
       assert.deepInclude(yield* readScheduledRow(sql), { status: "running", runCount: 0 });
+    }),
+  ),
+);
+
+it.effect("a one-time task due while the effect worker stops runs once after restart", () =>
+  withShutdownFixture((sql, cwd) =>
+    Effect.gen(function* () {
+      const probe = yield* makeWorkerProbe;
+      const server = yield* startScheduledServer(sql, cwd, { probe });
+      yield* seedRunningTurnAndTask(cwd).pipe(Effect.provide(server.context));
+      yield* Deferred.await(probe.alive);
+      yield* Ref.set(probe.armed, true);
+      const hook = yield* Effect.forkScoped(server.runShutdownHook);
+      // Registered last, so a failed assertion frees the worker before the hook is joined.
+      yield* Effect.addFinalizer(() => Deferred.succeed(probe.release, undefined));
+      yield* Deferred.await(probe.stopping);
+      yield* TestClock.adjust("66 seconds");
+      assert.deepInclude(yield* readScheduledRow(sql), { status: "never", runCount: 0 });
+      assert.isTrue(yield* Ref.get(probe.aliveAfterTimersStopped));
+      yield* Deferred.succeed(probe.release, undefined);
+      yield* Fiber.join(hook);
+      assert.equal(yield* Ref.get(probe.waiting), 0);
+      yield* server.exit;
+
+      const next = yield* startScheduledServer(sql, cwd);
+      yield* TestClock.adjust("6 seconds");
+      yield* TestClock.adjust("6 seconds");
+      assert.deepInclude(yield* readScheduledRow(sql), { status: "succeeded", runCount: 1 });
+      assert.equal(yield* scheduledMessages.pipe(Effect.provide(next.context)), 1);
+    }),
+  ),
+);
+
+it.effect("a startup interrupted after the effect worker starts stops timed runs, then it", () =>
+  withShutdownFixture((sql, cwd) =>
+    Effect.gen(function* () {
+      const probe = yield* makeWorkerProbe;
+      const server = yield* startScheduledServer(sql, cwd, { probe, startRelay: Effect.never });
+      yield* Deferred.await(probe.alive);
+      yield* Ref.set(probe.armed, true);
+      yield* Deferred.succeed(probe.release, undefined);
+      yield* server.runShutdownHook;
+      assert.isTrue(yield* Ref.get(probe.aliveAfterTimersStopped));
+      assert.equal(yield* Ref.get(probe.waiting), 0);
+    }),
+  ),
+);
+
+it.effect("a startup that fails after the effect worker starts stops it at once", () =>
+  withShutdownFixture((sql, cwd) =>
+    Effect.gen(function* () {
+      const probe = yield* makeWorkerProbe;
+      const server = yield* startScheduledServer(sql, cwd, {
+        probe,
+        startRelay: Deferred.await(probe.alive).pipe(Effect.andThen(Effect.die("relay failed"))),
+      });
+      assert.isTrue(Exit.isFailure(yield* Effect.exit(server.awaitCommandReady)));
+      assert.equal(yield* Ref.get(probe.waiting), 0);
+      // Only shutdown stops the timers.
+      assert.isNull(yield* Ref.get(probe.aliveAfterTimersStopped));
     }),
   ),
 );
