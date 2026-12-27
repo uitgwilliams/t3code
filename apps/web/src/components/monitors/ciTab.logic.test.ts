@@ -892,6 +892,13 @@ describe("CI slot counting", () => {
 });
 
 describe("CI controller ages", () => {
+  it("treats a fresh reading as age zero when the server clock tick trails across a second boundary", () => {
+    const clockMs = NOW - 500;
+    expect(ciAge(NOW, clockMs)).toEqual({ kind: "age", sec: 0 });
+    const ci = makeCiState({ snapshot: makeSnapshot({ updatedAtMs: NOW }) });
+    expect(resolveCiFeedView(ci, false, false, clockMs).ageSec).toBe(0);
+  });
+
   it("reports a missing time as missing, never as an age", () => {
     expect(ciAge(null, NOW)).toEqual({ kind: "missing" });
   });
