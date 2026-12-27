@@ -709,6 +709,17 @@ describe("mobile task permissions", () => {
         2,
         expect.objectContaining({ runtimeMode: "full-access", expectedRuntimeMode: "auto" }),
       );
+      // The queue can drain before the thread reflects the accepted raise.
+      appAtomRegistry.set(threadOutboxManager.queuedMessagesByThreadKeyAtom, {});
+      state.draft.runtimeMode = "approval-required";
+      expect(await composer.onSendMessage()).toBe("message");
+      expect(state.enqueue).toHaveBeenNthCalledWith(
+        3,
+        expect.objectContaining({
+          runtimeMode: "approval-required",
+          expectedRuntimeMode: "approval-required",
+        }),
+      );
     } finally {
       state.thread.runtimeMode = original;
       appAtomRegistry.set(threadOutboxManager.queuedMessagesByThreadKeyAtom, {});

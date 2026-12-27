@@ -874,6 +874,149 @@ describe("permission modes in the outbox", () => {
     },
   );
 
+  function whenEmpty() {
+    const emptied = Promise.withResolvers<void>();
+    const release = appAtomRegistry.subscribe(state.manager.queuedMessagesByThreadKeyAtom, () => {
+      if (remaining().length === 0) emptied.resolve();
+    });
+    return emptied.promise.finally(release);
+  }
+
+  it.each(["queued together", "picked after the queue emptied"])(
+    "lowers permissions for B and C while the shell lags (%s)",
+    async (timing) => {
+      let serverMode = "approval-required";
+      const actions: string[] = [];
+      state.runtime.mockImplementation(async ({ input }) => {
+        serverMode = input.runtimeMode;
+        actions.push(serverMode);
+        return AsyncResult.success({ sequence: actions.length });
+      });
+      state.start.mockImplementation(async ({ input }) => {
+        actions.push(`${input.message.text} at ${serverMode}`);
+        return AsyncResult.success({});
+      });
+      await state.manager.enqueue(
+        message({
+          text: "A",
+          runtimeMode: "full-access",
+          expectedRuntimeMode: "approval-required",
+        }),
+      );
+      const afterDrain = timing === "picked after the queue emptied";
+      if (afterDrain) {
+        await runDrain();
+        expect(remaining()).toEqual([]);
+      }
+      const second = message({
+        text: "B",
+        messageId: MessageId.make("second"),
+        commandId: CommandId.make("second-command"),
+        runtimeMode: "approval-required",
+        expectedRuntimeMode: afterDrain ? "approval-required" : "full-access",
+      });
+      const waiting = Promise.withResolvers<void>();
+      const release = appAtomRegistry.subscribe(retryingQueuedMessageIdsAtom, (ids) => {
+        if (ids[second.messageId]) waiting.resolve();
+      });
+      await state.manager.enqueue(second);
+      const emptied = whenEmpty();
+      await state.manager.enqueue(
+        message({
+          text: "C",
+          messageId: MessageId.make("third"),
+          commandId: CommandId.make("third-command"),
+        }),
+      );
+      startDelivery();
+      await Promise.race([waiting.promise, emptied]).finally(release);
+      const connected = appAtomRegistry.get(environments);
+      appAtomRegistry.set(environments, [
+        { environmentId: "secondary", connectionState: "disconnected" },
+      ]);
+      state.shellSequence = 1;
+      appAtomRegistry.set(state.threadShells, [state.thread]);
+      appAtomRegistry.set(environments, connected);
+      await emptied;
+      expect(actions).toEqual([
+        "full-access",
+        "A at full-access",
+        "approval-required",
+        "B at approval-required",
+        "C at approval-required",
+      ]);
+    },
+  );
+
+  it("uses a shell that catches up during the next raise instead of restoring the draft", async () => {
+    await state.manager.enqueue(
+      message({ runtimeMode: "auto", expectedRuntimeMode: "approval-required" }),
+    );
+    await state.manager.enqueue(
+      message({
+        messageId: MessageId.make("second"),
+        commandId: CommandId.make("second-command"),
+        runtimeMode: "full-access",
+        expectedRuntimeMode: "auto",
+      }),
+    );
+    state.runtime.mockResolvedValueOnce(AsyncResult.success({ sequence: 1 }));
+    const release = appAtomRegistry.subscribe(dispatchingQueuedMessageIdsAtom, (ids) => {
+      if (!ids[MessageId.make("second")]) return;
+      state.shellSequence = 1;
+      appAtomRegistry.set(state.threadShells, [{ ...state.thread, runtimeMode: "auto" }]);
+    });
+    const emptied = whenEmpty();
+    startDelivery();
+    await emptied.finally(release);
+    expect(state.draftText).toBe("Keep this draft separate");
+    expect(state.start.mock.calls.map(([{ input }]) => input.message.messageId)).toEqual([
+      "message",
+      "second",
+    ]);
+  });
+
+  it("keeps an attachment upload saved after queue confirmation while consuming a pick", async () => {
+    const queued = message({
+      runtimeMode: "approval-required",
+      expectedRuntimeMode: "approval-required",
+      attachments: [
+        {
+          id: "image",
+          type: "image",
+          name: "image.png",
+          mimeType: "image/png",
+          sizeBytes: 1,
+          fileUri: "file:///image.png",
+          previewUri: "file:///image.png",
+        },
+      ],
+    });
+    await state.manager.enqueue(queued);
+    const confirm = state.manager.confirmQueued;
+    using _confirm = vi
+      .spyOn(state.manager, "confirmQueued")
+      .mockImplementationOnce(async (entry) => {
+        const confirmed = await confirm(entry);
+        await state.manager.modify(entry.messageId, (current) => ({
+          ...current,
+          attachments: current.attachments.map((attachment) => ({
+            ...attachment,
+            uploadedAttachmentId: "uploaded",
+            uploadEnvironmentId: entry.environmentId,
+          })),
+        }));
+        return confirmed;
+      });
+    const emptied = whenEmpty();
+    startDelivery();
+    await emptied;
+    expect(state.prepare.mock.calls[0]?.[0].attachments[0]).toMatchObject({
+      uploadedAttachmentId: "uploaded",
+    });
+    expect(state.start).toHaveBeenCalledOnce();
+  });
+
   it("retries a lost message reply from disk without reapplying the accepted pick", async () => {
     const queued = message({
       runtimeMode: "full-access",

@@ -838,7 +838,16 @@ export function createThreadOutboxDelivery(): {
   // Existing-thread turns the server accepted but whose outbox removal has
   // not landed; the next pass retries only the removal, never the send.
   const acknowledgedExistingThreadMessageIds = new Set<MessageId>();
-  const modeWriteSequences = new Map<string, number>();
+  // The queue can empty before the shell reflects an accepted pick.
+  const modeWrites = new Map<string, { environmentId: EnvironmentId; sequence: number }>();
+  const modeWritePending = (key: string) => {
+    const write = modeWrites.get(key);
+    return (
+      write !== undefined &&
+      (appAtomRegistry.get(threadEnvironment.snapshotAtom(write.environmentId))?.snapshotSequence ??
+        0) < write.sequence
+    );
+  };
   // Revision and workspace each new task's launch carried. Launch replays by command id, so an
   // unedited task whose reply was lost is resent in that workspace, not handed back.
   const launchedCreations = new Map<
@@ -947,7 +956,6 @@ export function createThreadOutboxDelivery(): {
 
   const sendQueuedMessage = Effect.fn("ThreadOutbox.sendQueuedMessage")(function* (
     originalMessage: QueuedThreadMessage,
-    thread: EnvironmentThreadShell,
   ) {
     let queuedMessage = originalMessage;
     const threadKey = scopedThreadKey(originalMessage.environmentId, originalMessage.threadId);
@@ -961,22 +969,23 @@ export function createThreadOutboxDelivery(): {
       serverEnvironment.configValueAtom(queuedMessage.environmentId),
     );
     if (!serverConfig) return yield* retryDelivery;
-    const settings = resolveQueuedThreadSettings(queuedMessage, thread, serverConfig.providers);
+    const thread = appAtomRegistry.get(environmentThreadShells.threadShellAtom(queuedMessage));
+    if (!thread) return yield* retryDelivery;
+    const revision = threadOutboxRevision(queuedMessage.messageId);
+    if (!isQueuedMessagePayloadCurrent(queuedMessage, revision)) return;
     const useThreadSettings = queuedMessageUsesThreadSettings(queuedMessage);
     const expectedRuntimeMode = queuedMessage.expectedRuntimeMode;
-    const revision = threadOutboxRevision(queuedMessage.messageId);
-    if (
+    const hasPick =
+      !useThreadSettings &&
       expectedRuntimeMode !== undefined &&
+      queuedMessage.runtimeMode !== undefined;
+    if (hasPick && modeWritePending(threadKey)) return yield* retryDelivery;
+    const settings = resolveQueuedThreadSettings(queuedMessage, thread, serverConfig.providers);
+    if (
+      hasPick &&
       expectedRuntimeMode !== thread.runtimeMode &&
       isRuntimeModeAbove(settings.runtimeMode, thread.runtimeMode)
     ) {
-      const sequence = modeWriteSequences.get(threadKey);
-      if (
-        sequence !== undefined &&
-        (appAtomRegistry.get(threadEnvironment.snapshotAtom(queuedMessage.environmentId))
-          ?.snapshotSequence ?? sequence) < sequence
-      )
-        return yield* retryDelivery;
       return yield* restoreQueuedMessage(
         queuedMessage,
         initialMessages(msg("Thread permissions changed after queueing. Nothing was sent.")),
@@ -1027,14 +1036,11 @@ export function createThreadOutboxDelivery(): {
         return yield* retryDelivery;
       }
       const sequence = deliveredSequence(runtimeResult);
-      if (sequence !== undefined) modeWriteSequences.set(threadKey, sequence);
+      if (sequence !== undefined)
+        modeWrites.set(threadKey, { environmentId: queuedMessage.environmentId, sequence });
     }
 
-    if (
-      !useThreadSettings &&
-      expectedRuntimeMode !== undefined &&
-      queuedMessage.runtimeMode !== undefined
-    ) {
+    if (hasPick) {
       const { runtimeMode: _, expectedRuntimeMode: __, ...updated } = queuedMessage;
       // Save before dispatch so a lost message reply can only retry the message.
       if (!(yield* Effect.promise(() => updateThreadOutboxMessage(updated, revision)))) {
@@ -1627,9 +1633,7 @@ export function createThreadOutboxDelivery(): {
           ? sendQueuedCreation(nextQueuedMessage, creation, creationProjectCwd)
           : removeQueuedMessage("[thread-outbox] dropped pending task for a missing project");
       }
-      return yield* thread !== undefined
-        ? sendQueuedMessage(nextQueuedMessage, thread)
-        : retryDelivery;
+      return yield* sendQueuedMessage(nextQueuedMessage);
     });
     return { _tag: "Dispatch", messageId, run };
   }
@@ -1713,8 +1717,8 @@ export function createThreadOutboxDelivery(): {
     readyEnvironmentIds = ready;
 
     const queuedMessageIds = new Set(queued.map((message) => message.messageId));
-    for (const key of modeWriteSequences.keys()) {
-      if (!queuedMessagesByThreadKey[key]) modeWriteSequences.delete(key);
+    for (const key of modeWrites.keys()) {
+      if (!modeWritePending(key)) modeWrites.delete(key);
     }
     for (const messageId of acknowledgedExistingThreadMessageIds) {
       if (!queuedMessageIds.has(messageId)) acknowledgedExistingThreadMessageIds.delete(messageId);
