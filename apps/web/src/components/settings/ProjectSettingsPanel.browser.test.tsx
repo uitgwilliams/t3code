@@ -9,7 +9,11 @@ import {
   type AuthEnvironmentScope,
   type AuthSessionState,
 } from "@t3tools/contracts/auth";
-import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import type {
+  OrchestrationV2ShellSnapshot,
+  OrchestrationV2ThreadShell,
+} from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_SERVER_SETTINGS, DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
@@ -21,12 +25,17 @@ import {
   RouterProvider,
 } from "@tanstack/react-router";
 import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
+import * as Option from "effect/Option";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import { act, render, type Screen } from "../../../test/render";
+import { stubAppAtom } from "../../../test/stubAppAtom";
+import { environmentCatalog } from "../../connection/catalog";
+import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import type { Project } from "../../types";
 
 type SessionResult = AsyncResult.AsyncResult<AuthSessionState, Error>;
@@ -609,5 +618,322 @@ describe("project settings scope", () => {
     await vi.waitFor(() =>
       expect(screen.router.state.location.search).toEqual({ project: key, machine: primaryId }),
     );
+  });
+});
+
+const SHELL_TIME = DateTime.makeUnsafe("2026-01-01T00:00:00.000Z");
+
+function makeThreadShell(
+  id: string,
+  projectId: ProjectId,
+  title: string,
+  overrides: Partial<OrchestrationV2ThreadShell> = {},
+): OrchestrationV2ThreadShell {
+  const threadId = ThreadId.make(id);
+  return {
+    id: threadId,
+    projectId,
+    title,
+    providerInstanceId: instanceId,
+    modelSelection: { instanceId, model: "gpt-5-codex" },
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: null,
+    worktreePath: null,
+    activeProviderThreadId: null,
+    lineage: { rootThreadId: threadId, parentThreadId: null, relationshipToParent: null },
+    forkedFrom: null,
+    createdBy: "user",
+    creationSource: "web",
+    latestRunId: null,
+    activeRunId: null,
+    lastErrorClass: null,
+    status: "completed",
+    pendingRuntimeRequest: null,
+    latestVisibleMessage: null,
+    latestUserMessageAt: null,
+    hasActionableProposedPlan: false,
+    itemCount: 0,
+    visibleItemCount: 0,
+    createdAt: SHELL_TIME,
+    updatedAt: SHELL_TIME,
+    archivedAt: null,
+    settledOverride: null,
+    settledAt: null,
+    lastVisitedAt: null,
+    deletedAt: null,
+    ...overrides,
+  };
+}
+
+function makeSnapshot(threads: ReadonlyArray<OrchestrationV2ThreadShell>) {
+  return { threads } as unknown as OrchestrationV2ShellSnapshot;
+}
+
+function seedLeadThreads(input: {
+  primary: ReadonlyArray<OrchestrationV2ThreadShell>;
+  remote?: ReadonlyArray<OrchestrationV2ThreadShell>;
+}) {
+  using stack = new DisposableStack();
+  const catalog = stack.use(
+    stubAppAtom(environmentCatalog.catalogValueAtom, {
+      isReady: true,
+      entries: new Map(
+        [primaryId, remoteId].map((environmentId) => [
+          environmentId,
+          {
+            target: { _tag: "PrimaryConnectionTarget", environmentId, label: environmentId },
+            profile: Option.none(),
+            enabled: true,
+          } as never,
+        ]),
+      ),
+    }),
+  );
+  const primary = stack.use(
+    stubAppAtom(threadEnvironment.snapshotAtom(primaryId), makeSnapshot(input.primary)),
+  );
+  const remote = stack.use(
+    stubAppAtom(threadEnvironment.snapshotAtom(remoteId), makeSnapshot(input.remote ?? [])),
+  );
+  const resources = stack.move();
+  return {
+    setPrimary: async (threads: ReadonlyArray<OrchestrationV2ThreadShell>) => {
+      await act(async () => primary.set(makeSnapshot(threads)));
+    },
+    setPrimarySync: (threads: ReadonlyArray<OrchestrationV2ThreadShell>) => {
+      primary.set(makeSnapshot(threads));
+    },
+    setRemote: async (threads: ReadonlyArray<OrchestrationV2ThreadShell>) => {
+      await act(async () => remote.set(makeSnapshot(threads)));
+    },
+    catalog,
+    [Symbol.dispose]() {
+      resources.dispose();
+    },
+  };
+}
+
+const leadTrigger = (screen: Screen, environment: EnvironmentId) =>
+  screen.container.querySelector<HTMLButtonElement>(
+    `[aria-label="Lead thread on ${environment}"]`,
+  )!;
+
+describe("lead thread picker", () => {
+  it("skips candidate scans while pickers stay closed, while keeping closed lead labels live", async () => {
+    setup();
+    const [primaryProject, remoteProject] = state.projects;
+    const otherProjectId = ProjectId.make("project-other");
+    const lead = makeThreadShell("lead-primary", primaryProject!.id, "Primary PM");
+    const unrelated = makeThreadShell("unrelated-primary", primaryProject!.id, "Unrelated thread");
+    const remoteThread = makeThreadShell("remote-thread", remoteProject!.id, "Remote thread");
+    state.projects = [
+      { ...primaryProject!, leadThreadId: lead.id },
+      remoteProject!,
+      {
+        ...primaryProject!,
+        id: otherProjectId,
+        title: "Other repo",
+        workspaceRoot: "/work/other",
+        repositoryIdentity: null,
+      },
+    ];
+
+    using seeded = seedLeadThreads({ primary: [lead, unrelated], remote: [remoteThread] });
+    using quietRead = vi.spyOn(environmentThreadShells.quietThreadShellsAtom, "read");
+    await using screen = await mountPanel();
+
+    expect(leadTrigger(screen, primaryId).textContent).toContain("Primary PM");
+    expect(leadTrigger(screen, remoteId).textContent).toContain("None");
+    expect(quietRead).toHaveBeenCalledTimes(0);
+
+    // Focusing a closed trigger sets Base UI's forceMount, yet candidates stay unmounted.
+    leadTrigger(screen, primaryId).focus();
+    await seeded.setPrimary([lead, { ...unrelated, title: "Unrelated edited" }]);
+    expect(quietRead).toHaveBeenCalledTimes(0);
+
+    const renamed = { ...lead, title: "Primary PM Renamed" };
+    await seeded.setPrimary([renamed, unrelated]);
+    await vi.waitFor(() =>
+      expect(leadTrigger(screen, primaryId).textContent).toContain("Primary PM Renamed"),
+    );
+    expect(quietRead).toHaveBeenCalledTimes(0);
+
+    // Moving the lead to another project on the same environment keeps its title visible.
+    const moved = { ...renamed, projectId: otherProjectId };
+    await seeded.setPrimary([moved, unrelated]);
+    expect(leadTrigger(screen, primaryId).textContent).toContain("Primary PM Renamed");
+    expect(screen.container.textContent).not.toContain("Lead missing");
+    expect(quietRead).toHaveBeenCalledTimes(0);
+
+    // Archiving or deleting the lead shows the missing badge and unavailable text.
+    await seeded.setPrimary([{ ...moved, archivedAt: SHELL_TIME }, unrelated]);
+    await vi.waitFor(() =>
+      expect(leadTrigger(screen, primaryId).textContent).toContain(
+        "The configured lead thread could not be found.",
+      ),
+    );
+    expect(screen.container.textContent).toContain("Lead missing");
+    expect(quietRead).toHaveBeenCalledTimes(0);
+
+    await seeded.setPrimary([renamed, unrelated]);
+    await vi.waitFor(() =>
+      expect(leadTrigger(screen, primaryId).textContent).toContain("Primary PM Renamed"),
+    );
+    await seeded.setPrimary([unrelated]);
+    await vi.waitFor(() =>
+      expect(leadTrigger(screen, primaryId).textContent).toContain(
+        "The configured lead thread could not be found.",
+      ),
+    );
+    expect(screen.container.textContent).toContain("Lead missing");
+    expect(quietRead).toHaveBeenCalledTimes(0);
+
+    // Opening one picker computes candidates only while open; closing stops future scans.
+    await userEvent.click(leadTrigger(screen, primaryId));
+    await expect.element(page.getByRole("option", { name: "Unrelated thread" })).toBeVisible();
+    expect(quietRead.mock.calls.length).toBeGreaterThan(0);
+
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() => expect(document.activeElement).toBe(leadTrigger(screen, primaryId)));
+    quietRead.mockClear();
+    await seeded.setPrimary([{ ...unrelated, title: "Unrelated after close" }]);
+    expect(quietRead).toHaveBeenCalledTimes(0);
+  });
+
+  it("lists candidates in order, sends updates on pick, and ignores disappeared threads", async () => {
+    setup();
+    const [primaryProject, remoteProject] = state.projects;
+    const otherProjectId = ProjectId.make("project-other");
+    const deskProjectId = ProjectId.make("project-desk");
+    const first = makeThreadShell("thread-first", primaryProject!.id, "First thread");
+    const archived = makeThreadShell("thread-archived", primaryProject!.id, "Archived thread", {
+      archivedAt: SHELL_TIME,
+    });
+    const subagent = makeThreadShell("thread-subagent", primaryProject!.id, "Subagent thread", {
+      lineage: {
+        rootThreadId: first.id,
+        parentThreadId: first.id,
+        relationshipToParent: "subagent",
+      },
+    });
+    const delegated = makeThreadShell("thread-delegated", primaryProject!.id, "Delegated thread", {
+      delegatedFrom: {
+        environmentId: remoteId,
+        threadId: ThreadId.make("remote-parent"),
+        title: "Remote parent",
+      },
+    });
+    const otherLead = makeThreadShell("thread-other-lead", otherProjectId, "Other project PM");
+    const otherRegular = makeThreadShell("thread-other-regular", otherProjectId, "Other regular");
+    const deskLead = makeThreadShell("thread-desk-lead", deskProjectId, "Desk PM");
+    const second = makeThreadShell("thread-second", primaryProject!.id, "Second thread");
+    const remoteThread = makeThreadShell("thread-remote", remoteProject!.id, "Remote thread");
+
+    state.projects = [
+      { ...primaryProject!, leadThreadId: ThreadId.make("missing-lead") },
+      remoteProject!,
+      {
+        ...primaryProject!,
+        id: otherProjectId,
+        title: "Other repo",
+        workspaceRoot: "/work/other",
+        repositoryIdentity: null,
+        leadThreadId: otherLead.id,
+      },
+      {
+        ...primaryProject!,
+        id: deskProjectId,
+        title: "Desk",
+        workspaceRoot: "/work/desk",
+        repositoryIdentity: null,
+        leadThreadId: deskLead.id,
+      },
+    ];
+
+    const primaryThreads = [
+      first,
+      archived,
+      subagent,
+      delegated,
+      otherLead,
+      otherRegular,
+      deskLead,
+      second,
+    ];
+    using seeded = seedLeadThreads({ primary: primaryThreads, remote: [remoteThread] });
+    await using screen = await mountPanel();
+
+    expect(screen.container.textContent).toContain("Lead missing");
+    await userEvent.click(leadTrigger(screen, primaryId));
+
+    const options = Array.from(document.querySelectorAll('[role="option"]'));
+    expect(options.map((option) => option.textContent)).toEqual([
+      "None",
+      "The configured lead thread could not be found.",
+      "First thread",
+      "Other project PM",
+      "Second thread",
+    ]);
+    expect(options[1]?.getAttribute("aria-disabled")).toBe("true");
+
+    await userEvent.click(page.getByRole("option", { name: "Other project PM" }));
+    await vi.waitFor(() => expect(state.update).toHaveBeenCalledTimes(1));
+    expect(state.update).toHaveBeenLastCalledWith({
+      environmentId: primaryId,
+      input: { projectId: primaryProject!.id, leadThreadId: otherLead.id },
+    });
+
+    await userEvent.click(leadTrigger(screen, primaryId));
+    await userEvent.click(page.getByRole("option", { name: "None" }));
+    await vi.waitFor(() => expect(state.update).toHaveBeenCalledTimes(2));
+    expect(state.update).toHaveBeenLastCalledWith({
+      environmentId: primaryId,
+      input: { projectId: primaryProject!.id, leadThreadId: null },
+    });
+
+    // If a thread disappears from the store right as it is picked, no update is sent.
+    state.update.mockClear();
+    await userEvent.click(leadTrigger(screen, primaryId));
+    const secondOption = document.querySelector<HTMLElement>('[role="option"]:last-of-type')!;
+    expect(secondOption.textContent).toBe("Second thread");
+    seeded.setPrimarySync(primaryThreads.filter((thread) => thread.id !== second.id));
+    secondOption.click();
+    await act(async () => {});
+    expect(state.update).not.toHaveBeenCalled();
+  });
+
+  it("supports keyboard opening, typing to jump, focus return, and permission-disabled state", async () => {
+    setup();
+    const [primaryProject, remoteProject] = state.projects;
+    const alpha = makeThreadShell("thread-alpha", primaryProject!.id, "Alpha lead");
+    const zebra = makeThreadShell("thread-zebra", primaryProject!.id, "Zebra lead");
+
+    using _seeded = seedLeadThreads({ primary: [alpha, zebra], remote: [] });
+    await using screen = await mountPanel();
+
+    const trigger = leadTrigger(screen, primaryId);
+    trigger.focus();
+    await userEvent.keyboard("{ArrowDown}");
+    await expect.element(page.getByRole("option", { name: "Zebra lead" })).toBeVisible();
+
+    await userEvent.keyboard("z");
+    await vi.waitFor(() =>
+      expect(document.querySelector('[role="option"][data-highlighted]')?.textContent).toBe(
+        "Zebra lead",
+      ),
+    );
+    await userEvent.keyboard("{Enter}");
+    await vi.waitFor(() => expect(state.update).toHaveBeenCalledTimes(1));
+    expect(state.update).toHaveBeenCalledWith({
+      environmentId: primaryId,
+      input: { projectId: primaryProject!.id, leadThreadId: zebra.id },
+    });
+    await vi.waitFor(() => expect(document.activeElement).toBe(trigger));
+
+    await grant(primaryId, AsyncResult.success(session([])));
+    expect(leadTrigger(screen, primaryId).disabled).toBe(true);
+    expect(leadTrigger(screen, remoteId).disabled).toBe(false);
+    expect(remoteProject).toBeDefined();
   });
 });

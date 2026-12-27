@@ -56,8 +56,14 @@ import { resolveProjectLead } from "../sidebar/projectLead.logic";
 import { useAtomValue } from "@effect/atom-react";
 import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
 import { LeadMissingBadge, LoadOmittedProjectLead } from "../sidebar/SidebarLeadGroup";
+import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { isDeskProject } from "@t3tools/client-runtime/state/threads";
-import { useProjects, useQuietThreadShells } from "../../state/entities";
+import {
+  readVisibleThreadShells,
+  useProjects,
+  useQuietThreadShell,
+  useQuietThreadShells,
+} from "../../state/entities";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { projectEnvironment } from "../../state/projects";
 
@@ -736,31 +742,13 @@ function LeadThreadSetting({
   const gt = useGT();
   const update = useOrchestrationCommand(projectEnvironment.update);
   const canEdit = useAtomValue(projectEnvironment.update.permissionAtom(project.environmentId));
-  const leadIdsByProject = new Map(
-    projects
-      .filter((candidate) => candidate.environmentId === project.environmentId)
-      .map((candidate) => [candidate.id, candidate.leadThreadId]),
+  const [open, setOpen] = useComposerMenuState(!canEdit);
+  const leadThread = useQuietThreadShell(
+    project.leadThreadId == null
+      ? null
+      : scopeThreadRef(project.environmentId, project.leadThreadId),
   );
-  const deskProjectIds = new Set(
-    projects
-      .filter(
-        (candidate) =>
-          candidate.environmentId === project.environmentId && isDeskProject(candidate),
-      )
-      .map((candidate) => candidate.id),
-  );
-  const threads = useQuietThreadShells();
-  const candidates = threads.filter(
-    (thread) =>
-      thread.environmentId === project.environmentId &&
-      (thread.projectId === project.id ||
-        (leadIdsByProject.get(thread.projectId) === thread.id &&
-          !deskProjectIds.has(thread.projectId))) &&
-      thread.archivedAt === null &&
-      isListedThreadLineage(thread.lineage) &&
-      thread.delegatedFrom === null,
-  );
-  const lead = resolveProjectLead(project, threads);
+  const lead = resolveProjectLead(project, leadThread ? [leadThread] : []);
   const title = showCheckout
     ? gt`Lead thread on ${{ checkout: project.environmentLabel ?? project.workspaceRoot }}`
     : gt`Lead thread`;
@@ -775,10 +763,18 @@ function LeadThreadSetting({
         <div className="flex flex-wrap items-center justify-end gap-2">
           {project.leadThreadId != null && !lead ? <LeadMissingBadge /> : null}
           <Select
+            open={open}
+            onOpenChange={setOpen}
             value={project.leadThreadId ?? ""}
             disabled={!canEdit}
             onValueChange={(value) => {
-              const thread = candidates.find((candidate) => candidate.id === value);
+              if (value == null) return;
+              const thread =
+                value === ""
+                  ? undefined
+                  : selectLeadThreadCandidates(project, projects, readVisibleThreadShells()).find(
+                      (candidate) => candidate.id === value,
+                    );
               if (value !== "" && !thread) return;
               void update({
                 environmentId: project.environmentId,
@@ -790,22 +786,67 @@ function LeadThreadSetting({
               <SelectValue>{selectedLabel}</SelectValue>
             </SelectTrigger>
             <SelectPopup>
-              <SelectItem value="">{none}</SelectItem>
-              {project.leadThreadId != null &&
-              !candidates.some((thread) => thread.id === project.leadThreadId) ? (
-                <SelectItem value={project.leadThreadId} disabled>
-                  {selectedLabel}
-                </SelectItem>
+              {open ? (
+                <LeadThreadOptions
+                  project={project}
+                  projects={projects}
+                  none={none}
+                  selectedLabel={selectedLabel}
+                />
               ) : null}
-              {candidates.map((thread) => (
-                <SelectItem key={thread.id} value={thread.id}>
-                  {thread.title}
-                </SelectItem>
-              ))}
             </SelectPopup>
           </Select>
         </div>
       }
     />
+  );
+}
+
+function selectLeadThreadCandidates(
+  project: SidebarProjectGroupMember,
+  projects: ReturnType<typeof useProjects>,
+  threads: ReturnType<typeof useQuietThreadShells>,
+) {
+  const leadIdsByProject = new Map(
+    projects
+      .filter(
+        (candidate) =>
+          candidate.environmentId === project.environmentId && !isDeskProject(candidate),
+      )
+      .map((candidate) => [candidate.id, candidate.leadThreadId]),
+  );
+  return threads.filter(
+    (thread) =>
+      thread.environmentId === project.environmentId &&
+      (thread.projectId === project.id || leadIdsByProject.get(thread.projectId) === thread.id) &&
+      thread.archivedAt === null &&
+      isListedThreadLineage(thread.lineage) &&
+      thread.delegatedFrom === null,
+  );
+}
+
+function LeadThreadOptions(props: {
+  project: SidebarProjectGroupMember;
+  projects: ReturnType<typeof useProjects>;
+  none: string;
+  selectedLabel: string;
+}) {
+  const threads = useQuietThreadShells();
+  const candidates = selectLeadThreadCandidates(props.project, props.projects, threads);
+  return (
+    <>
+      <SelectItem value="">{props.none}</SelectItem>
+      {props.project.leadThreadId != null &&
+      !candidates.some((thread) => thread.id === props.project.leadThreadId) ? (
+        <SelectItem value={props.project.leadThreadId} disabled>
+          {props.selectedLabel}
+        </SelectItem>
+      ) : null}
+      {candidates.map((thread) => (
+        <SelectItem key={thread.id} value={thread.id}>
+          {thread.title}
+        </SelectItem>
+      ))}
+    </>
   );
 }
