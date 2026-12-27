@@ -2755,15 +2755,22 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
     ],
   );
 
-  const selectionHint = multiSelected ? gt`Deselects this thread.` : gt`Selects this thread.`;
+  const selectionDisabled =
+    selectionMode && props.leadKind !== undefined && snoozedRow && !multiSelected;
+  const selectionHint = selectionDisabled
+    ? undefined
+    : multiSelected
+      ? gt`Deselects this thread.`
+      : gt`Selects this thread.`;
   const rowBackgroundClassName = rowAppearance.className;
   const dimmed =
-    !multiSelected &&
-    shouldDimIdleThreadRow({
-      recede,
-      status,
-      pmInactive: props.leadKind === undefined ? undefined : props.pmInactive,
-    });
+    selectionDisabled ||
+    (!multiSelected &&
+      shouldDimIdleThreadRow({
+        recede,
+        status,
+        pmInactive: props.leadKind === undefined ? undefined : props.pmInactive,
+      }));
   const cardStyle =
     multiSelected && !selected
       ? { ...rowAppearance.cardStyle, backgroundColor: theme["--color-thread-hover"] }
@@ -2790,8 +2797,8 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
       )
         return;
       close();
-      if (selectionMode) onToggleMultiSelect?.(thread);
-      else onSelectThread(thread);
+      if (!selectionMode) onSelectThread(thread);
+      else if (!selectionDisabled) onToggleMultiSelect?.(thread);
     },
   });
   // iOS exposes the menu around the row to VoiceOver, not the row, so both carry the actions.
@@ -2813,6 +2820,7 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
   const rowContent = (close: () => void, accessibility?: ReturnType<typeof rowAccessibility>) =>
     props.leadKind !== undefined ? (
       <RowPressable
+        disabled={selectionDisabled}
         interactionClassName={rowAppearance.interactionClassName}
         interactionOpacity={rowAppearance.interactionOpacity}
         className={cn(rowAppearance.className, (props.pmFolded ?? props.pmInactive) && "ms-3")}
@@ -2821,7 +2829,11 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
         }
         accessibilityLabel={rowAccessibilityLabel}
         accessibilityRole={selectionMode ? "checkbox" : "button"}
-        accessibilityState={selectionMode ? { checked: multiSelected } : { selected }}
+        accessibilityState={
+          selectionMode
+            ? { checked: multiSelected, ...(selectionDisabled ? { disabled: true } : {}) }
+            : { selected }
+        }
         {...accessibility}
         {...rowPress(close)}
         style={({ pressed }) => [cardStyle, dimmed && !pressed && { opacity: 0.5 }]}

@@ -5,7 +5,6 @@ import {
   RoleRoutingScopeId,
   type RoleRoutingRole,
   type RoleRoutingScope,
-  type RoleRoutingValidateDraftResult,
   type RoleRoutingView,
 } from "@t3tools/contracts/roleRouting";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -49,7 +48,13 @@ import { useEnvironmentScopeDenied } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
-import { roleValidationKey, syncRoleDraft } from "./roleDraftState";
+import {
+  finishRoleValidation,
+  roleValidationKey,
+  syncRoleDraft,
+  syncRoleValidation,
+  type DraftValidationView,
+} from "./roleDraftState";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
 
 const isValidScopeId = Schema.is(RoleRoutingScopeId);
@@ -233,12 +238,6 @@ function EligibleOptionsCard({
   );
 }
 
-type DraftValidationView =
-  | { readonly status: "idle" }
-  | { readonly status: "checking" }
-  | { readonly status: "failed" }
-  | { readonly status: "done"; readonly result: RoleRoutingValidateDraftResult };
-
 function ReadOnlyDraftValidatorCard({
   environmentId,
   scope,
@@ -262,19 +261,14 @@ function ReadOnlyDraftValidatorCard({
   const openCode = isOpenCodeRoutingRole(roleId);
   const validationKey = roleValidationKey(scope, roleId);
   const [saved, setSaved] = useState(() => syncRoleDraft(null, scope, roleId, roleOptions));
-  const [validation, setValidation] = useState<{
-    readonly key: string;
-    readonly state: DraftValidationView;
-  }>({ key: validationKey, state: { status: "idle" } });
+  const [validation, setValidation] = useState(() => syncRoleValidation(null, validationKey));
 
   const synced = syncRoleDraft(saved, scope, roleId, roleOptions);
-  if (synced !== saved) {
-    setSaved(synced);
-    setValidation({ key: validationKey, state: { status: "idle" } });
-  }
+  if (synced !== saved) setSaved(synced);
+  const syncedValidation = syncRoleValidation(validation, validationKey, synced !== saved);
+  if (syncedValidation !== validation) setValidation(syncedValidation);
   const draft = synced.draft;
-  const validationState: DraftValidationView =
-    validation.key === validationKey ? validation.state : { status: "idle" };
+  const validationState = syncedValidation.state;
 
   if (data.options === null || data.options.scope !== scope.id || !roleOptions) {
     return null;
@@ -286,7 +280,7 @@ function ReadOnlyDraftValidatorCard({
 
   const updateDraft = (next: RoleDraftState, edited = true) => {
     setSaved({ ...synced, draft: next, edited });
-    setValidation({ key: validationKey, state: { status: "idle" } });
+    setValidation(syncRoleValidation(null, validationKey));
   };
 
   const runValidate = async () => {
@@ -298,7 +292,7 @@ function ReadOnlyDraftValidatorCard({
       response._tag === "Success"
         ? { status: "done", result: response.value }
         : { status: "failed" };
-    setValidation((prev) => (prev === pending ? { key: pending.key, state: next } : prev));
+    setValidation((prev) => finishRoleValidation(prev, pending, next));
   };
 
   const strategyChoices = roleOptions.strategies;

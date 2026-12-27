@@ -791,7 +791,10 @@ export async function movePm(plan: PmDropPlan) {
         await savePreferences(plan.preferences);
       } catch (error) {
         const text = error instanceof Error ? (errorDisplayMessage(error, m) ?? error.message) : "";
-        alert(title, text || m(msg("The thread could not be moved.")));
+        alert(
+          m(msg("Could not save settings")),
+          text || m(msg("The settings could not be saved.")),
+        );
         return false;
       }
     }

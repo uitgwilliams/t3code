@@ -1,7 +1,17 @@
-import type { RoleRoutingRoleOptions, RoleRoutingScope } from "@t3tools/contracts/roleRouting";
+import type {
+  RoleRoutingRoleOptions,
+  RoleRoutingScope,
+  RoleRoutingValidateDraftResult,
+} from "@t3tools/contracts/roleRouting";
 import { describe, expect, it } from "vite-plus/test";
 
-import { roleValidationKey, syncRoleDraft } from "./roleDraftState";
+import {
+  finishRoleValidation,
+  roleValidationKey,
+  syncRoleDraft,
+  syncRoleValidation,
+  type RoleValidation,
+} from "./roleDraftState";
 
 function makeScope(overrides?: Partial<RoleRoutingScope>): RoleRoutingScope {
   return {
@@ -116,34 +126,64 @@ describe("roleDraftState", () => {
     expect(syncRoleDraft(refreshed, updatedScope, "orchestrator")).toBe(refreshed);
   });
 
-  it("invalidates completed and late-arriving validation results after a scope hash change", () => {
-    const scopeA = makeScope({ hashPrefix: "aaaaaaaa" });
-    const scopeB = makeScope({ hashPrefix: "bbbbbbbb" });
-    const keyA = roleValidationKey(scopeA, "orchestrator");
-    const keyB = roleValidationKey(scopeB, "orchestrator");
-    expect(keyA).not.toBe(keyB);
+  it("completes a normal validation and clears when the draft changes", () => {
+    const keyA = roleValidationKey(makeScope({ hashPrefix: "aaaaaaaa" }), "orchestrator");
+    const validResult: RoleRoutingValidateDraftResult = { status: "valid", errors: [] };
 
-    const pendingA = { key: keyA, state: { status: "checking" as const } };
-    let validation: { readonly key: string; readonly state: { readonly status: string } } =
-      pendingA;
+    const pending: RoleValidation = { key: keyA, state: { status: "checking" } };
+    expect(syncRoleValidation(pending, keyA)).toBe(pending);
 
-    const visibleFor = (scope: RoleRoutingScope) =>
-      validation.key === roleValidationKey(scope, "orchestrator")
-        ? validation.state
-        : { status: "idle" };
+    const done = finishRoleValidation(pending, pending, { status: "done", result: validResult });
+    expect(done).toEqual({ key: keyA, state: { status: "done", result: validResult } });
+    expect(syncRoleValidation(done, keyA)).toBe(done);
 
-    // Hash changes while validation for hash-a is still in flight.
-    expect(visibleFor(scopeB)).toEqual({ status: "idle" });
+    const cleared = syncRoleValidation(done, keyA, true);
+    expect(cleared).toEqual({ key: keyA, state: { status: "idle" } });
+    expect(syncRoleValidation(cleared, keyA)).toBe(cleared);
 
-    // Late response for hash-a arrives after hash-b is already active.
-    const arrivedA = { key: pendingA.key, state: { status: "done" as const } };
-    validation = validation === pendingA ? arrivedA : validation;
-    expect(visibleFor(scopeB)).toEqual({ status: "idle" });
+    const pendingBeforeEdit: RoleValidation = { key: keyA, state: { status: "checking" } };
+    const resetOnEdit = syncRoleValidation(pendingBeforeEdit, keyA, true);
+    expect(
+      finishRoleValidation(resetOnEdit, pendingBeforeEdit, { status: "done", result: validResult }),
+    ).toBe(resetOnEdit);
+  });
 
-    // Starting a new validation on hash-b is not overwritten by an earlier hash-a response.
-    const pendingB = { key: keyB, state: { status: "checking" as const } };
-    validation = pendingB;
-    validation = validation === pendingA ? arrivedA : validation;
-    expect(visibleFor(scopeB)).toEqual({ status: "checking" });
+  it("clears a completed validation across hash A, B, A so the old result does not return", () => {
+    const keyA = roleValidationKey(makeScope({ hashPrefix: "aaaaaaaa" }), "orchestrator");
+    const keyB = roleValidationKey(makeScope({ hashPrefix: "bbbbbbbb" }), "orchestrator");
+    const validResult: RoleRoutingValidateDraftResult = { status: "valid", errors: [] };
+
+    const pendingA: RoleValidation = { key: keyA, state: { status: "checking" } };
+    const doneA = finishRoleValidation(pendingA, pendingA, { status: "done", result: validResult });
+    const onB = syncRoleValidation(doneA, keyB);
+    const backOnA = syncRoleValidation(onB, keyA);
+
+    expect(backOnA.state).toEqual({ status: "idle" });
+    expect(onB).toEqual({ key: keyB, state: { status: "idle" } });
+    expect(backOnA).toEqual({ key: keyA, state: { status: "idle" } });
+    expect(syncRoleValidation(backOnA, keyA)).toBe(backOnA);
+  });
+
+  it("discards an in-flight validation across hash A, B, A", () => {
+    const keyA = roleValidationKey(makeScope({ hashPrefix: "aaaaaaaa" }), "orchestrator");
+    const keyB = roleValidationKey(makeScope({ hashPrefix: "bbbbbbbb" }), "orchestrator");
+    const validResult: RoleRoutingValidateDraftResult = { status: "valid", errors: [] };
+
+    const pendingA: RoleValidation = { key: keyA, state: { status: "checking" } };
+    const onB = syncRoleValidation(pendingA, keyB);
+    const backOnA = syncRoleValidation(onB, keyA);
+    const afterLateResponse = finishRoleValidation(backOnA, pendingA, {
+      status: "done",
+      result: validResult,
+    });
+
+    expect(afterLateResponse.state).toEqual({ status: "idle" });
+    expect(afterLateResponse).toBe(backOnA);
+
+    const arrivedOnB = finishRoleValidation(onB, pendingA, {
+      status: "done",
+      result: validResult,
+    });
+    expect(syncRoleValidation(arrivedOnB, keyA)).toEqual({ key: keyA, state: { status: "idle" } });
   });
 });
