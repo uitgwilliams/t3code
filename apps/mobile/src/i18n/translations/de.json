@@ -6196,6 +6196,7 @@
   "4cbc877d12a5a1c1": "Die nicht gesendete Nachricht konnte nicht wiederhergestellt werden.",
   "c574fdb716fd03b0": "Leit-Thread ist nicht verfügbar. Sende direkt mit !direct oder entsperre den Thread.",
   "ef1c884368ed50a4": "Die Nachricht konnte nicht gesendet werden.",
+  "a9348bcd2e2915e8": "Der Berechtigungsmodus des Threads hat sich seit dem Einreihen geändert. Es wurde nichts gesendet.",
   "c47a7c5b9dbf582f": "Ein Anhang konnte nicht hochgeladen werden.",
   "a4ef3b14c4cb1d21": [
     [

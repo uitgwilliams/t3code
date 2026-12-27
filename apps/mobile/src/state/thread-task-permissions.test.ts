@@ -651,6 +651,22 @@ describe("mobile task permissions", () => {
     );
   });
 
+  it("snapshots an explicit mode against the thread and consumes the draft pick", async () => {
+    state.grantedEnvironments.add("secondary");
+    state.draft.runtimeMode = "auto";
+    expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
+    expect(state.enqueue).toHaveBeenCalledWith(
+      expect.objectContaining({
+        runtimeMode: "auto",
+        expectedRuntimeMode: state.thread.runtimeMode,
+      }),
+    );
+    expect(state.clearDraft).toHaveBeenCalledWith(
+      "secondary:thread",
+      expect.objectContaining({ clearRuntimeMode: true }),
+    );
+  });
+
   // `t3` in a folder makes one empty thread there on Codex, whether or not Codex is installed.
   it("sends an empty thread's first message to an installed agent when its stored one is missing", async () => {
     state.grantedEnvironments.add("secondary");
@@ -1199,7 +1215,6 @@ describe("mobile handoff preview and submission", () => {
           threadId: leadId,
           workerDraft: { threadId: workerId, text: "Check the build" },
           modelSelection: lead.modelSelection,
-          runtimeMode: "approval-required",
           dispatchMode: "queue",
           text: expect.stringMatching(
             /^Re: \[Worker task\]\(.*worker-thread.*\)\nCheck the build$/,
@@ -1229,9 +1244,11 @@ describe("mobile handoff preview and submission", () => {
           environmentId: "secondary",
           threadId: workerId,
           modelSelection: worker.modelSelection,
-          runtimeMode: "full-access",
           text: "!direct Direct worker msg",
         }),
+      );
+      expect(state.enqueue).toHaveBeenLastCalledWith(
+        expect.not.objectContaining({ runtimeMode: expect.anything() }),
       );
 
       const unlockedComposer = useThreadComposerState(NO_SIDE_CHATS);

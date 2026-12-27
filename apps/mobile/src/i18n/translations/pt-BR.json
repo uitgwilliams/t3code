@@ -6018,6 +6018,7 @@
   "4cbc877d12a5a1c1": "Não foi possível restaurar a mensagem não enviada.",
   "c574fdb716fd03b0": "O thread principal está indisponível. Envie diretamente com !direct ou desbloqueie o thread.",
   "ef1c884368ed50a4": "Não foi possível enviar a mensagem.",
+  "a9348bcd2e2915e8": "O modo de permissões da conversa mudou depois que a mensagem entrou na fila. Nada foi enviado.",
   "c47a7c5b9dbf582f": "Não foi possível enviar um anexo.",
   "a4ef3b14c4cb1d21": [
     [

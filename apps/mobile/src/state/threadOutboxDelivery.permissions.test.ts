@@ -199,7 +199,7 @@ vi.mock("./use-composer-drafts", async () => {
 import { usePendingTaskListActions } from "../features/home/usePendingTaskListActions";
 import { appAtomRegistry } from "./atom-registry";
 import { threadComposerErrorsAtom } from "./thread-composer-error";
-import { mergeComposerDraftContent } from "./use-composer-drafts";
+import { mergeComposerDraftContent, updateComposerDraftSettings } from "./use-composer-drafts";
 import { buildPendingNewTasks } from "./pending-new-tasks-model";
 import { pendingThreadCreationOutcomesAtom } from "./pending-thread-creation";
 import { environmentSession } from "./session";
@@ -710,6 +710,94 @@ describe("queued delivery timing", () => {
   });
 });
 
+describe("permission modes in the outbox", () => {
+  beforeEach(() => {
+    setOperateGrant("secondary", true);
+    appAtomRegistry.set(threadComposerErrorsAtom, {});
+    appAtomRegistry.set(state.threadShells, [
+      { ...state.thread, runtimeMode: "approval-required" },
+    ]);
+  });
+
+  it.each([
+    { name: "no pick", fields: {} },
+    { name: "legacy raise", fields: { runtimeMode: "full-access" } },
+    {
+      name: "goal command",
+      fields: {
+        restoreToDraft: false,
+        runtimeMode: "full-access",
+        interactionMode: "plan",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "old-model" },
+      },
+    },
+  ] as const)("uses the thread mode for $name", async ({ fields }) => {
+    await state.manager.enqueue(message(fields));
+    await runDrain();
+    expect(state.runtime).not.toHaveBeenCalled();
+    expect(state.interaction).not.toHaveBeenCalled();
+    expect(state.start).toHaveBeenCalledOnce();
+    expect(state.start.mock.calls[0]?.[0].input.runtimeMode).toBe("approval-required");
+    if ("restoreToDraft" in fields) {
+      expect(state.start.mock.calls[0]?.[0].input).not.toHaveProperty("modelSelection");
+    }
+    expect(remaining()).toEqual([]);
+  });
+
+  it("restores a stale permission pick with its message before sending", async () => {
+    await state.manager.enqueue(
+      message({ runtimeMode: "full-access", expectedRuntimeMode: "auto" }),
+    );
+    await runDrain();
+    expect(state.runtime).not.toHaveBeenCalled();
+    expect(state.start).not.toHaveBeenCalled();
+    expect(state.draftText).toContain("Keep this queued");
+    expect(updateComposerDraftSettings).toHaveBeenCalledWith("secondary:thread", {
+      runtimeMode: "full-access",
+    });
+    expect(appAtomRegistry.get(threadComposerErrorsAtom)["secondary:thread"]?.message).toMatch(
+      /thread permissions changed after queueing/i,
+    );
+    expect(remaining()).toEqual([]);
+  });
+
+  it("delivers two picks captured at the same initial mode", async () => {
+    const settings = {
+      runtimeMode: "full-access",
+      expectedRuntimeMode: "approval-required",
+    } as const;
+    const first = message(settings);
+    const second = message({
+      ...settings,
+      messageId: MessageId.make("second"),
+      commandId: CommandId.make("second"),
+    });
+    await state.manager.enqueue(first);
+    await runDrain();
+    expect(state.runtime).toHaveBeenCalledWith(
+      expect.objectContaining({ input: expect.objectContaining(settings) }),
+    );
+    appAtomRegistry.set(state.threadShells, [state.thread]);
+    await state.manager.enqueue(second);
+    await runDrain();
+    expect(state.runtime).toHaveBeenCalledOnce();
+    expect(state.start).toHaveBeenCalledTimes(2);
+    expect(remaining()).toEqual([]);
+  });
+
+  it("allows a legacy entry to lower the thread mode", async () => {
+    appAtomRegistry.set(state.threadShells, [state.thread]);
+    await state.manager.enqueue(message({ runtimeMode: "approval-required" }));
+    await runDrain();
+    expect(state.runtime).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: expect.objectContaining({ runtimeMode: "approval-required" }),
+      }),
+    );
+    expect(state.start).toHaveBeenCalledOnce();
+  });
+});
+
 describe("queued worker messages", () => {
   const lead = {
     ...state.thread,
@@ -779,8 +867,21 @@ describe("queued worker messages", () => {
     expectWorkerRecovery();
   });
 
-  it("delivers once to the assigned PM and leaves the worker draft alone", async () => {
+  it("delivers once using the assigned PM's current settings and leaves the worker draft alone", async () => {
+    await state.manager.update({
+      ...queued,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "old-model" },
+    });
+    appAtomRegistry.set(state.threadShells, [
+      { ...lead, runtimeMode: "approval-required", interactionMode: "plan" },
+      worker,
+    ]);
     await runDrain();
+    expect(state.runtime).not.toHaveBeenCalled();
+    expect(state.interaction).not.toHaveBeenCalled();
+    expect(state.start.mock.calls[0]?.[0].input).not.toHaveProperty("modelSelection");
     expect(state.start).toHaveBeenCalledOnce();
     expect(state.start).toHaveBeenCalledWith(
       expect.objectContaining({

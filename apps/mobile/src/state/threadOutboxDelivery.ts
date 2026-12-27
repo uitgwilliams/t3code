@@ -29,6 +29,7 @@ import { PROVIDER_SEND_TURN_MAX_ATTACHMENTS } from "@t3tools/contracts/chatAttac
 import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   DEFAULT_RUNTIME_MODE,
+  isRuntimeModeAbove,
 } from "@t3tools/contracts/providerPolicy";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -76,6 +77,7 @@ import {
 import { removeThreadOutboxMessage } from "./thread-outbox-removal";
 import {
   isQueuedThreadCreationSendable,
+  queuedMessageUsesThreadSettings,
   resolveThreadOutboxDeliveryAction,
   resolveThreadOutboxDispatchStep,
   resolveThreadOutboxFailureAction,
@@ -557,7 +559,10 @@ export const restoreRejectedQueuedMessage = Effect.fn("ThreadOutbox.restoreRejec
       if (!queuedMessage.workerDraft) {
         updateComposerDraftSettings(draftKey, {
           ...(queuedMessage.modelSelection ? { modelSelection: queuedMessage.modelSelection } : {}),
-          ...(queuedMessage.runtimeMode ? { runtimeMode: queuedMessage.runtimeMode } : {}),
+          ...((queuedMessage.creation || queuedMessage.expectedRuntimeMode !== undefined) &&
+          queuedMessage.runtimeMode !== undefined
+            ? { runtimeMode: queuedMessage.runtimeMode }
+            : {}),
           ...(queuedMessage.interactionMode
             ? { interactionMode: queuedMessage.interactionMode }
             : {}),
@@ -954,6 +959,18 @@ export function createThreadOutboxDelivery(): {
     );
     if (!serverConfig) return yield* retryDelivery;
     const settings = resolveQueuedThreadSettings(queuedMessage, thread, serverConfig.providers);
+    const useThreadSettings = queuedMessageUsesThreadSettings(queuedMessage);
+    const expectedRuntimeMode = queuedMessage.expectedRuntimeMode;
+    if (
+      expectedRuntimeMode !== undefined &&
+      expectedRuntimeMode !== thread.runtimeMode &&
+      isRuntimeModeAbove(settings.runtimeMode, thread.runtimeMode)
+    ) {
+      return yield* restoreQueuedMessage(
+        queuedMessage,
+        initialMessages(msg("Thread permissions changed after queueing. Nothing was sent.")),
+      );
+    }
     if (isModelSelectionUnavailable(serverConfig, settings.modelSelection, thread.projectId)) {
       const { title, detail } = describeUnavailableModelSelection(
         serverConfig,
@@ -981,6 +998,7 @@ export function createThreadOutboxDelivery(): {
           commandId: settingsCommandId(queuedMessage, "runtime-mode"),
           threadId: queuedMessage.threadId,
           runtimeMode: settings.runtimeMode,
+          expectedRuntimeMode: expectedRuntimeMode ?? thread.runtimeMode,
           createdAt: queuedMessage.createdAt,
         },
       });
@@ -1088,7 +1106,7 @@ export function createThreadOutboxDelivery(): {
             attachments: [],
             idleCompaction: "onReturn",
           },
-          modelSelection: sendSettings.modelSelection,
+          ...(useThreadSettings ? {} : { modelSelection: sendSettings.modelSelection }),
           runtimeMode: sendSettings.runtimeMode,
           interactionMode: sendSettings.interactionMode,
           createdAt: queuedMessage.createdAt,
@@ -1135,7 +1153,7 @@ export function createThreadOutboxDelivery(): {
           ),
           attachments: prepared.attachments,
         },
-        modelSelection: sendSettings.modelSelection,
+        ...(useThreadSettings ? {} : { modelSelection: sendSettings.modelSelection }),
         titleSeed: deriveThreadTitleSeed(
           { text: queuedMessage.text, attachments: queuedMessage.attachments },
           m,

@@ -107,6 +107,7 @@ import {
   scheduleUnusedComposerAttachmentCleanup,
   setComposerDraftText,
   setFreshSessionPending,
+  updateComposerDraftSettings,
   useComposerDraft,
   useComposerDraftSettings,
 } from "./use-composer-drafts";
@@ -1174,7 +1175,6 @@ export function useThreadComposerState(input: {
                 ),
                 attachments: prepared.attachments,
               },
-              modelSelection: routedLead.modelSelection,
               runtimeMode: routedLead.runtimeMode,
               interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
               createdAt: metadata.createdAt,
@@ -1202,6 +1202,7 @@ export function useThreadComposerState(input: {
     }
     if (routedLead === null) onWillEnqueue?.();
     clearThreadComposerError(threadKey);
+    const pickedMode = routedLead === null ? draft.runtimeMode : undefined;
     const enqueuePromise = enqueueThreadOutboxMessage({
       environmentId: routedLead?.environmentId ?? selectedThreadShell.environmentId,
       threadId: routedLead?.id ?? selectedThreadShell.id,
@@ -1212,7 +1213,9 @@ export function useThreadComposerState(input: {
       attachments,
       context: draft.context,
       modelSelection: routedLead?.modelSelection ?? modelSelection,
-      runtimeMode: routedLead?.runtimeMode ?? draft.runtimeMode ?? thread.runtimeMode,
+      ...(pickedMode === undefined
+        ? {}
+        : { runtimeMode: pickedMode, expectedRuntimeMode: thread.runtimeMode }),
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       ...(routedLead !== null
         ? { dispatchMode: "queue" as const }
@@ -1224,7 +1227,10 @@ export function useThreadComposerState(input: {
       ...(freshContext ? { freshContext: true } : {}),
       createdAt: metadata.createdAt,
     });
-    clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
+    clearComposerDraftContent(threadKey, {
+      deferAttachmentCleanup: true,
+      clearRuntimeMode: pickedMode !== undefined,
+    });
     if (freshContext) setFreshSessionPending(threadKey, false);
     enqueuePromise.then(
       () => {
@@ -1243,6 +1249,12 @@ export function useThreadComposerState(input: {
           context: draft.context,
           attachments: [],
         });
+        if (
+          pickedMode !== undefined &&
+          getComposerDraftSnapshot(threadKey).runtimeMode === undefined
+        ) {
+          updateComposerDraftSettings(threadKey, { runtimeMode: pickedMode });
+        }
         appendComposerDraftAttachments(threadKey, attachments, { restore: true });
         if (freshContext) setFreshSessionPending(threadKey, true);
         setThreadComposerError(

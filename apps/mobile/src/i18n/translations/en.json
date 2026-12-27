@@ -5572,6 +5572,7 @@
   "4cbc877d12a5a1c1": "The unsent message could not be restored.",
   "c574fdb716fd03b0": "Lead thread is unavailable. Send directly with !direct or unlock the thread.",
   "ef1c884368ed50a4": "The message could not be sent.",
+  "a9348bcd2e2915e8": "Thread permissions changed after queueing. Nothing was sent.",
   "c47a7c5b9dbf582f": "An attachment could not upload.",
   "a4ef3b14c4cb1d21": [
     [
