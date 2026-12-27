@@ -1,10 +1,10 @@
 import type { MonitorsCiSnapshot, MonitorsCiSourcedNumber } from "@t3tools/contracts/monitorsCi";
 import { useGT, useMessages } from "gt-react";
 import { memo, type ReactNode } from "react";
-import { useNowSecond } from "../../hooks/useNowSecond";
 import { formatElapsedSeconds, formatExactSeconds } from "../../lib/formatElapsed";
 import { cn } from "../../lib/utils";
 import { ciAge, ciOverflowReason, ciReportsOverflow } from "./ciTab.logic";
+import { useMonitorNowSecond } from "./monitors.logic";
 
 const CARD = "min-w-0 rounded-xl border bg-card p-3 text-xs";
 const DIM = "text-muted-foreground";
@@ -107,7 +107,7 @@ export const CiVmMemory = memo(function CiVmMemory() {
 function CiAgeText({ atMs, asOfMs }: { atMs: number | null; asOfMs: number | null }) {
   const gt = useGT();
   const m = useMessages();
-  const nowMs = useNowSecond();
+  const nowMs = useMonitorNowSecond();
   const age = ciAge(atMs, asOfMs ?? nowMs);
   if (age.kind === "missing") return <span className={DIM}>{gt`Not reported`}</span>;
   if (age.kind === "ahead") return <span className={DIM}>{gt`Time is ahead of the clock`}</span>;

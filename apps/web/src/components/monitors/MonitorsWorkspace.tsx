@@ -17,7 +17,6 @@ import {
   XIcon,
 } from "lucide-react";
 import { useRef, useState, type ReactNode } from "react";
-import { useNowSecond } from "../../hooks/useNowSecond";
 import { formatBytes } from "../../lib/formatBytes";
 import { cn } from "../../lib/utils";
 import { COLLAPSED_SIDEBAR_TITLEBAR_INSET_CLASS } from "../../workspaceTitlebar";
@@ -37,7 +36,12 @@ import {
 import { MonitorCiOverviewCard } from "./MonitorCiOverviewCard";
 import { MonitorCiTab } from "./MonitorCiTab";
 import { MonitorMachineDetail } from "./MonitorMachineDetail";
-import { monitorStatus, resolveMonitorTab } from "./monitors.logic";
+import {
+  MonitorEnvironmentContext,
+  monitorStatus,
+  resolveMonitorTab,
+  useMonitorNowSecond,
+} from "./monitors.logic";
 
 const EMPTY_MACHINES: MonitorsSnapshot["machines"] = [];
 const EMPTY_FEED_ATOM = Atom.make(AsyncResult.initial<MonitorsFeedState>());
@@ -49,7 +53,7 @@ function ReadingSkeleton() {
 function MachineHeading({ machine, connected }: { machine: MonitorMachine; connected: boolean }) {
   const gt = useGT();
   const status = monitorStatus(machine, connected);
-  const now = useNowSecond();
+  const now = useMonitorNowSecond();
   const age =
     machine.latest === null
       ? null
@@ -192,7 +196,7 @@ export function MonitorReadings({
     onTab(next);
   };
   return (
-    <>
+    <MonitorEnvironmentContext value={environmentId}>
       <nav aria-label={gt`Monitor views`} className="overflow-x-auto border-b px-3 py-2">
         <ToggleGroup
           value={settingsOpen ? [] : [selected]}
@@ -275,7 +279,7 @@ export function MonitorReadings({
           )}
         </div>
       </div>
-    </>
+    </MonitorEnvironmentContext>
   );
 }
 

@@ -2,7 +2,6 @@ import type { MonitorsCiSnapshot, MonitorsCiState } from "@t3tools/contracts/mon
 import { useGT, useMessages } from "gt-react";
 import { ChevronRightIcon } from "lucide-react";
 import { memo } from "react";
-import { useNowSecond } from "../../hooks/useNowSecond";
 import { formatElapsedSeconds } from "../../lib/formatElapsed";
 import { cn } from "../../lib/utils";
 import { Badge } from "../ui/badge";
@@ -10,6 +9,7 @@ import { Button } from "../ui/button";
 import { classifyCiJobs, resolveCiFeedView, summarizeCiSlots } from "./ciTab.logic";
 import { CiSlotBreakdown } from "./MonitorCiRunners";
 import { CI_STATUS, CI_TONE } from "./MonitorCiTab";
+import { useMonitorNowSecond } from "./monitors.logic";
 
 const DIM = "text-muted-foreground";
 
@@ -60,7 +60,7 @@ type Feed = { ci: MonitorsCiState | null; connected: boolean; failed: boolean };
 function CiCardAge({ ci, connected, failed }: Feed) {
   const gt = useGT();
   const m = useMessages();
-  const view = resolveCiFeedView(ci, connected, failed, useNowSecond());
+  const view = resolveCiFeedView(ci, connected, failed, useMonitorNowSecond());
   // A snapshot dated ahead of this clock has no age to state.
   if (view.ageSec === null || view.staleCause === "future") return null;
   const age = formatElapsedSeconds(view.ageSec, m);

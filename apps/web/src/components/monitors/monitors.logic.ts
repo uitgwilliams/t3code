@@ -1,9 +1,21 @@
+import { toServerClock } from "@t3tools/client-runtime/clock";
 import { AuthDiagnosticsReadScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { MonitorMachine } from "@t3tools/contracts/monitors";
+import { createContext, useContext } from "react";
+import { useNowSecond } from "../../hooks/useNowSecond";
 import { useOwnerWindow } from "../../lib/ownerWindow";
 import { usePrimaryEnvironmentId } from "../../state/environments";
 import { useEnvironmentPresentation } from "../../state/presentation";
 import { useEnvironmentScope, useEnvironmentScopeDenied } from "../../state/session";
+
+export const MonitorEnvironmentContext = createContext<EnvironmentId | null>(null);
+
+export function useMonitorNowSecond() {
+  const environmentId = useContext(MonitorEnvironmentContext);
+  const clientMs = useNowSecond();
+  return environmentId === null ? clientMs : toServerClock(environmentId, clientMs);
+}
 
 export function offersMonitors(support: boolean | undefined, canRead: boolean) {
   return support === true && canRead;

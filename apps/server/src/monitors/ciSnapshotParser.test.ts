@@ -531,6 +531,7 @@ describe("parseCiSnapshot", () => {
 
   it("F-3: guards every converted/summed number in Part 2 and encodes every result with MonitorsFeedEvent", () => {
     const maxSafeSec = Math.floor(Number.MAX_SAFE_INTEGER / 1000);
+    const maxDateSec = 8.64e12;
     // Root updated_at overflow -> parse_error.
     expect(parseCiSnapshot(enc('{"version":3,"updated_at":1e308}'))).toEqual({
       kind: "parse_error",
@@ -542,12 +543,16 @@ describe("parseCiSnapshot", () => {
       kind: "parse_error",
     });
 
+    expect(parseCiSnapshot(enc({ version: 3, updated_at: maxDateSec + 1 }))).toEqual({
+      kind: "parse_error",
+    });
+
     // Optional timestamps overflow -> null; required history.at overflow -> row dropped & counted;
     // slot_holds.updated_at overflow -> malformed; api_requests sum overflow -> null;
     // non-finite durations (1e309 parsed as Infinity) -> null.
     const rawJson = `{
       "version": 3,
-      "updated_at": ${maxSafeSec},
+      "updated_at": ${maxDateSec},
       "api_requests": { "a": ${Number.MAX_SAFE_INTEGER}, "b": 1 },
       "limits": { "bair": { "slots": 4, "timeout": 1e309 } },
       "history": {
@@ -585,12 +590,12 @@ describe("parseCiSnapshot", () => {
         { "id": 700000000001, "status": "in_progress", "since": 1e308, "estimate": 1e309 }
       ],
       "recent": [
-        { "id": 700000000002, "conclusion": "success", "finished": 1e308, "duration": 1e309 }
+        { "id": 700000000002, "conclusion": "success", "finished": ${maxDateSec + 1}, "duration": 1e309 }
       ]
     }`;
 
     const snap = parseOk(rawJson);
-    expect(snap.updatedAtMs).toBe(maxSafeSec * 1000);
+    expect(snap.updatedAtMs).toBe(maxDateSec * 1000);
     expect(snap.apiRequestsTotal).toBeNull();
     expect(snap.limits!.bair!.timeoutSec).toBeNull();
     expect(snap.history!.bair!.points).toHaveLength(1);

@@ -4,7 +4,13 @@ import { recordServerClock } from "@t3tools/client-runtime/clock";
 import { partitionMonitorAlerts } from "@t3tools/client-runtime/state/server";
 import { AuthSettingsWriteScope, EnvironmentAuthorizationError } from "@t3tools/contracts/auth";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
-import type { MonitorAlertsState, MonitorsFeedState } from "@t3tools/contracts/monitors";
+import {
+  appendMonitorHistory,
+  type HostMonitorSample,
+  type MonitorAlertsState,
+  type MonitorsFeedState,
+} from "@t3tools/contracts/monitors";
+import type { MonitorsCiSnapshot } from "@t3tools/contracts/monitorsCi";
 import { DEFAULT_SERVER_SETTINGS, type ServerSettingsPatch } from "@t3tools/contracts/settings";
 import * as Effect from "effect/Effect";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
@@ -958,6 +964,182 @@ describe("MonitorAlertsPopoverView", () => {
     // Client 65 minutes behind server.
     await runSkewScenario(-65);
   });
+});
+
+describe("Monitor reading times", () => {
+  function ciSnapshot(overrides: Partial<MonitorsCiSnapshot> = {}): MonitorsCiSnapshot {
+    return {
+      version: 3,
+      updatedAtMs: NOW - 2_000,
+      pollFailed: false,
+      errorCount: null,
+      apiRequestsTotal: null,
+      limits: null,
+      history: null,
+      pools: null,
+      jobs: { items: [], total: 0 },
+      recent: null,
+      droppedRows: 0,
+      ...overrides,
+    };
+  }
+
+  function readings(
+    tab: string,
+    connected: boolean,
+    machines: MonitorsFeedState["machines"],
+    snapshot: MonitorsCiSnapshot,
+    environmentId: EnvironmentId = ENV_ID,
+  ) {
+    return (
+      <MonitorReadings
+        environmentId={environmentId}
+        connected={connected}
+        tab={tab}
+        onTab={() => {}}
+        feed={AsyncResult.success({
+          type: "snapshot",
+          machines,
+          ci: {
+            state: "ok",
+            staleCause: null,
+            receivedVersion: null,
+            expectedVersion: 3,
+            snapshot,
+            lastGoodAtMs: snapshot.updatedAtMs,
+          },
+        })}
+        alerts={makeView(null, connected)}
+        onOpenAlerts={() => {}}
+      />
+    );
+  }
+
+  const sample: HostMonitorSample = {
+    version: 1,
+    type: "sample",
+    sampledAtMs: NOW - 2_000,
+    intervalMs: 2_000,
+    os: "linux",
+    arch: "x64",
+    cpuModel: null,
+    uptimeSec: null,
+    loadAvg: null,
+    cpu: { utilization: 0.5, packageTempC: null, clockMhz: null, throttled: null, cores: [] },
+    memory: {
+      totalBytes: 1000,
+      usedBytes: 500,
+      availableBytes: 500,
+      cachedBytes: null,
+      freeBytes: null,
+      swapTotalBytes: null,
+      swapUsedBytes: null,
+    },
+    pressure: { cpu: null, memory: null, io: null, darwinMemoryLevel: null },
+    disks: [],
+    network: null,
+    processes: null,
+  };
+
+  it.each([20, -20])(
+    "uses the source clock when the viewer is %i minutes from it",
+    async (offset) => {
+      const environmentId = EnvironmentId.make("monitor-readings-clock-test");
+      const clientMs = NOW + offset * 60_000;
+      using _time = fakeTimers({ now: clientMs });
+      recordServerClock(environmentId, {
+        serverTimeMs: NOW,
+        requestedAtMs: clientMs,
+        receivedAtMs: clientMs,
+      });
+      using _clock = {
+        [Symbol.dispose]: () =>
+          recordServerClock(environmentId, {
+            serverTimeMs: undefined,
+            requestedAtMs: 0,
+            receivedAtMs: 0,
+          }),
+      };
+      const machines: MonitorsFeedState["machines"] = [
+        {
+          id: "local",
+          label: "Server",
+          status: "live",
+          reason: null,
+          ageMs: 0,
+          latest: sample,
+          history: appendMonitorHistory({ recent: [], minute: [] }, sample),
+        },
+      ];
+      const view = (tab: string, connected: boolean) =>
+        readings(tab, connected, machines, ciSnapshot(), environmentId);
+      await using screen = await render(view("host:local", true));
+
+      const chart = () => screen.getByRole("img", { name: "CPU over the last 15 minutes" }).query();
+      expect.soft(screen.getByText("Last reading 2 s ago").query()).not.toBeNull();
+      expect.soft(chart()).not.toBeNull();
+
+      await screen.rerender(view("host:local", false));
+      await act(() => vi.advanceTimersByTime(3_000));
+      expect(screen.getByRole("article").element().textContent).toContain("Server disconnected");
+      expect.soft(screen.getByText("Last reading 5 s ago").query()).not.toBeNull();
+      expect.soft(chart()).not.toBeNull();
+
+      await screen.rerender(view("overview", true));
+      expect.soft(screen.getByText("Updated 5s ago").query()).not.toBeNull();
+      await screen.rerender(view("ci", true));
+      expect.soft(screen.getByText("Updated 5s ago").query()).not.toBeNull();
+      await screen.rerender(view("ci", false));
+      await act(() => vi.advanceTimersByTime(1_000));
+      expect(screen.getByText("Showing last snapshot from 6s ago.").query()).not.toBeNull();
+    },
+  );
+
+  it.each(["recent job", "chart"] as const)(
+    "handles an unsupported %s time from an older server",
+    async (field) => {
+      using _time = fakeTimers({ now: NOW });
+      const invalidMs = 8.64e15 + 4_000_000;
+      const snapshot = ciSnapshot(
+        field === "recent job"
+          ? {
+              recent: {
+                items: [
+                  {
+                    jobId: null,
+                    repo: "example/app",
+                    workflow: "Checks",
+                    name: "Unit tests",
+                    conclusion: "success",
+                    pr: null,
+                    branch: null,
+                    finishedAtMs: invalidMs,
+                    durationSec: 10,
+                  },
+                ],
+                total: 1,
+              },
+            }
+          : {
+              history: {
+                linux: {
+                  points: [{ atMs: invalidMs, running: 1, queued: 0, hosts: null }],
+                  total: 1,
+                },
+              },
+            },
+      );
+      await using screen = await render(readings("ci", false, [], snapshot));
+      if (field === "recent job") {
+        const row = screen.getByRole("listitem").filter({ hasText: "Unit tests" });
+        await expect.element(row.getByText("Not available")).toBeVisible();
+      } else {
+        await expect.element(screen.getByRole("img", { name: /Running jobs over/ })).toBeVisible();
+        const chart = screen.getByRole("heading", { name: "Running jobs", exact: true });
+        expect(chart.element().closest("section")?.textContent).toContain("Not available");
+      }
+    },
+  );
 });
 
 describe("MonitorAlertSettingsView", () => {
