@@ -43,7 +43,8 @@ export class OpenCode2SilentStreamError extends Schema.TaggedError<OpenCode2Sile
 export type OpenCode2StreamEvent =
   | OpenCodeEvent
   | OpenCode2UnreadableTerminal
-  | OpenCode2UnreadableStart;
+  | OpenCode2UnreadableStart
+  | { readonly type: "unreadable.cost" };
 
 export const ShellJobs = Schema.Struct({
   data: Schema.Array(

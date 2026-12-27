@@ -1,6 +1,6 @@
 import * as Path from "effect/Path";
 import { PROVIDER_SEND_TURN_MAX_IMAGE_BYTES } from "@t3tools/contracts/chatAttachment";
-import { Event, OpenCode } from "@opencode/client/effect";
+import { Event, OpenCode, Session } from "@opencode/client/effect";
 import { OpenCodeEvent } from "@opencode/protocol/groups/event";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -80,17 +80,35 @@ const decodeEnvelope = Schema.decodeUnknownOption(
     Schema.Struct({
       id: Schema.optional(Schema.Unknown),
       type: Schema.String,
-      data: Schema.optional(Schema.Struct({ sessionID: Schema.optional(Schema.String) })),
+      data: Schema.optional(Schema.Unknown),
     }),
   ),
 );
 const decodeEventId = Schema.decodeUnknownOption(Event.ID);
+const decodeSession = Schema.decodeUnknownOption(Schema.Struct({ sessionID: Session.ID }));
+
+const COST_EVENTS: ReadonlyArray<string> = [
+  "session.step.started",
+  "session.step.streamed",
+  "session.step.ended",
+  "session.step.failed",
+  "session.compaction.started",
+  "session.compaction.ended",
+  "session.compaction.failed",
+  "session.tool.input.started",
+  "session.tool.called",
+  "session.tool.progress",
+  "session.tool.success",
+  "session.tool.failed",
+  "session.created",
+];
 
 // Rejected stream frames can be frequent when the server introduces new event types.
 const undecodable = Effect.fnUntraced(function* (data: string) {
   const envelope = decodeEnvelope(data);
   const type = envelope._tag === "Some" ? envelope.value.type.slice(0, 80) : "<unreadable>";
-  const sessionID = envelope._tag === "Some" ? envelope.value.data?.sessionID : undefined;
+  const payload = envelope._tag === "Some" ? envelope.value.data : undefined;
+  const sessionID = Option.getOrUndefined(decodeSession(payload))?.sessionID;
   if (isExecutionEnd(type) && sessionID !== undefined) {
     yield* Effect.logWarning(
       "Ended an OpenCode execution from an event this build cannot decode.",
@@ -114,6 +132,10 @@ const undecodable = Effect.fnUntraced(function* (data: string) {
       type: "unreadable.execution.started",
       sessionID,
     });
+  }
+  if (COST_EVENTS.includes(type)) {
+    yield* Effect.logWarning("Could not decode an OpenCode event that may carry cost.", { type });
+    return Result.succeed<OpenCode2StreamEvent>({ type: "unreadable.cost" });
   }
   yield* Effect.logDebug("Skipped an OpenCode event this build cannot decode.", { type });
   return Result.failVoid;

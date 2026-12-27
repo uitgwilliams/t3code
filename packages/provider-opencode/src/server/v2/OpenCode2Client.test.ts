@@ -106,6 +106,55 @@ describe("OpenCode2Client event subscription", () => {
   );
 });
 
+describe("OpenCode2Client cost events", () => {
+  it.effect("passes on unreadable cost events even without a session ID", () =>
+    Effect.gen(function* () {
+      const types = [
+        "session.step.started",
+        "session.step.streamed",
+        "session.step.ended",
+        "session.step.failed",
+        "session.compaction.failed",
+        "session.tool.called",
+        "session.tool.progress",
+        "session.tool.success",
+        "session.tool.failed",
+        "session.created",
+      ];
+      const frames = [
+        ...types.map((type) => ({ type, data: null })),
+        { type: "session.step.hologram", data: { sessionID: "ses_x" } },
+        { type: "session.execution.succeeded", data: { sessionID: "bad" } },
+        { type: "session.execution.started", data: { sessionID: null } },
+      ];
+      const transport = Layer.succeed(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.succeed(
+            HttpClientResponse.fromWeb(
+              request,
+              new Response(frames.map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join(""), {
+                headers: { "content-type": "text/event-stream" },
+              }),
+            ),
+          ),
+        ),
+      );
+      const opencode = yield* OpenCode2Client.OpenCode2Client.pipe(
+        Effect.provide(OpenCode2Client.layer.pipe(Layer.provide(transport))),
+      );
+      const { events } = yield* opencode.connect({
+        baseUrl: "http://127.0.0.1:4096",
+        password: "test-password",
+      });
+      assert.deepStrictEqual(
+        yield* (yield* events).pipe(Stream.runCollect),
+        types.map(() => ({ type: "unreadable.cost" })),
+      );
+    }),
+  );
+});
+
 const previous = {
   id: "msg_repro088",
   type: "synthetic",
