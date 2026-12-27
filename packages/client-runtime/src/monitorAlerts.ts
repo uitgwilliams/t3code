@@ -5,7 +5,8 @@ export type MonitorAlertCantTellItem = MonitorAlertsState["cantTell"][number] & 
   readonly value?: number | null;
   readonly announcedAtMs?: number;
 };
-export type MonitorAlertTone = "warn" | "off";
+export type MonitorAlertTone = "error" | "warn" | "off";
+const TONE_RANK: Readonly<Record<MonitorAlertTone, number>> = { error: 0, warn: 1, off: 2 };
 
 const RULE_ORDER = [
   "jobWaiting",
@@ -19,7 +20,7 @@ const RULE_ORDER = [
 const ruleOrder = (rule: (typeof RULE_ORDER)[number]) => RULE_ORDER.indexOf(rule);
 
 export const monitorAlertTone = (rule: MonitorAlertRule): MonitorAlertTone =>
-  rule === "machineUnreachable" ? "off" : "warn";
+  rule === "controllerFailure" ? "error" : rule === "machineUnreachable" ? "off" : "warn";
 export const isMonitorAlertSnoozed = (a: Pick<MonitorAlertItem, "snoozedUntilMs">, nowMs: number) =>
   a.snoozedUntilMs !== null && a.snoozedUntilMs > nowMs;
 const byId = (a: { id: string }, b: { id: string }) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
@@ -57,18 +58,13 @@ export function partitionMonitorAlerts(
   }
   active.sort(
     (a, b) =>
-      Number(monitorAlertTone(a.rule) === "off") - Number(monitorAlertTone(b.rule) === "off") ||
+      TONE_RANK[monitorAlertTone(a.rule)] - TONE_RANK[monitorAlertTone(b.rule)] ||
       b.announcedAtMs - a.announcedAtMs ||
       byId(a, b),
   );
   snoozed.sort((a, b) => (a.snoozedUntilMs ?? 0) - (b.snoozedUntilMs ?? 0) || byId(a, b));
   cantTell.sort((a, b) => ruleOrder(a.rule) - ruleOrder(b.rule) || byId(a, b));
-  const badgeTone =
-    active.length === 0
-      ? null
-      : active.some((a) => monitorAlertTone(a.rule) === "warn")
-        ? "warn"
-        : "off";
+  const badgeTone = active[0] ? monitorAlertTone(active[0].rule) : null;
   return { active, snoozed, cantTell, count: active.length, badgeTone };
 }
 

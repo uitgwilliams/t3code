@@ -38,13 +38,15 @@ function makeView(state: MonitorAlertsState | null, connected = true): MonitorAl
 }
 
 describe("MonitorAlertsPopoverView", () => {
-  it("uses opaque, outlined count pills with distinct warning and unreachable tones", async () => {
+  it("uses opaque, outlined count pills with distinct error, warning, and unreachable tones", async () => {
     await using screen = await render(
       <>
+        <MonitorAlertCountBadge count={3} tone="error" />
         <MonitorAlertCountBadge count={1} tone="warn" />
         <MonitorAlertCountBadge count={12} tone="off" />
       </>,
     );
+    const error = getComputedStyle(screen.getByText("3", { exact: true }).element());
     const warning = getComputedStyle(screen.getByText("1", { exact: true }).element());
     const unreachable = getComputedStyle(screen.getByText("12", { exact: true }).element());
     const canvas = document.createElement("canvas").getContext("2d")!;
@@ -55,15 +57,17 @@ describe("MonitorAlertsPopoverView", () => {
       return canvas.getImageData(0, 0, 1, 1).data[3];
     };
 
-    for (const style of [warning, unreachable]) {
+    for (const style of [error, warning, unreachable]) {
       expect(alpha(style.backgroundColor)).toBe(255);
       expect(style.borderTopStyle).toBe("solid");
       expect(style.borderTopWidth).toBe("1px");
       expect(alpha(style.borderTopColor)).toBe(255);
       expect(style.borderTopColor).not.toBe(style.backgroundColor);
     }
-    expect(warning.color).not.toBe(unreachable.color);
-    expect(warning.borderTopColor).not.toBe(unreachable.borderTopColor);
+    expect(new Set([error.color, warning.color, unreachable.color]).size).toBe(3);
+    expect(
+      new Set([error.borderTopColor, warning.borderTopColor, unreachable.borderTopColor]).size,
+    ).toBe(3);
   });
 
   it("lists active, snoozed, and quiet cantTell items", async () => {
@@ -393,9 +397,19 @@ describe("MonitorAlertsPopoverView", () => {
     await expect.element(stayView).toHaveFocus();
   });
 
-  it("renders active, snoozed, and cantTell controllerFailure alerts with CI target, tab, minutes formatting, and rule order", async () => {
+  it("renders controllerFailure first with red failure styling in the banner, list row, and pill alongside a newer low-disk alert", async () => {
     const state: MonitorAlertsState = {
       active: [
+        {
+          id: "diskSpace:local:/var",
+          rule: "diskSpace",
+          machineId: "local",
+          target: "/var",
+          value: 7,
+          announcedAtMs: NOW - 2 * 60_000,
+          cantTell: false,
+          snoozedUntilMs: null,
+        },
         {
           id: "controllerFailure::runner-a",
           rule: "controllerFailure",
@@ -428,25 +442,72 @@ describe("MonitorAlertsPopoverView", () => {
         },
       ],
     };
+    const warnOnly = makeView({ active: [state.active[0]!], cantTell: [] });
+    const alerts = makeView(state);
     const tabs: Array<string> = [];
 
-    await using _screen = await render(
-      <MonitorAlertsPopoverView
-        alerts={makeView(state)}
-        machines={MACHINES}
-        open={true}
-        onOpenChange={() => {}}
-        onViewTab={(tab) => tabs.push(tab)}
-        canSnooze={false}
-        busyId={null}
-        nowMs={NOW}
-        onSnooze={() => {}}
-        onUnsnooze={() => {}}
-      />,
+    await using screen = await render(
+      <>
+        <MonitorAlertsPopoverView
+          alerts={alerts}
+          machines={MACHINES}
+          open={true}
+          onOpenChange={() => {}}
+          onViewTab={(tab) => tabs.push(tab)}
+          nowMs={NOW}
+        />
+        <MonitorOverviewAlertBanner
+          alerts={alerts}
+          machines={MACHINES}
+          onViewTab={(tab) => tabs.push(tab)}
+          onOpenAlerts={() => {}}
+          nowMs={NOW}
+        />
+        <MonitorOverviewAlertBanner
+          alerts={warnOnly}
+          machines={MACHINES}
+          onViewTab={() => {}}
+          onOpenAlerts={() => {}}
+          nowMs={NOW}
+        />
+        <MonitorAlertCountBadge count={9} tone="warn" />
+      </>,
     );
 
-    await expect.element(page.getByText("CI controller failed", { exact: true })).toBeVisible();
-    await expect.element(page.getByText(/^CI · runner-a · Since /)).toBeVisible();
+    const banners = screen.getByRole("status").elements() as Array<HTMLElement>;
+    const [errorBanner, warnBanner] = banners;
+    expect(errorBanner?.textContent).toContain("CI controller failed");
+    expect(errorBanner?.textContent).toContain("✕");
+    expect(getComputedStyle(errorBanner!).backgroundColor).not.toBe(
+      getComputedStyle(warnBanner!).backgroundColor,
+    );
+    expect(getComputedStyle(errorBanner!).borderTopColor).not.toBe(
+      getComputedStyle(warnBanner!).borderTopColor,
+    );
+
+    const activeRows = Array.from(
+      page.getByText("Alerts", { exact: true }).element().closest("div")!.querySelectorAll("ul")[0]!
+        .children,
+    ) as Array<HTMLElement>;
+    expect(activeRows.map((row) => row.querySelector("p")?.textContent)).toEqual([
+      "CI controller failed",
+      "Low disk (7% free)",
+    ]);
+    const failureGlyph = activeRows[0]!.querySelector("span[aria-hidden]") as HTMLElement;
+    const warningGlyph = activeRows[1]!.querySelector("span[aria-hidden]") as HTMLElement;
+    expect(failureGlyph.textContent).toBe("✕");
+    expect(warningGlyph.textContent).toBe("▲");
+    expect(getComputedStyle(failureGlyph).color).not.toBe(getComputedStyle(warningGlyph).color);
+
+    const errorPill = screen.getByText("2", { exact: true }).element() as HTMLElement;
+    const warnPill = screen.getByText("9", { exact: true }).element() as HTMLElement;
+    expect(getComputedStyle(errorPill).color).toBe(getComputedStyle(failureGlyph).color);
+    expect(getComputedStyle(errorPill).color).not.toBe(getComputedStyle(warnPill).color);
+    expect(getComputedStyle(errorPill).borderTopColor).not.toBe(
+      getComputedStyle(warnPill).borderTopColor,
+    );
+
+    await expect.element(page.getByText(/^CI · runner-a · Since /).first()).toBeVisible();
     await expect.element(page.getByText("CI controller failed (4 min)")).toBeVisible();
     await expect.element(page.getByText(/^CI · runner-b · Until /)).toBeVisible();
 
@@ -460,7 +521,7 @@ describe("MonitorAlertsPopoverView", () => {
       "Disk space · Server · /",
     ]);
 
-    await page.getByRole("button", { name: "View" }).click();
+    await page.elementLocator(activeRows[0]!).getByRole("button", { name: "View" }).click();
     expect(tabs).toEqual(["ci"]);
   });
 
