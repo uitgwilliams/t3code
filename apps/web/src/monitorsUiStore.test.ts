@@ -74,16 +74,6 @@ it("retains width and tab from an older persisted expanded view", async () => {
   expect(store.getState()).toEqual({ mode: "off", width: 520, tab: "host:example" });
 });
 
-it("resets alert-settings back to overview on hydration", async () => {
-  const { store } = await setup(
-    JSON.stringify({
-      version: 1,
-      state: { mode: "docked", width: 520, tab: "alert-settings" },
-    }),
-  );
-  expect(store.getState()).toEqual({ mode: "docked", width: 520, tab: "overview" });
-});
-
 it("starts with Monitors off and no window after it was popped out", async () => {
   // What the desktop app saves while Monitors is in its own window.
   const { store } = await setup(

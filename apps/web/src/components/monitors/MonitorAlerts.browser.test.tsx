@@ -1,4 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
+import { useLocation, useRouter } from "@tanstack/react-router";
 import { recordServerClock } from "@t3tools/client-runtime/clock";
 import { partitionMonitorAlerts } from "@t3tools/client-runtime/state/server";
 import { AuthSettingsWriteScope, EnvironmentAuthorizationError } from "@t3tools/contracts/auth";
@@ -17,6 +18,7 @@ import { page, userEvent } from "vite-plus/test/browser";
 import "~/index.css";
 import { act, fakeTimers, render } from "../../../test/render";
 import { OwnerWindowContext } from "../../lib/ownerWindow";
+import { rememberMonitorsTab, useMonitorsUiStore } from "../../monitorsUiStore";
 import { serverEnvironment } from "../../state/server";
 import { PortalContainerContext } from "../ui/portal-container";
 import { toastManager } from "../ui/toast";
@@ -567,7 +569,6 @@ describe("MonitorAlertsPopoverView", () => {
           feed={feed}
           alerts={alerts}
           onOpenAlerts={() => {}}
-          onBackFromSettings={() => {}}
         />
       );
     }
@@ -960,7 +961,7 @@ describe("MonitorAlertsPopoverView", () => {
 });
 
 describe("MonitorAlertSettingsView", () => {
-  it("renders all server rules including controllerFailure, saves single-field patches including 0, refuses invalid input, and hides missing rules on older servers", async () => {
+  it("renders all server rules including controllerFailure, saves single-field patches including 0, and refuses invalid or out-of-range input", async () => {
     const patches: Array<ServerSettingsPatch> = [];
     const initial = {
       ...DEFAULT_SERVER_SETTINGS.monitorAlerts,
@@ -1004,42 +1005,33 @@ describe("MonitorAlertSettingsView", () => {
     await userEvent.keyboard("{Control>}a{/Control}0{Enter}");
     expect(patches.at(-1)).toEqual({ monitorAlerts: { controllerFailure: { minutes: 0 } } });
 
-    // Non-integer value for an integer minutes rule is refused without sending a patch.
+    // Non-integer and out-of-range values save nothing and restore the field.
     const patchCountBeforeInvalid = patches.length;
     await controllerInput.click();
     await userEvent.keyboard("{Control>}a{/Control}1.5{Enter}");
     expect(patches).toHaveLength(patchCountBeforeInvalid);
+    await expect.element(controllerInput).toHaveValue("5");
+
+    await controllerInput.click();
+    await userEvent.keyboard("{Control>}a{/Control}1441{Enter}");
+    expect(patches).toHaveLength(patchCountBeforeInvalid);
+    await expect.element(controllerInput).toHaveValue("5");
+
+    const jobInput = screen.getByRole("textbox", { name: "A job waits too long, limit in min" });
+    await jobInput.click();
+    await userEvent.keyboard("{Control>}a{/Control}0{Enter}");
+    expect(patches).toHaveLength(patchCountBeforeInvalid);
+    await expect.element(jobInput).toHaveValue("15");
 
     await screen.getByRole("switch", { name: "CPU pressure" }).click();
     expect(patches.at(-1)).toEqual({ monitorAlerts: { cpuPressure: { enabled: false } } });
 
-    const jobInput = screen.getByRole("textbox", { name: "A job waits too long, limit in min" });
     await jobInput.click();
     await userEvent.keyboard("{Control>}a{/Control}20{Enter}");
     expect(patches.at(-1)).toEqual({ monitorAlerts: { jobWaiting: { minutes: 20 } } });
 
     await screen.getByRole("button", { name: "Reset" }).click();
     expect(patches.at(-1)).toEqual({ monitorAlerts: DEFAULT_SERVER_SETTINGS.monitorAlerts });
-
-    // Older server lacking controllerFailure renders the other rules and no broken row.
-    const { controllerFailure: _omitted, ...olderServer } = initial;
-    await screen.rerender(
-      <MonitorAlertSettingsView
-        alertsSettings={olderServer}
-        connected={true}
-        canWrite={true}
-        policy={undefined}
-        onPatch={(patch) => patches.push(patch)}
-        onBack={() => {}}
-      />,
-    );
-    await expect
-      .element(screen.getByRole("heading", { name: "A job waits too long" }))
-      .toBeVisible();
-    await expect.element(screen.getByRole("heading", { name: "Low disk" })).toBeVisible();
-    await expect
-      .element(screen.getByRole("heading", { name: "A CI controller stops or fails" }))
-      .not.toBeInTheDocument();
   });
 
   it("hides Reset when only a locked rule differs, shows it when a writable rule differs, and writes only writable rules", async () => {
@@ -1189,6 +1181,122 @@ describe("MonitorAlertSettingsView", () => {
     const ciTab = screen.getByRole("button", { name: "CI" });
     await expect.element(ciTab).toHaveAttribute("aria-pressed", "true");
     await expect.element(ciTab).toHaveFocus();
+  });
+
+  it("shows CI without moving focus when the docked workspace unmounts and remounts after opening alert settings", async () => {
+    const previousState = useMonitorsUiStore.getState();
+    useMonitorsUiStore.setState({ mode: "docked", width: 480, tab: "ci" });
+    using _restoreStore = {
+      [Symbol.dispose]: () => useMonitorsUiStore.setState(previousState),
+    };
+    const registry = AtomRegistry.make({
+      initialValues: [
+        [
+          serverEnvironment.monitorAlerts({ environmentId: ENV_ID, input: {} }),
+          AsyncResult.success({ active: [ACTION_ALERT], cantTell: [] }),
+        ],
+      ],
+    });
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+
+    function DockHarness({ open }: { open: boolean }) {
+      const tab = useMonitorsUiStore((state) => state.tab);
+      return (
+        <RegistryContext.Provider value={registry}>
+          <button type="button">Outside</button>
+          {open ? (
+            <MonitorsWorkspace
+              environmentId={ENV_ID}
+              connected={true}
+              expanded={false}
+              onClose={() => {}}
+              onSwitch={undefined}
+              tab={tab}
+              onTab={rememberMonitorsTab}
+            />
+          ) : null}
+        </RegistryContext.Provider>
+      );
+    }
+
+    await using screen = await render(<DockHarness open={true} />);
+    await screen.getByRole("button", { name: "Alerts, 1 active" }).click();
+    await page.getByRole("button", { name: "Alert settings" }).click();
+    await expect.element(screen.getByRole("heading", { name: "Alert settings" })).toBeVisible();
+
+    await screen.rerender(<DockHarness open={false} />);
+    const outside = screen.getByRole("button", { name: "Outside" });
+    (outside.element() as HTMLButtonElement).focus();
+    await expect.element(outside).toHaveFocus();
+
+    await screen.rerender(<DockHarness open={true} />);
+    expect(useMonitorsUiStore.getState().tab).toBe("ci");
+    await expect
+      .element(screen.getByRole("heading", { name: "Alert settings" }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(screen.getByRole("button", { name: "CI" }))
+      .toHaveAttribute("aria-pressed", "true");
+    await expect.element(outside).toHaveFocus();
+  });
+
+  it("shows CI without moving focus when the expanded page unmounts and remounts after opening alert settings", async () => {
+    const registry = AtomRegistry.make({
+      initialValues: [
+        [
+          serverEnvironment.monitorAlerts({ environmentId: ENV_ID, input: {} }),
+          AsyncResult.success({ active: [ACTION_ALERT], cantTell: [] }),
+        ],
+      ],
+    });
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+
+    function ExpandedHarness({ mounted }: { mounted: boolean }) {
+      const router = useRouter();
+      const tab = useLocation({
+        select: (location) => new URLSearchParams(location.searchStr).get("tab") ?? "overview",
+      });
+      return (
+        <RegistryContext.Provider value={registry}>
+          <button type="button">Outside</button>
+          {mounted ? (
+            <MonitorsWorkspace
+              environmentId={ENV_ID}
+              connected={true}
+              expanded={true}
+              onClose={() => {}}
+              onSwitch={undefined}
+              tab={tab}
+              onTab={(next) => {
+                router.history.replace(`/monitors?tab=${encodeURIComponent(next)}`);
+              }}
+            />
+          ) : null}
+        </RegistryContext.Provider>
+      );
+    }
+
+    await using screen = await render(<ExpandedHarness mounted={true} />, {
+      router: "/monitors?tab=ci",
+    });
+    await screen.getByRole("button", { name: "Alerts, 1 active" }).click();
+    await page.getByRole("button", { name: "Alert settings" }).click();
+    await expect.element(screen.getByRole("heading", { name: "Alert settings" })).toBeVisible();
+
+    await screen.rerender(<ExpandedHarness mounted={false} />);
+    const outside = screen.getByRole("button", { name: "Outside" });
+    (outside.element() as HTMLButtonElement).focus();
+    await expect.element(outside).toHaveFocus();
+
+    await screen.rerender(<ExpandedHarness mounted={true} />);
+    expect(screen.router?.state.location.searchStr).toBe("?tab=ci");
+    await expect
+      .element(screen.getByRole("heading", { name: "Alert settings" }))
+      .not.toBeInTheDocument();
+    await expect
+      .element(screen.getByRole("button", { name: "CI" }))
+      .toHaveAttribute("aria-pressed", "true");
+    await expect.element(outside).toHaveFocus();
   });
 
   it("wraps High temperature controls to the right edge at 360 px without squeezing text, and keeps them inline at 480 px", async () => {

@@ -1,9 +1,9 @@
 import { useAtomValue } from "@effect/atom-react";
 import {
   isValidMonitorAlertLimit,
+  MONITOR_ALERT_RULE_SPECS,
   monitorAlertManagedPath,
   monitorAlertSettingsDifferFromDefault,
-  supportedMonitorAlertRuleSpecs,
   type MonitorAlertNumericLimit,
   type MonitorAlertRuleSpec,
 } from "@t3tools/client-runtime/state/server";
@@ -87,6 +87,7 @@ function AlertRuleRow({
                 min={limit.min}
                 max={limit.max}
                 step={1}
+                allowOutOfRange
                 format={NO_GROUPING}
                 size="sm"
                 disabled={!enabled}
@@ -144,18 +145,19 @@ export function MonitorAlertSettingsView({
   connected,
   canWrite,
   policy,
+  autoFocusBack = false,
   onPatch,
   onBack,
 }: {
-  readonly alertsSettings: Partial<MonitorAlertSettingsConfig> | null;
+  readonly alertsSettings: MonitorAlertSettingsConfig | null;
   readonly connected: boolean;
   readonly canWrite: boolean;
   readonly policy: ManagedPolicySummary | undefined;
+  readonly autoFocusBack?: boolean;
   readonly onPatch: (patch: ServerSettingsPatch) => void;
   readonly onBack: () => void;
 }) {
   const gt = useGT();
-  const specs = supportedMonitorAlertRuleSpecs(alertsSettings);
   const defaults = DEFAULT_SERVER_SETTINGS.monitorAlerts;
   const lockReasonForRule = (rule: MonitorAlertRule): string | undefined => {
     if (policy !== undefined && isManagedSettingPath(policy, monitorAlertManagedPath(rule))) {
@@ -165,7 +167,9 @@ export function MonitorAlertSettingsView({
     if (!canWrite) return gt`This connection lacks permission to change settings on this server.`;
     return undefined;
   };
-  const writableSpecs = specs.filter((spec) => lockReasonForRule(spec.rule) === undefined);
+  const writableSpecs = MONITOR_ALERT_RULE_SPECS.filter(
+    (spec) => lockReasonForRule(spec.rule) === undefined,
+  );
   const canReset =
     alertsSettings !== null &&
     writableSpecs.length > 0 &&
@@ -178,7 +182,7 @@ export function MonitorAlertSettingsView({
           variant="ghost"
           size="icon-sm"
           aria-label={gt`Back to monitors`}
-          autoFocus
+          autoFocus={autoFocusBack}
           onClick={onBack}
         >
           <ArrowLeftIcon />
@@ -202,7 +206,7 @@ export function MonitorAlertSettingsView({
           </Button>
         ) : null}
       </div>
-      {specs.length === 0 ? (
+      {alertsSettings === null ? (
         <p className="text-xs text-muted-foreground">
           <T>Alert settings are unavailable on this server.</T>
         </p>
@@ -212,11 +216,11 @@ export function MonitorAlertSettingsView({
             <T>Tell me when</T>
           </h3>
           <SettingsGroup>
-            {specs.map((spec) => (
+            {MONITOR_ALERT_RULE_SPECS.map((spec) => (
               <AlertRuleRow
                 key={spec.rule}
                 spec={spec}
-                current={alertsSettings![spec.rule] as Record<string, unknown>}
+                current={alertsSettings[spec.rule] as Record<string, unknown>}
                 lockReason={lockReasonForRule(spec.rule)}
                 onPatch={(rulePatch) =>
                   onPatch({ monitorAlerts: { [spec.rule]: rulePatch } } as ServerSettingsPatch)
@@ -229,8 +233,8 @@ export function MonitorAlertSettingsView({
       <p className="text-xs text-muted-foreground">
         <T>
           Each problem alerts once and can alert again after being clear for 10 min. Missing or
-          stale readings never raise a limit alert. With Monitors closed, checks run once a minute.
-          Active alerts and snoozes reset when the server restarts.
+          stale readings never raise a limit alert. Checks still run with Monitors closed. Active
+          alerts and snoozes reset when the server restarts.
         </T>
       </p>
     </div>
@@ -240,10 +244,12 @@ export function MonitorAlertSettingsView({
 export function MonitorAlertSettings({
   environmentId,
   connected,
+  autoFocusBack = false,
   onBack,
 }: {
   readonly environmentId: EnvironmentId;
   readonly connected: boolean;
+  readonly autoFocusBack?: boolean;
   readonly onBack: () => void;
 }) {
   const serverSettings = useAtomValue(serverEnvironment.settingsValueAtom(environmentId));
@@ -256,6 +262,7 @@ export function MonitorAlertSettings({
       connected={connected}
       canWrite={canWrite}
       policy={policy}
+      autoFocusBack={autoFocusBack}
       onPatch={updateSettings}
       onBack={onBack}
     />

@@ -10,7 +10,6 @@ import {
   monitorAlertTargetTab,
   monitorAlertTone,
   partitionMonitorAlerts,
-  supportedMonitorAlertRuleSpecs,
 } from "./monitorAlerts.ts";
 
 const NOW = 1_700_000_000_000;
@@ -396,30 +395,6 @@ describe("tab routing and tone", () => {
     expect(monitorAlertManagedPath("diskSpace")).toBe("monitorAlerts.diskSpace");
   });
 
-  it("includes only rule specs present in the server settings payload", () => {
-    expect(
-      supportedMonitorAlertRuleSpecs(DEFAULT_SERVER_SETTINGS.monitorAlerts).map((s) => s.rule),
-    ).toEqual([
-      "jobWaiting",
-      "machineUnreachable",
-      "controllerFailure",
-      "diskSpace",
-      "temperature",
-      "memoryPressure",
-      "cpuPressure",
-    ]);
-    const { controllerFailure: _omitted, ...olderServer } = DEFAULT_SERVER_SETTINGS.monitorAlerts;
-    expect(supportedMonitorAlertRuleSpecs(olderServer).map((spec) => spec.rule)).toEqual([
-      "jobWaiting",
-      "machineUnreachable",
-      "diskSpace",
-      "temperature",
-      "memoryPressure",
-      "cpuPressure",
-    ]);
-    expect(supportedMonitorAlertRuleSpecs(null)).toEqual([]);
-  });
-
   it("enforces server validation bounds for every rule", () => {
     const byRule = new Map(MONITOR_ALERT_RULE_SPECS.map((spec) => [spec.rule, spec]));
     expect(isValidMonitorAlertLimit(1, byRule.get("jobWaiting")!.limits[0]!)).toBe(true);
@@ -454,7 +429,7 @@ describe("tab routing and tone", () => {
       controllerFailure: { ...defaults.controllerFailure, minutes: 5 },
     };
     expect(monitorAlertSettingsDifferFromDefault(controllerModified, defaults)).toBe(true);
-    const withoutController = supportedMonitorAlertRuleSpecs(controllerModified).filter(
+    const withoutController = MONITOR_ALERT_RULE_SPECS.filter(
       (spec) => spec.rule !== "controllerFailure",
     );
     expect(

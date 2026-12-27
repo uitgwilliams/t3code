@@ -49,15 +49,6 @@ export const MONITOR_ALERT_RULE_SPECS: ReadonlyArray<MonitorAlertRuleSpec> = RUL
   (rule) => ({ rule, limits: RULE_LIMITS[rule] }),
 );
 
-export const supportedMonitorAlertRuleSpecs = (
-  settings: Partial<Record<MonitorAlertRule, unknown>> | null | undefined,
-): ReadonlyArray<MonitorAlertRuleSpec> =>
-  settings == null
-    ? []
-    : MONITOR_ALERT_RULE_SPECS.filter(
-        ({ rule }) => Object.hasOwn(settings, rule) && settings[rule] !== undefined,
-      );
-
 export const monitorAlertTone = (rule: MonitorAlertRule): MonitorAlertTone =>
   rule === "controllerFailure" ? "error" : rule === "machineUnreachable" ? "off" : "warn";
 export const isMonitorAlertSnoozed = (a: Pick<MonitorAlertItem, "snoozedUntilMs">, nowMs: number) =>
@@ -130,13 +121,12 @@ export const isValidMonitorAlertLimit = (
   value <= limit.max;
 
 export const monitorAlertSettingsDifferFromDefault = (
-  current: Partial<MonitorAlertSettings>,
+  current: MonitorAlertSettings,
   defaults: MonitorAlertSettings,
-  specs: ReadonlyArray<MonitorAlertRuleSpec> = supportedMonitorAlertRuleSpecs(current),
+  specs: ReadonlyArray<MonitorAlertRuleSpec> = MONITOR_ALERT_RULE_SPECS,
 ): boolean =>
   specs.some((spec) => {
-    const actual = current[spec.rule] as Record<string, unknown> | undefined;
-    if (actual === undefined) return false;
+    const actual = current[spec.rule] as Record<string, unknown>;
     const expected = defaults[spec.rule] as Record<string, unknown>;
     return (
       actual.enabled !== expected.enabled ||

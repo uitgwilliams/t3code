@@ -27,11 +27,7 @@ export const useMonitorsUiStore = create<Preferences>()(
     migrate: () => defaults,
     merge: (stored, current) =>
       isPreferences(stored)
-        ? {
-            ...stored,
-            mode: stored.mode === "expanded" ? "off" : stored.mode,
-            tab: stored.tab === "alert-settings" ? "overview" : stored.tab,
-          }
+        ? { ...stored, mode: stored.mode === "expanded" ? "off" : stored.mode }
         : current,
   }),
 );
