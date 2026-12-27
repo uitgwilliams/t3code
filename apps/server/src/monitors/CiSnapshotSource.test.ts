@@ -1078,10 +1078,10 @@ describe("CiSnapshotSource", () => {
           });
           yield* encodeFeed({ type: "ci", ci: overflowTs });
 
-          // Boundary: floor(MAX_SAFE_INTEGER / 1000) is valid; +1 overflows safe ms -> parse_error.
-          const maxSafeSec = Math.floor(Number.MAX_SAFE_INTEGER / 1000);
+          // The maximum JavaScript Date is valid. One second beyond it yields parse_error.
+          const maxDateSec = 8.64e12;
           yield* Effect.promise(() =>
-            writeAtomic(file, JSON.stringify({ version: 3, updated_at: maxSafeSec })),
+            writeAtomic(file, JSON.stringify({ version: 3, updated_at: maxDateSec })),
           );
           yield* TestClock.adjust("30 seconds");
           yield* Queue.take(readsDone);
@@ -1089,12 +1089,12 @@ describe("CiSnapshotSource", () => {
           expect(boundaryOk).toMatchObject({
             state: "stale",
             staleCause: "future",
-            snapshot: { updatedAtMs: maxSafeSec * 1000 },
+            snapshot: { updatedAtMs: maxDateSec * 1000 },
           });
           yield* encodeFeed({ type: "ci", ci: boundaryOk });
 
           yield* Effect.promise(() =>
-            writeAtomic(file, JSON.stringify({ version: 3, updated_at: maxSafeSec + 1 })),
+            writeAtomic(file, JSON.stringify({ version: 3, updated_at: maxDateSec + 1 })),
           );
           yield* TestClock.adjust("30 seconds");
           yield* Queue.take(readsDone);
@@ -1105,8 +1105,9 @@ describe("CiSnapshotSource", () => {
           });
           yield* encodeFeed({ type: "ci", ci: boundaryOver });
 
-          // Unsafe / infinite version numbers become parse_error (not unsupported_version).
+          // These invalid inputs keep the existing parse_error state, so no event is emitted.
           for (const raw of [
+            JSON.stringify({ version: 3, updated_at: Math.floor(Number.MAX_SAFE_INTEGER / 1000) }),
             '{"version":1e308,"updated_at":1000}',
             '{"version":1e309,"updated_at":1000}',
           ]) {
