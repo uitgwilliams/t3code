@@ -952,6 +952,7 @@ export type MakeTrialServer = (
   mode: OpenCodeTrialSandboxMode,
   policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
   model: string,
+  level: string | undefined,
 ) => Effect.Effect<TrialServer, OpenCodeRuntime.OpenCodeRuntimeError, Scope.Scope>;
 
 export const make = Effect.fn("OpenCode2Adapter.make")(function* (
@@ -1007,6 +1008,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
   ) {
     let connection = initial.connection;
     const trialMode = initial.trialMode;
+    const trialLevel = OpenCodeRuntime.openCodeVariant(input.modelSelection);
     let trialSealed = false;
     const checkSelection = (selection: ModelSelection, cwd: string | null) => {
       const selected = OpenCodeTrialSandbox.trialSandboxOption(selection);
@@ -1016,13 +1018,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           (!trialSealed &&
             OpenCodeTrialSandbox.trialSandboxMode(selection) === trialMode &&
             selection.model === input.modelSelection.model &&
+            OpenCodeRuntime.openCodeVariant(selection) === trialLevel &&
             cwd === input.runtimePolicy.cwd))
       )
         return Effect.void;
       return Effect.fail(
         new ProviderAdapter.ProviderAdapterProtocolError({
           driver,
-          detail: "OpenCode cannot change trial isolation, model, or worktree within a session.",
+          detail:
+            "OpenCode cannot change trial isolation, model, level, or worktree within a session.",
         }),
       );
     };
@@ -1054,7 +1058,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     const windowOf = (cwd: string | null | undefined, model: string) =>
       contextWindows.get(directoryKey(directoryOf(cwd)))?.get(model);
     const listedModelRef = (selection: ModelSelection, cwd: string | null | undefined) =>
-      modelRef(selection, modelVariants.get(directoryKey(directoryOf(cwd)))?.get(selection.model));
+      modelRef(
+        selection,
+        trialMode === undefined
+          ? modelVariants.get(directoryKey(directoryOf(cwd)))?.get(selection.model)
+          : undefined,
+      );
     const now = yield* DateTime.now;
     let session: OrchestrationV2ProviderSession = {
       id: input.providerSessionId,
@@ -6830,6 +6839,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             });
           }
           if (initial.trial !== undefined) {
+            if (steerInput.modelSelection !== undefined) {
+              yield* checkSelection(steerInput.modelSelection, turn.input.runtimePolicy.cwd);
+            }
             yield* initial.trial.checkAdmission;
             yield* initial.trial.sandbox.checkInputs(
               steerInput.message.text,
@@ -7428,7 +7440,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         const trial =
           trialMode === undefined || makeTrialServer === undefined
             ? undefined
-            : yield* makeTrialServer(trialMode, input.runtimePolicy, input.modelSelection.model);
+            : yield* makeTrialServer(
+                trialMode,
+                input.runtimePolicy,
+                input.modelSelection.model,
+                OpenCodeRuntime.openCodeVariant(input.modelSelection),
+              );
         const sessionServer = trial?.server ?? server;
         const scope = yield* Scope.make();
         yield* Effect.addFinalizer((exit) => Scope.close(scope, exit));

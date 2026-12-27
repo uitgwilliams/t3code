@@ -3,6 +3,8 @@ import * as NodeHttp from "node:http";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import type { ToolPart } from "@opencode-ai/sdk/v2";
+import type { OpenCodeClient } from "@opencode/client/effect";
+import { InvalidRequestError } from "@opencode/protocol/errors";
 import {
   CheckpointId,
   EnvironmentId,
@@ -16,6 +18,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { ProviderOptionSelection } from "@t3tools/contracts/model";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import type {
   OrchestrationV2ProviderThread,
   OrchestrationV2ProviderTurn,
@@ -46,6 +49,7 @@ import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import { OpenCodeSettings } from "../settings.ts";
@@ -60,12 +64,185 @@ import {
 } from "./adapter.ts";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
+import * as OpenCode2Adapter from "./v2/adapter.ts";
+import * as OpenCode2Server from "./v2/OpenCode2Server.ts";
 
 const encodeJson = Schema.encodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const decodeSettings = Schema.decodeEffect(OpenCodeSettings);
 const TEST_SETTINGS = Schema.decodeSync(OpenCodeSettings)({ serverUrl: "http://test.invalid" });
 const MODEL = { providerID: "anthropic", modelID: "claude-sonnet" };
 const testLayer = AdapterHarness.testLayer();
+
+const openLevelHarness = Effect.fn("openLevelHarness")(function* (
+  trial: boolean,
+  switchError?: InvalidRequestError,
+) {
+  const instanceId = ProviderInstanceId.make("opencode");
+  const providerID = "opencode-go";
+  const id = "deepseek-v4.1-flash";
+  const cwd = "/work/level-fixture";
+  const trialOptions = trial
+    ? [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }]
+    : [];
+  const selection = (level?: string) => ({
+    instanceId,
+    model: `${providerID}/${id}`,
+    options: [...trialOptions, ...(level === undefined ? [] : [{ id: "variant", value: level }])],
+  });
+  const requests: Array<{ method: string; input?: unknown }> = [];
+  type ModelRef = Parameters<OpenCodeClient["session"]["switchModel"]>[0]["model"];
+  const observed = <A>(method: string, value: A, input?: unknown) =>
+    Effect.sync(() => {
+      requests.push({ method, input });
+      return value;
+    });
+  const native = {
+    id: "ses_level_fixture",
+    location: { directory: cwd },
+    model: { providerID, id, variant: "default" },
+    agent: "build",
+  };
+  const client = {
+    model: {
+      list: () =>
+        observed("model.list", {
+          data: [{ providerID, id, limit: { context: 1024 }, variants: [{ id: "high" }] }],
+        }),
+    },
+    session: {
+      create: (input: { model: ModelRef }) => observed("session.create", native, input.model),
+      get: () => observed("session.get", native),
+      update: () => observed("session.update", native),
+      switchModel: (input: { model: ModelRef }) =>
+        observed("session.switchModel", undefined, input.model).pipe(
+          Effect.andThen(switchError ?? Effect.void),
+        ),
+      instructions: { entry: { put: () => observed("session.instructions.entry.put", undefined) } },
+      prompt: (input: { text: string }) => observed("session.prompt", undefined, input.text),
+    },
+  } as unknown as OpenCodeClient;
+  const connection: OpenCode2Server.OpenCode2Connection = {
+    client,
+    url: "http://test.invalid",
+    version: "2.0.18",
+    external: false,
+    environment: {},
+    events: Effect.succeed(Stream.never),
+    usageLimits: () => Effect.undefined,
+    runningScripts: () => Effect.succeed({ data: [] }),
+    cancelScript: () => Effect.void,
+    imageJobs: () => Effect.succeed([]),
+    readImage: () => Effect.die("The level fixture has no images"),
+  };
+  const server = OpenCode2Server.OpenCode2Server.of({
+    withConnection: (use) => use(connection),
+    isRunning: Effect.succeed(true),
+    forget: Effect.void,
+    closeIdle: Effect.void,
+    connections: Stream.never,
+  });
+  const adapter = yield* OpenCode2Adapter.make(instanceId, (mode, _policy, model, level) =>
+    Effect.sync(() => {
+      requests.push({ method: "admit", input: level });
+      return {
+        server,
+        sandbox: {
+          mode,
+          cwd,
+          model,
+          command: "",
+          argv: [],
+          checkInputs: () => Effect.void,
+          writeBack: Effect.void,
+        },
+        checkAdmission: Effect.void,
+        enrolledProjects: [],
+        allowGeneral: true,
+      };
+    }),
+  ).pipe(Effect.provideService(OpenCode2Server.OpenCode2Server, server));
+  const harness = yield* AdapterHarness.open(adapter, {
+    modelSelection: selection("low"),
+    cwd,
+    runtimeMode: "full-access",
+  });
+  const thread = yield* harness.ensureThread();
+  return { harness, thread, requests, selection };
+});
+
+it.layer(Layer.mergeAll(testLayer, ProviderContinuationRequests.layer))(
+  "OpenCode 2 trial levels",
+  (it) => {
+    it.effect.each([true, false])(
+      "dispatches an unlisted level according to trial mode %s",
+      (trial) =>
+        Effect.gen(function* () {
+          const { thread, requests } = yield* openLevelHarness(trial);
+          yield* thread.startTurn("start");
+          const model = { providerID: "opencode-go", id: "deepseek-v4.1-flash" };
+          assert.deepStrictEqual(
+            requests.filter(({ method }) =>
+              ["admit", "session.create", "session.switchModel", "session.prompt"].includes(method),
+            ),
+            trial
+              ? [
+                  { method: "admit", input: "low" },
+                  { method: "session.create", input: { ...model, variant: "low" } },
+                  { method: "session.switchModel", input: { ...model, variant: "low" } },
+                  { method: "session.prompt", input: "start" },
+                ]
+              : [
+                  { method: "session.create", input: model },
+                  { method: "session.prompt", input: "start" },
+                ],
+          );
+        }),
+    );
+
+    it.effect("surfaces OpenCode's rejection of the admitted level before prompting", () =>
+      Effect.gen(function* () {
+        const rejection = new InvalidRequestError({ message: "Unknown variant", field: "variant" });
+        const { thread, requests } = yield* openLevelHarness(true, rejection);
+        const error = yield* thread.startTurn("start").pipe(Effect.flip);
+        assert(error._tag === "ProviderAdapterTurnStartError");
+        assert.strictEqual(error.cause, rejection);
+        assert.isFalse(requests.some(({ method }) => method === "session.prompt"));
+      }),
+    );
+
+    it.effect.each(["ensure", "resume", "start", "steer"] as const)(
+      "refuses a changed or removed trial level on %s before calling OpenCode",
+      (operation) =>
+        Effect.gen(function* () {
+          const { harness, thread, requests, selection } = yield* openLevelHarness(true);
+          const turn = operation === "steer" ? yield* thread.startTurn("start") : undefined;
+          const count = requests.length;
+          for (const modelSelection of [selection("high"), selection()]) {
+            const invoke = {
+              ensure: harness.ensureThread({ modelSelection }),
+              resume: thread.resume({ modelSelection }),
+              start: thread.startTurn("start", { modelSelection }),
+              steer: turn?.steer("steer", { modelSelection }) ?? Effect.void,
+            };
+            const result = yield* invoke[operation].pipe(Effect.asVoid, Effect.result);
+            assert(
+              result._tag === "Failure",
+              `OpenCode accepted a changed selection on ${operation}`,
+            );
+            assert(result.failure._tag === "ProviderAdapterProtocolError");
+            assert.include(result.failure.detail, "level");
+            assert.lengthOf(requests, count);
+          }
+          if (turn !== undefined) {
+            yield* turn.steer("selection-free steer");
+            assert.deepStrictEqual(requests.slice(count), [
+              { method: "session.prompt", input: "selection-free steer" },
+            ]);
+          }
+        }),
+    );
+  },
+);
 
 const ok = <A>(data: A) => ({ data });
 const sess = (id: string, extra: Record<string, unknown> = {}) => ({
