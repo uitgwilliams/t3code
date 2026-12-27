@@ -26,7 +26,7 @@ import {
   useMonitorAlertsForEnvironment,
   type MonitorAlertsView,
 } from "./MonitorAlertsPopover";
-import { MonitorReadings } from "./MonitorsWorkspace";
+import { MonitorReadings, MonitorsWorkspace } from "./MonitorsWorkspace";
 
 const NOW = Date.UTC(2026, 11, 26, 15, 30, 0);
 const ENV_ID = EnvironmentId.make("primary");
@@ -229,6 +229,51 @@ describe("Monitor alert action failures", () => {
 });
 
 describe("MonitorAlertsPopoverView", () => {
+  it("keeps the alert list closed and preserves focus when support returns", async () => {
+    using _time = fakeTimers({ now: NOW });
+    const registry = AtomRegistry.make({
+      initialValues: [
+        [
+          serverEnvironment.monitorAlerts({ environmentId: ENV_ID, input: {} }),
+          AsyncResult.success({ active: [ACTION_ALERT], cantTell: [] }),
+        ],
+      ],
+    });
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    const workspace = (connected: boolean) => (
+      <RegistryContext.Provider value={registry}>
+        <input aria-label="Draft" />
+        <MonitorsWorkspace
+          environmentId={ENV_ID}
+          connected={connected}
+          expanded={false}
+          onClose={() => {}}
+          onSwitch={undefined}
+          tab="overview"
+          onTab={() => {}}
+        />
+      </RegistryContext.Provider>
+    );
+
+    await using screen = await render(workspace(true));
+    const bell = screen.getByRole("button", { name: "Alerts, 1 active" });
+    const list = page.getByRole("dialog", { name: "Alerts" });
+    await bell.click();
+    await expect.element(list).toBeVisible();
+
+    await screen.rerender(workspace(false));
+    await expect.element(list).not.toBeInTheDocument();
+    const draft = screen.getByRole("textbox", { name: "Draft" });
+    await draft.click();
+    await expect.element(draft).toHaveFocus();
+
+    await screen.rerender(workspace(true));
+    await expect.element(bell).toBeVisible();
+    await expect.element(bell).toHaveAttribute("aria-expanded", "false");
+    await expect.element(list).not.toBeInTheDocument();
+    await expect.element(draft).toHaveFocus();
+  });
+
   it("uses opaque, outlined count pills with distinct warning and unreachable tones", async () => {
     await using screen = await render(
       <>
@@ -628,11 +673,8 @@ describe("MonitorAlertsPopoverView", () => {
         open={true}
         onOpenChange={() => {}}
         onViewTab={(tab) => tabs.push(tab)}
-        canSnooze={false}
-        busyId={null}
+        canSnooze
         nowMs={NOW}
-        onSnooze={() => {}}
-        onUnsnooze={() => {}}
       />,
     );
 
@@ -640,6 +682,8 @@ describe("MonitorAlertsPopoverView", () => {
     await expect.element(page.getByText(/^CI · runner-a · Since /)).toBeVisible();
     await expect.element(page.getByText("CI controller failed (4 min)")).toBeVisible();
     await expect.element(page.getByText(/^CI · runner-b · Until /)).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Snooze 1 h" })).toBeVisible();
+    await expect.element(page.getByRole("button", { name: "Undo" })).toBeVisible();
 
     const cantTellHeading = page.getByText("Can't check right now").element() as HTMLElement;
     const cantTellItems = Array.from(
