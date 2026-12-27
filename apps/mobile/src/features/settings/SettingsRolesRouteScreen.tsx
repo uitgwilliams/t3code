@@ -5,7 +5,6 @@ import {
   RoleRoutingScopeId,
   type RoleRoutingRole,
   type RoleRoutingScope,
-  type RoleRoutingValidateDraftResult,
   type RoleRoutingView,
 } from "@t3tools/contracts/roleRouting";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -49,6 +48,13 @@ import { useEnvironmentScopeDenied } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { SettingsScreen } from "./components/SettingsScreen";
 import { SettingsSection } from "./components/SettingsSection";
+import {
+  finishRoleValidation,
+  roleValidationKey,
+  syncRoleDraft,
+  syncRoleValidation,
+  type DraftValidationView,
+} from "./roleDraftState";
 import { useSettingsEnvironmentFilter } from "./settings-environment-filter";
 
 const isValidScopeId = Schema.is(RoleRoutingScopeId);
@@ -232,12 +238,6 @@ function EligibleOptionsCard({
   );
 }
 
-type DraftValidationView =
-  | { readonly status: "idle" }
-  | { readonly status: "checking" }
-  | { readonly status: "failed" }
-  | { readonly status: "done"; readonly result: RoleRoutingValidateDraftResult };
-
 function ReadOnlyDraftValidatorCard({
   environmentId,
   scope,
@@ -259,23 +259,16 @@ function ReadOnlyDraftValidatorCard({
   });
   const roleOptions = data.options?.scope === scope.id ? data.options.roles[roleId] : undefined;
   const openCode = isOpenCodeRoutingRole(roleId);
-  const draftKey = `${scope.id}:${scope.hashPrefix}:${roleId}`;
-  const [draftState, setDraftState] = useState<{
-    readonly key: string;
-    readonly draft: RoleDraftState;
-  }>(() => ({
-    key: draftKey,
-    draft: initialRoleDraft(scope, roleId, roleOptions),
-  }));
-  const [validation, setValidation] = useState<{
-    readonly key: string;
-    readonly state: DraftValidationView;
-  }>({ key: draftKey, state: { status: "idle" } });
+  const validationKey = roleValidationKey(scope, roleId);
+  const [saved, setSaved] = useState(() => syncRoleDraft(null, scope, roleId, roleOptions));
+  const [validation, setValidation] = useState(() => syncRoleValidation(null, validationKey));
 
-  const draft =
-    draftState.key === draftKey ? draftState.draft : initialRoleDraft(scope, roleId, roleOptions);
-  const validationState: DraftValidationView =
-    validation.key === draftKey ? validation.state : { status: "idle" };
+  const synced = syncRoleDraft(saved, scope, roleId, roleOptions);
+  if (synced !== saved) setSaved(synced);
+  const syncedValidation = syncRoleValidation(validation, validationKey, synced !== saved);
+  if (syncedValidation !== validation) setValidation(syncedValidation);
+  const draft = synced.draft;
+  const validationState = syncedValidation.state;
 
   if (data.options === null || data.options.scope !== scope.id || !roleOptions) {
     return null;
@@ -285,13 +278,13 @@ function ReadOnlyDraftValidatorCard({
 
   const optionByKey = new Map(roleOptions.targets.map((target) => [roleOptionKey(target), target]));
 
-  const updateDraft = (next: RoleDraftState) => {
-    setDraftState({ key: draftKey, draft: next });
-    setValidation({ key: draftKey, state: { status: "idle" } });
+  const updateDraft = (next: RoleDraftState, edited = true) => {
+    setSaved({ ...synced, draft: next, edited });
+    setValidation(syncRoleValidation(null, validationKey));
   };
 
   const runValidate = async () => {
-    const pending = { key: draftKey, state: { status: "checking" } } as const;
+    const pending = { key: validationKey, state: { status: "checking" } } as const;
     setValidation(pending);
     const input = buildValidateDraftInput(scope, roleId, draft);
     const response = await validateDraft({ environmentId, input });
@@ -299,7 +292,7 @@ function ReadOnlyDraftValidatorCard({
       response._tag === "Success"
         ? { status: "done", result: response.value }
         : { status: "failed" };
-    setValidation((previous) => (previous === pending ? { key: draftKey, state: next } : previous));
+    setValidation((prev) => finishRoleValidation(prev, pending, next));
   };
 
   const strategyChoices = roleOptions.strategies;
@@ -509,7 +502,7 @@ function ReadOnlyDraftValidatorCard({
         />
         <Control
           label={gt`Reset draft`}
-          action={() => updateDraft(initialRoleDraft(scope, roleId, roleOptions))}
+          action={() => updateDraft(initialRoleDraft(scope, roleId, roleOptions), false)}
         />
       </View>
 

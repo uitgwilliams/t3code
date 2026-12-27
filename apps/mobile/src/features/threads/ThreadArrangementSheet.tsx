@@ -486,8 +486,12 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
         })
       );
     }
+    const skip =
+      typeof destination !== "string" &&
+      destination.section === "active" &&
+      latest.current.activeAutoSorted;
     return typeof destination === "string" || destination.section !== "pms"
-      ? moveThread(thread, destination)
+      ? moveThread(thread, destination, skip ? { skipActiveReorder: true } : undefined)
       : false;
   }
   const visiblePreview = preview?.orderVersion === orderVersion ? preview : null;
@@ -585,7 +589,7 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                             if (section === item.section) return [];
                             const label = threadDragAction(sourceSection, section, m);
                             if (!label) return [];
-                            if (section === "settled")
+                            if (section === "settled" || (section === "active" && activeAutoSorted))
                               return configLoaded ? [{ name: section, label }] : [];
                             if (
                               ((section === "pinned" || thread.pinnedAt != null) &&
@@ -647,11 +651,13 @@ function ThreadArrangementSheet(props: { onClose: () => void }) {
                                 }
                                 sectionActions={sectionActions}
                                 onSectionMove={(section) => {
-                                  void moveThread(thread, {
-                                    section,
-                                    targetId: null,
-                                    placement: "before",
-                                  });
+                                  void moveThread(
+                                    thread,
+                                    { section, targetId: null, placement: "before" },
+                                    section === "active" && activeAutoSorted
+                                      ? { skipActiveReorder: true }
+                                      : undefined,
+                                  );
                                 }}
                                 canMoveUp={canMoveUp}
                                 canMoveDown={canMoveDown}
