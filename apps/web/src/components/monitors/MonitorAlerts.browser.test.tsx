@@ -19,6 +19,7 @@ import { serverEnvironment } from "../../state/server";
 import { PortalContainerContext } from "../ui/portal-container";
 import { toastManager } from "../ui/toast";
 import {
+  MonitorAlertCountBadge,
   MonitorAlertsPopover,
   MonitorAlertsPopoverView,
   MonitorOverviewAlertBanner,
@@ -228,6 +229,34 @@ describe("Monitor alert action failures", () => {
 });
 
 describe("MonitorAlertsPopoverView", () => {
+  it("uses opaque, outlined count pills with distinct warning and unreachable tones", async () => {
+    await using screen = await render(
+      <>
+        <MonitorAlertCountBadge count={1} tone="warn" />
+        <MonitorAlertCountBadge count={12} tone="off" />
+      </>,
+    );
+    const warning = getComputedStyle(screen.getByText("1", { exact: true }).element());
+    const unreachable = getComputedStyle(screen.getByText("12", { exact: true }).element());
+    const canvas = document.createElement("canvas").getContext("2d")!;
+    const alpha = (color: string) => {
+      canvas.clearRect(0, 0, 1, 1);
+      canvas.fillStyle = color;
+      canvas.fillRect(0, 0, 1, 1);
+      return canvas.getImageData(0, 0, 1, 1).data[3];
+    };
+
+    for (const style of [warning, unreachable]) {
+      expect(alpha(style.backgroundColor)).toBe(255);
+      expect(style.borderTopStyle).toBe("solid");
+      expect(style.borderTopWidth).toBe("1px");
+      expect(alpha(style.borderTopColor)).toBe(255);
+      expect(style.borderTopColor).not.toBe(style.backgroundColor);
+    }
+    expect(warning.color).not.toBe(unreachable.color);
+    expect(warning.borderTopColor).not.toBe(unreachable.borderTopColor);
+  });
+
   it("lists active, snoozed, and quiet cantTell items", async () => {
     const state: MonitorAlertsState = {
       active: [
@@ -553,6 +582,77 @@ describe("MonitorAlertsPopoverView", () => {
     (stayView.element() as HTMLButtonElement).focus();
     await userEvent.keyboard("{Enter}");
     await expect.element(stayView).toHaveFocus();
+  });
+
+  it("renders active, snoozed, and cantTell controllerFailure alerts with CI target, tab, minutes formatting, and rule order", async () => {
+    const state: MonitorAlertsState = {
+      active: [
+        {
+          id: "controllerFailure::runner-a",
+          rule: "controllerFailure",
+          machineId: null,
+          target: "runner-a",
+          value: null,
+          announcedAtMs: NOW - 10 * 60_000,
+          cantTell: false,
+          snoozedUntilMs: null,
+        },
+        {
+          id: "controllerFailure::runner-b",
+          rule: "controllerFailure",
+          machineId: null,
+          target: "runner-b",
+          value: 4,
+          announcedAtMs: NOW - 5 * 60_000,
+          cantTell: false,
+          snoozedUntilMs: NOW + 60 * 60_000,
+        },
+      ],
+      cantTell: [
+        { id: "diskSpace:local:/", rule: "diskSpace", machineId: "local", target: "/" },
+        { id: "controllerFailure::", rule: "controllerFailure", machineId: null, target: null },
+        {
+          id: "machineUnreachable:local:",
+          rule: "machineUnreachable",
+          machineId: "local",
+          target: null,
+        },
+      ],
+    };
+    const tabs: Array<string> = [];
+
+    await using _screen = await render(
+      <MonitorAlertsPopoverView
+        alerts={makeView(state)}
+        machines={MACHINES}
+        open={true}
+        onOpenChange={() => {}}
+        onViewTab={(tab) => tabs.push(tab)}
+        canSnooze={false}
+        busyId={null}
+        nowMs={NOW}
+        onSnooze={() => {}}
+        onUnsnooze={() => {}}
+      />,
+    );
+
+    await expect.element(page.getByText("CI controller failed", { exact: true })).toBeVisible();
+    await expect.element(page.getByText(/^CI · runner-a · Since /)).toBeVisible();
+    await expect.element(page.getByText("CI controller failed (4 min)")).toBeVisible();
+    await expect.element(page.getByText(/^CI · runner-b · Until /)).toBeVisible();
+
+    const cantTellHeading = page.getByText("Can't check right now").element() as HTMLElement;
+    const cantTellItems = Array.from(
+      cantTellHeading.closest("section")!.querySelectorAll("li p"),
+    ).map((el) => el.textContent);
+    expect(cantTellItems).toEqual([
+      "Machine reachability · Server",
+      "CI controllers · CI",
+      "Disk space · Server · /",
+    ]);
+
+    await page.getByRole("button", { name: "View" }).click();
+    expect(tabs).toEqual(["ci"]);
   });
 
   it("wraps long mount names instead of clipping in the banner and every popover row", async () => {

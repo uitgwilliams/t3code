@@ -25,7 +25,6 @@ import { cn } from "../../lib/utils";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../../timestampFormat";
-import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { useMonitorsAccess } from "./monitors.logic";
@@ -48,6 +47,7 @@ const GLYPH: Readonly<Record<MonitorAlertTone, readonly [string, string]>> = {
 const RULE_NAME: Readonly<Record<MonitorAlertRule, readonly [string, string]>> = {
   jobWaiting: [msg("Job waiting"), msg("Job waiting")],
   machineUnreachable: [msg("Machine not reachable"), msg("Machine reachability")],
+  controllerFailure: [msg("CI controller failed"), msg("CI controllers")],
   diskSpace: [msg("Low disk"), msg("Disk space")],
   temperature: [msg("High temperature"), msg("Temperature")],
   memoryPressure: [msg("Memory pressure"), msg("Memory pressure")],
@@ -91,21 +91,25 @@ export function MonitorAlertCountBadge(p: {
   readonly corner?: boolean;
 }) {
   if (p.count <= 0) return null;
-  const badge = (
-    <Badge aria-hidden size="sm" variant={p.tone === "warn" ? "warning" : "secondary"}>
+  return (
+    <span
+      aria-hidden
+      className={cn(
+        "inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center whitespace-nowrap rounded-full border px-0.5 text-3xs leading-none font-semibold tabular-nums",
+        p.tone === "warn"
+          ? "border-warning-foreground bg-(--monitor-alert-fill) text-warning-foreground [--monitor-alert-fill:color-mix(in_srgb,var(--popover),var(--warning)_var(--monitor-alert-tint,8%))] dark:[--monitor-alert-tint:16%]"
+          : "border-muted-foreground bg-popover text-muted-foreground",
+        p.corner && "pointer-events-none absolute -top-0.5 right-0 translate-x-1/3",
+      )}
+    >
       {p.count}
-    </Badge>
-  );
-  return p.corner ? (
-    <span className="pointer-events-none absolute -top-1 -right-1">{badge}</span>
-  ) : (
-    badge
+    </span>
   );
 }
 
 function formatAlertValue(gt: GT, rule: MonitorAlertRule, value: number | null) {
   if (value === null) return null;
-  return rule === "jobWaiting" || rule === "machineUnreachable"
+  return rule === "jobWaiting" || rule === "machineUnreachable" || rule === "controllerFailure"
     ? gt`${{ minutes: Math.round(value) }} min`
     : rule === "diskSpace"
       ? gt`${{ percent: formatFixed(value, 0) }}% free`
@@ -130,7 +134,7 @@ function alertWhere(
   labels: ReadonlyMap<string, string>,
 ) {
   const host =
-    rule === "jobWaiting"
+    rule === "jobWaiting" || rule === "controllerFailure"
       ? gt`CI`
       : machineId === null
         ? gt`Server`

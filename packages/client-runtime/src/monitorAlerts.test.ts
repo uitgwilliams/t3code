@@ -207,6 +207,50 @@ describe("partitionMonitorAlerts", () => {
     expect(mixed.cantTell.map((item) => item.id)).toEqual(["memoryPressure:local:"]);
   });
 
+  it("counts active controllerFailure alerts with warn tone and orders cantTell in contract rule order", () => {
+    const state: MonitorAlertsState = {
+      active: [
+        alert({
+          id: "controllerFailure::runner-a",
+          rule: "controllerFailure",
+          machineId: null,
+          target: "runner-a",
+          value: null,
+          announcedAtMs: NOW - 30_000,
+        }),
+      ],
+      cantTell: [
+        { id: "diskSpace:local:/", rule: "diskSpace", machineId: "local", target: "/" },
+        {
+          id: "controllerFailure::runner-b",
+          rule: "controllerFailure",
+          machineId: null,
+          target: "runner-b",
+        },
+        {
+          id: "machineUnreachable:local:",
+          rule: "machineUnreachable",
+          machineId: "local",
+          target: null,
+        },
+        { id: "jobWaiting::", rule: "jobWaiting", machineId: null, target: null },
+      ],
+    };
+
+    const result = partitionMonitorAlerts(state, NOW);
+    expect(result.count).toBe(1);
+    expect(result.badgeTone).toBe("warn");
+    expect(result.active.map((item) => [item.id, item.target, item.value])).toEqual([
+      ["controllerFailure::runner-a", "runner-a", null],
+    ]);
+    expect(result.cantTell.map((item) => item.id)).toEqual([
+      "jobWaiting::",
+      "machineUnreachable:local:",
+      "controllerFailure::runner-b",
+      "diskSpace:local:/",
+    ]);
+  });
+
   it("checks snooze expiry strictly against nowMs", () => {
     expect(isMonitorAlertSnoozed({ snoozedUntilMs: null }, NOW)).toBe(false);
     expect(isMonitorAlertSnoozed({ snoozedUntilMs: NOW }, NOW)).toBe(false);
@@ -218,6 +262,9 @@ describe("tab routing and tone", () => {
   it("routes alerts to their matching tab and computes tone", () => {
     const machines = new Set(["local"]);
     expect(monitorAlertTargetTab({ rule: "jobWaiting", machineId: null }, machines)).toBe("ci");
+    expect(monitorAlertTargetTab({ rule: "controllerFailure", machineId: null }, machines)).toBe(
+      "ci",
+    );
     expect(monitorAlertTargetTab({ rule: "temperature", machineId: "local" }, machines)).toBe(
       "host:local",
     );
@@ -225,6 +272,7 @@ describe("tab routing and tone", () => {
       "overview",
     );
     expect(monitorAlertTone("machineUnreachable")).toBe("off");
+    expect(monitorAlertTone("controllerFailure")).toBe("warn");
     expect(monitorAlertTone("temperature")).toBe("warn");
   });
 });

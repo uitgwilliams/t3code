@@ -1321,7 +1321,14 @@ it.effect(
               return Stream.fromEffect(Deferred.await(ciGate).pipe(Effect.as(ciState)));
             }),
           ),
-        current: () => Effect.succeed({ ...ciState, repoChecks: null, droppedJobRows: null }),
+        current: () =>
+          Effect.succeed({
+            ...ciState,
+            repoChecks: null,
+            controllerValidity: null,
+            droppedJobRows: null,
+            droppedControllerRows: null,
+          }),
       });
       const stuckBinary = Layer.succeed(ResourceMonitorBinary.ResourceMonitorBinary, {
         resolve: Effect.never,

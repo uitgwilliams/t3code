@@ -4,8 +4,10 @@ import type {
   MonitorAlertsState,
   MonitorHistory,
 } from "@t3tools/contracts/monitors";
+import type { MonitorsCiBairHost } from "@t3tools/contracts/monitorsCi";
 import type { MonitorAlertSettings } from "@t3tools/contracts/settings";
 import { type CiCurrentState, snapshotStaleCause } from "./CiSnapshotSource.ts";
+import type { CiControllerRowValidity } from "./ciSnapshotParser.ts";
 
 const MINUTE_MS = 60_000;
 /** Three missed idle samples. The shortest "not reachable" limit is longer than this. */
@@ -15,8 +17,20 @@ const CLOCK_SKEW_MS = 60_000;
 const LATE_CHECK_MS = 150_000;
 const CLEAR_MS = 10 * MINUTE_MS;
 const REPO_CHECK_FRESH_MS = 5 * MINUTE_MS;
+/** Mirrors the CI snapshot publisher's row occupancy and heartbeat validity windows when omitted. */
+const CONTROLLER_ROW_FRESH_MS = 5 * MINUTE_MS;
+const CONTROLLER_HEARTBEAT_FRESH_MS = 10 * MINUTE_MS;
 
 const WAITING_JOB_STATUSES = new Set(["queued", "waiting", "pending", "requested"]);
+/** Every other controller state, known or new, says neither. */
+const DOWN_CONTROLLER_STATES = new Set(["stopped", "failed"]);
+const ACTIVE_CONTROLLER_STATES = new Set(["idle", "busy"]);
+const CLEAR_CONTROLLER_STATES = new Set([
+  ...ACTIVE_CONTROLLER_STATES,
+  "draining",
+  "standby",
+  "maintenance",
+]);
 const LEVEL_RULES = new Set<MonitorAlertRule>([
   "temperature",
   "memoryPressure",
@@ -177,6 +191,55 @@ function levelReadings(
   return readings;
 }
 
+const isWithinWindow = (atMs: number, maxAgeMs: number, nowMs: number) =>
+  atMs > 0 && nowMs - atMs <= maxAgeMs && atMs - nowMs <= CLOCK_SKEW_MS;
+
+const isDeadlineLive = (untilMs: number, nowMs: number) => untilMs > 0 && nowMs <= untilMs;
+
+function controllerRowState(
+  row: MonitorsCiBairHost,
+  validity: CiControllerRowValidity | undefined,
+  nowMs: number,
+): "problem" | "clear" | "unknown" {
+  const state = row.state?.toLowerCase() ?? "";
+  const isDown = DOWN_CONTROLLER_STATES.has(state);
+  if (!isDown && !CLEAR_CONTROLLER_STATES.has(state)) return "unknown";
+
+  const occupancyValidUntilMs = validity?.occupancyValidUntilMs ?? null;
+  const validUntilMs = validity?.validUntilMs ?? null;
+  const measuredAtMs = validity?.measuredAtMs ?? row.measuredAtMs;
+  if (
+    (measuredAtMs !== null && (measuredAtMs <= 0 || measuredAtMs - nowMs > CLOCK_SKEW_MS)) ||
+    (validUntilMs !== null && validUntilMs < 0)
+  ) {
+    return "unknown";
+  }
+
+  const rowDeadlineMs = occupancyValidUntilMs ?? validUntilMs;
+  if (rowDeadlineMs !== null) {
+    if (!isDeadlineLive(rowDeadlineMs, nowMs)) return "unknown";
+  } else if (
+    measuredAtMs === null ||
+    !isWithinWindow(measuredAtMs, CONTROLLER_ROW_FRESH_MS, nowMs)
+  ) {
+    return "unknown";
+  }
+
+  if (ACTIVE_CONTROLLER_STATES.has(state)) {
+    const pollAtMs = row.lastSuccessfulPollAtMs;
+    if (pollAtMs === null || pollAtMs <= 0 || pollAtMs - nowMs > CLOCK_SKEW_MS) {
+      return "unknown";
+    }
+    if (validUntilMs !== null) {
+      if (!isDeadlineLive(validUntilMs, nowMs)) return "unknown";
+    } else if (!isWithinWindow(pollAtMs, CONTROLLER_HEARTBEAT_FRESH_MS, nowMs)) {
+      return "unknown";
+    }
+  }
+
+  return isDown ? "problem" : "clear";
+}
+
 function ciReadings(
   ci: CiCurrentState | null,
   rules: MonitorAlertSettings,
@@ -185,11 +248,16 @@ function ciReadings(
   // A server without a CI snapshot has nothing to check, which differs from failing to check it.
   if (ci === null || ci.state === "unconfigured") return [];
   const waiting = { rule: "jobWaiting", machineId: null, target: null } as const;
+  const controllers = { rule: "controllerFailure", machineId: null } as const;
   const snapshot = ci.state === "ok" ? ci.snapshot : null;
   // Judged again here, because it can expire after it was read.
   if (snapshot === null || snapshotStaleCause(snapshot, nowMs) !== null) {
-    return [{ ...waiting, state: "unknown" }];
+    return [
+      { ...waiting, state: "unknown" },
+      { ...controllers, target: null, state: "unknown" },
+    ];
   }
+  const readings: Array<Reading> = [];
 
   const alertAfterMs = rules.jobWaiting.minutes * MINUTE_MS;
   const checks = ci.repoChecks;
@@ -205,18 +273,15 @@ function ciReadings(
     .at(0);
   const checkTimes = [...(checks?.atMs.values() ?? [])];
   if (longest !== undefined && longest.waitedMs >= alertAfterMs) {
-    return [
-      {
-        ...waiting,
-        state: "problem",
-        atMs: longest.atMs,
-        sinceMs: longest.sinceMs,
-        alertAfterMs,
-        value: longest.waitedMs / MINUTE_MS,
-      },
-    ];
-  }
-  if (
+    readings.push({
+      ...waiting,
+      state: "problem",
+      atMs: longest.atMs,
+      sinceMs: longest.sinceMs,
+      alertAfterMs,
+      value: longest.waitedMs / MINUTE_MS,
+    });
+  } else if (
     checks?.complete !== true ||
     checkTimes.some((atMs) => nowMs - atMs > REPO_CHECK_FRESH_MS) ||
     snapshot.jobs === null ||
@@ -225,10 +290,58 @@ function ciReadings(
     ci.droppedJobRows !== 0 ||
     waits.includes(null)
   ) {
-    return [{ ...waiting, state: "unknown" }];
+    readings.push({ ...waiting, state: "unknown" });
+  } else {
+    const oldestCheckMs = Math.min(snapshot.updatedAtMs, ...checkTimes);
+    readings.push({ ...waiting, state: "clear", atMs: oldestCheckMs });
   }
-  const oldestCheckMs = Math.min(snapshot.updatedAtMs, ...checkTimes);
-  return [{ ...waiting, state: "clear", atMs: oldestCheckMs }];
+
+  const bair = snapshot.pools?.bair;
+  if (bair == null) {
+    readings.push({ ...controllers, target: null, state: "unknown" });
+  } else {
+    // A controller row lost over the cap or unreadable may belong to a failed controller.
+    const incomplete = bair.items.length < bair.total || ci.droppedControllerRows !== 0;
+    if (bair.items.length === 0 && incomplete) {
+      readings.push({ ...controllers, target: null, state: "unknown" });
+    }
+    const rowsByHost = new Map<
+      string,
+      Array<{ readonly state: "problem" | "clear" | "unknown"; readonly atMs: number }>
+    >();
+    for (const [index, row] of bair.items.entries()) {
+      const state = controllerRowState(row, ci.controllerValidity?.[index], nowMs);
+      const atMs =
+        row.measuredAtMs !== null && row.measuredAtMs > 0 ? row.measuredAtMs : snapshot.updatedAtMs;
+      const group = rowsByHost.get(row.host);
+      if (group === undefined) rowsByHost.set(row.host, [{ state, atMs }]);
+      else group.push({ state, atMs });
+    }
+    for (const [target, rows] of rowsByHost) {
+      const problems = rows.filter(({ state }) => state === "problem");
+      if (problems.length > 0) {
+        readings.push({
+          ...controllers,
+          target,
+          state: "problem",
+          atMs: Math.max(...problems.map(({ atMs }) => atMs)),
+          sinceMs: null,
+          alertAfterMs: rules.controllerFailure.minutes * MINUTE_MS,
+          value: null,
+        });
+      } else if (!incomplete && rows.every(({ state }) => state === "clear")) {
+        readings.push({
+          ...controllers,
+          target,
+          state: "clear",
+          atMs: Math.min(...rows.map(({ atMs }) => atMs)),
+        });
+      } else {
+        readings.push({ ...controllers, target, state: "unknown" });
+      }
+    }
+  }
+  return readings;
 }
 
 const liveSnooze = (entry: MonitorAlertEntry | undefined, nowMs: number) =>
@@ -291,7 +404,7 @@ function nextEntries(
   );
   for (const reading of readings) {
     if (!rules[reading.rule].enabled) continue;
-    // The known disks below already say that they cannot be told.
+    // The known disks or controllers below already say that they cannot be told.
     if (reading.target === null && rulesWithTargets.has(reading.rule)) continue;
     const id = problemId(reading);
     entries.set(id, nextEntry(reading, previous.get(id), nowMs, lateCheck));
@@ -301,7 +414,7 @@ function nextEntries(
     const { rule, machineId, target } = entry;
     const snoozedUntilMs = liveSnooze(entry, nowMs);
     if (!isChecked(rule)) entries.set(id, { ...entry, snoozedUntilMs });
-    // A disk that disappears has not been seen to recover.
+    // A disk or controller that disappears has not been seen to recover.
     else if (target !== null || entry.announcedAtMs !== null || snoozedUntilMs !== null) {
       const missing: Reading = { rule, machineId, target, state: "unknown" };
       entries.set(id, nextEntry(missing, entry, nowMs, lateCheck));

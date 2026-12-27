@@ -57,7 +57,8 @@ export const make = Effect.fn("MonitorAlerts.make")(function* (
   });
 
   const check = Effect.fn("MonitorAlerts.check")(function* (rules: MonitorAlertSettings) {
-    const ciState = rules.jobWaiting.enabled ? yield* ci.current() : null;
+    const ciState =
+      rules.jobWaiting.enabled || rules.controllerFailure.enabled ? yield* ci.current() : null;
     yield* update((current, nowMs) => {
       const next = evaluateMonitorAlerts(
         { machine: readMachine(), ci: ciState },
