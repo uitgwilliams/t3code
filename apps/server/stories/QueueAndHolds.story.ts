@@ -1,8 +1,68 @@
 import { assert, describe, it } from "@effect/vitest";
-import { ScheduledTaskId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  MessageId,
+  ScheduledTaskId,
+  type ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { OrchestrationV2InternalCommand } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as Effect from "effect/Effect";
 
+import { threadPullRequestsOf } from "../src/sourceControl/threadPullRequests.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
+import {
+  type CommandBuilder,
+  type CommandContext,
+  projectionOf,
+} from "../testkit/story/ThreadCommands.ts";
+
+const pr = { host: "github.com", repository: "example/project", number: 1 };
+const watchPr = (threadId: ThreadId): CommandBuilder => ({
+  _tag: "CommandBuilder",
+  label: "watch pull request",
+  threadId,
+  build: Effect.fn("Story.queueHoldsWatchPr")(function* (ctx: CommandContext, id: ThreadId) {
+    const { runs } = yield* projectionOf(ctx.orchestrator, id);
+    return {
+      type: "thread.pull-request.watch" as const,
+      commandId: CommandId.make(`server:mcp-pr-watch:${id}:${ctx.nextCommandId("watch")}`),
+      threadId: id,
+      ...pr,
+      watching: true,
+      expectedRunId: runs.at(-1)?.id ?? null,
+      checksPending: true,
+      link: { url: "https://github.com/example/project/pull/1", source: "agent" as const },
+    };
+  }),
+});
+const prWake = (threadId: ThreadId, headSha: string): CommandBuilder => ({
+  _tag: "CommandBuilder",
+  label: `pr wake ${headSha}`,
+  threadId,
+  build: Effect.fn("Story.queueHoldsPrWake")(function* (ctx: CommandContext, id: ThreadId) {
+    const { thread } = yield* projectionOf(ctx.orchestrator, id);
+    const active = threadPullRequestsOf(thread)[0]?.watch;
+    assert.isDefined(active);
+    return {
+      type: "thread.pull-request-watch.sync",
+      commandId: ctx.nextCommandId("pr-wake"),
+      threadId: id,
+      ...pr,
+      startedAt: active!.startedAt,
+      watch: { ...active!, headSha, checksPending: false, passed: true },
+      wake: {
+        messageId: MessageId.make(`message:pr-watch:${id}:${headSha}`),
+        text: `${headSha} passed`,
+        notification: {
+          source: { kind: "monitor" },
+          summary: "Checks passed",
+          outcome: "completed",
+        },
+      },
+    } as const satisfies OrchestrationV2InternalCommand;
+  }) as unknown as Extract<CommandBuilder, { readonly peerId?: undefined }>["build"],
+});
 
 const codexModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
 const altModel = { instanceId: ProviderInstanceId.make("codex_alt"), model: "gpt-5.5" };
@@ -68,6 +128,59 @@ describe("Spec: Queue and Holds", () => {
       Story.runs(t1, ["failed", "queued:held", "completed", "completed"]),
     );
   });
+
+  it.effect(
+    "releases held agent messages after a fresh idle pull request wake completes, not the user's",
+    () => {
+      const story = Story.make({
+        name: "queue-release-fresh-idle-pr-wake",
+        providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+      });
+      const t1 = Thread.ref("held-agent-fresh-pr-wake");
+      return story(
+        Story.runningTurn(t1, "active"),
+        Story.when(watchPr(t1)),
+        Story.when(
+          Thread.queue(t1, "agent-issue", { createdBy: "agent", creationSource: "server" }),
+          Thread.queue(t1, "user-follow-up"),
+        ),
+        Story.emit(Provider.turnFailed(t1, { message: "transient 502" })),
+        Story.runs(t1, ["failed", "queued:held", "queued:held"]),
+
+        // A fresh watch update on the idle thread did not bypass a hold and releases unattended holds.
+        Story.when(prWake(t1, "head-a")),
+        Story.turnStarts(t1, "head-a passed"),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.turnStarts(t1, "agent-issue"),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["failed", "queued:held", "completed", "completed"]),
+      );
+    },
+  );
+
+  it.effect(
+    "keeps held agent messages when a queued pull request wake starts past a provider error",
+    () => {
+      const story = Story.make({
+        name: "queue-keep-held-bypass-pr-wake",
+        providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+      });
+      const t1 = Thread.ref("held-agent-bypass-pr-wake");
+      return story(
+        Story.runningTurn(t1, "active"),
+        Story.when(watchPr(t1)),
+        Story.when(
+          Thread.queue(t1, "agent-issue", { createdBy: "agent", creationSource: "server" }),
+          Thread.queue(t1, "user-follow-up"),
+          prWake(t1, "head-a"),
+        ),
+        Story.emit(Provider.turnFailed(t1, { message: "transient 502" })),
+        Story.turnStarts(t1, "head-a passed"),
+        Story.emit(Provider.turnCompleted(t1)),
+        Story.runs(t1, ["failed", "queued:held", "queued:held", "completed"]),
+      );
+    },
+  );
 
   it.effect.each(["the reset passes", "the user resumes"] as const)(
     "holds a limited provider's queue through another provider's turn until %s",

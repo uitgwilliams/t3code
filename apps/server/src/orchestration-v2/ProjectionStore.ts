@@ -1373,8 +1373,10 @@ export interface ProjectionStoreV2Shape {
     threadId: ThreadId,
   ) => Effect.Effect<ReadonlyArray<OrchestrationV2Run>, ProjectionStoreV2Error>;
   readonly getRecoveryThreadIds: (
-    /** "card-answers" selects the "queued-runs" threads with an unheld card answer. */
-    kind: ProjectionRecoveryKind | "card-answers",
+    /**
+     * "card-answers" and "pr-wakes" narrow "queued-runs" to unheld card answers or PR watch wakes.
+     */
+    kind: ProjectionRecoveryKind | "card-answers" | "pr-wakes",
     projects?: {
       readonly include?: ReadonlyArray<string>;
       readonly exclude?: ReadonlyArray<string>;
@@ -7910,7 +7912,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
 
     const getRecoveryThreadIds = Effect.fn("ProjectionStore.getRecoveryThreadIds")(
       function* (
-        kind: ProjectionRecoveryKind | "card-answers",
+        kind: ProjectionRecoveryKind | "card-answers" | "pr-wakes",
         projects?: {
           readonly include?: ReadonlyArray<string>;
           readonly exclude?: ReadonlyArray<string>;
@@ -7935,6 +7937,20 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 WHERE status = 'queued'
                   AND CASE WHEN json_valid(payload_json)
                     THEN json_extract(payload_json, '$.answersRuntimeRequestId') IS NOT NULL
+                      AND json_extract(payload_json, '$.queueHeld') IS NOT 1
+                    ELSE 0 END
+                  AND NOT EXISTS (
+                    SELECT 1 FROM orchestration_v2_projection_runs AS active
+                    WHERE active.thread_id = queued.thread_id
+                      AND active.status IN ('preparing', 'starting', 'running', 'waiting')
+                  )
+              `;
+            case "pr-wakes":
+              return sql`
+                SELECT thread_id FROM (${recoveryRuns}) AS queued
+                WHERE status = 'queued'
+                  AND CASE WHEN json_valid(payload_json)
+                    THEN json_extract(payload_json, '$.userMessageId') GLOB 'message:pr-watch:*'
                       AND json_extract(payload_json, '$.queueHeld') IS NOT 1
                     ELSE 0 END
                   AND NOT EXISTS (
@@ -8170,7 +8186,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             ${kind === "subagent-results" ? sql`` : sql`AND deleted_at IS NULL`}
             ${projects?.include === undefined ? sql`` : sql`AND project_id IN (SELECT value FROM json_each(${encodeIdList(projects.include)}))`}
             ${projects?.exclude === undefined ? sql`` : sql`AND project_id NOT IN (SELECT value FROM json_each(${encodeIdList(projects.exclude)}))`}
-            ${kind === "queued-runs" || kind === "card-answers" ? sql`AND archived_at IS NULL` : sql``}
+            ${kind === "queued-runs" || kind === "card-answers" || kind === "pr-wakes" ? sql`AND archived_at IS NULL` : sql``}
+            ${
+              kind === "pr-wakes"
+                ? sql`AND CASE WHEN json_valid(payload_json)
+                    THEN json_extract(payload_json, '$.settledOverride') IS NOT 'settled'
+                      AND json_extract(payload_json, '$.settledAt') IS NULL
+                    ELSE 0 END`
+                : sql``
+            }
           ORDER BY updated_at ASC, thread_id ASC
         `;
         return rows.map((row) => ThreadId.make(row.thread_id));

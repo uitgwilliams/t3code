@@ -705,6 +705,712 @@ it.effect("starts only a card's unsent answer at startup with restart continuati
   }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "starts recovered pull request wakes at startup while honoring holds and continuations",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-startup-pr-wake-" });
+      const modelSelection = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+      const adapter = {
+        instanceId: modelSelection.instanceId,
+        driver: ProviderDriverKind.make("codex"),
+        getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+        planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+        openSession: () => Effect.die("the effect worker stays parked"),
+      } as ProviderAdapter.ProviderAdapter["Service"];
+      const pr = { host: "github.com", repository: "example/project", number: 1 };
+
+      const seedPrThread = (
+        orchestrator: Orchestrator.OrchestratorV2["Service"],
+        name: string,
+        options: {
+          readonly active?: boolean;
+          readonly queuedPerson?: boolean;
+          readonly queuedAgent?: boolean;
+          readonly headSha?: string;
+          readonly ended?: boolean;
+        } = {},
+      ) =>
+        Effect.gen(function* () {
+          const threadId = ThreadId.make(name);
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            createdBy: "user",
+            creationSource: "web",
+            commandId: CommandId.make(`${threadId}:create`),
+            threadId,
+            projectId: ProjectId.make(`${threadId}:project`),
+            title: name,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+          });
+          if (options.active === true) {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`${threadId}:active`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:active`),
+              text: "active",
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: "start_immediately" },
+            });
+          }
+          const latestRunId =
+            (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)?.id ?? null;
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request.watch",
+            commandId: CommandId.make(`${threadId}:watch`),
+            threadId,
+            ...pr,
+            watching: true,
+            expectedRunId: latestRunId,
+            checksPending: true,
+            link: { url: "https://github.com/example/project/pull/1", source: "agent" },
+          });
+          const activeWatch = (yield* orchestrator.getThreadProjection(threadId)).thread
+            .pullRequests?.[0]?.watch;
+          assert.isDefined(activeWatch);
+          const headSha = options.headSha ?? "head-a";
+          if (options.queuedPerson === true) {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`${threadId}:person`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:person`),
+              text: "person",
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: "queue_after_active" },
+            });
+          }
+          if (options.queuedAgent === true) {
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId: CommandId.make(`${threadId}:agent`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:agent`),
+              text: "agent",
+              attachments: [],
+              modelSelection,
+              dispatchMode: { type: "queue_after_active" },
+            });
+          }
+          const wakeId = MessageId.make(`message:pr-watch:${name}:${headSha}`);
+          yield* orchestrator.dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make(`${threadId}:wake`),
+            threadId,
+            ...pr,
+            startedAt: activeWatch!.startedAt,
+            watch:
+              options.ended === true
+                ? null
+                : { ...activeWatch!, headSha, checksPending: false, passed: true },
+            ...(options.ended === true ? { endedWatch: { ...activeWatch!, headSha } } : {}),
+            wake: {
+              messageId: wakeId,
+              text: `${headSha} passed`,
+              notification: {
+                source: { kind: "monitor" },
+                summary: "Checks passed",
+                outcome: "completed",
+              },
+            },
+          });
+          return { threadId, wakeId };
+        });
+
+      // Continuation off: unsent starting & queued wakes start; held/settled/archived/unwatched do not.
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const runsOf = (threadId: ThreadId) =>
+          Effect.map(orchestrator.getThreadProjection(threadId), (p) =>
+            p.runs.map((r) => [r.userMessageId, r.status, r.queueHeld === true]),
+          );
+
+        const unsent = yield* seedPrThread(orchestrator, "pr-unsent");
+        const queued = yield* seedPrThread(orchestrator, "pr-queued", {
+          active: true,
+          queuedPerson: true,
+          queuedAgent: true,
+        });
+        const alreadyHeld = yield* seedPrThread(orchestrator, "pr-held", { active: true });
+        const heldWakeRun = (yield* orchestrator.getThreadProjection(
+          alreadyHeld.threadId,
+        )).runs.find((run) => run.userMessageId === alreadyHeld.wakeId)!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("pr-held:hold"),
+              type: "run.updated",
+              threadId: alreadyHeld.threadId,
+              runId: heldWakeRun.id,
+              occurredAt: yield* DateTime.now,
+              payload: { ...heldWakeRun, queueHeld: true },
+            },
+          ],
+        });
+        const settled = yield* seedPrThread(orchestrator, "pr-settled", {
+          active: true,
+          ended: true,
+        });
+        const settledProjection = yield* orchestrator.getThreadProjection(settled.threadId);
+        const settledActive = settledProjection.runs[0]!;
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("pr-settled:done"),
+              type: "run.updated",
+              threadId: settled.threadId,
+              runId: settledActive.id,
+              occurredAt: yield* DateTime.now,
+              payload: { ...settledActive, status: "completed", completedAt: yield* DateTime.now },
+            },
+            {
+              id: EventId.make("pr-settled:settle"),
+              type: "thread.settled",
+              threadId: settled.threadId,
+              occurredAt: yield* DateTime.now,
+              payload: {
+                ...settledProjection.thread,
+                settledOverride: "settled",
+                settledAt: yield* DateTime.now,
+              },
+            },
+          ],
+        });
+        const archived = yield* seedPrThread(orchestrator, "pr-archived", {
+          active: true,
+          ended: true,
+        });
+        yield* orchestrator.dispatch({
+          type: "thread.archive",
+          commandId: CommandId.make("pr-archived:archive"),
+          threadId: archived.threadId,
+        });
+        const unwatched = yield* seedPrThread(orchestrator, "pr-unwatched", { active: true });
+        yield* orchestrator.dispatch({
+          type: "thread.pull-request.watch",
+          commandId: CommandId.make("pr-unwatched:unwatch"),
+          threadId: unwatched.threadId,
+          ...pr,
+          watching: false,
+        });
+
+        yield* TestClock.adjust("1 second");
+        yield* Effect.gen(function* () {
+          const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+          yield* startup.markHttpListening;
+          yield* startup.awaitCommandReady;
+
+          assert.sameDeepMembers(yield* runsOf(unsent.threadId), [
+            [unsent.wakeId, "starting", false],
+          ]);
+          assert.sameDeepMembers(yield* runsOf(queued.threadId), [
+            [`${queued.threadId}:active`, "queued", true],
+            [`${queued.threadId}:person`, "queued", true],
+            [`${queued.threadId}:agent`, "queued", true],
+            [queued.wakeId, "starting", false],
+          ]);
+          assert.sameDeepMembers(yield* runsOf(alreadyHeld.threadId), [
+            [`${alreadyHeld.threadId}:active`, "queued", true],
+            [alreadyHeld.wakeId, "queued", true],
+          ]);
+          assert.sameDeepMembers(yield* runsOf(settled.threadId), [
+            [`${settled.threadId}:active`, "completed", false],
+            [settled.wakeId, "queued", true],
+          ]);
+          assert.sameDeepMembers(yield* runsOf(archived.threadId), [
+            [`${archived.threadId}:active`, "queued", true],
+            [archived.wakeId, "cancelled", false],
+          ]);
+          assert.sameDeepMembers(yield* runsOf(unwatched.threadId), [
+            [`${unwatched.threadId}:active`, "queued", true],
+            [unwatched.wakeId, "cancelled", false],
+          ]);
+
+          for (const { threadId } of [unsent, queued]) {
+            const started = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.status === "starting",
+            );
+            const effects = yield* outbox.listByCommandId(
+              CommandId.make(`command:system:start-queued:${started?.id}`),
+            );
+            assert.deepEqual(
+              effects.map((effect) => [effect.request.type, effect.status]),
+              [["provider-turn.start", "pending"]],
+            );
+          }
+          assert.deepEqual(
+            yield* outbox.listByCommandId(
+              CommandId.make(
+                `command:system:start-queued:${(yield* orchestrator.getThreadProjection(unwatched.threadId)).runs.find((r) => r.userMessageId === unwatched.wakeId)?.id}`,
+              ),
+            ),
+            [],
+          );
+        }).pipe(Effect.provide(ServerRuntimeStartup.layerWithOptions()));
+      }).pipe(
+        Effect.provide(
+          layerStartupDependencies({
+            cwd,
+            adapters: [adapter],
+            settings: { continueThreadsAfterServerUpdate: false },
+          }),
+        ),
+        Effect.provideService(ServerActivation, Effect.never),
+      );
+
+      // Continuation on: a pending restart continuation runs before a queued PR wake starts.
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const withContinuation = yield* seedPrThread(orchestrator, "pr-wait-cont", {
+          active: true,
+        });
+        const activeRun = (yield* orchestrator.getThreadProjection(
+          withContinuation.threadId,
+        )).runs.find((r) => r.userMessageId === `${withContinuation.threadId}:active`)!;
+        yield* outbox.enqueue([
+          {
+            id: `effect:restart-continuation:${activeRun.id}`,
+            commandId: CommandId.make("command:restart-prepare:test"),
+            threadId: withContinuation.threadId,
+            request: {
+              type: "provider-runtime.continue",
+              sourceRunId: activeRun.id,
+              processLossCount: 0,
+            },
+          },
+        ]);
+        yield* TestClock.adjust("1 second");
+        yield* Effect.gen(function* () {
+          const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+          yield* startup.markHttpListening;
+          yield* startup.awaitCommandReady;
+          const runs = (yield* orchestrator.getThreadProjection(withContinuation.threadId)).runs;
+          const wakeRun = runs.find((r) => r.userMessageId === withContinuation.wakeId);
+          assert.deepEqual([wakeRun?.status, wakeRun?.queueHeld === true], ["queued", false]);
+        }).pipe(Effect.provide(ServerRuntimeStartup.layerWithOptions()));
+      }).pipe(
+        Effect.provide(
+          layerStartupDependencies({
+            cwd,
+            adapters: [adapter],
+            settings: { continueThreadsAfterServerUpdate: true },
+          }),
+        ),
+        Effect.provideService(ServerActivation, Effect.never),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "starts delayed card answers and PR wakes after a skipped continuation through startup and worker",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3code-startup-skipped-cont-" });
+      const codexModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+      const altModel = { instanceId: ProviderInstanceId.make("codex_alt"), model: "gpt-5.5" };
+      const makeStubAdapter = (instanceId: ProviderInstanceId) =>
+        ({
+          instanceId,
+          driver: ProviderDriverKind.make("codex"),
+          getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+          planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
+          openSession: () => Effect.never,
+        }) as ProviderAdapter.ProviderAdapter["Service"];
+      const pr = { host: "github.com", repository: "example/project", number: 1 };
+      const activation = yield* Deferred.make<void>();
+
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const runsOf = (threadId: ThreadId) =>
+          Effect.map(orchestrator.getThreadProjection(threadId), (p) =>
+            p.runs.map((r) => [r.userMessageId, r.status, r.queueHeld === true]),
+          );
+
+        const seedThread = (
+          name: string,
+          options: {
+            readonly codexLimited?: boolean;
+            readonly person?: boolean;
+            readonly agent?: boolean;
+            readonly cardAnswer?: "codex" | "alt";
+            readonly prWake?: "unheld" | "held";
+            readonly pendingContinuation?: boolean;
+          },
+        ) =>
+          Effect.gen(function* () {
+            const threadId = ThreadId.make(name);
+            const activeModel = options.codexLimited === true ? altModel : codexModel;
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`${threadId}:create`),
+              threadId,
+              projectId: ProjectId.make(`${threadId}:project`),
+              title: name,
+              modelSelection: codexModel,
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: cwd,
+            });
+            if (options.codexLimited === true) {
+              // Seed an earlier usage-limited codex run so a card answer pinned to codex stays waiting while altModel can run.
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                createdBy: "user",
+                creationSource: "web",
+                commandId: CommandId.make(`${threadId}:limited`),
+                threadId,
+                messageId: MessageId.make(`${threadId}:limited`),
+                text: "limited",
+                attachments: [],
+                modelSelection: codexModel,
+                dispatchMode: { type: "start_immediately" },
+              });
+              const limitedRun = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+              const now = yield* DateTime.now;
+              yield* eventSink.write({
+                events: [
+                  {
+                    id: EventId.make(`${threadId}:limited-err`),
+                    type: "turn-item.updated",
+                    threadId,
+                    runId: limitedRun.id,
+                    providerInstanceId: codexModel.instanceId,
+                    occurredAt: now,
+                    payload: {
+                      id: EventId.make(`${threadId}:limited-err-item`) as never,
+                      threadId,
+                      runId: limitedRun.id,
+                      nodeId: limitedRun.rootNodeId,
+                      providerThreadId: limitedRun.providerThreadId,
+                      providerTurnId: null,
+                      nativeItemRef: null,
+                      parentItemId: null,
+                      ordinal: 2,
+                      type: "error",
+                      status: "failed",
+                      title: "Usage limit",
+                      startedAt: now,
+                      completedAt: now,
+                      updatedAt: now,
+                      failure: {
+                        class: "usage_limit",
+                        code: "usage_limit",
+                        message: "Usage limit reached",
+                        retryable: true,
+                        resetAt: DateTime.formatIso(DateTime.add(now, { hours: 1 })),
+                      },
+                    },
+                  },
+                  {
+                    id: EventId.make(`${threadId}:limited-failed`),
+                    type: "run.updated",
+                    threadId,
+                    runId: limitedRun.id,
+                    providerInstanceId: codexModel.instanceId,
+                    occurredAt: now,
+                    payload: {
+                      ...limitedRun,
+                      status: "failed",
+                      startedAt: now,
+                      completedAt: now,
+                    },
+                  },
+                ],
+              });
+              yield* orchestrator.dispatch({
+                type: "thread.model-selection.set",
+                commandId: CommandId.make(`${threadId}:set-alt`),
+                threadId,
+                modelSelection: altModel,
+              });
+            }
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make(`${threadId}:active`),
+              threadId,
+              messageId: MessageId.make(`${threadId}:active`),
+              text: "active",
+              attachments: [],
+              modelSelection: activeModel,
+              dispatchMode: { type: "start_immediately" },
+            });
+            const activeRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.userMessageId === `${threadId}:active`,
+            )!;
+            if (options.person === true) {
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                createdBy: "user",
+                creationSource: "web",
+                commandId: CommandId.make(`${threadId}:person`),
+                threadId,
+                messageId: MessageId.make(`${threadId}:person`),
+                text: "person",
+                attachments: [],
+                modelSelection: activeModel,
+                dispatchMode: { type: "queue_after_active" },
+              });
+            }
+            if (options.agent === true) {
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                createdBy: "agent",
+                creationSource: "mcp",
+                commandId: CommandId.make(`${threadId}:agent`),
+                threadId,
+                messageId: MessageId.make(`${threadId}:agent`),
+                text: "agent",
+                attachments: [],
+                modelSelection: activeModel,
+                dispatchMode: { type: "queue_after_active" },
+              });
+            }
+            if (options.cardAnswer !== undefined) {
+              yield* orchestrator.dispatch({
+                type: "message.dispatch",
+                createdBy: "user",
+                creationSource: "web",
+                commandId: CommandId.make(`${threadId}:answer`),
+                threadId,
+                messageId: MessageId.make(`${threadId}:answer`),
+                text: "answer",
+                attachments: [],
+                modelSelection: options.cardAnswer === "codex" ? codexModel : altModel,
+                dispatchMode: { type: "queue_after_active" },
+              });
+              const answerRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+                (run) => run.userMessageId === `${threadId}:answer`,
+              )!;
+              yield* eventSink.write({
+                events: [
+                  {
+                    id: EventId.make(`${threadId}:mark-answer`),
+                    type: "run.updated",
+                    threadId,
+                    runId: answerRun.id,
+                    occurredAt: yield* DateTime.now,
+                    payload: {
+                      ...answerRun,
+                      answersRuntimeRequestId: RuntimeRequestId.make(`${threadId}:card`),
+                    },
+                  },
+                ],
+              });
+              // Make the card answer strictly older than any PR wake queued after it across lanes.
+              yield* TestClock.adjust("1 second");
+            }
+            let wakeId: MessageId | undefined;
+            if (options.prWake !== undefined) {
+              yield* orchestrator.dispatch({
+                type: "thread.pull-request.watch",
+                commandId: CommandId.make(`${threadId}:watch`),
+                threadId,
+                ...pr,
+                watching: true,
+                expectedRunId: activeRun.id,
+                checksPending: true,
+                link: { url: "https://github.com/example/project/pull/1", source: "agent" },
+              });
+              const activeWatch = (yield* orchestrator.getThreadProjection(threadId)).thread
+                .pullRequests?.[0]?.watch;
+              assert.isDefined(activeWatch);
+              wakeId = MessageId.make(`message:pr-watch:${name}:head-a`);
+              yield* orchestrator.dispatch({
+                type: "thread.pull-request-watch.sync",
+                commandId: CommandId.make(`${threadId}:wake`),
+                threadId,
+                ...pr,
+                startedAt: activeWatch!.startedAt,
+                watch: { ...activeWatch!, headSha: "head-a", checksPending: false, passed: true },
+                wake: {
+                  messageId: wakeId,
+                  text: "head-a passed",
+                  notification: {
+                    source: { kind: "monitor" },
+                    summary: "Checks passed",
+                    outcome: "completed",
+                  },
+                },
+              });
+              if (options.prWake === "held") {
+                const wakeRun = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+                  (run) => run.userMessageId === wakeId,
+                )!;
+                yield* eventSink.write({
+                  events: [
+                    {
+                      id: EventId.make(`${threadId}:hold-wake`),
+                      type: "run.updated",
+                      threadId,
+                      runId: wakeRun.id,
+                      occurredAt: yield* DateTime.now,
+                      payload: { ...wakeRun, queueHeld: true },
+                    },
+                  ],
+                });
+              }
+            }
+            let continuationEffectId: string | undefined;
+            if (options.pendingContinuation !== false) {
+              continuationEffectId = `effect:restart-continuation:${activeRun.id}`;
+              yield* outbox.enqueue([
+                {
+                  id: continuationEffectId,
+                  commandId: CommandId.make(`command:restart-prepare:${name}`),
+                  threadId,
+                  request: {
+                    type: "provider-runtime.continue",
+                    sourceRunId: activeRun.id,
+                    processLossCount: 0,
+                  },
+                },
+              ]);
+            }
+            return { threadId, continuationEffectId, wakeId };
+          });
+
+        // P-2: card answer delayed by pending continuation starts once worker skips the continuation.
+        const card = yield* seedThread("cont-skip-card", {
+          person: true,
+          agent: true,
+          cardAnswer: "codex",
+        });
+        // P-1 + P-2: unheld PR wake behind an older unheld card answer (blocked on limited codex) starts once worker skips continuation.
+        const prBehindCard = yield* seedThread("cont-skip-pr-behind-card", {
+          codexLimited: true,
+          person: true,
+          cardAnswer: "codex",
+          prWake: "unheld",
+        });
+        // P-1 at startup directly (no continuation): PR wake behind limited card answer starts at startup.
+        const startupPrBehindCard = yield* seedThread("startup-pr-behind-card", {
+          codexLimited: true,
+          cardAnswer: "codex",
+          prWake: "unheld",
+          pendingContinuation: false,
+        });
+        // Near-miss control: held person, held agent, already-held PR wake stay held after skipped continuation.
+        const heldOnly = yield* seedThread("cont-skip-held-only", {
+          person: true,
+          agent: true,
+          prWake: "held",
+        });
+
+        yield* TestClock.adjust("1 second");
+        yield* Effect.gen(function* () {
+          const startup = yield* ServerRuntimeStartup.ServerRuntimeStartup;
+          yield* startup.markHttpListening;
+          yield* startup.awaitCommandReady;
+
+          // At startup without a pending continuation, PR wake behind the limited card answer already starts.
+          assert.sameDeepMembers(yield* runsOf(startupPrBehindCard.threadId), [
+            [`${startupPrBehindCard.threadId}:limited`, "failed", false],
+            [`${startupPrBehindCard.threadId}:active`, "queued", true],
+            [`${startupPrBehindCard.threadId}:answer`, "queued", false],
+            [startupPrBehindCard.wakeId!, "starting", false],
+          ]);
+
+          // Before the worker executes the pending continuations, startup defers both card answers and PR wakes.
+          assert.sameDeepMembers(yield* runsOf(card.threadId), [
+            [`${card.threadId}:active`, "queued", true],
+            [`${card.threadId}:person`, "queued", true],
+            [`${card.threadId}:agent`, "queued", true],
+            [`${card.threadId}:answer`, "queued", false],
+          ]);
+          assert.sameDeepMembers(yield* runsOf(prBehindCard.threadId), [
+            [`${prBehindCard.threadId}:limited`, "failed", false],
+            [`${prBehindCard.threadId}:active`, "queued", true],
+            [`${prBehindCard.threadId}:person`, "queued", true],
+            [`${prBehindCard.threadId}:answer`, "queued", false],
+            [prBehindCard.wakeId!, "queued", false],
+          ]);
+
+          // Activate the real EffectWorker; all three continuations skip because the setting is off.
+          yield* Deferred.succeed(activation, undefined);
+          for (const seeded of [card, prBehindCard, heldOnly]) {
+            yield* outbox.awaitSettled(seeded.continuationEffectId!);
+          }
+
+          // Card answer starts with held messages preserved; PR wake starts behind the limited card answer.
+          assert.sameDeepMembers(yield* runsOf(card.threadId), [
+            [`${card.threadId}:active`, "queued", true],
+            [`${card.threadId}:person`, "queued", true],
+            [`${card.threadId}:agent`, "queued", true],
+            [`${card.threadId}:answer`, "starting", false],
+          ]);
+          assert.sameDeepMembers(yield* runsOf(prBehindCard.threadId), [
+            [`${prBehindCard.threadId}:limited`, "failed", false],
+            [`${prBehindCard.threadId}:active`, "queued", true],
+            [`${prBehindCard.threadId}:person`, "queued", true],
+            [`${prBehindCard.threadId}:answer`, "queued", false],
+            [prBehindCard.wakeId!, "starting", false],
+          ]);
+          // Near-miss control: held-only thread starts nothing.
+          assert.sameDeepMembers(yield* runsOf(heldOnly.threadId), [
+            [`${heldOnly.threadId}:active`, "queued", true],
+            [`${heldOnly.threadId}:person`, "queued", true],
+            [`${heldOnly.threadId}:agent`, "queued", true],
+            [heldOnly.wakeId!, "queued", true],
+          ]);
+
+          for (const threadId of [
+            card.threadId,
+            prBehindCard.threadId,
+            startupPrBehindCard.threadId,
+          ]) {
+            const started = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+              (run) => run.status === "starting",
+            );
+            const effects = yield* outbox.listByCommandId(
+              CommandId.make(`command:system:start-queued:${started?.id}`),
+            );
+            assert.deepEqual(
+              effects.map((effect) => effect.request.type),
+              ["provider-turn.start"],
+            );
+          }
+        }).pipe(Effect.provide(ServerRuntimeStartup.layerWithOptions()));
+      }).pipe(
+        Effect.provide(
+          layerStartupDependencies({
+            cwd,
+            adapters: [
+              makeStubAdapter(codexModel.instanceId),
+              makeStubAdapter(altModel.instanceId),
+            ],
+            settings: { continueThreadsAfterServerUpdate: false },
+          }),
+        ),
+        Effect.provideService(ServerActivation, Deferred.await(activation)),
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect("parks automatic pull until activation without delaying command readiness", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

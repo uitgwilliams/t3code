@@ -355,6 +355,23 @@ it.effect("selects unfinished recovery work without reading settled thread histo
     const behindAnswer = yield* createThread("card-answer-behind");
     yield* createRun(behindAnswer, "queued", { answersRuntimeRequestId });
     yield* createRun(behindAnswer, "waiting", { ordinal: 2 });
+    const prWakeMessageId = MessageId.make("message:pr-watch:recovery-head");
+    const prWake = yield* createThread("pr-wake");
+    yield* createRun(prWake, "queued", { userMessageId: prWakeMessageId });
+    const heldPrWake = yield* createThread("pr-wake-held");
+    yield* createRun(heldPrWake, "queued", { userMessageId: prWakeMessageId, queueHeld: true });
+    const behindPrWake = yield* createThread("pr-wake-behind");
+    yield* createRun(behindPrWake, "queued", { userMessageId: prWakeMessageId });
+    yield* createRun(behindPrWake, "waiting", { ordinal: 2 });
+    const archivedPrWake = yield* createThread("pr-wake-archived", { archivedAt: now });
+    yield* createRun(archivedPrWake, "queued", { userMessageId: prWakeMessageId });
+    const settledPrWake = yield* createThread("pr-wake-settled", {
+      settledOverride: "settled",
+      settledAt: now,
+    });
+    yield* createRun(settledPrWake, "queued", { userMessageId: prWakeMessageId });
+    const deletedPrWake = yield* createThread("pr-wake-deleted", { deletedAt: now });
+    yield* createRun(deletedPrWake, "queued", { userMessageId: prWakeMessageId });
     const background = yield* createThread("background");
     yield* createRun(background, "completed");
     yield* projections.apply({
@@ -459,14 +476,32 @@ it.effect("selects unfinished recovery work without reading settled thread histo
     for (const [kind, expected, ...indexes] of [
       [
         "runtime",
-        [archived, background, blocked, answered, behindAnswer, outboxOnly, queued, requestOnly],
+        [
+          archived,
+          background,
+          blocked,
+          answered,
+          behindAnswer,
+          outboxOnly,
+          prWake,
+          archivedPrWake,
+          behindPrWake,
+          settledPrWake,
+          queued,
+          requestOnly,
+        ],
         "nodes_live_idx",
         "runs_recovery_idx",
         "provider_threads_pending_tasks_idx",
         "subagents_settled_idx",
       ],
-      ["queued-runs", [answered, heldAnswer, queued], "runs_recovery_idx"],
+      [
+        "queued-runs",
+        [answered, heldAnswer, prWake, heldPrWake, settledPrWake, queued],
+        "runs_recovery_idx",
+      ],
       ["card-answers", [answered], "runs_recovery_idx"],
+      ["pr-wakes", [prWake], "runs_recovery_idx"],
       ["restart-continuations", [], "turn_items_recovery_idx", "runs_recovery_idx"],
       ["unread-steers", [unread], "turn_items_active_run_idx"],
       ["delegated-completions", [delivery], "runs_delegated_delivery_idx"],
@@ -495,6 +530,15 @@ it.effect("selects unfinished recovery work without reading settled thread histo
         assert.isTrue(
           plan.some((row) => row.detail.includes(index)),
           `Expected ${kind} to use ${index}. Plan was ${JSON.stringify(plan)}`,
+        );
+      }
+      if (kind === "pr-wakes") {
+        assert.isFalse(
+          plan.some(
+            (row) =>
+              row.detail.includes("turn_items") || row.detail.includes("orchestration_events"),
+          ),
+          `Expected pr-wakes not to scan turn_items or events. Plan was ${JSON.stringify(plan)}`,
         );
       }
     }

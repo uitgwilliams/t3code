@@ -1276,22 +1276,74 @@ describe("PR watch wakes during a turn", () => {
         ...(ending === "failed"
           ? [
               Story.emit(Provider.turnFailed(child, { message: "Provider disconnected" })),
-              Story.runs(child, ["failed", "queued:held"]),
+              ...Story.turnStarts(child, "PR 1 checks passed"),
+              Story.runs(child, ["failed", "running"]),
+              Story.runs(parent, ["completed"]),
+              Story.projection(parent, ({ subagents, contextTransfers, messages }) => {
+                assert.lengthOf(subagents, 1);
+                assert.equal(subagents[0]?.status, "running");
+                assert.isNull(subagents[0]?.result);
+                assert.lengthOf(
+                  contextTransfers.filter((transfer) => transfer.type === "subagent_result"),
+                  0,
+                );
+                assert.lengthOf(
+                  messages.filter((message) => message.delegatedCompletion !== undefined),
+                  0,
+                );
+              }),
+              Story.emit(Provider.assistantMessage(child, "PR result handled")),
+              Story.emit(Provider.turnCompleted(child)),
+              Story.runs(child, ["failed", "completed"]),
+              ...Story.turnStarts(parent, /PR result handled/),
+              Story.emit(Provider.turnCompleted(parent)),
+              Story.runs(parent, ["completed", "completed"]),
+              Story.projection(parent, ({ subagents, contextTransfers, messages }) => {
+                assert.lengthOf(subagents, 1);
+                const task = subagents[0];
+                assert.isDefined(task);
+                assert.equal(task.status, "completed");
+                assert.equal(task.result, "PR result handled");
+                assert.equal(task.completionDelivery?.state, "delivered");
+                assert.lengthOf(
+                  contextTransfers.filter((transfer) => transfer.type === "subagent_result"),
+                  1,
+                );
+                const completions = messages.filter(
+                  (message) => message.delegatedCompletion !== undefined,
+                );
+                assert.lengthOf(completions, 1);
+                assert.deepEqual(completions[0]?.delegatedCompletion?.taskIds, [task.id]);
+                assert.include(completions[0]?.text ?? "", "PR result handled");
+                assert.notInclude(completions[0]?.text ?? "", "Provider disconnected");
+              }),
+              Story.events(parent, (events) => {
+                assert.lengthOf(
+                  events.filter(
+                    (event) =>
+                      event.type === "context-transfer.created" &&
+                      event.payload.type === "subagent_result",
+                  ),
+                  1,
+                );
+              }),
             ]
-          : ending === "stopped"
-            ? [
-                Story.when(Thread.stop(child)),
-                ...Story.turnInterrupts(child),
-                Story.runs(child, ["interrupted", "queued:held"]),
-              ]
-            : [
-                Story.when(wake(child, 1, "new-head", false)),
-                Story.emit(Provider.turnCompleted(child)),
-                Story.runs(child, ["completed", "cancelled"]),
-              ]),
-        Story.turnStarts(parent),
-        Story.emit(Provider.turnCompleted(parent)),
-        Story.runs(parent, ["completed", "completed"]),
+          : [
+              ...(ending === "stopped"
+                ? [
+                    Story.when(Thread.stop(child)),
+                    ...Story.turnInterrupts(child),
+                    Story.runs(child, ["interrupted", "queued:held"]),
+                  ]
+                : [
+                    Story.when(wake(child, 1, "new-head", false)),
+                    Story.emit(Provider.turnCompleted(child)),
+                    Story.runs(child, ["completed", "cancelled"]),
+                  ]),
+              ...Story.turnStarts(parent),
+              Story.emit(Provider.turnCompleted(parent)),
+              Story.runs(parent, ["completed", "completed"]),
+            ]),
       );
     },
   );
@@ -1629,18 +1681,41 @@ describe("PR watch wakes during a turn", () => {
     );
   });
 
-  it.effect("holds an unread PR wake after a provider failure like an already queued wake", () => {
-    const t = Thread.ref("failed-pr-wake");
-    return story(
-      Story.runningTurn(t, "first"),
-      Story.when(watch(t, 1), wake(t, 1)),
-      Story.runs(t, ["running"]),
-      Story.call(Provider.steerTurn, { threadId: t }),
-      Story.succeed(Provider.steerTurn),
-      Story.emit(Provider.turnFailed(t, { message: "Provider disconnected" })),
-      Story.runs(t, ["failed", "queued:held"]),
-    );
-  });
+  it.effect(
+    "starts an unread PR wake once after a provider failure, then holds if the wake fails",
+    () => {
+      const t = Thread.ref("failed-pr-wake");
+      return story(
+        Story.runningTurn(t, "first"),
+        Story.when(watch(t, 1), watch(t, 2), wake(t, 1)),
+        Story.runs(t, ["running"]),
+        Story.call(Provider.steerTurn, { threadId: t, text: "PR 1 checks passed" }),
+        Story.succeed(Provider.steerTurn),
+        Story.when(wake(t, 2)),
+        Story.call(Provider.steerTurn, { threadId: t, text: "PR 2 checks passed" }),
+        Story.succeed(Provider.steerTurn),
+        Story.emit(Provider.turnFailed(t, { message: "Provider disconnected" })),
+        Story.turnStarts(t, "PR 1 checks passed"),
+        Story.runs(t, ["failed", "running", "queued"]),
+        Story.emit(Provider.turnFailed(t, { message: "Provider disconnected again" })),
+        Story.runs(t, ["failed", "failed", "queued:held"]),
+        Story.projection(t, ({ runs, messages }) => {
+          const pr1Message = messages.find((message) => message.text === "PR 1 checks passed");
+          const pr2Message = messages.find((message) => message.text === "PR 2 checks passed");
+          assert.isDefined(pr1Message);
+          assert.isDefined(pr2Message);
+          assert.lengthOf(
+            runs.filter((run) => run.userMessageId === pr1Message?.id),
+            1,
+          );
+          const pr2Run = runs.find((run) => run.userMessageId === pr2Message?.id);
+          assert.equal(pr2Run?.status, "queued");
+          assert.isTrue(pr2Run?.queueHeld);
+          assert.isNull(pr2Run?.startedAt);
+        }),
+      );
+    },
+  );
 
   it.effect("queues a PR wake while a maintenance turn runs", () => {
     const t = Thread.ref("compact-pr-wake");
