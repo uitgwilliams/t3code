@@ -1530,6 +1530,7 @@ const make = Effect.gen(function* () {
           .delegatedTaskResultPending(input.threadId, taskId, undefined, watchContinuation)
           .pipe(Effect.mapError(loadError));
         if (pending && input.questionCursor === undefined) {
+          yield* getProjectThreadRecords(input, []);
           return { resultRun: undefined, runs: undefined, linkedWatchResult: undefined };
         }
         const records = yield* getProjectThreadRecords(input, ["runs", "messages"], {

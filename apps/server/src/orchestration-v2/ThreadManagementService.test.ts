@@ -1882,26 +1882,49 @@ it.effect.each([
         effects: phase === "first" ? [continuationEffect] : [],
       });
 
+      const subscribed = yield* Deferred.make<void>();
+      const reevaluated = yield* Deferred.make<void>();
+      let unrelatedWritten = false;
       const expectedRunIds: Array<RunId | undefined> = [];
-      if (phase === "second") {
-        const originalPending = orchestrator.delegatedTaskResultPending;
-        let injected = false;
-        const spy = vi
-          .spyOn(orchestrator, "delegatedTaskResultPending")
-          .mockImplementation((childThreadId, checkTaskId, expectedRunId, onPending) => {
-            expectedRunIds.push(expectedRunId);
-            return originalPending(childThreadId, checkTaskId, expectedRunId, onPending).pipe(
-              Effect.tap((pending) => {
-                if (injected || pending || expectedRunId !== undefined) return Effect.void;
-                injected = true;
-                return sink
-                  .writeWithEffects({ events: [], effects: [continuationEffect] })
-                  .pipe(Effect.orDie);
-              }),
-            );
-          });
-        yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
-      }
+
+      const originalStream = orchestrator.streamStoredEventsFrom;
+      const streamSpy = vi
+        .spyOn(orchestrator, "streamStoredEventsFrom")
+        .mockImplementation((input) => {
+          const stream = originalStream(input);
+          if (input?.eventType !== "run.updated") return stream;
+          return Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+            Stream.drain,
+            Stream.concat(stream),
+          );
+        });
+      const originalPending = orchestrator.delegatedTaskResultPending;
+      let injected = false;
+      const pendingSpy = vi
+        .spyOn(orchestrator, "delegatedTaskResultPending")
+        .mockImplementation((childThreadId, checkTaskId, expectedRunId, onPending) => {
+          expectedRunIds.push(expectedRunId);
+          return originalPending(childThreadId, checkTaskId, expectedRunId, onPending).pipe(
+            Effect.tap((pending) => {
+              if (unrelatedWritten && pending) {
+                return Deferred.succeed(reevaluated, undefined).pipe(Effect.asVoid);
+              }
+              if (phase !== "second" || injected || pending || expectedRunId !== undefined) {
+                return Effect.void;
+              }
+              injected = true;
+              return sink
+                .writeWithEffects({ events: [], effects: [continuationEffect] })
+                .pipe(Effect.orDie);
+            }),
+          );
+        });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          pendingSpy.mockRestore();
+          streamSpy.mockRestore();
+        }),
+      );
 
       const waiter = yield* threads
         .waitForThread({
@@ -1912,8 +1935,9 @@ it.effect.each([
           timeoutMs: 60_000,
         })
         .pipe(Effect.forkChild);
-      yield* TestClock.adjust("50 millis");
-      expect(waiter.pollUnsafe()).toBeUndefined();
+      expect(
+        yield* Effect.raceFirst(Fiber.join(waiter), Deferred.await(subscribed)),
+      ).toBeUndefined();
 
       // An unrelated run update reevaluates the wait while the continuation is still pending.
       const unrelated = makeRun(threadId, RunId.make(`other:${phase}`), now, {
@@ -1921,13 +1945,13 @@ it.effect.each([
         status: "running",
         completedAt: null,
       });
+      unrelatedWritten = true;
       yield* sink.write({ events: [runEvent(`other:${phase}`, "run.updated", unrelated)] });
-      yield* TestClock.adjust("50 millis");
-      expect(waiter.pollUnsafe()).toBeUndefined();
+      expect(
+        yield* Effect.raceFirst(Fiber.join(waiter), Deferred.await(reevaluated)),
+      ).toBeUndefined();
 
       expect(yield* worker.drain()).toBe(1);
-      yield* TestClock.adjust("50 millis");
-      expect(waiter.pollUnsafe()).toBeDefined();
       expect(yield* Fiber.join(waiter)).toMatchObject({
         timedOut: false,
         resultRun: { id: runB.id, status: "completed" },
@@ -1937,6 +1961,109 @@ it.effect.each([
       }
     }).pipe(Effect.provide(layer));
   },
+);
+
+it.effect(
+  "waitForThread rejects a pending task wait when the thread moves to another project before returning",
+  () =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const projectId = ProjectId.make("project:pending-moved:from");
+      const otherProjectId = ProjectId.make("project:pending-moved:to");
+      const threadId = ThreadId.make("thread:pending-moved");
+      const taskId = NodeId.make("task:pending-moved");
+      const thread = makeThread(threadId, now, { projectId });
+      const runA = makeRun(threadId, RunId.make("runA:pending-moved"), now, {
+        ordinal: 1,
+        delegatedTaskId: taskId,
+      });
+      const runB = makeRun(threadId, RunId.make("runB:pending-moved"), now, {
+        ordinal: 2,
+        delegatedTaskId: taskId,
+        restartCancelledBackgroundWork: [{ kind: "shell", label: "build", awaited: true }],
+      });
+      yield* sink.writeWithEffects({
+        events: [
+          threadCreatedEvent("thread:pending-moved", thread),
+          runEvent("runA:pending-moved", "run.created", runA),
+          runEvent("runB:pending-moved", "run.created", runB),
+        ],
+        effects: [
+          {
+            id: `effect:restart-continuation:${runB.id}`,
+            commandId: CommandId.make("continue:pending-moved"),
+            threadId,
+            request: { type: "provider-runtime.continue", sourceRunId: runB.id },
+          },
+        ],
+      });
+
+      const subscribed = yield* Deferred.make<void>();
+      const originalStream = orchestrator.streamStoredEventsFrom;
+      const streamSpy = vi
+        .spyOn(orchestrator, "streamStoredEventsFrom")
+        .mockImplementation((input) => {
+          const stream = originalStream(input);
+          if (input?.eventType !== "run.updated") return stream;
+          return Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+            Stream.drain,
+            Stream.concat(stream),
+          );
+        });
+      let pendingChecks = 0;
+      const originalPending = orchestrator.delegatedTaskResultPending;
+      const pendingSpy = vi
+        .spyOn(orchestrator, "delegatedTaskResultPending")
+        .mockImplementation((childThreadId, checkTaskId, expectedRunId, onPending) =>
+          originalPending(childThreadId, checkTaskId, expectedRunId, onPending).pipe(
+            Effect.tap((pending) => {
+              pendingChecks += 1;
+              if (!pending || pendingChecks !== 2) return Effect.void;
+              return sink
+                .write({
+                  events: [
+                    {
+                      id: EventId.make("thread:pending-moved:move"),
+                      type: "thread.metadata-updated",
+                      threadId,
+                      providerInstanceId: thread.providerInstanceId,
+                      occurredAt: now,
+                      payload: { ...thread, projectId: otherProjectId, updatedAt: now },
+                    },
+                  ],
+                })
+                .pipe(Effect.orDie);
+            }),
+          ),
+        );
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          pendingSpy.mockRestore();
+          streamSpy.mockRestore();
+        }),
+      );
+
+      const waiter = yield* threads
+        .waitForThread({
+          projectId,
+          threadId,
+          runId: runA.id,
+          untilDelegatedWorkSettled: true,
+          timeoutMs: 50,
+        })
+        .pipe(Effect.forkChild);
+      expect(
+        yield* Effect.raceFirst(Fiber.join(waiter), Deferred.await(subscribed)),
+      ).toBeUndefined();
+      yield* TestClock.adjust("50 millis");
+      const error = yield* Effect.flip(Fiber.join(waiter));
+      expect(error).toBeInstanceOf(ThreadManagementService.ThreadManagementThreadNotFoundError);
+      expect(error).toMatchObject({ projectId, threadId });
+      expect(pendingChecks).toBe(2);
+    }).pipe(Effect.provide(makeLayer())),
 );
 
 it.effect("waitForThread skips reading task messages while pending without a question cursor", () =>
@@ -1966,15 +2093,37 @@ it.effect("waitForThread skips reading task messages while pending without a que
       ],
     });
 
-    const requestedFields: Array<ReadonlyArray<string> | undefined> = [];
+    const subscribed = yield* Deferred.make<void>();
+    const originalStream = orchestrator.streamStoredEventsFrom;
+    const streamSpy = vi
+      .spyOn(orchestrator, "streamStoredEventsFrom")
+      .mockImplementation((input) => {
+        const stream = originalStream(input);
+        if (input?.eventType !== "run.updated") return stream;
+        return Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+          Stream.drain,
+          Stream.concat(stream),
+        );
+      });
+    const recordReads: Array<{
+      readonly fields: ReadonlyArray<string> | undefined;
+      readonly runIds: ReadonlyArray<RunId> | undefined;
+    }> = [];
     const originalGetRecords = orchestrator.getThreadRecords;
     const spy = vi
       .spyOn(orchestrator, "getThreadRecords")
-      .mockImplementation((id, fields, filter) => {
-        requestedFields.push(fields);
-        return originalGetRecords(id, fields, filter);
-      });
-    yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+      .mockImplementation((id, fields, filter) =>
+        Effect.suspend(() => {
+          recordReads.push({ fields, runIds: filter?.runIds });
+          return originalGetRecords(id, fields, filter);
+        }),
+      );
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        spy.mockRestore();
+        streamSpy.mockRestore();
+      }),
+    );
 
     const waiter = yield* threads
       .waitForThread({
@@ -1985,14 +2134,18 @@ it.effect("waitForThread skips reading task messages while pending without a que
         timeoutMs: 50,
       })
       .pipe(Effect.forkChild);
+    expect(yield* Effect.raceFirst(Fiber.join(waiter), Deferred.await(subscribed))).toBeUndefined();
     yield* TestClock.adjust("50 millis");
     const waited = yield* Fiber.join(waiter);
     expect(waited.timedOut).toBe(true);
     expect(waited.resultRun).toBeUndefined();
-    expect(requestedFields.some((fields) => fields?.includes("messages"))).toBe(false);
-    expect(requestedFields.every((fields) => fields?.length === 1 && fields[0] === "runs")).toBe(
-      true,
-    );
+    expect(recordReads.some((read) => read.fields?.includes("messages"))).toBe(false);
+    expect(recordReads).toEqual([
+      { fields: ["runs"], runIds: [runA.id] },
+      { fields: [], runIds: undefined },
+      { fields: ["runs"], runIds: [runA.id] },
+      { fields: [], runIds: undefined },
+    ]);
   }).pipe(Effect.provide(makeLayer())),
 );
 
