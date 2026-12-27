@@ -13446,7 +13446,7 @@
   "7652148ceab2d8cf": "Reset",
   "5127789290877a5c": "Alert settings are unavailable on this server.",
   "355ece76f26f0a44": "Tell me when",
-  "9914d9b6c95dfbad": "Each problem alerts once and can alert again after being clear for 10 min. Missing or stale readings never raise a limit alert. Checks still run with Monitors closed. Active alerts and snoozes reset when the server restarts.",
+  "4e1fb534bd42b090": "Each problem alerts once and can alert again after being clear for 10 min. Missing or stale readings never raise a limit alert. Checks still run with Monitors closed. Saved active alerts and snoozes survive a server restart.",
   "5f669060da4a5d3b": [["where"], " · Since ", ["since"]],
   "4d76c55c33a91e34": [["count"], " more"],
   "6bf04030abf4eab8": "Could not snooze alert",

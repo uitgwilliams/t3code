@@ -233,8 +233,8 @@ export function MonitorAlertSettingsView({
       <p className="text-xs text-muted-foreground">
         <T>
           Each problem alerts once and can alert again after being clear for 10 min. Missing or
-          stale readings never raise a limit alert. Checks still run with Monitors closed. Active
-          alerts and snoozes reset when the server restarts.
+          stale readings never raise a limit alert. Checks still run with Monitors closed. Saved
+          active alerts and snoozes survive a server restart.
         </T>
       </p>
     </div>
