@@ -1,8 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
-import {
-  atomCommandFailureMessage,
-  isAtomCommandInterrupted,
-} from "@t3tools/client-runtime/state/runtime";
+import { toServerClock } from "@t3tools/client-runtime/clock";
+import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import {
   monitorAlertTargetTab,
   monitorAlertTone,
@@ -27,10 +25,8 @@ import { cn } from "../../lib/utils";
 import { serverEnvironment } from "../../state/server";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../../timestampFormat";
-import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
-import { toastManager } from "../ui/toast";
 import { useMonitorsAccess } from "./monitors.logic";
 
 export type MonitorMachineLabel = { readonly id: string; readonly label: string };
@@ -45,16 +41,34 @@ type Messages = ReturnType<typeof useMessages>;
 
 const EMPTY_ALERTS_ATOM = Atom.make(AsyncResult.initial<MonitorAlertsState | null>());
 const GLYPH: Readonly<Record<MonitorAlertTone, readonly [string, string]>> = {
+  error: ["✕", "text-error-foreground"],
   warn: ["▲", "text-warning-foreground"],
   off: ["○", "text-muted-foreground"],
+};
+const PILL_TONE: Readonly<Record<MonitorAlertTone, string>> = {
+  error:
+    "border-error-foreground bg-(--monitor-alert-fill) text-error-foreground [--monitor-alert-fill:color-mix(in_srgb,var(--popover),var(--error)_var(--monitor-alert-tint,8%))] dark:[--monitor-alert-tint:16%]",
+  warn: "border-warning-foreground bg-(--monitor-alert-fill) text-warning-foreground [--monitor-alert-fill:color-mix(in_srgb,var(--popover),var(--warning)_var(--monitor-alert-tint,8%))] dark:[--monitor-alert-tint:16%]",
+  off: "border-muted-foreground bg-popover text-muted-foreground",
+};
+const BANNER_TONE: Readonly<Record<MonitorAlertTone, string>> = {
+  error: "border-error/30 bg-error-surface",
+  warn: "border-warning/30 bg-warning-surface",
+  off: "bg-card",
 };
 const RULE_NAME: Readonly<Record<MonitorAlertRule, readonly [string, string]>> = {
   jobWaiting: [msg("Job waiting"), msg("Job waiting")],
   machineUnreachable: [msg("Machine not reachable"), msg("Machine reachability")],
+  controllerFailure: [msg("CI controller failed"), msg("CI controllers")],
   diskSpace: [msg("Low disk"), msg("Disk space")],
   temperature: [msg("High temperature"), msg("Temperature")],
   memoryPressure: [msg("Memory pressure"), msg("Memory pressure")],
   cpuPressure: [msg("CPU pressure"), msg("CPU pressure")],
+};
+
+const useServerNowMinute = (environmentId: EnvironmentId | null) => {
+  const nowMs = Date.parse(`${useNowMinute()}:00Z`);
+  return environmentId === null ? nowMs : toServerClock(environmentId, nowMs);
 };
 
 /** Reads `monitors.subscribeAlerts` without starting the 2-second monitors feed. */
@@ -67,7 +81,7 @@ export function useMonitorAlertsForEnvironment(
       ? EMPTY_ALERTS_ATOM
       : serverEnvironment.monitorAlerts({ environmentId, input: {} }),
   );
-  const nowMs = Date.parse(`${useNowMinute()}:00Z`);
+  const nowMs = useServerNowMinute(environmentId);
   const state = connected ? AsyncResult.getOrElse(result, () => null) : null;
   return {
     environmentId,
@@ -89,36 +103,23 @@ export function MonitorAlertCountBadge(p: {
   readonly corner?: boolean;
 }) {
   if (p.count <= 0) return null;
-  const badge = (
-    <Badge aria-hidden size="sm" variant={p.tone === "warn" ? "warning" : "secondary"}>
+  return (
+    <span
+      aria-hidden
+      className={cn(
+        "inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center whitespace-nowrap rounded-full border px-0.5 text-3xs leading-none font-semibold tabular-nums",
+        PILL_TONE[p.tone ?? "off"],
+        p.corner && "pointer-events-none absolute -top-0.5 right-0 translate-x-1/3",
+      )}
+    >
       {p.count}
-    </Badge>
+    </span>
   );
-  return p.corner ? (
-    <span className="pointer-events-none absolute -top-1 -right-1">{badge}</span>
-  ) : (
-    badge
-  );
-}
-
-export function reportMonitorAlertActionFailure(
-  kind: "snooze" | "unsnooze",
-  result: AsyncResult.AsyncResult<unknown, unknown>,
-  gt: GT,
-  m: Messages,
-) {
-  if (!AsyncResult.isFailure(result) || isAtomCommandInterrupted(result)) return;
-  const detail = atomCommandFailureMessage(result, m);
-  toastManager.add({
-    type: "error",
-    title: kind === "snooze" ? gt`Could not snooze alert` : gt`Could not unsnooze alert`,
-    ...(detail ? { description: detail } : {}),
-  });
 }
 
 function formatAlertValue(gt: GT, rule: MonitorAlertRule, value: number | null) {
   if (value === null) return null;
-  return rule === "jobWaiting" || rule === "machineUnreachable"
+  return rule === "jobWaiting" || rule === "machineUnreachable" || rule === "controllerFailure"
     ? gt`${{ minutes: Math.round(value) }} min`
     : rule === "diskSpace"
       ? gt`${{ percent: formatFixed(value, 0) }}% free`
@@ -143,7 +144,7 @@ function alertWhere(
   labels: ReadonlyMap<string, string>,
 ) {
   const host =
-    rule === "jobWaiting"
+    rule === "jobWaiting" || rule === "controllerFailure"
       ? gt`CI`
       : machineId === null
         ? gt`Server`
@@ -170,8 +171,8 @@ export function MonitorOverviewAlertBanner(p: {
   const gt = useGT();
   const m = useMessages();
   const fmt = useClientSettings((s) => s.timestampFormat);
-  const nowMinute = useNowMinute();
-  const nowMs = p.nowMs ?? Date.parse(`${nowMinute}:00Z`);
+  const serverNowMs = useServerNowMinute(p.alerts.environmentId);
+  const nowMs = p.nowMs ?? serverNowMs;
   const top = p.alerts.active[0];
   if (!top) return null;
   const labels = new Map(p.machines.map((x) => [x.id, x.label]));
@@ -187,7 +188,7 @@ export function MonitorOverviewAlertBanner(p: {
       role="status"
       className={cn(
         "flex items-center gap-2.5 rounded-xl border px-3 py-2 text-xs",
-        tone === "warn" ? "border-warning/30 bg-warning-surface" : "bg-card",
+        BANNER_TONE[tone],
       )}
     >
       <span aria-hidden className={cn("shrink-0 font-semibold", glyphClass)}>
@@ -195,7 +196,7 @@ export function MonitorOverviewAlertBanner(p: {
       </span>
       <div className="min-w-0 flex-1">
         <p className="font-medium text-foreground">{alertHeadline(gt, m, top)}</p>
-        <p className="wrap-anywhere text-muted-foreground">{gt`${{ where }} · Since ${{ since }}`}</p>
+        <p className="wrap-anywhere text-foreground/75">{gt`${{ where }} · Since ${{ since }}`}</p>
       </div>
       <Button size="xs" variant="ghost" onClick={onAction}>
         {more > 0 ? (
@@ -208,17 +209,39 @@ export function MonitorOverviewAlertBanner(p: {
   );
 }
 
+type AlertActionKind = "snooze" | "unsnooze";
+type AlertAction = {
+  readonly kind: AlertActionKind;
+  readonly attempt: symbol;
+  readonly detached: boolean;
+  readonly failed: boolean;
+};
+
+const EMPTY_ACTIONS: ReadonlyMap<string, AlertAction> = new Map();
+
+function hasActionRow(alerts: MonitorAlertsView, id: string, kind: AlertActionKind) {
+  return (kind === "snooze" ? alerts.active : alerts.snoozed).some((item) => item.id === id);
+}
+
+function ActionError({ kind }: { readonly kind: AlertActionKind }) {
+  const gt = useGT();
+  return (
+    <p role="alert" className="wrap-anywhere text-destructive">
+      {kind === "snooze" ? gt`Could not snooze alert` : gt`Could not unsnooze alert`}
+    </p>
+  );
+}
+
 type PopoverProps = {
   readonly alerts: MonitorAlertsView;
   readonly machines: ReadonlyArray<MonitorMachineLabel>;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onViewTab: (tab: string) => void;
-  readonly canSnooze: boolean;
-  readonly busyId: string | null;
+  readonly canSnooze?: boolean;
+  readonly actions?: ReadonlyMap<string, AlertAction>;
   readonly nowMs: number;
-  readonly onSnooze: (id: string) => void;
-  readonly onUnsnooze: (id: string) => void;
+  readonly onAction?: (id: string, kind: AlertActionKind) => void;
   readonly onOpenSettings?: () => void;
 };
 
@@ -229,6 +252,13 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
   if (!p.alerts.supported) return null;
   const labels = new Map(p.machines.map((x) => [x.id, x.label]));
   const machineIds = new Set(labels.keys());
+  const actions = p.actions ?? EMPTY_ACTIONS;
+  const rowError = (id: string, kind: AlertActionKind) => {
+    const action = actions.get(id);
+    return (
+      action?.failed && !action.detached && action.kind === kind && <ActionError kind={kind} />
+    );
+  };
   const label =
     p.alerts.count > 0 ? gt`Alerts, ${{ count: p.alerts.count }} active` : gt`Alerts, none`;
 
@@ -247,6 +277,11 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
       <PopoverPopup side="bottom" align="end" padding="compact" width="md">
         <div className="space-y-2 text-xs">
           <PopoverTitle>{gt`Alerts`}</PopoverTitle>
+          {Array.from(actions, ([id, action]) =>
+            action.failed && (action.detached || !hasActionRow(p.alerts, id, action.kind)) ? (
+              <ActionError key={id} kind={action.kind} />
+            ) : null,
+          )}
           {p.alerts.active.length === 0 ? (
             <div className="py-2 text-muted-foreground">
               <p className="font-medium text-foreground">{gt`No active alerts`}</p>
@@ -283,13 +318,14 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
                           <Button
                             size="xs"
                             variant="ghost"
-                            disabled={p.busyId === item.id}
-                            onClick={() => p.onSnooze(item.id)}
+                            disabled={actions.get(item.id)?.failed === false}
+                            onClick={() => p.onAction?.(item.id, "snooze")}
                           >
                             {gt`Snooze 1 h`}
                           </Button>
                         )}
                       </div>
+                      {rowError(item.id, "snooze")}
                     </div>
                   </li>
                 );
@@ -316,13 +352,14 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
                         <p className="wrap-anywhere">
                           {until ? gt`${{ where }} · Until ${{ until }}` : where}
                         </p>
+                        {rowError(item.id, "unsnooze")}
                       </div>
                       {p.canSnooze && (
                         <Button
                           size="xs"
                           variant="ghost"
-                          disabled={p.busyId === item.id}
-                          onClick={() => p.onUnsnooze(item.id)}
+                          disabled={actions.get(item.id)?.failed === false}
+                          onClick={() => p.onAction?.(item.id, "unsnooze")}
                         >
                           <T context="verb, cancels an alert snooze">Undo</T>
                         </Button>
@@ -399,29 +436,50 @@ export function MonitorAlertsPopover({
 > & {
   readonly environmentId: EnvironmentId;
 }) {
-  const gt = useGT();
-  const m = useMessages();
-  const nowMs = Date.parse(`${useNowMinute()}:00Z`);
+  const nowMs = useServerNowMinute(environmentId);
   const canSnooze = useAtomValue(
     serverEnvironment.snoozeMonitorAlert.permissionAtom(environmentId),
   );
   const snooze = useAtomCommand(serverEnvironment.snoozeMonitorAlert, { reportFailure: false });
   const unsnooze = useAtomCommand(serverEnvironment.unsnoozeMonitorAlert, { reportFailure: false });
-  const [busyId, setBusyId] = useState<string | null>(null);
-  const run = async (id: string, kind: "snooze" | "unsnooze") => {
-    setBusyId(id);
+  const [actions, setActions] = useState(EMPTY_ACTIONS);
+  if (!props.open || !props.alerts.supported) {
+    if (actions.size > 0) setActions(EMPTY_ACTIONS);
+  } else {
+    const moved = [...actions].filter(
+      ([id, action]) => !action.detached && !hasActionRow(props.alerts, id, action.kind),
+    );
+    if (moved.length > 0) {
+      const next = new Map(actions);
+      for (const [id, action] of moved) next.set(id, { ...action, detached: true });
+      setActions(next);
+    }
+  }
+
+  const run = async (id: string, kind: AlertActionKind) => {
+    const attempt = Symbol();
+    setActions((current) =>
+      new Map(current).set(id, { kind, attempt, detached: false, failed: false }),
+    );
     const result = await (kind === "snooze" ? snooze : unsnooze)({ environmentId, input: { id } });
-    setBusyId((current) => (current === id ? null : current));
-    reportMonitorAlertActionFailure(kind, result, gt, m);
+    const failed = AsyncResult.isFailure(result) && !isAtomCommandInterrupted(result);
+    setActions((current) => {
+      const action = current.get(id);
+      if (action?.attempt !== attempt) return current;
+      const next = new Map(current);
+      if (failed) next.set(id, { ...action, failed });
+      else next.delete(id);
+      return next;
+    });
   };
+
   return (
     <MonitorAlertsPopoverView
       {...props}
       canSnooze={canSnooze}
-      busyId={busyId}
+      actions={actions}
       nowMs={nowMs}
-      onSnooze={(id) => void run(id, "snooze")}
-      onUnsnooze={(id) => void run(id, "unsnooze")}
+      onAction={(id, kind) => void run(id, kind)}
     />
   );
 }

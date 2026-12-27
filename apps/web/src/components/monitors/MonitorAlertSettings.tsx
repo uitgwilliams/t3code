@@ -38,6 +38,10 @@ const RULE_COPY = {
     msg("A machine is not reachable"),
     msg("Says so without calling it a failure."),
   ],
+  controllerFailure: [
+    msg("A CI controller stops or fails"),
+    msg("Alerts at once when set to 0 min."),
+  ],
   diskSpace: [msg("Low disk"), msg("Any disk on a watched machine.")],
   temperature: [msg("High temperature"), msg("Stays at or above the limit for the set time.")],
   memoryPressure: [msg("Memory pressure"), msg("When memory pressure reaches the limit.")],
@@ -165,7 +169,7 @@ export function MonitorAlertSettingsView({
   const canReset =
     alertsSettings !== null &&
     writableSpecs.length > 0 &&
-    monitorAlertSettingsDifferFromDefault(alertsSettings as MonitorAlertSettingsConfig, defaults);
+    monitorAlertSettingsDifferFromDefault(alertsSettings, defaults, writableSpecs);
 
   return (
     <div className="space-y-3">

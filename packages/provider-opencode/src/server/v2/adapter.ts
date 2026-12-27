@@ -156,6 +156,9 @@ import { OpenCode2ProviderCapabilities } from "../capabilities.ts";
 
 type EventOf<T extends OpenCodeEvent["type"]> = Extract<OpenCodeEvent, { readonly type: T }>;
 type Tokens = EventOf<"session.step.ended">["data"]["tokens"];
+type SessionEvent = Exclude<OpenCode2Client.OpenCode2StreamEvent, { type: "unreadable.cost" }>;
+
+const TRIAL_SESSION_TITLE = "T3 Code trial";
 
 interface TurnOwner {
   readonly appThread: OrchestrationV2AppThread;
@@ -192,6 +195,7 @@ interface ActiveTurn {
   };
   // Steps OpenCode started; a step that ends without tokens leaves the total partial.
   startedSteps: number;
+  openCostSteps?: Set<string>;
   // A reconnect dropped events, so steps may have ended unseen.
   missedEvents: boolean;
   steps: number;
@@ -259,7 +263,7 @@ interface SubagentCall {
 
 interface Wake {
   readonly messageId: MessageId | undefined;
-  readonly events: Array<OpenCode2Client.OpenCode2StreamEvent>;
+  readonly events: Array<SessionEvent>;
   running: boolean;
   readonly reports: Array<BackgroundWorkReport>;
   readonly detail: string | null;
@@ -331,6 +335,8 @@ interface ThreadState {
   policy: RulesPolicy;
   readonly grants: Array<Rule>;
   readonly calls: Map<string, SubagentCall>;
+  // Only a session created here can account for its first turn from the start.
+  costEligible: boolean;
   /** When a stored thread was loaded; T3 does not track children created before it. */
   loadedAt?: DateTime.Utc;
   subagent:
@@ -919,6 +925,11 @@ const turnTokenUsage = (turn: ActiveTurn, status: OrchestrationV2ProviderTurn["s
       };
 };
 
+// OpenCode can report zero when the provider sent no usage.
+const hasTokens = (tokens?: Tokens) =>
+  tokens !== undefined &&
+  tokens.input + tokens.output + tokens.reasoning + tokens.cache.read + tokens.cache.write > 0;
+
 const stepTokenUsage = (step: Tokens, maxTokens: number | undefined, updatedAt: DateTime.Utc) => ({
   usedTokens: step.input + step.cache.read + step.cache.write + step.output,
   maxTokens: maxTokens ?? null,
@@ -941,6 +952,7 @@ export type MakeTrialServer = (
   mode: OpenCodeTrialSandboxMode,
   policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
   model: string,
+  level: string | undefined,
 ) => Effect.Effect<TrialServer, OpenCodeRuntime.OpenCodeRuntimeError, Scope.Scope>;
 
 export const make = Effect.fn("OpenCode2Adapter.make")(function* (
@@ -996,6 +1008,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
   ) {
     let connection = initial.connection;
     const trialMode = initial.trialMode;
+    const trialLevel = OpenCodeRuntime.openCodeVariant(input.modelSelection);
     let trialSealed = false;
     const checkSelection = (selection: ModelSelection, cwd: string | null) => {
       const selected = OpenCodeTrialSandbox.trialSandboxOption(selection);
@@ -1005,13 +1018,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           (!trialSealed &&
             OpenCodeTrialSandbox.trialSandboxMode(selection) === trialMode &&
             selection.model === input.modelSelection.model &&
+            OpenCodeRuntime.openCodeVariant(selection) === trialLevel &&
             cwd === input.runtimePolicy.cwd))
       )
         return Effect.void;
       return Effect.fail(
         new ProviderAdapter.ProviderAdapterProtocolError({
           driver,
-          detail: "OpenCode cannot change trial isolation, model, or worktree within a session.",
+          detail:
+            "OpenCode cannot change trial isolation, model, level, or worktree within a session.",
         }),
       );
     };
@@ -1043,7 +1058,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     const windowOf = (cwd: string | null | undefined, model: string) =>
       contextWindows.get(directoryKey(directoryOf(cwd)))?.get(model);
     const listedModelRef = (selection: ModelSelection, cwd: string | null | undefined) =>
-      modelRef(selection, modelVariants.get(directoryKey(directoryOf(cwd)))?.get(selection.model));
+      modelRef(
+        selection,
+        trialMode === undefined
+          ? modelVariants.get(directoryKey(directoryOf(cwd)))?.get(selection.model)
+          : undefined,
+      );
     const now = yield* DateTime.now;
     let session: OrchestrationV2ProviderSession = {
       id: input.providerSessionId,
@@ -1170,7 +1190,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         );
     });
     const ownerOf = (sessionId: string) => childOwners.get(sessionId) ?? threads.get(sessionId);
+    const invalidateCost = (sessionId: string | null | undefined) => {
+      const state = sessionId == null ? undefined : threads.get(sessionId);
+      if (state !== undefined) state.costEligible = false;
+    };
     const markUnsettled = (state: ThreadState) => {
+      state.costEligible = false;
       state.unsettled = true;
       state.unsettledStarted = busy.has(state.sessionId);
     };
@@ -1180,6 +1205,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       providerThread: OrchestrationV2ProviderThread,
       directory: string,
       subagent: ThreadState["subagent"],
+      costEligible = false,
     ): ThreadState => ({
       sessionId,
       providerThread,
@@ -1201,6 +1227,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       policy: input.runtimePolicy,
       grants: [],
       calls: new Map(),
+      costEligible,
       subagent,
       wakes: [],
       reports: new Map(),
@@ -2747,6 +2774,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       const child =
         previous ?? newThreadState(childId, providerThread, call.state.directory, subagent);
       child.subagent = subagent;
+      child.costEligible = false;
       child.sessionScopedBackground = false;
       child.model = info?.model ?? child.model;
       child.providerThread = withReportedModel(providerThread, info?.model);
@@ -2975,6 +3003,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           nativeTurnRef: ref(GOAL_SHOW + turn.providerTurn.id, "weak"),
         };
       }
+      const costEligible = state.costEligible;
+      state.costEligible = false;
       state.active = undefined;
       if (
         terminal.status === "completed" &&
@@ -3073,7 +3103,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         terminal.status,
         terminal.status === "failed" ? terminal.failure : undefined,
       );
-      const usage = turnTokenUsage(turn, terminal.status);
+      const usage = {
+        ...turnTokenUsage(turn, terminal.status),
+        rawCostComplete:
+          costEligible &&
+          terminal.status === "completed" &&
+          !turn.usedSubagents &&
+          !turn.missedEvents &&
+          turn.openCostSteps?.size === 0,
+      };
       yield* emitProviderTurn(turn, {
         ...turn.providerTurn,
         status: terminal.status,
@@ -3561,7 +3599,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       }
     });
 
-    const sessionOfEvent = (event: OpenCode2Client.OpenCode2StreamEvent) =>
+    const sessionOfEvent = (event: SessionEvent) =>
       event.type === "unreadable.execution.ended" || event.type === "unreadable.execution.started"
         ? event.sessionID
         : event.type === "form.created"
@@ -3609,7 +3647,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     const onTurnEvent = Effect.fnUntraced(function* (
       state: ThreadState,
       turn: ActiveTurn,
-      event: OpenCode2Client.OpenCode2StreamEvent,
+      event: SessionEvent,
     ) {
       // OpenCode sends nothing when a retry goes through; the provider's first output marks it.
       if (
@@ -3620,6 +3658,15 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       ) {
         yield* emitRetry(state, turn, "completed");
         turn.retry = undefined;
+      }
+      if (
+        state.costEligible &&
+        (event.type === "session.tool.progress" ||
+          event.type === "session.tool.success" ||
+          event.type === "session.tool.failed")
+      ) {
+        const childId = stringField(event.data.metadata, "sessionID");
+        if (childId !== undefined && childId !== state.sessionId) state.costEligible = false;
       }
       switch (event.type) {
         case "session.text.started":
@@ -3783,13 +3830,31 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         case "session.compaction.failed":
           return yield* emitCompaction(state, turn, "failed");
         case "session.step.started":
+          if (state.costEligible) {
+            const steps = (turn.openCostSteps ??= new Set());
+            if (steps.has(event.data.assistantMessageID)) state.costEligible = false;
+            steps.add(event.data.assistantMessageID);
+          }
           turn.startedSteps += 1;
           turn.models.add(`${event.data.model.providerID}/${event.data.model.id}`);
+          return;
+        case "session.step.streamed":
+          if (turn.openCostSteps?.has(event.data.assistantMessageID) !== true) {
+            state.costEligible = false;
+          }
           return;
         case "session.step.ended":
         case "session.step.failed": {
           const cost = event.data.cost;
-          if (typeof cost === "number" && Number.isFinite(cost) && cost >= 0) {
+          const hasCost = typeof cost === "number" && Number.isFinite(cost) && cost >= 0;
+          if (
+            state.costEligible &&
+            (!turn.openCostSteps?.delete(event.data.assistantMessageID) ||
+              !hasCost ||
+              (cost === 0 && !hasTokens(event.data.tokens)))
+          )
+            state.costEligible = false;
+          if (hasCost) {
             turn.usage.rawCostUsd = (turn.usage.rawCostUsd ?? 0) + cost;
           }
           const tokens = event.data.tokens;
@@ -3861,6 +3926,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     });
 
     const onWake = Effect.fnUntraced(function* (state: ThreadState) {
+      state.costEligible = false;
       const { delivered, stopped } = yield* takeReports(state);
       if (stopped) return;
       const route = state.providerThread.appThreadId;
@@ -4330,7 +4396,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       );
     });
 
-    const handleEvent = Effect.fnUntraced(function* (event: OpenCode2Client.OpenCode2StreamEvent) {
+    const handleEvent = Effect.fnUntraced(function* (event: SessionEvent) {
       if (event.type === "mcp.status.changed") {
         for (const { mcp } of threads.values()) {
           if (mcp?.name !== event.data.server) continue;
@@ -4408,6 +4474,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         threads.get(event.data.sessionID)?.deliveredAppNotes.clear();
       }
       const sessionId = sessionOfEvent(event);
+      if (
+        event.type.startsWith("session.compaction.") ||
+        event.type.startsWith("unreadable.execution.")
+      ) {
+        invalidateCost(sessionId);
+      }
       const cleared = sessionId === undefined ? undefined : clearing.get(sessionId);
       if (cleared !== undefined) {
         if (event.type === "unreadable.execution.ended" || executionEnd(event.type)) {
@@ -4440,6 +4512,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         }
       }
       if (event.type === "session.created" && event.data.parentID !== undefined) {
+        invalidateCost(event.data.parentID);
         const strayCaller = strays.get(event.data.parentID);
         if (strayCaller !== undefined) {
           strays.set(event.data.sessionID, strayCaller);
@@ -4469,7 +4542,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     });
 
     const route = Effect.fnUntraced(function* (
-      event: OpenCode2Client.OpenCode2StreamEvent,
+      event: SessionEvent,
       sessionId: string | undefined,
       held = false,
     ) {
@@ -5115,6 +5188,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         Stream.runForEach((event) =>
           lock.withPermit(
             Effect.gen(function* () {
+              if (event.type === "unreadable.cost") {
+                for (const state of threads.values()) state.costEligible = false;
+                return;
+              }
               yield* handleEvent(event);
               if (
                 event.type === "session.execution.started" ||
@@ -5139,8 +5216,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             yield* lock.withPermit(
               Effect.forEach(
                 threads.values(),
-                (state) =>
-                  state.active === undefined ? Effect.void : stopSteerReconciliation(state.active),
+                (state) => {
+                  state.costEligible = false;
+                  return state.active === undefined
+                    ? Effect.void
+                    : stopSteerReconciliation(state.active);
+                },
                 { discard: true },
               ),
             );
@@ -5350,6 +5431,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         readonly permissions?: ReadonlyArray<Rule> | undefined;
       },
       directory: string,
+      costEligible = false,
     ) => {
       providerThread = withReportedModel(providerThread, native.model);
       const existing = threads.get(native.id);
@@ -5363,7 +5445,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         existing.rules = native.permissions;
         return existing;
       }
-      const state = newThreadState(native.id, providerThread, directory, undefined);
+      const state = newThreadState(native.id, providerThread, directory, undefined, costEligible);
       state.model = native.model;
       state.agent = native.agent ?? state.agent;
       state.title = native.title;
@@ -6232,6 +6314,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         return yield* finishControl;
       }
       if (bare && text === "/compact") {
+        state.costEligible = false;
         if (!sending()) return;
         return yield* client.session.compact({ sessionID, id }).pipe(Effect.asVoid);
       }
@@ -6431,8 +6514,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             policy,
             threadInput.threadId,
           );
-          // A session created with a title is never titled by OpenCode's own model, so leave it unset.
+          // A fixed trial title avoids a model call outside the turn's usage.
+          const scopeAtCreation = streamFailure === undefined ? currentScope : undefined;
           const created = yield* client.session.create({
+            ...(initial.trial === undefined ? {} : { title: TRIAL_SESSION_TITLE }),
             location: Location.PublicRef.make({ directory: AbsolutePath.make(directory) }),
             model,
             permissions,
@@ -6467,6 +6552,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
               permissions,
             },
             directory,
+            scopeAtCreation === currentScope &&
+              streamFailure === undefined &&
+              !busy.has(created.id),
           );
           state.policy = policy;
           return state.providerThread;
@@ -6486,6 +6574,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       ),
       resumeThread: Effect.fn("OpenCode2Adapter.resumeThread")(
         function* (threadInput) {
+          invalidateCost(threadInput.providerThread.nativeThreadRef?.nativeId);
           yield* checkSelection(
             threadInput.modelSelection ?? input.modelSelection,
             threadInput.runtimePolicy === undefined
@@ -6552,6 +6641,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       resumeTurn: (input) => runtime.startTurn(ProviderAdapter.resumeTurnInput(input)),
       startTurn: Effect.fn("OpenCode2Adapter.startTurn")(
         function* (turnInput) {
+          if (turnInput.resume) invalidateCost(turnInput.providerThread.nativeThreadRef?.nativeId);
           yield* checkSelection(turnInput.modelSelection, turnInput.runtimePolicy.cwd);
           if (initial.trial !== undefined) {
             yield* initial.trial.checkAdmission;
@@ -6749,6 +6839,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             });
           }
           if (initial.trial !== undefined) {
+            if (steerInput.modelSelection !== undefined) {
+              yield* checkSelection(steerInput.modelSelection, turn.input.runtimePolicy.cwd);
+            }
             yield* initial.trial.checkAdmission;
             yield* initial.trial.sandbox.checkInputs(
               steerInput.message.text,
@@ -7347,7 +7440,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         const trial =
           trialMode === undefined || makeTrialServer === undefined
             ? undefined
-            : yield* makeTrialServer(trialMode, input.runtimePolicy, input.modelSelection.model);
+            : yield* makeTrialServer(
+                trialMode,
+                input.runtimePolicy,
+                input.modelSelection.model,
+                OpenCodeRuntime.openCodeVariant(input.modelSelection),
+              );
         const sessionServer = trial?.server ?? server;
         const scope = yield* Scope.make();
         yield* Effect.addFinalizer((exit) => Scope.close(scope, exit));

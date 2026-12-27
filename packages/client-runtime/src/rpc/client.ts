@@ -327,7 +327,7 @@ interface SubscriptionOptions<TTag extends EnvironmentSubscriptionRpcTag> {
   readonly includeOpeningSession?: boolean;
 }
 
-function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
+function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A, R = never>(
   tag: TTag,
   makeInput: (session: RpcSession) => Effect.Effect<EnvironmentRpcInput<TTag>>,
   mapStream: (
@@ -336,8 +336,9 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
     stream: Stream.Stream<EnvironmentRpcStreamValue<TTag>, EnvironmentRpcStreamFailure<TTag>>,
   ) => Stream.Stream<A, EnvironmentRpcStreamFailure<TTag>>,
   options?: SubscriptionOptions<TTag>,
+  reset?: () => Stream.Stream<R>,
 ): Stream.Stream<
-  A,
+  A | R,
   EnvironmentRpcStreamFailure<TTag>,
   EnvironmentSupervisor.EnvironmentSupervisor
 > {
@@ -372,7 +373,7 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
       return sessions.pipe(
         Stream.switchMap(
           Option.match({
-            onNone: () => Stream.empty,
+            onNone: () => reset?.() ?? Stream.empty,
             onSome: (session) => {
               const method = (
                 tag === WS_METHODS.subscribeServerConfig
@@ -387,7 +388,10 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
               let expectedFailureRetries = 0;
               // Not reset by a first value: a stream can emit before every chunk failure.
               let streamFailureRetries = 0;
-              const subscribeToSession = (): Stream.Stream<A, EnvironmentRpcStreamFailure<TTag>> =>
+              const subscribeToSession = (): Stream.Stream<
+                A | R,
+                EnvironmentRpcStreamFailure<TTag>
+              > =>
                 Stream.suspend(() =>
                   Stream.unwrap(
                     Effect.gen(function* () {
@@ -502,7 +506,7 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                           options.retryExpectedFailureAfter === undefined ||
                           isAuthorizationFailure(cause)
                         ) {
-                          return handled;
+                          return reset ? Stream.concat(handled, reset()) : handled;
                         }
                         return handled.pipe(
                           Stream.concat(
@@ -513,18 +517,18 @@ function subscribeDynamicMapped<TTag extends EnvironmentSubscriptionRpcTag, A>(
                       // A reported defect parks until the next session or resubscribe. Failing would
                       // end the whole subscription, so a mounted screen never syncs again.
                       if (options?.onDefect !== undefined && Cause.hasDies(cause)) {
-                        return Stream.empty;
+                        return reset?.() ?? Stream.empty;
                       }
                       // Closing an RpcClient (e.g. a failed opening route) fails its open streams
                       // with an interrupt. Park until the next session rather than end for good.
                       if (Cause.hasInterruptsOnly(cause)) {
-                        return Stream.empty;
+                        return reset?.() ?? Stream.empty;
                       }
                       return Stream.failCause(cause);
                     }),
                   ),
                 );
-              return subscribeToSession();
+              return reset ? Stream.concat(reset(), subscribeToSession()) : subscribeToSession();
             },
           }),
         ),
@@ -600,6 +604,20 @@ export function subscribe<TTag extends EnvironmentSubscriptionRpcTag>(
 > {
   return subscribeDynamic(tag, () => Effect.succeed(input), options);
 }
+
+/** Emits `null` on session loss/switch or parked failure until the current session's first value. */
+export const subscribeNullable = <TTag extends EnvironmentSubscriptionRpcTag>(
+  tag: TTag,
+  input: EnvironmentRpcInput<TTag>,
+  options?: SubscriptionOptions<TTag>,
+) =>
+  subscribeDynamicMapped(
+    tag,
+    () => Effect.succeed(input),
+    (_s, _i, s) => s,
+    options,
+    () => Stream.make(null),
+  );
 
 export const subscribeVcsBranch = (
   input: EnvironmentRpcInput<typeof WS_METHODS.subscribeVcsBranch>,

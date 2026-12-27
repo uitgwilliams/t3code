@@ -22,7 +22,11 @@ import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import { DirectoryWatchBackend } from "../watchDirectoryReplacements.ts";
-import { parseCiSnapshot, type CiRepoChecks } from "./ciSnapshotParser.ts";
+import {
+  parseCiSnapshot,
+  type CiControllerRowValidity,
+  type CiRepoChecks,
+} from "./ciSnapshotParser.ts";
 
 const MAX_BYTES = 2 * 1024 * 1024;
 const CHUNK_BYTES = 64 * 1024;
@@ -163,10 +167,12 @@ const nextCheckDelayMs = (
   return Math.max(100, Math.min(FALLBACK_MS, wait));
 };
 
-/** The repository checks and dropped job count stay on the server. Only the alert rules need them. */
+/** Repository checks, controller validity, and per-kind dropped counts stay on the server for alert rules. */
 export interface CiCurrentState extends MonitorsCiState {
   readonly repoChecks: CiRepoChecks | null;
+  readonly controllerValidity: ReadonlyArray<CiControllerRowValidity> | null;
   readonly droppedJobRows: number | null;
+  readonly droppedControllerRows: number | null;
 }
 
 export class CiSnapshotSource extends Context.Service<
@@ -192,7 +198,13 @@ const make = Effect.gen(function* () {
     return CiSnapshotSource.of({
       subscribe: () => Stream.succeed(unconfigured),
       current: Effect.fn("CiSnapshotSource.current")(() =>
-        Effect.succeed({ ...unconfigured, repoChecks: null, droppedJobRows: null }),
+        Effect.succeed({
+          ...unconfigured,
+          repoChecks: null,
+          controllerValidity: null,
+          droppedJobRows: null,
+          droppedControllerRows: null,
+        }),
       ),
     });
   }
@@ -217,7 +229,9 @@ const make = Effect.gen(function* () {
   let lastGood: {
     readonly snapshot: MonitorsCiSnapshot;
     readonly repoChecks: CiRepoChecks | null;
+    readonly controllerValidity: ReadonlyArray<CiControllerRowValidity> | null;
     readonly droppedJobRows: number | null;
+    readonly droppedControllerRows: number | null;
     readonly atMs: number;
   } | null = null;
   let watchGen = 0;
@@ -343,7 +357,9 @@ const make = Effect.gen(function* () {
       lastGood = {
         snapshot: parsed.snapshot,
         repoChecks: parsed.repoChecks,
+        controllerValidity: parsed.controllerValidity,
         droppedJobRows: parsed.droppedJobRows,
+        droppedControllerRows: parsed.droppedControllerRows,
         atMs: nowMs,
       };
       return yield* publish(myGen, evaluateFreshness(parsed.snapshot, nowMs, nowMs));
@@ -461,27 +477,49 @@ const make = Effect.gen(function* () {
       if (published === null) {
         const result = yield* runRead(watchGen);
         if (result.kind !== "ok") {
-          return { ...emptyState(result.kind), repoChecks: null, droppedJobRows: null };
+          return {
+            ...emptyState(result.kind),
+            repoChecks: null,
+            controllerValidity: null,
+            droppedJobRows: null,
+            droppedControllerRows: null,
+          };
         }
         const parsed = parseCiSnapshot(result.bytes);
         if (parsed.kind !== "ok") {
-          return { ...emptyState(parsed.kind), repoChecks: null, droppedJobRows: null };
+          return {
+            ...emptyState(parsed.kind),
+            repoChecks: null,
+            controllerValidity: null,
+            droppedJobRows: null,
+            droppedControllerRows: null,
+          };
         }
         const nowMs = yield* Clock.currentTimeMillis;
         return {
           ...evaluateFreshness(parsed.snapshot, nowMs, nowMs),
           repoChecks: parsed.repoChecks,
+          controllerValidity: parsed.controllerValidity,
           droppedJobRows: parsed.droppedJobRows,
+          droppedControllerRows: parsed.droppedControllerRows,
         };
       }
       const nowMs = yield* Clock.currentTimeMillis;
       if (lastGood === null || (published.state !== "ok" && published.state !== "stale")) {
-        return { ...published, repoChecks: null, droppedJobRows: null };
+        return {
+          ...published,
+          repoChecks: null,
+          controllerValidity: null,
+          droppedJobRows: null,
+          droppedControllerRows: null,
+        };
       }
       return {
         ...evaluateFreshness(lastGood.snapshot, nowMs, lastGood.atMs),
         repoChecks: lastGood.repoChecks,
+        controllerValidity: lastGood.controllerValidity,
         droppedJobRows: lastGood.droppedJobRows,
+        droppedControllerRows: lastGood.droppedControllerRows,
       };
     },
   );

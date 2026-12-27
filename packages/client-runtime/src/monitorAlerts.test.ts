@@ -3,7 +3,6 @@ import { DEFAULT_SERVER_SETTINGS, type MonitorAlertSettings } from "@t3tools/con
 import { describe, expect, it } from "vite-plus/test";
 import {
   MONITOR_ALERT_RULE_SPECS,
-  filterHostPressureKindsForMonitorAlerts,
   isMonitorAlertSnoozed,
   isValidMonitorAlertLimit,
   monitorAlertManagedPath,
@@ -131,7 +130,7 @@ describe("partitionMonitorAlerts", () => {
     expect(cantTellOnly.cantTell).toHaveLength(1);
   });
 
-  it("moves unsnoozed active cantTell alerts into cantTell once with last known details while keeping snoozed under snoozed and host pressure shown", () => {
+  it("moves unsnoozed active cantTell alerts into cantTell once with last known details while keeping snoozed under snoozed", () => {
     const state: MonitorAlertsState = {
       active: [
         alert({
@@ -188,9 +187,6 @@ describe("partitionMonitorAlerts", () => {
         announcedAtMs: NOW - 90_000,
       },
     ]);
-    expect(
-      filterHostPressureKindsForMonitorAlerts(["memory", "disk", "io", "cpu"], state, "local"),
-    ).toEqual(["memory", "disk", "io", "cpu"]);
 
     // Near-miss: once the snooze expires while cantTell is still true, it moves to cantTell, not active.
     const expiredSnooze = partitionMonitorAlerts(state, NOW + 3_600_000);
@@ -217,6 +213,163 @@ describe("partitionMonitorAlerts", () => {
     expect(mixed.cantTell.map((item) => item.id)).toEqual(["memoryPressure:local:"]);
   });
 
+  it("orders controllerFailure ahead of newer warnings and unreachable with error tone, while snoozed and cantTell controller items never turn the badge red", () => {
+    const state: MonitorAlertsState = {
+      active: [
+        alert({
+          id: "machineUnreachable:local:",
+          rule: "machineUnreachable",
+          announcedAtMs: NOW - 10_000,
+          value: 8,
+        }),
+        alert({
+          id: "diskSpace:local:/",
+          rule: "diskSpace",
+          target: "/",
+          announcedAtMs: NOW - 20_000,
+          value: 7,
+        }),
+        alert({
+          id: "controllerFailure::runner-a",
+          rule: "controllerFailure",
+          machineId: null,
+          target: "runner-a",
+          value: null,
+          announcedAtMs: NOW - 120_000,
+        }),
+        alert({
+          id: "controllerFailure::runner-c",
+          rule: "controllerFailure",
+          machineId: null,
+          target: "runner-c",
+          value: 2,
+          announcedAtMs: NOW - 60_000,
+        }),
+      ],
+      cantTell: [
+        { id: "diskSpace:local:/", rule: "diskSpace", machineId: "local", target: "/" },
+        {
+          id: "controllerFailure::runner-b",
+          rule: "controllerFailure",
+          machineId: null,
+          target: "runner-b",
+        },
+        {
+          id: "machineUnreachable:local:",
+          rule: "machineUnreachable",
+          machineId: "local",
+          target: null,
+        },
+        { id: "jobWaiting::", rule: "jobWaiting", machineId: null, target: null },
+      ],
+    };
+
+    const result = partitionMonitorAlerts(state, NOW);
+    expect(result.count).toBe(4);
+    expect(result.active.map((item) => [item.id, item.target, item.value])).toEqual([
+      ["controllerFailure::runner-c", "runner-c", 2],
+      ["controllerFailure::runner-a", "runner-a", null],
+      ["diskSpace:local:/", "/", 7],
+      ["machineUnreachable:local:", null, 8],
+    ]);
+    expect(result.badgeTone).toBe("error");
+    expect(result.cantTell.map((item) => item.id)).toEqual([
+      "jobWaiting::",
+      "controllerFailure::runner-b",
+    ]);
+
+    const snoozedOrCantTellController = partitionMonitorAlerts(
+      {
+        active: [
+          alert({
+            id: "diskSpace:local:/",
+            rule: "diskSpace",
+            target: "/",
+            announcedAtMs: NOW - 20_000,
+            value: 7,
+          }),
+          alert({
+            id: "controllerFailure::snoozed",
+            rule: "controllerFailure",
+            machineId: null,
+            target: "runner-s",
+            value: null,
+            announcedAtMs: NOW - 120_000,
+            snoozedUntilMs: NOW + 60_000,
+          }),
+          alert({
+            id: "controllerFailure::cant-tell",
+            rule: "controllerFailure",
+            machineId: null,
+            target: "runner-u",
+            value: null,
+            announcedAtMs: NOW - 90_000,
+            cantTell: true,
+          }),
+        ],
+        cantTell: [
+          {
+            id: "controllerFailure::runner-b",
+            rule: "controllerFailure",
+            machineId: null,
+            target: "runner-b",
+          },
+          { id: "diskSpace:other:/", rule: "diskSpace", machineId: "other", target: "/" },
+          {
+            id: "machineUnreachable:other:",
+            rule: "machineUnreachable",
+            machineId: "other",
+            target: null,
+          },
+          { id: "jobWaiting::", rule: "jobWaiting", machineId: null, target: null },
+        ],
+      },
+      NOW,
+    );
+    expect(snoozedOrCantTellController.count).toBe(1);
+    expect(snoozedOrCantTellController.badgeTone).toBe("warn");
+    expect(snoozedOrCantTellController.active.map((item) => item.id)).toEqual([
+      "diskSpace:local:/",
+    ]);
+    expect(snoozedOrCantTellController.snoozed.map((item) => item.id)).toEqual([
+      "controllerFailure::snoozed",
+    ]);
+    expect(snoozedOrCantTellController.cantTell.map((item) => item.id)).toEqual([
+      "jobWaiting::",
+      "machineUnreachable:other:",
+      "controllerFailure::cant-tell",
+      "controllerFailure::runner-b",
+      "diskSpace:other:/",
+    ]);
+
+    const quietControllerOnly = partitionMonitorAlerts(
+      {
+        active: [
+          alert({
+            id: "controllerFailure::snoozed",
+            rule: "controllerFailure",
+            machineId: null,
+            target: "runner-s",
+            value: null,
+            snoozedUntilMs: NOW + 60_000,
+          }),
+          alert({
+            id: "controllerFailure::cant-tell",
+            rule: "controllerFailure",
+            machineId: null,
+            target: "runner-u",
+            value: null,
+            cantTell: true,
+          }),
+        ],
+        cantTell: [],
+      },
+      NOW,
+    );
+    expect(quietControllerOnly.count).toBe(0);
+    expect(quietControllerOnly.badgeTone).toBeNull();
+  });
+
   it("checks snooze expiry strictly against nowMs", () => {
     expect(isMonitorAlertSnoozed({ snoozedUntilMs: null }, NOW)).toBe(false);
     expect(isMonitorAlertSnoozed({ snoozedUntilMs: NOW }, NOW)).toBe(false);
@@ -224,77 +377,13 @@ describe("partitionMonitorAlerts", () => {
   });
 });
 
-describe("filterHostPressureKindsForMonitorAlerts", () => {
-  const allKinds = ["memory", "disk", "io", "cpu"] as const;
-
-  it("keeps every kind when monitor alerts are unavailable, empty, or only cantTell", () => {
-    expect(filterHostPressureKindsForMonitorAlerts(allKinds, null)).toEqual(allKinds);
-    expect(filterHostPressureKindsForMonitorAlerts(allKinds, { active: [], cantTell: [] })).toEqual(
-      allKinds,
-    );
-    expect(
-      filterHostPressureKindsForMonitorAlerts(allKinds, {
-        active: [],
-        cantTell: [
-          { id: "memoryPressure:local:", rule: "memoryPressure", machineId: "local", target: null },
-        ],
-      }),
-    ).toEqual(allKinds);
-  });
-
-  it("suppresses fresh active or snoozed memory/cpu on the same host, never disk, io, other hosts, or cantTell alerts", () => {
-    const state: MonitorAlertsState = {
-      active: [
-        alert({ id: "memoryPressure:local:", rule: "memoryPressure", snoozedUntilMs: null }),
-        // Disk mounts cannot be matched to HostPressure.disk, so disk stays shown.
-        alert({
-          id: "diskSpace:local:/",
-          rule: "diskSpace",
-          target: "/",
-          snoozedUntilMs: NOW + 60_000,
-        }),
-        // An alert whose latest check is cantTell cannot suppress a live sidebar warning.
-        alert({
-          id: "cpuPressure:local:",
-          rule: "cpuPressure",
-          cantTell: true,
-          snoozedUntilMs: null,
-        }),
-        // Alert on another host must not suppress local host pressure.
-        alert({ id: "cpuPressure:other:", rule: "cpuPressure", machineId: "other" }),
-      ],
-      cantTell: [],
-    };
-    expect(filterHostPressureKindsForMonitorAlerts(allKinds, state, "local")).toEqual([
-      "disk",
-      "io",
-      "cpu",
-    ]);
-
-    // A fresh snoozed cpuPressure alert on the same host does suppress cpu.
-    const snoozedCpu: MonitorAlertsState = {
-      active: [
-        alert({
-          id: "cpuPressure:local:",
-          rule: "cpuPressure",
-          cantTell: false,
-          snoozedUntilMs: NOW + 60_000,
-        }),
-      ],
-      cantTell: [],
-    };
-    expect(filterHostPressureKindsForMonitorAlerts(allKinds, snoozedCpu, "local")).toEqual([
-      "memory",
-      "disk",
-      "io",
-    ]);
-  });
-});
-
 describe("tab routing and tone", () => {
   it("routes alerts to their matching tab and computes tone", () => {
     const machines = new Set(["local"]);
     expect(monitorAlertTargetTab({ rule: "jobWaiting", machineId: null }, machines)).toBe("ci");
+    expect(monitorAlertTargetTab({ rule: "controllerFailure", machineId: null }, machines)).toBe(
+      "ci",
+    );
     expect(monitorAlertTargetTab({ rule: "temperature", machineId: "local" }, machines)).toBe(
       "host:local",
     );
@@ -302,6 +391,7 @@ describe("tab routing and tone", () => {
       "overview",
     );
     expect(monitorAlertTone("machineUnreachable")).toBe("off");
+    expect(monitorAlertTone("controllerFailure")).toBe("error");
     expect(monitorAlertTone("temperature")).toBe("warn");
     expect(monitorAlertManagedPath("diskSpace")).toBe("monitorAlerts.diskSpace");
   });
@@ -312,16 +402,21 @@ describe("tab routing and tone", () => {
     ).toEqual([
       "jobWaiting",
       "machineUnreachable",
+      "controllerFailure",
       "diskSpace",
       "temperature",
       "memoryPressure",
       "cpuPressure",
     ]);
-    const partial = supportedMonitorAlertRuleSpecs({
-      jobWaiting: DEFAULT_SERVER_SETTINGS.monitorAlerts.jobWaiting,
-      diskSpace: DEFAULT_SERVER_SETTINGS.monitorAlerts.diskSpace,
-    });
-    expect(partial.map((spec) => spec.rule)).toEqual(["jobWaiting", "diskSpace"]);
+    const { controllerFailure: _omitted, ...olderServer } = DEFAULT_SERVER_SETTINGS.monitorAlerts;
+    expect(supportedMonitorAlertRuleSpecs(olderServer).map((spec) => spec.rule)).toEqual([
+      "jobWaiting",
+      "machineUnreachable",
+      "diskSpace",
+      "temperature",
+      "memoryPressure",
+      "cpuPressure",
+    ]);
     expect(supportedMonitorAlertRuleSpecs(null)).toEqual([]);
   });
 
@@ -332,6 +427,11 @@ describe("tab routing and tone", () => {
     expect(isValidMonitorAlertLimit(1.5, byRule.get("jobWaiting")!.limits[0]!)).toBe(false);
     expect(isValidMonitorAlertLimit(1, byRule.get("machineUnreachable")!.limits[0]!)).toBe(false);
     expect(isValidMonitorAlertLimit(2, byRule.get("machineUnreachable")!.limits[0]!)).toBe(true);
+    expect(isValidMonitorAlertLimit(0, byRule.get("controllerFailure")!.limits[0]!)).toBe(true);
+    expect(isValidMonitorAlertLimit(1440, byRule.get("controllerFailure")!.limits[0]!)).toBe(true);
+    expect(isValidMonitorAlertLimit(-1, byRule.get("controllerFailure")!.limits[0]!)).toBe(false);
+    expect(isValidMonitorAlertLimit(1441, byRule.get("controllerFailure")!.limits[0]!)).toBe(false);
+    expect(isValidMonitorAlertLimit(1.5, byRule.get("controllerFailure")!.limits[0]!)).toBe(false);
     expect(isValidMonitorAlertLimit(0, byRule.get("temperature")!.limits[1]!)).toBe(true);
     expect(isValidMonitorAlertLimit(11, byRule.get("temperature")!.limits[1]!)).toBe(false);
     expect(isValidMonitorAlertLimit(29, byRule.get("temperature")!.limits[0]!)).toBe(false);
@@ -349,5 +449,16 @@ describe("tab routing and tone", () => {
       cpuPressure: { ...defaults.cpuPressure, enabled: true },
     };
     expect(monitorAlertSettingsDifferFromDefault(modified, defaults)).toBe(true);
+    const controllerModified: MonitorAlertSettings = {
+      ...defaults,
+      controllerFailure: { ...defaults.controllerFailure, minutes: 5 },
+    };
+    expect(monitorAlertSettingsDifferFromDefault(controllerModified, defaults)).toBe(true);
+    const withoutController = supportedMonitorAlertRuleSpecs(controllerModified).filter(
+      (spec) => spec.rule !== "controllerFailure",
+    );
+    expect(
+      monitorAlertSettingsDifferFromDefault(controllerModified, defaults, withoutController),
+    ).toBe(false);
   });
 });

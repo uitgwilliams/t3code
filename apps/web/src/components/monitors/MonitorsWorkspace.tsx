@@ -291,6 +291,7 @@ export function MonitorsWorkspace({
   const alerts = useMonitorAlertsForEnvironment(environmentId, connected);
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [returnTab, setReturnTab] = useState("overview");
+  if (alertsOpen && !alerts.supported) setAlertsOpen(false);
   const feed = useAtomValue(
     environmentId === null
       ? EMPTY_FEED_ATOM
@@ -324,6 +325,7 @@ export function MonitorsWorkspace({
         </h1>
         {environmentId ? (
           <MonitorAlertsPopover
+            key={environmentId}
             environmentId={environmentId}
             alerts={alerts}
             machines={machines}

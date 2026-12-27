@@ -199,6 +199,24 @@ it.effect.each([
     trialKeyEnv: " ",
   },
   {
+    name: "the requested level is unlisted",
+    serverUrl: "",
+    reason: "Router config does not admit this OpenCode trial level",
+    data: admittedTrialConfig,
+    loggedReason: "level-not-admitted",
+    trialKeyEnv: "trial-credential-fixture",
+    level: "unlisted-fixture",
+  },
+  {
+    name: "the requested level is missing",
+    serverUrl: "",
+    reason: "Router config does not admit this OpenCode trial level",
+    data: admittedTrialConfig,
+    loggedReason: "level-not-admitted",
+    trialKeyEnv: "trial-credential-fixture",
+    level: null,
+  },
+  {
     name: "only the ordinary OpenCode Go credential is available",
     serverUrl: "",
     reason: "require a dedicated OpenCode Go API credential",
@@ -217,7 +235,7 @@ it.effect.each([
   },
 ])(
   "refuses an OpenCode trial before opening a server when $name",
-  ({ serverUrl, reason, data, loggedReason, trialKeyEnv, setupStage }) =>
+  ({ serverUrl, reason, data, loggedReason, trialKeyEnv, setupStage, level = "low" }) =>
     Effect.gen(function* () {
       const { home } = yield* withIsolatedTrialHostEnv();
       const host = yield* ProviderHost.ProviderHost;
@@ -245,6 +263,7 @@ it.effect.each([
       );
       const refusalLogs: Array<unknown> = [];
       const setupWarnings: Array<unknown> = [];
+      const startsBefore = serverStarts.length;
       const logger = Logger.make(({ message, logLevel }) => {
         if (
           logLevel === "Warn" &&
@@ -264,7 +283,10 @@ it.effect.each([
           modelSelection: {
             instanceId: instance.instanceId,
             model: "opencode-go/deepseek-v4.1-flash",
-            options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+            options: [
+              { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" },
+              ...(level === null ? [] : [{ id: "variant", value: level }]),
+            ],
           },
           runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
         })
@@ -292,8 +314,10 @@ it.effect.each([
         );
       } else {
         assert.include(error.cause.detail, reason);
+        assert.deepStrictEqual(setupWarnings, []);
       }
       assert.deepStrictEqual(refusalLogs, loggedReason === null ? [] : [{ reason: loggedReason }]);
+      assert.lengthOf(serverStarts, startsBefore);
     }).pipe(Effect.provide(layer)),
 );
 
@@ -425,7 +449,10 @@ it.effect(
           modelSelection: {
             instanceId: instance.instanceId,
             model: "opencode-go/deepseek-v4.1-flash",
-            options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+            options: [
+              { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" },
+              { id: "variant", value: "low" },
+            ],
           },
           runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
         })
@@ -506,8 +533,8 @@ const setupDriverTrialWorktree = Effect.fn("driverTest.setupDriverTrialWorktree"
   return { base, cwd, pinnedPath, pinnedSha256 };
 });
 
-it.live.skipIf(!bwrapAvailableForDriverTests)(
-  "refuses a trial when pinned binary verification fails and refuses mid-session binary policy changes",
+it.effect.skipIf(!bwrapAvailableForDriverTests)(
+  "refuses a trial when pinned binary verification fails or admission changes mid-session",
   () =>
     Effect.gen(function* () {
       const { home } = yield* withIsolatedTrialHostEnv();
@@ -567,7 +594,10 @@ it.live.skipIf(!bwrapAvailableForDriverTests)(
       const selection = {
         instanceId: instance.instanceId,
         model: "opencode-go/deepseek-v4.1-flash",
-        options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+        options: [
+          { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" },
+          { id: "variant", value: "low" },
+        ],
       } as const;
       const runtimePolicy = {
         runtimeMode: "full-access" as const,
@@ -661,6 +691,38 @@ it.live.skipIf(!bwrapAvailableForDriverTests)(
             },
           });
           const turnInput = makeTurnInput("pinned", instance.instanceId);
+
+          currentConfig = {
+            ...admittedTrialConfig,
+            binary: validBinary,
+            arms: {
+              flash: {
+                ...admittedTrialConfig.arms.flash,
+                categories: {
+                  mechanical: {
+                    ...admittedTrialConfig.arms.flash.categories.mechanical,
+                    variant: "high",
+                  },
+                },
+              },
+            },
+          };
+          const levelError = yield* session
+            .startTurn(turnInput)
+            .pipe(
+              Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+              Effect.flip,
+            );
+          assert(
+            levelError._tag === "ProviderAdapterTurnStartError",
+            "Expected admission to reject the changed level",
+          );
+          assert(OpenCodeRuntime.isOpenCodeRuntimeError(levelError.cause));
+          assert.include(
+            levelError.cause.detail,
+            "Router config does not admit this OpenCode trial level",
+          );
+          assert.deepStrictEqual(admissionRefusals, [{ reason: "level-not-admitted" }]);
 
           for (const mutated of [
             { ...admittedTrialConfig, binary: { ...validBinary, sha256: "0".repeat(64) } },
@@ -857,7 +919,10 @@ it.live.skipIf(!bwrapAvailableForDriverTests)(
       const selection = {
         instanceId: instance.instanceId,
         model: "opencode-go/deepseek-v4.1-flash",
-        options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+        options: [
+          { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" },
+          { id: "variant", value: "low" },
+        ],
       } as const;
       const runtimePolicy = {
         runtimeMode: "full-access" as const,

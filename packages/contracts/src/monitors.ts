@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import { ForwardCompatibleUnionArray } from "./baseSchemas.ts";
 import { MonitorsCiState } from "./monitorsCi.ts";
 
 const number = Schema.Finite;
@@ -190,6 +191,7 @@ export type MonitorsFeedEvent = typeof MonitorsFeedEvent.Type;
 export const MonitorAlertRule = Schema.Literals([
   "jobWaiting",
   "machineUnreachable",
+  "controllerFailure",
   "diskSpace",
   "temperature",
   "memoryPressure",
@@ -203,24 +205,23 @@ const monitorAlertProblem = {
   rule: MonitorAlertRule,
   /** Null for CI problems, which belong to no monitored machine. */
   machineId: unknownString,
-  /** The disk's mount point, when the rule is per disk. */
+  /** The disk's mount point or the CI controller's name. */
   target: unknownString,
 };
+const activeMonitorAlert = Schema.Struct({
+  ...monitorAlertProblem,
+  /** In the rule's own unit: minutes, percent or degrees Celsius. */
+  value: unknownNumber,
+  /** Notify once per id and time; a problem that comes and goes keeps its time. */
+  announcedAtMs: number,
+  /** The latest reading is missing, so this is the last known state. */
+  cantTell: Schema.Boolean,
+  snoozedUntilMs: unknownNumber,
+});
 export const MonitorAlertsState = Schema.Struct({
-  active: Schema.Array(
-    Schema.Struct({
-      ...monitorAlertProblem,
-      /** In the rule's own unit: minutes, percent or degrees Celsius. */
-      value: unknownNumber,
-      /** Notify once per id and time; a problem that comes and goes keeps its time. */
-      announcedAtMs: number,
-      /** The latest reading is missing, so this is the last known state. */
-      cantTell: Schema.Boolean,
-      snoozedUntilMs: unknownNumber,
-    }),
-  ),
+  active: ForwardCompatibleUnionArray([activeMonitorAlert], "rule"),
   /** Problems an enabled rule cannot check now. */
-  cantTell: Schema.Array(Schema.Struct(monitorAlertProblem)),
+  cantTell: ForwardCompatibleUnionArray([Schema.Struct(monitorAlertProblem)], "rule"),
 });
 export type MonitorAlertsState = typeof MonitorAlertsState.Type;
 

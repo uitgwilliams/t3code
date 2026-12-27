@@ -16,13 +16,20 @@ export function promptSuggestionSource(
   steer: ProviderAdapterTurnInput["message"] | undefined,
 ) {
   if (steer === undefined) return turn;
-  const { appThread, threadId, runId } = turn;
-  return { appThread, threadId, runId, message: steer };
+  const { appThread, isProjectLead, threadId, runId } = turn;
+  return {
+    appThread,
+    ...(isProjectLead === undefined ? {} : { isProjectLead }),
+    threadId,
+    runId,
+    message: steer,
+  };
 }
 
 // Check the current send. Tasks inherit their author's identity and imports lose the original sender.
 export function canSuggestPrompt(turn: {
   readonly appThread: ProviderAdapterTurnInput["appThread"];
+  readonly isProjectLead?: ProviderAdapterTurnInput["isProjectLead"];
   readonly message: Omit<ProviderAdapterTurnInput["message"], "messageId">;
   readonly resume?: boolean;
   readonly restartContinuationOfRunId?: ProviderAdapterTurnInput["restartContinuationOfRunId"];
@@ -31,6 +38,7 @@ export function canSuggestPrompt(turn: {
   return (
     !turn.resume &&
     turn.restartContinuationOfRunId === undefined &&
+    turn.isProjectLead !== true &&
     message.createdBy === "user" &&
     (message.creationSource === "web" || message.creationSource === "mobile") &&
     message.scheduledTaskId === undefined &&
@@ -69,7 +77,7 @@ export function repeatsAttachmentPrompt(
 
 /** The trimmed suggestion to offer after `turn`, or null when it is not worth offering. */
 export function offerablePromptSuggestion(
-  turn: Pick<ProviderAdapterTurnInput, "message" | "inlineContextLength"> & {
+  turn: Pick<ProviderAdapterTurnInput, "message" | "inlineContextLength" | "isProjectLead"> & {
     readonly appThread: Parameters<typeof isDelegatedAppThread>[0];
   },
   suggestion: string,
@@ -80,6 +88,7 @@ export function offerablePromptSuggestion(
   // Models asked to "reply with nothing" sometimes send a lone dash or ellipsis instead.
   if (
     !/[\p{L}\p{N}]/u.test(text) ||
+    turn.isProjectLead === true ||
     isDelegatedAppThread(turn.appThread) ||
     text.startsWith("Delegated task") ||
     /^Update on pull request #\d+(?: \(|[,:])/i.test(text) ||

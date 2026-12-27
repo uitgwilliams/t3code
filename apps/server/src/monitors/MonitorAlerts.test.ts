@@ -24,6 +24,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as ServerConfig from "../config.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CiSnapshotSource from "./CiSnapshotSource.ts";
+import { parseCiSnapshot } from "./ciSnapshotParser.ts";
 import * as MonitorAlerts from "./MonitorAlerts.ts";
 import type { MonitorAlertInputs } from "./monitorAlertRules.ts";
 
@@ -70,6 +71,7 @@ const ALL_OFF = {
   monitorAlerts: {
     jobWaiting: { enabled: false },
     machineUnreachable: { enabled: false },
+    controllerFailure: { enabled: false },
     diskSpace: { enabled: false },
     temperature: { enabled: false },
     memoryPressure: { enabled: false },
@@ -85,7 +87,9 @@ const unconfigured: CiSnapshotSource.CiCurrentState = {
   snapshot: null,
   lastGoodAtMs: null,
   repoChecks: null,
+  controllerValidity: null,
   droppedJobRows: null,
+  droppedControllerRows: null,
 };
 
 const fixture = () => {
@@ -394,6 +398,81 @@ describe("monitor alerts", () => {
       yield* client.until(isAnnounced);
       expect(warnings).toHaveLength(1);
     }).pipe(Effect.provide(Layer.merge(environment, layer)));
+  });
+
+  it.effect("reads the CI snapshot and alerts when only controllerFailure is enabled", () => {
+    const parsed = parseCiSnapshot(
+      new TextEncoder().encode(
+        JSON.stringify({
+          version: 3,
+          updated_at: 1000,
+          pools: {
+            bair: [
+              {
+                host: "runner-a",
+                state: "failed",
+                measured_at: 1000,
+                occupancy_valid_until: 1300,
+                valid_until: 0,
+                last_successful_poll: null,
+              },
+            ],
+          },
+        }),
+      ),
+    );
+    if (parsed.kind !== "ok") throw new Error(parsed.kind);
+    let ciReads = 0;
+    const ciLayer = Layer.succeed(CiSnapshotSource.CiSnapshotSource, {
+      subscribe: () => Stream.empty,
+      current: () =>
+        Effect.sync(() => {
+          ciReads += 1;
+          return {
+            state: "ok" as const,
+            staleCause: null,
+            receivedVersion: null,
+            expectedVersion: null,
+            snapshot: parsed.snapshot,
+            lastGoodAtMs: 1_000_000,
+            repoChecks: parsed.repoChecks,
+            controllerValidity: parsed.controllerValidity,
+            droppedJobRows: parsed.droppedJobRows,
+            droppedControllerRows: parsed.droppedControllerRows,
+          };
+        }),
+    });
+    const onlyController = ServerSettings.layerTest({
+      monitorAlerts: {
+        jobWaiting: { enabled: false },
+        machineUnreachable: { enabled: false },
+        controllerFailure: { enabled: true },
+        diskSpace: { enabled: false },
+        temperature: { enabled: false },
+        memoryPressure: { enabled: false },
+        cpuPressure: { enabled: false },
+      },
+    });
+    const start = MonitorAlerts.make(() => ({
+      id: "local",
+      latest: null,
+      failed: false,
+      recent: [],
+    }));
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(1_000_000);
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const alerts = yield* start;
+      const client = yield* open(alerts);
+      const announced = yield* client.until(isAnnounced);
+      expect(announced.active).toMatchObject([{ rule: "controllerFailure", target: "runner-a" }]);
+      expect(ciReads).toBe(1);
+
+      yield* settings.updateSettings(ALL_OFF);
+      yield* client.until(({ active, cantTell }) => active.length + cantTell.length === 0);
+      yield* TestClock.adjust("5 minutes");
+      expect(ciReads).toBe(1);
+    }).pipe(Effect.provide(Layer.merge(ciLayer, onlyController)));
   });
 
   it.effect("uses a settings change while the first read keeps failing", () => {
