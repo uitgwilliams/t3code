@@ -2255,7 +2255,6 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           lastGood = recovered;
         }
 
-        // A manual retry can establish Go usage after a failed startup probe.
         let startupResponse = { status: 503, percent: 0 };
         const startupOutage = yield* makeHeadlessGoUsageFixture({
           instanceName: "opencode-headless-startup-outage",
@@ -2267,14 +2266,14 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         assert.deepStrictEqual(failedInitial.usageLimits?.windows, []);
 
         startupResponse = { status: 200, percent: 12 };
-        yield* startupOutage.instance.snapshot.refreshUsage!();
+        yield* TestClock.adjust("10 minutes");
         const recoveredInitial = yield* startupOutage.instance.snapshot.getSnapshot;
         assert.strictEqual(recoveredInitial.usageLimits?.unavailable, undefined);
         assert.strictEqual(recoveredInitial.usageLimits?.windows[0]?.usedPercent, 12);
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
-  it.effect("reports a 403 after startup HTTP 503 as unsupported and stops Go usage reads", () =>
+  it.effect("settles a headless startup 503 followed by 403 as unsupported and stops reads", () =>
     Effect.gen(function* () {
       let status = 503;
       const { instance, counts } = yield* makeHeadlessGoUsageFixture({
@@ -2286,7 +2285,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         "probeFailed",
       );
       status = 403;
-      yield* instance.snapshot.refreshUsage!();
+      yield* TestClock.adjust("10 minutes");
       assert.strictEqual(
         (yield* instance.snapshot.getSnapshot).usageLimits?.unavailable?.reason,
         "unsupported",

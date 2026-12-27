@@ -768,7 +768,7 @@ export const OpenCodeDriver: ProviderDriver<
       }),
     );
 
-    let goKeyUsageActive = false;
+    let goKeyUsageState: "inactive" | "pending" | "active" = "inactive";
     // Reads OpenCode's auth.json and credential table for the Go key.
     const legacyUsageLimits = withUsageAccess(
       usageAccess,
@@ -777,16 +777,21 @@ export const OpenCodeDriver: ProviderDriver<
           enabled: effectiveConfig.enabled,
           serverUrl: effectiveConfig.serverUrl,
           environment: processEnv,
-          treatForbiddenAsProbeFailure: goKeyUsageActive,
+          treatForbiddenAsProbeFailure: goKeyUsageState === "active",
         }),
       ),
     ).pipe(
       Effect.tap((limits) =>
         Effect.sync(() => {
           if (limits.needsUsageAccess || limits.unavailable?.reason === "unsupported") {
-            goKeyUsageActive = false;
+            goKeyUsageState = "inactive";
           } else if (limits.unavailable === undefined) {
-            goKeyUsageActive = true;
+            goKeyUsageState = "active";
+          } else if (
+            goKeyUsageState === "inactive" &&
+            limits.unavailable.reason === "probeFailed"
+          ) {
+            goKeyUsageState = "pending";
           }
         }),
       ),
@@ -809,7 +814,7 @@ export const OpenCodeDriver: ProviderDriver<
         // Only an authoritative workspace reading supersedes the local Go feed; a transient
         // workspace probe failure must leave headless Go refreshes active.
         if (limits.unavailable === undefined) {
-          goKeyUsageActive = false;
+          goKeyUsageState = "inactive";
         }
         return limits;
       }
@@ -1054,7 +1059,7 @@ export const OpenCodeDriver: ProviderDriver<
             headlessUsageRefresh: {
               interval: GO_USAGE_REFRESH_INTERVAL,
               shouldRefresh: (snapshot) =>
-                goKeyUsageActive &&
+                goKeyUsageState !== "inactive" &&
                 snapshot.enabled &&
                 snapshot.installed &&
                 snapshot.status === "ready" &&
