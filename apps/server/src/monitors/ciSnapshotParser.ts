@@ -177,7 +177,7 @@ const epochMs = (v: unknown) => {
   const s = num(v);
   if (s === null) return null;
   const ms = Math.round(s * 1000);
-  return Number.isSafeInteger(ms) ? ms : null;
+  return ms <= 8.64e15 ? ms : null;
 };
 const ident = (v: unknown, max: number) => parseText(v, max, "ident");
 const unitName = (v: unknown, max: number) => parseText(v, max, "unit");

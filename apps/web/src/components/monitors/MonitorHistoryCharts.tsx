@@ -1,7 +1,6 @@
 import type { MonitorHistory } from "@t3tools/contracts/monitors";
 import { useGT } from "gt-react";
 import { useState } from "react";
-import { useNowSecond } from "../../hooks/useNowSecond";
 import { formatBytes, formatFixed } from "../../lib/formatBytes";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 import {
@@ -10,6 +9,7 @@ import {
   historyWindow,
   type HistoryRange,
 } from "./machineDetail.logic";
+import { useMonitorNowSecond } from "./monitors.logic";
 
 const percent = (value: number) => `${formatFixed(value * 100, 0)}%`;
 const degrees = (value: number) => `${formatFixed(value, 0)} °C`;
@@ -26,7 +26,7 @@ export function MonitorHistoryCharts({
 }) {
   const gt = useGT();
   const [range, setRange] = useState<HistoryRange>("recent");
-  const now = Math.max(useNowSecond(), latestAt);
+  const now = Math.max(useMonitorNowSecond(), latestAt);
   const { start, points } = historyWindow(history, range, now);
   const series = [
     { label: gt`CPU`, read: (p: Point) => p.cpuUtilization, format: percent, ceiling: 1 },

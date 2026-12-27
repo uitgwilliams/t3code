@@ -7,6 +7,13 @@ import type {
 } from "@t3tools/contracts/monitorsCi";
 import { msg } from "gt-react";
 
+export function ciTimestampIso(ms: number | null) {
+  const date = new Date(ms ?? NaN);
+  return Math.abs(date.getTime() - date.getTimezoneOffset() * 60_000) <= 8.64e15
+    ? date.toISOString()
+    : null;
+}
+
 const VALID_REPO = /^([A-Za-z0-9][A-Za-z0-9._-]{0,63})\/([A-Za-z0-9._-]{1,100})$/;
 const VALID_DIGITS = /^[1-9]\d{0,24}$/;
 const RUNNING = new Set(["in_progress", "running"]);

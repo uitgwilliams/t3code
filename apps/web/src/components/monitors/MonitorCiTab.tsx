@@ -13,7 +13,6 @@ import {
   ExternalLinkIcon,
 } from "lucide-react";
 import { useOpenLink } from "../../browser/useOpenLink";
-import { useNowSecond } from "../../hooks/useNowSecond";
 import { useClientSettings } from "../../hooks/useSettings";
 import { formatElapsedSeconds } from "../../lib/formatElapsed";
 import { cn } from "../../lib/utils";
@@ -30,6 +29,7 @@ import {
   ciJobUrl,
   ciOldestWaitSec,
   ciPrUrl,
+  ciTimestampIso,
   classifyCiJobs,
   resolveCiFeedView,
   type CiConclusionKind,
@@ -37,6 +37,7 @@ import {
 import { MonitorCiChart } from "./MonitorCiChart";
 import { CiControllers, CiOverflow, CiVmMemory } from "./MonitorCiDetails";
 import { CiFreeSlots, MonitorCiRunners } from "./MonitorCiRunners";
+import { useMonitorNowSecond } from "./monitors.logic";
 
 const CARD = "min-w-0 rounded-xl border bg-card p-3";
 const DIM = "text-muted-foreground";
@@ -99,7 +100,7 @@ export function MonitorCiTab({
 }) {
   const gt = useGT();
   const m = useMessages();
-  const nowMs = useNowSecond();
+  const nowMs = useMonitorNowSecond();
   const fmt = useClientSettings((s) => s.timestampFormat);
   const openLink = useOpenLink(null);
   const view = resolveCiFeedView(ci, connected, failed, nowMs);
@@ -262,16 +263,8 @@ export function MonitorCiTab({
   const renderRecent = (job: MonitorsCiRecentJob, i: number) => {
     const res = ciJobConclusion(job.conclusion);
     const [Icon, iconColor, msgLabel] = CONCLUSION[res.kind];
-    const finished =
-      job.finishedAtMs === null
-        ? null
-        : formatDayAwareTimestamp(
-            new Date(job.finishedAtMs).toISOString(),
-            fmt,
-            nowMs,
-            undefined,
-            m,
-          );
+    const finishedIso = ciTimestampIso(job.finishedAtMs);
+    const finished = finishedIso && formatDayAwareTimestamp(finishedIso, fmt, nowMs, undefined, m);
     return (
       <li key={keyOf("x", job, i)} className={cn(ROW, REC_COLS)}>
         <div className="inline-flex min-w-0 items-center gap-1.5">

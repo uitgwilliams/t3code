@@ -5,7 +5,7 @@ import { useClientSettings } from "../../hooks/useSettings";
 import { cn } from "../../lib/utils";
 import { formatShortTimestamp } from "../../timestampFormat";
 import { Button } from "../ui/button";
-import type { CiHistoryChart } from "./ciTab.logic";
+import { ciTimestampIso, type CiHistoryChart } from "./ciTab.logic";
 
 const AXIS = "absolute end-0 text-3xs text-muted-foreground tabular-nums";
 const SLOT = "flex h-full min-w-0 flex-1 px-px";
@@ -34,8 +34,13 @@ export function MonitorCiChart({
   const waiting = gt({ context: "CI job state" })`Waiting`;
   const otherLabel = gt({ context: "grouped CI machines" })`Other`;
   const noReading = gt`No reading`;
-  const atTime = (ms: number) => formatShortTimestamp(new Date(ms).toISOString(), fmt);
-  const rightIsNow = chart !== null && live && nowMs - chart.lastPointAtMs <= 120_000;
+  const atTime = (ms: number) =>
+    formatShortTimestamp(ciTimestampIso(ms) ?? "", fmt) || gt`Not available`;
+  const rightIsNow =
+    chart !== null &&
+    live &&
+    nowMs - chart.lastPointAtMs <= 120_000 &&
+    ciTimestampIso(chart.lastPointAtMs) !== null;
   const endsEarly =
     chart !== null &&
     !rightIsNow &&
