@@ -129,7 +129,7 @@ import {
   SettingsRow,
   SettingsSection,
 } from "./settingsLayout";
-import { useSearchableSetting } from "./settingsSearch";
+import { showsBackgroundUpdate, useSearchableSetting } from "./settingsSearch";
 import { nativeLanguageName, SYSTEM_LANGUAGE } from "@t3tools/client-runtime/locales";
 import { SUPPORTED_LOCALES } from "../../i18n/locales";
 import { BackgroundActivitySettingsRow } from "./BackgroundActivitySettings";
@@ -888,19 +888,12 @@ function AutoSettleDaysInput({
 
 function BackgroundUpdateSettingsRow() {
   const gt = useGT();
-  const m = useMessages();
   const setting = useSearchableSetting();
   const environmentId = usePrimaryEnvironmentId();
   const config = useAtomValue(serverEnvironment.configValueAtom(environmentId));
   const canWrite = useEnvironmentScope(environmentId, AuthSettingsWriteScope);
   const update = useAtomCommand(serverEnvironment.updateSettings);
-  if (
-    environmentId === null ||
-    config === null ||
-    managedUpdatesDenial(config.managedPolicy, m) !== undefined ||
-    (config.environment.capabilities.serverUpdateStaging !== true && !isElectron)
-  )
-    return null;
+  if (environmentId === null || config === null || !showsBackgroundUpdate(config)) return null;
   return (
     <SettingsSection id="updates" title={gt`Updates`}>
       <SettingsRow

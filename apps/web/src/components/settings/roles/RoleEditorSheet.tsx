@@ -68,14 +68,20 @@ function RoleDraftEditor({
   const m = useMessages();
   const roleOptions = data.options?.scope === scope.id ? data.options.roles[roleId] : undefined;
   const openCode = isOpenCodeRoutingRole(roleId);
-  const draftKey = onSave ? `${scope.id}:${roleId}` : `${scope.id}:${scope.hashPrefix}:${roleId}`;
+  const draftKey = `${scope.id}:${roleId}`;
   const [reason, setReason] = useState("");
   const [saveState, setSaveState] = useState<{
     readonly status: WriteStatus;
     readonly appliedFromRevision: number | null;
   }>({ status: "idle", appliedFromRevision: null });
   const saveStatus = saveState.status;
-  const initialDraft = initialRoleDraft(scope, roleId, roleOptions);
+  const rule = scope.rules[roleId] ?? roleOptions?.strategies[0] ?? roleOptions?.targets[0];
+  const sourceRule = JSON.stringify(rule);
+  const makeInitialDraft = () => ({
+    sourceRule,
+    draft: initialRoleDraft(scope, roleId, roleOptions),
+  });
+  const [initialDraft, setInitialDraft] = useState(makeInitialDraft);
   const [draftState, setDraftState] = useState<{
     readonly key: string;
     readonly draft: RoleDraftState;
@@ -86,7 +92,12 @@ function RoleDraftEditor({
     reviewOpen: false,
   });
 
-  const draft = draftState?.key === draftKey ? draftState.draft : initialDraft;
+  if (initialDraft.sourceRule !== sourceRule) {
+    setInitialDraft(makeInitialDraft());
+    if (!draftState) setValidation({ key: draftKey, state: { status: "idle" }, reviewOpen: false });
+  }
+
+  const draft = draftState?.key === draftKey ? draftState.draft : initialDraft.draft;
   const validationState: DraftValidationView =
     validation.key === draftKey ? validation.state : { status: "idle" };
   const reviewOpen = validation.key === draftKey && validation.reviewOpen;

@@ -354,7 +354,7 @@ export function RolesLiveTab({
   const [seenTargetKey, setSeenTargetKey] = useState<string | null>(targetKey);
   const [scopeActionsOpenFor, setScopeActionsOpenFor] = useState<string | null>(null);
   const [expandedRoleId, setExpandedRoleId] = useState<string | null>(() => targetedRoleId ?? null);
-  const [openCodeExpanded, setOpenCodeExpanded] = useState(false);
+  const [openCodeExpanded, setOpenCodeExpanded] = useState<boolean>();
   const [phoneScreen, setPhoneScreen] = useState<"list" | "detail">(() =>
     targetedRoleId ? "detail" : "list",
   );
@@ -414,7 +414,7 @@ export function RolesLiveTab({
   const visibleJobs = showSnapshotOverrideSplit
     ? jobs.filter((job) => !overrideRoleSet.has(job.id))
     : jobs;
-  const openCodeIsOpen = openCodeExpanded || visibleJobs.some((job) => job.targets.length > 0);
+  const openCodeIsOpen = openCodeExpanded ?? visibleJobs.some((job) => job.targets.length > 0);
 
   const canWriteRole = !isPhone && Boolean(writes?.setRole);
   const canInspectRole = !isPhone && canValidateDraft && data.options !== null;
@@ -738,7 +738,7 @@ export function RolesLiveTab({
                 <button
                   type="button"
                   aria-expanded={openCodeIsOpen}
-                  onClick={() => setOpenCodeExpanded((current) => !current)}
+                  onClick={() => setOpenCodeExpanded(!openCodeIsOpen)}
                   className="flex min-h-11 w-full cursor-pointer items-center justify-between text-left text-sm font-medium text-foreground focus-visible:outline-2 focus-visible:outline-ring md:min-h-0"
                 >
                   <span>{gt`OpenCode job roles`}</span>

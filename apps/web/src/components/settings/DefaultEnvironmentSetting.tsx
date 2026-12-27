@@ -16,7 +16,7 @@ import {
 import { EnvironmentMachineIcon } from "../EnvironmentMachineIcon";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { SettingsRow, SettingsSection } from "./settingsLayout";
-import { useSearchableSetting } from "./settingsSearch";
+import { showsDefaultHost, useSearchableSetting } from "./settingsSearch";
 
 const AUTO_VALUE = "action:auto";
 const environmentValue = (id: EnvironmentId) => `env:${id}`;
@@ -39,7 +39,7 @@ export function DefaultEnvironmentSetting({
       environment.environmentId === configuredEnvironmentId,
   );
 
-  if (visibleEnvironments.length < 2 && configuredEnvironmentId === null) {
+  if (!showsDefaultHost(visibleEnvironments.length, configuredEnvironmentId)) {
     return null;
   }
 

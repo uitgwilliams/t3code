@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { mSource, type Msg } from "gt-react";
+import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import {
   filterAvailableSettingsSearchItems,
   getSettingsSearchTargetScope,
@@ -99,6 +101,73 @@ describe("searchSettings", () => {
       );
       if (enabled) expect(paths[paths.indexOf("/settings/roles") + 1]).toBe("/operations");
     }
+  });
+
+  it.each([
+    ["Default host", "default-host", "showsDefaultHost"],
+    ["Download updates in the background", "background-update-download", "showsBackgroundUpdate"],
+  ])("filters %s with the control's visibility", (query, id, flag) => {
+    for (const visible of [false, true]) {
+      const items = filterAvailableSettingsSearchItems({
+        hasCloudPublicConfig: false,
+        hasEnvironment: true,
+        hasProviderSettingsEnvironment: true,
+        canManageLocalBackend: false,
+        isWslSettingsRowVisible: false,
+        hasThreadAutoSettlement: false,
+        [flag]: visible,
+      });
+      expect(searchSettings(query, items).some((item) => item.id === id)).toBe(visible);
+    }
+  });
+
+  it.each([false, true])("matches the settings rows with Electron=%s", async (desktop) => {
+    const { showsBackgroundUpdate, showsDefaultHost } = await import("./settingsSearch");
+    const stagingConfig = (serverUpdateStaging: boolean) =>
+      ({ environment: { capabilities: { serverUpdateStaging } } }) as ServerConfig;
+    const configuredId = EnvironmentId.make("saved-host");
+    const unavailable = filterAvailableSettingsSearchItems({
+      hasCloudPublicConfig: false,
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      canManageLocalBackend: false,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+      showsDefaultHost: showsDefaultHost(1, null),
+      showsBackgroundUpdate: showsBackgroundUpdate(null, desktop),
+    });
+    const available = filterAvailableSettingsSearchItems({
+      hasCloudPublicConfig: false,
+      hasEnvironment: true,
+      hasProviderSettingsEnvironment: true,
+      canManageLocalBackend: false,
+      isWslSettingsRowVisible: false,
+      hasThreadAutoSettlement: false,
+      showsDefaultHost: showsDefaultHost(1, configuredId),
+      showsBackgroundUpdate: showsBackgroundUpdate(stagingConfig(!desktop), desktop),
+    });
+    for (const [query, id] of [
+      ["Default host", "default-host"],
+      ["Download updates in the background", "background-update-download"],
+    ] as const) {
+      expect(searchSettings(query, unavailable).map((item) => item.id)).not.toContain(id);
+      expect(searchSettings(query, available).map((item) => item.id)).toContain(id);
+    }
+    expect(showsDefaultHost(2, null)).toBe(true);
+    expect(showsBackgroundUpdate(stagingConfig(false), desktop)).toBe(desktop);
+    expect(
+      showsBackgroundUpdate(
+        {
+          ...stagingConfig(true),
+          managedPolicy: {
+            organization: "Test",
+            lockedSettings: [],
+            limits: { updates: { mode: "off" } },
+          },
+        },
+        desktop,
+      ),
+    ).toBe(false);
   });
 
   it("finds settings by the section heading they sit under", () => {
