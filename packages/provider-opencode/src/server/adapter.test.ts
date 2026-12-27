@@ -153,7 +153,7 @@ const openLevelHarness = Effect.fn("openLevelHarness")(function* (
           command: "",
           argv: [],
           checkInputs: () => Effect.void,
-          writeBack: Effect.void,
+          writeBack: () => Effect.void,
         },
         checkAdmission: Effect.void,
         enrolledProjects: [],

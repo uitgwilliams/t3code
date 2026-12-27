@@ -570,7 +570,9 @@ async function exchange(source: string, destination: string): Promise<void> {
 interface DetachedWorktree {
   readonly directory: string;
   readonly isOmitted: (relative: string) => boolean;
-  readonly writeBack: Effect.Effect<void, TrialWorkspaceError>;
+  readonly writeBack: <E>(
+    checkAdmission: Effect.Effect<void, E>,
+  ) => Effect.Effect<void, TrialWorkspaceError | E>;
 }
 
 const openScratchEntry = (path: string | Buffer) =>
@@ -701,11 +703,13 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
       let visible: Tree = new Map(Array.from(source).filter(([path]) => !isOmitted(path)));
       await setModes(directory, visible);
 
-      const writeBack = Effect.fn("OpenCodeTrialWorktree.writeBack")(function* () {
+      const writeBack = Effect.fn("OpenCodeTrialWorktree.writeBack")(function* <E>(
+        checkAdmission: Effect.Effect<void, E>,
+      ) {
         if (hasOmittedDirectory) {
           return yield* new TrialWorkspaceError({ detail: NODE_MODULES_RW_ERROR });
         }
-        const apply = ({ path: scratch }: Scratch) =>
+        const stage = ({ path: scratch }: Scratch) =>
           Effect.tryPromise({
             try: async () => {
               const result = NodePath.join(scratch, "result");
@@ -788,19 +792,35 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
                 throw new Error("The task worktree changed while trial output was being staged.");
               }
               await rejectGitCommandDrivers(input.cwd);
-              await exchange(staged, input.cwd);
-              baseline = next;
-              visible = output;
+              return { staged, next, output };
             },
             catch: workspaceError,
           });
         yield* Effect.acquireUseRelease(
           createScratch(NodePath.join(root, "writeback-")),
-          apply,
+          (scratch) =>
+            Effect.gen(function* () {
+              const ready = yield* stage(scratch);
+              if (ready === undefined) return;
+              yield* checkAdmission;
+              // Revocation after the exchange starts cannot undo it.
+              yield* Effect.tryPromise({
+                try: async () => {
+                  await exchange(ready.staged, input.cwd);
+                  baseline = ready.next;
+                  visible = ready.output;
+                },
+                catch: workspaceError,
+              });
+            }),
           removeScratch,
         );
       }, Effect.uninterruptible);
-      return { directory, isOmitted, writeBack: writeBackLock.withPermit(writeBack()) };
+      return {
+        directory,
+        isOmitted,
+        writeBack: (checkAdmission) => writeBackLock.withPermit(writeBack(checkAdmission)),
+      };
     },
     catch: workspaceError,
   }).pipe(Effect.uninterruptible);
