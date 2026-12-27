@@ -783,8 +783,11 @@ export const OpenCodeDriver: ProviderDriver<
     ).pipe(
       Effect.tap((limits) =>
         Effect.sync(() => {
-          goKeyUsageActive =
-            limits.unavailable?.reason !== "unsupported" && limits.needsUsageAccess !== true;
+          if (limits.needsUsageAccess || limits.unavailable?.reason === "unsupported") {
+            goKeyUsageActive = false;
+          } else if (limits.unavailable === undefined) {
+            goKeyUsageActive = true;
+          }
         }),
       ),
       Effect.provideService(FileSystem.FileSystem, fileSystem),
@@ -1012,6 +1015,12 @@ export const OpenCodeDriver: ProviderDriver<
         : Effect.void;
 
     const snapshotSettings = yield* makeProviderSnapshotSettingsSource(effectiveConfig);
+    let hasListedGo = false;
+    const rememberGo = (snapshot: ServerProvider) => {
+      hasListedGo ||= snapshot.models.some(
+        (model) => !model.isCustom && model.slug.startsWith("opencode-go/"),
+      );
+    };
     const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<OpenCodeSettings>>({
       resolveMaintenance,
       getSettings: snapshotSettings.getSettings,
@@ -1064,6 +1073,7 @@ export const OpenCodeDriver: ProviderDriver<
         publishSnapshot,
         signalEnriched,
       }) {
+        rememberGo(snapshot);
         let enriched = snapshot;
         let catalog: Stream.Success<typeof catalogWatch.changes>;
         let refreshed:
@@ -1078,6 +1088,7 @@ export const OpenCodeDriver: ProviderDriver<
               catalog === undefined
                 ? enriched
                 : withOpenCode2Catalog(enriched, effectiveConfig, catalog);
+            rememberGo(watched);
             return publishSnapshot(
               refreshed !== undefined &&
                 refreshed.catalogFetchedAt > (watched.catalogFetchedAt ?? watched.checkedAt)
@@ -1093,14 +1104,7 @@ export const OpenCodeDriver: ProviderDriver<
         // Healthy managed Go instances refresh at most every 20 minutes, subject to the 30-second timeout and background-activity setting.
         const refreshIfDue = Effect.gen(function* () {
           const current = yield* getSnapshot;
-          if (
-            current.status !== "ready" ||
-            current.version === null ||
-            !current.models.some(
-              (model) => !model.isCustom && model.slug.startsWith("opencode-go/"),
-            )
-          )
-            return;
+          if (current.status !== "ready" || current.version === null || !hasListedGo) return;
           const now = yield* DateTime.now;
           const lastFetchedAt = [refreshed?.catalogFetchedAt, current.catalogFetchedAt]
             .filter((timestamp) => timestamp !== undefined)
