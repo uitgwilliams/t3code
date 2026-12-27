@@ -26,6 +26,7 @@ import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
 import { CatalogDetails, EligibleOptionsDetails } from "./RoleDetails";
 import {
+  draftValidationKey,
   draftValidationSignature,
   formatDraftRuleSummary,
   formatLiveRuleSummary,
@@ -33,6 +34,7 @@ import {
   leaveDraftReview,
   resolveOptionsStatus,
   settleDraftValidation,
+  supersedeDraftValidation,
   type DraftValidationEntry,
   type DraftValidationView,
 } from "./rolesRedesign.logic";
@@ -68,8 +70,9 @@ function RoleDraftEditor({
   const m = useMessages();
   const roleOptions = data.options?.scope === scope.id ? data.options.roles[roleId] : undefined;
   const openCode = isOpenCodeRoutingRole(roleId);
+  const currentRevision = data.snapshot.status === "available" ? data.snapshot.revision : null;
   const draftKey = `${scope.id}:${roleId}`;
-  const validationKey = onSave ? draftKey : `${scope.id}:${scope.hashPrefix}:${roleId}`;
+  const validationKey = draftValidationKey(scope, currentRevision, roleId);
   const [reason, setReason] = useState("");
   const [saveState, setSaveState] = useState<{
     readonly status: WriteStatus;
@@ -99,14 +102,17 @@ function RoleDraftEditor({
   if (initialDraft.sourceRule !== sourceRule) {
     setInitialDraft(makeInitialDraft());
   }
-  if (validation.key !== validationKey || (!draftState && initialDraft.sourceRule !== sourceRule)) {
-    setValidation({ key: validationKey, state: { status: "idle" }, reviewOpen: false });
+  const nextValidation =
+    !draftState && initialDraft.sourceRule !== sourceRule
+      ? { key: validationKey, state: { status: "idle" as const }, reviewOpen: false }
+      : supersedeDraftValidation(validation, validationKey, Boolean(onSave));
+  if (nextValidation !== validation) {
+    setValidation(nextValidation);
   }
 
   const draft = draftState?.key === draftKey ? draftState.draft : initialDraft.draft;
-  const validationState: DraftValidationView =
-    validation.key === validationKey ? validation.state : { status: "idle" };
-  const reviewOpen = validation.key === validationKey && validation.reviewOpen;
+  const validationState: DraftValidationView = nextValidation.state;
+  const reviewOpen = nextValidation.reviewOpen;
 
   const optionsStatus = resolveOptionsStatus({
     options: data.options,
@@ -150,11 +156,11 @@ function RoleDraftEditor({
   const optionByKey = new Map(roleOptions.targets.map((target) => [roleOptionKey(target), target]));
   const currentInput = buildValidateDraftInput(scope, roleId, draft);
   const currentSignature = draftValidationSignature(currentInput);
-  const currentRevision = data.snapshot.status === "available" ? data.snapshot.revision : null;
   const planStatus = getReviewedPlanStatus({
     validation: validationState,
     currentSignature,
     currentRevision,
+    currentHashPrefix: scope.hashPrefix,
   });
   const hasReviewedPlan = planStatus === "current";
 
@@ -176,11 +182,16 @@ function RoleDraftEditor({
     setValidation(pending);
     const input = buildValidateDraftInput(scope, roleId, draft);
     const reviewedSignature = draftValidationSignature(input);
-    const reviewedRevision = data.snapshot.status === "available" ? data.snapshot.revision : null;
     const result = await onValidateDraft(input);
     const next: DraftValidationView =
       result !== null
-        ? { status: "done", result, reviewedSignature, reviewedRevision }
+        ? {
+            status: "done",
+            result,
+            reviewedSignature,
+            reviewedRevision: currentRevision,
+            reviewedHashPrefix: scope.hashPrefix,
+          }
         : { status: "failed" };
     setValidation((current) => settleDraftValidation(current, pending, next, Boolean(onSave)));
   };
@@ -645,7 +656,11 @@ function RoleDraftEditor({
                 size="sm-touch-md"
                 onClick={() => {
                   setDraftState(null);
-                  setValidation({ key: draftKey, state: { status: "idle" }, reviewOpen: false });
+                  setValidation({
+                    key: validationKey,
+                    state: { status: "idle" },
+                    reviewOpen: false,
+                  });
                 }}
               >
                 {gt`Reset draft`}

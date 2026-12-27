@@ -10,6 +10,7 @@ import { Dialog, DialogPopup } from "~/components/ui/dialog";
 import { act, render } from "../../../test/render";
 import { RolesSettingsContent } from "./RolesSettingsPanel";
 import { RoleEditorSheet } from "./roles/RoleEditorSheet";
+import type { RoleWrites } from "./roles/types";
 
 const sampleView: RoleRoutingView = {
   snapshot: {
@@ -1509,4 +1510,237 @@ it("shows a failed recheck's error on the review screen and cancels an in-flight
   await expect
     .element(dialog.getByRole("combobox", { name: "Draft strategy" }))
     .toHaveValue("neon-then-codex");
+});
+
+function editableRoles(params: {
+  readonly revision: number;
+  readonly hashPrefix: string;
+  readonly onValidateDraft: (
+    input: RoleRoutingValidateDraftInput,
+  ) => Promise<RoleRoutingValidateDraftResult | null>;
+  readonly setRole?: RoleWrites["setRole"];
+}) {
+  const snapshot = sampleView.snapshot;
+  if (snapshot.status !== "available") throw new Error("Expected fixture snapshot");
+  return (
+    <RolesSettingsContent
+      environmentLabel="Test host"
+      requestedScope="project"
+      hash="#role-orchestrator"
+      data={{
+        ...sampleView,
+        writeSupported: true,
+        snapshot: {
+          ...snapshot,
+          revision: params.revision,
+          scopes: snapshot.scopes.map((scope) =>
+            scope.id === "project" ? { ...scope, hashPrefix: params.hashPrefix } : scope,
+          ),
+        },
+      }}
+      error={null}
+      denied={false}
+      canValidateDraft={true}
+      onRefresh={() => {}}
+      onValidateDraft={params.onValidateDraft}
+      writes={{ setRole: params.setRole ?? (async () => "saved") }}
+      selectScope={() => {}}
+      selectAnchor={() => {}}
+    />
+  );
+}
+
+it("marks an editable review plan stale when the scope hash changes at the same revision", async () => {
+  await page.viewport(1280, 720);
+  const setRole = vi.fn(async () => "saved" as const);
+  const onValidateDraft = vi.fn(async () => ({ status: "valid" as const, errors: [] }));
+
+  await using screen = await render(
+    editableRoles({ revision: 6, hashPrefix: "abcdef01", onValidateDraft, setRole }),
+  );
+  const dialog = page.getByRole("dialog");
+  await userEvent.selectOptions(
+    dialog.getByRole("combobox", { name: "Draft strategy" }),
+    "neon-then-codex",
+  );
+  await userEvent.click(dialog.getByRole("button", { name: "Check draft and review plan" }));
+  await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+
+  const applyButton = dialog.getByRole("button", { name: "Apply", exact: true });
+  await userEvent.type(
+    dialog.getByRole("textbox", { name: "Reason" }),
+    "Switch coordinator strategy",
+  );
+  await expect.element(applyButton).toBeEnabled();
+
+  await screen.rerender(
+    editableRoles({ revision: 6, hashPrefix: "fedcba98", onValidateDraft, setRole }),
+  );
+
+  await expect.element(dialog.getByText("Draft is valid for this scope")).not.toBeInTheDocument();
+  await expect
+    .element(
+      dialog.getByText("Configuration revision changed. Review the plan again before applying."),
+    )
+    .toBeVisible();
+  await expect.element(applyButton).toBeDisabled();
+  await expect
+    .element(dialog.getByRole("textbox", { name: "Reason" }))
+    .toHaveValue("Switch coordinator strategy");
+
+  await userEvent.click(dialog.getByRole("button", { name: "Re-check plan" }));
+  await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+  await expect.element(applyButton).toBeEnabled();
+
+  await userEvent.click(applyButton);
+  expect(setRole).toHaveBeenCalledWith({
+    scope: "project",
+    role: "orchestrator",
+    rule: { strategy: "neon-then-codex" },
+    expectRevision: 6,
+    reason: "Switch coordinator strategy",
+  });
+});
+
+it("ignores a late invalid check started before the live rules changed", async () => {
+  await page.viewport(1280, 720);
+  const firstCheck = Promise.withResolvers<RoleRoutingValidateDraftResult>();
+  const onValidateDraft = vi
+    .fn<(input: RoleRoutingValidateDraftInput) => Promise<RoleRoutingValidateDraftResult | null>>()
+    .mockImplementationOnce(() => firstCheck.promise)
+    .mockResolvedValueOnce({ status: "valid", errors: [] });
+
+  await using screen = await render(
+    editableRoles({ revision: 6, hashPrefix: "abcdef01", onValidateDraft }),
+  );
+  const dialog = page.getByRole("dialog");
+  const strategySelect = dialog.getByRole("combobox", { name: "Draft strategy" });
+  const checkButton = dialog.getByRole("button", { name: "Check draft and review plan" });
+
+  await userEvent.selectOptions(strategySelect, "neon-then-codex");
+  await userEvent.click(checkButton);
+  await expect.element(dialog.getByRole("button", { name: "Validating…" })).toBeDisabled();
+
+  await screen.rerender(editableRoles({ revision: 6, hashPrefix: "fedcba98", onValidateDraft }));
+  await expect.element(checkButton).toBeEnabled();
+
+  await act(() =>
+    firstCheck.resolve({
+      status: "invalid",
+      errors: [{ code: "roles-strategy-scope", detail: "stale rules error" }],
+    }),
+  );
+
+  await expect.element(dialog.getByRole("alert")).not.toBeInTheDocument();
+  await expect.element(checkButton).toBeEnabled();
+  await expect.element(strategySelect).toHaveValue("neon-then-codex");
+
+  await userEvent.click(checkButton);
+  await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+});
+
+it("does not open review for a late valid check started before the live rules changed", async () => {
+  await page.viewport(1280, 720);
+  const firstCheck = Promise.withResolvers<RoleRoutingValidateDraftResult>();
+  const recheck = Promise.withResolvers<RoleRoutingValidateDraftResult>();
+  const onValidateDraft = vi
+    .fn<(input: RoleRoutingValidateDraftInput) => Promise<RoleRoutingValidateDraftResult | null>>()
+    .mockImplementationOnce(() => firstCheck.promise)
+    .mockResolvedValueOnce({ status: "valid", errors: [] })
+    .mockImplementationOnce(() => recheck.promise);
+
+  await using screen = await render(
+    editableRoles({ revision: 6, hashPrefix: "abcdef01", onValidateDraft }),
+  );
+  const dialog = page.getByRole("dialog");
+  const strategySelect = dialog.getByRole("combobox", { name: "Draft strategy" });
+  const checkButton = dialog.getByRole("button", { name: "Check draft and review plan" });
+
+  await userEvent.selectOptions(strategySelect, "neon-then-codex");
+  await userEvent.click(checkButton);
+  await expect.element(dialog.getByRole("button", { name: "Validating…" })).toBeDisabled();
+
+  await screen.rerender(editableRoles({ revision: 6, hashPrefix: "fedcba98", onValidateDraft }));
+  await expect.element(checkButton).toBeEnabled();
+
+  await act(() => firstCheck.resolve({ status: "valid", errors: [] }));
+
+  await expect.element(dialog.getByText("Live now")).not.toBeInTheDocument();
+  await expect.element(dialog.getByText("Draft is valid for this scope")).not.toBeInTheDocument();
+  await expect.element(checkButton).toBeEnabled();
+  await expect.element(strategySelect).toHaveValue("neon-then-codex");
+
+  // A fresh check opens review; a late recheck started before another hash change stays stale.
+  await userEvent.click(checkButton);
+  await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+  await userEvent.type(dialog.getByRole("textbox", { name: "Reason" }), "Keep review open");
+
+  await screen.rerender(editableRoles({ revision: 6, hashPrefix: "11223344", onValidateDraft }));
+  const recheckButton = dialog.getByRole("button", { name: "Re-check plan" });
+  await expect.element(recheckButton).toBeEnabled();
+  await userEvent.click(recheckButton);
+  await expect.element(dialog.getByRole("button", { name: "Validating…" })).toBeDisabled();
+
+  await screen.rerender(editableRoles({ revision: 6, hashPrefix: "55667788", onValidateDraft }));
+  await expect.element(recheckButton).toBeEnabled();
+
+  await act(() => recheck.resolve({ status: "valid", errors: [] }));
+
+  await expect.element(dialog.getByText("Draft is valid for this scope")).not.toBeInTheDocument();
+  await expect
+    .element(
+      dialog.getByText("Configuration revision changed. Review the plan again before applying."),
+    )
+    .toBeVisible();
+  await expect.element(dialog.getByRole("button", { name: "Apply", exact: true })).toBeDisabled();
+  await expect
+    .element(dialog.getByRole("textbox", { name: "Reason" }))
+    .toHaveValue("Keep review open");
+});
+
+it("resets a read-only draft, clears validation feedback, and cancels an in-flight check", async () => {
+  await page.viewport(1280, 720);
+  const pendingCheck = Promise.withResolvers<RoleRoutingValidateDraftResult>();
+  const onValidateDraft = vi
+    .fn<(input: RoleRoutingValidateDraftInput) => Promise<RoleRoutingValidateDraftResult>>()
+    .mockResolvedValueOnce({ status: "valid", errors: [] })
+    .mockImplementationOnce(() => pendingCheck.promise)
+    .mockResolvedValueOnce({ status: "valid", errors: [] });
+
+  await using _screen = await render(readOnlyRoles(sampleView, onValidateDraft));
+  const dialog = page.getByRole("dialog");
+  const validateButton = dialog.getByRole("button", { name: "Validate draft" });
+
+  await userEvent.click(dialog.getByRole("button", { name: "Ordered targets (1–4)" }));
+  await userEvent.selectOptions(
+    dialog.getByRole("combobox", { name: "Target #1 model" }),
+    "claude:claude-opus-5-5",
+  );
+  await userEvent.click(validateButton);
+  await expect.element(dialog.getByText("Draft is valid for this scope.")).toBeVisible();
+
+  await userEvent.click(dialog.getByRole("button", { name: "Reset draft" }));
+  await expect.element(dialog.getByText("Draft is valid for this scope.")).not.toBeInTheDocument();
+  await expect
+    .element(dialog.getByRole("combobox", { name: "Draft strategy" }))
+    .toHaveValue("role-table");
+
+  await userEvent.selectOptions(
+    dialog.getByRole("combobox", { name: "Draft strategy" }),
+    "neon-then-codex",
+  );
+  await userEvent.click(validateButton);
+  await expect.element(dialog.getByRole("button", { name: "Validating…" })).toBeDisabled();
+
+  await userEvent.click(dialog.getByRole("button", { name: "Reset draft" }));
+  await expect.element(validateButton).toBeEnabled();
+  await expect
+    .element(dialog.getByRole("combobox", { name: "Draft strategy" }))
+    .toHaveValue("role-table");
+
+  await act(() => pendingCheck.resolve({ status: "valid", errors: [] }));
+  await expect.element(dialog.getByText("Draft is valid for this scope.")).not.toBeInTheDocument();
+
+  await userEvent.click(validateButton);
+  await expect.element(dialog.getByText("Draft is valid for this scope.")).toBeVisible();
 });
