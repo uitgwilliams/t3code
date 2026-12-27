@@ -15,6 +15,7 @@ import {
   AuthAccessReadScope,
   AuthEnvironmentScope,
   AuthOrchestrationReadScope,
+  AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
   type AuthAccessStreamEvent,
   type AuthClientSessionProvenance,
@@ -164,6 +165,7 @@ import { makeMcpTestBaseLayer } from "../testkit/McpToolkitSupport.ts";
 import {
   makeMessage,
   makeProviderSession,
+  makeRun,
   makeThread,
   makeTurnItem,
   messageUpdatedEvent,
@@ -172,6 +174,7 @@ import {
 } from "../testkit/PersistenceFixtures.ts";
 import type { ApplicationStoredEvent } from "@t3tools/contracts/applicationEvent";
 import * as Duration from "effect/Duration";
+import * as DeskFence from "./desk/DeskFence.ts";
 import * as DeskRelay from "./desk/DeskRelay.ts";
 
 const snapshotConfig = (fields: Partial<ServerConfig>) =>
@@ -2289,6 +2292,293 @@ it.live.each([
     );
     assert.equal(socket.extensions, extensions);
   }).pipe(Effect.scoped),
+);
+
+it.effect(
+  "refreshes connected Desk cards and keeps answering permission specific to the socket",
+  () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const events = yield* OrchestrationEventStore.OrchestrationEventStore;
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const now = DateTime.makeUnsafe("2026-11-01T12:00:00Z");
+      const timestamp = DateTime.formatIso(now);
+      const environmentId = EnvironmentId.make("desk-config");
+      const deskProject = ProjectId.make("desk-project");
+      const pmProject = ProjectId.make("pm-project");
+      const desk = ThreadId.make("desk");
+      const replacementDesk = ThreadId.make("replacement-desk");
+      const pm = ThreadId.make("pm");
+      const replacementPm = ThreadId.make("replacement-pm");
+      yield* settings.updateSettings({
+        deskProjectId: deskProject,
+        deskPmQuestionAnsweringEnabled: true,
+      });
+      for (const [projectId, threadId] of [
+        [deskProject, desk],
+        [pmProject, pm],
+      ] as const) {
+        yield* sql`
+        INSERT INTO projection_projects
+          (project_id, title, workspace_root, scripts_json, created_at, updated_at, lead_thread_id)
+        VALUES (${projectId}, ${projectId}, '/workspace', '[]', ${timestamp}, ${timestamp}, ${threadId})
+      `;
+      }
+      for (const [threadId, projectId] of [
+        [desk, deskProject],
+        [replacementDesk, deskProject],
+        [pm, pmProject],
+        [replacementPm, pmProject],
+      ] as const) {
+        yield* sql`
+        INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, payload_json, created_at, updated_at)
+        VALUES (${threadId}, ${projectId}, ${threadId}, 'instance', 'full-access', 'default',
+          '{"lineage":{"parentThreadId":null}}', ${timestamp}, ${timestamp})
+      `;
+      }
+      const fence = yield* DeskFence.DeskFence;
+      yield* fence.bootstrap({
+        action: "bootstrap",
+        environmentId,
+        projectId: deskProject,
+        activeThreadId: desk,
+        expectedGeneration: 0,
+        updatedAt: timestamp,
+      });
+
+      let readCount = 0;
+      let failReads = false;
+      let holdReads = false;
+      const blockedReads = yield* Queue.unbounded<void>();
+      const releaseReads = yield* Deferred.make<void>();
+      const countRead: Statement.Transformer = (statement, constructor) =>
+        Effect.gen(function* () {
+          if (!statement.compile()[0].includes("WITH live_roots AS")) return statement;
+          readCount++;
+          if (holdReads) {
+            yield* Queue.offer(blockedReads, undefined);
+            yield* Deferred.await(releaseReads);
+          }
+          return failReads ? constructor`SELECT * FROM missing_desk_config_fixture` : statement;
+        });
+
+      const connect = Effect.fnUntraced(function* (direct: boolean, sparseSettings: boolean) {
+        const id = direct ? "desk-owner" : "desk-proxy";
+        const responses = yield* Queue.unbounded<ServerConfigStreamEvent>();
+        const server = yield* RpcServer.makeNoSerialization(
+          RpcGroup.make(WsSubscribeServerConfigRpc),
+          {
+            ...WS_RPC_SERVER_OPTIONS,
+            onFromServer: (response) =>
+              response._tag === "Chunk"
+                ? Effect.forEach(response.values, (event) => Queue.offer(responses, event), {
+                    discard: true,
+                  })
+                : Effect.void,
+          },
+        ).pipe(
+          Effect.provide(
+            Ws.layerServerConfigWsRpc({
+              currentSession: {
+                sessionId: AuthSessionId.make(id),
+                subject: id,
+                method: "browser-session-cookie",
+                scopes: [AuthOrchestrationOperateScope],
+                provenance: ownerUiProvenance,
+              },
+              directOwnerTransport: direct ? "direct_local" : undefined,
+              settingsClient: { secretReferences: true },
+            }).pipe(Layer.provide(layerServerConfigRpcServices(id))),
+          ),
+        );
+        const requestId = RpcMessage.RequestId(id);
+        yield* server.write(0, {
+          _tag: "Request",
+          id: requestId,
+          tag: WS_METHODS.subscribeServerConfig,
+          headers: Headers.empty,
+          payload: { sparseSettings, settingsDefaultsDigest: SERVER_SETTINGS_DEFAULTS_DIGEST },
+        });
+        const ack = server.write(0, { _tag: "Ack", requestId });
+        const initial = yield* Queue.take(responses);
+        assert.equal(initial.type, sparseSettings ? "compactSnapshot" : "snapshot");
+        const nextCards = Effect.gen(function* () {
+          const event = yield* Queue.take(responses);
+          yield* ack;
+          assert.equal(event.type, sparseSettings ? "settingsPatched" : "settingsUpdated");
+          if (event.type !== "settingsUpdated" && event.type !== "settingsPatched") {
+            return yield* Effect.die("Expected a Desk settings update");
+          }
+          return event.payload.deskPmQuestionCards;
+        });
+        return { ack, nextCards, responses };
+      });
+
+      const [owner, proxy] = yield* Effect.all([connect(true, false), connect(false, true)]).pipe(
+        Effect.provideService(Statement.CurrentTransformer, countRead),
+      );
+      const assertCards = Effect.fnUntraced(function* (
+        eligiblePmThreadIds: ThreadId[],
+        deskThreadId: ThreadId | null = desk,
+      ) {
+        const ownerCards = yield* owner.nextCards;
+        assert.deepInclude(ownerCards, {
+          deskThreadId,
+          eligiblePmThreadIds,
+          canAnswer: deskThreadId !== null,
+        });
+        assert.deepEqual(yield* proxy.nextCards, { ...ownerCards, canAnswer: false });
+      });
+      // A settings update after both snapshots are sent but before either initial ACK.
+      yield* settings.updateSettings({ deskPmQuestionCardsEnabled: true });
+      yield* owner.ack;
+      yield* proxy.ack;
+      yield* assertCards([pm]);
+      assert.equal(readCount, 2);
+
+      let version = 0;
+      const publish = Effect.fnUntraced(function* (
+        kind: "thread" | "project",
+        type: string,
+        payload: object,
+      ) {
+        const [row] = yield* sql<{ sequence: number }>`
+        INSERT INTO orchestration_events (
+          event_id, aggregate_kind, stream_id, stream_version, event_type,
+          occurred_at, actor_kind, payload_json, metadata_json, application_event_version
+        ) VALUES (${`desk-config:${++version}`}, ${kind}, ${kind === "project" ? pmProject : replacementPm},
+          ${version}, ${type}, ${timestamp}, 'server', ${JSON.stringify(payload)}, '{}', 2)
+        RETURNING sequence
+      `;
+        const batch = yield* events
+          .readApplicationEvents({
+            afterSequence: row!.sequence - 1,
+            throughSequence: row!.sequence,
+          })
+          .pipe(Stream.runCollect);
+        assert.lengthOf(batch, 1);
+        yield* events.publishCommitted(batch);
+      });
+      const lead = Effect.fnUntraced(function* (threadId: ThreadId | null) {
+        yield* sql`UPDATE projection_projects SET lead_thread_id = ${threadId} WHERE project_id = ${pmProject}`;
+        yield* publish("project", "project.meta-updated", {
+          projectId: pmProject,
+          leadThreadId: threadId,
+          updatedAt: timestamp,
+        });
+      });
+      yield* lead(replacementPm);
+      yield* assertCards([replacementPm]);
+      yield* lead(null);
+      yield* assertCards([]);
+      yield* lead(replacementPm);
+      yield* assertCards([replacementPm]);
+      assert.equal(readCount, 8);
+
+      const archive = (value: DateTime.Utc | null) =>
+        Effect.gen(function* () {
+          yield* sql`UPDATE orchestration_v2_projection_threads SET archived_at = ${value === null ? null : timestamp}
+        WHERE thread_id = ${replacementPm}`;
+          yield* publish(
+            "thread",
+            value === null ? "thread.unarchived" : "thread.archived",
+            makeThread(replacementPm, now, { projectId: pmProject, archivedAt: value }),
+          );
+        });
+      yield* archive(now);
+      yield* assertCards([]);
+      yield* archive(null);
+      yield* assertCards([replacementPm]);
+
+      yield* publish(
+        "thread",
+        "message.updated",
+        makeMessage(replacementPm, MessageId.make("desk-message"), now),
+      );
+      yield* publish("thread", "run.updated", makeRun(replacementPm, RunId.make("desk-run"), now));
+      yield* TestClock.adjust(0);
+      assert.equal(readCount, 12);
+      assert.equal(yield* Queue.size(owner.responses), 0);
+      assert.equal(yield* Queue.size(proxy.responses), 0);
+
+      yield* lead(replacementPm);
+      yield* TestClock.adjust(0);
+      assert.equal(readCount, 14);
+      assert.equal(yield* Queue.size(owner.responses), 0);
+      assert.equal(yield* Queue.size(proxy.responses), 0);
+
+      failReads = true;
+      yield* archive(now);
+      yield* TestClock.adjust(0);
+      assert.equal(readCount, 16);
+      assert.equal(yield* Queue.size(owner.responses), 0);
+      assert.equal(yield* Queue.size(proxy.responses), 0);
+      failReads = false;
+      yield* sql`UPDATE orchestration_v2_projection_threads SET deleted_at = ${timestamp}
+      WHERE thread_id = ${replacementPm}`;
+      yield* publish(
+        "thread",
+        "thread.deleted",
+        makeThread(replacementPm, now, { projectId: pmProject, deletedAt: now }),
+      );
+      yield* assertCards([]);
+      yield* sql.withTransaction(
+        fence.advance({
+          action: "rotate",
+          environmentId,
+          projectId: deskProject,
+          activeThreadId: replacementDesk,
+          previousThreadId: desk,
+          expectedGeneration: 1,
+          idempotencyKey: "rotate:desk-config:desk-project:desk:1->2:replacement-desk",
+          updatedAt: timestamp,
+          rotatedAt: timestamp,
+          reason: "request",
+        }),
+      );
+      yield* assertCards([], replacementDesk);
+
+      yield* settings.updateSettings({ deskPmQuestionCardsEnabled: false });
+      yield* assertCards([], null);
+      assert.equal(readCount, 20);
+
+      yield* settings.updateSettings({ deskPmQuestionCardsEnabled: true });
+      yield* assertCards([], replacementDesk);
+      const late = yield* connect(true, false);
+      yield* lead(pm);
+      yield* late.ack;
+      assert.deepInclude(yield* late.nextCards, {
+        deskThreadId: replacementDesk,
+        eligiblePmThreadIds: [pm],
+        canAnswer: true,
+      });
+      yield* assertCards([pm], replacementDesk);
+      const beforeBurst = readCount;
+      holdReads = true;
+      yield* lead(pm);
+      yield* Queue.take(blockedReads);
+      yield* Queue.take(blockedReads);
+      for (let index = 0; index < 5; index++) yield* lead(pm);
+      yield* TestClock.adjust(0);
+      assert.equal(readCount - beforeBurst, 2);
+      holdReads = false;
+      yield* Deferred.succeed(releaseReads, undefined);
+      yield* TestClock.adjust(0);
+      assert.equal(readCount - beforeBurst, 4);
+      assert.equal(yield* Queue.size(owner.responses), 0);
+      assert.equal(yield* Queue.size(proxy.responses), 0);
+      yield* settings.updateSettings({ deskPmQuestionAnsweringEnabled: false });
+      assert.deepInclude(yield* owner.nextCards, { eligiblePmThreadIds: [pm], canAnswer: false });
+      assert.deepInclude(yield* proxy.nextCards, { eligiblePmThreadIds: [pm], canAnswer: false });
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          DeskFence.layer(EnvironmentId.make("desk-config")),
+          OrchestrationEventStore.layer,
+        ).pipe(Layer.provideMerge(layerConfigSources)),
+      ),
+    ),
 );
 
 it.effect.each([
