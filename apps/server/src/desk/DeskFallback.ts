@@ -44,7 +44,17 @@ export const layer = (options: {
         AND (relay.expires_at_ms IS NULL OR relay.expires_at_ms > ${now})
       `;
 
-      const scan = Effect.fn("DeskFallback.scan")(function* () {
+      const due = (now: number) => sql`
+        relay.environment_id = ${environmentId} AND ${eligible(now)}
+        AND relay.fallback_deadline_at <= ${now}
+        AND NOT EXISTS (
+          SELECT 1 FROM g3_desk_fallback_outbox AS outbox
+          WHERE outbox.environment_id = relay.environment_id AND outbox.handoff_key = relay.handoff_key
+            AND outbox.desk_surface_generation = relay.desk_surface_generation
+        )
+      `;
+
+      const enqueueDue = Effect.fn("DeskFallback.enqueueDue")(function* () {
         const now = yield* Clock.currentTimeMillis;
         const stamp = DateTime.formatIso(DateTime.makeUnsafe(now));
         const enqueued = yield* sql<Surface>`
@@ -56,14 +66,7 @@ export const layer = (options: {
               ${now}, json_object('projectName', COALESCE(project.title, relay.project_id)), ${stamp}
             FROM g3_desk_card_relays AS relay
             LEFT JOIN projection_projects AS project ON project.project_id = relay.project_id
-            WHERE relay.environment_id = ${environmentId}
-              AND ${eligible(now)}
-              AND relay.fallback_deadline_at <= ${now}
-              AND NOT EXISTS (
-                SELECT 1 FROM g3_desk_fallback_outbox AS outbox
-                WHERE outbox.environment_id = relay.environment_id AND outbox.handoff_key = relay.handoff_key
-                  AND outbox.desk_surface_generation = relay.desk_surface_generation
-              )
+            WHERE ${due(now)}
             ORDER BY relay.fallback_deadline_at, relay.handoff_key
             LIMIT ${batchSize}
             ON CONFLICT DO NOTHING
@@ -77,6 +80,13 @@ export const layer = (options: {
             `;
         }
       }, sql.withTransaction);
+
+      const scan = Effect.fn("DeskFallback.scan")(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        const rows =
+          yield* sql`SELECT 1 FROM g3_desk_card_relays AS relay WHERE ${due(now)} LIMIT 1`;
+        if (rows.length > 0) yield* enqueueDue();
+      });
 
       const claim = Effect.fn("DeskFallback.claim")(function* ({
         handoffKey,
