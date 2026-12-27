@@ -1,19 +1,23 @@
+import { RegistryContext } from "@effect/atom-react";
+import { recordServerClock } from "@t3tools/client-runtime/clock";
 import { partitionMonitorAlerts } from "@t3tools/client-runtime/state/server";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { MonitorAlertsState, MonitorsFeedState } from "@t3tools/contracts/monitors";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
-import { useGT, useMessages } from "gt-react";
+import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { useState } from "react";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
-import { render } from "../../../test/render";
-import { toastManager } from "../ui/toast";
+import { act, fakeTimers, render } from "../../../test/render";
+import { serverEnvironment } from "../../state/server";
 import {
+  MonitorAlertCountBadge,
+  MonitorAlertsPopover,
   MonitorAlertsPopoverView,
   MonitorOverviewAlertBanner,
-  reportMonitorAlertActionFailure,
+  useMonitorAlertsForEnvironment,
   type MonitorAlertsView,
 } from "./MonitorAlertsPopover";
 import { MonitorReadings } from "./MonitorsWorkspace";
@@ -34,8 +38,35 @@ function makeView(state: MonitorAlertsState | null, connected = true): MonitorAl
 }
 
 describe("MonitorAlertsPopoverView", () => {
-  it("lists active, snoozed, and quiet cantTell items, gates Snooze/Undo, and toasts failures", async () => {
-    using toastAdd = vi.spyOn(toastManager, "add");
+  it("uses opaque, outlined count pills with distinct warning and unreachable tones", async () => {
+    await using screen = await render(
+      <>
+        <MonitorAlertCountBadge count={1} tone="warn" />
+        <MonitorAlertCountBadge count={12} tone="off" />
+      </>,
+    );
+    const warning = getComputedStyle(screen.getByText("1", { exact: true }).element());
+    const unreachable = getComputedStyle(screen.getByText("12", { exact: true }).element());
+    const canvas = document.createElement("canvas").getContext("2d")!;
+    const alpha = (color: string) => {
+      canvas.clearRect(0, 0, 1, 1);
+      canvas.fillStyle = color;
+      canvas.fillRect(0, 0, 1, 1);
+      return canvas.getImageData(0, 0, 1, 1).data[3];
+    };
+
+    for (const style of [warning, unreachable]) {
+      expect(alpha(style.backgroundColor)).toBe(255);
+      expect(style.borderTopStyle).toBe("solid");
+      expect(style.borderTopWidth).toBe("1px");
+      expect(alpha(style.borderTopColor)).toBe(255);
+      expect(style.borderTopColor).not.toBe(style.backgroundColor);
+    }
+    expect(warning.color).not.toBe(unreachable.color);
+    expect(warning.borderTopColor).not.toBe(unreachable.borderTopColor);
+  });
+
+  it("lists active, snoozed, and quiet cantTell items", async () => {
     const state: MonitorAlertsState = {
       active: [
         {
@@ -61,73 +92,21 @@ describe("MonitorAlertsPopoverView", () => {
       ],
       cantTell: [{ id: "diskSpace:local:/", rule: "diskSpace", machineId: "local", target: "/" }],
     };
-    const actions: Array<string> = [];
-    function Harness({ canSnooze, fail }: { canSnooze: boolean; fail?: boolean }) {
-      const gt = useGT();
-      const m = useMessages();
-      const [open, setOpen] = useState(true);
-      return (
-        <MonitorAlertsPopoverView
-          alerts={makeView(state)}
-          machines={MACHINES}
-          open={open}
-          onOpenChange={setOpen}
-          onViewTab={(tab) => actions.push(`tab:${tab}`)}
-          canSnooze={canSnooze}
-          busyId={null}
-          nowMs={NOW}
-          onSnooze={(id) => {
-            actions.push(`snooze:${id}`);
-            if (fail) {
-              reportMonitorAlertActionFailure(
-                "snooze",
-                AsyncResult.fail(new Error("Permission denied")),
-                gt,
-                m,
-              );
-            }
-          }}
-          onUnsnooze={(id) => {
-            actions.push(`unsnooze:${id}`);
-            if (fail) {
-              reportMonitorAlertActionFailure(
-                "unsnooze",
-                AsyncResult.fail(new Error("Server unavailable")),
-                gt,
-                m,
-              );
-            }
-          }}
-        />
-      );
-    }
-
-    await using screen = await render(<Harness canSnooze={true} fail={true} />);
+    await using screen = await render(
+      <MonitorAlertsPopoverView
+        alerts={makeView(state)}
+        machines={MACHINES}
+        open={true}
+        onOpenChange={() => {}}
+        onViewTab={() => {}}
+        nowMs={NOW}
+      />,
+    );
     await expect.element(screen.getByRole("button", { name: "Alerts, 1 active" })).toBeVisible();
     await expect.element(page.getByText("Job waiting (18 min)")).toBeVisible();
     await expect.element(page.getByText("High temperature (93 °C)")).toBeVisible();
     await expect.element(page.getByText("Can't check right now")).toBeVisible();
     await expect.element(page.getByText("Disk space · Server · /")).toBeVisible();
-
-    await page.getByRole("button", { name: "Snooze 1 h" }).click();
-    await page.getByRole("button", { name: "Undo" }).click();
-    expect(actions).toEqual(["snooze:jobWaiting::", "unsnooze:temperature:local:"]);
-    expect(toastAdd).toHaveBeenCalledWith({
-      type: "error",
-      title: "Could not snooze alert",
-      description: "Permission denied",
-    });
-    expect(toastAdd).toHaveBeenCalledWith({
-      type: "error",
-      title: "Could not unsnooze alert",
-      description: "Server unavailable",
-    });
-    // Failed actions report via toast only, with no inline alert banner inside the popover.
-    await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
-
-    await screen.rerender(<Harness canSnooze={false} />);
-    await expect.element(page.getByRole("button", { name: "Snooze 1 h" })).not.toBeInTheDocument();
-    await expect.element(page.getByRole("button", { name: "Undo" })).not.toBeInTheDocument();
   });
 
   it("shows 'Everything watched is within its limits.' only when all lists are empty", async () => {
@@ -159,11 +138,7 @@ describe("MonitorAlertsPopoverView", () => {
         open={true}
         onOpenChange={() => {}}
         onViewTab={() => {}}
-        canSnooze={true}
-        busyId={null}
         nowMs={NOW}
-        onSnooze={() => {}}
-        onUnsnooze={() => {}}
       />
     );
 
@@ -221,11 +196,7 @@ describe("MonitorAlertsPopoverView", () => {
           open={false}
           onOpenChange={() => {}}
           onViewTab={() => {}}
-          canSnooze={true}
-          busyId={null}
           nowMs={NOW}
-          onSnooze={() => {}}
-          onUnsnooze={() => {}}
         />
         <MonitorOverviewAlertBanner
           alerts={alerts}
@@ -282,11 +253,7 @@ describe("MonitorAlertsPopoverView", () => {
             open={true}
             onOpenChange={() => {}}
             onViewTab={() => {}}
-            canSnooze={true}
-            busyId={null}
             nowMs={NOW}
-            onSnooze={() => {}}
-            onUnsnooze={() => {}}
           />
           <MonitorOverviewAlertBanner
             alerts={alerts}
@@ -309,10 +276,8 @@ describe("MonitorAlertsPopoverView", () => {
     await expect.element(page.getByText("Can't check right now")).toBeVisible();
     await expect.element(page.getByText("Disk space · Server · /")).toBeVisible();
     await expect.element(page.getByText(/Last known: 7% free · Since /)).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Snooze 1 h" })).not.toBeInTheDocument();
     // Snoozed cantTell stays under Snoozed and does not duplicate under Can't check right now.
     await expect.element(page.getByText("High temperature (93 °C)")).toBeVisible();
-    await expect.element(page.getByRole("button", { name: "Undo" })).toBeVisible();
     await expect.element(page.getByText("Temperature · Server")).not.toBeInTheDocument();
 
     // Near-miss: when the disk reading becomes fresh again, it counts and shows in the banner.
@@ -562,11 +527,7 @@ describe("MonitorAlertsPopoverView", () => {
           open={true}
           onOpenChange={() => {}}
           onViewTab={() => {}}
-          canSnooze={true}
-          busyId={null}
           nowMs={NOW}
-          onSnooze={() => {}}
-          onUnsnooze={() => {}}
         />
       </div>,
     );
@@ -589,5 +550,97 @@ describe("MonitorAlertsPopoverView", () => {
     // Near-miss: short mount stays readable without horizontal overflow.
     const shortRow = page.getByText("Disk space · Server · /").element() as HTMLElement;
     expect(shortRow.scrollWidth).toBeLessThanOrEqual(shortRow.clientWidth + 1);
+  });
+
+  it("uses the server clock for snooze expiry and relative day labels when client clock is skewed", async () => {
+    const serverStart = new Date(2026, 11, 27, 0, 10, 0).getTime();
+    const snoozedState: MonitorAlertsState = {
+      active: [
+        {
+          id: "temperature:local:",
+          rule: "temperature",
+          machineId: "local",
+          target: null,
+          value: 93,
+          announcedAtMs: serverStart - 5 * 60_000,
+          cantTell: false,
+          snoozedUntilMs: serverStart + 60 * 60_000,
+        },
+      ],
+      cantTell: [],
+    };
+    const skewEnv = EnvironmentId.make("skew-env");
+    function SkewHarness() {
+      const alerts = useMonitorAlertsForEnvironment(skewEnv, true);
+      return (
+        <>
+          <MonitorAlertsPopover
+            environmentId={skewEnv}
+            alerts={alerts}
+            machines={MACHINES}
+            open={true}
+            onOpenChange={() => {}}
+            onViewTab={() => {}}
+          />
+          <MonitorOverviewAlertBanner
+            alerts={alerts}
+            machines={MACHINES}
+            onViewTab={() => {}}
+            onOpenAlerts={() => {}}
+          />
+        </>
+      );
+    }
+
+    using _cleanup = {
+      [Symbol.dispose]: () => {
+        recordServerClock(skewEnv, { serverTimeMs: undefined, requestedAtMs: 0, receivedAtMs: 0 });
+      },
+    };
+    const runSkewScenario = async (clientOffsetMinutes: number) => {
+      const clientStart = serverStart + clientOffsetMinutes * 60_000;
+      using _timers = fakeTimers({ now: clientStart });
+      recordServerClock(skewEnv, {
+        serverTimeMs: serverStart,
+        requestedAtMs: clientStart,
+        receivedAtMs: clientStart,
+      });
+      const registry = AtomRegistry.make({
+        initialValues: [
+          [
+            serverEnvironment.monitorAlerts({ environmentId: skewEnv, input: {} }),
+            AsyncResult.success(snoozedState),
+          ],
+        ],
+      });
+      using _registry = { [Symbol.dispose]: () => registry.dispose() };
+
+      await using screen = await render(
+        <RegistryContext.Provider value={registry}>
+          <SkewHarness />
+        </RegistryContext.Provider>,
+      );
+
+      // Right after snoozing: under Snoozed, count excluded, same-day Until label.
+      await expect.element(screen.getByRole("button", { name: "Alerts, none" })).toBeVisible();
+      await expect.element(page.getByText("Snoozed")).toBeVisible();
+      await expect.element(screen.getByRole("status")).not.toBeInTheDocument();
+      await expect.element(page.getByText(/tomorrow/i)).not.toBeInTheDocument();
+
+      // 5 minutes before the server deadline (client is already past deadline when 5 min ahead).
+      await act(() => vi.advanceTimersByTime(55 * 60_000));
+      await expect.element(screen.getByRole("button", { name: "Alerts, none" })).toBeVisible();
+
+      // At the server deadline (client is still 65 min before deadline when 65 min behind).
+      await act(() => vi.advanceTimersByTime(5 * 60_000));
+      await expect.element(screen.getByRole("button", { name: "Alerts, 1 active" })).toBeVisible();
+      await expect.element(screen.getByRole("status")).toBeVisible();
+      await expect.element(page.getByText(/yesterday/i)).not.toBeInTheDocument();
+    };
+
+    // Client 5 minutes ahead of server.
+    await runSkewScenario(5);
+    // Client 65 minutes behind server.
+    await runSkewScenario(-65);
   });
 });

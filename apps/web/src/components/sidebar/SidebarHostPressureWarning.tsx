@@ -12,8 +12,6 @@ import {
   macOSMemoryMessage,
   shownHostPressureKinds,
 } from "@t3tools/client-runtime/host-pressure-dismissals";
-import { filterHostPressureKindsForMonitorAlerts } from "@t3tools/client-runtime/state/server";
-import { AuthDiagnosticsReadScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   HOST_PRESSURE_KINDS,
@@ -30,15 +28,11 @@ import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { formatBytes } from "../../lib/formatBytes";
 import { useQuietThreadShell, useServerConfigs } from "../../state/entities";
-import { usePrimaryEnvironmentId } from "../../state/environments";
 import { environmentHostPressureAtom, environmentPresentations } from "../../state/presentation";
-import { useEnvironmentScope } from "../../state/session";
 import { canMoveThreadsAtom, openThreadHandoffDialog } from "../../state/threadHandoff";
 import { textDirection } from "../../textDirection";
 import { buildThreadRouteParams } from "../../threadRoutes";
 import { useForceStopThread } from "../chat/useForceStopThread";
-import { offersMonitors } from "../monitors/monitors.logic";
-import { useMonitorAlertsForEnvironment } from "../monitors/MonitorAlertsPopover";
 import { Button, InlineButton } from "../ui/button";
 import { Popover, PopoverClose, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
@@ -61,17 +55,6 @@ export const SidebarHostPressureWarning = memo(function SidebarHostPressureWarni
   const configs = useServerConfigs();
   const pressures = useAtomValue(environmentHostPressureAtom);
   const presentations = useAtomValue(environmentPresentations.presentationsAtom);
-  const primaryId = usePrimaryEnvironmentId();
-  const canRead = useEnvironmentScope(primaryId, AuthDiagnosticsReadScope);
-  const monitorAlerts = useMonitorAlertsForEnvironment(
-    offersMonitors(
-      primaryId === null ? undefined : configs.get(primaryId)?.environment.capabilities.monitors,
-      canRead,
-    )
-      ? primaryId
-      : null,
-    primaryId !== null && presentations.get(primaryId)?.connection.phase === "connected",
-  );
   const [dismissals, setDismissals] = useLocalStorage(DISMISSALS_KEY, [], HostPressureDismissals);
   // A timed hide ends on the minute it is due.
   const now = Date.parse(`${useNowMinute()}:00Z`);
@@ -80,11 +63,7 @@ export const SidebarHostPressureWarning = memo(function SidebarHostPressureWarni
     // A disconnected machine's last sample is stale, not a current warning.
     const connected = presentations.get(environmentId)?.connection.phase === "connected";
     if (!connected || pressure === undefined) return [];
-    const shown = shownHostPressureKinds(dismissals, { environmentId, pressure }, now);
-    const kinds =
-      environmentId === monitorAlerts.environmentId
-        ? filterHostPressureKindsForMonitorAlerts(shown, monitorAlerts.state)
-        : shown;
+    const kinds = shownHostPressureKinds(dismissals, { environmentId, pressure }, now);
     return kinds.length > 0
       ? [{ environmentId, label: config.environment.label, pressure, kinds }]
       : [];

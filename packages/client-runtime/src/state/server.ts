@@ -48,7 +48,6 @@ import * as Equal from "effect/Equal";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
-import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -88,6 +87,7 @@ import {
   runStreamInSession,
   subscribe,
   subscribeDynamicWithSession,
+  subscribeNullable,
   type EnvironmentRpcInput,
 } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -1191,25 +1191,17 @@ export async function writeAgentMcpServerOff<A>(
 export function createMonitorAlertsAtomFamily<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
 ) {
+  const ignore = () => Effect.void;
   return createEnvironmentSubscriptionAtomFamily(runtime, {
     label: "environment-data:server:monitor-alerts",
     idleTtlMs: 0,
     subscribe: () =>
-      Stream.unwrap(
-        Effect.gen(function* () {
-          const cleared = yield* Queue.unbounded<null>();
-          const clear = () => Queue.offer(cleared, null).pipe(Effect.asVoid);
-          // Older servers and unauthorized sessions stay quiet until the next session.
-          return Stream.merge(
-            Stream.fromQueue(cleared),
-            subscribe(
-              WS_METHODS.subscribeMonitorAlerts,
-              {},
-              { onExpectedFailure: clear, onDefect: clear },
-            ),
-          );
-        }),
-      ),
+      // Clears to null on session loss/switch, older servers, and unauthorized sessions.
+      subscribeNullable(
+        WS_METHODS.subscribeMonitorAlerts,
+        {},
+        { onExpectedFailure: ignore, onDefect: ignore },
+      ).pipe(Stream.changesWith((prev, next) => prev === null && next === null)),
   });
 }
 
@@ -2153,14 +2145,6 @@ export function createServerEnvironmentAtoms<R, E>(
     }),
     monitorsFeed: createMonitorsFeedAtomFamily(runtime),
     monitorAlerts: createMonitorAlertsAtomFamily(runtime),
-    snoozeMonitorAlert: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:server:monitor-alerts:snooze",
-      tag: WS_METHODS.monitorsSnoozeAlert,
-    }),
-    unsnoozeMonitorAlert: createEnvironmentRpcCommand(runtime, {
-      label: "environment-data:server:monitor-alerts:unsnooze",
-      tag: WS_METHODS.monitorsUnsnoozeAlert,
-    }),
     /** A finished year, so a saved answer is never read again. */
     wrappedHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:wrapped-history",
