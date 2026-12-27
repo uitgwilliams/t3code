@@ -13,6 +13,7 @@ import "~/index.css";
 import { act, fakeTimers, render } from "../../../test/render";
 import { serverEnvironment } from "../../state/server";
 import {
+  MonitorAlertCountBadge,
   MonitorAlertsPopover,
   MonitorAlertsPopoverView,
   MonitorOverviewAlertBanner,
@@ -37,6 +38,34 @@ function makeView(state: MonitorAlertsState | null, connected = true): MonitorAl
 }
 
 describe("MonitorAlertsPopoverView", () => {
+  it("uses opaque, outlined count pills with distinct warning and unreachable tones", async () => {
+    await using screen = await render(
+      <>
+        <MonitorAlertCountBadge count={1} tone="warn" />
+        <MonitorAlertCountBadge count={12} tone="off" />
+      </>,
+    );
+    const warning = getComputedStyle(screen.getByText("1", { exact: true }).element());
+    const unreachable = getComputedStyle(screen.getByText("12", { exact: true }).element());
+    const canvas = document.createElement("canvas").getContext("2d")!;
+    const alpha = (color: string) => {
+      canvas.clearRect(0, 0, 1, 1);
+      canvas.fillStyle = color;
+      canvas.fillRect(0, 0, 1, 1);
+      return canvas.getImageData(0, 0, 1, 1).data[3];
+    };
+
+    for (const style of [warning, unreachable]) {
+      expect(alpha(style.backgroundColor)).toBe(255);
+      expect(style.borderTopStyle).toBe("solid");
+      expect(style.borderTopWidth).toBe("1px");
+      expect(alpha(style.borderTopColor)).toBe(255);
+      expect(style.borderTopColor).not.toBe(style.backgroundColor);
+    }
+    expect(warning.color).not.toBe(unreachable.color);
+    expect(warning.borderTopColor).not.toBe(unreachable.borderTopColor);
+  });
+
   it("lists active, snoozed, and quiet cantTell items", async () => {
     const state: MonitorAlertsState = {
       active: [
