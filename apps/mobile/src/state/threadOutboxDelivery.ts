@@ -749,7 +749,7 @@ const settledCreationOutcomeKeysAtom = Atom.make((get): ReadonlyArray<string> =>
 function deliveredSequence(
   result: AtomCommandResult<{ readonly sequence?: number }, unknown>,
 ): number | undefined {
-  return AsyncResult.isSuccess(result) ? result.value.sequence : undefined;
+  return AsyncResult.isSuccess(result) ? result.value?.sequence : undefined;
 }
 
 const deliveryCommand = <W, A, E>(
@@ -838,6 +838,7 @@ export function createThreadOutboxDelivery(): {
   // Existing-thread turns the server accepted but whose outbox removal has
   // not landed; the next pass retries only the removal, never the send.
   const acknowledgedExistingThreadMessageIds = new Set<MessageId>();
+  const modeWriteSequences = new Map<string, number>();
   // Revision and workspace each new task's launch carried. Launch replays by command id, so an
   // unedited task whose reply was lost is resent in that workspace, not handed back.
   const launchedCreations = new Map<
@@ -945,9 +946,11 @@ export function createThreadOutboxDelivery(): {
   });
 
   const sendQueuedMessage = Effect.fn("ThreadOutbox.sendQueuedMessage")(function* (
-    queuedMessage: QueuedThreadMessage,
+    originalMessage: QueuedThreadMessage,
     thread: EnvironmentThreadShell,
   ) {
+    let queuedMessage = originalMessage;
+    const threadKey = scopedThreadKey(originalMessage.environmentId, originalMessage.threadId);
     const initialMessages = yield* Effect.promise(() => getMessages());
     const hasAccess = () =>
       readEnvironmentScope(queuedMessage.environmentId, AuthOrchestrationOperateScope);
@@ -961,11 +964,19 @@ export function createThreadOutboxDelivery(): {
     const settings = resolveQueuedThreadSettings(queuedMessage, thread, serverConfig.providers);
     const useThreadSettings = queuedMessageUsesThreadSettings(queuedMessage);
     const expectedRuntimeMode = queuedMessage.expectedRuntimeMode;
+    const revision = threadOutboxRevision(queuedMessage.messageId);
     if (
       expectedRuntimeMode !== undefined &&
       expectedRuntimeMode !== thread.runtimeMode &&
       isRuntimeModeAbove(settings.runtimeMode, thread.runtimeMode)
     ) {
+      const sequence = modeWriteSequences.get(threadKey);
+      if (
+        sequence !== undefined &&
+        (appAtomRegistry.get(threadEnvironment.snapshotAtom(queuedMessage.environmentId))
+          ?.snapshotSequence ?? sequence) < sequence
+      )
+        return yield* retryDelivery;
       return yield* restoreQueuedMessage(
         queuedMessage,
         initialMessages(msg("Thread permissions changed after queueing. Nothing was sent.")),
@@ -1015,6 +1026,21 @@ export function createThreadOutboxDelivery(): {
         }
         return yield* retryDelivery;
       }
+      const sequence = deliveredSequence(runtimeResult);
+      if (sequence !== undefined) modeWriteSequences.set(threadKey, sequence);
+    }
+
+    if (
+      !useThreadSettings &&
+      expectedRuntimeMode !== undefined &&
+      queuedMessage.runtimeMode !== undefined
+    ) {
+      const { runtimeMode: _, expectedRuntimeMode: __, ...updated } = queuedMessage;
+      // Save before dispatch so a lost message reply can only retry the message.
+      if (!(yield* Effect.promise(() => updateThreadOutboxMessage(updated, revision)))) {
+        return;
+      }
+      queuedMessage = updated;
     }
 
     if (settings.interactionMode !== thread.interactionMode) {
@@ -1179,6 +1205,7 @@ export function createThreadOutboxDelivery(): {
       );
     }
     acknowledgedExistingThreadMessageIds.add(persistedMessage.messageId);
+    if (queuedMessage !== originalMessage) yield* forgetCloudQueuedMessage(originalMessage);
     const outcome = yield* completeQueuedMessageDelivery(
       persistedMessage,
       deliveryRevision,
@@ -1686,6 +1713,9 @@ export function createThreadOutboxDelivery(): {
     readyEnvironmentIds = ready;
 
     const queuedMessageIds = new Set(queued.map((message) => message.messageId));
+    for (const key of modeWriteSequences.keys()) {
+      if (!queuedMessagesByThreadKey[key]) modeWriteSequences.delete(key);
+    }
     for (const messageId of acknowledgedExistingThreadMessageIds) {
       if (!queuedMessageIds.has(messageId)) acknowledgedExistingThreadMessageIds.delete(messageId);
     }

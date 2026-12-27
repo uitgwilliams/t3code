@@ -1,6 +1,7 @@
 import { AuthOrchestrationOperateScope } from "@t3tools/contracts/auth";
 import {
   EnvironmentId,
+  CommandId,
   MessageId,
   ProjectId,
   RunId,
@@ -21,6 +22,7 @@ import {
 } from "../../../../packages/client-runtime/src/state/orchestrationV2TestFixtures";
 import type { DraftComposerImageAttachment } from "../lib/composerImages";
 import type { QueuedRunEdit } from "./queued-run-edit";
+import type { QueuedThreadMessage } from "./thread-outbox-model";
 import {
   type PendingThreadRequests,
   sendApprovalFeedback,
@@ -51,7 +53,7 @@ const state = vi.hoisted(() => ({
   serverConfig: null as ServerConfig | null,
   projection: null as OrchestrationV2ThreadProjection | null,
   pendingRequests: { approvals: [], userInputs: [] } as PendingThreadRequests,
-  enqueue: vi.fn(async () => undefined),
+  enqueue: vi.fn(async (_message: QueuedThreadMessage) => undefined),
   queuedEdit: null as QueuedRunEdit | null,
   editQueuedRun: vi.fn(),
   freshPending: false,
@@ -281,7 +283,16 @@ vi.mock("./use-thread-outbox", async () => {
   const { Atom } = await import("effect/reactivity");
   return { dispatchingQueuedMessageIdsAtom: Atom.make({}), useThreadOutboxMessages: () => ({}) };
 });
-vi.mock("./thread-outbox", () => ({ enqueueThreadOutboxMessage: state.enqueue }));
+vi.mock("./thread-outbox", async () => {
+  const { Atom } = await import("effect/reactivity");
+  const queuedMessagesByThreadKeyAtom = Atom.make<
+    Record<string, ReadonlyArray<QueuedThreadMessage>>
+  >({}).pipe(Atom.keepAlive);
+  return {
+    threadOutboxManager: { queuedMessagesByThreadKeyAtom },
+    enqueueThreadOutboxMessage: state.enqueue,
+  };
+});
 vi.mock("./composer-attachment-uploads", async () => {
   const { Atom } = await import("effect/reactivity");
   return {
@@ -355,6 +366,7 @@ import { ChildThreadApprovals } from "../features/threads/ChildThreadApprovals";
 import { Alert } from "react-native";
 import { clearThreadComposerError, threadComposerErrorsAtom } from "./thread-composer-error";
 import { useThreadComposerState } from "./use-thread-composer-state";
+import { threadOutboxManager } from "./thread-outbox";
 import {
   pendingRequestErrorsAtom,
   useSelectedThreadRequests,
@@ -373,6 +385,7 @@ beforeEach(() => {
   state.queuedEdit = null;
   state.grantedEnvironments = new Set(["primary"]);
   state.connectionState = "connected";
+  appAtomRegistry.set(threadOutboxManager.queuedMessagesByThreadKeyAtom, {});
   state.draft = {
     text: "Keep my draft",
     attachments: [],
@@ -665,6 +678,41 @@ describe("mobile task permissions", () => {
       "secondary:thread",
       expect.objectContaining({ clearRuntimeMode: true }),
     );
+  });
+
+  it("captures the last queued permission pick when sending again offline", async () => {
+    state.connectionState = "disconnected";
+    const original = state.thread.runtimeMode;
+    state.thread.runtimeMode = "approval-required";
+    try {
+      state.draft.runtimeMode = "auto";
+      const composer = useThreadComposerState(NO_SIDE_CHATS);
+      expect(await composer.onSendMessage()).toBe("message");
+      const first = state.enqueue.mock.calls[0]![0];
+      const laterLegacyRecord = {
+        ...first,
+        messageId: MessageId.make("legacy"),
+        commandId: CommandId.make("legacy"),
+        runtimeMode: "approval-required",
+        expectedRuntimeMode: undefined,
+      } as const;
+      appAtomRegistry.set(threadOutboxManager.queuedMessagesByThreadKeyAtom, {
+        "secondary:thread": [first, laterLegacyRecord],
+      });
+      state.draft.runtimeMode = "full-access";
+      expect(await composer.onSendMessage()).toBe("message");
+      expect(state.enqueue).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({ runtimeMode: "auto", expectedRuntimeMode: "approval-required" }),
+      );
+      expect(state.enqueue).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({ runtimeMode: "full-access", expectedRuntimeMode: "auto" }),
+      );
+    } finally {
+      state.thread.runtimeMode = original;
+      appAtomRegistry.set(threadOutboxManager.queuedMessagesByThreadKeyAtom, {});
+    }
   });
 
   // `t3` in a folder makes one empty thread there on Codex, whether or not Codex is installed.

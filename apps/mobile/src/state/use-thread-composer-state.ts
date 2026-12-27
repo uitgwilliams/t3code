@@ -151,7 +151,7 @@ import {
   useThreadStructureValue,
 } from "./use-thread-detail";
 import { useThreadSelection } from "./use-thread-selection";
-import { enqueueThreadOutboxMessage } from "./thread-outbox";
+import { enqueueThreadOutboxMessage, threadOutboxManager } from "./thread-outbox";
 import { hasComposerDraftOperations } from "./composerDraftOperations";
 import { dispatchingQueuedMessageIdsAtom, useThreadOutboxMessages } from "./use-thread-outbox";
 import { useAtomCommand } from "./use-atom-command";
@@ -1203,6 +1203,9 @@ export function useThreadComposerState(input: {
     if (routedLead === null) onWillEnqueue?.();
     clearThreadComposerError(threadKey);
     const pickedMode = routedLead === null ? draft.runtimeMode : undefined;
+    const pending = appAtomRegistry.get(threadOutboxManager.queuedMessagesByThreadKeyAtom)[
+      threadKey
+    ];
     const enqueuePromise = enqueueThreadOutboxMessage({
       environmentId: routedLead?.environmentId ?? selectedThreadShell.environmentId,
       threadId: routedLead?.id ?? selectedThreadShell.id,
@@ -1215,7 +1218,14 @@ export function useThreadComposerState(input: {
       modelSelection: routedLead?.modelSelection ?? modelSelection,
       ...(pickedMode === undefined
         ? {}
-        : { runtimeMode: pickedMode, expectedRuntimeMode: thread.runtimeMode }),
+        : {
+            runtimeMode: pickedMode,
+            expectedRuntimeMode:
+              pending?.findLast(
+                (entry) =>
+                  entry.runtimeMode !== undefined && entry.expectedRuntimeMode !== undefined,
+              )?.runtimeMode ?? thread.runtimeMode,
+          }),
       interactionMode: DEFAULT_PROVIDER_INTERACTION_MODE,
       ...(routedLead !== null
         ? { dispatchMode: "queue" as const }
