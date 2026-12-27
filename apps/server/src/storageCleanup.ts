@@ -592,6 +592,7 @@ const make = Effect.gen(function* () {
     ...(yield* SweepLimits),
   };
   const orphanSizes = new Map<string, number | null>();
+  const timedOutOrphans = new Set<string>();
 
   const isWindows = platform === "win32";
   // Node's callback realpath lstats every ancestor on each call; on Linux the native one does
@@ -1155,17 +1156,25 @@ const make = Effect.gen(function* () {
     let firstMeasurement = true;
     const measure = (target: string) => measureWorktree(target, false, undefined, fs);
     const refresh = trigger === "manual" ? [...orphanSizes] : [];
-    for (const [key, { path }] of reported) {
-      if (orphanSizes.has(key)) continue;
+    const unmeasured = [
+      ...[...reported].filter(([key]) => !orphanSizes.has(key) && !timedOutOrphans.has(key)),
+      ...[...timedOutOrphans].flatMap((key) => {
+        const orphan = reported.get(key);
+        return orphan === undefined || orphanSizes.has(key) ? [] : [[key, orphan] as const];
+      }),
+    ];
+    for (const [key, { path }] of unmeasured) {
       const remaining = measurementDeadline - (yield* Clock.currentTimeMillis);
       if (!firstMeasurement && remaining <= 0) break;
       if ((yield* budget.checkTimeAndMemory()) !== null) break;
-      const measured = yield* firstMeasurement
-        ? measureWorktreeBounded(path, false, undefined, fs).pipe(Effect.asSome)
-        : measure(path).pipe(Effect.timeoutOption(remaining));
+      const measured = yield* measure(path).pipe(
+        Effect.timeoutOption(firstMeasurement ? "30 seconds" : remaining),
+      );
       firstMeasurement = false;
       if (!(yield* canRead)) break;
+      timedOutOrphans.delete(key);
       if (Option.isSome(measured)) orphanSizes.set(key, measured.value.bytes);
+      else timedOutOrphans.add(key);
     }
     for (const [key, bytes] of refresh) {
       const orphan = reported.get(key);
@@ -1191,10 +1200,10 @@ const make = Effect.gen(function* () {
         files: null,
       });
     }
-    if (!stopped())
-      for (const key of orphanSizes.keys()) {
-        if (!reported.has(key)) orphanSizes.delete(key);
-      }
+    if (!stopped()) {
+      for (const key of orphanSizes.keys()) if (!reported.has(key)) orphanSizes.delete(key);
+      for (const key of timedOutOrphans) if (!reported.has(key)) timedOutOrphans.delete(key);
+    }
   });
 
   // Use two small Git reads: statusDetailsLocal also diffs and counts for every worktree.
@@ -2838,7 +2847,11 @@ const make = Effect.gen(function* () {
         }
         return unpublished === null ? "unpublished commits" : null;
       },
-      Effect.orElseSucceed(() => "unpublished commits"),
+      Effect.catch((error) =>
+        Effect.logWarning("storage cleanup publication check failed", { error }).pipe(
+          Effect.as("publication check could not be completed"),
+        ),
+      ),
     );
     // A cwd in a deleted folder cannot be resolved, so stored spellings are compared too.
     const occupiesKey = (
@@ -4697,13 +4710,13 @@ const make = Effect.gen(function* () {
             bytes: null,
             files: null,
           };
-    if (deferredEntry !== undefined) entries.push(deferredEntry);
     const counts = { removed: 0, kept: 0, failed: 0 };
     let bytesFreed = 0;
     for (const entry of entries) {
       counts[entry.outcome]++;
       bytesFreed += entry.bytesFreed ?? (entry.outcome === "kept" ? 0 : (entry.bytes ?? 0));
     }
+    if (deferredEntry !== undefined) entries.push(deferredEntry);
     const priority = (entry: StorageCleanupReportEntry) =>
       entry.outcome === "failed"
         ? 0
