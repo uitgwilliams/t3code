@@ -13,6 +13,7 @@ import type {
   OrchestrationV2DomainEvent,
   OrchestrationV2Notification,
 } from "@t3tools/contracts/orchestrationV2";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -28,6 +29,9 @@ import * as TestClock from "effect/testing/TestClock";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
+import * as EffectOutbox from "./EffectOutbox.ts";
+import * as EffectWorker from "./EffectWorker.ts";
+import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -108,6 +112,115 @@ const makeGuard = Effect.fnUntraced(function* () {
 });
 
 describe("ProviderContinuationService", () => {
+  it.effect.each(["completed", "running", "cancelled"] as const)(
+    "settles a delegated trial left %s, including a legacy continuation",
+    (status) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+        const sink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        yield* createThread(threadId);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("parent-start"),
+          threadId,
+          messageId: MessageId.make("parent-start"),
+          text: "Delegate a trial",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const parent = (yield* orchestrator.getThreadProjection(threadId)).runs[0]!;
+        yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make("delegate-trial"),
+          parentThreadId: threadId,
+          parentRunId: parent.id,
+          parentNodeId: parent.rootNodeId!,
+          task: "Run the trial",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          completionWake: "always",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const childId = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!
+          .childThreadId!;
+        const child = (yield* orchestrator.getThreadProjection(childId)).runs[0]!;
+        const effectId = `effect:restart-continuation:${child.id}`;
+        yield* sink.writeWithEffects({
+          events: [
+            {
+              id: EventId.make("trial-state"),
+              type: "run.updated",
+              threadId: childId,
+              runId: child.id,
+              occurredAt: now,
+              payload: {
+                ...child,
+                status,
+                startedAt: now,
+                completedAt: status === "running" ? null : now,
+                modelSelection: {
+                  ...modelSelection,
+                  options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }],
+                },
+              },
+            },
+          ],
+          effects:
+            status === "completed"
+              ? []
+              : [
+                  {
+                    id: effectId,
+                    threadId: childId,
+                    commandId: CommandId.make("legacy"),
+                    request: {
+                      type: "provider-runtime.continue",
+                      sourceRunId: child.id,
+                      processLossCount: 0,
+                    },
+                  },
+                ],
+        });
+        if (status === "cancelled") {
+          yield* recovery.prepareForShutdown;
+          yield* recovery.reconcile("shutdown");
+        }
+        yield* recovery.recover;
+        yield* orchestrator.recoverDelegatedTasks;
+        if (status !== "completed") {
+          yield* (yield* EffectWorker.OrchestrationEffectWorkerV2).runOnce({ lane: "turns" });
+          assert.equal(Option.getOrUndefined(yield* outbox.get(effectId))?.status, "succeeded");
+        }
+        yield* recovery.recover;
+        yield* orchestrator.recoverDelegatedTasks;
+        const result = yield* orchestrator.getThreadProjection(childId);
+        assert.lengthOf(result.runs, 1, "the saved effect offered no new trial prompt");
+        assert.equal(result.runs[0]?.status, status === "running" ? "failed" : status);
+        assert.lengthOf(
+          result.contextTransfers.filter((transfer) => transfer.type === "subagent_result"),
+          1,
+        );
+        const task = (yield* orchestrator.getThreadProjection(threadId)).subagents[0]!;
+        assert.equal(task.status, status === "running" ? "failed" : status);
+        if (status === "running")
+          assert.equal(
+            task.result,
+            "T3 Code restarted before this OpenCode trial finished. The trial was ended and will not resume.",
+          );
+      }).pipe(
+        Effect.provide(
+          harnessLayer("trial-restart-delivery", { continueThreadsAfterServerUpdate: true }),
+        ),
+      ),
+  );
+
   it.effect("delivers a message_text wake as a real prompt, not a buffered wake", () =>
     Effect.gen(function* () {
       yield* createThread(threadId);

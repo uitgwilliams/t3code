@@ -1,3 +1,4 @@
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import type { ProjectThreadAwarenessV2Input } from "@t3tools/shared/agentAwareness";
 import {
   type PlanId,
@@ -615,6 +616,8 @@ export interface ProjectionProviderControlTarget {
   readonly attemptId?: RunAttemptId;
   readonly messageId?: MessageId;
 }
+
+export const OPENCODE_TRIAL_ENDED = "opencode_trial_ended";
 
 export type ProjectionRuntimeRecoveryState = Pick<
   OrchestrationV2ThreadProjection,
@@ -3768,6 +3771,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     "$.answersRuntimeRequestId",
                   ),
                 )}
+              WHERE NOT (
+                orchestration_v2_projection_runs.status IN ('failed', 'rolled_back')
+                AND excluded.status NOT IN ('failed', 'rolled_back')
+                AND EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items AS failure
+                  WHERE failure.run_id = excluded.run_id AND failure.thread_id = excluded.thread_id AND failure.type = 'error'
+                    AND json_extract(failure.payload_json, '$.failure.code') = ${OPENCODE_TRIAL_ENDED})
+              )
             `);
               break;
             }
@@ -5434,6 +5444,11 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       return { query, turnDeferredWorkByAnchorId };
     });
 
+    const savedTrial = (payload: Statement.Fragment) => sql`EXISTS (
+      SELECT 1 FROM json_each(CASE WHEN json_valid(${payload}) THEN ${payload} END, '$.modelSelection.options')
+      WHERE key = ${OPENCODE_TRIAL_SANDBOX_OPTION} OR
+        CASE WHEN type = 'object' THEN json_extract(value, '$.id') END = ${OPENCODE_TRIAL_SANDBOX_OPTION})`;
+
     const turnItemPredicates = (threadId: ThreadId, filter: ProjectionRecordFilter | undefined) =>
       sql`
         ${
@@ -5457,7 +5472,14 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             AND json_extract(payload_json, '$.source.launchedThreadId') IS NOT NULL)
           OR (type = 'notification' AND status IN ('pending', 'cancelled')
             AND json_type(payload_json, '$.steerMessageId') = 'text')
-          ELSE 0 END`
+          ELSE 0 END
+          AND NOT EXISTS (
+            SELECT 1 FROM orchestration_v2_projection_threads AS owner
+            WHERE owner.thread_id = ${threadId} AND ${savedTrial(sql`owner.payload_json`)}
+            UNION ALL
+            SELECT 1 FROM orchestration_v2_projection_runs AS owner
+            WHERE owner.run_id = orchestration_v2_projection_turn_items.run_id AND ${savedTrial(sql`owner.payload_json`)}
+          )`
             : sql``
         }
         ${filter?.turnItemStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemStatuses)}))`}
@@ -7738,6 +7760,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             )
             AND json_valid(item.payload_json)
             AND json_extract(item.payload_json, '$.failure.class') = 'usage_limit'
+            ${options.activeLimitsOnly ? sql`` : sql`AND NOT ${savedTrial(sql`t.payload_json`)} AND NOT ${savedTrial(sql`r.payload_json`)}`}
             AND ${
               options.activeLimitsOnly
                 ? sql`(julianday(json_extract(item.payload_json, '$.failure.resetAt')) > julianday(${DateTime.formatIso(options.now)})
@@ -8097,10 +8120,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                       THEN json_array_length(payload_json, '$.extensionStatuses') > 0
                       ELSE 0 END)
                 )
-                SELECT thread_id FROM (${recoveryRuns})
-                -- A held queue already went through recovery.
-                WHERE status <> 'queued' OR CASE WHEN json_valid(payload_json)
-                  THEN json_extract(payload_json, '$.queueHeld') IS NOT 1
+                SELECT candidate.thread_id FROM (${recoveryRuns}) AS candidate
+                -- A held queue already went through recovery unless it belongs to a trial.
+                WHERE status <> 'queued' OR CASE WHEN json_valid(candidate.payload_json)
+                  THEN json_extract(candidate.payload_json, '$.queueHeld') IS NOT 1
+                    OR ${savedTrial(sql`candidate.payload_json`)}
+                    OR EXISTS (
+                      SELECT 1 FROM orchestration_v2_projection_threads AS owner
+                      WHERE owner.thread_id = candidate.thread_id AND ${savedTrial(sql`owner.payload_json`)}
+                    )
                   ELSE 1 END
                 UNION ALL
                 SELECT thread_id FROM orchestration_v2_projection_runtime_requests

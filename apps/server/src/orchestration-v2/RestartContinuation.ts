@@ -5,6 +5,7 @@ import {
   isOrchestrationV2WorkActive,
   type OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type {
@@ -38,6 +39,13 @@ const CONTINUE_PROMPT =
 
 const MAX_CONTINUATION_CHAIN = 3;
 const CONTINUATION_LOOP_WINDOW_MS = 5 * 60 * 1_000;
+
+export const hasOpenCodeTrialOption = (
+  ...selections: ReadonlyArray<OrchestrationV2Run["modelSelection"]>
+) =>
+  selections.some((selection) =>
+    selection.options?.some((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION),
+  );
 
 export function restartContinuationBlocked(
   ...args: Parameters<typeof restartContinuationBlockReason>
@@ -147,7 +155,7 @@ export function restartContinuationRun(
         : latest,
     undefined,
   );
-  if (!run) return;
+  if (!run || hasOpenCodeTrialOption(run.modelSelection, projection.thread.modelSelection)) return;
   const preparedContinuation =
     run.status === "starting" && run.restartContinuationOfRunId !== undefined;
   const settled = run.status === "completed" || run.status === "waiting";
@@ -232,6 +240,8 @@ export const continueRestartedRun = Effect.fn("RestartContinuation.continueResta
       return yield* skip("already-dispatched");
     const source = projection.runs.find((run) => run.id === input.sourceRunId);
     if (!source) return yield* skip("source-not-found");
+    if (hasOpenCodeTrialOption(source.modelSelection, projection.thread.modelSelection))
+      return yield* skip("opencode-trial");
     if (
       !isRestartContinuationSource(source, projection.providerTurns) &&
       !continuationFailedBeforePrompt(source, projection.providerTurns)

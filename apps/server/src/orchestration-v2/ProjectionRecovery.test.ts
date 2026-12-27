@@ -1,8 +1,11 @@
 import { assert, it } from "@effect/vitest";
 import {
+  CheckpointScopeId,
   CommandId,
   ContextTransferId,
   EventId,
+  GitRefName,
+  ScheduledTaskId,
   MessageId,
   NodeId,
   ProjectId,
@@ -21,6 +24,7 @@ import type {
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as DateTime from "effect/DateTime";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -1486,6 +1490,318 @@ const completeUsage = {
   inputTokens: 12,
   outputTokens: 4,
 } as const;
+const openCodeInstance = ProviderInstanceId.make("opencode");
+const ordinaryOpenCode = { instanceId: openCodeInstance, model: "go/model" };
+const trialSelection = (value: string | boolean) => ({
+  ...ordinaryOpenCode,
+  options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value }],
+});
+
+const trialRecoveryCases = [
+  { name: "preparing a worktree", status: "preparing" },
+  { name: "starting", status: "starting", sender: "agent" },
+  { name: "possibly sent to the provider", sender: "agent" },
+  { name: "active mid-run", turn: true },
+  { name: "visible answer", turn: true, answer: true, status: "waiting" },
+  { name: "durably complete", turn: true, answer: true, status: "completed" },
+  { name: "planned drain with a legacy effect", turn: true, shutdown: true, saved: true },
+  { name: "possibly sent by a person", sender: "user" },
+  { name: "possibly sent by a schedule", sender: "schedule" },
+  { name: "queued PR wake", sender: "pr", status: "queued" },
+  { name: "unsent PR wake", sender: "pr", status: "starting" },
+  { name: "possibly sent PR wake", sender: "pr" },
+  { name: "older continuation after a crash", sender: "agent", continuation: true },
+  { name: "older continuation after a drain", sender: "agent", continuation: true, shutdown: true },
+  { name: "continuation disabled", turn: true, enabled: false },
+  { name: "invalid run option", turn: true, invalid: true },
+  { name: "ordinary OpenCode starting", ordinary: true, status: "starting", sender: "agent" },
+  { name: "ordinary OpenCode active", ordinary: true, turn: true },
+  { name: "ordinary OpenCode draining", ordinary: true, turn: true, shutdown: true, saved: true },
+] satisfies ReadonlyArray<{
+  name: string;
+  status?: OrchestrationV2Run["status"];
+  sender?: "agent" | "user" | "schedule" | "pr";
+  turn?: boolean;
+  answer?: boolean;
+  shutdown?: boolean;
+  saved?: boolean;
+  continuation?: boolean;
+  enabled?: boolean;
+  invalid?: boolean;
+  ordinary?: boolean;
+}>;
+
+it.effect.each(trialRecoveryCases)(
+  "recovers OpenCode $name",
+  ({
+    status = "running" as const,
+    sender,
+    turn,
+    answer,
+    shutdown,
+    saved,
+    continuation,
+    enabled = true,
+    invalid,
+    ordinary,
+  }) =>
+    Effect.gen(function* () {
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      const sink = yield* EventSink.EventSinkV2;
+      const sql = yield* SqlClient.SqlClient;
+      const now = yield* DateTime.now;
+      const selection = ordinary
+        ? ordinaryOpenCode
+        : trialSelection(
+            invalid ? false : shutdown ? "opencode-trial-rw-sandbox" : "opencode-trial-ro",
+          );
+      const threadId = yield* createThread("trial", {
+        providerInstanceId: openCodeInstance,
+        modelSelection: invalid ? ordinaryOpenCode : selection,
+      });
+      const providerThreadId = ProviderThreadId.make("provider-thread:trial");
+      const providerSessionId = ProviderSessionId.make("session:trial");
+      const activeAttemptId = RunAttemptId.make("attempt:trial");
+      const nodeId = NodeId.make("node:trial");
+      const turnId = ProviderTurnId.make("turn:trial");
+      const messageId = MessageId.make(
+        sender === "pr" ? "message:pr-watch:trial" : "message:trial",
+      );
+      const startedAt =
+        status === "running" || status === "waiting" || status === "completed" ? now : null;
+      const source = continuation
+        ? yield* createRun(threadId, "cancelled", {
+            providerInstanceId: openCodeInstance,
+            modelSelection: selection,
+            completedAt: now,
+          })
+        : undefined;
+      const runId = yield* createRun(threadId, status, {
+        providerInstanceId: openCodeInstance,
+        modelSelection: invalid ? selection : ordinaryOpenCode,
+        providerThreadId,
+        activeAttemptId,
+        rootNodeId: nodeId,
+        userMessageId: messageId,
+        startedAt,
+        ...(source ? { ordinal: 2, restartContinuationOfRunId: source } : {}),
+        ...(status === "preparing"
+          ? { workspacePreparation: { type: "worktree", baseRef: GitRefName.make("main") } }
+          : {}),
+        ...(status === "queued" ? { queueHeld: true, queuePosition: 1 } : {}),
+      });
+      const driver = ProviderDriverKind.make("opencode");
+      const base = {
+        threadId,
+        runId,
+        nodeId,
+        driver,
+        providerInstanceId: openCodeInstance,
+        occurredAt: now,
+      };
+      const apply = <Type extends OrchestrationV2DomainEvent["type"]>(
+        label: string,
+        type: Type,
+        payload: (OrchestrationV2DomainEvent & { type: Type })["payload"],
+      ) =>
+        projections.apply({
+          ...base,
+          id: EventId.make(label),
+          type,
+          payload,
+        } as OrchestrationV2DomainEvent);
+      if (status !== "queued") {
+        yield* apply("session", "provider-session.attached", {
+          id: providerSessionId,
+          driver,
+          providerInstanceId: openCodeInstance,
+          status: "ready",
+          cwd: "/workspace",
+          model: selection.model,
+          capabilities: CodexProviderCapabilities,
+          createdAt: now,
+          updatedAt: now,
+          lastError: null,
+        });
+        yield* apply("provider-thread", "provider-thread.updated", {
+          id: providerThreadId,
+          appThreadId: threadId,
+          ownerNodeId: null,
+          driver,
+          providerInstanceId: openCodeInstance,
+          providerSessionId,
+          nativeThreadRef: { driver, nativeId: "native-trial", strength: "strong" },
+          nativeConversationHeadRef: null,
+          status: "active",
+          firstRunOrdinal: 1,
+          lastRunOrdinal: 1,
+          handoffIds: [],
+          forkedFrom: null,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+      yield* apply("attempt", "run-attempt.created", {
+        id: activeAttemptId,
+        runId,
+        rootNodeId: nodeId,
+        providerThreadId,
+        providerInstanceId: openCodeInstance,
+        providerTurnId: turn ? turnId : null,
+        attemptOrdinal: 1,
+        reason: "initial",
+        status: startedAt ? "running" : "pending",
+        startedAt,
+        completedAt: null,
+      });
+      if (turn)
+        yield* apply("turn", "provider-turn.updated", {
+          id: turnId,
+          providerThreadId,
+          nodeId,
+          runAttemptId: activeAttemptId,
+          nativeTurnRef: null,
+          ordinal: 1,
+          status: status === "completed" || answer ? "completed" : "running",
+          startedAt: now,
+          completedAt: status === "completed" || answer ? now : null,
+        });
+      for (const role of answer ? (["user", "assistant"] as const) : (["user"] as const)) {
+        yield* apply(role, "message.updated", {
+          id: role === "user" ? messageId : MessageId.make("visible-answer"),
+          threadId,
+          runId,
+          nodeId,
+          role,
+          text: role === "user" ? "Prompt" : "Visible answer",
+          attachments: [],
+          streaming: role === "assistant" && status !== "completed",
+          createdAt: now,
+          updatedAt: now,
+          createdBy: sender === "user" ? "user" : "agent",
+          creationSource: sender === "agent" ? "mcp" : "server",
+          ...(sender === "schedule" ? { scheduledTaskId: ScheduledTaskId.make("schedule") } : {}),
+          ...(sender === "pr"
+            ? {
+                notification: {
+                  source: {
+                    kind: "monitor",
+                    pullRequest: {
+                      host: "github.com",
+                      repository: "acme/app",
+                      number: 42,
+                      watchStartedAt: DateTime.formatIso(now),
+                      headSha: null,
+                    },
+                  },
+                  outcome: "updated",
+                  summary: "PR updated",
+                },
+              }
+            : {}),
+        });
+      }
+      const offered = () => sql<{ readonly effect_type: string }>`
+        SELECT effect_type FROM orchestration_v2_effect_outbox
+        WHERE thread_id = ${threadId} AND status IN ('pending', 'running')
+          AND effect_type IN ('provider-turn.start', 'provider-runtime.continue')
+      `;
+      if (shutdown) {
+        yield* recovery.prepareForShutdown;
+        assert.lengthOf(yield* offered(), ordinary ? 1 : 0, "drain prepared a follow-up");
+      }
+      if (!ordinary && sender !== undefined && status !== "queued") {
+        yield* sink.writeWithEffects({
+          events: [],
+          effects: [
+            {
+              id: "lost-start",
+              commandId: CommandId.make("lost-start"),
+              threadId,
+              request: { type: "provider-turn.start", runId },
+            },
+          ],
+        });
+        if (startedAt !== null) {
+          const outbox = yield* EffectOutbox.EffectOutboxV2;
+          assert.isTrue(Option.isSome(yield* outbox.claimNext({ workerId: "lost-worker" })));
+        }
+      }
+      if (saved && !ordinary)
+        yield* sink.writeWithEffects({
+          events: [],
+          effects: [
+            {
+              id: `effect:restart-continuation:${runId}`,
+              threadId,
+              commandId: CommandId.make("legacy"),
+              request: {
+                type: "provider-runtime.continue",
+                sourceRunId: runId,
+                processLossCount: 0,
+              },
+            },
+          ],
+        });
+      if (status === "waiting")
+        yield* sink.writeWithEffects({
+          events: [],
+          effects: [
+            {
+              id: `effect:checkpoint.capture:${runId}`,
+              commandId: CommandId.make(`command:effect:checkpoint.capture:${runId}`),
+              threadId,
+              request: {
+                type: "checkpoint.capture",
+                runId,
+                scopeId: CheckpointScopeId.make("scope"),
+              },
+            },
+          ],
+        });
+      if (shutdown) yield* recovery.reconcile("shutdown");
+      yield* recovery.reconcile("startup");
+      const first = yield* projections.getThreadProjection(threadId);
+      assert.equal(
+        first.runs.find((run) => run.id === runId)?.status,
+        ordinary
+          ? status === "starting"
+            ? "starting"
+            : "cancelled"
+          : status === "completed"
+            ? "completed"
+            : status === "queued"
+              ? "cancelled"
+              : "failed",
+      );
+      assert.lengthOf(yield* offered(), ordinary || saved ? 1 : 0);
+      if (ordinary || status === "completed" || status === "queued") return;
+      const run = first.runs.find((run) => run.id === runId)!;
+      assert.deepEqual(run.startedAt, startedAt);
+      assert.deepEqual(run.modelSelection, invalid ? selection : ordinaryOpenCode);
+      assert.equal(
+        first.attempts.find((attempt) => attempt.id === activeAttemptId)?.status,
+        "failed",
+      );
+      assert.include(
+        first.turnItems.find((item) => item.type === "error")?.failure.message,
+        shutdown
+          ? "T3 Code shut down before this OpenCode trial finished."
+          : "T3 Code restarted before this OpenCode trial finished.",
+      );
+      if (status === "waiting") {
+        yield* apply("late-completion", "run.updated", { ...run, status: "completed" });
+      }
+      yield* recovery.reconcile("startup");
+      assert.deepEqual(
+        (yield* projections.getThreadProjection(threadId)).runs.find((run) => run.id === runId),
+        run,
+      );
+      assert.lengthOf(yield* offered(), saved ? 1 : 0);
+    }).pipe(Effect.provide(recoveryLayerWith({ continueThreadsAfterServerUpdate: enabled }))),
+);
+
 const recoveryUsageCases: ReadonlyArray<{
   trigger: "startup" | "shutdown";
   usage: TurnTokenUsage | undefined;

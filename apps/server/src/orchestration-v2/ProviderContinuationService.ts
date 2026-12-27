@@ -16,6 +16,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import type * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { delegatedCompletionText, isUndeliveredMailboxSteer } from "./NotificationMailbox.ts";
+import { hasOpenCodeTrialOption } from "./RestartContinuation.ts";
 import { forkParked } from "../serverActivation.ts";
 
 const CONTINUATION_MESSAGE_TEXT = "Background task completed.";
@@ -162,11 +163,16 @@ export const layer = Layer.effectDiscard(
           yield* outbox.awaitRestartContinuations(request.threadId);
         }
         const projection = yield* readContinuation(request);
-        if (projection.thread.archivedAt !== null || projection.thread.deletedAt !== null) {
-          yield* Effect.logInfo("orchestration-v2.provider-continuation.thread-archived", {
-            threadId: request.threadId,
-            providerThreadId: request.providerThreadId,
-          });
+        const { thread, runs } = projection;
+        const trial =
+          hasOpenCodeTrialOption(thread.modelSelection) ||
+          runs.some((run) => hasOpenCodeTrialOption(run.modelSelection));
+        if (trial || thread.archivedAt !== null || thread.deletedAt !== null) {
+          if (!trial)
+            yield* Effect.logInfo("orchestration-v2.provider-continuation.thread-archived", {
+              threadId: request.threadId,
+              providerThreadId: request.providerThreadId,
+            });
           if (request.delegatedCompletion !== undefined) {
             retryAttempts.delete(delegatedCompletionRetryKey(request, request.delegatedCompletion));
           }
