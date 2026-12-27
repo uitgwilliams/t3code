@@ -152,6 +152,29 @@ it.live.skipIf(!isLinux || process.getuid?.() === 0)(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live.skipIf(!isLinux)("removes scratch entries with non-UTF-8 names without warning", () =>
+  Effect.gen(function* () {
+    const { fs, cwd } = yield* makeTempGitWorktree();
+    const warnings: unknown[] = [];
+    const root = yield* Effect.gen(function* () {
+      const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: false });
+      const file = Buffer.concat([Buffer.from(`${trial.directory}/file-`), Buffer.from([0xff])]);
+      const directory = Buffer.concat([
+        Buffer.from(`${trial.directory}/directory-`),
+        Buffer.from([0xfe]),
+      ]);
+      yield* Effect.promise(async () => {
+        await NodeFSP.writeFile(file, "fixture");
+        await NodeFSP.mkdir(directory);
+        await NodeFSP.writeFile(Buffer.concat([directory, Buffer.from("/nested")]), "fixture");
+      });
+      return NodePath.dirname(trial.directory);
+    }).pipe(Effect.scoped, Effect.provide(captureWarnings(warnings)));
+    const rootExists = yield* fs.exists(root);
+    assert.deepStrictEqual({ rootExists, warnings }, { rootExists: false, warnings: [] });
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live.skipIf(!mvExchangeAvailable || process.getuid?.() === 0)(
   "removes read-only write-back scratch before the trial scope closes",
   () =>

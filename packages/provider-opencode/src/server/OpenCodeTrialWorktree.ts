@@ -573,7 +573,7 @@ interface DetachedWorktree {
   readonly writeBack: Effect.Effect<void, TrialWorkspaceError>;
 }
 
-const openScratchEntry = (path: string) =>
+const openScratchEntry = (path: string | Buffer) =>
   NodeFSP.open(path, 0o10000000 | NodeFS.constants.O_NOFOLLOW); // Linux O_PATH
 const mountId = async (fd: number) =>
   /^mnt_id:\s*(\d+)$/m.exec(await NodeFSP.readFile(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1];
@@ -582,7 +582,12 @@ const createScratch = (prefix: string) =>
   Effect.tryPromise({
     try: async () => {
       const path = await NodeFSP.mkdtemp(prefix);
-      return { path, handle: await openScratchEntry(path).catch(() => undefined) };
+      try {
+        return { path, handle: await openScratchEntry(path) };
+      } catch (error) {
+        await NodeFSP.rmdir(path).catch(() => undefined);
+        throw error;
+      }
     },
     catch: workspaceError,
   });
@@ -592,11 +597,14 @@ const removeScratch = ({ path, handle }: Scratch) =>
   Effect.tryPromise({
     try: async () => {
       await using original = handle;
-      if (!original || (await NodeFSP.readlink(fdPath(original.fd))) !== NodePath.resolve(path))
+      if ((await NodeFSP.readlink(fdPath(original.fd))) !== NodePath.resolve(path))
         throw new Error();
       const mount = await mountId(original.fd);
       const identity = await original.stat({ bigint: true });
-      async function remove(entryPath: string, expected?: NodeFS.BigIntStats): Promise<void> {
+      async function remove(
+        entryPath: string | Buffer,
+        expected?: NodeFS.BigIntStats,
+      ): Promise<void> {
         await using entry = await openScratchEntry(entryPath);
         const stat = await entry.stat({ bigint: true });
         if (!mount || (await mountId(entry.fd)) !== mount || (expected && !stable(expected, stat)))
@@ -605,8 +613,8 @@ const removeScratch = ({ path, handle }: Scratch) =>
         const directory = fdPath(entry.fd);
         if ((stat.mode & 0o700n) !== 0o700n)
           await NodeFSP.chmod(directory, Number(stat.mode & 0o7777n) | 0o700);
-        for (const name of await NodeFSP.readdir(directory))
-          await remove(NodePath.join(directory, name));
+        for (const name of await NodeFSP.readdir(directory, { encoding: "buffer" }))
+          await remove(Buffer.concat([Buffer.from(`${directory}/`), name]));
         const after = await entry.stat({ bigint: true });
         if (!stable(after, await NodeFSP.lstat(entryPath, { bigint: true }))) throw new Error();
         await NodeFSP.rmdir(entryPath);
