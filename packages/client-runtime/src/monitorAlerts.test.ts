@@ -207,6 +207,163 @@ describe("partitionMonitorAlerts", () => {
     expect(mixed.cantTell.map((item) => item.id)).toEqual(["memoryPressure:local:"]);
   });
 
+  it("orders controllerFailure ahead of newer warnings and unreachable with error tone, while snoozed and cantTell controller items never turn the badge red", () => {
+    const state: MonitorAlertsState = {
+      active: [
+        alert({
+          id: "machineUnreachable:local:",
+          rule: "machineUnreachable",
+          announcedAtMs: NOW - 10_000,
+          value: 8,
+        }),
+        alert({
+          id: "diskSpace:local:/",
+          rule: "diskSpace",
+          target: "/",
+          announcedAtMs: NOW - 20_000,
+          value: 7,
+        }),
+        alert({
+          id: "controllerFailure::runner-a",
+          rule: "controllerFailure",
+          machineId: null,
+          target: "runner-a",
+          value: null,
+          announcedAtMs: NOW - 120_000,
+        }),
+        alert({
+          id: "controllerFailure::runner-c",
+          rule: "controllerFailure",
+          machineId: null,
+          target: "runner-c",
+          value: 2,
+          announcedAtMs: NOW - 60_000,
+        }),
+      ],
+      cantTell: [
+        { id: "diskSpace:local:/", rule: "diskSpace", machineId: "local", target: "/" },
+        {
+          id: "controllerFailure::runner-b",
+          rule: "controllerFailure",
+          machineId: null,
+          target: "runner-b",
+        },
+        {
+          id: "machineUnreachable:local:",
+          rule: "machineUnreachable",
+          machineId: "local",
+          target: null,
+        },
+        { id: "jobWaiting::", rule: "jobWaiting", machineId: null, target: null },
+      ],
+    };
+
+    const result = partitionMonitorAlerts(state, NOW);
+    expect(result.count).toBe(4);
+    expect(result.active.map((item) => [item.id, item.target, item.value])).toEqual([
+      ["controllerFailure::runner-c", "runner-c", 2],
+      ["controllerFailure::runner-a", "runner-a", null],
+      ["diskSpace:local:/", "/", 7],
+      ["machineUnreachable:local:", null, 8],
+    ]);
+    expect(result.badgeTone).toBe("error");
+    expect(result.cantTell.map((item) => item.id)).toEqual([
+      "jobWaiting::",
+      "controllerFailure::runner-b",
+    ]);
+
+    const snoozedOrCantTellController = partitionMonitorAlerts(
+      {
+        active: [
+          alert({
+            id: "diskSpace:local:/",
+            rule: "diskSpace",
+            target: "/",
+            announcedAtMs: NOW - 20_000,
+            value: 7,
+          }),
+          alert({
+            id: "controllerFailure::snoozed",
+            rule: "controllerFailure",
+            machineId: null,
+            target: "runner-s",
+            value: null,
+            announcedAtMs: NOW - 120_000,
+            snoozedUntilMs: NOW + 60_000,
+          }),
+          alert({
+            id: "controllerFailure::cant-tell",
+            rule: "controllerFailure",
+            machineId: null,
+            target: "runner-u",
+            value: null,
+            announcedAtMs: NOW - 90_000,
+            cantTell: true,
+          }),
+        ],
+        cantTell: [
+          {
+            id: "controllerFailure::runner-b",
+            rule: "controllerFailure",
+            machineId: null,
+            target: "runner-b",
+          },
+          { id: "diskSpace:other:/", rule: "diskSpace", machineId: "other", target: "/" },
+          {
+            id: "machineUnreachable:other:",
+            rule: "machineUnreachable",
+            machineId: "other",
+            target: null,
+          },
+          { id: "jobWaiting::", rule: "jobWaiting", machineId: null, target: null },
+        ],
+      },
+      NOW,
+    );
+    expect(snoozedOrCantTellController.count).toBe(1);
+    expect(snoozedOrCantTellController.badgeTone).toBe("warn");
+    expect(snoozedOrCantTellController.active.map((item) => item.id)).toEqual([
+      "diskSpace:local:/",
+    ]);
+    expect(snoozedOrCantTellController.snoozed.map((item) => item.id)).toEqual([
+      "controllerFailure::snoozed",
+    ]);
+    expect(snoozedOrCantTellController.cantTell.map((item) => item.id)).toEqual([
+      "jobWaiting::",
+      "machineUnreachable:other:",
+      "controllerFailure::cant-tell",
+      "controllerFailure::runner-b",
+      "diskSpace:other:/",
+    ]);
+
+    const quietControllerOnly = partitionMonitorAlerts(
+      {
+        active: [
+          alert({
+            id: "controllerFailure::snoozed",
+            rule: "controllerFailure",
+            machineId: null,
+            target: "runner-s",
+            value: null,
+            snoozedUntilMs: NOW + 60_000,
+          }),
+          alert({
+            id: "controllerFailure::cant-tell",
+            rule: "controllerFailure",
+            machineId: null,
+            target: "runner-u",
+            value: null,
+            cantTell: true,
+          }),
+        ],
+        cantTell: [],
+      },
+      NOW,
+    );
+    expect(quietControllerOnly.count).toBe(0);
+    expect(quietControllerOnly.badgeTone).toBeNull();
+  });
+
   it("checks snooze expiry strictly against nowMs", () => {
     expect(isMonitorAlertSnoozed({ snoozedUntilMs: null }, NOW)).toBe(false);
     expect(isMonitorAlertSnoozed({ snoozedUntilMs: NOW }, NOW)).toBe(false);
@@ -218,6 +375,9 @@ describe("tab routing and tone", () => {
   it("routes alerts to their matching tab and computes tone", () => {
     const machines = new Set(["local"]);
     expect(monitorAlertTargetTab({ rule: "jobWaiting", machineId: null }, machines)).toBe("ci");
+    expect(monitorAlertTargetTab({ rule: "controllerFailure", machineId: null }, machines)).toBe(
+      "ci",
+    );
     expect(monitorAlertTargetTab({ rule: "temperature", machineId: "local" }, machines)).toBe(
       "host:local",
     );
@@ -225,6 +385,7 @@ describe("tab routing and tone", () => {
       "overview",
     );
     expect(monitorAlertTone("machineUnreachable")).toBe("off");
+    expect(monitorAlertTone("controllerFailure")).toBe("error");
     expect(monitorAlertTone("temperature")).toBe("warn");
   });
 });

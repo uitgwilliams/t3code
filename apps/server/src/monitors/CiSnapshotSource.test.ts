@@ -258,6 +258,19 @@ describe("one-time CI reads", () => {
         payloadRead({
           active_repos: ["example/app"],
           repo_checked_at: { "example/app": 990 },
+          pools: {
+            bair: [
+              {
+                host: "runner-a",
+                state: "idle",
+                measured_at: 1000,
+                occupancy_valid_until: 1300,
+                valid_until: 1200,
+                last_successful_poll: 600,
+              },
+              "bad-controller",
+            ],
+          },
           recent: ["bad"],
           jobs: [{ id: 1, repo: "example/app", status: "in_progress" }, "bad-job"],
         }),
@@ -272,17 +285,25 @@ describe("one-time CI reads", () => {
       const shown = yield* Queue.take(viewer.events);
       expect(shown).not.toHaveProperty("repoChecks");
       expect(shown).not.toHaveProperty("droppedJobRows");
+      expect(shown).not.toHaveProperty("droppedControllerRows");
+      expect(shown).not.toHaveProperty("controllerValidity");
+      expect(JSON.stringify(shown)).not.toContain("validUntil");
+      expect(JSON.stringify(shown)).not.toContain("occupancy_valid_until");
       const fresh = yield* source.current();
-      expect(fresh).toMatchObject({ state: "ok", droppedJobRows: 1 });
+      expect(fresh).toMatchObject({ state: "ok", droppedJobRows: 1, droppedControllerRows: 1 });
       expect(fresh.repoChecks).toEqual({
         atMs: new Map([["example/app", 990_000]]),
         complete: true,
       });
+      expect(fresh.controllerValidity).toEqual([
+        { occupancyValidUntilMs: 1_300_000, validUntilMs: 1_200_000, measuredAtMs: 1_000_000 },
+      ]);
       yield* TestClock.adjust("36 seconds");
       expect(yield* source.current()).toMatchObject({
         state: "stale",
         staleCause: "age",
         droppedJobRows: 1,
+        droppedControllerRows: 1,
       });
       expect(yield* Queue.size(viewer.events)).toBe(0);
     }).pipe(Effect.provide(layer));
@@ -292,22 +313,34 @@ describe("one-time CI reads", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(1_000_000);
       const { layer } = scriptedReads(
-        Promise.resolve(payloadRead({ recent: ["bad"], jobs: ["bad-job"] })),
+        Promise.resolve(
+          payloadRead({
+            recent: ["bad"],
+            jobs: ["bad-job"],
+            pools: { bair: ["bad-controller"] },
+          }),
+        ),
         Promise.resolve({ kind: "ok", bytes: Buffer.from("{corrupt", "utf8") }),
         Promise.resolve({ kind: "read_error" }),
       );
       yield* Effect.gen(function* () {
         const source = yield* CiSnapshot.CiSnapshotSource;
-        expect(yield* source.current()).toMatchObject({ state: "ok", droppedJobRows: 1 });
+        expect(yield* source.current()).toMatchObject({
+          state: "ok",
+          droppedJobRows: 1,
+          droppedControllerRows: 1,
+        });
         expect(yield* source.current()).toMatchObject({
           state: "parse_error",
           repoChecks: null,
           droppedJobRows: null,
+          droppedControllerRows: null,
         });
         expect(yield* source.current()).toMatchObject({
           state: "read_error",
           repoChecks: null,
           droppedJobRows: null,
+          droppedControllerRows: null,
         });
       }).pipe(Effect.provide(layer));
 
@@ -319,6 +352,7 @@ describe("one-time CI reads", () => {
         state: "unconfigured",
         repoChecks: null,
         droppedJobRows: null,
+        droppedControllerRows: null,
       });
 
       const failedView = scriptedReads(
@@ -329,13 +363,18 @@ describe("one-time CI reads", () => {
         const source = yield* CiSnapshot.CiSnapshotSource;
         const viewer = yield* openViewer(source);
         expect((yield* Queue.take(viewer.events)).state).toBe("ok");
-        expect(yield* source.current()).toMatchObject({ state: "ok", droppedJobRows: 0 });
+        expect(yield* source.current()).toMatchObject({
+          state: "ok",
+          droppedJobRows: 0,
+          droppedControllerRows: 0,
+        });
         yield* TestClock.adjust("30 seconds");
         expect((yield* Queue.take(viewer.events)).state).toBe("parse_error");
         expect(yield* source.current()).toMatchObject({
           state: "parse_error",
           repoChecks: null,
           droppedJobRows: null,
+          droppedControllerRows: null,
         });
       }).pipe(Effect.provide(failedView.layer));
     }),

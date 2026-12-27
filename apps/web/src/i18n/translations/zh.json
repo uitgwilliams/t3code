@@ -6205,6 +6205,8 @@
   "a081962ca175688e": "Job waiting",
   "a155e4d883e2a0fd": "Machine not reachable",
   "9105db1741993cc3": "Machine reachability",
+  "ec7b62ff678a3382": "CI controller failed",
+  "95a24bd974006628": "CI controllers",
   "45f57c7465527b87": "Low disk",
   "db5125e5c8edcbc1": "Disk space",
   "7de6f977b0dffe38": "High temperature",
