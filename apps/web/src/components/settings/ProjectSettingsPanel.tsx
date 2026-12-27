@@ -743,11 +743,13 @@ function LeadThreadSetting({
   const update = useOrchestrationCommand(projectEnvironment.update);
   const canEdit = useAtomValue(projectEnvironment.update.permissionAtom(project.environmentId));
   const [open, setOpen] = useComposerMenuState(!canEdit);
+  const [focused, setFocused] = useState(false);
   const leadThread = useQuietThreadShell(
     project.leadThreadId == null
       ? null
       : scopeThreadRef(project.environmentId, project.leadThreadId),
   );
+  if (!canEdit && focused) setFocused(false);
   const lead = resolveProjectLead(project, leadThread ? [leadThread] : []);
   const title = showCheckout
     ? gt`Lead thread on ${{ checkout: project.environmentLabel ?? project.workspaceRoot }}`
@@ -782,11 +784,16 @@ function LeadThreadSetting({
               });
             }}
           >
-            <SelectTrigger size="sm" aria-label={title}>
+            <SelectTrigger
+              size="sm"
+              aria-label={title}
+              onFocus={() => setFocused(true)}
+              onBlur={() => setFocused(false)}
+            >
               <SelectValue>{selectedLabel}</SelectValue>
             </SelectTrigger>
             <SelectPopup>
-              {open ? (
+              {open || (focused && canEdit) ? (
                 <LeadThreadOptions
                   project={project}
                   projects={projects}

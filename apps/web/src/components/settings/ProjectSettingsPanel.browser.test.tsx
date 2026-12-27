@@ -720,7 +720,7 @@ const leadTrigger = (screen: Screen, environment: EnvironmentId) =>
   )!;
 
 describe("lead thread picker", () => {
-  it("skips candidate scans while pickers stay closed, while keeping closed lead labels live", async () => {
+  it("skips candidate scans while pickers are closed and unfocused, while keeping closed lead labels live", async () => {
     setup();
     const [primaryProject, remoteProject] = state.projects;
     const otherProjectId = ProjectId.make("project-other");
@@ -747,8 +747,6 @@ describe("lead thread picker", () => {
     expect(leadTrigger(screen, remoteId).textContent).toContain("None");
     expect(quietRead).toHaveBeenCalledTimes(0);
 
-    // Focusing a closed trigger sets Base UI's forceMount, yet candidates stay unmounted.
-    leadTrigger(screen, primaryId).focus();
     await seeded.setPrimary([lead, { ...unrelated, title: "Unrelated edited" }]);
     expect(quietRead).toHaveBeenCalledTimes(0);
 
@@ -789,16 +787,20 @@ describe("lead thread picker", () => {
     expect(screen.container.textContent).toContain("Lead missing");
     expect(quietRead).toHaveBeenCalledTimes(0);
 
-    // Opening one picker computes candidates only while open; closing stops future scans.
+    // Opening one picker computes candidates; closing and blurring stops future scans.
     await userEvent.click(leadTrigger(screen, primaryId));
     await expect.element(page.getByRole("option", { name: "Unrelated thread" })).toBeVisible();
     expect(quietRead.mock.calls.length).toBeGreaterThan(0);
 
     await userEvent.keyboard("{Escape}");
     await vi.waitFor(() => expect(document.activeElement).toBe(leadTrigger(screen, primaryId)));
+    nameInput(screen).focus();
+    await vi.waitFor(() => expect(document.querySelectorAll('[role="option"]')).toHaveLength(0));
+    expect(state.update).not.toHaveBeenCalled();
     quietRead.mockClear();
     await seeded.setPrimary([{ ...unrelated, title: "Unrelated after close" }]);
     expect(quietRead).toHaveBeenCalledTimes(0);
+    expect(state.update).not.toHaveBeenCalled();
   });
 
   it("lists candidates in order, sends updates on pick, and ignores disappeared threads", async () => {
@@ -935,5 +937,56 @@ describe("lead thread picker", () => {
     expect(leadTrigger(screen, primaryId).disabled).toBe(true);
     expect(leadTrigger(screen, remoteId).disabled).toBe(false);
     expect(remoteProject).toBeDefined();
+  });
+
+  it("changes the lead when typing on a focused closed trigger", async () => {
+    setup();
+    const [primaryProject] = state.projects;
+    const alpha = makeThreadShell("thread-alpha", primaryProject!.id, "Alpha lead");
+    const zebra = makeThreadShell("thread-zebra", primaryProject!.id, "Zebra lead");
+
+    using _seeded = seedLeadThreads({ primary: [alpha, zebra], remote: [] });
+    await using screen = await mountPanel();
+
+    const trigger = leadTrigger(screen, primaryId);
+    trigger.focus();
+    await vi.waitFor(() =>
+      expect(document.querySelectorAll('[role="option"]').length).toBeGreaterThan(0),
+    );
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+
+    await userEvent.keyboard("z");
+    await vi.waitFor(() => expect(state.update).toHaveBeenCalledTimes(1));
+    expect(state.update).toHaveBeenCalledWith({
+      environmentId: primaryId,
+      input: { projectId: primaryProject!.id, leadThreadId: zebra.id },
+    });
+    expect(trigger.getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("unmounts options and stops scanning after blur without sending an update", async () => {
+    setup();
+    const [primaryProject] = state.projects;
+    const alpha = makeThreadShell("thread-alpha", primaryProject!.id, "Alpha lead");
+    const zebra = makeThreadShell("thread-zebra", primaryProject!.id, "Zebra lead");
+
+    using seeded = seedLeadThreads({ primary: [alpha, zebra], remote: [] });
+    using quietRead = vi.spyOn(environmentThreadShells.quietThreadShellsAtom, "read");
+    await using screen = await mountPanel();
+
+    const trigger = leadTrigger(screen, primaryId);
+    trigger.focus();
+    await vi.waitFor(() =>
+      expect(document.querySelectorAll('[role="option"]').length).toBeGreaterThan(0),
+    );
+
+    nameInput(screen).focus();
+    await vi.waitFor(() => expect(document.querySelectorAll('[role="option"]')).toHaveLength(0));
+    expect(state.update).not.toHaveBeenCalled();
+
+    quietRead.mockClear();
+    await seeded.setPrimary([{ ...alpha, title: "Alpha renamed" }, zebra]);
+    expect(quietRead).toHaveBeenCalledTimes(0);
+    expect(state.update).not.toHaveBeenCalled();
   });
 });
