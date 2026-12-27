@@ -2777,14 +2777,14 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
   const pressStartX = useRef<number | null>(null);
   const rowPress = (close: () => void) => ({
     onPressIn:
-      primaryAction === null
+      !canSwipe || primaryAction === null || selectionMode
         ? (event: GestureResponderEvent) => {
             pressStartX.current = event.nativeEvent.pageX;
           }
         : undefined,
     onPress: (event: GestureResponderEvent) => {
       if (
-        primaryAction === null &&
+        (!canSwipe || primaryAction === null || selectionMode) &&
         pressStartX.current !== null &&
         Math.abs(event.nativeEvent.pageX - pressStartX.current) > 8
       )
@@ -2816,14 +2816,18 @@ export const ThreadListRow = memo(function ThreadListRow(props: {
         interactionClassName={rowAppearance.interactionClassName}
         interactionOpacity={rowAppearance.interactionOpacity}
         className={cn(rowAppearance.className, (props.pmFolded ?? props.pmInactive) && "ms-3")}
+        accessibilityHint={
+          selectionMode ? selectionHint : props.preview ? undefined : gt`Opens the thread`
+        }
         accessibilityLabel={rowAccessibilityLabel}
-        accessibilityRole="button"
-        accessibilityState={{ selected }}
+        accessibilityRole={selectionMode ? "checkbox" : "button"}
+        accessibilityState={selectionMode ? { checked: multiSelected } : { selected }}
         {...accessibility}
-        onPress={() => onSelectThread(thread)}
-        style={({ pressed }) => [rowAppearance.cardStyle, dimmed && !pressed && { opacity: 0.5 }]}
+        {...rowPress(close)}
+        style={({ pressed }) => [cardStyle, dimmed && !pressed && { opacity: 0.5 }]}
       >
         <View className="min-h-9 flex-row items-center gap-2 px-3">
+          {selectionCheckbox}
           <View
             className="relative mr-1 size-4 items-center justify-center"
             accessibilityLabel={leadMarkerLabel}
