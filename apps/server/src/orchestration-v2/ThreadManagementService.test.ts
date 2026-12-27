@@ -12,6 +12,7 @@ import {
   ProviderThreadId,
   ProviderTurnId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -54,6 +55,7 @@ import {
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import * as EffectWorker from "./EffectWorker.ts";
 import * as EventSink from "./EventSink.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./Orchestrator.ts";
@@ -61,6 +63,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import {
   makeDynamicToolItem,
   makeMessage,
+  makeNode,
   makeProviderSession,
   makeProviderThread,
   makeRun,
@@ -1829,4 +1832,262 @@ it.effect("waitForThread waits for a follow-up run started after its pending che
       resultRun: { id: wakeRunId, status: "completed" },
     });
   }),
+);
+
+it.effect.each([
+  { label: "first pending check", phase: "first" as const },
+  { label: "second expected-run check", phase: "second" as const },
+])(
+  "waitForThread wakes a named task wait when a later run's continuation is declined ($label)",
+  ({ phase }) => {
+    const projectId = ProjectId.make(`project:declined-cont:${phase}`);
+    const threadId = ThreadId.make(`thread:declined-cont:${phase}`);
+    const taskId = NodeId.make(`task:declined-cont:${phase}`);
+    const layer = makeLayer({
+      settings: {
+        projectSettingsOverrides: {
+          [projectId]: { continueThreadsAfterServerUpdate: false },
+        },
+      },
+    });
+
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const now = yield* DateTime.now;
+      const thread = makeThread(threadId, now, { projectId });
+      const runA = makeRun(threadId, RunId.make(`runA:${phase}`), now, {
+        ordinal: 1,
+        delegatedTaskId: taskId,
+      });
+      const runB = makeRun(threadId, RunId.make(`runB:${phase}`), now, {
+        ordinal: 2,
+        delegatedTaskId: taskId,
+        restartCancelledBackgroundWork: [{ kind: "shell", label: "build", awaited: true }],
+      });
+      const continuationEffect = {
+        id: `effect:restart-continuation:${runB.id}`,
+        commandId: CommandId.make(`continue:${phase}`),
+        threadId,
+        request: { type: "provider-runtime.continue", sourceRunId: runB.id } as const,
+      };
+      yield* sink.writeWithEffects({
+        events: [
+          threadCreatedEvent(`thread:${phase}`, thread),
+          runEvent(`runA:${phase}`, "run.created", runA),
+          runEvent(`runB:${phase}`, "run.created", runB),
+        ],
+        effects: phase === "first" ? [continuationEffect] : [],
+      });
+
+      const expectedRunIds: Array<RunId | undefined> = [];
+      if (phase === "second") {
+        const originalPending = orchestrator.delegatedTaskResultPending;
+        let injected = false;
+        const spy = vi
+          .spyOn(orchestrator, "delegatedTaskResultPending")
+          .mockImplementation((childThreadId, checkTaskId, expectedRunId, onPending) => {
+            expectedRunIds.push(expectedRunId);
+            return originalPending(childThreadId, checkTaskId, expectedRunId, onPending).pipe(
+              Effect.tap((pending) => {
+                if (injected || pending || expectedRunId !== undefined) return Effect.void;
+                injected = true;
+                return sink
+                  .writeWithEffects({ events: [], effects: [continuationEffect] })
+                  .pipe(Effect.orDie);
+              }),
+            );
+          });
+        yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+      }
+
+      const waiter = yield* threads
+        .waitForThread({
+          projectId,
+          threadId,
+          runId: runA.id,
+          untilDelegatedWorkSettled: true,
+          timeoutMs: 60_000,
+        })
+        .pipe(Effect.forkChild);
+      yield* TestClock.adjust("50 millis");
+      expect(waiter.pollUnsafe()).toBeUndefined();
+
+      // An unrelated run update reevaluates the wait while the continuation is still pending.
+      const unrelated = makeRun(threadId, RunId.make(`other:${phase}`), now, {
+        ordinal: 3,
+        status: "running",
+        completedAt: null,
+      });
+      yield* sink.write({ events: [runEvent(`other:${phase}`, "run.updated", unrelated)] });
+      yield* TestClock.adjust("50 millis");
+      expect(waiter.pollUnsafe()).toBeUndefined();
+
+      expect(yield* worker.drain()).toBe(1);
+      yield* TestClock.adjust("50 millis");
+      expect(waiter.pollUnsafe()).toBeDefined();
+      expect(yield* Fiber.join(waiter)).toMatchObject({
+        timedOut: false,
+        resultRun: { id: runB.id, status: "completed" },
+      });
+      if (phase === "second") {
+        expect(expectedRunIds).toContain(runB.id);
+      }
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect("waitForThread skips reading task messages while pending without a question cursor", () =>
+  Effect.gen(function* () {
+    const threads = yield* ThreadManagementService.ThreadManagementService;
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const now = yield* DateTime.now;
+    const projectId = ProjectId.make("project:skip-task-messages");
+    const threadId = ThreadId.make("thread:skip-task-messages");
+    const taskId = NodeId.make("task:skip-task-messages");
+    const runA = makeRun(threadId, RunId.make("runA:skip-messages"), now, {
+      ordinal: 1,
+      delegatedTaskId: taskId,
+    });
+    const runB = makeRun(threadId, RunId.make("runB:skip-messages"), now, {
+      ordinal: 2,
+      status: "running",
+      completedAt: null,
+      delegatedTaskId: taskId,
+    });
+    yield* sink.write({
+      events: [
+        threadCreatedEvent("thread:skip-messages", makeThread(threadId, now, { projectId })),
+        runEvent("runA:skip-messages", "run.created", runA),
+        runEvent("runB:skip-messages", "run.created", runB),
+      ],
+    });
+
+    const requestedFields: Array<ReadonlyArray<string> | undefined> = [];
+    const originalGetRecords = orchestrator.getThreadRecords;
+    const spy = vi
+      .spyOn(orchestrator, "getThreadRecords")
+      .mockImplementation((id, fields, filter) => {
+        requestedFields.push(fields);
+        return originalGetRecords(id, fields, filter);
+      });
+    yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+
+    const waiter = yield* threads
+      .waitForThread({
+        projectId,
+        threadId,
+        runId: runA.id,
+        untilDelegatedWorkSettled: true,
+        timeoutMs: 50,
+      })
+      .pipe(Effect.forkChild);
+    yield* TestClock.adjust("50 millis");
+    const waited = yield* Fiber.join(waiter);
+    expect(waited.timedOut).toBe(true);
+    expect(waited.resultRun).toBeUndefined();
+    expect(requestedFields.some((fields) => fields?.includes("messages"))).toBe(false);
+    expect(requestedFields.every((fields) => fields?.length === 1 && fields[0] === "runs")).toBe(
+      true,
+    );
+  }).pipe(Effect.provide(makeLayer())),
+);
+
+it.effect.each([
+  { label: "tagged task run", tagged: true },
+  { label: "untagged completion wake", tagged: false },
+])(
+  "waitForThread reports a pending question from a pending task's $label when given a cursor",
+  ({ tagged }) =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const projectId = ProjectId.make(`project:task-question:${tagged}`);
+      const threadId = ThreadId.make(`thread:task-question:${tagged}`);
+      const taskId = NodeId.make(`task:task-question:${tagged}`);
+      const runA = makeRun(threadId, RunId.make(`runA:question:${tagged}`), now, {
+        ordinal: 1,
+        delegatedTaskId: taskId,
+      });
+      const runB = makeRun(threadId, RunId.make(`runB:question:${tagged}`), now, {
+        ordinal: 2,
+        status: "running",
+        completedAt: null,
+        ...(tagged ? { delegatedTaskId: taskId } : {}),
+      });
+      const nodeId = NodeId.make(`node:question:${tagged}`);
+      const requestId = RuntimeRequestId.make(`request:question:${tagged}`);
+      yield* sink.write({
+        events: [
+          threadCreatedEvent(`thread:question:${tagged}`, makeThread(threadId, now, { projectId })),
+          runEvent(`runA:question:${tagged}`, "run.created", runA),
+          runEvent(`runB:question:${tagged}`, "run.created", runB),
+          ...(tagged
+            ? []
+            : [
+                messageUpdatedEvent(
+                  `msg:question:${tagged}`,
+                  makeMessage(threadId, runB.userMessageId, now, {
+                    role: "user",
+                    runId: runB.id,
+                    delegatedCompletion: {
+                      parentRunId: runA.id,
+                      generation: 1,
+                      taskIds: [NodeId.make(`subagent:question:${tagged}`)],
+                    },
+                  }),
+                ),
+              ]),
+          {
+            id: EventId.make(`node:question:${tagged}`),
+            type: "node.updated",
+            threadId,
+            runId: runB.id,
+            nodeId,
+            occurredAt: now,
+            payload: makeNode(threadId, nodeId, now, { runId: runB.id }),
+          },
+          {
+            id: EventId.make(`request:question:${tagged}`),
+            type: "runtime-request.updated",
+            threadId,
+            runId: runB.id,
+            nodeId,
+            occurredAt: now,
+            payload: {
+              id: requestId,
+              nodeId,
+              providerTurnId: null,
+              nativeRequestRef: null,
+              kind: "user_input",
+              status: "pending",
+              responseCapability: {
+                type: "live",
+                providerSessionId: ProviderSessionId.make(`session:question:${tagged}`),
+              },
+              createdAt: now,
+              resolvedAt: null,
+            },
+          },
+        ],
+      });
+
+      const waited = yield* threads.waitForThread({
+        projectId,
+        threadId,
+        runId: runA.id,
+        untilDelegatedWorkSettled: true,
+        questionCursor: "empty",
+        timeoutMs: 60_000,
+      });
+      expect(waited).toMatchObject({
+        timedOut: false,
+        pendingQuestionRequestIds: [requestId],
+      });
+      expect(waited.resultRun).toBeUndefined();
+    }).pipe(Effect.provide(makeLayer())),
 );
