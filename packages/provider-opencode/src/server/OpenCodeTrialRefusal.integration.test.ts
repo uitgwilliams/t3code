@@ -417,6 +417,7 @@ const startTrialHarness = Effect.fn("OpenCodeTrialRefusal.startTrialHarness")(fu
   const model = Model.Ref.make({
     providerID: Provider.ID.make("opencode-go"),
     id: Model.ID.make(MODEL_ID),
+    variant: Model.VariantID.make("low"),
   });
 
   const runToolTurn = ({

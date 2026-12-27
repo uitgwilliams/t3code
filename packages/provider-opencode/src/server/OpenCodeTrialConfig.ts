@@ -115,7 +115,7 @@ function validGlob(glob: string): boolean {
     );
 }
 
-export function checkTrialConfig(data: unknown, model: string) {
+export function checkTrialConfig(data: unknown, model: string, level: string | undefined) {
   if (data === null) return Result.fail("config-unavailable" as const);
   const decoded = decode(data, { onExcessProperty: "error" });
   if (Option.isNone(decoded) || decoded.value.arms["v4-pro"] !== undefined)
@@ -134,7 +134,8 @@ export function checkTrialConfig(data: unknown, model: string) {
     return Result.fail("invalid-config" as const);
 
   const liveRates = new Map<string, number>();
-  let admitted = false;
+  let modelAdmitted = false;
+  let levelAdmitted = false;
   for (const arm of Object.values(config.arms)) {
     if (arm === undefined) continue;
     for (const [name, cell] of Object.entries(arm.categories)) {
@@ -152,9 +153,12 @@ export function checkTrialConfig(data: unknown, model: string) {
         const rate = (liveRates.get(name) ?? 0) + cell.sampleRate;
         if (rate > 1) return Result.fail("invalid-config" as const);
         liveRates.set(name, rate);
+        levelAdmitted ||= arm.model === model && cell.variant === level;
       }
-      admitted ||= arm.model === model;
+      modelAdmitted ||= arm.model === model;
     }
   }
-  return admitted ? Result.succeed(config) : Result.fail("model-not-admitted" as const);
+  if (!modelAdmitted) return Result.fail("model-not-admitted" as const);
+  if (!levelAdmitted) return Result.fail("level-not-admitted" as const);
+  return Result.succeed(config);
 }
