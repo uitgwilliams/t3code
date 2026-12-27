@@ -216,6 +216,7 @@ interface ClaudeTurnOptions {
   readonly runtimePolicy?: Partial<ProviderAdapter.ProviderAdapterRuntimePolicy>;
   readonly providerThread?: OrchestrationV2ProviderThread;
   readonly appThread?: Partial<OrchestrationV2AppThread>;
+  readonly isProjectLead?: boolean;
   readonly appContext?: ProviderAdapter.ProviderAdapterTurnInput["appContext"];
   readonly inlineContextLength?: number;
   readonly createdBy?: ProviderAdapter.ProviderAdapterTurnMessage["createdBy"];
@@ -349,6 +350,7 @@ const makeClaudeHarness = Effect.fn("ClaudeAdapter.test.makeHarness")(function* 
         ...(opts.nativeThreadHasTurns === undefined
           ? {}
           : { nativeThreadHasTurns: opts.nativeThreadHasTurns }),
+        ...(opts.isProjectLead === undefined ? {} : { isProjectLead: opts.isProjectLead }),
         ...(opts.appContext === undefined ? {} : { appContext: opts.appContext }),
         ...(opts.inlineContextLength === undefined
           ? {}
@@ -7490,6 +7492,237 @@ describe("ClaudeAdapter streaming, thinking, tool outputs, errors, usage & compa
           runId: turn.runId,
           text: "add tests for subtract",
         });
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "suppresses Claude prompt suggestions on project lead turns without restarting a warm process",
+    () =>
+      Effect.gen(function* () {
+        // Warm ordinary session -> promoted to lead on next turn (no restart, flag disabled, none offered)
+        // -> demoted on next turn (no restart, flag cleared, offered again) -> unreadable lead (default behavior).
+        const warm = yield* makeClaudeHarness({ promptSuggestions: Effect.succeed(true) });
+        const ordinaryTurn = yield* warm.startTurn("Add a subtract function.", {
+          isProjectLead: false,
+        });
+        const initialOptions = warm.claude.latestOptions();
+        assert.isTrue(initialOptions?.promptSuggestions);
+        yield* warm.finishTurn();
+        yield* warm.claude.emit(F.promptSuggestion("add tests for subtract"));
+        assert.deepEqual(yield* warm.harness.awaitEventOf("prompt_suggestion.updated"), {
+          type: "prompt_suggestion.updated",
+          driver: ClaudeAdapter.CLAUDE_PROVIDER,
+          threadId: warm.threadId,
+          runId: ordinaryTurn.runId,
+          text: "add tests for subtract",
+        });
+
+        // Promoted to project lead for the next turn: keep warm process alive, suppress CLI suggestions
+        // via flag settings, and drop any suggestion frame while lead.
+        yield* warm.startTurn("Review worker handbacks.", { isProjectLead: true });
+        assert.equal(warm.claude.processCount(), 1);
+        assert.strictEqual(warm.claude.latestOptions(), initialOptions);
+        assert.deepEqual(warm.claude.flagSettingsWrites(), [{ promptSuggestionEnabled: false }]);
+        yield* warm.finishTurn();
+        yield* warm.claude.emitAndWait(F.promptSuggestion("Ask for the diff"));
+        assert.lengthOf(warm.harness.eventsOf("prompt_suggestion.updated"), 1);
+
+        // Demoted for the next turn: clear the flag override without restarting and offer again.
+        const formerLeadTurn = yield* warm.startTurn("Continue implementing.", {
+          isProjectLead: false,
+        });
+        assert.equal(warm.claude.processCount(), 1);
+        assert.deepEqual(warm.claude.flagSettingsWrites(), [
+          { promptSuggestionEnabled: false },
+          { promptSuggestionEnabled: null },
+        ]);
+        yield* warm.finishTurn();
+        yield* warm.claude.emit(F.promptSuggestion("run the suite"));
+        assert.deepEqual(
+          yield* warm.harness.awaitEventOf(
+            "prompt_suggestion.updated",
+            (event) => event.runId === formerLeadTurn.runId,
+          ),
+          {
+            type: "prompt_suggestion.updated",
+            driver: ClaudeAdapter.CLAUDE_PROVIDER,
+            threadId: warm.threadId,
+            runId: formerLeadTurn.runId,
+            text: "run the suite",
+          },
+        );
+
+        // Unreadable lead (omitted isProjectLead): behaves like today.
+        const unreadableTurn = yield* warm.startTurn("Check status.");
+        yield* warm.finishTurn();
+        yield* warm.claude.emit(F.promptSuggestion("commit the fix"));
+        assert.deepEqual(
+          yield* warm.harness.awaitEventOf(
+            "prompt_suggestion.updated",
+            (event) => event.runId === unreadableTurn.runId,
+          ),
+          {
+            type: "prompt_suggestion.updated",
+            driver: ClaudeAdapter.CLAUDE_PROVIDER,
+            threadId: warm.threadId,
+            runId: unreadableTurn.runId,
+            text: "commit the fix",
+          },
+        );
+        assert.deepEqual(
+          warm.harness.eventsOf("prompt_suggestion.updated").map((event) => event.text),
+          ["add tests for subtract", "run the suite", "commit the fix"],
+        );
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "launches a cold Claude lead session without prompt suggestions and re-enables them once no longer lead",
+    () =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness({ promptSuggestions: Effect.succeed(true) });
+        yield* h.startTurn("Coordinate the rollout.", { isProjectLead: true });
+        assert.isFalse(h.claude.latestOptions()?.promptSuggestions);
+        assert.deepEqual(h.claude.flagSettingsWrites(), []);
+        yield* h.finishTurn();
+        yield* h.claude.emitAndWait(F.promptSuggestion("Should be ignored"));
+        assert.isEmpty(h.harness.eventsOf("prompt_suggestion.updated"));
+
+        // Once the thread stops being the lead, an idle process safely resumes with suggestions on.
+        const formerLead = yield* h.startTurn("Now implement the fix.", { isProjectLead: false });
+        assert.equal(h.claude.processCount(), 2);
+        assert.isTrue(h.claude.latestOptions()?.promptSuggestions);
+        yield* h.finishTurn();
+        yield* h.claude.emit(F.promptSuggestion("add unit tests"));
+        assert.deepEqual(yield* h.harness.awaitEventOf("prompt_suggestion.updated"), {
+          type: "prompt_suggestion.updated",
+          driver: ClaudeAdapter.CLAUDE_PROVIDER,
+          threadId: h.threadId,
+          runId: formerLead.runId,
+          text: "add unit tests",
+        });
+        assert.deepEqual(
+          h.harness.eventsOf("prompt_suggestion.updated").map((event) => event.text),
+          ["add unit tests"],
+        );
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect(
+    "retries refused Claude prompt suggestion flag switches on the next turn without reopening while hiding lead suggestions",
+    () =>
+      Effect.gen(function* () {
+        let disableAttempts = 0;
+        let restoreAttempts = 0;
+        const h = yield* makeClaudeHarness({
+          promptSuggestions: Effect.succeed(true),
+          query: {
+            onApplyFlagSettings: (settings) => {
+              if (settings.promptSuggestionEnabled === false) {
+                disableAttempts += 1;
+                if (disableAttempts === 1) {
+                  return Effect.fail(
+                    new ClaudeAdapter.ClaudeAgentSdkQueryRunnerError({
+                      method: "applyFlagSettings",
+                      cause: new Error("temporary flag refusal on disable"),
+                    }),
+                  );
+                }
+              }
+              if (settings.promptSuggestionEnabled === null) {
+                restoreAttempts += 1;
+                if (restoreAttempts === 1) {
+                  return Effect.fail(
+                    new ClaudeAdapter.ClaudeAgentSdkQueryRunnerError({
+                      method: "applyFlagSettings",
+                      cause: new Error("temporary flag refusal on restore"),
+                    }),
+                  );
+                }
+              }
+              return Effect.void;
+            },
+          },
+        });
+        yield* h.startTurn("Ordinary turn.", { isProjectLead: false });
+        yield* h.finishTurn();
+        assert.equal(h.claude.processCount(), 1);
+        assert.deepEqual(h.claude.flagSettingsWrites(), []);
+
+        // Refused switch-off: turn still runs without reopening, and any lead suggestion is hidden.
+        yield* h.startTurn("First lead turn.", { isProjectLead: true });
+        assert.equal(h.claude.processCount(), 1);
+        assert.deepEqual(h.claude.flagSettingsWrites(), [{ promptSuggestionEnabled: false }]);
+        yield* h.finishTurn();
+        yield* h.claude.emitAndWait(F.promptSuggestion("Dropped after refused disable"));
+
+        // Next lead turn retries the switch-off; once accepted, another lead turn makes no extra call.
+        yield* h.startTurn("Second lead turn.", { isProjectLead: true });
+        assert.equal(h.claude.processCount(), 1);
+        assert.deepEqual(h.claude.flagSettingsWrites(), [
+          { promptSuggestionEnabled: false },
+          { promptSuggestionEnabled: false },
+        ]);
+        yield* h.finishTurn();
+        yield* h.claude.emitAndWait(F.promptSuggestion("Dropped even if forced by env"));
+
+        yield* h.startTurn("Third lead turn.", { isProjectLead: true });
+        assert.equal(h.claude.processCount(), 1);
+        assert.deepEqual(h.claude.flagSettingsWrites(), [
+          { promptSuggestionEnabled: false },
+          { promptSuggestionEnabled: false },
+        ]);
+        yield* h.finishTurn();
+        assert.isEmpty(h.harness.eventsOf("prompt_suggestion.updated"));
+
+        // Refused restore on demotion: turn still runs without reopening, and the next turn retries.
+        yield* h.startTurn("First demoted turn.", { isProjectLead: false });
+        assert.equal(h.claude.processCount(), 1);
+        assert.deepEqual(h.claude.flagSettingsWrites(), [
+          { promptSuggestionEnabled: false },
+          { promptSuggestionEnabled: false },
+          { promptSuggestionEnabled: null },
+        ]);
+        yield* h.finishTurn();
+
+        const restoredTurn = yield* h.startTurn("Second demoted turn.", { isProjectLead: false });
+        assert.equal(h.claude.processCount(), 1);
+        assert.deepEqual(h.claude.flagSettingsWrites(), [
+          { promptSuggestionEnabled: false },
+          { promptSuggestionEnabled: false },
+          { promptSuggestionEnabled: null },
+          { promptSuggestionEnabled: null },
+        ]);
+        yield* h.finishTurn();
+        yield* h.claude.emit(F.promptSuggestion("restored after retry"));
+        assert.deepEqual(
+          yield* h.harness.awaitEventOf(
+            "prompt_suggestion.updated",
+            (event) => event.runId === restoredTurn.runId,
+          ),
+          {
+            type: "prompt_suggestion.updated",
+            driver: ClaudeAdapter.CLAUDE_PROVIDER,
+            threadId: h.threadId,
+            runId: restoredTurn.runId,
+            text: "restored after retry",
+          },
+        );
+
+        // Once restore succeeds, another ordinary turn does not repeat applyFlagSettings.
+        yield* h.startTurn("Third demoted turn.", { isProjectLead: false });
+        assert.equal(h.claude.processCount(), 1);
+        assert.deepEqual(h.claude.flagSettingsWrites(), [
+          { promptSuggestionEnabled: false },
+          { promptSuggestionEnabled: false },
+          { promptSuggestionEnabled: null },
+          { promptSuggestionEnabled: null },
+        ]);
+        yield* h.finishTurn();
+        assert.deepEqual(
+          h.harness.eventsOf("prompt_suggestion.updated").map((event) => event.text),
+          ["restored after retry"],
+        );
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
