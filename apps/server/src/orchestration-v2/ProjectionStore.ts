@@ -755,6 +755,7 @@ export interface ProjectionRecordFilter {
   readonly turnItemTypes?: ReadonlyArray<OrchestrationV2TurnItem["type"]>;
   readonly turnItemStatuses?: ReadonlyArray<OrchestrationV2TurnItem["status"]>;
   readonly unreadSteersOnly?: true;
+  readonly includeTrialUserSteers?: true;
   /** Keep app-owned tasks, live nodes, attempts of queued or preparing runs and workspace preparation commands. */
   readonly archiveWorkOnly?: true;
   readonly omitSettledLeafNodes?: boolean;
@@ -1158,10 +1159,12 @@ export interface ProjectionStoreV2Shape {
     > & {
       readonly omittedCompletedRuns: boolean;
       readonly hasConversation: boolean;
+      readonly hasTrialHistory: boolean;
       readonly routableSubagents: ReadonlyArray<ProjectionRoutableSubagent>;
     },
     ProjectionStoreV2Error
   >;
+  readonly hasTrialHistory: (threadId: ThreadId) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   /** Handoff candidates with command text shortened. Full inputs and outputs stay in the timeline. */
   readonly getTurnStartHistory: (
     threadId: ThreadId,
@@ -5449,6 +5452,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       WHERE key = ${OPENCODE_TRIAL_SANDBOX_OPTION} OR
         CASE WHEN type = 'object' THEN json_extract(value, '$.id') END = ${OPENCODE_TRIAL_SANDBOX_OPTION})`;
 
+    // Selections can change in place. Use the thread's saved events to keep trial history.
+    const trialHistory = (threadId: ThreadId) => sql`EXISTS (
+      SELECT 1 FROM orchestration_events AS event INDEXED BY idx_orch_events_stream_version
+      WHERE event.aggregate_kind = 'thread' AND event.stream_id = ${threadId}
+        AND event.event_type IN ('thread.created', 'thread.model-selection-updated',
+          'thread.provider-switched', 'run.created', 'run.updated')
+        AND event.application_event_version = 2
+        AND ${savedTrial(sql`event.payload_json`)}
+    )`;
+
     const turnItemPredicates = (threadId: ThreadId, filter: ProjectionRecordFilter | undefined) =>
       sql`
         ${
@@ -5473,13 +5486,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           OR (type = 'notification' AND status IN ('pending', 'cancelled')
             AND json_type(payload_json, '$.steerMessageId') = 'text')
           ELSE 0 END
-          AND NOT EXISTS (
+          AND (${filter.includeTrialUserSteers ? sql`type = 'user_message' OR` : sql``} NOT EXISTS (
             SELECT 1 FROM orchestration_v2_projection_threads AS owner
             WHERE owner.thread_id = ${threadId} AND ${savedTrial(sql`owner.payload_json`)}
             UNION ALL
             SELECT 1 FROM orchestration_v2_projection_runs AS owner
             WHERE owner.run_id = orchestration_v2_projection_turn_items.run_id AND ${savedTrial(sql`owner.payload_json`)}
-          )`
+          ))`
             : sql``
         }
         ${filter?.turnItemStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemStatuses)}))`}
@@ -8713,16 +8726,17 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               SELECT payload_json FROM orchestration_v2_projection_messages
               WHERE +thread_id = ${threadId} AND message_id IN ${sql.in(messageIds)}
             `.pipe(Effect.flatMap(decodeRows(decodeMessagePayload, threadId)));
-            const conversation = yield* sql<{ present: number }>`
+            const conversation = yield* sql<{ present: number; trial: number }>`
               SELECT EXISTS(
                 SELECT 1 FROM orchestration_v2_projection_messages
                 WHERE thread_id = ${threadId} AND role = 'user'
                     AND (lower(trim(json_extract(payload_json, '$.text'), ${JAVASCRIPT_TRIM_WHITESPACE})) <> '/compact'
                       OR json_array_length(payload_json, '$.attachments') > 0)
-              ) AS present
+              ) AS present, ${trialHistory(threadId)} AS trial
             `;
             return {
               omittedCompletedRuns,
+              hasTrialHistory: conversation[0]?.trial === 1,
               hasConversation:
                 conversation[0]?.present === 1 ||
                 inheritsForkConversation({ thread, contextTransfers, contextHandoffs }),
@@ -15695,6 +15709,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),
+      hasTrialHistory: readOnReader(
+        Effect.fn("ProjectionStore.hasTrialHistory")(function* (threadId: ThreadId) {
+          const rows = yield* sql<{
+            trial: number;
+          }>`SELECT ${trialHistory(threadId)} AS trial`.pipe(
+            Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
+          );
+          return rows[0]?.trial === 1;
+        }),
+      ),
       getHandoffItems: readOnReader(getHandoffItems),
       getBoundedHandoffItems: readOnReader(getBoundedHandoffItems),
       getPullRequestThreadContext: readOnReader(getPullRequestThreadContext),

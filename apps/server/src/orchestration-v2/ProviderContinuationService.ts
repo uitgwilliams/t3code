@@ -16,7 +16,7 @@ import * as EffectOutbox from "./EffectOutbox.ts";
 import type * as Orchestrator from "./Orchestrator.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import { delegatedCompletionText, isUndeliveredMailboxSteer } from "./NotificationMailbox.ts";
-import { hasOpenCodeTrialOption } from "./RestartContinuation.ts";
+import { hasOpenCodeTrialOption } from "./CommandPolicy.ts";
 import { forkParked } from "../serverActivation.ts";
 
 const CONTINUATION_MESSAGE_TEXT = "Background task completed.";

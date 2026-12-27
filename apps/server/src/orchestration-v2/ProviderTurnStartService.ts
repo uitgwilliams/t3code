@@ -81,7 +81,12 @@ import {
 import * as BackgroundCompactionService from "./BackgroundCompactionService.ts";
 import * as ProviderUsageAnalytics from "../telemetry/ProviderUsageAnalytics.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
-import { canForkBusySourceNatively, isActiveRun } from "./CommandPolicy.ts";
+import {
+  canForkBusySourceNatively,
+  hasOpenCodeTrialOption,
+  isActiveRun,
+  OPENCODE_TRIAL_REQUIRED,
+} from "./CommandPolicy.ts";
 import { contextBoundaryOrdinal, isScheduledFreshRun } from "./contextBoundary.ts";
 import {
   DEFAULT_HANDOFF_TOKEN_CAP,
@@ -128,7 +133,6 @@ import {
   stoppedDelegatedTasksNote,
   stoppedPullRequestWatchesNote,
 } from "./RestartBackgroundNote.ts";
-import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import { isQuestionCardAnswerMessage } from "./UserInputProvenance.ts";
 import { withTerminalTurnUsage } from "./turnTokenUsage.ts";
 
@@ -1381,6 +1385,22 @@ export const layer: Layer.Layer<
           });
         },
       );
+      const trial = hasOpenCodeTrialOption(run.modelSelection);
+      if (
+        trial
+          ? providerThread.driver !== "opencode"
+          : projection.hasTrialHistory ||
+            hasOpenCodeTrialOption(projection.thread.modelSelection) ||
+            projection.runs.some((prior) => hasOpenCodeTrialOption(prior.modelSelection))
+      ) {
+        yield* settleStartFailure({
+          signal: "opencode-trial-required",
+          title: OPENCODE_TRIAL_REQUIRED,
+          error: new Error(OPENCODE_TRIAL_REQUIRED),
+          message: OPENCODE_TRIAL_REQUIRED,
+        });
+        return;
+      }
       if (
         expandAssistantCitationsForProvider(providerMessage.text).length >
         PROVIDER_SEND_TURN_MAX_INPUT_CHARS
@@ -1671,8 +1691,6 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const hasTrialOption = (selection: OrchestrationV2Run["modelSelection"]) =>
-        selection.options?.some((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION) === true;
       const resolveTrialWorktree = Effect.gen(function* () {
         const { thread, runs } = projection;
         const firstRun = runs[0];
@@ -1686,7 +1704,7 @@ export const layer: Layer.Layer<
           cwd === null ||
           cwd !== thread.worktreePath ||
           firstRun?.workspacePreparation?.type !== "worktree" ||
-          !hasTrialOption(firstRun.modelSelection)
+          !hasOpenCodeTrialOption(firstRun.modelSelection)
         )
           return undefined;
         const parent = yield* projectionStore.getThreadRecords(parentId, ["subagents"], {
@@ -1714,7 +1732,6 @@ export const layer: Layer.Layer<
         }
         return cwd;
       });
-      const trial = hasTrialOption(run.modelSelection);
       const openCodeTrialWorktree = trial ? yield* resolveTrialWorktree : undefined;
       if (trial && openCodeTrialWorktree === undefined) {
         yield* settleStartFailure({

@@ -5,7 +5,6 @@ import {
   isOrchestrationV2WorkActive,
   type OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
-import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import type {
@@ -16,7 +15,7 @@ import type {
 } from "./ProjectionStore.ts";
 
 import * as ServerSettings from "../serverSettings.ts";
-import { isNativeMaintenanceCommand } from "./CommandPolicy.ts";
+import { hasOpenCodeTrialOption, isNativeMaintenanceCommand } from "./CommandPolicy.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
 import {
   type BackgroundWorkLossCause,
@@ -39,13 +38,6 @@ const CONTINUE_PROMPT =
 
 const MAX_CONTINUATION_CHAIN = 3;
 const CONTINUATION_LOOP_WINDOW_MS = 5 * 60 * 1_000;
-
-export const hasOpenCodeTrialOption = (
-  ...selections: ReadonlyArray<OrchestrationV2Run["modelSelection"]>
-) =>
-  selections.some((selection) =>
-    selection.options?.some((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION),
-  );
 
 export function restartContinuationBlocked(
   ...args: Parameters<typeof restartContinuationBlockReason>

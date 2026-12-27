@@ -1715,6 +1715,21 @@ it.effect("command reads narrow records and prompts without compaction", () =>
     );
     assert.lengthOf(start.attempts, 5);
     assert.lengthOf(start.providerTurns, 5);
+    const trialRead = statements.find(([query]) => query.includes("AS trial"));
+    assert.isDefined(trialRead);
+    const [trialQuery, trialParams] = trialRead!;
+    const trialPlan = yield* sql.unsafe<{ readonly detail: string }>(
+      `EXPLAIN QUERY PLAN ${trialQuery}`,
+      trialParams,
+    );
+    assert.deepEqual(
+      trialPlan
+        .map(({ detail }) => detail)
+        .filter((detail) => /\b(?:SCAN|SEARCH) event\b/.test(detail)),
+      [
+        "SEARCH event USING INDEX idx_orch_events_stream_version (aggregate_kind=? AND stream_id=?)",
+      ],
+    );
     // Opening the thread reads its live rows and the window's, never the rest of its history.
     const opening: Array<readonly [string, ReadonlyArray<unknown>]> = [];
     const opened = yield* store
