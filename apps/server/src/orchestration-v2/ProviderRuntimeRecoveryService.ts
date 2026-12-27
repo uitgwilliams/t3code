@@ -30,8 +30,8 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { adoptStepTurn } from "../workflows/WorkflowStore.ts";
+import { hasOpenCodeTrialOption } from "./CommandPolicy.ts";
 import {
-  hasOpenCodeTrialOption,
   restartContinuationBlocked,
   restartContinuationRun,
   restartStopRequested,

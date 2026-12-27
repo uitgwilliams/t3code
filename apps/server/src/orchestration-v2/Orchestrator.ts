@@ -200,6 +200,8 @@ import {
   resolveMessageDispatch,
   resolveMessageDispatchIntent,
   unattendedSteerAllowed,
+  hasOpenCodeTrialOption,
+  OPENCODE_TRIAL_REQUIRED,
 } from "./CommandPolicy.ts";
 import { CommandReceiptStoreV2, type CommandReceiptV2 } from "./CommandReceiptStore.ts";
 import { idleCompactionWindow } from "./IdleCompaction.ts";
@@ -4963,6 +4965,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         settledContinuationOf === undefined ? ["user_message", "notification"] : ["notification"],
       turnItemStatuses: ["pending", "cancelled"],
       unreadSteersOnly: true,
+      includeTrialUserSteers: true,
       ...(runIds === undefined ? {} : { turnItemRunIds: runIds }),
     });
     const unread = turnItems.filter(isUnreadSteer);
@@ -5022,7 +5025,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // An unread launch result joins the held queue instead.
       if (
         item.type === "user_message" &&
-        (yield* projectionStore.hasRunInterruptRequest(threadId, run.id))
+        (hasOpenCodeTrialOption(run.modelSelection, projection.thread.modelSelection) ||
+          (yield* projectionStore.hasRunInterruptRequest(threadId, run.id)))
       ) {
         const now = yield* DateTime.now;
         yield* writeSystemEvents([
@@ -8747,6 +8751,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: input.command.commandId,
         commandType: input.command.type,
         cause: `Target run ${input.targetRunId} was not found.`,
+      });
+    }
+    if (
+      hasOpenCodeTrialOption(targetRun.modelSelection, input.projection.thread.modelSelection) &&
+      !hasOpenCodeTrialOption(input.modelSelection)
+    ) {
+      return yield* new OrchestratorDispatchError({
+        commandId: input.command.commandId,
+        commandType: input.command.type,
+        cause: OPENCODE_TRIAL_REQUIRED,
       });
     }
     yield* ensureSteeringMessage(input.command, input);

@@ -9,6 +9,7 @@ import {
   OrchestrationV2ProviderCapabilities,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import { modelSelectionsEqual } from "@t3tools/shared/model";
@@ -17,6 +18,13 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
+
+export const OPENCODE_TRIAL_REQUIRED = "This thread requires an OpenCode trial selection.";
+
+export const hasOpenCodeTrialOption = (...selections: ReadonlyArray<ModelSelection>) =>
+  selections.some((selection) =>
+    selection.options?.some((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION),
+  );
 
 export const CanRememberProjectApproval = Context.Reference<boolean>(
   "t3/orchestration-v2/CanRememberProjectApproval",

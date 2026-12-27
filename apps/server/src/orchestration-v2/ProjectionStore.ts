@@ -755,6 +755,7 @@ export interface ProjectionRecordFilter {
   readonly turnItemTypes?: ReadonlyArray<OrchestrationV2TurnItem["type"]>;
   readonly turnItemStatuses?: ReadonlyArray<OrchestrationV2TurnItem["status"]>;
   readonly unreadSteersOnly?: true;
+  readonly includeTrialUserSteers?: true;
   /** Keep app-owned tasks, live nodes, attempts of queued or preparing runs and workspace preparation commands. */
   readonly archiveWorkOnly?: true;
   readonly omitSettledLeafNodes?: boolean;
@@ -1158,6 +1159,7 @@ export interface ProjectionStoreV2Shape {
     > & {
       readonly omittedCompletedRuns: boolean;
       readonly hasConversation: boolean;
+      readonly hasTrialHistory: boolean;
       readonly routableSubagents: ReadonlyArray<ProjectionRoutableSubagent>;
     },
     ProjectionStoreV2Error
@@ -5473,13 +5475,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           OR (type = 'notification' AND status IN ('pending', 'cancelled')
             AND json_type(payload_json, '$.steerMessageId') = 'text')
           ELSE 0 END
-          AND NOT EXISTS (
+          AND (${filter.includeTrialUserSteers ? sql`type = 'user_message' OR` : sql``} NOT EXISTS (
             SELECT 1 FROM orchestration_v2_projection_threads AS owner
             WHERE owner.thread_id = ${threadId} AND ${savedTrial(sql`owner.payload_json`)}
             UNION ALL
             SELECT 1 FROM orchestration_v2_projection_runs AS owner
             WHERE owner.run_id = orchestration_v2_projection_turn_items.run_id AND ${savedTrial(sql`owner.payload_json`)}
-          )`
+          ))`
             : sql``
         }
         ${filter?.turnItemStatuses === undefined ? sql`` : sql`AND status IN (SELECT value FROM json_each(${encodeIdList(filter.turnItemStatuses)}))`}
@@ -8713,16 +8715,34 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               SELECT payload_json FROM orchestration_v2_projection_messages
               WHERE +thread_id = ${threadId} AND message_id IN ${sql.in(messageIds)}
             `.pipe(Effect.flatMap(decodeRows(decodeMessagePayload, threadId)));
-            const conversation = yield* sql<{ present: number }>`
+            // Selections can change in place. Use the saved events to keep trial history.
+            const conversation = yield* sql<{ present: number; trial: number }>`
               SELECT EXISTS(
                 SELECT 1 FROM orchestration_v2_projection_messages
                 WHERE thread_id = ${threadId} AND role = 'user'
                     AND (lower(trim(json_extract(payload_json, '$.text'), ${JAVASCRIPT_TRIM_WHITESPACE})) <> '/compact'
                       OR json_array_length(payload_json, '$.attachments') > 0)
-              ) AS present
+              ) AS present, EXISTS (
+                WITH workspace_threads(id) AS (
+                  SELECT ${threadId}
+                  UNION
+                  SELECT thread_id FROM orchestration_v2_projection_threads
+                  WHERE CASE WHEN json_valid(payload_json)
+                    THEN json_extract(payload_json, '$.worktreePath')
+                  END = ${thread.worktreePath}
+                )
+                SELECT 1 FROM workspace_threads
+                JOIN orchestration_events AS event
+                  ON event.aggregate_kind = 'thread' AND event.stream_id = workspace_threads.id
+                WHERE event.application_event_version = 2
+                  AND event.event_type IN ('thread.created', 'thread.model-selection-updated',
+                    'thread.provider-switched', 'run.created', 'run.updated')
+                  AND ${savedTrial(sql`event.payload_json`)}
+              ) AS trial
             `;
             return {
               omittedCompletedRuns,
+              hasTrialHistory: conversation[0]?.trial === 1,
               hasConversation:
                 conversation[0]?.present === 1 ||
                 inheritsForkConversation({ thread, contextTransfers, contextHandoffs }),
