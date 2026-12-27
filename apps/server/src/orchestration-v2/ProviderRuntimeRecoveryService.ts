@@ -31,6 +31,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { adoptStepTurn } from "../workflows/WorkflowStore.ts";
 import {
+  hasOpenCodeTrialOption,
   restartContinuationBlocked,
   restartContinuationRun,
   restartStopRequested,
@@ -227,6 +228,7 @@ export const make = Effect.gen(function* () {
     function* (projection: ProjectionStore.ProjectionRuntimeRecoveryState) {
       const runIdByAttempt = new Map(
         projection.runs.flatMap((run) =>
+          !hasOpenCodeTrialOption(run.modelSelection, projection.thread.modelSelection) &&
           (run.status === "running" || (run.status === "starting" && run.startedAt !== null)) &&
           run.activeAttemptId !== null
             ? [[run.activeAttemptId, run.id] as const]
@@ -284,9 +286,13 @@ export const make = Effect.gen(function* () {
     ) {
       const now = yield* DateTime.now;
       const projection = yield* rewindUnacceptedRuns(stored);
+      const trialThread = hasOpenCodeTrialOption(projection.thread.modelSelection);
+      const isTrial = (run: OrchestrationV2ThreadProjection["runs"][number]) =>
+        hasOpenCodeTrialOption(run.modelSelection, projection.thread.modelSelection);
+      const trialRunIds = new Set(projection.runs.filter(isTrial).map((run) => run.id));
       let runs = [] as Array<OrchestrationV2ThreadProjection["runs"][number]>;
       for (const run of nonterminalRuns(projection)) {
-        if (run.status === "waiting") {
+        if (run.status === "waiting" && !isTrial(run)) {
           const checkpointEffects = yield* outbox
             .listByCommandId(CommandId.make(`command:effect:checkpoint.capture:${run.id}`))
             .pipe(
@@ -319,7 +325,15 @@ export const make = Effect.gen(function* () {
       );
       // The lost provider callback cannot resume; persisted questions can be
       // answered by a new user message in threads that accept messages.
-      const questions = pendingRequests.filter((request) => {
+      const recoverableRequests = pendingRequests.filter(
+        (request) =>
+          !trialThread &&
+          !projection.nodes.some(
+            (node) =>
+              node.id === request.nodeId && node.runId !== null && trialRunIds.has(node.runId),
+          ),
+      );
+      const questions = recoverableRequests.filter((request) => {
         const item = questionItems.get(request.id);
         return (
           request.kind === "user_input" &&
@@ -332,7 +346,7 @@ export const make = Effect.gen(function* () {
       });
       const recoveredRequestIds = new Set(questions.map((request) => request.id));
       // An orphaned message-mode question has no card to answer or dismiss.
-      const messageRequests = pendingRequests.filter(
+      const messageRequests = recoverableRequests.filter(
         (request) =>
           recoveredRequestIds.has(request.id) ||
           (request.responseCapability.type === "message" &&
@@ -418,6 +432,7 @@ export const make = Effect.gen(function* () {
       };
       const unstartedRuns = runs.filter(
         (run) =>
+          !isTrial(run) &&
           (run.status === "starting" || preparesExistingWorkspace(run)) &&
           neverStarted(run) &&
           !projection.providerTurns.some((turn) => turn.runAttemptId === run.activeAttemptId) &&
@@ -427,7 +442,8 @@ export const make = Effect.gen(function* () {
               projection.nodes.some((node) => node.id === request.nodeId && node.runId === run.id),
           ),
       );
-      const queuedRuns = projection.runs.filter((run) => run.status === "queued");
+      const queuedRuns = projection.runs.filter((run) => run.status === "queued" && !isTrial(run));
+      runs.push(...projection.runs.filter((run) => run.status === "queued" && isTrial(run)));
       const pendingRuns = [...unstartedRuns, ...queuedRuns];
       const queuedMessages =
         pendingRuns.length === 0
@@ -798,7 +814,9 @@ export const make = Effect.gen(function* () {
         });
       }
       const unsentResumeRunIds = runs.flatMap((run) =>
-        run.startedAt === null && run.usageLimitContinuationOfRunId !== undefined ? [run.id] : [],
+        !isTrial(run) && run.startedAt === null && run.usageLimitContinuationOfRunId !== undefined
+          ? [run.id]
+          : [],
       );
       const limitRecovery = projection.thread.limitRecovery;
       // The unsent resume spent the worker's request id, so a fresh one lets it send again. An
@@ -916,12 +934,17 @@ export const make = Effect.gen(function* () {
       for (const run of runs) {
         // A cancelled run is skipped by the next send. Keep an unbound worktree setup
         // retryable like Stop does, or that send would start in the project checkout.
-        const status =
+        const trial = isTrial(run);
+        const missingWorktree =
           run.status === "preparing" &&
           run.workspacePreparation?.type === "worktree" &&
-          projection.thread.worktreePath === null
-            ? "interrupted"
-            : "cancelled";
+          projection.thread.worktreePath === null;
+        const status =
+          trial && run.status !== "queued"
+            ? "failed"
+            : missingWorktree
+              ? "interrupted"
+              : "cancelled";
         events.push({
           id: yield* allocateEventId(),
           type: "run.updated",
@@ -952,9 +975,7 @@ export const make = Effect.gen(function* () {
             candidate.runId === run.id &&
             !messageRequestNodeIds.has(candidate.id) &&
             !delegatedTaskNodeIds.has(candidate.id) &&
-            (candidate.status === "pending" ||
-              candidate.status === "running" ||
-              candidate.status === "waiting"),
+            isNonterminalTurnItemStatus(candidate.status),
         )) {
           events.push({
             id: yield* allocateEventId(),
@@ -1010,21 +1031,17 @@ export const make = Effect.gen(function* () {
             !unsentResumePromptIds.has(candidate.id) &&
             (candidate.nodeId === null || !messageRequestNodeIds.has(candidate.nodeId)) &&
             !isAppOwnedDelegationItem(candidate) &&
-            // A link card waits on the user, not the run, and answers by message.
-            candidate.type !== "link_request" &&
-            // So does a feedback card, answered from what it recorded.
-            candidate.type !== "feedback_request" &&
-            candidate.type !== "handoff_request" &&
-            // The orchestrator queues a steer the provider never reported reading.
-            !isUnreadSteer(candidate) &&
-            (candidate.status === "pending" ||
-              candidate.status === "running" ||
-              candidate.status === "waiting"),
+            (trial || !isUnreadSteer(candidate)) &&
+            (trial || candidate.type !== "link_request") &&
+            (trial || candidate.type !== "feedback_request") &&
+            (trial || candidate.type !== "handoff_request") &&
+            isNonterminalTurnItemStatus(candidate.status),
         )) {
           // Cut native subagents do not resume; record them for the continuation to restart.
           if (run.status === "waiting") recordCancelledBackgroundItem(item);
           else if (item.type === "subagent" && item.origin === "provider_native")
             recordCancelledBackgroundItem(item);
+          const endedItem = cancelledItem(item, now);
           events.push({
             id: yield* allocateEventId(),
             type: "turn-item.updated",
@@ -1043,7 +1060,9 @@ export const make = Effect.gen(function* () {
                     completedAt: now,
                     updatedAt: now,
                   }
-                : cancelledItem(item, now),
+                : trial && endedItem.type === "notification"
+                  ? { ...endedItem, steerMessageId: undefined }
+                  : endedItem,
           });
         }
         // Queued runs and unsent resumes leave no visible turn behind, so there is nothing to explain.
@@ -1080,8 +1099,18 @@ export const make = Effect.gen(function* () {
                 }
               : {
                   id: ids.derive.runSignalTurnItem({ runId: run.id, signal: "server-recovery" }),
-                  type: "system_notice" as const,
-                  status: "completed" as const,
+                  ...(trial
+                    ? {
+                        type: "error" as const,
+                        status: "failed" as const,
+                        failure: {
+                          class: "validation_error" as const,
+                          code: ProjectionStore.OPENCODE_TRIAL_ENDED,
+                          message: `T3 Code ${trigger === "startup" ? "restarted" : "shut down"} before this OpenCode trial finished. The trial was ended and will not resume.`,
+                          retryable: false,
+                        },
+                      }
+                    : { type: "system_notice" as const, status: "completed" as const }),
                   title: trigger === "startup" ? "Server restarted" : "Server shut down",
                   message: resendLimitedRunIds.has(run.id)
                     ? `Cancelled because the server ${trigger === "startup" ? "restarted" : "shut down"} before T3 Code could confirm that the provider accepted this prompt. T3 Code already tried to send it again ${MAX_RESENDS} times, the maximum, and will not try again automatically.`
@@ -1245,7 +1274,7 @@ export const make = Effect.gen(function* () {
       }
       for (const [providerThreadId, work] of cancelledBackgroundWork) {
         const noteRun = latestStartedRun(projection.runs, providerThreadId);
-        if (noteRun === undefined) continue;
+        if (noteRun === undefined || isTrial(noteRun)) continue;
         // Use a separate event; stale run snapshots can overwrite intervening lifecycle changes.
         events.push({
           id: yield* allocateEventId(),
