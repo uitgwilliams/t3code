@@ -1,5 +1,6 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Exercises trialGit and prepareWorktree against a real temporary Git repository.
 import * as NodeChildProcess from "node:child_process";
+import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -7,8 +8,40 @@ import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Logger from "effect/Logger";
 
 import { prepareWorktree, trialSetupErrorDetail } from "./OpenCodeTrialWorktree.ts";
+
+const isLinux = HostProcess.Platform.defaultValue() === "linux";
+const mvExchangeAvailable =
+  isLinux &&
+  NodeChildProcess.spawnSync("/usr/bin/mv", ["--help"], { encoding: "utf8" }).stdout?.includes(
+    "--exchange",
+  );
+const captureWarnings = (warnings: unknown[]) =>
+  Logger.layer(
+    [
+      Logger.make(({ logLevel, message }) => {
+        if (logLevel === "Warn") warnings.push(message);
+      }),
+    ],
+    { mergeWithExisting: false },
+  );
+const cleanupWarning = ["Could not clean up OpenCode trial scratch."];
+
+async function readonlyDirectory(path: string) {
+  await NodeFSP.mkdir(path);
+  await NodeFSP.writeFile(NodePath.join(path, "file"), "fixture");
+  await NodeFSP.chmod(path, 0o555);
+}
+
+async function restoreDirectory(path: string) {
+  try {
+    await NodeFSP.chmod(path, 0o755);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "ENOENT")) throw error;
+  }
+}
 
 const git = (cwd: string, ...args: string[]) =>
   NodeChildProcess.execFileSync("/usr/bin/git", args, {
@@ -77,6 +110,126 @@ it("surfaces Node ERR_* and POSIX codes in trialSetupErrorDetail without leaking
   );
   assert.strictEqual(trialSetupErrorDetail("non-error", fallback), fallback);
 });
+
+it.live.skipIf(!isLinux || process.getuid?.() === 0)(
+  "removes read-only trial copies without following links or changing live modes",
+  () =>
+    Effect.gen(function* () {
+      const { fs, cwd } = yield* makeTempGitWorktree();
+      const live = NodePath.join(cwd, "readonly");
+      const outside = NodePath.join(NodePath.dirname(cwd), "outside");
+      let copy = "";
+      yield* Effect.addFinalizer(() =>
+        Effect.forEach(
+          [live, outside, copy],
+          (path) => Effect.promise(() => restoreDirectory(path)),
+          {
+            discard: true,
+          },
+        ),
+      );
+      yield* Effect.promise(() => readonlyDirectory(live));
+      yield* Effect.promise(() => readonlyDirectory(outside));
+      const root = yield* Effect.gen(function* () {
+        const trial = yield* prepareWorktree({
+          cwd,
+          protectedPath: () => false,
+          writable: false,
+        });
+        copy = NodePath.join(trial.directory, "readonly");
+        assert.strictEqual((yield* Effect.promise(() => NodeFSP.stat(copy))).mode & 0o777, 0o555);
+        yield* fs.symlink(outside, NodePath.join(trial.directory, "outside-link"));
+        yield* fs.link(
+          NodePath.join(outside, "file"),
+          NodePath.join(trial.directory, "outside-file"),
+        );
+        return NodePath.dirname(trial.directory);
+      }).pipe(Effect.scoped);
+      assert.isFalse(yield* fs.exists(root));
+      assert.strictEqual((yield* Effect.promise(() => NodeFSP.stat(live))).mode & 0o777, 0o555);
+      assert.strictEqual((yield* Effect.promise(() => NodeFSP.stat(outside))).mode & 0o777, 0o555);
+      assert.strictEqual(yield* fs.readFileString(NodePath.join(outside, "file")), "fixture");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(!mvExchangeAvailable || process.getuid?.() === 0)(
+  "removes read-only write-back scratch before the trial scope closes",
+  () =>
+    Effect.gen(function* () {
+      const { fs, cwd } = yield* makeTempGitWorktree();
+      const live = NodePath.join(cwd, "readonly");
+      yield* Effect.addFinalizer(() => Effect.promise(() => restoreDirectory(live)));
+      yield* Effect.promise(() => readonlyDirectory(live));
+      yield* Effect.gen(function* () {
+        const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: true });
+        const root = NodePath.dirname(trial.directory);
+        const copy = NodePath.join(trial.directory, "readonly");
+        yield* Effect.addFinalizer(() =>
+          Effect.gen(function* () {
+            yield* Effect.promise(() => restoreDirectory(copy));
+            const remnants = yield* fs.readDirectory(root);
+            for (const name of remnants.filter((entry) => entry.startsWith("writeback-"))) {
+              yield* Effect.promise(() =>
+                restoreDirectory(NodePath.join(root, name, "staged", "readonly")),
+              );
+            }
+          }).pipe(Effect.orDie),
+        );
+        yield* fs.writeFileString(NodePath.join(trial.directory, "edit.txt"), "written back");
+        yield* trial.writeBack;
+        assert.deepStrictEqual(yield* fs.readDirectory(root), ["copy"]);
+        assert.strictEqual(
+          yield* fs.readFileString(NodePath.join(cwd, "edit.txt")),
+          "written back",
+        );
+        assert.strictEqual((yield* Effect.promise(() => NodeFSP.stat(live))).mode & 0o777, 0o555);
+      }).pipe(Effect.scoped);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(!isLinux)("leaves a moved and replaced scratch root alone and warns once", () =>
+  Effect.gen(function* () {
+    const { fs, cwd } = yield* makeTempGitWorktree();
+    const warnings: unknown[] = [];
+    const { root, moved } = yield* Effect.gen(function* () {
+      const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: false });
+      const root = NodePath.dirname(trial.directory);
+      const moved = root + "-moved";
+      yield* fs.rename(root, moved);
+      yield* fs.makeDirectory(root);
+      yield* fs.writeFileString(NodePath.join(root, "replacement"), "keep");
+      return { root, moved };
+    }).pipe(Effect.scoped, Effect.provide(captureWarnings(warnings)));
+    assert.strictEqual(yield* fs.readFileString(NodePath.join(root, "replacement")), "keep");
+    assert.isTrue(yield* fs.exists(NodePath.join(moved, "copy")));
+    assert.deepStrictEqual(warnings, [cleanupWarning]);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(!isLinux || process.getuid?.() === 0)(
+  "reports a removal failure once without changing the trial result",
+  () =>
+    Effect.gen(function* () {
+      const { fs, cwd } = yield* makeTempGitWorktree();
+      const parent = NodePath.dirname(cwd);
+      const warnings: unknown[] = [];
+      try {
+        const result = yield* Effect.gen(function* () {
+          const trial = yield* prepareWorktree({
+            cwd,
+            protectedPath: () => false,
+            writable: false,
+          });
+          yield* Effect.promise(() => NodeFSP.chmod(parent, 0o555));
+          return NodePath.dirname(trial.directory);
+        }).pipe(Effect.scoped, Effect.provide(captureWarnings(warnings)));
+        assert.isTrue(yield* fs.exists(result));
+        assert.deepStrictEqual(warnings, [cleanupWarning]);
+      } finally {
+        yield* Effect.promise(() => restoreDirectory(parent));
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
   "validates a read-only trial worktree when Git config listing exceeds multi-megabyte buffers",

@@ -573,20 +573,58 @@ interface DetachedWorktree {
   readonly writeBack: Effect.Effect<void, TrialWorkspaceError>;
 }
 
+const openScratchEntry = (path: string) =>
+  NodeFSP.open(path, 0o10000000 | NodeFS.constants.O_NOFOLLOW); // Linux O_PATH
+const mountId = async (fd: number) =>
+  /^mnt_id:\s*(\d+)$/m.exec(await NodeFSP.readFile(`/proc/self/fdinfo/${fd}`, "utf8"))?.[1];
+
+const createScratch = (prefix: string) =>
+  Effect.tryPromise({
+    try: async () => {
+      const path = await NodeFSP.mkdtemp(prefix);
+      return { path, handle: await openScratchEntry(path).catch(() => undefined) };
+    },
+    catch: workspaceError,
+  });
+
+type Scratch = Effect.Success<ReturnType<typeof createScratch>>;
+const removeScratch = ({ path, handle }: Scratch) =>
+  Effect.tryPromise({
+    try: async () => {
+      await using original = handle;
+      if (!original || (await NodeFSP.readlink(fdPath(original.fd))) !== NodePath.resolve(path))
+        throw new Error();
+      const mount = await mountId(original.fd);
+      const identity = await original.stat({ bigint: true });
+      async function remove(entryPath: string, expected?: NodeFS.BigIntStats): Promise<void> {
+        await using entry = await openScratchEntry(entryPath);
+        const stat = await entry.stat({ bigint: true });
+        if (!mount || (await mountId(entry.fd)) !== mount || (expected && !stable(expected, stat)))
+          throw new Error();
+        if (!stat.isDirectory()) return NodeFSP.unlink(entryPath);
+        const directory = fdPath(entry.fd);
+        if ((stat.mode & 0o700n) !== 0o700n)
+          await NodeFSP.chmod(directory, Number(stat.mode & 0o7777n) | 0o700);
+        for (const name of await NodeFSP.readdir(directory))
+          await remove(NodePath.join(directory, name));
+        const after = await entry.stat({ bigint: true });
+        if (!stable(after, await NodeFSP.lstat(entryPath, { bigint: true }))) throw new Error();
+        await NodeFSP.rmdir(entryPath);
+      }
+      if (!identity.isDirectory()) throw new Error();
+      await remove(path, identity);
+    },
+    catch: () => undefined,
+  }).pipe(Effect.catch(() => Effect.logWarning("Could not clean up OpenCode trial scratch.")));
+
 export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(function* (input: {
   readonly cwd: string;
   readonly protectedPath: (relative: string) => boolean;
   readonly writable: boolean;
 }) {
-  const root = yield* Effect.acquireRelease(
-    Effect.tryPromise({
-      try: () => NodeFSP.mkdtemp(NodePath.join(NodePath.dirname(input.cwd), ".opencode-trial-")),
-      catch: workspaceError,
-    }),
-    (path) =>
-      Effect.promise(() =>
-        NodeFSP.rm(path, { recursive: true, force: true }).catch(() => undefined),
-      ),
+  const { path: root } = yield* Effect.acquireRelease(
+    createScratch(NodePath.join(NodePath.dirname(input.cwd), ".opencode-trial-")),
+    removeScratch,
   );
 
   const workspace = yield* Effect.tryPromise({
@@ -659,10 +697,9 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
         if (hasOmittedDirectory) {
           return yield* new TrialWorkspaceError({ detail: NODE_MODULES_RW_ERROR });
         }
-        yield* Effect.tryPromise({
-          try: async () => {
-            const scratch = await NodeFSP.mkdtemp(NodePath.join(root, "writeback-"));
-            try {
+        const apply = ({ path: scratch }: Scratch) =>
+          Effect.tryPromise({
+            try: async () => {
               const result = NodePath.join(scratch, "result");
               const staged = NodePath.join(scratch, "staged");
               const output = await snapshot(directory, {
@@ -746,12 +783,14 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
               await exchange(staged, input.cwd);
               baseline = next;
               visible = output;
-            } finally {
-              await NodeFSP.rm(scratch, { recursive: true, force: true }).catch(() => undefined);
-            }
-          },
-          catch: workspaceError,
-        });
+            },
+            catch: workspaceError,
+          });
+        yield* Effect.acquireUseRelease(
+          createScratch(NodePath.join(root, "writeback-")),
+          apply,
+          removeScratch,
+        );
       }, Effect.uninterruptible);
       return { directory, isOmitted, writeBack: writeBackLock.withPermit(writeBack()) };
     },
