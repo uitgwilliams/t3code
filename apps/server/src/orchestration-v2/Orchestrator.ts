@@ -19398,6 +19398,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
 
       const modelSelection = projection.thread.modelSelection;
+      if (
+        !hasOpenCodeTrialOption(modelSelection) &&
+        (yield* projectionStore.hasTrialHistory(command.threadId).pipe(mapDispatchError(command)))
+      ) {
+        return yield* new OrchestratorDispatchError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: OPENCODE_TRIAL_REQUIRED,
+        });
+      }
       const capabilities = yield* providerAdapters.get(modelSelection.instanceId).pipe(
         Effect.flatMap((adapter) => adapter.getCapabilities()),
         Effect.mapError(

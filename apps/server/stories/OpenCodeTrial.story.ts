@@ -194,24 +194,68 @@ it.effect("remembers a trial run after editing its queued selection", () => {
   );
 });
 
-it.effect.each(["fork", "new thread"] as const)(
-  "refuses an unmarked run in a %s sharing the trial worktree",
-  (kind) =>
-    withTrial((cwd) => {
-      const other = Thread.ref("shared-worktree");
-      return [
-        completedAndReleased.flat(),
-        Story.when(
-          kind === "fork"
-            ? Thread.fork(child, other)
-            : Thread.create(other, { worktreePath: cwd, modelSelection: ordinary }),
-        ),
-        Story.when(
-          Thread.send(other, "unmarked shared-worktree prompt", { modelSelection: ordinary }),
-        ),
-        Story.runs(other, ["failed"]),
-      ];
-    }),
+it.effect("refuses an unmarked run in a fork that inherits the trial selection", () =>
+  withTrial(() => {
+    const fork = Thread.ref("trial-fork");
+    return [
+      completedAndReleased.flat(),
+      Story.when(Thread.fork(child, fork)),
+      Story.when(Thread.send(fork, "unmarked fork prompt", { modelSelection: ordinary })),
+      Story.runs(fork, ["failed"]),
+    ];
+  }),
+);
+
+it.effect("starts an ordinary thread on a deleted trial's reused worktree path", () =>
+  withTrial((cwd) => {
+    const other = Thread.ref("reused-worktree");
+    return [
+      completedAndReleased.flat(),
+      Story.when(Thread.delete(child)),
+      Story.when(Thread.create(other, { worktreePath: cwd })),
+      Story.when(Thread.send(other, "ordinary prompt")),
+      Story.turnStarts(other, "ordinary prompt"),
+      Story.runs(other, ["running"]),
+    ];
+  }),
+);
+
+it.effect("starts an ordinary thread after a trial moves to its worktree path", () =>
+  Effect.gen(function* () {
+    const other = Thread.ref("existing-worktree");
+    const shared = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+      prefix: "t3-ordinary-worktree-",
+    });
+    yield* withTrial(() => [
+      completedAndReleased.flat(),
+      Story.when(Thread.create(other, { worktreePath: shared })),
+      Story.when(Thread.updateMetadata(child, { worktreePath: shared })),
+      Story.when(Thread.send(other, "ordinary prompt")),
+      Story.turnStarts(other, "ordinary prompt"),
+      Story.runs(other, ["running"]),
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect(
+  "refuses an unmarked rewind before opening a session and still allows a marked rewind",
+  () =>
+    withTrial((cwd) => [
+      completedAndReleased.flat(),
+      Story.when(Thread.setModel(child, ordinary)),
+      Story.when(Thread.rollback(child, 0, { restoreFiles: false })),
+      Story.rejected("OrchestratorDispatchError", /requires an OpenCode trial selection/),
+      Story.runs(child, ["completed"]),
+      Story.projection(child, ({ thread }) => {
+        assert.isUndefined(thread.rollbackRequestId);
+      }),
+      Story.when(Thread.setModel(child, trial)),
+      Story.when(Thread.rollback(child, 0, { restoreFiles: false })),
+      open(child, story.providers.opencode.openSession, cwd),
+      Story.call(story.providers.opencode.rollbackThread, { threadId: child }),
+      Story.succeed(story.providers.opencode.rollbackThread),
+      Story.runs(child, ["rolled_back"]),
+    ]),
 );
 
 it.effect("cancels a steer the trial did not read and sends its sender one notice", () =>

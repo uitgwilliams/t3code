@@ -1164,6 +1164,7 @@ export interface ProjectionStoreV2Shape {
     },
     ProjectionStoreV2Error
   >;
+  readonly hasTrialHistory: (threadId: ThreadId) => Effect.Effect<boolean, ProjectionStoreV2Error>;
   /** Handoff candidates with command text shortened. Full inputs and outputs stay in the timeline. */
   readonly getTurnStartHistory: (
     threadId: ThreadId,
@@ -5451,6 +5452,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       WHERE key = ${OPENCODE_TRIAL_SANDBOX_OPTION} OR
         CASE WHEN type = 'object' THEN json_extract(value, '$.id') END = ${OPENCODE_TRIAL_SANDBOX_OPTION})`;
 
+    // Selections can change in place. Use the thread's saved events to keep trial history.
+    const trialHistory = (threadId: ThreadId) => sql`EXISTS (
+      SELECT 1 FROM orchestration_events AS event INDEXED BY idx_orch_events_stream_version
+      WHERE event.aggregate_kind = 'thread' AND event.stream_id = ${threadId}
+        AND event.event_type IN ('thread.created', 'thread.model-selection-updated',
+          'thread.provider-switched', 'run.created', 'run.updated')
+        AND event.application_event_version = 2
+        AND ${savedTrial(sql`event.payload_json`)}
+    )`;
+
     const turnItemPredicates = (threadId: ThreadId, filter: ProjectionRecordFilter | undefined) =>
       sql`
         ${
@@ -8715,31 +8726,13 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               SELECT payload_json FROM orchestration_v2_projection_messages
               WHERE +thread_id = ${threadId} AND message_id IN ${sql.in(messageIds)}
             `.pipe(Effect.flatMap(decodeRows(decodeMessagePayload, threadId)));
-            // Selections can change in place. Use the saved events to keep trial history.
             const conversation = yield* sql<{ present: number; trial: number }>`
               SELECT EXISTS(
                 SELECT 1 FROM orchestration_v2_projection_messages
                 WHERE thread_id = ${threadId} AND role = 'user'
                     AND (lower(trim(json_extract(payload_json, '$.text'), ${JAVASCRIPT_TRIM_WHITESPACE})) <> '/compact'
                       OR json_array_length(payload_json, '$.attachments') > 0)
-              ) AS present, EXISTS (
-                WITH workspace_threads(id) AS (
-                  SELECT ${threadId}
-                  UNION
-                  SELECT thread_id FROM orchestration_v2_projection_threads
-                  WHERE CASE WHEN json_valid(payload_json)
-                    THEN json_extract(payload_json, '$.worktreePath')
-                  END = ${thread.worktreePath}
-                )
-                SELECT 1 FROM workspace_threads
-                -- Seek each workspace stream before filtering its events by version.
-                CROSS JOIN orchestration_events AS event
-                  ON event.aggregate_kind = 'thread' AND event.stream_id = workspace_threads.id
-                WHERE +event.application_event_version = 2
-                  AND event.event_type IN ('thread.created', 'thread.model-selection-updated',
-                    'thread.provider-switched', 'run.created', 'run.updated')
-                  AND ${savedTrial(sql`event.payload_json`)}
-              ) AS trial
+              ) AS present, ${trialHistory(threadId)} AS trial
             `;
             return {
               omittedCompletedRuns,
@@ -15716,6 +15709,16 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
       getOpenRemoteDelegatedTasks: getOpenRemoteDelegatedTasks.pipe(NodeSqliteClient.readOnly),
       getThreadProjection: readOnReader(getThreadProjection),
       getTurnStartContext: readOnReader(getTurnStartContext),
+      hasTrialHistory: readOnReader(
+        Effect.fn("ProjectionStore.hasTrialHistory")(function* (threadId: ThreadId) {
+          const rows = yield* sql<{
+            trial: number;
+          }>`SELECT ${trialHistory(threadId)} AS trial`.pipe(
+            Effect.mapError((cause) => new ProjectionStoreReadError({ threadId, cause })),
+          );
+          return rows[0]?.trial === 1;
+        }),
+      ),
       getHandoffItems: readOnReader(getHandoffItems),
       getBoundedHandoffItems: readOnReader(getBoundedHandoffItems),
       getPullRequestThreadContext: readOnReader(getPullRequestThreadContext),
