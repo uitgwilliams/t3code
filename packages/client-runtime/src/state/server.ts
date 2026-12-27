@@ -2145,6 +2145,14 @@ export function createServerEnvironmentAtoms<R, E>(
     }),
     monitorsFeed: createMonitorsFeedAtomFamily(runtime),
     monitorAlerts: createMonitorAlertsAtomFamily(runtime),
+    snoozeMonitorAlert: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:monitor-alerts:snooze",
+      tag: WS_METHODS.monitorsSnoozeAlert,
+    }),
+    unsnoozeMonitorAlert: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:server:monitor-alerts:unsnooze",
+      tag: WS_METHODS.monitorsUnsnoozeAlert,
+    }),
     /** A finished year, so a saved answer is never read again. */
     wrappedHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:wrapped-history",

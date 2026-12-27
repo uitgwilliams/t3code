@@ -1,5 +1,6 @@
 import { useAtomValue } from "@effect/atom-react";
 import { toServerClock } from "@t3tools/client-runtime/clock";
+import { isAtomCommandInterrupted } from "@t3tools/client-runtime/state/runtime";
 import {
   monitorAlertTargetTab,
   monitorAlertTone,
@@ -16,11 +17,13 @@ import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Atom from "effect/reactivity/Atom";
 import { msg, T, useGT, useMessages } from "gt-react";
 import { BellIcon } from "lucide-react";
+import { useState } from "react";
 import { useNowMinute } from "../../hooks/useNowMinute";
 import { useClientSettings } from "../../hooks/useSettings";
 import { formatFixed } from "../../lib/formatBytes";
 import { cn } from "../../lib/utils";
 import { serverEnvironment } from "../../state/server";
+import { useAtomCommand } from "../../state/use-atom-command";
 import { formatDayAwareTimestamp, formatUpcomingTimestamp } from "../../timestampFormat";
 import { Button } from "../ui/button";
 import { Popover, PopoverPopup, PopoverTitle, PopoverTrigger } from "../ui/popover";
@@ -206,13 +209,39 @@ export function MonitorOverviewAlertBanner(p: {
   );
 }
 
+type AlertActionKind = "snooze" | "unsnooze";
+type AlertAction = {
+  readonly kind: AlertActionKind;
+  readonly attempt: symbol;
+  readonly detached: boolean;
+  readonly failed: boolean;
+};
+
+const EMPTY_ACTIONS: ReadonlyMap<string, AlertAction> = new Map();
+
+function hasActionRow(alerts: MonitorAlertsView, id: string, kind: AlertActionKind) {
+  return (kind === "snooze" ? alerts.active : alerts.snoozed).some((item) => item.id === id);
+}
+
+function ActionError({ kind }: { readonly kind: AlertActionKind }) {
+  const gt = useGT();
+  return (
+    <p role="alert" className="wrap-anywhere text-destructive">
+      {kind === "snooze" ? gt`Could not snooze alert` : gt`Could not unsnooze alert`}
+    </p>
+  );
+}
+
 type PopoverProps = {
   readonly alerts: MonitorAlertsView;
   readonly machines: ReadonlyArray<MonitorMachineLabel>;
   readonly open: boolean;
   readonly onOpenChange: (open: boolean) => void;
   readonly onViewTab: (tab: string) => void;
+  readonly canSnooze?: boolean;
+  readonly actions?: ReadonlyMap<string, AlertAction>;
   readonly nowMs: number;
+  readonly onAction?: (id: string, kind: AlertActionKind) => void;
 };
 
 export function MonitorAlertsPopoverView(p: PopoverProps) {
@@ -222,6 +251,13 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
   if (!p.alerts.supported) return null;
   const labels = new Map(p.machines.map((x) => [x.id, x.label]));
   const machineIds = new Set(labels.keys());
+  const actions = p.actions ?? EMPTY_ACTIONS;
+  const rowError = (id: string, kind: AlertActionKind) => {
+    const action = actions.get(id);
+    return (
+      action?.failed && !action.detached && action.kind === kind && <ActionError kind={kind} />
+    );
+  };
   const label =
     p.alerts.count > 0 ? gt`Alerts, ${{ count: p.alerts.count }} active` : gt`Alerts, none`;
 
@@ -240,6 +276,11 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
       <PopoverPopup side="bottom" align="end" padding="compact" width="md">
         <div className="space-y-2 text-xs">
           <PopoverTitle>{gt`Alerts`}</PopoverTitle>
+          {Array.from(actions, ([id, action]) =>
+            action.failed && (action.detached || !hasActionRow(p.alerts, id, action.kind)) ? (
+              <ActionError key={id} kind={action.kind} />
+            ) : null,
+          )}
           {p.alerts.active.length === 0 ? (
             <div className="py-2 text-muted-foreground">
               <p className="font-medium text-foreground">{gt`No active alerts`}</p>
@@ -272,7 +313,18 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
                         >
                           <T context="verb, opens the tab for an alert">View</T>
                         </Button>
+                        {p.canSnooze && (
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={actions.get(item.id)?.failed === false}
+                            onClick={() => p.onAction?.(item.id, "snooze")}
+                          >
+                            {gt`Snooze 1 h`}
+                          </Button>
+                        )}
                       </div>
+                      {rowError(item.id, "snooze")}
                     </div>
                   </li>
                 );
@@ -299,7 +351,18 @@ export function MonitorAlertsPopoverView(p: PopoverProps) {
                         <p className="wrap-anywhere">
                           {until ? gt`${{ where }} · Until ${{ until }}` : where}
                         </p>
+                        {rowError(item.id, "unsnooze")}
                       </div>
+                      {p.canSnooze && (
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={actions.get(item.id)?.failed === false}
+                          onClick={() => p.onAction?.(item.id, "unsnooze")}
+                        >
+                          <T context="verb, cancels an alert snooze">Undo</T>
+                        </Button>
+                      )}
                     </li>
                   );
                 })}
@@ -355,5 +418,49 @@ export function MonitorAlertsPopover({
   readonly environmentId: EnvironmentId;
 }) {
   const nowMs = useServerNowMinute(environmentId);
-  return <MonitorAlertsPopoverView {...props} nowMs={nowMs} />;
+  const canSnooze = useAtomValue(
+    serverEnvironment.snoozeMonitorAlert.permissionAtom(environmentId),
+  );
+  const snooze = useAtomCommand(serverEnvironment.snoozeMonitorAlert, { reportFailure: false });
+  const unsnooze = useAtomCommand(serverEnvironment.unsnoozeMonitorAlert, { reportFailure: false });
+  const [actions, setActions] = useState(EMPTY_ACTIONS);
+  if (!props.open || !props.alerts.supported) {
+    if (actions.size > 0) setActions(EMPTY_ACTIONS);
+  } else {
+    const moved = [...actions].filter(
+      ([id, action]) => !action.detached && !hasActionRow(props.alerts, id, action.kind),
+    );
+    if (moved.length > 0) {
+      const next = new Map(actions);
+      for (const [id, action] of moved) next.set(id, { ...action, detached: true });
+      setActions(next);
+    }
+  }
+
+  const run = async (id: string, kind: AlertActionKind) => {
+    const attempt = Symbol();
+    setActions((current) =>
+      new Map(current).set(id, { kind, attempt, detached: false, failed: false }),
+    );
+    const result = await (kind === "snooze" ? snooze : unsnooze)({ environmentId, input: { id } });
+    const failed = AsyncResult.isFailure(result) && !isAtomCommandInterrupted(result);
+    setActions((current) => {
+      const action = current.get(id);
+      if (action?.attempt !== attempt) return current;
+      const next = new Map(current);
+      if (failed) next.set(id, { ...action, failed });
+      else next.delete(id);
+      return next;
+    });
+  };
+
+  return (
+    <MonitorAlertsPopoverView
+      {...props}
+      canSnooze={canSnooze}
+      actions={actions}
+      nowMs={nowMs}
+      onAction={(id, kind) => void run(id, kind)}
+    />
+  );
 }

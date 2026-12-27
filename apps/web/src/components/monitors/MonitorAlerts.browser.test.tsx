@@ -1,17 +1,23 @@
 import { RegistryContext } from "@effect/atom-react";
 import { recordServerClock } from "@t3tools/client-runtime/clock";
 import { partitionMonitorAlerts } from "@t3tools/client-runtime/state/server";
+import { AuthSettingsWriteScope, EnvironmentAuthorizationError } from "@t3tools/contracts/auth";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { MonitorAlertsState, MonitorsFeedState } from "@t3tools/contracts/monitors";
+import * as Effect from "effect/Effect";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as AtomRegistry from "effect/reactivity/AtomRegistry";
 import { useState } from "react";
+import { createPortal } from "react-dom";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { act, fakeTimers, render } from "../../../test/render";
+import { OwnerWindowContext } from "../../lib/ownerWindow";
 import { serverEnvironment } from "../../state/server";
+import { PortalContainerContext } from "../ui/portal-container";
+import { toastManager } from "../ui/toast";
 import {
   MonitorAlertCountBadge,
   MonitorAlertsPopover,
@@ -20,7 +26,7 @@ import {
   useMonitorAlertsForEnvironment,
   type MonitorAlertsView,
 } from "./MonitorAlertsPopover";
-import { MonitorReadings } from "./MonitorsWorkspace";
+import { MonitorReadings, MonitorsWorkspace } from "./MonitorsWorkspace";
 
 const NOW = Date.UTC(2026, 11, 26, 15, 30, 0);
 const ENV_ID = EnvironmentId.make("primary");
@@ -37,7 +43,237 @@ function makeView(state: MonitorAlertsState | null, connected = true): MonitorAl
   };
 }
 
+const ACTION_ALERT = {
+  id: "jobWaiting::",
+  rule: "jobWaiting",
+  machineId: null,
+  target: null,
+  value: 18,
+  announcedAtMs: NOW - 60_000,
+  cantTell: false,
+  snoozedUntilMs: null,
+} satisfies MonitorAlertsState["active"][number];
+
+const actionView = (...active: MonitorAlertsState["active"]) => makeView({ active, cantTell: [] });
+const actionFailure = Effect.fail(
+  new EnvironmentAuthorizationError({
+    message: "Permission denied",
+    requiredScope: AuthSettingsWriteScope,
+  }),
+);
+
+function AlertActionsFixture({
+  registry,
+  alerts,
+  popout,
+  open = true,
+}: {
+  registry: AtomRegistry.AtomRegistry;
+  alerts: MonitorAlertsView;
+  popout?: Window;
+  open?: boolean;
+}) {
+  const view = (
+    <RegistryContext.Provider value={registry}>
+      <MonitorAlertsPopover
+        environmentId={ENV_ID}
+        alerts={alerts}
+        machines={MACHINES}
+        open={open}
+        onOpenChange={() => {}}
+        onViewTab={() => {}}
+      />
+    </RegistryContext.Provider>
+  );
+  return popout
+    ? createPortal(
+        <OwnerWindowContext value={popout}>
+          <PortalContainerContext value={popout.document.body}>{view}</PortalContainerContext>
+        </OwnerWindowContext>,
+        popout.document.body,
+      )
+    : view;
+}
+
+async function clickAlertAction(doc: Document, label: string) {
+  const button = [...doc.querySelectorAll("button")].find((item) => item.textContent === label);
+  if (!button) throw new Error(`Missing action: ${label}`);
+  await act(() => button.click());
+}
+
+describe("Monitor alert action failures", () => {
+  it.each([
+    {
+      label: "Snooze 1 h",
+      command: serverEnvironment.snoozeMonitorAlert,
+      message: "Could not snooze alert",
+      alerts: actionView(ACTION_ALERT),
+    },
+    {
+      label: "Undo",
+      command: serverEnvironment.unsnoozeMonitorAlert,
+      message: "Could not unsnooze alert",
+      alerts: actionView({ ...ACTION_ALERT, snoozedUntilMs: NOW + 60 * 60_000 }),
+    },
+  ])(
+    "shows failed $label in the document holding the alert list",
+    async ({ label, command, message, alerts }) => {
+      using _time = fakeTimers({ now: NOW });
+      const popout = window.open("about:blank", "", "popup,width=480,height=320");
+      if (!popout) throw new Error("Expected an alert list pop-out");
+      using _window = { [Symbol.dispose]: () => popout.close() };
+      using toastAdd = vi.spyOn(toastManager, "add").mockReturnValue("alert-test");
+      using run = vi.spyOn(command, "run").mockReturnValue(actionFailure);
+      const permission = serverEnvironment.snoozeMonitorAlert.permissionAtom(ENV_ID);
+      const registry = AtomRegistry.make({ initialValues: [[permission, true]] });
+      using _registry = { [Symbol.dispose]: () => registry.dispose() };
+
+      await using screen = await render(
+        <AlertActionsFixture registry={registry} alerts={alerts} popout={popout} />,
+      );
+      await clickAlertAction(popout.document, label);
+      expect(popout.document.querySelector('li [role="alert"]')?.textContent).toBe(message);
+      expect(document.querySelector('[role="alert"]')).toBeNull();
+      expect(toastAdd).not.toHaveBeenCalled();
+
+      await screen.rerender(<AlertActionsFixture registry={registry} alerts={alerts} />);
+      await clickAlertAction(document, label);
+      await expect
+        .element(page.getByRole("listitem").getByRole("alert"))
+        .toHaveTextContent(message);
+      expect(run).toHaveBeenLastCalledWith(registry, {
+        environmentId: ENV_ID,
+        input: { id: ACTION_ALERT.id },
+      });
+      expect(toastAdd).not.toHaveBeenCalled();
+
+      const retry = Promise.withResolvers<void>();
+      run.mockReturnValueOnce(Effect.promise(() => retry.promise));
+      await clickAlertAction(document, label);
+      const button = page.getByRole("button", { name: label });
+      await expect.element(button).toBeDisabled();
+      await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
+      await act(() => retry.resolve());
+      await expect.element(button).toBeEnabled();
+      await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
+
+      run.mockReturnValueOnce(Effect.interrupt);
+      await clickAlertAction(document, label);
+      await expect.element(button).toBeEnabled();
+      await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
+
+      await clickAlertAction(document, label);
+      await expect.element(page.getByRole("alert")).toHaveTextContent(message);
+      await screen.rerender(
+        <AlertActionsFixture registry={registry} alerts={alerts} open={false} />,
+      );
+      await screen.rerender(<AlertActionsFixture registry={registry} alerts={alerts} />);
+      await expect.element(button).toBeEnabled();
+      await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
+
+      const pending = Promise.withResolvers<void>();
+      run.mockReturnValueOnce(
+        Effect.promise(() => pending.promise).pipe(Effect.andThen(actionFailure)),
+      );
+      await clickAlertAction(document, label);
+      await screen.rerender(
+        <AlertActionsFixture registry={registry} alerts={alerts} open={false} />,
+      );
+      await screen.rerender(<AlertActionsFixture registry={registry} alerts={alerts} />);
+      await act(() => pending.resolve());
+      await expect.element(button).toBeEnabled();
+      await expect.element(page.getByRole("alert")).not.toBeInTheDocument();
+
+      const readOnly = AtomRegistry.make({ initialValues: [[permission, false]] });
+      using _readOnly = { [Symbol.dispose]: () => readOnly.dispose() };
+      await screen.rerender(<AlertActionsFixture registry={readOnly} alerts={alerts} />);
+      await expect.element(button).not.toBeInTheDocument();
+    },
+  );
+
+  it.each(["moves", "disappears"] as const)(
+    "puts a failed action at the top when its row %s during the request",
+    async (change) => {
+      using _time = fakeTimers({ now: NOW });
+      const finish = Promise.withResolvers<void>();
+      const command = serverEnvironment.snoozeMonitorAlert;
+      using _run = vi
+        .spyOn(command, "run")
+        .mockReturnValue(Effect.promise(() => finish.promise).pipe(Effect.andThen(actionFailure)));
+      const registry = AtomRegistry.make({
+        initialValues: [[command.permissionAtom(ENV_ID), true]],
+      });
+      using _registry = { [Symbol.dispose]: () => registry.dispose() };
+
+      await using screen = await render(
+        <AlertActionsFixture registry={registry} alerts={actionView(ACTION_ALERT)} />,
+      );
+      await clickAlertAction(document, "Snooze 1 h");
+      const alerts =
+        change === "moves"
+          ? actionView({ ...ACTION_ALERT, snoozedUntilMs: NOW + 60 * 60_000 })
+          : actionView();
+      await screen.rerender(<AlertActionsFixture registry={registry} alerts={alerts} />);
+      if (change === "moves") {
+        await screen.rerender(
+          <AlertActionsFixture registry={registry} alerts={actionView(ACTION_ALERT)} />,
+        );
+      }
+      await act(() => finish.resolve());
+      await expect.element(page.getByRole("alert")).toHaveTextContent("Could not snooze alert");
+      const alert = page.getByRole("alert").element();
+      expect(alert.closest("li")).toBeNull();
+      expect(alert.previousElementSibling?.textContent).toBe("Alerts");
+    },
+  );
+});
+
 describe("MonitorAlertsPopoverView", () => {
+  it("keeps the alert list closed and preserves focus when support returns", async () => {
+    using _time = fakeTimers({ now: NOW });
+    const registry = AtomRegistry.make({
+      initialValues: [
+        [
+          serverEnvironment.monitorAlerts({ environmentId: ENV_ID, input: {} }),
+          AsyncResult.success({ active: [ACTION_ALERT], cantTell: [] }),
+        ],
+      ],
+    });
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    const workspace = (connected: boolean) => (
+      <RegistryContext.Provider value={registry}>
+        <input aria-label="Draft" />
+        <MonitorsWorkspace
+          environmentId={ENV_ID}
+          connected={connected}
+          expanded={false}
+          onClose={() => {}}
+          onSwitch={undefined}
+          tab="overview"
+          onTab={() => {}}
+        />
+      </RegistryContext.Provider>
+    );
+
+    await using screen = await render(workspace(true));
+    const bell = screen.getByRole("button", { name: "Alerts, 1 active" });
+    const list = page.getByRole("dialog", { name: "Alerts" });
+    await bell.click();
+    await expect.element(list).toBeVisible();
+
+    await screen.rerender(workspace(false));
+    await expect.element(list).not.toBeInTheDocument();
+    const draft = screen.getByRole("textbox", { name: "Draft" });
+    await draft.click();
+    await expect.element(draft).toHaveFocus();
+
+    await screen.rerender(workspace(true));
+    await expect.element(bell).toBeVisible();
+    await expect.element(bell).toHaveAttribute("aria-expanded", "false");
+    await expect.element(list).not.toBeInTheDocument();
+    await expect.element(draft).toHaveFocus();
+  });
+
   it("uses opaque, outlined count pills with distinct error, warning, and unreachable tones", async () => {
     await using screen = await render(
       <>
@@ -454,6 +690,7 @@ describe("MonitorAlertsPopoverView", () => {
           open={true}
           onOpenChange={() => {}}
           onViewTab={(tab) => tabs.push(tab)}
+          canSnooze
           nowMs={NOW}
         />
         <MonitorOverviewAlertBanner
@@ -510,6 +747,12 @@ describe("MonitorAlertsPopoverView", () => {
     await expect.element(page.getByText(/^CI · runner-a · Since /).first()).toBeVisible();
     await expect.element(page.getByText("CI controller failed (4 min)")).toBeVisible();
     await expect.element(page.getByText(/^CI · runner-b · Until /)).toBeVisible();
+    for (const row of activeRows) {
+      await expect
+        .element(page.elementLocator(row).getByRole("button", { name: "Snooze 1 h" }))
+        .toBeVisible();
+    }
+    await expect.element(page.getByRole("button", { name: "Undo" })).toBeVisible();
 
     const cantTellHeading = page.getByText("Can't check right now").element() as HTMLElement;
     const cantTellItems = Array.from(
