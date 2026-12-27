@@ -3,11 +3,7 @@ import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type * as Effect from "effect/Effect";
 
 import type { loadOperationsData } from "../OperationsLoader.ts";
-import {
-  claimPullRequestKey,
-  indexPullRequestEvidence,
-  type kanbanProjection,
-} from "./kanbanProjection.ts";
+import { claimPullRequestKey, type kanbanProjection } from "./kanbanProjection.ts";
 import type { pendingCardsProjection } from "./pendingCardsProjection.ts";
 import { pullRequestKey } from "./workItemBucketing.ts";
 
@@ -34,7 +30,7 @@ export function overviewTotals(
   boardsCovered: (projectId?: ProjectId) => boolean,
 ) {
   const threads = new Map(data.threads.map((thread) => [thread.threadId, thread]));
-  const evidence = indexPullRequestEvidence(data.linkedPrs);
+  const evidence = board.pullRequestEvidence;
   const linksByProject = new Map<ProjectId, Set<string>>();
   const unknownPrProjects = new Set<ProjectId>();
   const rollupLinks = new Set<string>();

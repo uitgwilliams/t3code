@@ -117,7 +117,7 @@ type RegistryResult = Effect.Success<
   ReturnType<OperationsSources.OperationsSources["Service"]["projects"]>
 >;
 
-function registrySignature(reg: RegistryResult): string {
+export function registrySignature(reg: RegistryResult): string {
   if (reg.kind !== "registered") return reg.kind === "failure" ? `failure:${reg.code}` : reg.kind;
   const projects = [...reg.projects.values()]
     .map((p) => [p.projectId, p.shortName] as const)

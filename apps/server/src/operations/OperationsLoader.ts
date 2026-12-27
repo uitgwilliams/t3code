@@ -1,4 +1,4 @@
-import { ProviderDriverKind, type ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
@@ -34,7 +34,6 @@ type ThreadRow = Pick<
   | "runlessStatus"
 > & {
   readonly driver: ProviderDriverKind | null;
-  readonly instanceId: ProviderInstanceId;
   readonly model: string | null;
   readonly effort: string | null;
   readonly branch: string | null;
@@ -69,7 +68,6 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
     readonly now: number;
     readonly cutoff: number;
     readonly claims: readonly Claim[];
-    readonly providerDrivers?: ReadonlyMap<ProviderInstanceId, ProviderDriverKind>;
   }) {
     const sql = yield* SqlClient.SqlClient;
     const { environmentId } = input;
@@ -149,7 +147,7 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
         })
     ), candidates AS (
     SELECT t.thread_id AS threadId, t.project_id AS projectId, substr(t.title, 1, 160) AS title,
-      coalesce(t.provider_instance_id, t.default_provider) AS instanceId, pt.driver,
+      pt.driver,
       t.updated_at AS updatedAt, t.archived_at AS archivedAt,
       t.deleted_at AS deletedAt, f.settled_at AS settledAt, f.runless_status AS runlessStatus,
       f.current_run_id AS currentRunId, f.settled,
@@ -356,7 +354,6 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
           effort,
           branch,
           driver,
-          instanceId,
           parentThreadId,
           isProjectLead,
           settled,
@@ -368,7 +365,7 @@ export const loadOperationsData = Effect.fn("OperationsLoader.load")(
           ...row,
           environmentId,
           owningProjectId: row.projectId,
-          provider: driver ?? input.providerDrivers?.get(instanceId) ?? unknownDriver,
+          provider: driver ?? unknownDriver,
           ...(typeof model === "string" && { model }),
           ...(typeof effort === "string" && { effort }),
           ...(branch !== null && { branch }),

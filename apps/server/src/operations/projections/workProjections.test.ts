@@ -164,6 +164,8 @@ it("selects PR evidence by snapshot presence, readable time, then thread ID in e
       [other, winner],
     ]) {
       expect(indexPullRequestEvidence(rows)(environmentId, pullRequestKey(open.link))).toBe(winner);
+      const projected = kanbanProjection({ threads: [], linkedPrs: rows, board: null, cutoff });
+      expect(projected.pullRequestEvidence(environmentId, pullRequestKey(open.link))).toBe(winner);
     }
   }
 });

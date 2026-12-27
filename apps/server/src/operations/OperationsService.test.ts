@@ -10,8 +10,10 @@ import { decodeBoard } from "./uitLeadSource.ts";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import { expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Scope from "effect/Scope";
 import * as Queue from "effect/Queue";
 import * as Layer from "effect/Layer";
@@ -1528,4 +1530,243 @@ it.effect(
         });
       }).pipe(Effect.provide(fixture(Layer.succeed(Sources.OperationsSources, host))));
     }),
+);
+
+it.effect(
+  "refreshes shared reads when project membership changes, keeps same-membership reads shared, and evicts old keys",
+  () => {
+    const now = "2026-12-19T20:00:00.000Z";
+    const team = ProjectId.make("team");
+    const memberA = ProjectId.make("member-a");
+    const memberB = ProjectId.make("member-b");
+    const decoded = decodeBoard(
+      JSON.stringify({
+        projectId: team,
+        active: true,
+        scheduleHolderMissing: false,
+        leadDisagreement: null,
+        rotateLead: { rotate: false },
+        stale: [],
+        tasks: {},
+      }),
+      environmentId,
+      team,
+    )!;
+    const observation = {
+      kind: "current" as const,
+      board: decoded,
+      lastSuccessAt: now,
+      lastAttemptAt: now,
+      consecutiveFailures: 0,
+    };
+    const teamRow = { projectId: team, shortName: "Team" };
+    let members = new Map<string, typeof teamRow>();
+    let loads = 0;
+    let holdGate: {
+      readonly entered: Deferred.Deferred<void>;
+      readonly release: Deferred.Deferred<void>;
+      enteredCount: number;
+      secondWhileHeld: boolean;
+    } | null = null;
+    const tracer = Tracer.make({
+      span: (options) => {
+        if (options.name === "OperationsLoader.load") loads++;
+        return new Tracer.NativeSpan(options);
+      },
+    });
+    const host = Layer.succeed(Sources.OperationsSources, {
+      projects: () =>
+        Effect.sync(() => ({
+          kind: "registered" as const,
+          projects: new Map([[team, teamRow]]),
+          members: new Map(members),
+        })),
+      observeBoard: () =>
+        Effect.gen(function* () {
+          const gate = holdGate;
+          if (gate) {
+            if (++gate.enteredCount === 1) {
+              yield* Deferred.succeed(gate.entered, undefined);
+              yield* Deferred.await(gate.release);
+            } else {
+              gate.secondWhileHeld = true;
+            }
+          }
+          return observation;
+        }),
+      peekBoard: () => observation,
+      readBoard: () => Effect.die("unexpected blocking board read"),
+    });
+    return Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse(now));
+      const sql = yield* setup();
+      yield* sql`INSERT INTO projection_projects (project_id, title)
+        VALUES (${team}, 'Team'), (${memberA}, 'Member A'), (${memberB}, 'Member B')`;
+      for (const [tid, pid] of [
+        ["worker-a", memberA],
+        ["worker-b", memberB],
+      ] as const) {
+        yield* sql`INSERT INTO orchestration_v2_projection_threads
+          (thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, payload_json)
+          VALUES (${tid}, ${pid}, ${tid}, 'codex', 'local', 'default', ${now}, ${now}, '{}')`;
+        yield* sql`INSERT INTO orchestration_v2_projection_runs
+          (run_id, thread_id, ordinal, provider, status, requested_at, completed_at, payload_json)
+          VALUES (${`run-${tid}`}, ${tid}, 1, 'codex', 'running', ${now}, NULL, '{}')`;
+      }
+      const operations = yield* Operations.OperationsService;
+      const subScope = yield* Scope.make();
+      const frames = yield* operations
+        .subscribe({ projectId: team, updates: true })
+        .pipe(Stream.toQueue({ capacity: "unbounded" }), Scope.provide(subScope));
+      yield* Queue.take(frames);
+      yield* TestClock.adjust("2 seconds");
+      const stable = yield* Queue.take(frames);
+
+      const query = { view: "workers", projectId: team, window: "24h" } as const;
+      loads = 0;
+
+      // Warm cache with no members, then confirm repeated reads share one load.
+      const empty = yield* operations.getView(query);
+      expect(empty).toMatchObject({
+        _tag: "workers",
+        revision: stable.revision,
+        totalCount: 0,
+        items: [],
+      });
+      expect(yield* operations.getView(query)).toMatchObject({ _tag: "workers", totalCount: 0 });
+      expect(loads).toBe(1);
+
+      // Add memberA (board object, DB, and revision unchanged): worker-a must appear immediately.
+      members = new Map([[memberA, teamRow]]);
+      const withA = yield* operations.getView(query);
+      expect(withA).toMatchObject({
+        _tag: "workers",
+        revision: stable.revision,
+        totalCount: 1,
+        items: [expect.objectContaining({ threadId: "worker-a", projectId: team })],
+      });
+      expect(loads).toBe(2);
+
+      // Add memberB, then reorder the same members: reordering must share the cached load.
+      members = new Map([
+        [memberA, teamRow],
+        [memberB, teamRow],
+      ]);
+      const withBoth = yield* operations.getView(query);
+      expect(withBoth).toMatchObject({ _tag: "workers", totalCount: 2 });
+      expect(loads).toBe(3);
+
+      members = new Map([
+        [memberB, teamRow],
+        [memberA, teamRow],
+      ]);
+      const reordered = yield* operations.getView(query);
+      expect(reordered).toMatchObject({ _tag: "workers", totalCount: 2 });
+      expect(loads).toBe(3);
+
+      // Remove memberA (board object, DB, and revision unchanged): only worker-b remains.
+      members = new Map([[memberB, teamRow]]);
+      const onlyB = yield* operations.getView(query);
+      expect(onlyB).toMatchObject({
+        _tag: "workers",
+        revision: stable.revision,
+        totalCount: 1,
+        items: [expect.objectContaining({ threadId: "worker-b", projectId: team })],
+      });
+      expect(loads).toBe(4);
+
+      // In-flight reads must not be shared across different memberships.
+      members = new Map([
+        [memberA, teamRow],
+        [ProjectId.make("in-flight-1"), teamRow],
+      ]);
+      const entered = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      holdGate = { entered, release, enteredCount: 0, secondWhileHeld: false };
+      const flight1 = yield* operations
+        .getView(query)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(entered);
+      members = new Map([
+        [memberB, teamRow],
+        [ProjectId.make("in-flight-2"), teamRow],
+      ]);
+      const flight2 = yield* operations
+        .getView(query)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.succeed(release, undefined);
+      const [res1, res2] = yield* Effect.all([Fiber.join(flight1), Fiber.join(flight2)]);
+      expect(holdGate.secondWhileHeld).toBe(true);
+      holdGate = null;
+      expect(res1).toMatchObject({
+        _tag: "workers",
+        totalCount: 1,
+        items: [expect.objectContaining({ threadId: "worker-a" })],
+      });
+      expect(res2).toMatchObject({
+        _tag: "workers",
+        totalCount: 1,
+        items: [expect.objectContaining({ threadId: "worker-b" })],
+      });
+      expect(loads).toBe(6);
+
+      // Concurrent reads with the same membership still share one in-flight load.
+      members = new Map([[ProjectId.make("in-flight-shared"), teamRow]]);
+      const sharedEntered = yield* Deferred.make<void>();
+      const sharedRelease = yield* Deferred.make<void>();
+      holdGate = {
+        entered: sharedEntered,
+        release: sharedRelease,
+        enteredCount: 0,
+        secondWhileHeld: false,
+      };
+      const shared1 = yield* operations
+        .getView(query)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.await(sharedEntered);
+      const shared2 = yield* operations
+        .getView(query)
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      yield* Deferred.succeed(sharedRelease, undefined);
+      const [s1, s2] = yield* Effect.all([Fiber.join(shared1), Fiber.join(shared2)]);
+      expect(holdGate.secondWhileHeld).toBe(false);
+      holdGate = null;
+      expect(s1).toEqual(s2);
+      expect(loads).toBe(7);
+
+      // Returned contract objects never expose internal pull-request evidence lookups.
+      const summary = yield* operations.getSummary({ projectId: team, window: "24h" });
+      expect("pullRequestEvidence" in summary).toBe(false);
+      expect(JSON.stringify(encodeSummary(summary))).not.toContain("pullRequestEvidence");
+
+      // Old membership keys still leave the cache by the limit of 8 and by the 10-second timer.
+      for (let i = 1; i <= 8; i++) {
+        members = new Map([[ProjectId.make(`evict-${i}`), teamRow]]);
+        yield* operations.getView(query);
+      }
+      const afterEight = loads;
+      members = new Map([[ProjectId.make("evict-1"), teamRow]]);
+      yield* operations.getView(query);
+      expect(loads).toBe(afterEight);
+
+      members = new Map([[ProjectId.make("evict-9"), teamRow]]);
+      yield* operations.getView(query);
+      expect(loads).toBe(afterEight + 1);
+
+      members = new Map([[ProjectId.make("evict-2"), teamRow]]);
+      yield* operations.getView(query);
+      expect(loads).toBe(afterEight + 1);
+
+      members = new Map([[ProjectId.make("evict-1"), teamRow]]);
+      yield* operations.getView(query);
+      expect(loads).toBe(afterEight + 2);
+
+      yield* TestClock.adjust("10 seconds");
+      members = new Map([[ProjectId.make("evict-2"), teamRow]]);
+      yield* operations.getView(query);
+      expect(loads).toBe(afterEight + 3);
+
+      yield* Scope.close(subScope, Exit.void);
+    }).pipe(Effect.withTracer(tracer), Effect.provide(fixture(host)));
+  },
 );

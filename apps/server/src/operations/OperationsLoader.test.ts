@@ -1,5 +1,4 @@
 import { EnvironmentId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -110,14 +109,21 @@ it.effect(
       VALUES (${environmentId}, 'handoff', 'project', 'item', 'relay', 'worker', 'relayed_question',
         'origin', 1, 'desk', 1, 'attached_to_desk', 0, ${old})
     `;
+      yield* sql`
+      INSERT INTO orchestration_v2_projection_provider_threads
+        (provider_thread_id, thread_id, provider, driver, status, updated_at, payload_json)
+      VALUES ('pt-long', 'long', 'codex', 'codex', 'active', ${recent}, '{}')
+    `;
+      yield* sql`
+      UPDATE orchestration_v2_projection_runs
+      SET provider_thread_id = 'pt-long'
+      WHERE run_id = 'long-2473'
+    `;
       const input = {
         environmentId,
         projectIds: [ProjectId.make("project")],
         cutoff,
         now,
-        providerDrivers: new Map([
-          [ProviderInstanceId.make("codex"), ProviderDriverKind.make("codex")],
-        ]),
         claims: Array.from({ length: 2000 }, (_, index) => ({
           workerThreadId: ThreadId.make(index === 0 ? "history" : "long"),
           runId: RunId.make(index === 0 ? "history-run" : "long-0001"),
@@ -140,6 +146,7 @@ it.effect(
       ]);
       const long = data.threads.find(({ threadId }) => threadId === "long")!;
       expect(long.provider).toBe("codex");
+      expect(data.threads.find(({ threadId }) => threadId === "history")?.provider).toBe("unknown");
       expect(long.runs.map(({ runId }) => runId)).toEqual([
         "long-2474",
         "long-2473",
@@ -708,7 +715,16 @@ it.effect.each([
           board: { claims, stale: [] },
           projectId: projectIds?.[0],
         });
-        const totals = overviewTotals(data, board, decisions, claims, () => true)(projectP);
+        let evidenceLookups = 0;
+        const trackedBoard = {
+          ...board,
+          pullRequestEvidence: (envId: EnvironmentId, key: string) => {
+            evidenceLookups++;
+            return board.pullRequestEvidence(envId, key);
+          },
+        };
+        const totals = overviewTotals(data, trackedBoard, decisions, claims, () => true)(projectP);
+        expect(evidenceLookups).toBe(1);
         const cards = columns
           .flatMap((column) => board.page(column).items)
           .filter((card) => card.projectId === projectP);
