@@ -2355,6 +2355,14 @@ function isHandoffSourceRun(run: OrchestrationV2Run): boolean {
   );
 }
 
+function providerSwitchSourceRuns(
+  projection: Pick<OrchestrationV2ThreadProjection, "runs" | "turnItems">,
+): ReadonlyArray<OrchestrationV2Run> {
+  return projection.runs.filter(
+    (run) => isHandoffSourceRun(run) && !isScheduledFreshRun(run, projection.turnItems),
+  );
+}
+
 /** Each source model once, ordered by last use, so the model that ran last sits next to the target. */
 function handoffSourceModelSelections(
   runs: ReadonlyArray<OrchestrationV2Run>,
@@ -4065,8 +4073,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
-      const latestCompletedRun = projection.runs.findLast((run) => run.status === "completed");
-      const latestHandoffRun = projection.runs.findLast(isHandoffSourceRun);
+      const sourceRuns = providerSwitchSourceRuns(projection);
+      const latestCompletedRun = sourceRuns.findLast((run) => run.status === "completed");
+      const latestHandoffRun = sourceRuns.at(-1);
       const targetLastCompletedRun = lastDeliveredRunForProviderThread(
         projection,
         queuedProviderThread.id,
@@ -4075,13 +4084,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         freshContext ||
         canResumeAcrossInstances ||
         latestHandoffRun === undefined ||
-        // A schedule's private run can be the latest one here while the conversation is elsewhere.
         (!activeProviderDiffers &&
           latestHandoffRun.providerInstanceId === queuedRun.providerInstanceId)
           ? []
-          : projection.runs.filter(
+          : sourceRuns.filter(
               (run) =>
-                isHandoffSourceRun(run) &&
                 run.ordinal >= contextBoundary &&
                 run.ordinal > (targetLastCompletedRun?.ordinal ?? 0) &&
                 run.ordinal <= latestHandoffRun.ordinal,
@@ -11385,8 +11392,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const attemptId = idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 });
     const rootNodeId = idAllocator.derive.rootNode({ runId });
     const contextBoundary = freshContext ? ordinal : contextBoundaryOrdinal(projection);
-    const latestCompletedRun = projection.runs.findLast((run) => run.status === "completed");
-    const latestHandoffRun = projection.runs.findLast(isHandoffSourceRun);
+    const sourceRuns = providerSwitchSourceRuns(projection);
+    const latestCompletedRun = sourceRuns.findLast((run) => run.status === "completed");
+    const latestHandoffRun = sourceRuns.at(-1);
     const legacyImportItems =
       projection.thread.historyOrigin === "v1_import" && contextBoundary === 0
         ? yield* readHandoffItems(command.threadId, [null])
@@ -12164,9 +12172,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const providerSwitchCoveredRuns =
       !isProviderSwitch || canResumeAcrossInstances || latestHandoffRun === undefined
         ? []
-        : projection.runs.filter(
+        : sourceRuns.filter(
             (run) =>
-              isHandoffSourceRun(run) &&
               run.ordinal >= contextBoundary &&
               run.ordinal >
                 (requiresFullProviderSwitchContext ? 0 : (targetLastCompletedRun?.ordinal ?? 0)) &&

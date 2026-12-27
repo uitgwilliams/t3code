@@ -202,6 +202,97 @@ describe("Spec: Provider Switch & Context Handoff", () => {
     );
   });
 
+  for (const dispatch of ["direct", "queued"] as const) {
+    it.effect(`keeps fresh scheduled runs out of the ${dispatch} provider-switch handoff`, () => {
+      const t = Thread.ref(`scheduled-context-${dispatch}`);
+      const returnToCodex =
+        dispatch === "direct"
+          ? [
+              Story.emit(Provider.turnCompleted(t)),
+              Story.when(Thread.switchProvider(t, codexModel)),
+              Story.when(Thread.send(t, "verify the release")),
+            ]
+          : [
+              Story.when(Thread.queue(t, "verify the release", { modelSelection: codexModel })),
+              Story.runs(t, ["completed", "completed", "completed", "running", "queued"]),
+              Story.emit(Provider.turnCompleted(t)),
+            ];
+      return story(
+        Story.runningTurn(t, "plan the release"),
+        Story.emit(Provider.turnCompleted(t)),
+        Story.when(Thread.switchProvider(t, claudeModel)),
+        Story.when(Thread.send(t, "prepare the release")),
+        Story.call(codex.unloadThread, { threadId: t }),
+        Story.succeed(codex.unloadThread),
+        Story.turnStarts(t, /prepare the release/, { provider: claude }),
+        Story.emit(Provider.assistantMessage(t, "RELEASE_PREPARED")),
+        Story.emit(Provider.turnCompleted(t)),
+
+        Story.when(Thread.send(t, "PRIVATE_SCHEDULE_PROMPT", daily)),
+        Story.turnStarts(t, /PRIVATE_SCHEDULE_PROMPT/, { provider: claude }),
+        Story.emit(Provider.assistantMessage(t, "PRIVATE_SCHEDULE_ANSWER")),
+        Story.emit(Provider.turnCompleted(t)),
+
+        Story.when(
+          Thread.send(t, "SHARED_SCHEDULE_PROMPT", { scheduledTaskId: daily.scheduledTaskId }),
+        ),
+        Story.turnStarts(t, /SHARED_SCHEDULE_PROMPT/, { provider: claude }),
+        Story.emit(Provider.assistantMessage(t, "SHARED_SCHEDULE_ANSWER")),
+        ...returnToCodex,
+        Story.call(claude.unloadThread, { threadId: t }),
+        Story.succeed(claude.unloadThread),
+        Story.call(claude.unloadThread, { threadId: t }),
+        Story.succeed(claude.unloadThread),
+        Story.projection(t, (p) => {
+          const [, before, privateRun, after, returned] = p.runs;
+          assert(before?.providerThreadId && privateRun && after && returned);
+          assert.isFalse(
+            p.contextHandoffs.some((handoff) => handoff.targetRunId === privateRun.id),
+          );
+          const handoff = p.contextHandoffs.find((handoff) => handoff.targetRunId === returned.id);
+          assert.isDefined(handoff);
+          assert.deepEqual(
+            handoff.summaryText.match(/PRIVATE_SCHEDULE_(?:PROMPT|ANSWER)/g) ?? [],
+            [],
+          );
+          assert.deepEqual(handoff.coveredRunOrdinals, { from: before.ordinal, to: after.ordinal });
+          assert.deepEqual(handoff.fromProviderThreadIds, [before.providerThreadId]);
+          const item = p.turnItems.find(
+            (item) => item.type === "handoff" && item.contextHandoffId === handoff.id,
+          );
+          assert(item?.type === "handoff");
+          assert.deepEqual(item.fromProviderInstanceIds, [claudeModel.instanceId]);
+        }),
+        Story.turnStarts(
+          t,
+          /^(?![\s\S]*PRIVATE_SCHEDULE_(?:PROMPT|ANSWER))[\s\S]*RELEASE_PREPARED[\s\S]*SHARED_SCHEDULE_PROMPT[\s\S]*SHARED_SCHEDULE_ANSWER[\s\S]*verify the release$/,
+          { provider: codex },
+        ),
+        Story.emit(Provider.turnCompleted(t)),
+      );
+    });
+  }
+
+  it.effect("switches providers without a handoff when only a fresh scheduled run has run", () => {
+    const t = Thread.ref("scheduled-only-switch");
+    return story(
+      Story.when(Thread.create(t)),
+      Story.when(Thread.send(t, "check the build", daily)),
+      Story.turnStarts(t, /check the build/, { provider: codex }),
+      Story.emit(Provider.assistantMessage(t, "Build passed")),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.when(Thread.switchProvider(t, claudeModel)),
+      Story.when(Thread.send(t, "start the conversation")),
+      Story.call(codex.unloadThread, { threadId: t }),
+      Story.succeed(codex.unloadThread),
+      Story.turnStarts(t, /^(?![\s\S]*check the build)[\s\S]*start the conversation$/, {
+        provider: claude,
+      }),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.projection(t, (p) => assert.isEmpty(p.contextHandoffs)),
+    );
+  });
+
   it.effect(
     "[#64439] the handoff ends its sources with the model used right before the switch",
     () => {
@@ -872,6 +963,9 @@ describe("Regressions: Provider Switch & Fork Recovery", () => {
         Story.projection(t1, (p) => {
           const runs = p.runs.toSorted((left, right) => left.ordinal - right.ordinal);
           assert.equal(runs[3]?.providerThreadId, runs[0]?.providerThreadId);
+          const handoff = p.contextHandoffs.find((handoff) => handoff.targetRunId === runs[3]?.id);
+          assert.isDefined(handoff);
+          assert.equal(handoff.coveredRunOrdinals.to, runs[1]?.ordinal);
         }),
       );
     },
