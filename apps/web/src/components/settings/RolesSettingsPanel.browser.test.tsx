@@ -7,8 +7,9 @@ import type {
 import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { Dialog, DialogPopup } from "~/components/ui/dialog";
-import { render } from "../../../test/render";
+import { act, render } from "../../../test/render";
 import { RolesSettingsContent } from "./RolesSettingsPanel";
+import { RoleEditorSheet } from "./roles/RoleEditorSheet";
 
 const sampleView: RoleRoutingView = {
   snapshot: {
@@ -1029,6 +1030,133 @@ it("keeps untouched target inputs and focus through validation until the source 
   await screen.rerender(renderRoles(8, "changed-model"));
   expect(model.element()).not.toBe(first);
   await expect.element(model).toHaveValue("claude:changed-model");
+});
+
+function readOnlyRoles(
+  data: RoleRoutingView,
+  onValidateDraft: (
+    input: RoleRoutingValidateDraftInput,
+  ) => Promise<RoleRoutingValidateDraftResult>,
+) {
+  return (
+    <RolesSettingsContent
+      environmentLabel="Test host"
+      requestedScope="project"
+      hash="#role-orchestrator"
+      data={data}
+      error={null}
+      denied={false}
+      canValidateDraft={true}
+      onRefresh={() => {}}
+      onValidateDraft={onValidateDraft}
+      selectScope={() => {}}
+      selectAnchor={() => {}}
+    />
+  );
+}
+
+function withProjectHash(hashPrefix: string): RoleRoutingView {
+  const snapshot = sampleView.snapshot;
+  if (snapshot.status !== "available") throw new Error("Expected fixture snapshot");
+  return {
+    ...sampleView,
+    snapshot: {
+      ...snapshot,
+      scopes: snapshot.scopes.map((scope) =>
+        scope.id === "project" ? { ...scope, hashPrefix } : scope,
+      ),
+    },
+  };
+}
+
+it("clears read-only validation on a hash-only refresh and keeps the edited input", async () => {
+  await page.viewport(1280, 720);
+  const validate = async (): Promise<RoleRoutingValidateDraftResult> => ({
+    status: "valid",
+    errors: [],
+  });
+  await using screen = await render(readOnlyRoles(sampleView, validate));
+  const dialog = page.getByRole("dialog");
+  await userEvent.click(dialog.getByRole("button", { name: "Ordered targets (1–4)" }));
+  const model = dialog.getByRole("combobox", { name: "Target #1 model" });
+  await userEvent.selectOptions(model, "claude:claude-opus-5-5");
+  await userEvent.click(dialog.getByRole("button", { name: "Validate draft" }));
+  const feedback = dialog.getByText("Draft is valid for this scope.");
+  await expect.element(feedback).toBeVisible();
+  const input = model.element();
+  (input as HTMLSelectElement).focus();
+
+  await screen.rerender(readOnlyRoles(withProjectHash("fedcba98"), validate));
+
+  expect(model.element()).toBe(input);
+  expect(document.activeElement).toBe(input);
+  await expect.element(model).toHaveValue("claude:claude-opus-5-5");
+  await expect.element(feedback).not.toBeInTheDocument();
+});
+
+it("ignores a late read-only validation response for a superseded hash", async () => {
+  await page.viewport(1280, 720);
+  const response = Promise.withResolvers<RoleRoutingValidateDraftResult>();
+  const validate = () => response.promise;
+  await using screen = await render(readOnlyRoles(sampleView, validate));
+  const dialog = page.getByRole("dialog");
+  await userEvent.click(dialog.getByRole("button", { name: "Validate draft" }));
+  await expect.element(dialog.getByRole("button", { name: "Validating…" })).toBeDisabled();
+  await screen.rerender(readOnlyRoles(withProjectHash("fedcba98"), validate));
+
+  await act(() => response.resolve({ status: "valid", errors: [] }));
+
+  await expect.element(dialog.getByText("Draft is valid for this scope.")).not.toBeInTheDocument();
+  await expect.element(dialog.getByRole("button", { name: "Validate draft" })).toBeEnabled();
+});
+
+it("keeps an untouched fallback input when only target availability refreshes", async () => {
+  await page.viewport(1280, 720);
+  const options = sampleView.options;
+  const roleOptions = options?.roles.opencode_mechanical;
+  const scope =
+    sampleView.snapshot.status === "available"
+      ? sampleView.snapshot.scopes.find((item) => item.id === "project")
+      : undefined;
+  if (!options || !roleOptions || !scope) throw new Error("Expected fixture scope and options");
+  const editor = (targets: typeof roleOptions.targets) => (
+    <RoleEditorSheet
+      open
+      roleId="opencode_mechanical"
+      roleLabel="OpenCode mechanical"
+      scope={scope}
+      data={{
+        ...sampleView,
+        options: {
+          ...options,
+          roles: {
+            ...options.roles,
+            opencode_mechanical: { ...roleOptions, targets },
+          },
+        },
+      }}
+      inheritedBoardNames={[]}
+      canValidateDraft={false}
+      onValidateDraft={async () => null}
+      onRefresh={() => {}}
+      onClose={() => {}}
+    />
+  );
+  await using screen = await render(editor(roleOptions.targets));
+  const model = page.getByRole("dialog").getByRole("combobox", { name: "Target #1 model" });
+  const input = model.element();
+
+  await screen.rerender(
+    editor(
+      roleOptions.targets.map((target) => ({
+        ...target,
+        availability: "available",
+        availabilityNote: null,
+      })),
+    ),
+  );
+
+  expect(model.element()).toBe(input);
 });
 
 it("keeps saved OpenCode overrides and their Edit action visible in General and Projects", async () => {
