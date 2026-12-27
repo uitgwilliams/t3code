@@ -60,6 +60,7 @@ type Reading = Problem &
   );
 
 interface MonitorAlertEntry extends Problem {
+  readonly restored?: boolean;
   /** Kept through short clears, so a problem that comes and goes is announced once. */
   readonly announcedAtMs: number | null;
   /** The last known state, which a missing reading does not change. */
@@ -359,6 +360,7 @@ function nextEntry(
     rule,
     machineId,
     target,
+    restored: previous?.restored ?? false,
     announcedAtMs: previous?.announcedAtMs ?? null,
     active: previous?.active ?? false,
     snoozedUntilMs: liveSnooze(previous, nowMs),
@@ -375,7 +377,10 @@ function nextEntry(
       ...kept,
       active: false,
       clearSinceMs,
-      announcedAtMs: reading.atMs - clearSinceMs >= CLEAR_MS ? null : kept.announcedAtMs,
+      restored: false,
+      // The save may predate a recovery. Rearm on the first confirmed clear after restore.
+      announcedAtMs:
+        kept.restored || reading.atMs - clearSinceMs >= CLEAR_MS ? null : kept.announcedAtMs,
       value: null,
     };
   }
@@ -455,6 +460,22 @@ export function evaluateMonitorAlerts(
   const lateCheck = previousCheckAtMs !== null && nowMs - previousCheckAtMs > LATE_CHECK_MS;
   // A collector that went silent gives no result to check, so its levels are given up here.
   const silent = machine.latest === null || !isFresh(machine.latest.sampledAtMs, nowMs);
+  const controllers =
+    ci?.state === "ok" && ci.snapshot && snapshotStaleCause(ci.snapshot, nowMs) === null
+      ? ci.snapshot.pools?.bair
+      : null;
+  const present =
+    controllers && ci?.droppedControllerRows === 0 && controllers.items.length === controllers.total
+      ? new Set(controllers.items.map(({ host }) => host))
+      : null;
+  const kept = [...previous].filter(
+    ([, entry]) =>
+      !entry.restored ||
+      ((entry.machineId !== null || ci?.state !== "unconfigured") &&
+        (entry.rule !== "controllerFailure" ||
+          present === null ||
+          (entry.target !== null && present.has(entry.target)))),
+  );
   return nextEntries(
     [
       reachableReading(machine, rules, nowMs, lateCheck),
@@ -463,7 +484,7 @@ export function evaluateMonitorAlerts(
     ],
     (rule) => silent || !LEVEL_RULES.has(rule),
     rules,
-    previous,
+    kept.length === previous.size ? previous : new Map(kept),
     nowMs,
     lateCheck,
   );
@@ -473,10 +494,14 @@ export function evaluateMonitorAlerts(
 const inOrder = (entries: MonitorAlertEntries) =>
   [...entries].toSorted(([left], [right]) => (left < right ? -1 : 1));
 
-export function monitorAlertsState(entries: MonitorAlertEntries): MonitorAlertsState {
+export function monitorAlertsState(
+  entries: MonitorAlertEntries,
+  checkedCi = true,
+): MonitorAlertsState {
   const active: Array<MonitorAlertsState["active"][number]> = [];
   const cantTell: Array<MonitorAlertsState["cantTell"][number]> = [];
   for (const [id, entry] of inOrder(entries)) {
+    if (!checkedCi && entry.restored && entry.machineId === null) continue;
     const { rule, machineId, target, value, announcedAtMs, snoozedUntilMs } = entry;
     const problem = { id, rule, machineId, target };
     if (entry.active && announcedAtMs !== null) {
@@ -485,4 +510,39 @@ export function monitorAlertsState(entries: MonitorAlertEntries): MonitorAlertsS
     if (entry.cantTell) cantTell.push(problem);
   }
   return { active, cantTell };
+}
+
+export const savedMonitorAlerts = (entries: MonitorAlertEntries) =>
+  inOrder(entries).flatMap(
+    ([, { rule, machineId, target, announcedAtMs, active, snoozedUntilMs }]) =>
+      announcedAtMs === null && snoozedUntilMs === null
+        ? []
+        : [{ rule, machineId, target, announcedAtMs, active, snoozedUntilMs }],
+  );
+
+export function restoreMonitorAlerts(
+  saved: Readonly<ReturnType<typeof savedMonitorAlerts>>,
+  localId: string,
+  nowMs: number,
+): MonitorAlertEntries {
+  const entries = new Map<string, MonitorAlertEntry>();
+  for (const alert of saved) {
+    if (alert.machineId !== null && alert.machineId !== localId) continue;
+    const announcedAtMs = alert.active ? alert.announcedAtMs : null;
+    const snoozedUntilMs =
+      alert.snoozedUntilMs !== null && alert.snoozedUntilMs > nowMs ? alert.snoozedUntilMs : null;
+    if (announcedAtMs === null && snoozedUntilMs === null) continue;
+    entries.set(problemId(alert), {
+      ...alert,
+      active: announcedAtMs !== null,
+      announcedAtMs,
+      snoozedUntilMs,
+      restored: true,
+      clearSinceMs: null,
+      failingSinceMs: null,
+      cantTell: true,
+      value: null,
+    });
+  }
+  return entries;
 }
