@@ -26,6 +26,9 @@ import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
 
+import { Provider, Story, Thread } from "../../testkit/story/Story.ts";
+import { StepFailed } from "../../testkit/story/Report.ts";
+import type { Step } from "../../testkit/story/Step.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import { resolveIsProjectLead, withTurnProjectLead } from "./ProviderTurnStartService.ts";
@@ -158,6 +161,177 @@ const humanMessage = {
   createdBy: "user" as const,
   creationSource: "web" as const,
 };
+
+describe("ProviderTurnStartService recovery", () => {
+  const codexModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
+  const claudeModel = {
+    instanceId: ProviderInstanceId.make("claude"),
+    model: "claude-sonnet-4-6",
+  };
+  const story = Story.make({
+    name: "merge-back-start-retry",
+    defaultModel: codexModel,
+    providers: {
+      codex: { driver: "codex", scriptResumeThread: true },
+      claude: { driver: "claudeAgent" },
+    },
+  });
+  const { codex, claude } = story.providers;
+
+  it.effect.each([
+    { scenario: "one refusal", refusals: 1 },
+    { scenario: "two refusals", refusals: 2 },
+    { scenario: "an accepted return", refusals: 0 },
+    { scenario: "rollback of the merge-back turn", refusals: 1, rollback: true },
+    { scenario: "a user fresh start after refusal", refusals: 1, fresh: true },
+    { scenario: "a lost response to an offered prompt", refusals: 0, ambiguous: true },
+  ])(
+    "preserves the merge-back delivery boundary after $scenario",
+    ({ refusals, rollback, fresh, ambiguous }) => {
+      const parent = Thread.ref("merge-back-parent");
+      const side = Thread.ref("merge-back-side");
+      const recoveredPrompt = rollback
+        ? /^(?![\s\S]*MERGED_FINDING)(?=[\s\S]*PARENT_FINDING)(?=[\s\S]*OTHER_PROVIDER_FINDING)[\s\S]*User message:\nBack on Codex \d+$/
+        : /^(?![\s\S]*MERGED_FINDING[\s\S]*MERGED_FINDING)(?=[\s\S]*PARENT_FINDING)(?=[\s\S]*OTHER_PROVIDER_FINDING)[\s\S]*MERGED_FINDING[\s\S]*User message:\nBack on Codex \d+$/;
+      const replacementNative = /:fresh-1$/;
+      const refused = Provider.startError("Prompt refused", { refusedBeforePrompt: true });
+      const startOnReplacement = Story.call(codex.startTurn, {
+        threadId: parent,
+        nativeThreadId: replacementNative,
+        text: recoveredPrompt,
+      });
+      const loseResponseAfterOffer: Step = {
+        _tag: "Answer",
+        op: codex.startTurn,
+        summary: "offer the prompt and lose its response",
+        answer: (calls) =>
+          Effect.gen(function* () {
+            const call = calls.pending().find((call) => call.op === "startTurn" && call.checked);
+            const offer = call?.op === "startTurn" ? call.view.raw.onPromptOffer : undefined;
+            if (offer === undefined)
+              return yield* new StepFailed({ message: "No prompt to offer" });
+            yield* Effect.orDie(offer);
+            yield* calls.answer(codex.startTurn, (view) =>
+              Exit.fail(Provider.startError("Lost the response")(view)),
+            );
+          }),
+      };
+      return story(
+        Story.runningTurn(parent, "Investigate"),
+        Story.emit(Provider.assistantMessage(parent, "PARENT_FINDING")),
+        Story.emit(Provider.turnCompleted(parent)),
+        Story.when(Thread.fork(parent, side, { sideChat: true })),
+        Story.when(Thread.send(side, "Check the detail")),
+        Story.call(codex.forkThread, { threadId: side }),
+        Story.succeed(codex.forkThread),
+        Story.turnStarts(side, /Check the detail$/),
+        Story.emit(Provider.assistantMessage(side, "MERGED_FINDING")),
+        Story.emit(Provider.turnCompleted(side)),
+        Story.when(Thread.mergeBack(side, parent)),
+        Story.when(Thread.send(parent, "Apply the findings")),
+        Story.turnStarts(parent, /MERGED_FINDING[\s\S]*Apply the findings$/),
+        Story.emit(Provider.turnCompleted(parent)),
+
+        rollback
+          ? [
+              Story.when(Thread.rollback(parent, 1, { restoreFiles: false })),
+              Story.call(codex.rollbackThread, { threadId: parent }),
+              Story.succeed(codex.rollbackThread),
+              Story.runs(parent, ["completed", "rolled_back"]),
+            ]
+          : [],
+
+        Story.when(Thread.switchProvider(parent, claudeModel)),
+        Story.when(Thread.send(parent, "Check another approach")),
+        Story.call(codex.unloadThread, { threadId: parent }),
+        Story.succeed(codex.unloadThread),
+        Story.turnStarts(parent, /Check another approach$/, { provider: claude }),
+        Story.emit(Provider.assistantMessage(parent, "OTHER_PROVIDER_FINDING")),
+        Story.emit(Provider.turnCompleted(parent)),
+
+        Story.when(Thread.switchProvider(parent, codexModel)),
+        Story.when(Thread.send(parent, "Back on Codex 0")),
+        Story.call(claude.unloadThread, { threadId: parent }),
+        Story.succeed(claude.unloadThread),
+        Story.call(codex.resumeThread, { threadId: parent }),
+        Story.fail(
+          codex.resumeThread,
+          (call) =>
+            new ProviderAdapter.ProviderAdapterProtocolError({
+              driver: call.driver,
+              detail: "Cannot load the old native session",
+            }),
+        ),
+        ...Array.from({ length: refusals }, (_, index) => [
+          startOnReplacement,
+          Story.fail(codex.startTurn, refused),
+          ...(fresh
+            ? []
+            : [
+                Story.when(Thread.send(parent, `Back on Codex ${index + 1}`)),
+                Story.call(codex.resumeThread, {
+                  threadId: parent,
+                  nativeThreadId: replacementNative,
+                }),
+                Story.succeed(codex.resumeThread),
+              ]),
+        ]),
+        ...(fresh
+          ? [
+              Story.when(Thread.send(parent, "Fresh start", { freshContext: true })),
+              Story.turnStarts(parent, "Fresh start", { provider: codex }),
+            ]
+          : ambiguous
+            ? [
+                startOnReplacement,
+                loseResponseAfterOffer,
+                Story.projection(parent, ({ contextHandoffs }) => {
+                  const merge = contextHandoffs.find(
+                    (handoff) => handoff.strategy === "fork_delta_summary",
+                  );
+                  assert.equal(merge?.delivery?.status, "pending");
+                  assert.match(merge?.delivery?.nativeThreadId ?? "", replacementNative);
+                }),
+                Story.when(Thread.send(parent, "Back on Codex 1")),
+                Story.call(codex.startTurn, {
+                  threadId: parent,
+                  nativeThreadId: /:fresh-2$/,
+                  text: recoveredPrompt,
+                }),
+                Story.succeed(codex.startTurn),
+                Story.emit(Provider.turnRunning(parent)),
+              ]
+            : [
+                startOnReplacement,
+                Story.succeed(codex.startTurn),
+                Story.emit(Provider.turnRunning(parent)),
+                Story.emit(Provider.turnCompleted(parent)),
+                Story.when(Thread.send(parent, "Ordinary follow-up")),
+                Story.call(codex.startTurn, {
+                  threadId: parent,
+                  nativeThreadId: replacementNative,
+                  text: "Ordinary follow-up",
+                }),
+                Story.fail(codex.startTurn, refused),
+                Story.when(Thread.send(parent, "Retry the follow-up")),
+                Story.call(codex.resumeThread, {
+                  threadId: parent,
+                  nativeThreadId: replacementNative,
+                }),
+                Story.succeed(codex.resumeThread),
+                Story.call(codex.startTurn, {
+                  threadId: parent,
+                  nativeThreadId: replacementNative,
+                  text: /^(?![\s\S]*MERGED_FINDING)[\s\S]*Retry the follow-up$/,
+                }),
+                Story.succeed(codex.startTurn),
+                Story.emit(Provider.turnRunning(parent)),
+              ]),
+        Story.emit(Provider.turnCompleted(parent)),
+      );
+    },
+  );
+});
 
 describe("resolveIsProjectLead", () => {
   it.effect(
