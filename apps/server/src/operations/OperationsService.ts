@@ -170,7 +170,8 @@ const readScopeKey = (
   environmentId: EnvironmentId,
   focus: ProjectId | undefined,
   window: "24h" | "7d",
-) => JSON.stringify([environmentId, focus, window]);
+  registry: string,
+) => JSON.stringify([environmentId, focus, window, registry]);
 
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -378,7 +379,8 @@ const make = Effect.gen(function* () {
       registry.kind === "registered" ? (registry.members.get(id)?.projectId ?? id) : id;
     const focus = input.projectId === undefined ? undefined : owner(input.projectId);
     const window = input.window ?? "24h";
-    const key = readScopeKey(environmentId, focus, window);
+    const signature = OperationsRefreshHub.registrySignature(registry);
+    const key = readScopeKey(environmentId, focus, window, signature);
     const observation = load(environmentId, revision, window, registry, focus, owner);
     const result =
       registry.kind === "failure"

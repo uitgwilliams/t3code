@@ -414,5 +414,6 @@ export function kanbanProjection(input: {
         ? workers
         : workers.filter((worker) => worker.projectId === projectId),
     decisions: input.decisions,
+    pullRequestEvidence: evidence,
   };
 }
