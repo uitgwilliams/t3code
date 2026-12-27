@@ -9,13 +9,15 @@ import * as Effect from "effect/Effect";
 import { parseDeskJson } from "../desk/DeskJson.ts";
 
 const LIMIT = 64 * 1024;
+let lastFailure: string | undefined;
 
 export const readOpenCodeTrialConfig = Effect.fn("ProviderHost.readOpenCodeTrialConfig")(
   function* () {
     const home = yield* HostProcess.HomeDirectory;
     const uid = yield* HostProcess.UserId;
     if ((yield* HostProcess.Platform) !== "linux" || uid === undefined) return null;
-    return yield* Effect.promise(async () => {
+    const result = yield* Effect.promise(async () => {
+      let failure: "missing" | "unreadable" | "changed-during-read" | "malformed" = "missing";
       const descriptors = new AsyncDisposableStack();
       const safeFlags =
         NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
@@ -30,7 +32,7 @@ export const readOpenCodeTrialConfig = Effect.fn("ProviderHost.readOpenCodeTrial
           );
           descriptors.use(directory);
           const info = await directory.stat({ bigint: true });
-          if (info.uid !== BigInt(uid) || (info.mode & 0o022n) !== 0n) return null;
+          if (info.uid !== BigInt(uid) || (info.mode & 0o022n) !== 0n) return "unsafe-file";
           visiblePath = NodePath.join(visiblePath, name);
           parents.push({ path: visiblePath, info });
           parent = `/proc/self/fd/${directory.fd}`;
@@ -38,6 +40,7 @@ export const readOpenCodeTrialConfig = Effect.fn("ProviderHost.readOpenCodeTrial
         const file = descriptors.use(
           await NodeFSP.open(NodePath.join(parent, "opencode-trials.json"), safeFlags),
         );
+        failure = "unreadable";
         const before = await file.stat({ bigint: true });
         if (
           !before.isFile() ||
@@ -45,7 +48,7 @@ export const readOpenCodeTrialConfig = Effect.fn("ProviderHost.readOpenCodeTrial
           (before.mode & 0o7777n) !== 0o600n ||
           before.size > LIMIT
         ) {
-          return null;
+          return "unsafe-file";
         }
         const bytes = new Uint8Array(Number(before.size) + 1);
         let offset = 0;
@@ -55,7 +58,9 @@ export const readOpenCodeTrialConfig = Effect.fn("ProviderHost.readOpenCodeTrial
           offset += bytesRead;
         }
         const after = await file.stat({ bigint: true });
-        if (BigInt(offset) !== before.size || before.ctimeNs !== after.ctimeNs) return null;
+        if (BigInt(offset) !== before.size || before.ctimeNs !== after.ctimeNs)
+          return "changed-during-read";
+        failure = "changed-during-read";
         for (const entry of [
           ...parents,
           { path: NodePath.join(visiblePath, "opencode-trials.json"), info: after },
@@ -66,14 +71,24 @@ export const readOpenCodeTrialConfig = Effect.fn("ProviderHost.readOpenCodeTrial
             entry.info.ino !== current.ino ||
             entry.info.ctimeNs !== current.ctimeNs
           )
-            return null;
+            return "changed-during-read";
         }
+        failure = "malformed";
         return parseDeskJson(bytes.subarray(0, offset));
-      } catch {
-        return null;
+      } catch (error) {
+        if (failure === "malformed") return failure;
+        if (error instanceof Error && "code" in error && error.code === "ENOENT")
+          return failure === "missing" ? null : failure;
+        return "unreadable";
       } finally {
         await descriptors.disposeAsync().catch(() => undefined);
       }
     });
+    if (result === null) return null;
+    const previousFailure = lastFailure;
+    lastFailure = typeof result === "string" ? result : undefined;
+    if (typeof result === "string" && result !== previousFailure)
+      yield* Effect.logWarning(`OpenCode trial config refused (${result}).`);
+    return typeof result === "string" ? null : result;
   },
 );
