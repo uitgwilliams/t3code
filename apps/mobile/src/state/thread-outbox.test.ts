@@ -108,7 +108,7 @@ function queuedMessage(input: {
 
 describe("thread outbox", () => {
   it.each(["read", "json", "schema"] as const)(
-    "recovers usable messages without permitting cleanup after a record %s failure",
+    "recovers and clears readable messages after a record %s failure",
     async (failure) => {
       onTestFinished(() => outboxFiles.clear());
       const first = queuedMessage({
@@ -138,10 +138,11 @@ describe("thread outbox", () => {
 
       const registry = AtomRegistry.make();
       onTestFinished(() => registry.dispose());
+      const warnings: unknown[] = [];
       const manager = createThreadOutboxManager({
         registry,
         storage: expoThreadOutboxStorage,
-        warn: () => {},
+        warn: (...warning) => warnings.push(warning),
       });
       await expect(manager.load()).resolves.toBe(false);
       const recovered = registry.get(manager.queuedMessagesByThreadKeyAtom)[
@@ -154,26 +155,108 @@ describe("thread outbox", () => {
       const beforeRetry = registry.get(manager.queuedMessagesByThreadKeyAtom);
       await expect(manager.load()).resolves.toBe(false);
       expect(registry.get(manager.queuedMessagesByThreadKeyAtom)).toBe(beforeRetry);
-      await expect(manager.clearEnvironment(first.environmentId)).rejects.toMatchObject({
-        operation: "clear-environment-load",
+      const diskOnly = queuedMessage({
+        ...first,
+        messageId: "disk-only",
+        createdAt: "2026-06-08T10:00:00.000Z",
       });
-      expect(outboxFiles.get("message-2.json")).toBe(unreadable);
-      expect(outboxFiles.has("message-1.json")).toBe(true);
+      await expoThreadOutboxStorage.write(diskOnly);
+      const other = queuedMessage({
+        ...second,
+        messageId: "readable-other",
+        createdAt: "2026-06-08T10:00:03.000Z",
+      });
+      await manager.enqueue(other);
+      const otherFile = outboxFiles.get("readable-other.json");
+      const blocked: QueuedThreadMessage = {
+        ...queuedMessage({ ...first, messageId: "blocked %" }),
+        attachments: [
+          {
+            id: "blocked-image",
+            type: "image",
+            name: "blocked.png",
+            mimeType: "image/png",
+            sizeBytes: 3,
+            fileUri: "file:///documents/blocked.png",
+            previewUri: "file:///documents/blocked.png",
+          },
+        ],
+      };
+      await manager.enqueue(blocked);
+      const readError = new Error("private payload in read error");
+      outboxFiles.set("blocked%20%25.json", readError);
+      const retained = queuedMessage({
+        ...first,
+        messageId: "retained",
+        createdAt: "2026-06-08T10:00:04.000Z",
+      });
+      await manager.enqueue(retained);
+      const newer = { ...retained, text: "Enqueued after the clear request" };
+      warnings.length = 0;
 
-      await expect(manager.remove(edited)).resolves.toBe(edited);
+      const results = await Promise.allSettled([
+        manager.clearEnvironment(first.environmentId),
+        manager.enqueue(newer),
+      ]);
+      expect(results).toEqual([
+        { status: "fulfilled", value: [diskOnly, edited] },
+        { status: "fulfilled", value: undefined },
+      ]);
+      expect(outboxFiles.get("message-2.json")).toBe(unreadable);
+      expect(outboxFiles.get("blocked%20%25.json")).toBe(readError);
+      expect(outboxFiles.get("readable-other.json")).toBe(otherFile);
       expect(outboxFiles.has("message-1.json")).toBe(false);
+      expect(outboxFiles.has("disk-only.json")).toBe(false);
+      expect(outboxFiles.get("retained.json")).toBe(
+        JSON.stringify(encodeQueuedThreadMessage(newer)),
+      );
+      expect(registry.get(manager.queuedMessagesByThreadKeyAtom)).toEqual({
+        "environment-1:thread-1": [blocked, newer],
+        "environment-2:thread-1": [other],
+      });
+      expect(warnings).toEqual([
+        ["[thread-outbox] skipped unreadable messages during clear", { count: 2 }],
+      ]);
 
       outboxFiles.set("message-2.json", JSON.stringify(encodeQueuedThreadMessage(second)));
+      await expoThreadOutboxStorage.write(blocked);
       await expect(manager.load()).resolves.toBe(true);
       expect(registry.get(manager.queuedMessagesByThreadKeyAtom)).toEqual({
-        "environment-2:thread-1": [second],
-      });
-      await expect(expoThreadOutboxStorage.load()).resolves.toEqual({
-        messages: [second],
-        errors: [],
+        "environment-1:thread-1": [blocked, newer],
+        "environment-2:thread-1": [second, other],
       });
     },
   );
+
+  it("leaves disk and memory untouched when the whole environment clear load fails", async () => {
+    onTestFinished(() => outboxFiles.clear());
+    const registry = AtomRegistry.make();
+    onTestFinished(() => registry.dispose());
+    const cause = new Error("outbox directory is unavailable");
+    const manager = createThreadOutboxManager({
+      registry,
+      storage: {
+        ...expoThreadOutboxStorage,
+        load: async () => {
+          throw cause;
+        },
+      },
+    });
+    const message = queuedMessage({
+      messageId: "message-1",
+      createdAt: "2026-06-08T10:00:01.000Z",
+    });
+    await manager.enqueue(message);
+    const memory = registry.get(manager.queuedMessagesByThreadKeyAtom);
+    const files = new Map(outboxFiles);
+
+    await expect(manager.clearEnvironment(message.environmentId)).rejects.toMatchObject({
+      operation: "clear-environment-load",
+      cause,
+    });
+    expect(registry.get(manager.queuedMessagesByThreadKeyAtom)).toBe(memory);
+    expect(outboxFiles).toEqual(files);
+  });
 
   // regression: #29729 Cursor runs its own Fast default when the turn carries no fastMode
   it("sends the Fast off the picker shows for a model without a Fast selection", () => {
