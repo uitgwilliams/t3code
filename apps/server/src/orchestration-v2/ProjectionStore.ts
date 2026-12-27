@@ -8732,9 +8732,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   END = ${thread.worktreePath}
                 )
                 SELECT 1 FROM workspace_threads
-                JOIN orchestration_events AS event
+                -- Seek each workspace stream before filtering its events by version.
+                CROSS JOIN orchestration_events AS event
                   ON event.aggregate_kind = 'thread' AND event.stream_id = workspace_threads.id
-                WHERE event.application_event_version = 2
+                WHERE +event.application_event_version = 2
                   AND event.event_type IN ('thread.created', 'thread.model-selection-updated',
                     'thread.provider-switched', 'run.created', 'run.updated')
                   AND ${savedTrial(sql`event.payload_json`)}
