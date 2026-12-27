@@ -8354,6 +8354,210 @@ describe("bounded storage cleanup sweeps", () => {
     );
 
     it.effect(
+      "propagates without caching a local default-branch lookup failure at the eligibility check caller",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const git = yield* GitVcsDriver.GitVcsDriver;
+            let resolveDefaultNameCalls = 0;
+            const fixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnMerge: true,
+              worktreeUnchanged: true,
+              worktreeAfterDays: null,
+              worktreeSettledAfterDays: null,
+            }).pipe(
+              Effect.provideService(GitVcsDriver.GitVcsDriver, {
+                ...git,
+                resolveDefaultBranchName: (cwd, remote) => {
+                  resolveDefaultNameCalls++;
+                  if (resolveDefaultNameCalls === 1) {
+                    return Effect.fail(
+                      new GitCommandError({
+                        operation: "GitVcsDriver.resolveDefaultBranchName",
+                        command: "git rev-parse",
+                        cwd,
+                        detail: "local rev-parse timed out",
+                      }),
+                    );
+                  }
+                  return git.resolveDefaultBranchName(cwd, remote);
+                },
+              }),
+            );
+            const remote = yield* fixture.fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+            yield* fixture.command(remote, ["init", "--bare", "-b", "main"]);
+            yield* fixture.command(fixture.repo, ["remote", "add", "origin", remote]);
+            yield* fixture.command(fixture.repo, ["push", "origin", "main"]);
+            const secondWorktree = `${fixture.config.worktreesDir}/zzz-second`;
+            yield* fixture.command(fixture.repo, [
+              "worktree",
+              "add",
+              "-b",
+              "zzz-second",
+              secondWorktree,
+            ]);
+            fixture.setThreads([
+              shell({
+                id: ThreadId.make("t-1"),
+                branch: "feature",
+                worktreePath: fixture.worktree,
+                archivedAt: at(-2 * DAY_MS),
+              }),
+              shell({
+                id: ThreadId.make("t-2"),
+                branch: "zzz-second",
+                worktreePath: secondWorktree,
+                archivedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+            fixture.setStoredWorktreePaths([fixture.worktree, secondWorktree]);
+
+            const report = yield* fixture.service.runNow;
+            expect(resolveDefaultNameCalls).toBe(2);
+            expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+            expect(report.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
+              outcome: "failed",
+            });
+            expect(report.entries.find((entry) => entry.path === secondWorktree)).toMatchObject({
+              outcome: "removed",
+            });
+          }),
+        ),
+    );
+
+    it.effect(
+      "propagates a local default-branch lookup failure at the tracked repository pull request caller",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const git = yield* GitVcsDriver.GitVcsDriver;
+            let trackedRepoPath = "";
+            let trackedResolveNameCalls = 0;
+            const trackedFixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeUnchanged: false,
+              worktreeAfterDays: null,
+              worktreeSettledAfterDays: null,
+            }).pipe(
+              Effect.provideService(GitVcsDriver.GitVcsDriver, {
+                ...git,
+                resolveDefaultBranchName: (cwd, remote) => {
+                  if (trackedRepoPath !== "" && cwd === trackedRepoPath) {
+                    trackedResolveNameCalls++;
+                    return Effect.fail(
+                      new GitCommandError({
+                        operation: "GitVcsDriver.resolveDefaultBranchName",
+                        command: "git rev-parse",
+                        cwd,
+                        detail: "local rev-parse timed out",
+                      }),
+                    );
+                  }
+                  return git.resolveDefaultBranchName(cwd, remote);
+                },
+              }),
+            );
+            const remote = yield* trackedFixture.fs.makeTempDirectoryScoped({
+              prefix: "cleanup-remote-",
+            });
+            yield* trackedFixture.command(remote, ["init", "--bare", "-b", "main"]);
+            yield* trackedFixture.command(trackedFixture.repo, ["remote", "add", "origin", remote]);
+            yield* trackedFixture.command(trackedFixture.repo, ["push", "origin", "main"]);
+            const trackedRemote = yield* trackedFixture.fs.makeTempDirectoryScoped({
+              prefix: "cleanup-tracked-remote-",
+            });
+            yield* trackedFixture.command(trackedRemote, ["init", "--bare", "-b", "main"]);
+            const folder = `${trackedFixture.repo}/dist/api`;
+            yield* trackedFixture.fs.makeDirectory(folder, { recursive: true });
+            yield* trackedFixture.command(folder, ["init", "-b", "main"]);
+            yield* trackedFixture.command(folder, ["config", "user.email", "cleanup@example.test"]);
+            yield* trackedFixture.command(folder, ["config", "user.name", "Cleanup test"]);
+            yield* trackedFixture.fs.writeFileString(`${folder}/tracked.txt`, "original\n");
+            yield* trackedFixture.command(folder, ["add", "."]);
+            yield* trackedFixture.command(folder, ["commit", "-m", "initial"]);
+            yield* trackedFixture.command(folder, ["remote", "add", "origin", trackedRemote]);
+            yield* trackedFixture.command(folder, ["push", "origin", "main"]);
+            const context = yield* Layer.build(
+              layerTaskFoldersWithGit({
+                refreshIndexBeforeReturning: true,
+                workspaceRoot: trackedFixture.repo,
+                trackedFolders: [{ name: "api", path: folder }],
+                thread: null,
+              }).pipe(Layer.provide(NodeCrypto.layer)),
+            );
+            const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+            const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+            const { taskFolder } = yield* taskFolders.create({
+              plan: plan!,
+              branch: "task",
+              projectStart: { refName: "main", baseRefName: "main" },
+              startFromOrigin: false,
+              projectCommands: "permitted",
+            });
+            const projectCheckout = taskFolder.projectPath;
+            const trackedCheckout = taskFolder.repositories[0]!.worktreePath;
+            trackedRepoPath = taskFolder.repositories[0]!.repositoryPath;
+            yield* trackedFixture.fs.writeFileString(`${trackedCheckout}/tracked.txt`, "shipped\n");
+            yield* trackedFixture.command(trackedCheckout, ["commit", "-am", "ship"]);
+            yield* trackedFixture.command(trackedCheckout, ["push", "origin", "task"]);
+            const headSha = (yield* trackedFixture.command(trackedCheckout, [
+              "rev-parse",
+              "HEAD",
+            ])).stdout.trim();
+            yield* trackedFixture.command(folder, ["fetch", "origin"]);
+            yield* trackedFixture.command(folder, [
+              "merge",
+              "--no-ff",
+              "-m",
+              "merge pull request",
+              "origin/task",
+            ]);
+            yield* trackedFixture.command(folder, ["push", "origin", "main"]);
+            yield* trackedFixture.command(trackedCheckout, ["fetch", "origin"]);
+            trackedFixture.setBranchPullRequests({
+              [`${trackedCheckout}#task`]: {
+                number: 7,
+                title: "Task",
+                url: "https://github.com/example/api/pull/7",
+                baseRef: "main",
+                headRef: "task",
+                headSha,
+                state: "merged",
+                repositoryKey: null,
+                updatedAt: "2026-06-08T12:00:00.000Z",
+              } as GitManager.GitBranchPullRequest,
+            });
+            trackedFixture.setTaskFolders(taskFolders);
+            trackedFixture.setThreads([
+              shell({
+                branch: "task",
+                worktreePath: projectCheckout,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+
+            const trackedReport = yield* trackedFixture.service.runNow;
+            expect(trackedResolveNameCalls).toBe(1);
+            expect(yield* trackedFixture.fs.exists(taskFolder.root)).toBe(true);
+            expect(yield* trackedFixture.fs.exists(trackedCheckout)).toBe(true);
+            expect(trackedReport.counts.removed).toBe(0);
+            expect(trackedReport.counts.failed).toBe(1);
+            expect(
+              trackedReport.entries.find((entry) => entry.path === projectCheckout),
+            ).toMatchObject({ outcome: "failed" });
+          }),
+        ),
+    );
+
+    it.effect(
       "clears cached orphan size when a manual refresh hits the entry cap, but keeps it on failed or timed-out refreshes",
       () =>
         runCleanupTest(

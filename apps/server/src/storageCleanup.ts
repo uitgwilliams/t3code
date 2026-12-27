@@ -2788,25 +2788,30 @@ const make = Effect.gen(function* () {
     ) {
       const defaultBranchKey = `${repositoryCwd}\0${remote}`;
       let resolved = defaultBranches.get(defaultBranchKey);
-      if (resolved === undefined) {
+      if (resolved !== undefined) return resolved;
+      const localBranch = yield* git.resolveDefaultBranchName(repositoryCwd, remote);
+      if (localBranch !== null) {
+        resolved = Exit.succeed(localBranch);
+      } else {
+        // Without a local HEAD ref, only the remote can identify its default;
+        // a conventional name may be a feature branch.
         resolved = yield* Effect.exit(
-          Effect.gen(function* () {
-            const branch = yield* git.resolveDefaultBranchName(repositoryCwd, remote);
-            if (branch !== null) return branch;
-            // Without a local HEAD ref, only the remote can identify its default;
-            // a conventional name may be a feature branch.
-            const result = yield* git.execute({
+          git
+            .execute({
               operation: "StorageCleanup.resolveDefaultBranch",
               cwd: repositoryCwd,
               args: ["ls-remote", "--symref", "--", remote, "HEAD"],
               timeoutMs: 20_000,
-            });
-            return /^ref: refs\/heads\/(.+)\tHEAD\r?$/m.exec(result.stdout)?.[1] ?? null;
-          }),
+            })
+            .pipe(
+              Effect.map(
+                (result) => /^ref: refs\/heads\/(.+)\tHEAD\r?$/m.exec(result.stdout)?.[1] ?? null,
+              ),
+            ),
         );
-        defaultBranches.set(defaultBranchKey, resolved);
       }
-      return yield* resolved;
+      defaultBranches.set(defaultBranchKey, resolved);
+      return resolved;
     });
     const publishedKeepReason = Effect.fn("StorageCleanup.publishedKeepReason")(
       function* (
@@ -2830,7 +2835,8 @@ const make = Effect.gen(function* () {
         });
         if (remotes.stdout.trim() === "") return "unpublished commits";
         const remote = yield* git.resolvePrimaryRemoteName(repository);
-        const branch = yield* resolveDefaultBranch(repository, remote);
+        const branchExit = yield* resolveDefaultBranch(repository, remote);
+        const branch = yield* branchExit;
         if (branch === null) return "unpublished commits";
         const key = `${repository}\0${remote}\0${branch}`;
         const merged = mergedCommits.get(key) ?? new Set<string>();
@@ -3816,9 +3822,8 @@ const make = Effect.gen(function* () {
             defaultRef = trimAsciiWhitespace(projectHead.stdout);
             branch = defaultRef.slice("refs/heads/".length);
           } else {
-            branch = yield* resolveDefaultBranch(repositoryCwd, remote).pipe(
-              Effect.orElseSucceed(() => null),
-            );
+            const branchExit = yield* resolveDefaultBranch(repositoryCwd, remote);
+            branch = yield* Effect.orElseSucceed(branchExit, () => null);
             if (branch === null) return yield* keepNotDue("default branch is unavailable");
             defaultRef = `refs/remotes/${remote}/${branch}`;
             const refreshed =
@@ -3967,10 +3972,13 @@ const make = Effect.gen(function* () {
               if (pullRequest === null) continue;
               const checkoutDefault =
                 pullRequest.state === "merged"
-                  ? yield* resolveDefaultBranch(
-                      checkout.repositoryPath,
-                      yield* git.resolvePrimaryRemoteName(checkout.repositoryPath),
-                    ).pipe(Effect.orElseSucceed(() => null))
+                  ? yield* Effect.orElseSucceed(
+                      yield* resolveDefaultBranch(
+                        checkout.repositoryPath,
+                        yield* git.resolvePrimaryRemoteName(checkout.repositoryPath),
+                      ),
+                      () => null,
+                    )
                   : null;
               unmerged =
                 checkoutDefault === null ||
