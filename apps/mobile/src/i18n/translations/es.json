@@ -6054,6 +6054,7 @@
   "4cbc877d12a5a1c1": "No se pudo restaurar el mensaje sin enviar.",
   "c574fdb716fd03b0": "El hilo principal no está disponible. Envía directamente con !direct o desbloquea el hilo.",
   "ef1c884368ed50a4": "No se pudo enviar el mensaje.",
+  "a9348bcd2e2915e8": "El modo de permisos del hilo cambió después de poner el mensaje en cola. No se envió nada.",
   "c47a7c5b9dbf582f": "No se pudo subir un adjunto.",
   "a4ef3b14c4cb1d21": [
     [

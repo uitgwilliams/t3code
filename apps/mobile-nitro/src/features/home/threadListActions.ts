@@ -786,7 +786,18 @@ export async function movePm(plan: PmDropPlan) {
         return false;
       }
     }
-    if (plan.preferences) await savePreferences(plan.preferences);
+    if (plan.preferences) {
+      try {
+        await savePreferences(plan.preferences);
+      } catch (error) {
+        const text = error instanceof Error ? (errorDisplayMessage(error, m) ?? error.message) : "";
+        alert(
+          m(msg("Could not save settings")),
+          text || m(msg("The settings could not be saved.")),
+        );
+        return false;
+      }
+    }
     return true;
   } finally {
     appAtomRegistry.set(threadDropBusyAtom, false);

@@ -98,6 +98,19 @@ describe("editing a pending message", () => {
     expect(await editPendingThreadMessage(message)).toBe(true);
     expect(state.held).toEqual({});
   });
+  it("preserves explicit permission picks when editing, but discards legacy snapshots", async () => {
+    expect(await editPendingThreadMessage({ ...message, runtimeMode: "full-access" })).toBe(true);
+    expect(state.draft).not.toHaveProperty("runtimeMode");
+    expect(
+      await editPendingThreadMessage({
+        ...message,
+        runtimeMode: "full-access",
+        expectedRuntimeMode: "approval-required",
+      }),
+    ).toBe(true);
+    expect(state.draft).toHaveProperty("runtimeMode", "full-access");
+  });
+
   it("does not reclaim a message already being dispatched", async () => {
     state.dispatching = { [message.messageId]: true };
     expect(await editPendingThreadMessage(message)).toBe(false);

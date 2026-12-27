@@ -4215,6 +4215,7 @@ export const OrchestrationV2Command = Schema.Union([
     commandId: CommandId,
     threadId: ThreadId,
     runtimeMode: RuntimeMode,
+    expectedRuntimeMode: Schema.optional(RuntimeMode),
   }),
   Schema.Struct({
     type: Schema.Literal("thread.interaction-mode.set"),

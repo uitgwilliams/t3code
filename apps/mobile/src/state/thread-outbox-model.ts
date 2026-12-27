@@ -22,6 +22,7 @@ import {
   DEFAULT_PROVIDER_INTERACTION_MODE,
   ProviderInteractionMode,
   RuntimeMode,
+  isRuntimeModeAbove,
   type ProviderInteractionMode as ProviderInteractionModeType,
   type RuntimeMode as RuntimeModeType,
 } from "@t3tools/contracts/providerPolicy";
@@ -79,6 +80,7 @@ export const QueuedThreadMessageSchema = Schema.Struct({
   compactBeforeSend: Schema.optional(Schema.Boolean),
   freshContext: Schema.optional(Schema.Boolean),
   runtimeMode: Schema.optional(RuntimeMode),
+  expectedRuntimeMode: Schema.optional(RuntimeMode),
   interactionMode: Schema.optional(ProviderInteractionMode),
   creation: Schema.optional(QueuedThreadCreationSchema),
   sourceDraftKey: Schema.optional(Schema.String),
@@ -117,6 +119,7 @@ export interface QueuedThreadMessage {
   readonly attachments: ReadonlyArray<DraftComposerAttachment>;
   readonly modelSelection?: ModelSelectionType;
   readonly runtimeMode?: RuntimeModeType;
+  readonly expectedRuntimeMode?: RuntimeModeType;
   readonly interactionMode?: ProviderInteractionModeType;
   /** Captured at enqueue because draining may occur long after the tap. */
   readonly dispatchMode?: ComposerDispatchMode;
@@ -146,6 +149,10 @@ function resolveProviderInteractionMode(
     : interactionMode;
 }
 
+export function queuedMessageUsesThreadSettings(message: QueuedThreadMessage): boolean {
+  return message.workerDraft !== undefined || message.restoreToDraft === false;
+}
+
 export function resolveQueuedThreadSettings(
   message: QueuedThreadMessage,
   thread: ThreadSettingsSnapshot,
@@ -156,7 +163,9 @@ export function resolveQueuedThreadSettings(
     }
   > = [],
 ): ThreadSettingsSnapshot {
+  if (queuedMessageUsesThreadSettings(message)) return thread;
   const selection = message.modelSelection ?? thread.modelSelection;
+  const requestedMode = message.runtimeMode ?? thread.runtimeMode;
   const provider = providers.find((candidate) => candidate.instanceId === selection.instanceId);
   return {
     modelSelection:
@@ -166,7 +175,12 @@ export function resolveQueuedThreadSettings(
             provider.models.find((model) => model.slug === selection.model)?.capabilities,
           )
         : withImplicitFastModeSelection(selection, providers),
-    runtimeMode: message.runtimeMode ?? thread.runtimeMode,
+    runtimeMode:
+      !message.creation &&
+      message.expectedRuntimeMode === undefined &&
+      isRuntimeModeAbove(requestedMode, thread.runtimeMode)
+        ? thread.runtimeMode
+        : requestedMode,
     interactionMode: resolveProviderInteractionMode(
       provider,
       message.interactionMode ?? thread.interactionMode,

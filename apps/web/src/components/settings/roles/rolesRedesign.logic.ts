@@ -36,16 +36,26 @@ export function resolveOptionsStatus(params: {
 export type DraftValidationView =
   | { readonly status: "idle" }
   | { readonly status: "checking" }
+  | { readonly status: "stale" }
   | { readonly status: "failed" }
   | {
       readonly status: "done";
       readonly result: RoleRoutingValidateDraftResult;
       readonly reviewedSignature: string;
       readonly reviewedRevision: number | null;
+      readonly reviewedHashPrefix: string;
     };
 
 export function draftValidationSignature(input: RoleRoutingValidateDraftInput): string {
   return JSON.stringify(input);
+}
+
+export function draftValidationKey(
+  scope: Pick<RoleRoutingScope, "id" | "preset" | "hashPrefix">,
+  revision: number | null,
+  roleId: RoleRoutingRole,
+): string {
+  return JSON.stringify([scope.id, scope.preset, scope.hashPrefix, revision, roleId]);
 }
 
 /**
@@ -75,9 +85,22 @@ export function settleDraftValidation(
   return { key: pending.key, state: next, reviewOpen: pending.reviewOpen || (canSave && valid) };
 }
 
-/** Leave review; cancels an in-flight recheck so its discarded response cannot strand the draft. */
+/** Supersede checks when live rules change; keep an open review step stale so draft and reason survive. */
+export function supersedeDraftValidation(
+  current: DraftValidationEntry,
+  nextKey: string,
+  canSave: boolean,
+): DraftValidationEntry {
+  if (current.key === nextKey) return current;
+  if (!canSave || !current.reviewOpen) {
+    return { key: nextKey, state: { status: "idle" }, reviewOpen: false };
+  }
+  return { key: nextKey, state: { status: "stale" }, reviewOpen: true };
+}
+
+/** Leave review; cancels an in-flight recheck or stale marker so returning to the draft starts fresh. */
 export function leaveDraftReview(current: DraftValidationEntry): DraftValidationEntry {
-  if (current.state.status === "checking") {
+  if (current.state.status === "checking" || current.state.status === "stale") {
     return { key: current.key, state: { status: "idle" }, reviewOpen: false };
   }
   return { ...current, reviewOpen: false };
@@ -128,16 +151,21 @@ export function getReviewedPlanStatus(params: {
   readonly validation: DraftValidationView;
   readonly currentSignature: string;
   readonly currentRevision: number | null;
+  readonly currentHashPrefix: string;
 }): ReviewedPlanStatus {
-  const { validation, currentSignature, currentRevision } = params;
+  const { validation, currentSignature, currentRevision, currentHashPrefix } = params;
+  if (validation.status === "stale") return "stale-revision";
   if (validation.status !== "done" || validation.result.status !== "valid") {
     return "none";
   }
+  if (
+    validation.reviewedRevision !== currentRevision ||
+    validation.reviewedHashPrefix !== currentHashPrefix
+  ) {
+    return "stale-revision";
+  }
   if (validation.reviewedSignature !== currentSignature) {
     return "stale-draft";
-  }
-  if (validation.reviewedRevision !== currentRevision) {
-    return "stale-revision";
   }
   return "current";
 }

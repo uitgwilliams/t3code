@@ -1527,8 +1527,12 @@ const make = Effect.gen(function* () {
       const taskId = run.delegatedTaskId;
       if (taskId !== undefined) {
         const pending = yield* orchestrator
-          .delegatedTaskResultPending(input.threadId, taskId)
+          .delegatedTaskResultPending(input.threadId, taskId, undefined, watchContinuation)
           .pipe(Effect.mapError(loadError));
+        if (pending && input.questionCursor === undefined) {
+          yield* getProjectThreadRecords(input, []);
+          return { resultRun: undefined, runs: undefined, linkedWatchResult: undefined };
+        }
         const records = yield* getProjectThreadRecords(input, ["runs", "messages"], {
           delegatedTaskMessagesOnly: true,
         });
@@ -1539,7 +1543,7 @@ const make = Effect.gen(function* () {
         // A wake can start another run between the pending check and this read.
         if (resultRun === undefined || !isTerminalRunStatus(resultRun.status)) return unsettled;
         const resultPending = yield* orchestrator
-          .delegatedTaskResultPending(input.threadId, taskId, resultRun.id)
+          .delegatedTaskResultPending(input.threadId, taskId, resultRun.id, watchContinuation)
           .pipe(Effect.mapError(loadError));
         if (resultPending) return unsettled;
         if (!supportsLinkedWatches || input.runId === undefined) {
