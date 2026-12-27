@@ -2372,3 +2372,218 @@ it.effect(
       assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
     }).pipe(Effect.scoped),
 );
+
+const watchPrNumber = (threadId: ThreadId, number: number): CommandBuilder => ({
+  _tag: "CommandBuilder",
+  label: `watch PR #${number}`,
+  threadId,
+  build: Effect.fn("Story.watchPrNumber")(function* (ctx: CommandContext, id: ThreadId) {
+    const { runs } = yield* projectionOf(ctx.orchestrator, id);
+    return {
+      type: "thread.pull-request.watch" as const,
+      commandId: CommandId.make(
+        `server:mcp-pr-watch:${id}:pr${number}:${ctx.nextCommandId("watch")}`,
+      ),
+      threadId: id,
+      host: pr.host,
+      repository: pr.repository,
+      number,
+      watching: true,
+      expectedRunId: runs.at(-1)?.id ?? null,
+      checksPending: true,
+      link: { url: `https://github.com/example/project/pull/${number}`, source: "agent" as const },
+    };
+  }),
+});
+
+const readPrNumber = (
+  threadId: ThreadId,
+  number: number,
+  headSha: string,
+  checksPending: boolean,
+): CommandBuilder => ({
+  _tag: "CommandBuilder",
+  label: `read PR #${number} ${headSha}`,
+  threadId,
+  build: Effect.fn("Story.readPrNumber")(function* (ctx: CommandContext, id: ThreadId) {
+    const { thread } = yield* projectionOf(ctx.orchestrator, id);
+    const active = threadPullRequestsOf(thread).find((link) => link.number === number)?.watch;
+    assert.isDefined(active);
+    return {
+      type: "thread.pull-request-watch.sync",
+      commandId: ctx.nextCommandId(`read-pr${number}`),
+      threadId: id,
+      host: pr.host,
+      repository: pr.repository,
+      number,
+      startedAt: active!.startedAt,
+      watch: { ...active!, headSha, checksPending, passed: !checksPending },
+      ...(checksPending
+        ? {}
+        : {
+            wake: {
+              messageId: MessageId.make(`message:pr-watch:pr${number}:${headSha}`),
+              text: `PR #${number} ${headSha} passed`,
+              notification: {
+                source: { kind: "monitor" },
+                summary: `PR #${number} checks passed`,
+                outcome: "completed",
+              },
+            },
+          }),
+    } as const satisfies OrchestrationV2InternalCommand;
+  }) as unknown as Extract<CommandBuilder, { readonly peerId?: undefined }>["build"],
+});
+
+const heldPrWakeThroughRestartContinuation = (
+  t: ThreadId,
+  extraQueued?: CommandBuilder,
+): ReadonlyArray<Steps> => [
+  Story.runningTurn(t, "work"),
+  Story.when(
+    watchPrNumber(t, 1),
+    watchPrNumber(t, 2),
+    watchPrNumber(t, 3),
+    readPrNumber(t, 1, "head-1", true),
+    readPrNumber(t, 2, "head-2", true),
+    readPrNumber(t, 3, "head-3", true),
+  ),
+  Story.emit(Provider.turnCompleted(t)),
+  Story.when(readPrNumber(t, 1, "head-1", false)),
+  Story.turnStarts(t, "PR #1 head-1 passed"),
+  extraQueued === undefined
+    ? Story.when(readPrNumber(t, 2, "head-2", false))
+    : Story.when(extraQueued, readPrNumber(t, 2, "head-2", false)),
+  Story.emit(Provider.turnFailed(t, { message: "provider exploded" })),
+  Story.runs(
+    t,
+    extraQueued === undefined
+      ? ["completed", "failed", "queued:held"]
+      : ["completed", "failed", "queued:held", "queued:held"],
+  ),
+  Story.when(readPrNumber(t, 3, "head-3", false)),
+  Story.turnStarts(t, "PR #3 head-3 passed"),
+  Story.reconcile("startup", { abortInFlightCalls: true }),
+  Story.turnStarts(t, /Continue where you left off/),
+  Story.runs(
+    t,
+    extraQueued === undefined
+      ? ["completed", "failed", "queued:held", "cancelled", "running"]
+      : ["completed", "failed", "queued:held", "queued:held", "cancelled", "running"],
+  ),
+  Story.emit(Provider.turnCompleted(t)),
+];
+
+it.effect("keeps a previously held PR wake held after a restart continuation completes", () => {
+  const s = Story.make({
+    name: "held-pr-wake-stays-held-after-continuation",
+    continueThreadsAfterServerUpdate: true,
+    providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+  });
+  const t = Thread.ref("held-wake-cont");
+  return s(
+    ...heldPrWakeThroughRestartContinuation(t),
+    Story.advance("10 minutes"),
+    Story.runs(t, ["completed", "failed", "queued:held", "cancelled", "completed"]),
+    Story.projection(t, (p) => {
+      const heldWake = p.runs.find((run) => run.userMessageId === "message:pr-watch:pr2:head-2");
+      assert.equal(heldWake?.status, "queued");
+      assert.isTrue(heldWake?.queueHeld);
+      assert.isDefined(p.runs.at(-1)?.restartContinuationOfRunId);
+    }),
+  );
+});
+
+it.effect(
+  "releases held non-wake unattended messages after a restart continuation while keeping a held PR wake held",
+  () => {
+    const s = Story.make({
+      name: "held-unattended-released-pr-wake-kept-after-continuation",
+      continueThreadsAfterServerUpdate: true,
+      providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+    });
+    const t = Thread.ref("held-mixed-cont");
+    return s(
+      ...heldPrWakeThroughRestartContinuation(
+        t,
+        Thread.queue(t, "agent note", { createdBy: "agent", creationSource: "mcp" }),
+      ),
+      Story.turnStarts(t, /agent note/),
+      Story.runs(t, ["completed", "failed", "queued:held", "cancelled", "completed", "running"]),
+      Story.projection(t, (p) => {
+        const heldWake = p.runs.find((run) => run.userMessageId === "message:pr-watch:pr2:head-2");
+        assert.equal(heldWake?.status, "queued");
+        assert.isTrue(heldWake?.queueHeld);
+        const releasedAgent = p.runs.find(
+          (run) => p.messages.find((msg) => msg.id === run.userMessageId)?.text === "agent note",
+        );
+        assert.equal(releasedAgent?.status, "running");
+        assert.isNotTrue(releasedAgent?.queueHeld);
+      }),
+    );
+  },
+);
+
+it.effect("releases a held PR wake once when an ordinary run succeeds after a continuation", () => {
+  const s = Story.make({
+    name: "held-pr-wake-released-by-ordinary-run-after-continuation",
+    continueThreadsAfterServerUpdate: true,
+    providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+  });
+  const t = Thread.ref("held-wake-ordinary");
+  return s(
+    ...heldPrWakeThroughRestartContinuation(t),
+    Story.runs(t, ["completed", "failed", "queued:held", "cancelled", "completed"]),
+    Story.when(Thread.send(t, "resume work")),
+    Story.turnStarts(t, "resume work"),
+    Story.emit(Provider.turnCompleted(t)),
+    Story.turnStarts(t, "PR #2 head-2 passed"),
+    Story.emit(Provider.turnCompleted(t)),
+    Story.advance("10 minutes"),
+    Story.runs(t, ["completed", "failed", "cancelled", "completed", "completed", "completed"]),
+    Story.projection(t, (p) => {
+      const pr2Runs = p.runs.filter((run) => run.userMessageId === "message:pr-watch:pr2:head-2");
+      assert.deepEqual(
+        pr2Runs.map((run) => run.status),
+        ["completed"],
+      );
+    }),
+  );
+});
+
+it.effect("starts an unheld queued PR wake once after a restart continuation completes", () => {
+  const s = Story.make({
+    name: "unheld-pr-wake-starts-once-after-continuation",
+    continueThreadsAfterServerUpdate: true,
+    providers: { codex: { capabilities: { turns: { supportsPassiveSteering: false } } } },
+  });
+  const t = Thread.ref("unheld-wake-cont");
+  return s(
+    Story.runningTurn(t, "work"),
+    Story.when(
+      watchPrNumber(t, 1),
+      watchPrNumber(t, 2),
+      readPrNumber(t, 1, "head-1", true),
+      readPrNumber(t, 2, "head-2", true),
+    ),
+    Story.emit(Provider.turnCompleted(t)),
+    Story.when(readPrNumber(t, 1, "head-1", false)),
+    Story.turnStarts(t, "PR #1 head-1 passed"),
+    Story.when(readPrNumber(t, 2, "head-2", false)),
+    Story.runs(t, ["completed", "running", "queued"]),
+    Story.reconcile("startup", { abortInFlightCalls: true }),
+    Story.turnStarts(t, /Continue where you left off/),
+    Story.emit(Provider.turnCompleted(t)),
+    Story.turnStarts(t, "PR #2 head-2 passed"),
+    Story.emit(Provider.turnCompleted(t)),
+    Story.advance("10 minutes"),
+    Story.runs(t, ["completed", "cancelled", "completed", "completed"]),
+    Story.projection(t, (p) => {
+      const pr2Runs = p.runs.filter((run) => run.userMessageId === "message:pr-watch:pr2:head-2");
+      assert.deepEqual(
+        pr2Runs.map((run) => run.status),
+        ["completed"],
+      );
+    }),
+  );
+});

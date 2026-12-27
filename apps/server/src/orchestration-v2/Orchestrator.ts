@@ -4772,11 +4772,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     )
       return;
     const { messages } = projection;
+    const isRestartContinuation = latest.restartContinuationOfRunId !== undefined;
     const unattended = new Set(
       messages
         .filter(
           (message) =>
             !isQuestionCardAnswerMessage(message) &&
+            !(isRestartContinuation && isPullRequestWatchWake(message)) &&
             (message.createdBy !== "user" || message.scheduledTaskId !== undefined),
         )
         .map((message) => message.id),
