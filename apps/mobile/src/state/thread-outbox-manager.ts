@@ -278,29 +278,26 @@ export function createThreadOutboxManager(options: ThreadOutboxManagerOptions) {
     // Capture revisions now but read messages after prior mutations; later changes must escape this clear request.
     const revisionsAtRequest = new Map(revisions);
     return serialize(async () => {
-      const persisted = await options.storage
-        .load()
-        .then((result) => {
-          if (result.errors.length > 0) {
-            throw new AggregateError(result.errors, "Some queued messages could not be read.");
-          }
-          return result.messages;
-        })
-        .catch((cause) => {
-          throw new ThreadOutboxManagerError({
-            operation: "clear-environment-load",
-            environmentId,
-            threadId: null,
-            messageId: null,
-            cause,
-          });
+      const { messages: persisted, errors } = await options.storage.load().catch((cause) => {
+        throw new ThreadOutboxManagerError({
+          operation: "clear-environment-load",
+          environmentId,
+          threadId: null,
+          messageId: null,
+          cause,
         });
+      });
+      const unreadableFiles = new Set(errors.map((error) => error.fileName));
+      if (errors.length > 0) {
+        warn("[thread-outbox] skipped unreadable messages during clear", { count: errors.length });
+      }
       const allMessages = flattenQueuedThreadMessages(
         groupQueuedThreadMessages([...persisted, ...currentMessages()]),
       );
       const candidates = allMessages.filter(
         (message) =>
           message.environmentId === environmentId &&
+          !unreadableFiles.has(`${encodeURIComponent(message.messageId)}.json`) &&
           (revisions.get(message.messageId) ?? 0) ===
             (revisionsAtRequest.get(message.messageId) ?? 0),
       );
