@@ -1417,6 +1417,7 @@ const TelemetryStatusPush = {
 
 export const ServerConfigSettingsUpdatedPayload = Schema.Struct({
   settings: ServerSettingsFullWire,
+  deskPmQuestionCards: ServerConfig.fields.deskPmQuestionCards,
   ...TelemetryStatusPush,
 });
 export type ServerConfigSettingsUpdatedPayload = typeof ServerConfigSettingsUpdatedPayload.Type;
@@ -1584,7 +1585,11 @@ export type ServerConfigStreamSettingsUpdatedEvent =
 export const ServerConfigStreamSettingsPatchedEvent = Schema.Struct({
   version: Schema.Literal(1),
   type: Schema.Literal("settingsPatched"),
-  payload: Schema.Struct({ ...ServerSettingsWirePatch.fields, ...TelemetryStatusPush }),
+  payload: Schema.Struct({
+    ...ServerSettingsWirePatch.fields,
+    deskPmQuestionCards: ServerConfig.fields.deskPmQuestionCards,
+    ...TelemetryStatusPush,
+  }),
 });
 export type ServerConfigStreamSettingsPatchedEvent =
   typeof ServerConfigStreamSettingsPatchedEvent.Type;

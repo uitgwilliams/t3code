@@ -397,7 +397,7 @@ import * as OperationsService from "./operations/OperationsService.ts";
 import * as OperationsSources from "./operations/OperationsSources.ts";
 import * as DeskRelay from "./desk/DeskRelay.ts";
 import * as DeskFence from "./desk/DeskFence.ts";
-import { DeskPmCardSession, readDeskPmCards } from "./desk/DeskPmCards.ts";
+import { DeskPmCardSession, readDeskPmCards, readLiveDeskPmCards } from "./desk/DeskPmCards.ts";
 import * as DeskDispatchPolicy from "./desk/DeskDispatchPolicy.ts";
 import * as MonitorsService from "./monitors/MonitorsService.ts";
 import { RoleRoutingService } from "./roleRouting/RoleRoutingService.ts";
@@ -626,11 +626,12 @@ export const withLateConfigDiscovery = <E, R>(
           case "providerStatuses":
             return [{ ...current, providers: event.payload.providers }, [event]];
           case "settingsUpdatedWithLabel": {
-            const { settings, ...telemetryStatus } = event.event.payload;
+            const { settings, deskPmQuestionCards, ...telemetryStatus } = event.event.payload;
             const updated = {
               ...current,
               settings,
               observability: { ...current.observability, ...telemetryStatus },
+              ...(deskPmQuestionCards === undefined ? {} : { deskPmQuestionCards }),
             };
             if (event.label === current.environment.label) return [updated, [event.event]];
             // Clients read the environment's label from snapshots, so a rename resends one.
@@ -2471,6 +2472,11 @@ export const layerServerConfigWsRpc = (options: {
                 : { ...provider, mcpStartupFailures };
             });
 
+      const deskFence = yield* Effect.serviceOption(DeskFence.DeskFence);
+      const applicationEvents = yield* Effect.serviceOption(
+        OrchestrationEventStore.OrchestrationEventStore,
+      );
+      const deskSession = options.directOwnerTransport === undefined ? undefined : currentSession;
       const loadServerConfig = Effect.fn("ws.loadServerConfig")(function* (loadOptions: {
         readonly usageLimitsCommand: boolean;
         readonly workspaceSnapshotsOnDemand: boolean;
@@ -2545,10 +2551,9 @@ export const layerServerConfigWsRpc = (options: {
         });
 
         return {
-          deskPmQuestionCards: yield* readDeskPmCards(
-            currentSettings,
-            options.directOwnerTransport === undefined ? undefined : currentSession,
-          ).pipe(Effect.provideService(SqlClient.SqlClient, sql)),
+          deskPmQuestionCards: yield* readDeskPmCards(currentSettings, deskSession).pipe(
+            Effect.provideService(SqlClient.SqlClient, sql),
+          ),
           environment:
             directFileAttachments && environment.capabilities.fileAttachments !== undefined
               ? {
@@ -2838,6 +2843,33 @@ export const layerServerConfigWsRpc = (options: {
                 ? Stream.empty
                 : yield* keybindings.subscribeChanges;
               const settingsChanges = yield* serverSettings.subscribeChanges;
+              const fenceChanges = Option.isSome(deskFence)
+                ? yield* deskFence.value.subscribeChanges
+                : Stream.empty;
+              // The application event API subscribes lazily, so replay from before the snapshot.
+              const projectChanges = Option.isNone(applicationEvents)
+                ? Stream.empty
+                : yield* applicationEvents.value.latestApplicationSequence.pipe(
+                    Effect.map((afterSequence) =>
+                      applicationEvents.value.streamProjectedApplicationEvents({
+                        afterSequence,
+                        filter: (event) =>
+                          !("event" in event) ||
+                          event.event.type === "thread.created" ||
+                          event.event.type === "thread.archived" ||
+                          event.event.type === "thread.unarchived" ||
+                          event.event.type === "thread.deleted",
+                        project: ({ sequence }) => ({ sequence }),
+                      }),
+                    ),
+                    Effect.orElseSucceed(() => Stream.empty),
+                  );
+              const deskChanges = yield* Queue.sliding<undefined>(1);
+              yield* Stream.merge(fenceChanges, projectChanges).pipe(
+                Stream.runForEach(() => Queue.offer(deskChanges, undefined)),
+                Effect.catch(() => Effect.logWarning("Desk PM eligibility event stream failed")),
+                Effect.forkScoped({ startImmediately: true }),
+              );
               const remoteTargets = yield* Effect.forkScoped(remoteOpenTargets.resolveTargets(), {
                 startImmediately: true,
               });
@@ -2966,13 +2998,40 @@ export const layerServerConfigWsRpc = (options: {
                   ),
                 ),
               );
-              const settingsUpdates = Stream.merge(
-                settingsChanges.pipe(
-                  Stream.tap((settings) => Ref.set(lastSettings, settings)),
-                  Stream.map((settings) => ({ settings, extra: {} })),
-                ),
-                telemetryUpdates,
+              let lastDesk = serverConfig.deskPmQuestionCards;
+              const deskSettingsUpdates = Stream.merge(
+                settingsChanges,
+                Stream.fromQueue(deskChanges),
               ).pipe(
+                Stream.mapEffect(
+                  Effect.fnUntraced(function* (updatedSettings) {
+                    const settings = updatedSettings ?? (yield* Ref.get(lastSettings));
+                    if (updatedSettings === undefined) yield* Queue.clear(deskChanges);
+                    else yield* Ref.set(lastSettings, settings);
+                    const deskPmQuestionCards = yield* readLiveDeskPmCards(
+                      settings,
+                      deskSession,
+                    ).pipe(
+                      Effect.provideService(SqlClient.SqlClient, sql),
+                      Effect.tapError(() => Effect.logWarning("Desk PM eligibility read failed")),
+                      Effect.orElseSucceed(() => undefined),
+                    );
+                    if (
+                      deskPmQuestionCards !== undefined &&
+                      !sameJsonValue(lastDesk, deskPmQuestionCards)
+                    ) {
+                      lastDesk = deskPmQuestionCards;
+                      return Option.some({ settings, extra: { deskPmQuestionCards } });
+                    }
+                    return updatedSettings === undefined
+                      ? Option.none()
+                      : Option.some({ settings, extra: {} });
+                  }),
+                ),
+                Stream.filter(Option.isSome),
+                Stream.map(({ value }) => value),
+              );
+              const settingsUpdates = Stream.merge(deskSettingsUpdates, telemetryUpdates).pipe(
                 Stream.map(({ settings, extra }) => ({
                   version: 1 as const,
                   type: "settingsUpdated" as const,

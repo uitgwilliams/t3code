@@ -7,12 +7,14 @@ import {
   DEFAULT_SERVER_SETTINGS,
   diffServerSettingsWire,
   encodeSparseServerSettings,
+  ServerSettingsWirePatch,
 } from "@t3tools/contracts/settings";
 import {
   DEFAULT_RESOLVED_KEYBINDINGS,
   compileResolvedKeybindingsConfig,
 } from "@t3tools/shared/keybindings";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
 
 import {
@@ -557,4 +559,55 @@ describe("applyServerConfigProjection usageLimitSourcesUpdated", () => {
     const resnapped = applyServerConfigProjection(cleared, snap);
     expect(Option.getOrThrow(resnapped).config).toBe(clearedConfig);
   });
+});
+
+it("applies Desk cards from sparse settings and preserves their identity on legacy and equal updates", () => {
+  const deskPmQuestionCards = {
+    enabled: true,
+    answeringEnabled: false,
+    deskThreadId: null,
+    eligiblePmThreadIds: [],
+    canAnswer: false,
+  };
+  const config = { settings: DEFAULT_SERVER_SETTINGS, observability: {} } as ServerConfig;
+  const initial = applyServerConfigProjection(Option.none(), {
+    version: 1,
+    type: "snapshot",
+    config,
+  });
+  const patch = {
+    version: 1,
+    type: "settingsPatched",
+    payload: { set: {}, deskPmQuestionCards },
+  } as const;
+  const legacyPatch = Schema.Struct({
+    version: Schema.Literal(1),
+    type: Schema.Literal("settingsPatched"),
+    payload: ServerSettingsWirePatch,
+  });
+  expect(Schema.decodeSync(legacyPatch)(patch)).toEqual({
+    version: 1,
+    type: "settingsPatched",
+    payload: { set: {} },
+  });
+  const updated = applyServerConfigProjection(initial, patch);
+  const current = Option.getOrThrow(updated).config;
+  expect(current.deskPmQuestionCards).toBe(deskPmQuestionCards);
+  expect(
+    Option.getOrThrow(
+      applyServerConfigProjection(updated, {
+        version: 1,
+        type: "settingsUpdated",
+        payload: { settings: current.settings },
+      }),
+    ).config,
+  ).toBe(current);
+  expect(
+    Option.getOrThrow(
+      applyServerConfigProjection(updated, {
+        ...patch,
+        payload: { ...patch.payload, deskPmQuestionCards: { ...deskPmQuestionCards } },
+      }),
+    ).config,
+  ).toBe(current);
 });

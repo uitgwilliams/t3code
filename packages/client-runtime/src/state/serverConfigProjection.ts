@@ -277,7 +277,9 @@ export function applyServerConfigProjection(
       });
     case "settingsUpdated":
       return Option.map(current, (projection) => {
-        const { telemetry, relayTracingAllowed } = event.payload;
+        const { telemetry, relayTracingAllowed, deskPmQuestionCards } = event.payload;
+        const previousDesk = projection.config.deskPmQuestionCards;
+        const desk = reuseUnchanged(previousDesk, deskPmQuestionCards ?? previousDesk);
         const settings = reuseUnchanged(projection.config.settings, event.payload.settings);
         // A host sends its telemetry status with the push when the status changed.
         const observability = reuseUnchanged(projection.config.observability, {
@@ -288,9 +290,15 @@ export function applyServerConfigProjection(
         return {
           config:
             settings === projection.config.settings &&
-            observability === projection.config.observability
+            observability === projection.config.observability &&
+            desk === previousDesk
               ? projection.config
-              : { ...projection.config, settings, observability },
+              : {
+                  ...projection.config,
+                  settings,
+                  observability,
+                  ...(desk === undefined ? {} : { deskPmQuestionCards: desk }),
+                },
           latestEvent: event,
           source: "live",
         };

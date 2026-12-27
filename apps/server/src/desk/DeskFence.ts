@@ -15,6 +15,9 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as PubSub from "effect/PubSub";
+import * as Stream from "effect/Stream";
+import type * as Scope from "effect/Scope";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
@@ -32,6 +35,7 @@ export const DeskDispatchCommitGuard = Context.Reference<
 export class DeskFence extends Context.Service<
   DeskFence,
   {
+    readonly subscribeChanges: Effect.Effect<Stream.Stream<void>, never, Scope.Scope>;
     readonly intakeArmed: boolean;
     readonly read: () => Effect.Effect<DeskFenceRow, DeskError>;
     readonly resolveThread: (
@@ -306,15 +310,18 @@ export const layer = (environmentId: EnvironmentId) =>
         }
         return publicRow(yield* read());
       });
+      const changes = yield* PubSub.sliding<void>(1);
+      const notify = sql.afterCommit(Effect.asVoid(PubSub.publish(changes, undefined)));
       const transition = Effect.fn("DeskFence.transition")(
         (input: DeskBootstrapFence | DeskAdvanceGeneration) =>
-          sql.withTransaction(update(input)).pipe(
+          sql.withTransaction(update(input).pipe(Effect.tap(() => notify))).pipe(
             Effect.catchTags({
               SqlError: (cause) => new DeskError({ code: "storage_error", cause }),
             }),
           ),
       );
       return DeskFence.of({
+        subscribeChanges: PubSub.subscribe(changes).pipe(Effect.map(Stream.fromSubscription)),
         intakeArmed: armed,
         read: Effect.fn("DeskFence.readPublic")(() => Effect.map(read(), publicRow)),
         resolveThread,

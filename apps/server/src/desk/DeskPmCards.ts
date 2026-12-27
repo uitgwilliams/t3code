@@ -92,10 +92,12 @@ const resolveDeskPmCards = Effect.fn("DeskPmCards.resolve")(function* (
   } satisfies DeskPmCardConfig;
 });
 
+export const readLiveDeskPmCards = (settings: DeskPmCardSettings, session?: AuthenticatedSession) =>
+  resolveDeskPmCards(settings, session).pipe(NodeSqliteClient.readOnly);
+
 export const readDeskPmCards = Effect.fn("DeskPmCards.read")(
   (settings: DeskPmCardSettings, session?: AuthenticatedSession) =>
-    resolveDeskPmCards(settings, session).pipe(
-      NodeSqliteClient.readOnly,
+    readLiveDeskPmCards(settings, session).pipe(
       Effect.catchTags({
         SqlError: (error) =>
           Effect.logWarning("Failed to load Desk PM question cards", {
