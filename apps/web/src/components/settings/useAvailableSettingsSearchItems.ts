@@ -1,20 +1,28 @@
+import { useAtomValue } from "@effect/atom-react";
 import { useMessages } from "gt-react";
 import { hasFeatureFlag } from "@t3tools/client-runtime/state/server";
 import { AuthEnvironmentMaintainScope } from "@t3tools/contracts/auth";
 import { usePrimaryCloudLinkState } from "~/cloud/cloudLinkState";
 import { hasCloudPublicConfig } from "~/cloud/publicConfig";
 import { isElectron } from "~/env";
+import { useClientSettings } from "~/hooks/useSettings";
 import { isLocalEnvironmentDisabled } from "~/localEnvironment";
 import { desktopWslStateAtom } from "~/state/desktopWslState";
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
 import { usePeerLinkHosts } from "~/state/peerLinks";
 import { useEnvironmentQuery } from "~/state/query";
+import { serverEnvironment } from "~/state/server";
 import { useEnvironmentScope } from "~/state/session";
-import { isWslSettingsRowVisible } from "./ConnectionsSettings.logic";
+import {
+  isWslSettingsRowVisible,
+  selectDefaultHostEnvironments,
+} from "./ConnectionsSettings.logic";
 import { isProviderSettingsEnvironmentAvailable } from "@t3tools/client-runtime/provider-instance-settings";
 import {
   filterAvailableSettingsSearchItems,
   getThreadAutoSettlementSearchAvailability,
+  showsBackgroundUpdate,
+  showsDefaultHost,
 } from "./settingsSearch";
 import { useLocation } from "@tanstack/react-router";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
@@ -98,6 +106,9 @@ export function useAvailableSettingsSearchItems(hasRolesEnvironment: boolean) {
   const hasThreadAutoSettlement =
     getThreadAutoSettlementSearchAvailability(environments).eligibleEnvironmentIds.length > 0;
   const primaryEnvironmentId = usePrimaryEnvironmentId();
+  const configuredHost = useClientSettings((settings) => settings.defaultEnvironmentId);
+  const defaultHosts = selectDefaultHostEnvironments(null, environments, configuredHost);
+  const config = useAtomValue(serverEnvironment.configValueAtom(primaryEnvironmentId));
   const canMaintain = useEnvironmentScope(primaryEnvironmentId, AuthEnvironmentMaintainScope);
   const hasPeerLinkHost = usePeerLinkHosts().length > 0;
   const cloudLinkState = usePrimaryCloudLinkState().data;
@@ -133,5 +144,7 @@ export function useAvailableSettingsSearchItems(hasRolesEnvironment: boolean) {
     hasTextGeneratorsEnvironment,
     hasPrimaryEnvironment: primaryEnvironmentId !== null,
     hasSecretProvidersEnvironment,
+    showsDefaultHost: showsDefaultHost(defaultHosts.length, configuredHost),
+    showsBackgroundUpdate: showsBackgroundUpdate(config),
   });
 }

@@ -2,6 +2,8 @@ import { HOSTED_APP_CHANNEL } from "~/branding";
 import { isElectron } from "~/env";
 import { isMacPlatform, isWindowsPlatform, normalizeSearchText } from "~/lib/utils";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { managedUpdatesDenial } from "@t3tools/contracts/managedPolicy";
+import type { ServerConfig } from "@t3tools/contracts/server";
 import { STATIC_KEYBINDING_COMMANDS, type KeybindingCommand } from "@t3tools/contracts/keybindings";
 import { languageSearchTerms } from "@t3tools/client-runtime/locales";
 import type { EnvironmentConnectionPhase } from "@t3tools/client-runtime/connection";
@@ -107,6 +109,8 @@ export interface SettingsSearchAvailability {
   readonly hasTextGeneratorsEnvironment?: boolean;
   readonly hasPrimaryEnvironment?: boolean;
   readonly hasSecretProvidersEnvironment?: boolean;
+  readonly showsDefaultHost?: boolean;
+  readonly showsBackgroundUpdate?: boolean;
 }
 
 export const SETTINGS_SECTION_LABELS: Readonly<Record<SettingsPath, string | Msg>> = {
@@ -2080,12 +2084,23 @@ export function useSearchableSetting() {
   };
 }
 
+export function showsDefaultHost(visibleCount: number, configuredId: EnvironmentId | null) {
+  return visibleCount >= 2 || configuredId !== null;
+}
+
+export function showsBackgroundUpdate(config: ServerConfig | null, desktop = isElectron) {
+  if (!config || managedUpdatesDenial(config.managedPolicy) !== undefined) return false;
+  return desktop || config.environment.capabilities.serverUpdateStaging === true;
+}
+
 export function filterAvailableSettingsSearchItems(
   availability: SettingsSearchAvailability,
 ): ReadonlyArray<SettingsSearchItem> {
   const items: ReadonlyArray<SettingsSearchItem> = SETTINGS_SEARCH_ITEMS;
   return items.filter(
     (item) =>
+      (item.id !== "default-host" || availability.showsDefaultHost === true) &&
+      (item.id !== "background-update-download" || availability.showsBackgroundUpdate === true) &&
       (!item.cloudOnly || availability.hasCloudPublicConfig) &&
       (!item.environmentOnly || availability.hasEnvironment) &&
       (!item.providerSettingsOnly || availability.hasProviderSettingsEnvironment) &&

@@ -68,28 +68,45 @@ function RoleDraftEditor({
   const m = useMessages();
   const roleOptions = data.options?.scope === scope.id ? data.options.roles[roleId] : undefined;
   const openCode = isOpenCodeRoutingRole(roleId);
-  const draftKey = onSave ? `${scope.id}:${roleId}` : `${scope.id}:${scope.hashPrefix}:${roleId}`;
+  const draftKey = `${scope.id}:${roleId}`;
+  const validationKey = onSave ? draftKey : `${scope.id}:${scope.hashPrefix}:${roleId}`;
   const [reason, setReason] = useState("");
   const [saveState, setSaveState] = useState<{
     readonly status: WriteStatus;
     readonly appliedFromRevision: number | null;
   }>({ status: "idle", appliedFromRevision: null });
   const saveStatus = saveState.status;
-  const initialDraft = initialRoleDraft(scope, roleId, roleOptions);
+  const fallback = roleOptions?.targets[0];
+  const fallbackEffort = openCode ? fallback?.offeredEfforts?.[0] : fallback?.defaultRange;
+  const fallbackSource = fallback && [fallback.provider, fallback.model, fallbackEffort];
+  const rule = scope.rules[roleId] ?? roleOptions?.strategies[0] ?? fallbackSource;
+  const sourceRule = JSON.stringify(rule);
+  const makeInitialDraft = () => ({
+    sourceRule,
+    draft: initialRoleDraft(scope, roleId, roleOptions),
+  });
+  const [initialDraft, setInitialDraft] = useState(makeInitialDraft);
   const [draftState, setDraftState] = useState<{
     readonly key: string;
     readonly draft: RoleDraftState;
   } | null>(null);
   const [validation, setValidation] = useState<DraftValidationEntry>({
-    key: draftKey,
+    key: validationKey,
     state: { status: "idle" },
     reviewOpen: false,
   });
 
-  const draft = draftState?.key === draftKey ? draftState.draft : initialDraft;
+  if (initialDraft.sourceRule !== sourceRule) {
+    setInitialDraft(makeInitialDraft());
+  }
+  if (validation.key !== validationKey || (!draftState && initialDraft.sourceRule !== sourceRule)) {
+    setValidation({ key: validationKey, state: { status: "idle" }, reviewOpen: false });
+  }
+
+  const draft = draftState?.key === draftKey ? draftState.draft : initialDraft.draft;
   const validationState: DraftValidationView =
-    validation.key === draftKey ? validation.state : { status: "idle" };
-  const reviewOpen = validation.key === draftKey && validation.reviewOpen;
+    validation.key === validationKey ? validation.state : { status: "idle" };
+  const reviewOpen = validation.key === validationKey && validation.reviewOpen;
 
   const optionsStatus = resolveOptionsStatus({
     options: data.options,
@@ -143,7 +160,7 @@ function RoleDraftEditor({
 
   const updateDraft = (next: RoleDraftState) => {
     setDraftState({ key: draftKey, draft: next });
-    setValidation({ key: draftKey, state: { status: "idle" }, reviewOpen: false });
+    setValidation({ key: validationKey, state: { status: "idle" }, reviewOpen: false });
     if (saveState.status === "saved") {
       setSaveState({ status: "idle", appliedFromRevision: null });
     }
@@ -152,7 +169,7 @@ function RoleDraftEditor({
   const runValidate = async () => {
     // A recheck from the review step stays there, whatever its result.
     const pending: DraftValidationEntry = {
-      key: draftKey,
+      key: validationKey,
       state: { status: "checking" },
       reviewOpen,
     };
@@ -184,7 +201,7 @@ function RoleDraftEditor({
     if (outcome === "saved") {
       setSaveState({ status: "saved", appliedFromRevision: expectRevision });
       setDraftState(null);
-      setValidation({ key: draftKey, state: { status: "idle" }, reviewOpen: false });
+      setValidation({ key: validationKey, state: { status: "idle" }, reviewOpen: false });
       setReason("");
     } else {
       setSaveState({ status: outcome, appliedFromRevision: null });
