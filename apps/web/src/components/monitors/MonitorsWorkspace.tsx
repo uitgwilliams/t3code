@@ -27,6 +27,7 @@ import { Button } from "../ui/button";
 import { Skeleton } from "../ui/skeleton";
 import { ToggleGroup, ToggleGroupItem } from "../ui/toggle-group";
 import { useMonitorUptime } from "./machineDetail.logic";
+import { MonitorAlertSettings } from "./MonitorAlertSettings";
 import {
   MonitorAlertsPopover,
   MonitorOverviewAlertBanner,
@@ -157,17 +158,23 @@ interface Props {
 }
 
 export function MonitorReadings({
+  environmentId,
   connected,
   tab,
   onTab,
   feed,
   alerts,
   onOpenAlerts,
+  settingsOpen = false,
+  onCloseSettings,
 }: Pick<Props, "tab" | "onTab"> & {
+  environmentId: EnvironmentId;
   connected: boolean;
   feed: AsyncResult.AsyncResult<MonitorsFeedState, unknown>;
   alerts: MonitorAlertsView;
   onOpenAlerts: () => void;
+  settingsOpen?: boolean;
+  onCloseSettings?: () => void;
 }) {
   const gt = useGT();
   const tabRefs = useRef(new Map<string, HTMLButtonElement>());
@@ -188,7 +195,7 @@ export function MonitorReadings({
     <>
       <nav aria-label={gt`Monitor views`} className="overflow-x-auto border-b px-3 py-2">
         <ToggleGroup
-          value={[selected]}
+          value={settingsOpen ? [] : [selected]}
           onValueChange={([next]) => {
             if (next) onTab(next);
           }}
@@ -208,7 +215,17 @@ export function MonitorReadings({
       </nav>
       <div className="@container min-h-0 flex-1 overflow-auto">
         <div className="p-3">
-          {selected === "ci" ? (
+          {settingsOpen ? (
+            <MonitorAlertSettings
+              environmentId={environmentId}
+              connected={connected}
+              autoFocusBack
+              onBack={() => {
+                tabRefs.current.get(selected)?.focus();
+                onCloseSettings?.();
+              }}
+            />
+          ) : selected === "ci" ? (
             <MonitorCiTab
               ci={snapshot?.ci ?? null}
               connected={connected}
@@ -279,6 +296,8 @@ export function MonitorsWorkspace({
   const gt = useGT();
   const alerts = useMonitorAlertsForEnvironment(environmentId, connected);
   const [alertsOpen, setAlertsOpen] = useState(false);
+  const [settingsEnvironmentId, setSettingsEnvironmentId] = useState<EnvironmentId | null>(null);
+  const settingsOpen = environmentId !== null && settingsEnvironmentId === environmentId;
   if (alertsOpen && !alerts.supported) setAlertsOpen(false);
   const feed = useAtomValue(
     environmentId === null
@@ -286,6 +305,10 @@ export function MonitorsWorkspace({
       : serverEnvironment.monitorsFeed({ environmentId, input: {} }),
   );
   const machines = AsyncResult.getOrElse(feed, () => null)?.machines ?? EMPTY_MACHINES;
+  const selectTab = (next: string) => {
+    setSettingsEnvironmentId(null);
+    onTab(next);
+  };
   const action = (label: string, icon: ReactNode, onClick: () => void) => (
     <Button variant="ghost" size="icon-sm" aria-label={label} title={label} onClick={onClick}>
       {icon}
@@ -315,7 +338,8 @@ export function MonitorsWorkspace({
             machines={machines}
             open={alertsOpen}
             onOpenChange={setAlertsOpen}
-            onViewTab={onTab}
+            onViewTab={selectTab}
+            onOpenSettings={() => setSettingsEnvironmentId(environmentId)}
           />
         ) : null}
         {onPopOut && action(gt`Pop out Monitors`, <PictureInPicture2Icon />, onPopOut)}
@@ -330,12 +354,15 @@ export function MonitorsWorkspace({
       </header>
       {environmentId ? (
         <MonitorReadings
+          environmentId={environmentId}
           connected={connected}
           tab={tab}
-          onTab={onTab}
+          onTab={selectTab}
           feed={feed}
           alerts={alerts}
           onOpenAlerts={() => setAlertsOpen(true)}
+          settingsOpen={settingsOpen}
+          onCloseSettings={() => setSettingsEnvironmentId(null)}
         />
       ) : (
         <p className="p-4 text-sm text-muted-foreground">

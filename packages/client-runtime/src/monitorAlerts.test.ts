@@ -1,7 +1,12 @@
 import type { MonitorAlertsState } from "@t3tools/contracts/monitors";
+import { DEFAULT_SERVER_SETTINGS, type MonitorAlertSettings } from "@t3tools/contracts/settings";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  MONITOR_ALERT_RULE_SPECS,
   isMonitorAlertSnoozed,
+  isValidMonitorAlertLimit,
+  monitorAlertManagedPath,
+  monitorAlertSettingsDifferFromDefault,
   monitorAlertTargetTab,
   monitorAlertTone,
   partitionMonitorAlerts,
@@ -387,5 +392,48 @@ describe("tab routing and tone", () => {
     expect(monitorAlertTone("machineUnreachable")).toBe("off");
     expect(monitorAlertTone("controllerFailure")).toBe("error");
     expect(monitorAlertTone("temperature")).toBe("warn");
+    expect(monitorAlertManagedPath("diskSpace")).toBe("monitorAlerts.diskSpace");
+  });
+
+  it("enforces server validation bounds for every rule", () => {
+    const byRule = new Map(MONITOR_ALERT_RULE_SPECS.map((spec) => [spec.rule, spec]));
+    expect(isValidMonitorAlertLimit(1, byRule.get("jobWaiting")!.limits[0]!)).toBe(true);
+    expect(isValidMonitorAlertLimit(0, byRule.get("jobWaiting")!.limits[0]!)).toBe(false);
+    expect(isValidMonitorAlertLimit(1.5, byRule.get("jobWaiting")!.limits[0]!)).toBe(false);
+    expect(isValidMonitorAlertLimit(1, byRule.get("machineUnreachable")!.limits[0]!)).toBe(false);
+    expect(isValidMonitorAlertLimit(2, byRule.get("machineUnreachable")!.limits[0]!)).toBe(true);
+    expect(isValidMonitorAlertLimit(0, byRule.get("controllerFailure")!.limits[0]!)).toBe(true);
+    expect(isValidMonitorAlertLimit(1440, byRule.get("controllerFailure")!.limits[0]!)).toBe(true);
+    expect(isValidMonitorAlertLimit(-1, byRule.get("controllerFailure")!.limits[0]!)).toBe(false);
+    expect(isValidMonitorAlertLimit(1441, byRule.get("controllerFailure")!.limits[0]!)).toBe(false);
+    expect(isValidMonitorAlertLimit(1.5, byRule.get("controllerFailure")!.limits[0]!)).toBe(false);
+    expect(isValidMonitorAlertLimit(0, byRule.get("temperature")!.limits[1]!)).toBe(true);
+    expect(isValidMonitorAlertLimit(11, byRule.get("temperature")!.limits[1]!)).toBe(false);
+    expect(isValidMonitorAlertLimit(29, byRule.get("temperature")!.limits[0]!)).toBe(false);
+    expect(isValidMonitorAlertLimit(120, byRule.get("temperature")!.limits[0]!)).toBe(true);
+    expect(isValidMonitorAlertLimit(99, byRule.get("diskSpace")!.limits[0]!)).toBe(true);
+    expect(isValidMonitorAlertLimit(100, byRule.get("diskSpace")!.limits[0]!)).toBe(false);
+    expect(isValidMonitorAlertLimit(null, byRule.get("diskSpace")!.limits[0]!)).toBe(false);
+  });
+
+  it("detects when alert settings differ from defaults", () => {
+    const defaults = DEFAULT_SERVER_SETTINGS.monitorAlerts;
+    expect(monitorAlertSettingsDifferFromDefault(defaults, defaults)).toBe(false);
+    const modified: MonitorAlertSettings = {
+      ...defaults,
+      cpuPressure: { ...defaults.cpuPressure, enabled: true },
+    };
+    expect(monitorAlertSettingsDifferFromDefault(modified, defaults)).toBe(true);
+    const controllerModified: MonitorAlertSettings = {
+      ...defaults,
+      controllerFailure: { ...defaults.controllerFailure, minutes: 5 },
+    };
+    expect(monitorAlertSettingsDifferFromDefault(controllerModified, defaults)).toBe(true);
+    const withoutController = MONITOR_ALERT_RULE_SPECS.filter(
+      (spec) => spec.rule !== "controllerFailure",
+    );
+    expect(
+      monitorAlertSettingsDifferFromDefault(controllerModified, defaults, withoutController),
+    ).toBe(false);
   });
 });

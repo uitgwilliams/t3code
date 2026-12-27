@@ -1,4 +1,5 @@
 import type { MonitorAlertRule, MonitorAlertsState } from "@t3tools/contracts/monitors";
+import type { MonitorAlertSettings } from "@t3tools/contracts/settings";
 
 export type MonitorAlertItem = MonitorAlertsState["active"][number];
 export type MonitorAlertCantTellItem = MonitorAlertsState["cantTell"][number] & {
@@ -8,16 +9,45 @@ export type MonitorAlertCantTellItem = MonitorAlertsState["cantTell"][number] & 
 export type MonitorAlertTone = "error" | "warn" | "off";
 const TONE_RANK: Readonly<Record<MonitorAlertTone, number>> = { error: 0, warn: 1, off: 2 };
 
-const RULE_ORDER = [
-  "jobWaiting",
-  "machineUnreachable",
-  "controllerFailure",
-  "diskSpace",
-  "temperature",
-  "memoryPressure",
-  "cpuPressure",
-] as const satisfies ReadonlyArray<MonitorAlertRule>;
-const ruleOrder = (rule: (typeof RULE_ORDER)[number]) => RULE_ORDER.indexOf(rule);
+export interface MonitorAlertNumericLimit<Field extends string = string> {
+  readonly field: Field;
+  readonly min: number;
+  readonly max: number;
+  readonly integer: boolean;
+  readonly defaultValue: number;
+}
+export interface MonitorAlertRuleSpec {
+  readonly rule: MonitorAlertRule;
+  readonly limits: ReadonlyArray<MonitorAlertNumericLimit>;
+}
+
+const num = <const Field extends string>(
+  field: Field,
+  min: number,
+  max: number,
+  integer: boolean,
+  defaultValue: number,
+): MonitorAlertNumericLimit<Field> => ({ field, min, max, integer, defaultValue });
+
+const RULE_LIMITS = {
+  jobWaiting: [num("minutes", 1, 1440, true, 15)],
+  machineUnreachable: [num("minutes", 2, 1440, true, 5)],
+  controllerFailure: [num("minutes", 0, 1440, true, 0)],
+  diskSpace: [num("freePercent", 1, 99, false, 10)],
+  temperature: [num("celsius", 30, 120, false, 90), num("minutes", 0, 10, true, 2)],
+  memoryPressure: [num("percent", 1, 99, false, 20)],
+  cpuPressure: [num("percent", 1, 99, false, 40)],
+} as const satisfies {
+  readonly [R in MonitorAlertRule | keyof MonitorAlertSettings]: ReadonlyArray<
+    MonitorAlertNumericLimit<Exclude<keyof MonitorAlertSettings[R], "enabled"> & string>
+  >;
+};
+const RULE_ORDER = Object.keys(RULE_LIMITS) as ReadonlyArray<MonitorAlertRule>;
+const ruleOrder = (rule: MonitorAlertRule) => RULE_ORDER.indexOf(rule);
+
+export const MONITOR_ALERT_RULE_SPECS: ReadonlyArray<MonitorAlertRuleSpec> = RULE_ORDER.map(
+  (rule) => ({ rule, limits: RULE_LIMITS[rule] }),
+);
 
 export const monitorAlertTone = (rule: MonitorAlertRule): MonitorAlertTone =>
   rule === "controllerFailure" ? "error" : rule === "machineUnreachable" ? "off" : "warn";
@@ -77,3 +107,29 @@ export const monitorAlertTargetTab = (
     : alert.machineId !== null && machineIds.has(alert.machineId)
       ? `host:${alert.machineId}`
       : "overview";
+
+export const monitorAlertManagedPath = (rule: MonitorAlertRule) => `monitorAlerts.${rule}`;
+
+export const isValidMonitorAlertLimit = (
+  value: number | null,
+  limit: Pick<MonitorAlertNumericLimit, "min" | "max" | "integer">,
+): value is number =>
+  value !== null &&
+  Number.isFinite(value) &&
+  (!limit.integer || Number.isInteger(value)) &&
+  value >= limit.min &&
+  value <= limit.max;
+
+export const monitorAlertSettingsDifferFromDefault = (
+  current: MonitorAlertSettings,
+  defaults: MonitorAlertSettings,
+  specs: ReadonlyArray<MonitorAlertRuleSpec> = MONITOR_ALERT_RULE_SPECS,
+): boolean =>
+  specs.some((spec) => {
+    const actual = current[spec.rule] as Record<string, unknown>;
+    const expected = defaults[spec.rule] as Record<string, unknown>;
+    return (
+      actual.enabled !== expected.enabled ||
+      spec.limits.some((limit) => actual[limit.field] !== expected[limit.field])
+    );
+  });
