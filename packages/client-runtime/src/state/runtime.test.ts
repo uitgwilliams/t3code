@@ -53,9 +53,14 @@ import {
   squashAtomCommandFailure,
   type QueryAnswerHandler,
 } from "./runtime.ts";
-import type { MonitorMachine, MonitorsFeedEvent } from "@t3tools/contracts/monitors";
+import { AuthDiagnosticsReadScope, EnvironmentAuthorizationError } from "@t3tools/contracts/auth";
+import type {
+  MonitorAlertsState,
+  MonitorMachine,
+  MonitorsFeedEvent,
+} from "@t3tools/contracts/monitors";
 import type { MonitorsCiState } from "@t3tools/contracts/monitorsCi";
-import { createMonitorsFeedAtomFamily } from "./server.ts";
+import { createMonitorAlertsAtomFamily, createMonitorsFeedAtomFamily } from "./server.ts";
 
 const QUERY_ENVIRONMENT = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("query-environment"),
@@ -2065,6 +2070,298 @@ it.effect(
       });
       yield* Queue.offer(events, { type: "ci", ci: ciOk });
       expect(yield* Queue.take(states)).toEqual({ label: "Host B", historyLen: 0, ciState: "ok" });
+    }),
+);
+
+it.effect(
+  "monitorAlerts does not start the 2-second feed and stays quiet on older or unauthorized servers",
+  () =>
+    Effect.gen(function* () {
+      const harness = yield* makeEnvironmentQueryHarness(Effect.void);
+      const feedStarts = yield* Queue.unbounded<void>();
+      const alertEvents = yield* Queue.unbounded<MonitorAlertsState>();
+      const observed = yield* Queue.unbounded<MonitorAlertsState | null>();
+      let failed = false;
+
+      const makeSession = (
+        alertsStream: () => Stream.Stream<MonitorAlertsState, EnvironmentAuthorizationError>,
+      ): RpcSession.RpcSession => ({
+        ...QUERY_RPC_SESSION,
+        client: {
+          [WS_METHODS.subscribeMonitors]: () =>
+            Stream.fromEffect(Queue.offer(feedStarts, undefined)).pipe(Stream.drain),
+          [WS_METHODS.subscribeMonitorAlerts]: alertsStream,
+        } as unknown as RpcSession.RpcSession["client"],
+      });
+
+      // Older server: rejects with Unknown request tag defect.
+      yield* SubscriptionRef.set(
+        harness.supervisorSession,
+        Option.some(
+          makeSession(() => Stream.die(new Error("Unknown request tag: monitors.subscribeAlerts"))),
+        ),
+      );
+      const monitorAlerts = createMonitorAlertsAtomFamily(harness.runtime);
+      const atom = monitorAlerts({ environmentId: QUERY_ENVIRONMENT.environmentId, input: {} });
+      const registry = AtomRegistry.make();
+      const unsubscribe = registry.subscribe(atom, (result) => {
+        if (AsyncResult.isFailure(result)) failed = true;
+        if (AsyncResult.isSuccess(result)) Queue.offerUnsafe(observed, result.value);
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          unsubscribe();
+          registry.dispose();
+        }),
+      );
+
+      expect(yield* Queue.take(observed)).toBeNull();
+      expect(failed).toBe(false);
+      expect(yield* Queue.size(feedStarts)).toBe(0);
+
+      // Reconnect to a newer server: receives alerts without starting monitors.subscribe.
+      yield* SubscriptionRef.set(
+        harness.supervisorSession,
+        Option.some(makeSession(() => Stream.fromQueue(alertEvents))),
+      );
+      const sampleState: MonitorAlertsState = {
+        active: [
+          {
+            id: "temperature:local:",
+            rule: "temperature",
+            machineId: "local",
+            target: null,
+            value: 93,
+            announcedAtMs: 1000,
+            cantTell: false,
+            snoozedUntilMs: null,
+          },
+        ],
+        cantTell: [],
+      };
+      yield* Queue.offer(alertEvents, sampleState);
+      expect(yield* Queue.take(observed)).toEqual(sampleState);
+      expect(yield* Queue.size(feedStarts)).toBe(0);
+
+      // Session without diagnostics permission: clears stale alerts quietly without failing.
+      yield* SubscriptionRef.set(
+        harness.supervisorSession,
+        Option.some(
+          makeSession(() =>
+            Stream.fail(
+              new EnvironmentAuthorizationError({
+                requiredScope: AuthDiagnosticsReadScope,
+                message: "Forbidden",
+              }),
+            ),
+          ),
+        ),
+      );
+      expect(yield* Queue.take(observed)).toBeNull();
+      expect(failed).toBe(false);
+    }),
+);
+
+it.effect(
+  "monitorAlerts resets to null across session loss, reconnect with a withheld snapshot, and environment switches",
+  () =>
+    Effect.gen(function* () {
+      const envA = EnvironmentId.make("env-a");
+      const envB = EnvironmentId.make("env-b");
+      const makeSupervisor = (environmentId: EnvironmentId) =>
+        Effect.gen(function* () {
+          const state = yield* SubscriptionRef.make(queryConnectionState());
+          const session = yield* SubscriptionRef.make<Option.Option<RpcSession.RpcSession>>(
+            Option.none(),
+          );
+          const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
+            target: new PrimaryConnectionTarget({
+              environmentId,
+              label: environmentId,
+              httpBaseUrl: `https://${environmentId}.example.test`,
+              wsBaseUrl: `wss://${environmentId}.example.test`,
+            }),
+            state,
+            session,
+            prepared: yield* SubscriptionRef.make<Option.Option<PreparedConnection>>(Option.none()),
+            connect: Effect.void,
+            disconnect: Effect.void,
+            retryNow: Effect.void,
+          } satisfies EnvironmentSupervisor.EnvironmentSupervisor["Service"]);
+          return { supervisor, session, state };
+        });
+
+      const supA = yield* makeSupervisor(envA);
+      const supB = yield* makeSupervisor(envB);
+      const byEnv = new Map([
+        [envA, supA],
+        [envB, supB],
+      ]);
+      const run: EnvironmentRegistry.EnvironmentRegistry["Service"]["run"] = (
+        environmentId,
+        effect,
+      ) =>
+        Effect.provideService(
+          effect,
+          EnvironmentSupervisor.EnvironmentSupervisor,
+          byEnv.get(environmentId)!.supervisor,
+        );
+      const followStream: EnvironmentRegistry.EnvironmentRegistry["Service"]["followStream"] = (
+        environmentId,
+        stream,
+      ) =>
+        Stream.provideService(
+          stream,
+          EnvironmentSupervisor.EnvironmentSupervisor,
+          byEnv.get(environmentId)!.supervisor,
+        );
+      const stateChanges: EnvironmentRegistry.EnvironmentRegistry["Service"]["stateChanges"] = (
+        environmentId,
+      ) => SubscriptionRef.changes(byEnv.get(environmentId)!.state);
+      const environmentRegistry = EnvironmentRegistry.EnvironmentRegistry.of({
+        run,
+        followStream,
+        stateChanges,
+      } as unknown as EnvironmentRegistry.EnvironmentRegistry["Service"]);
+
+      const runtime = Atom.runtime(
+        Layer.succeed(EnvironmentRegistry.EnvironmentRegistry, environmentRegistry),
+      );
+      const monitorAlerts = createMonitorAlertsAtomFamily(runtime);
+      const atomA = monitorAlerts({ environmentId: envA, input: {} });
+      const atomB = monitorAlerts({ environmentId: envB, input: {} });
+
+      const makeSession = (
+        alertsStream: () => Stream.Stream<MonitorAlertsState, EnvironmentAuthorizationError>,
+      ): RpcSession.RpcSession => ({
+        ...QUERY_RPC_SESSION,
+        client: {
+          [WS_METHODS.subscribeMonitorAlerts]: alertsStream,
+        } as unknown as RpcSession.RpcSession["client"],
+      });
+      const makeAlertState = (id: string): MonitorAlertsState => ({
+        active: [
+          {
+            id,
+            rule: "temperature",
+            machineId: "local",
+            target: null,
+            value: 93,
+            announcedAtMs: 1_000,
+            cantTell: false,
+            snoozedUntilMs: null,
+          },
+        ],
+        cantTell: [],
+      });
+
+      const observedA = yield* Queue.unbounded<MonitorAlertsState | null>();
+      const registry = AtomRegistry.make();
+      const unsubA = registry.subscribe(atomA, (result) => {
+        if (AsyncResult.isSuccess(result)) Queue.offerUnsafe(observedA, result.value);
+      });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          unsubA();
+          registry.dispose();
+        }),
+      );
+
+      // Session 1 delivers an alert.
+      const s1Events = yield* Queue.unbounded<MonitorAlertsState>();
+      const snap1 = makeAlertState("temperature:local:1");
+      yield* SubscriptionRef.set(
+        supA.session,
+        Option.some(makeSession(() => Stream.fromQueue(s1Events))),
+      );
+      yield* Queue.offer(s1Events, snap1);
+      let latest = yield* Queue.take(observedA);
+      if (latest === null) latest = yield* Queue.take(observedA);
+      expect(latest).toEqual(snap1);
+
+      // Session drops: value clears to null immediately.
+      yield* SubscriptionRef.set(supA.session, Option.none());
+      yield* Effect.yieldNow;
+      yield* Effect.yieldNow;
+      expect(AsyncResult.getOrElse(registry.get(atomA), () => null)).toBeNull();
+
+      // Reconnect to session 2 whose first snapshot is withheld: stays null until it arrives.
+      const s2Subscribed = yield* Deferred.make<void>();
+      const s2Events = yield* Queue.unbounded<MonitorAlertsState>();
+      yield* SubscriptionRef.set(
+        supA.session,
+        Option.some(
+          makeSession(() =>
+            Stream.fromEffect(Deferred.succeed(s2Subscribed, undefined)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.fromQueue(s2Events)),
+            ),
+          ),
+        ),
+      );
+      yield* Deferred.await(s2Subscribed);
+      yield* Effect.yieldNow;
+      expect(AsyncResult.getOrElse(registry.get(atomA), () => null)).toBeNull();
+      expect(yield* Queue.take(observedA)).toBeNull();
+
+      const snap2 = makeAlertState("temperature:local:2");
+      yield* Queue.offer(s2Events, snap2);
+      expect(yield* Queue.take(observedA)).toEqual(snap2);
+
+      // Direct session switch without Option.none() clears to null while session 3 withholds snapshot.
+      const s3Subscribed = yield* Deferred.make<void>();
+      const s3Events = yield* Queue.unbounded<MonitorAlertsState>();
+      yield* SubscriptionRef.set(
+        supA.session,
+        Option.some(
+          makeSession(() =>
+            Stream.fromEffect(Deferred.succeed(s3Subscribed, undefined)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.fromQueue(s3Events)),
+            ),
+          ),
+        ),
+      );
+      yield* Deferred.await(s3Subscribed);
+      yield* Effect.yieldNow;
+      expect(AsyncResult.getOrElse(registry.get(atomA), () => null)).toBeNull();
+      expect(yield* Queue.take(observedA)).toBeNull();
+
+      // New session emitting immediately must never be wiped by a late null.
+      const snap4 = makeAlertState("temperature:local:4");
+      yield* SubscriptionRef.set(supA.session, Option.some(makeSession(() => Stream.make(snap4))));
+      expect(yield* Queue.take(observedA)).toEqual(snap4);
+      yield* Effect.yieldNow;
+      expect(AsyncResult.getOrElse(registry.get(atomA), () => null)).toEqual(snap4);
+
+      // Environment switch: envB with a withheld snapshot reads null, never envA's alert.
+      const bSubscribed = yield* Deferred.make<void>();
+      const bEvents = yield* Queue.unbounded<MonitorAlertsState>();
+      yield* SubscriptionRef.set(
+        supB.session,
+        Option.some(
+          makeSession(() =>
+            Stream.fromEffect(Deferred.succeed(bSubscribed, undefined)).pipe(
+              Stream.drain,
+              Stream.concat(Stream.fromQueue(bEvents)),
+            ),
+          ),
+        ),
+      );
+      const observedB = yield* Queue.unbounded<MonitorAlertsState | null>();
+      const unsubB = registry.subscribe(atomB, (result) => {
+        if (AsyncResult.isSuccess(result)) Queue.offerUnsafe(observedB, result.value);
+      });
+      yield* Effect.addFinalizer(() => Effect.sync(() => unsubB()));
+      yield* Deferred.await(bSubscribed);
+      yield* Effect.yieldNow;
+      expect(AsyncResult.getOrElse(registry.get(atomB), () => null)).toBeNull();
+
+      const snapB = makeAlertState("temperature:remote:b");
+      yield* Queue.offer(bEvents, snapB);
+      let latestB = yield* Queue.take(observedB);
+      if (latestB === null) latestB = yield* Queue.take(observedB);
+      expect(latestB).toEqual(snapB);
     }),
 );
 

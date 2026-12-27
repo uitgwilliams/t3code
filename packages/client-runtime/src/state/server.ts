@@ -87,6 +87,7 @@ import {
   runStreamInSession,
   subscribe,
   subscribeDynamicWithSession,
+  subscribeNullable,
   type EnvironmentRpcInput,
 } from "../rpc/client.ts";
 import type { RpcSession } from "../rpc/session.ts";
@@ -114,6 +115,7 @@ export {
   type ServerConfigSubscriptionOptions,
 } from "./environmentServers.ts";
 export * as EnvironmentServers from "./environmentServers.ts";
+export * from "../monitorAlerts.ts";
 
 function mapLifecycleResult<A, E>(
   result: AsyncResult.AsyncResult<EnvironmentServerLifecycleState, E>,
@@ -1186,6 +1188,23 @@ export async function writeAgentMcpServerOff<A>(
   }
 }
 
+export function createMonitorAlertsAtomFamily<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
+) {
+  const ignore = () => Effect.void;
+  return createEnvironmentSubscriptionAtomFamily(runtime, {
+    label: "environment-data:server:monitor-alerts",
+    idleTtlMs: 0,
+    subscribe: () =>
+      // Clears to null on session loss/switch, older servers, and unauthorized sessions.
+      subscribeNullable(
+        WS_METHODS.subscribeMonitorAlerts,
+        {},
+        { onExpectedFailure: ignore, onDefect: ignore },
+      ).pipe(Stream.changesWith((prev, next) => prev === null && next === null)),
+  });
+}
+
 export function createMonitorsFeedAtomFamily<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
 ) {
@@ -2125,6 +2144,7 @@ export function createServerEnvironmentAtoms<R, E>(
       }),
     }),
     monitorsFeed: createMonitorsFeedAtomFamily(runtime),
+    monitorAlerts: createMonitorAlertsAtomFamily(runtime),
     /** A finished year, so a saved answer is never read again. */
     wrappedHistory: createEnvironmentRpcQueryAtomFamily(runtime, {
       label: "environment-data:server:wrapped-history",
