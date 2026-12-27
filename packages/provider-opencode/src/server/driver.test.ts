@@ -1115,7 +1115,8 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
     () =>
       Effect.gen(function* () {
         const requested: string[] = [];
-        let change: "initial" | "failed" | "empty" | "updated" = "initial";
+        let change: "initial" | "failed" | "empty" | "updated" | "without-go" = "initial";
+        const otherModel = openCode2Model("opencode", "test-model", "Test Model");
         const replay = replayOpenCodeServer(OPENCODE_2_RESPONSES, "secret", requested);
         const server = HttpClient.make((request) => {
           const { hostname, pathname } = new URL(request.url);
@@ -1137,17 +1138,20 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
                   data:
                     catalog === "empty"
                       ? []
-                      : [
-                          {
-                            ...model,
-                            variants: [
-                              { id: catalog === "updated" ? "high" : "low", settings: {} },
-                            ],
-                          },
-                          ...(catalog === "updated"
-                            ? [openCode2Model("opencode-go", "new-model", "New Model")]
-                            : []),
-                        ],
+                      : catalog === "without-go"
+                        ? [otherModel]
+                        : [
+                            {
+                              ...model,
+                              variants: [
+                                { id: catalog === "updated" ? "high" : "low", settings: {} },
+                              ],
+                            },
+                            ...(catalog === "updated"
+                              ? [openCode2Model("opencode-go", "new-model", "New Model")]
+                              : []),
+                            ...(go ? [otherModel] : []),
+                          ],
                 }),
               ),
             );
@@ -1260,7 +1264,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         );
         assert.deepStrictEqual(
           updated.models.map((model) => model.slug),
-          ["opencode-go/new-model", "opencode-go/test-model"],
+          ["opencode-go/new-model", "opencode-go/test-model", "opencode/test-model"],
         );
         const variants = (provider: ServerProvider) =>
           provider.models
@@ -1296,6 +1300,37 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         assert.strictEqual(
           requested.filter((path) => path === "/api/experimental/usage/limits").length,
           usageReadsAfterRefreshes + 1,
+        );
+
+        change = "without-go";
+        const modelsBeforeRemoval = requested.filter((path) => path === "/api/model").length;
+        yield* TestClock.adjust("20 minutes");
+        yield* TestClock.adjust("250 millis");
+        assert.strictEqual(
+          requested.filter((path) => path === "/api/model").length,
+          modelsBeforeRemoval + 2,
+        );
+        const withoutGo = yield* go.snapshot.getSnapshot;
+        assert.deepStrictEqual(
+          withoutGo.models.map((model) => model.slug),
+          ["opencode/test-model"],
+        );
+
+        change = "updated";
+        yield* TestClock.adjust("19 minutes");
+        assert.strictEqual(
+          requested.filter((path) => path === "/api/model").length,
+          modelsBeforeRemoval + 2,
+        );
+        yield* TestClock.adjust("1 minute");
+        yield* TestClock.adjust("250 millis");
+        assert.deepStrictEqual(
+          (yield* go.snapshot.getSnapshot).models.map((model) => model.slug),
+          updated.models.map((model) => model.slug),
+        );
+        assert.strictEqual(
+          requested.filter((path) => path === "/api/model").length,
+          modelsBeforeRemoval + 4,
         );
         assert.strictEqual(
           requested.filter((path) => path.includes("session") || path.includes("prompt")).length,
@@ -2137,7 +2172,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
   );
 
   it.effect(
-    "keeps the prior Go usage reading and checkedAt across 403, 500, 429, and network outages, ages checkedAt while failing, and recovers automatically",
+    "keeps the prior Go usage reading and checkedAt across 403, 503, 429, and network outages, ages checkedAt while failing, and recovers automatically",
     () =>
       Effect.gen(function* () {
         let response:
@@ -2166,7 +2201,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           readonly failedCycles: number;
         }> = [
           { failure: { status: 403, percent: 0 }, recoveredPercent: 18, failedCycles: 1 },
-          { failure: { status: 500, percent: 0 }, recoveredPercent: 27, failedCycles: 1 },
+          { failure: { status: 503, percent: 0 }, recoveredPercent: 27, failedCycles: 1 },
           { failure: { status: 429, percent: 0 }, recoveredPercent: 34, failedCycles: 1 },
           {
             failure: { networkError: "connect ECONNRESET https://opencode.ai/zen/go/v1/usage" },
@@ -2220,12 +2255,7 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
           lastGood = recovered;
         }
 
-        // Without any prior good reading, a startup outage surfaces probeFailed (never healthy) and recovers automatically.
-        let startupResponse:
-          | { readonly status: number; readonly percent: number }
-          | { readonly networkError: string } = {
-          networkError: "connect ETIMEDOUT https://opencode.ai/zen/go/v1/usage",
-        };
+        let startupResponse = { status: 503, percent: 0 };
         const startupOutage = yield* makeHeadlessGoUsageFixture({
           instanceName: "opencode-headless-startup-outage",
           onGoUsageRequest: () => Effect.sync(() => startupResponse),
@@ -2241,6 +2271,29 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
         assert.strictEqual(recoveredInitial.usageLimits?.unavailable, undefined);
         assert.strictEqual(recoveredInitial.usageLimits?.windows[0]?.usedPercent, 12);
       }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("settles a headless startup 503 followed by 403 as unsupported and stops reads", () =>
+    Effect.gen(function* () {
+      let status = 503;
+      const { instance, counts } = yield* makeHeadlessGoUsageFixture({
+        onGoUsageRequest: () => Effect.sync(() => ({ status })),
+      });
+      yield* TestClock.adjust("5 seconds");
+      assert.strictEqual(
+        (yield* instance.snapshot.getSnapshot).usageLimits?.unavailable?.reason,
+        "probeFailed",
+      );
+      status = 403;
+      yield* TestClock.adjust("10 minutes");
+      assert.strictEqual(
+        (yield* instance.snapshot.getSnapshot).usageLimits?.unavailable?.reason,
+        "unsupported",
+      );
+      assert.strictEqual(counts.goUsageReads, 2);
+      yield* TestClock.adjust("30 minutes");
+      assert.strictEqual(counts.goUsageReads, 2);
+    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
   it.effect(
