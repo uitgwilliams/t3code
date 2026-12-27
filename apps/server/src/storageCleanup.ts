@@ -591,8 +591,7 @@ const make = Effect.gen(function* () {
     ...DEFAULT_SWEEP_LIMITS,
     ...(yield* SweepLimits),
   };
-  const orphanSizes = new Map<string, number | null>();
-  const timedOutOrphans = new Set<string>();
+  const orphanSizes = new Map<string, number | null | "retry">();
 
   const isWindows = platform === "win32";
   // Node's callback realpath lstats every ancestor on each call; on Linux the native one does
@@ -1151,44 +1150,49 @@ const make = Effect.gen(function* () {
       for (const folder of yield* directories(scratchRoot, null)) yield* report(folder, true);
 
     // Discovery runs git probes, so the measurement budget starts after it.
-    const measurementDeadline = (yield* Clock.currentTimeMillis) + 30_000;
-    // Give the first new folder a full walk so every sweep can make progress.
+    const measurementWindowMs = 30_000;
+    const measurementDeadline = (yield* Clock.currentTimeMillis) + measurementWindowMs;
+    // Give the first walk a full window so every sweep can make progress.
     let firstMeasurement = true;
     const measure = (target: string) => measureWorktree(target, false, undefined, fs);
-    const refresh = trigger === "manual" ? [...orphanSizes] : [];
-    const unmeasured = [
-      ...[...reported].filter(([key]) => !orphanSizes.has(key) && !timedOutOrphans.has(key)),
-      ...[...timedOutOrphans].flatMap((key) => {
+    const queue: Array<readonly [string, string, number | "retry" | undefined]> = [
+      ...[...reported]
+        .filter(([key]) => !orphanSizes.has(key))
+        .map(([key, orphan]) => [key, orphan.path, undefined] as const),
+      ...[...orphanSizes].flatMap(([key, previous]) => {
         const orphan = reported.get(key);
-        return orphan === undefined || orphanSizes.has(key) ? [] : [[key, orphan] as const];
+        if (orphan === undefined || previous === null) return [];
+        if (previous !== "retry" && trigger !== "manual") return [];
+        return [[key, orphan.path, previous] as const];
       }),
     ];
-    for (const [key, { path }] of unmeasured) {
+    for (const [key, orphanPath, previous] of queue) {
       const remaining = measurementDeadline - (yield* Clock.currentTimeMillis);
       if (!firstMeasurement && remaining <= 0) break;
       if ((yield* budget.checkTimeAndMemory()) !== null) break;
-      const measured = yield* measure(path).pipe(
-        Effect.timeoutOption(firstMeasurement ? "30 seconds" : remaining),
-      );
+      const timeoutMs = firstMeasurement ? measurementWindowMs : remaining;
+      const fullWindow = timeoutMs >= measurementWindowMs;
+      const measured = yield* measure(orphanPath).pipe(Effect.timeoutOption(timeoutMs));
       firstMeasurement = false;
       if (!(yield* canRead)) break;
-      timedOutOrphans.delete(key);
-      if (Option.isSome(measured)) orphanSizes.set(key, measured.value.bytes);
-      else timedOutOrphans.add(key);
-    }
-    for (const [key, bytes] of refresh) {
-      const orphan = reported.get(key);
-      if (orphan === undefined || bytes === null) continue;
-      const remaining = measurementDeadline - (yield* Clock.currentTimeMillis);
-      if (remaining <= 0) break;
-      if ((yield* budget.checkTimeAndMemory()) !== null) break;
-      const measured = yield* measure(orphan.path).pipe(Effect.timeoutOption(remaining));
-      if (!(yield* canRead)) break;
-      // A slow or failed refresh moves to the end too, so it cannot starve the next orphan.
-      orphanSizes.delete(key);
-      orphanSizes.set(key, Option.getOrUndefined(measured)?.bytes ?? bytes);
+      if (Option.isSome(measured)) {
+        orphanSizes.delete(key);
+        orphanSizes.set(
+          key,
+          measured.value.reason === null
+            ? measured.value.bytes
+            : typeof previous === "number"
+              ? previous
+              : null,
+        );
+      } else if (fullWindow) {
+        // Only a full-window timeout rotates to the back; a partial timeout keeps its next full turn.
+        orphanSizes.delete(key);
+        orphanSizes.set(key, typeof previous === "number" ? previous : "retry");
+      }
     }
     for (const [key, orphan] of reported) {
+      const cached = orphanSizes.get(key);
       entries.push({
         ...orphan,
         kind: "worktree",
@@ -1196,13 +1200,12 @@ const make = Effect.gen(function* () {
         projectPath: null,
         threadId: null,
         threadTitle: null,
-        bytes: orphanSizes.get(key) ?? null,
+        bytes: typeof cached === "number" ? cached : null,
         files: null,
       });
     }
     if (!stopped()) {
       for (const key of orphanSizes.keys()) if (!reported.has(key)) orphanSizes.delete(key);
-      for (const key of timedOutOrphans) if (!reported.has(key)) timedOutOrphans.delete(key);
     }
   });
 
@@ -2776,7 +2779,7 @@ const make = Effect.gen(function* () {
     const projectsById = new Map(snapshot.projects.map((entry) => [entry.id, entry]));
     // Failures are cached too, so one broken repository costs one fetch per sweep.
     const refreshedDefaultRefs = new Map<string, Map<string, Exit.Exit<void, GitCommandError>>>();
-    const defaultBranches = new Map<string, string | null>();
+    const defaultBranches = new Map<string, Exit.Exit<string | null, GitCommandError>>();
     // Pre-lease screening caches project realPaths per sweep; under-lease checks always resolve afresh.
     const projectRealPaths = new Map<string, string>();
     const resolveDefaultBranch = Effect.fnUntraced(function* (
@@ -2784,28 +2787,26 @@ const make = Effect.gen(function* () {
       remote: string,
     ) {
       const defaultBranchKey = `${repositoryCwd}\0${remote}`;
-      let branch = defaultBranches.get(defaultBranchKey);
-      if (branch !== undefined) return branch;
-      branch = yield* git.resolveDefaultBranchName(repositoryCwd, remote);
-      // Without a local HEAD ref, only the remote can identify its default;
-      // a conventional name may be a feature branch.
-      if (branch === null) {
-        branch = yield* git
-          .execute({
-            operation: "StorageCleanup.resolveDefaultBranch",
-            cwd: repositoryCwd,
-            args: ["ls-remote", "--symref", "--", remote, "HEAD"],
-            timeoutMs: 20_000,
-          })
-          .pipe(
-            Effect.map(
-              (result) => /^ref: refs\/heads\/(.+)\tHEAD\r?$/m.exec(result.stdout)?.[1] ?? null,
-            ),
-            Effect.orElseSucceed(() => null),
-          );
+      let resolved = defaultBranches.get(defaultBranchKey);
+      if (resolved === undefined) {
+        resolved = yield* Effect.exit(
+          Effect.gen(function* () {
+            const branch = yield* git.resolveDefaultBranchName(repositoryCwd, remote);
+            if (branch !== null) return branch;
+            // Without a local HEAD ref, only the remote can identify its default;
+            // a conventional name may be a feature branch.
+            const result = yield* git.execute({
+              operation: "StorageCleanup.resolveDefaultBranch",
+              cwd: repositoryCwd,
+              args: ["ls-remote", "--symref", "--", remote, "HEAD"],
+              timeoutMs: 20_000,
+            });
+            return /^ref: refs\/heads\/(.+)\tHEAD\r?$/m.exec(result.stdout)?.[1] ?? null;
+          }),
+        );
+        defaultBranches.set(defaultBranchKey, resolved);
       }
-      defaultBranches.set(defaultBranchKey, branch);
-      return branch;
+      return yield* resolved;
     });
     const publishedKeepReason = Effect.fn("StorageCleanup.publishedKeepReason")(
       function* (
@@ -3815,7 +3816,9 @@ const make = Effect.gen(function* () {
             defaultRef = trimAsciiWhitespace(projectHead.stdout);
             branch = defaultRef.slice("refs/heads/".length);
           } else {
-            branch = yield* resolveDefaultBranch(repositoryCwd, remote);
+            branch = yield* resolveDefaultBranch(repositoryCwd, remote).pipe(
+              Effect.orElseSucceed(() => null),
+            );
             if (branch === null) return yield* keepNotDue("default branch is unavailable");
             defaultRef = `refs/remotes/${remote}/${branch}`;
             const refreshed =
@@ -3967,7 +3970,7 @@ const make = Effect.gen(function* () {
                   ? yield* resolveDefaultBranch(
                       checkout.repositoryPath,
                       yield* git.resolvePrimaryRemoteName(checkout.repositoryPath),
-                    )
+                    ).pipe(Effect.orElseSucceed(() => null))
                   : null;
               unmerged =
                 checkoutDefault === null ||
