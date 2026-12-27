@@ -34,6 +34,9 @@ const state = vi.hoisted(() => ({
   prepare: vi.fn(),
   checkout: vi.fn(),
   removeStoredMessage: vi.fn(async () => {}),
+  stored: new Map<MessageId, unknown>(),
+  failWrite: false,
+  shellSequence: 0,
   pendingTaskConfirm: vi.fn<(request: { onConfirm: () => void }) => void>(),
   // Delivery runs commands as Effects; tests steer them with the settled results the mocks return.
   command: (Effect: typeof import("effect/Effect"), settle: (input: unknown) => unknown) => ({
@@ -55,6 +58,9 @@ const state = vi.hoisted(() => ({
   familyMount: vi.fn(() => () => {}),
   threadShells: null as unknown as Atom.Writable<ReadonlyArray<TestThread>>,
   manager: null as unknown as ReturnType<
+    typeof import("./thread-outbox-manager").createThreadOutboxManager
+  >,
+  makeManager: null as unknown as () => ReturnType<
     typeof import("./thread-outbox-manager").createThreadOutboxManager
   >,
   thread: {
@@ -114,6 +120,7 @@ vi.mock("./threads", async () => {
   state.threadShells = Atom.make<ReadonlyArray<TestThread>>([state.thread]).pipe(Atom.keepAlive);
   return {
     threadEnvironment: {
+      snapshotAtom: () => Atom.make({ snapshotSequence: state.shellSequence }),
       startTurn: state.command(Effect, state.start),
       updateMetadata: state.command(Effect, state.metadata),
       setRuntimeMode: state.command(Effect, state.runtime),
@@ -149,17 +156,32 @@ vi.mock("../lib/attachmentUpload", () => ({ prepareTurnAttachments: state.prepar
 vi.mock("./composer-attachment-uploads", () => ({ uploadComposerAttachmentShared: vi.fn() }));
 vi.mock("./thread-outbox", async () => {
   const { createThreadOutboxManager } = await import("./thread-outbox-manager");
+  const { decodeQueuedThreadMessage, encodeQueuedThreadMessage } =
+    await import("./thread-outbox-model");
   const { appAtomRegistry } = await import("./atom-registry");
-  state.manager = createThreadOutboxManager({
-    registry: appAtomRegistry,
-    storage: {
-      load: async () => ({ messages: [], errors: [] }),
-      write: async () => {},
-      remove: state.removeStoredMessage,
-    },
-  });
+  state.makeManager = () =>
+    createThreadOutboxManager({
+      registry: appAtomRegistry,
+      storage: {
+        load: async () => ({
+          messages: Array.from(state.stored.values(), decodeQueuedThreadMessage),
+          errors: [],
+        }),
+        write: async (message) => {
+          if (state.failWrite) throw new Error("Cannot write queued message");
+          state.stored.set(message.messageId, encodeQueuedThreadMessage(message));
+        },
+        remove: async (message) => {
+          await state.removeStoredMessage();
+          state.stored.delete(message.messageId);
+        },
+      },
+    });
+  state.manager = state.makeManager();
   return {
-    threadOutboxManager: state.manager,
+    get threadOutboxManager() {
+      return state.manager;
+    },
     threadOutboxRevision: (id: MessageId) => state.manager.revisionOf(id),
     confirmThreadOutboxMessageQueued: (message: QueuedThreadMessage) =>
       state.manager.confirmQueued(message),
@@ -199,11 +221,15 @@ vi.mock("./use-composer-drafts", async () => {
 import { usePendingTaskListActions } from "../features/home/usePendingTaskListActions";
 import { appAtomRegistry } from "./atom-registry";
 import { threadComposerErrorsAtom } from "./thread-composer-error";
-import { mergeComposerDraftContent } from "./use-composer-drafts";
+import { mergeComposerDraftContent, updateComposerDraftSettings } from "./use-composer-drafts";
 import { buildPendingNewTasks } from "./pending-new-tasks-model";
 import { pendingThreadCreationOutcomesAtom } from "./pending-thread-creation";
 import { environmentSession } from "./session";
-import { dispatchingQueuedMessageIdsAtom, editingQueuedMessageIdsAtom } from "./use-thread-outbox";
+import {
+  dispatchingQueuedMessageIdsAtom,
+  editingQueuedMessageIdsAtom,
+  retryingQueuedMessageIdsAtom,
+} from "./use-thread-outbox";
 
 const sendingMessageIds = () => Object.keys(appAtomRegistry.get(dispatchingQueuedMessageIdsAtom));
 import { createThreadOutboxDelivery } from "./threadOutboxDelivery";
@@ -282,6 +308,9 @@ beforeEach(() => {
   setOperateGrant("primary", true);
   setOperateGrant("secondary", false);
   state.draftText = "Keep this draft separate";
+  state.stored.clear();
+  state.failWrite = false;
+  state.shellSequence = 0;
   appAtomRegistry.set(state.projectLeads, []);
   state.config.shellThreadFamilies = false;
   state.modelUnavailable.mockReset().mockReturnValue(false);
@@ -710,6 +739,345 @@ describe("queued delivery timing", () => {
   });
 });
 
+describe("permission modes in the outbox", () => {
+  beforeEach(() => {
+    setOperateGrant("secondary", true);
+    appAtomRegistry.set(threadComposerErrorsAtom, {});
+    appAtomRegistry.set(state.threadShells, [
+      { ...state.thread, runtimeMode: "approval-required" },
+    ]);
+  });
+
+  it.each([
+    { name: "no pick", fields: {} },
+    { name: "legacy raise", fields: { runtimeMode: "full-access" } },
+    {
+      name: "goal command",
+      fields: {
+        restoreToDraft: false,
+        runtimeMode: "full-access",
+        interactionMode: "plan",
+        modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "old-model" },
+      },
+    },
+  ] as const)("uses the thread mode for $name", async ({ fields }) => {
+    await state.manager.enqueue(message(fields));
+    await runDrain();
+    expect(state.runtime).not.toHaveBeenCalled();
+    expect(state.interaction).not.toHaveBeenCalled();
+    expect(state.start).toHaveBeenCalledOnce();
+    expect(state.start.mock.calls[0]?.[0].input.runtimeMode).toBe("approval-required");
+    if ("restoreToDraft" in fields) {
+      expect(state.start.mock.calls[0]?.[0].input).not.toHaveProperty("modelSelection");
+    }
+    expect(remaining()).toEqual([]);
+  });
+
+  it("restores a stale permission pick with its message before sending", async () => {
+    await state.manager.enqueue(
+      message({ runtimeMode: "full-access", expectedRuntimeMode: "auto" }),
+    );
+    await runDrain();
+    expect(state.runtime).not.toHaveBeenCalled();
+    expect(state.start).not.toHaveBeenCalled();
+    expect(state.draftText).toContain("Keep this queued");
+    expect(updateComposerDraftSettings).toHaveBeenCalledWith("secondary:thread", {
+      runtimeMode: "full-access",
+    });
+    expect(appAtomRegistry.get(threadComposerErrorsAtom)["secondary:thread"]?.message).toMatch(
+      /thread permissions changed after queueing/i,
+    );
+    expect(remaining()).toEqual([]);
+  });
+
+  it("delivers two picks captured at the same initial mode", async () => {
+    const settings = {
+      runtimeMode: "full-access",
+      expectedRuntimeMode: "approval-required",
+    } as const;
+    const first = message(settings);
+    const second = message({
+      ...settings,
+      messageId: MessageId.make("second"),
+      commandId: CommandId.make("second"),
+    });
+    await state.manager.enqueue(first);
+    await runDrain();
+    expect(state.runtime).toHaveBeenCalledWith(
+      expect.objectContaining({ input: expect.objectContaining(settings) }),
+    );
+    appAtomRegistry.set(state.threadShells, [state.thread]);
+    await state.manager.enqueue(second);
+    await runDrain();
+    expect(state.runtime).toHaveBeenCalledOnce();
+    expect(state.start).toHaveBeenCalledTimes(2);
+    expect(remaining()).toEqual([]);
+  });
+
+  it.each([false, true])(
+    "delivers chained picks in order only if the mode was not lowered (%s)",
+    async (lowered) => {
+      const first = message({
+        text: "First pick",
+        runtimeMode: "auto",
+        expectedRuntimeMode: "auto-accept-edits",
+      });
+      const second = message({
+        text: "Second pick",
+        runtimeMode: "full-access",
+        expectedRuntimeMode: "auto",
+        messageId: MessageId.make("second"),
+        commandId: CommandId.make("second-command"),
+      });
+      if (!lowered)
+        appAtomRegistry.set(state.threadShells, [
+          { ...state.thread, runtimeMode: "auto-accept-edits" },
+        ]);
+      const actions: string[] = [];
+      state.runtime.mockImplementation(async ({ input }) => {
+        actions.push(input.runtimeMode);
+        return AsyncResult.success({ sequence: actions.length });
+      });
+      state.start.mockImplementation(async ({ input }) => {
+        actions.push(input.message.text);
+        return AsyncResult.success({});
+      });
+      await state.manager.enqueue(first);
+      await state.manager.enqueue(second);
+      const emptied = Promise.withResolvers<void>();
+      const release = appAtomRegistry.subscribe(state.manager.queuedMessagesByThreadKeyAtom, () => {
+        if (remaining().length === 0) emptied.resolve();
+      });
+      const waitingForShell = Promise.withResolvers<void>();
+      const releaseRetry = appAtomRegistry.subscribe(retryingQueuedMessageIdsAtom, (ids) => {
+        if (ids[second.messageId]) waitingForShell.resolve();
+      });
+      startDelivery();
+      if (!lowered) {
+        await Promise.race([waitingForShell.promise, emptied.promise]);
+        expect(actions).toEqual(["auto", "First pick"]);
+        expect(remaining()).toEqual([second]);
+        const connected = appAtomRegistry.get(environments);
+        appAtomRegistry.set(environments, [
+          { environmentId: first.environmentId, connectionState: "disconnected" },
+        ]);
+        state.shellSequence = 1;
+        appAtomRegistry.set(state.threadShells, [{ ...state.thread, runtimeMode: "auto" }]);
+        appAtomRegistry.set(environments, connected);
+      }
+      releaseRetry();
+      await emptied.promise.finally(release);
+      expect(actions).toEqual(lowered ? [] : ["auto", "First pick", "full-access", "Second pick"]);
+      expect(state.draftText).toBe(
+        lowered ? "Keep this draft separate\nFirst pick\nSecond pick" : "Keep this draft separate",
+      );
+    },
+  );
+
+  function whenEmpty() {
+    const emptied = Promise.withResolvers<void>();
+    const release = appAtomRegistry.subscribe(state.manager.queuedMessagesByThreadKeyAtom, () => {
+      if (remaining().length === 0) emptied.resolve();
+    });
+    return emptied.promise.finally(release);
+  }
+
+  it.each(["queued together", "picked after the queue emptied"])(
+    "lowers permissions for B and C while the shell lags (%s)",
+    async (timing) => {
+      let serverMode = "approval-required";
+      const actions: string[] = [];
+      state.runtime.mockImplementation(async ({ input }) => {
+        serverMode = input.runtimeMode;
+        actions.push(serverMode);
+        return AsyncResult.success({ sequence: actions.length });
+      });
+      state.start.mockImplementation(async ({ input }) => {
+        actions.push(`${input.message.text} at ${serverMode}`);
+        return AsyncResult.success({});
+      });
+      await state.manager.enqueue(
+        message({
+          text: "A",
+          runtimeMode: "full-access",
+          expectedRuntimeMode: "approval-required",
+        }),
+      );
+      const afterDrain = timing === "picked after the queue emptied";
+      if (afterDrain) {
+        await runDrain();
+        expect(remaining()).toEqual([]);
+      }
+      const second = message({
+        text: "B",
+        messageId: MessageId.make("second"),
+        commandId: CommandId.make("second-command"),
+        runtimeMode: "approval-required",
+        expectedRuntimeMode: afterDrain ? "approval-required" : "full-access",
+      });
+      const waiting = Promise.withResolvers<void>();
+      const release = appAtomRegistry.subscribe(retryingQueuedMessageIdsAtom, (ids) => {
+        if (ids[second.messageId]) waiting.resolve();
+      });
+      await state.manager.enqueue(second);
+      const emptied = whenEmpty();
+      await state.manager.enqueue(
+        message({
+          text: "C",
+          messageId: MessageId.make("third"),
+          commandId: CommandId.make("third-command"),
+        }),
+      );
+      startDelivery();
+      await Promise.race([waiting.promise, emptied]).finally(release);
+      const connected = appAtomRegistry.get(environments);
+      appAtomRegistry.set(environments, [
+        { environmentId: "secondary", connectionState: "disconnected" },
+      ]);
+      state.shellSequence = 1;
+      appAtomRegistry.set(state.threadShells, [state.thread]);
+      appAtomRegistry.set(environments, connected);
+      await emptied;
+      expect(actions).toEqual([
+        "full-access",
+        "A at full-access",
+        "approval-required",
+        "B at approval-required",
+        "C at approval-required",
+      ]);
+    },
+  );
+
+  it("uses a shell that catches up during the next raise instead of restoring the draft", async () => {
+    await state.manager.enqueue(
+      message({ runtimeMode: "auto", expectedRuntimeMode: "approval-required" }),
+    );
+    await state.manager.enqueue(
+      message({
+        messageId: MessageId.make("second"),
+        commandId: CommandId.make("second-command"),
+        runtimeMode: "full-access",
+        expectedRuntimeMode: "auto",
+      }),
+    );
+    state.runtime.mockResolvedValueOnce(AsyncResult.success({ sequence: 1 }));
+    const release = appAtomRegistry.subscribe(dispatchingQueuedMessageIdsAtom, (ids) => {
+      if (!ids[MessageId.make("second")]) return;
+      state.shellSequence = 1;
+      appAtomRegistry.set(state.threadShells, [{ ...state.thread, runtimeMode: "auto" }]);
+    });
+    const emptied = whenEmpty();
+    startDelivery();
+    await emptied.finally(release);
+    expect(state.draftText).toBe("Keep this draft separate");
+    expect(state.start.mock.calls.map(([{ input }]) => input.message.messageId)).toEqual([
+      "message",
+      "second",
+    ]);
+  });
+
+  it("keeps an attachment upload saved after queue confirmation while consuming a pick", async () => {
+    const queued = message({
+      runtimeMode: "approval-required",
+      expectedRuntimeMode: "approval-required",
+      attachments: [
+        {
+          id: "image",
+          type: "image",
+          name: "image.png",
+          mimeType: "image/png",
+          sizeBytes: 1,
+          fileUri: "file:///image.png",
+          previewUri: "file:///image.png",
+        },
+      ],
+    });
+    await state.manager.enqueue(queued);
+    const confirm = state.manager.confirmQueued;
+    using _confirm = vi
+      .spyOn(state.manager, "confirmQueued")
+      .mockImplementationOnce(async (entry) => {
+        const confirmed = await confirm(entry);
+        await state.manager.modify(entry.messageId, (current) => ({
+          ...current,
+          attachments: current.attachments.map((attachment) => ({
+            ...attachment,
+            uploadedAttachmentId: "uploaded",
+            uploadEnvironmentId: entry.environmentId,
+          })),
+        }));
+        return confirmed;
+      });
+    const emptied = whenEmpty();
+    startDelivery();
+    await emptied;
+    expect(state.prepare.mock.calls[0]?.[0].attachments[0]).toMatchObject({
+      uploadedAttachmentId: "uploaded",
+    });
+    expect(state.start).toHaveBeenCalledOnce();
+  });
+
+  it("retries a lost message reply from disk without reapplying the accepted pick", async () => {
+    const queued = message({
+      runtimeMode: "full-access",
+      expectedRuntimeMode: "approval-required",
+    });
+    await state.manager.enqueue(queued);
+    state.start.mockResolvedValueOnce(
+      AsyncResult.failure(Cause.fail(new Error("Socket is not connected"))),
+    );
+    await runDrain();
+    expect(remaining()).toHaveLength(1);
+
+    state.cleanups.splice(0).forEach((cleanup) => cleanup());
+    appAtomRegistry.set(state.threadShells, [{ ...state.thread, runtimeMode: "auto" }]);
+    state.manager = state.makeManager();
+    expect(await state.manager.load()).toBe(true);
+    await runDrain();
+    expect(
+      state.start.mock.calls.map(([{ input }]) => [
+        input.commandId,
+        input.message.messageId,
+        input.runtimeMode,
+      ]),
+    ).toEqual([
+      [queued.commandId, queued.messageId, "full-access"],
+      [queued.commandId, queued.messageId, "auto"],
+    ]);
+    expect(state.runtime).toHaveBeenCalledOnce();
+    expect(state.draftText).toBe("Keep this draft separate");
+    expect(remaining()).toEqual([]);
+  });
+
+  it("leaves the message queued if saving an accepted pick fails", async () => {
+    const queued = message({
+      runtimeMode: "full-access",
+      expectedRuntimeMode: "approval-required",
+    });
+    await state.manager.enqueue(queued);
+    state.failWrite = true;
+    const saved = state.stored.get(queued.messageId);
+    await runDrain();
+    expect(state.runtime).toHaveBeenCalledOnce();
+    expect(state.start).not.toHaveBeenCalled();
+    expect(state.stored.get(queued.messageId)).toEqual(saved);
+    expect(remaining()).toEqual([queued]);
+    expect(state.draftText).toBe("Keep this draft separate");
+  });
+
+  it("allows a legacy entry to lower the thread mode", async () => {
+    appAtomRegistry.set(state.threadShells, [state.thread]);
+    await state.manager.enqueue(message({ runtimeMode: "approval-required" }));
+    await runDrain();
+    expect(state.runtime).toHaveBeenCalledWith(
+      expect.objectContaining({
+        input: expect.objectContaining({ runtimeMode: "approval-required" }),
+      }),
+    );
+    expect(state.start).toHaveBeenCalledOnce();
+  });
+});
+
 describe("queued worker messages", () => {
   const lead = {
     ...state.thread,
@@ -779,8 +1147,21 @@ describe("queued worker messages", () => {
     expectWorkerRecovery();
   });
 
-  it("delivers once to the assigned PM and leaves the worker draft alone", async () => {
+  it("delivers once using the assigned PM's current settings and leaves the worker draft alone", async () => {
+    await state.manager.update({
+      ...queued,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "old-model" },
+    });
+    appAtomRegistry.set(state.threadShells, [
+      { ...lead, runtimeMode: "approval-required", interactionMode: "plan" },
+      worker,
+    ]);
     await runDrain();
+    expect(state.runtime).not.toHaveBeenCalled();
+    expect(state.interaction).not.toHaveBeenCalled();
+    expect(state.start.mock.calls[0]?.[0].input).not.toHaveProperty("modelSelection");
     expect(state.start).toHaveBeenCalledOnce();
     expect(state.start).toHaveBeenCalledWith(
       expect.objectContaining({

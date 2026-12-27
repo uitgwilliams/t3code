@@ -6080,6 +6080,7 @@
   "4cbc877d12a5a1c1": "Le message non envoyé n’a pas pu être restauré.",
   "c574fdb716fd03b0": "Le fil principal est indisponible. Envoyez directement avec !direct ou déverrouillez le fil.",
   "ef1c884368ed50a4": "Le message n’a pas pu être envoyé.",
+  "a9348bcd2e2915e8": "Le mode d’autorisation du fil a changé après la mise en file d’attente. Rien n’a été envoyé.",
   "c47a7c5b9dbf582f": "Une pièce jointe n’a pas pu être envoyée.",
   "a4ef3b14c4cb1d21": [
     [

@@ -5824,6 +5824,7 @@
   "4cbc877d12a5a1c1": "Det ej skickade meddelandet kunde inte återställas.",
   "c574fdb716fd03b0": "Huvudtråden är inte tillgänglig. Skicka direkt med !direct eller lås upp tråden.",
   "ef1c884368ed50a4": "Meddelandet kunde inte skickas.",
+  "a9348bcd2e2915e8": "Trådens behörighetsläge ändrades efter att meddelandet lades i kön. Inget skickades.",
   "c47a7c5b9dbf582f": "En bilaga kunde inte laddas upp.",
   "a4ef3b14c4cb1d21": [
     [

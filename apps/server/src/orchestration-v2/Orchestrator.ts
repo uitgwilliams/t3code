@@ -6254,6 +6254,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     if (
+      command.type === "thread.runtime-mode.set" &&
+      command.expectedRuntimeMode !== undefined &&
+      command.expectedRuntimeMode !== thread.runtimeMode &&
+      isRuntimeModeAbove(command.runtimeMode, thread.runtimeMode)
+    ) {
+      return yield* new OrchestratorCommandRejectedError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "Thread permissions changed after queueing. Nothing was sent.",
+      });
+    }
+    if (
       command.type === "thread.pull-request.watch" &&
       command.watching &&
       isProviderNativeSubagentThread(thread)

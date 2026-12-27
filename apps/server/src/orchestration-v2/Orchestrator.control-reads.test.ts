@@ -3196,6 +3196,62 @@ it.effect("replays a thread.create receipt without changing the thread", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
+it.effect.each([
+  { name: "refuses a stale raise", target: "full-access", expected: "auto" },
+  {
+    name: "allows a matching raise",
+    target: "full-access",
+    expected: "auto-accept-edits",
+    allowed: true,
+  },
+  { name: "allows a legacy raise", target: "full-access", allowed: true },
+  { name: "allows a stale lowering", target: "approval-required", expected: "auto", allowed: true },
+  { name: "allows the same mode", target: "auto-accept-edits", expected: "auto", allowed: true },
+] as const)("expected runtime mode $name", (row) =>
+  Effect.gen(function* () {
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = ThreadId.make("thread:runtime-mode-expected");
+    yield* orchestrator.dispatch({
+      type: "thread.create",
+      commandId: CommandId.make("create-runtime-mode-expected"),
+      threadId,
+      projectId: ProjectId.make("project:runtime-mode-expected"),
+      title: "Runtime mode",
+      modelSelection,
+      runtimeMode: "auto-accept-edits",
+      interactionMode: "default",
+      branch: null,
+      worktreePath: null,
+      createdBy: "user",
+      creationSource: "mobile",
+    });
+    const command = decodeCommand({
+      type: "thread.runtime-mode.set",
+      commandId: "test:runtime-mode",
+      threadId,
+      runtimeMode: row.target,
+      ...("expected" in row ? { expectedRuntimeMode: row.expected } : {}),
+    });
+    if (!("allowed" in row)) {
+      const error = yield* orchestrator.dispatch(command).pipe(Effect.flip);
+      assert.instanceOf(error, Orchestrator.OrchestratorCommandRejectedError);
+      assert.equal((yield* projections.getThread(threadId)).runtimeMode, "auto-accept-edits");
+      return;
+    }
+    const accepted = yield* orchestrator.dispatch(command);
+    assert.equal((yield* projections.getThread(threadId)).runtimeMode, row.target);
+    yield* orchestrator.dispatch({
+      type: "thread.runtime-mode.set",
+      commandId: CommandId.make("lower-before-replay"),
+      threadId,
+      runtimeMode: "approval-required",
+    });
+    assert.deepEqual(yield* orchestrator.dispatch(command), { ...accepted, replayed: true });
+    assert.equal((yield* projections.getThread(threadId)).runtimeMode, "approval-required");
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("explicit settle clears snooze atomically and stays idempotent after re-snoozing", () =>
   Effect.gen(function* () {
     const orchestrator = yield* Orchestrator.OrchestratorV2;

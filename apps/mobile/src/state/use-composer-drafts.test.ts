@@ -1720,6 +1720,11 @@ describe("mobile composer drafts", () => {
       },
     };
 
+    expect(
+      clearComposerDraftContentState({ [draftKey]: { ...draft, runtimeMode: "auto" } }, draftKey, {
+        clearRuntimeMode: true,
+      })[draftKey]?.runtimeMode,
+    ).toBeUndefined();
     expect(clearComposerDraftContentState({ [draftKey]: draft }, draftKey)).toEqual({
       [draftKey]: {
         modelSelection: draft.modelSelection,

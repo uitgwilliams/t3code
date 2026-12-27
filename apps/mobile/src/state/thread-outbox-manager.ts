@@ -170,10 +170,9 @@ export function createThreadOutboxManager(options: ThreadOutboxManagerOptions) {
         return false;
       }
       bumpRevision(message.messageId);
-      setMessages([
-        ...currentMessages().filter((candidate) => candidate.messageId !== message.messageId),
-        message,
-      ]);
+      const replace = (candidate: QueuedThreadMessage) =>
+        candidate.messageId === message.messageId ? message : candidate;
+      setMessages(currentMessages().map(replace));
       return true;
     });
 
