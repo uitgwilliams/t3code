@@ -1179,13 +1179,74 @@ describe("MonitorAlertSettingsView", () => {
     await page.getByRole("button", { name: "Alert settings" }).click();
     await expect.element(screen.getByRole("heading", { name: "Alert settings" })).toBeVisible();
     await expect.element(page.getByRole("dialog", { name: "Alerts" })).not.toBeInTheDocument();
+    const backButton = screen.getByRole("button", { name: "Back to monitors" });
+    await expect.element(backButton).toHaveFocus();
 
-    await screen.getByRole("button", { name: "Back to monitors" }).click();
+    await backButton.click();
     await expect
       .element(screen.getByRole("heading", { name: "Alert settings" }))
       .not.toBeInTheDocument();
-    await expect
-      .element(screen.getByRole("button", { name: "CI" }))
-      .toHaveAttribute("aria-pressed", "true");
+    const ciTab = screen.getByRole("button", { name: "CI" });
+    await expect.element(ciTab).toHaveAttribute("aria-pressed", "true");
+    await expect.element(ciTab).toHaveFocus();
+  });
+
+  it("wraps High temperature controls to the right edge at 360 px without squeezing text, and keeps them inline at 480 px", async () => {
+    const renderAt = (widthClass: string, locked = false) => (
+      <div data-testid="settings-frame" className={`${widthClass} p-3`}>
+        <MonitorAlertSettingsView
+          alertsSettings={DEFAULT_SERVER_SETTINGS.monitorAlerts}
+          connected={true}
+          canWrite={true}
+          policy={
+            locked
+              ? { organization: "Acme Corp", lockedSettings: ["monitorAlerts.temperature"] }
+              : undefined
+          }
+          onPatch={() => {}}
+          onBack={() => {}}
+        />
+      </div>
+    );
+
+    const measureRow = (screen: Awaited<ReturnType<typeof render>>) => {
+      const frame = screen.getByTestId("settings-frame").element() as HTMLElement;
+      const heading = screen
+        .getByRole("heading", { name: "High temperature" })
+        .element() as HTMLElement;
+      const row = heading.closest<HTMLElement>('[data-slot="settings-row"]')!;
+      const textCol = heading.parentElement as HTMLElement;
+      const tempSwitch = row.querySelector<HTMLElement>('[role="switch"]')!;
+      const rowRight =
+        row.getBoundingClientRect().right - parseFloat(getComputedStyle(row).paddingRight);
+      return {
+        frame,
+        row,
+        textRect: textCol.getBoundingClientRect(),
+        switchRect: tempSwitch.getBoundingClientRect(),
+        rowRight,
+      };
+    };
+
+    await using screen = await render(renderAt("w-[360px]"));
+    for (const locked of [false, true]) {
+      if (locked) await screen.rerender(renderAt("w-[360px]", true));
+      const { frame, row, textRect, switchRect, rowRight } = measureRow(screen);
+      expect(textRect.width).toBeGreaterThanOrEqual(128);
+      expect(frame.scrollWidth).toBeLessThanOrEqual(frame.clientWidth + 1);
+      expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth + 1);
+      expect(Math.abs(rowRight - switchRect.right)).toBeLessThanOrEqual(2);
+      expect(switchRect.top).toBeGreaterThanOrEqual(textRect.bottom - 1);
+    }
+
+    await screen.rerender(renderAt("w-[480px]"));
+    const { frame, row, textRect, switchRect, rowRight } = measureRow(screen);
+    const controls = row.lastElementChild as HTMLElement;
+    expect(textRect.width).toBeGreaterThanOrEqual(128);
+    expect(frame.scrollWidth).toBeLessThanOrEqual(frame.clientWidth + 1);
+    expect(row.scrollWidth).toBeLessThanOrEqual(row.clientWidth + 1);
+    expect(controls.getBoundingClientRect().left).toBeGreaterThanOrEqual(textRect.right - 1);
+    expect(switchRect.top).toBeLessThan(textRect.bottom);
+    expect(Math.abs(rowRight - switchRect.right)).toBeLessThanOrEqual(2);
   });
 });

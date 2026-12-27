@@ -165,6 +165,7 @@ export function MonitorReadings({
   feed,
   alerts,
   onOpenAlerts,
+  returnTab = "overview",
   onBackFromSettings,
 }: Pick<Props, "tab" | "onTab"> & {
   environmentId: EnvironmentId;
@@ -172,6 +173,7 @@ export function MonitorReadings({
   feed: AsyncResult.AsyncResult<MonitorsFeedState, unknown>;
   alerts: MonitorAlertsView;
   onOpenAlerts: () => void;
+  returnTab?: string;
   onBackFromSettings: () => void;
 }) {
   const gt = useGT();
@@ -217,7 +219,10 @@ export function MonitorReadings({
             <MonitorAlertSettings
               environmentId={environmentId}
               connected={connected}
-              onBack={onBackFromSettings}
+              onBack={() => {
+                tabRefs.current.get(resolveMonitorTab(returnTab, machines))?.focus();
+                onBackFromSettings();
+              }}
             />
           ) : selected === "ci" ? (
             <MonitorCiTab
@@ -354,6 +359,7 @@ export function MonitorsWorkspace({
           feed={feed}
           alerts={alerts}
           onOpenAlerts={() => setAlertsOpen(true)}
+          returnTab={returnTab}
           onBackFromSettings={() => onTab(returnTab)}
         />
       ) : (

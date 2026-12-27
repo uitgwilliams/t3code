@@ -74,7 +74,7 @@ function AlertRuleRow({
   const enabled = current.enabled === true;
 
   const controls = (
-    <div className="flex flex-wrap items-center justify-end gap-2">
+    <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
       {spec.limits.map((limit: MonitorAlertNumericLimit) => {
         const raw = current[limit.field];
         const value = typeof raw === "number" ? raw : limit.defaultValue;
@@ -121,7 +121,7 @@ function AlertRuleRow({
       data-slot="settings-row"
       className="flex flex-wrap items-center justify-between gap-3 px-3 py-3"
     >
-      <div className="min-w-0 flex-1 space-y-0.5">
+      <div className="min-w-32 flex-1 space-y-0.5">
         <h3 id={titleId} className="text-sm font-medium text-foreground">
           {title}
         </h3>
@@ -129,7 +129,7 @@ function AlertRuleRow({
         {lockReason ? <p className="text-xs text-muted-foreground">{lockReason}</p> : null}
       </div>
       {lockReason ? (
-        <SettingsInertControl reason={lockReason} labelledBy={titleId}>
+        <SettingsInertControl reason={lockReason} labelledBy={titleId} className="ml-auto">
           {controls}
         </SettingsInertControl>
       ) : (
@@ -174,7 +174,13 @@ export function MonitorAlertSettingsView({
   return (
     <div className="space-y-3">
       <div className="flex items-center gap-2">
-        <Button variant="ghost" size="icon-sm" aria-label={gt`Back to monitors`} onClick={onBack}>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label={gt`Back to monitors`}
+          autoFocus
+          onClick={onBack}
+        >
           <ArrowLeftIcon />
         </Button>
         <h2 className="mr-auto text-sm font-semibold">
