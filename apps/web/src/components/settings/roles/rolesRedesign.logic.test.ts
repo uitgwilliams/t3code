@@ -507,11 +507,17 @@ describe("supersedeDraftValidation and leaveDraftReview", () => {
     });
   });
 
-  it("keeps an open editable review step with its prior valid plan or stale status", () => {
+  it("marks an open editable review step stale on a key change and stays stale if the key changes back", () => {
     const reviewed: DraftValidationEntry = { key: "k1", state: valid, reviewOpen: true };
-    expect(supersedeDraftValidation(reviewed, "k2", true)).toEqual({
+    const superseded = supersedeDraftValidation(reviewed, "k2", true);
+    expect(superseded).toEqual({
       key: "k2",
-      state: valid,
+      state: { status: "stale" },
+      reviewOpen: true,
+    });
+    expect(supersedeDraftValidation(superseded, "k1", true)).toEqual({
+      key: "k1",
+      state: { status: "stale" },
       reviewOpen: true,
     });
     const failedRecheck: DraftValidationEntry = {

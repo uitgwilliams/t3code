@@ -72,7 +72,9 @@ function RoleDraftEditor({
   const openCode = isOpenCodeRoutingRole(roleId);
   const currentRevision = data.snapshot.status === "available" ? data.snapshot.revision : null;
   const draftKey = `${scope.id}:${roleId}`;
-  const validationKey = draftValidationKey(scope, currentRevision, roleId);
+  const validationKey = onSave
+    ? draftValidationKey(scope, currentRevision, roleId)
+    : `${scope.id}:${scope.hashPrefix}:${roleId}`;
   const [reason, setReason] = useState("");
   const [saveState, setSaveState] = useState<{
     readonly status: WriteStatus;
@@ -99,11 +101,19 @@ function RoleDraftEditor({
     reviewOpen: false,
   });
 
-  if (initialDraft.sourceRule !== sourceRule) {
+  const sourceChanged = initialDraft.sourceRule !== sourceRule;
+  const untouchedDraft = draftState?.key !== draftKey;
+  const preserveReviewedDraft =
+    sourceChanged && untouchedDraft && Boolean(onSave) && validation.reviewOpen;
+  if (sourceChanged) {
     setInitialDraft(makeInitialDraft());
   }
-  const nextValidation =
-    !draftState && initialDraft.sourceRule !== sourceRule
+  if (preserveReviewedDraft) {
+    setDraftState({ key: draftKey, draft: initialDraft.draft });
+  }
+  const nextValidation = preserveReviewedDraft
+    ? { key: validationKey, state: { status: "stale" as const }, reviewOpen: true }
+    : sourceChanged && untouchedDraft
       ? { key: validationKey, state: { status: "idle" as const }, reviewOpen: false }
       : supersedeDraftValidation(validation, validationKey, Boolean(onSave));
   if (nextValidation !== validation) {
@@ -212,7 +222,11 @@ function RoleDraftEditor({
     if (outcome === "saved") {
       setSaveState({ status: "saved", appliedFromRevision: expectRevision });
       setDraftState(null);
-      setValidation({ key: validationKey, state: { status: "idle" }, reviewOpen: false });
+      setValidation((current) => ({
+        key: current.key,
+        state: { status: "idle" },
+        reviewOpen: false,
+      }));
       setReason("");
     } else {
       setSaveState({ status: outcome, appliedFromRevision: null });

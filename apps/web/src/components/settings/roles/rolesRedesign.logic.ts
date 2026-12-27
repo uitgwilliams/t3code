@@ -95,11 +95,7 @@ export function supersedeDraftValidation(
   if (!canSave || !current.reviewOpen) {
     return { key: nextKey, state: { status: "idle" }, reviewOpen: false };
   }
-  const state: DraftValidationView =
-    current.state.status === "done" && current.state.result.status === "valid"
-      ? current.state
-      : { status: "stale" };
-  return { key: nextKey, state, reviewOpen: true };
+  return { key: nextKey, state: { status: "stale" }, reviewOpen: true };
 }
 
 /** Leave review; cancels an in-flight recheck or stale marker so returning to the draft starts fresh. */
