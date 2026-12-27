@@ -2,16 +2,19 @@ import type { RoleRoutingScope, RoleRoutingView } from "@t3tools/contracts/roleR
 import { mSource as m, type M } from "gt-react";
 import { describe, expect, it } from "vite-plus/test";
 import {
+  draftValidationKey,
   draftValidationSignature,
   formatDraftRuleSummary,
   formatLiveRuleSummary,
   formatModelDisplayName,
   getReviewedPlanStatus,
   inheritedBoardRoleChoices,
+  leaveDraftReview,
   partitionSnapshotCoreRoles,
   resolveOptionsStatus,
   roleCardAction,
   settleDraftValidation,
+  supersedeDraftValidation,
   type DraftValidationEntry,
 } from "./rolesRedesign.logic";
 import { roleStrategyLabel, strategyLabel } from "./types";
@@ -87,6 +90,25 @@ describe("resolveOptionsStatus", () => {
   });
 });
 
+describe("draftValidationKey", () => {
+  const baseScope = { id: "project:router", preset: "current" as const, hashPrefix: "abcdef01" };
+
+  it("changes whenever scope id, preset, hashPrefix, revision, or role changes", () => {
+    const base = draftValidationKey(baseScope, 6, "orchestrator");
+    expect(draftValidationKey(baseScope, 6, "orchestrator")).toBe(base);
+    expect(draftValidationKey({ ...baseScope, id: "project" }, 6, "orchestrator")).not.toBe(base);
+    expect(draftValidationKey({ ...baseScope, preset: "neon-orch" }, 6, "orchestrator")).not.toBe(
+      base,
+    );
+    expect(
+      draftValidationKey({ ...baseScope, hashPrefix: "fedcba98" }, 6, "orchestrator"),
+    ).not.toBe(base);
+    expect(draftValidationKey(baseScope, 7, "orchestrator")).not.toBe(base);
+    expect(draftValidationKey(baseScope, null, "orchestrator")).not.toBe(base);
+    expect(draftValidationKey(baseScope, 6, "worker")).not.toBe(base);
+  });
+});
+
 describe("getReviewedPlanStatus", () => {
   const baseSig = draftValidationSignature({
     scope: "project",
@@ -99,14 +121,24 @@ describe("getReviewedPlanStatus", () => {
     overrides: { orchestrator: { strategy: "role-table" } },
   });
 
-  it("requires a valid done result matching both draft signature and revision", () => {
+  it("requires a valid done result matching draft signature, revision, and hashPrefix", () => {
     expect(
       getReviewedPlanStatus({
         validation: { status: "idle" },
         currentSignature: baseSig,
         currentRevision: 6,
+        currentHashPrefix: "abcdef01",
       }),
     ).toBe("none");
+
+    expect(
+      getReviewedPlanStatus({
+        validation: { status: "stale" },
+        currentSignature: baseSig,
+        currentRevision: 6,
+        currentHashPrefix: "abcdef01",
+      }),
+    ).toBe("stale-revision");
 
     expect(
       getReviewedPlanStatus({
@@ -115,9 +147,11 @@ describe("getReviewedPlanStatus", () => {
           result: { status: "valid", errors: [] },
           reviewedSignature: baseSig,
           reviewedRevision: 6,
+          reviewedHashPrefix: "abcdef01",
         },
         currentSignature: baseSig,
         currentRevision: 6,
+        currentHashPrefix: "abcdef01",
       }),
     ).toBe("current");
 
@@ -128,9 +162,11 @@ describe("getReviewedPlanStatus", () => {
           result: { status: "valid", errors: [] },
           reviewedSignature: baseSig,
           reviewedRevision: 6,
+          reviewedHashPrefix: "abcdef01",
         },
         currentSignature: otherSig,
         currentRevision: 6,
+        currentHashPrefix: "abcdef01",
       }),
     ).toBe("stale-draft");
 
@@ -141,9 +177,26 @@ describe("getReviewedPlanStatus", () => {
           result: { status: "valid", errors: [] },
           reviewedSignature: baseSig,
           reviewedRevision: 6,
+          reviewedHashPrefix: "abcdef01",
         },
         currentSignature: baseSig,
         currentRevision: 7,
+        currentHashPrefix: "abcdef01",
+      }),
+    ).toBe("stale-revision");
+
+    expect(
+      getReviewedPlanStatus({
+        validation: {
+          status: "done",
+          result: { status: "valid", errors: [] },
+          reviewedSignature: baseSig,
+          reviewedRevision: 6,
+          reviewedHashPrefix: "abcdef01",
+        },
+        currentSignature: baseSig,
+        currentRevision: 6,
+        currentHashPrefix: "fedcba98",
       }),
     ).toBe("stale-revision");
   });
@@ -314,6 +367,7 @@ describe("settleDraftValidation", () => {
     result: { status: "valid", errors: [] },
     reviewedSignature: "sig",
     reviewedRevision: 7,
+    reviewedHashPrefix: "abcdef01",
   } as const;
 
   it("ignores a response that a newer draft has superseded", () => {
@@ -368,8 +422,134 @@ describe("settleDraftValidation", () => {
       result: { status: "invalid", errors: [{ code: "x", detail: "y" }] },
       reviewedSignature: "sig",
       reviewedRevision: 7,
+      reviewedHashPrefix: "abcdef01",
     } as never;
     expect(settleDraftValidation(pending, pending, invalid, true).reviewOpen).toBe(false);
+  });
+
+  it("ignores late valid and invalid results after live rules supersede an in-flight check", () => {
+    const pendingDraft: DraftValidationEntry = {
+      key: "old-rules",
+      state: { status: "checking" },
+      reviewOpen: false,
+    };
+    const supersededDraft = supersedeDraftValidation(pendingDraft, "new-rules", true);
+    expect(supersededDraft).toEqual({
+      key: "new-rules",
+      state: { status: "idle" },
+      reviewOpen: false,
+    });
+    expect(settleDraftValidation(supersededDraft, pendingDraft, valid, true)).toBe(supersededDraft);
+    const invalid = {
+      status: "done",
+      result: { status: "invalid", errors: [{ code: "x", detail: "y" }] },
+      reviewedSignature: "sig",
+      reviewedRevision: 7,
+      reviewedHashPrefix: "abcdef01",
+    } as const;
+    expect(settleDraftValidation(supersededDraft, pendingDraft, invalid, true)).toBe(
+      supersededDraft,
+    );
+
+    const pendingReview: DraftValidationEntry = {
+      key: "old-rules",
+      state: { status: "checking" },
+      reviewOpen: true,
+    };
+    const supersededReview = supersedeDraftValidation(pendingReview, "new-rules", true);
+    expect(supersededReview).toEqual({
+      key: "new-rules",
+      state: { status: "stale" },
+      reviewOpen: true,
+    });
+    expect(settleDraftValidation(supersededReview, pendingReview, valid, true)).toBe(
+      supersededReview,
+    );
+  });
+});
+
+describe("supersedeDraftValidation and leaveDraftReview", () => {
+  const valid = {
+    status: "done",
+    result: { status: "valid", errors: [] },
+    reviewedSignature: "sig",
+    reviewedRevision: 6,
+    reviewedHashPrefix: "abcdef01",
+  } as const;
+
+  it("keeps the same entry when the validation key has not changed", () => {
+    const current: DraftValidationEntry = { key: "k1", state: valid, reviewOpen: true };
+    expect(supersedeDraftValidation(current, "k1", true)).toBe(current);
+  });
+
+  it("resets read-only and draft-step results to idle on a rules change", () => {
+    const readOnlyValid: DraftValidationEntry = { key: "k1", state: valid, reviewOpen: false };
+    expect(supersedeDraftValidation(readOnlyValid, "k2", false)).toEqual({
+      key: "k2",
+      state: { status: "idle" },
+      reviewOpen: false,
+    });
+    const draftInvalid: DraftValidationEntry = {
+      key: "k1",
+      state: {
+        status: "done",
+        result: { status: "invalid", errors: [{ code: "x", detail: "y" }] },
+        reviewedSignature: "sig",
+        reviewedRevision: 6,
+        reviewedHashPrefix: "abcdef01",
+      },
+      reviewOpen: false,
+    };
+    expect(supersedeDraftValidation(draftInvalid, "k2", true)).toEqual({
+      key: "k2",
+      state: { status: "idle" },
+      reviewOpen: false,
+    });
+  });
+
+  it("marks an open editable review step stale on a key change and stays stale if the key changes back", () => {
+    const reviewed: DraftValidationEntry = { key: "k1", state: valid, reviewOpen: true };
+    const superseded = supersedeDraftValidation(reviewed, "k2", true);
+    expect(superseded).toEqual({
+      key: "k2",
+      state: { status: "stale" },
+      reviewOpen: true,
+    });
+    expect(supersedeDraftValidation(superseded, "k1", true)).toEqual({
+      key: "k1",
+      state: { status: "stale" },
+      reviewOpen: true,
+    });
+    const failedRecheck: DraftValidationEntry = {
+      key: "k1",
+      state: { status: "failed" },
+      reviewOpen: true,
+    };
+    expect(supersedeDraftValidation(failedRecheck, "k2", true)).toEqual({
+      key: "k2",
+      state: { status: "stale" },
+      reviewOpen: true,
+    });
+  });
+
+  it("clears checking and stale states when leaving review", () => {
+    expect(
+      leaveDraftReview({ key: "k2", state: { status: "checking" }, reviewOpen: true }),
+    ).toEqual({
+      key: "k2",
+      state: { status: "idle" },
+      reviewOpen: false,
+    });
+    expect(leaveDraftReview({ key: "k2", state: { status: "stale" }, reviewOpen: true })).toEqual({
+      key: "k2",
+      state: { status: "idle" },
+      reviewOpen: false,
+    });
+    expect(leaveDraftReview({ key: "k2", state: valid, reviewOpen: true })).toEqual({
+      key: "k2",
+      state: valid,
+      reviewOpen: false,
+    });
   });
 });
 
