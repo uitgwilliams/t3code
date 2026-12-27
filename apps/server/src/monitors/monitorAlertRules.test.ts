@@ -1041,7 +1041,7 @@ describe("monitor alert rules", () => {
         .active,
     ).toMatchObject([{ rule: "controllerFailure", target: "runner-a", cantTell: true }]);
 
-    // Malformed validity fields or future timestamps beyond clock skew fail closed to unknown.
+    // Malformed validity fields or future timestamps fail closed to unknown.
     for (const bad of [
       { ...freshIdle, occupancy_valid_until: "bad" },
       { ...freshIdle, valid_until: "bad" },
@@ -1070,6 +1070,95 @@ describe("monitor alert rules", () => {
       ),
     ).toBe("alert");
   });
+
+  const controllerTimeRow = (
+    state: "failed" | "idle",
+    field: "measured_at" | "last_successful_poll",
+    withDeadlines: boolean,
+    offsetMs: number,
+  ): Record<string, unknown> => ({
+    host: "runner-a",
+    state,
+    measured_at: (field === "measured_at" ? T0 + offsetMs : T0) / 1000,
+    ...(state === "idle" || field === "last_successful_poll"
+      ? { last_successful_poll: (field === "last_successful_poll" ? T0 + offsetMs : T0) / 1000 }
+      : { last_successful_poll: null }),
+    ...(withDeadlines
+      ? {
+          occupancy_valid_until: (T0 + 5 * MINUTE) / 1000,
+          valid_until: state === "idle" ? (T0 + 5 * MINUTE) / 1000 : 0,
+        }
+      : {}),
+  });
+
+  const futureTimeCases = [
+    ["measured_at", true, 0],
+    ["measured_at", true, 1],
+    ["measured_at", true, SECOND],
+    ["measured_at", false, 0],
+    ["measured_at", false, 1],
+    ["measured_at", false, SECOND],
+    ["last_successful_poll", true, 0],
+    ["last_successful_poll", true, 1],
+    ["last_successful_poll", true, SECOND],
+    ["last_successful_poll", false, 0],
+    ["last_successful_poll", false, 1],
+    ["last_successful_poll", false, SECOND],
+  ] as const;
+
+  it.each(futureTimeCases)(
+    "failed controller row with %s (deadlines=%s) at now+%dms raises at 0 and is can't tell when future",
+    (field, withDeadlines, offsetMs) => {
+      const state = monitor().check(
+        T0,
+        ciState(T0, { hosts: [controllerTimeRow("failed", field, withDeadlines, offsetMs)] }),
+      );
+      if (offsetMs > 0) {
+        expect(state.active).toEqual([]);
+        expect(state.cantTell).toContainEqual(
+          expect.objectContaining({ rule: "controllerFailure", target: "runner-a" }),
+        );
+      } else {
+        expect(state.active).toMatchObject([
+          { rule: "controllerFailure", target: "runner-a", cantTell: false },
+        ]);
+      }
+    },
+  );
+
+  it.each(futureTimeCases)(
+    "healthy controller row with %s (deadlines=%s) at now+%dms clears at 0 and keeps prior failure as can't tell when future",
+    (field, withDeadlines, offsetMs) => {
+      const server = monitor();
+      const failAt = T0 - 10 * SECOND;
+      server.check(
+        failAt,
+        ciState(failAt, {
+          hosts: [
+            controllerRow("runner-a", "failed", failAt, {
+              last_successful_poll: null,
+              valid_until: 0,
+            }),
+          ],
+        }),
+      );
+      const state = server.check(
+        T0,
+        ciState(T0, { hosts: [controllerTimeRow("idle", field, withDeadlines, offsetMs)] }),
+      );
+      if (offsetMs > 0) {
+        expect(state.active).toMatchObject([
+          { rule: "controllerFailure", target: "runner-a", announcedAtMs: failAt, cantTell: true },
+        ]);
+        expect(state.cantTell).toContainEqual(
+          expect.objectContaining({ rule: "controllerFailure", target: "runner-a" }),
+        );
+      } else {
+        expect(state.active).toEqual([]);
+        expect(state.cantTell.filter(({ rule }) => rule === "controllerFailure")).toEqual([]);
+      }
+    },
+  );
 
   it("cannot tell about a healthy controller that disappears, until it returns or its rule is off", () => {
     const server = monitor();

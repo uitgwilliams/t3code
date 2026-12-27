@@ -41,8 +41,20 @@ type Messages = ReturnType<typeof useMessages>;
 
 const EMPTY_ALERTS_ATOM = Atom.make(AsyncResult.initial<MonitorAlertsState | null>());
 const GLYPH: Readonly<Record<MonitorAlertTone, readonly [string, string]>> = {
+  error: ["✕", "text-error-foreground"],
   warn: ["▲", "text-warning-foreground"],
   off: ["○", "text-muted-foreground"],
+};
+const PILL_TONE: Readonly<Record<MonitorAlertTone, string>> = {
+  error:
+    "border-error-foreground bg-(--monitor-alert-fill) text-error-foreground [--monitor-alert-fill:color-mix(in_srgb,var(--popover),var(--error)_var(--monitor-alert-tint,8%))] dark:[--monitor-alert-tint:16%]",
+  warn: "border-warning-foreground bg-(--monitor-alert-fill) text-warning-foreground [--monitor-alert-fill:color-mix(in_srgb,var(--popover),var(--warning)_var(--monitor-alert-tint,8%))] dark:[--monitor-alert-tint:16%]",
+  off: "border-muted-foreground bg-popover text-muted-foreground",
+};
+const BANNER_TONE: Readonly<Record<MonitorAlertTone, string>> = {
+  error: "border-error/30 bg-error-surface",
+  warn: "border-warning/30 bg-warning-surface",
+  off: "bg-card",
 };
 const RULE_NAME: Readonly<Record<MonitorAlertRule, readonly [string, string]>> = {
   jobWaiting: [msg("Job waiting"), msg("Job waiting")],
@@ -96,9 +108,7 @@ export function MonitorAlertCountBadge(p: {
       aria-hidden
       className={cn(
         "inline-flex h-3.5 min-w-3.5 shrink-0 items-center justify-center whitespace-nowrap rounded-full border px-0.5 text-3xs leading-none font-semibold tabular-nums",
-        p.tone === "warn"
-          ? "border-warning-foreground bg-(--monitor-alert-fill) text-warning-foreground [--monitor-alert-fill:color-mix(in_srgb,var(--popover),var(--warning)_var(--monitor-alert-tint,8%))] dark:[--monitor-alert-tint:16%]"
-          : "border-muted-foreground bg-popover text-muted-foreground",
+        PILL_TONE[p.tone ?? "off"],
         p.corner && "pointer-events-none absolute -top-0.5 right-0 translate-x-1/3",
       )}
     >
@@ -178,7 +188,7 @@ export function MonitorOverviewAlertBanner(p: {
       role="status"
       className={cn(
         "flex items-center gap-2.5 rounded-xl border px-3 py-2 text-xs",
-        tone === "warn" ? "border-warning/30 bg-warning-surface" : "bg-card",
+        BANNER_TONE[tone],
       )}
     >
       <span aria-hidden className={cn("shrink-0 font-semibold", glyphClass)}>
@@ -186,7 +196,7 @@ export function MonitorOverviewAlertBanner(p: {
       </span>
       <div className="min-w-0 flex-1">
         <p className="font-medium text-foreground">{alertHeadline(gt, m, top)}</p>
-        <p className="wrap-anywhere text-muted-foreground">{gt`${{ where }} · Since ${{ since }}`}</p>
+        <p className="wrap-anywhere text-foreground/75">{gt`${{ where }} · Since ${{ since }}`}</p>
       </div>
       <Button size="xs" variant="ghost" onClick={onAction}>
         {more > 0 ? (

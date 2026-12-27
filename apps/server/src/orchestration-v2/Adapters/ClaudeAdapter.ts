@@ -6525,6 +6525,7 @@ interface ClaudeLiveQueryContext {
   // Root messages this process streamed; what it holds beyond the history it resumed.
   readonly emittedMessageUuids: Set<string>;
   transcriptPath: string | undefined;
+  promptSuggestionFlagSuppressed: boolean;
 }
 
 // Once T3 stops the process or its output ends, it takes no further input.
@@ -16767,6 +16768,31 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   }),
                 );
             }
+            const suppressPromptSuggestionFlag =
+              existing.options.promptSuggestions === true && turnInput.isProjectLead === true;
+            if (
+              existing.options.promptSuggestions === true &&
+              existing.promptSuggestionFlagSuppressed !== suppressPromptSuggestionFlag
+            ) {
+              // Suppress Claude CLI suggestion generation on a warm process without restarting it.
+              yield* existing.query
+                .applyFlagSettings({
+                  promptSuggestionEnabled: suppressPromptSuggestionFlag ? false : null,
+                })
+                .pipe(
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      existing.promptSuggestionFlagSuppressed = suppressPromptSuggestionFlag;
+                    }),
+                  ),
+                  Effect.catchTags({
+                    ClaudeAgentSdkQueryRunnerError: (cause) =>
+                      Effect.logDebug("orchestration-v2.claude-prompt-suggestion-flag-refused", {
+                        cause,
+                      }),
+                  }),
+                );
+            }
             if (
               (yield* Ref.get(queryContext)) === existing &&
               !hasClaudeQueryEnded(existing) &&
@@ -17061,6 +17087,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             ),
             emittedMessageUuids: new Set(),
             transcriptPath: undefined,
+            promptSuggestionFlagSuppressed: false,
           };
           // One step, so the replaced process cannot exit between the install and the handoff.
           yield* Ref.update(queryContext, (replaced) => {

@@ -25,6 +25,7 @@ import type {
   ProviderReplayEntry,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { PROVIDER_RETRY_BUDGET_MS } from "@t3tools/provider-core/server/failure";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -52,6 +53,7 @@ import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { openCode2ReplayAdapter } from "./OpenCode2Adapter.testkit.ts";
@@ -264,6 +266,7 @@ const reasoningEv = (
   });
 const delivered = (inboxID: string) =>
   ev("session.inbox.delivered", { sessionID: SESSION, inboxID });
+const decodeUsage = Schema.decodeEffect(TurnTokenUsage);
 const stepStarted = (
   msg = ASSISTANT,
   label?: string,
@@ -507,6 +510,7 @@ type ResumedOpts = ReplayOpts & {
   readonly pendingBackgroundTasks?: OrchestrationV2ProviderThread["pendingBackgroundTasks"];
   readonly goal?: OrchestrationV2ProviderThread["goal"];
   readonly supervised?: boolean;
+  readonly activeSessions?: Record<string, unknown>;
 };
 
 const openHarness = Effect.fn("openHarness")(function* (
@@ -535,7 +539,7 @@ const openResumed = Effect.fn("openResumed")(function* (
         sessionInfo({ permissions: opts?.external ? externalT3Rules : t3Rules }),
       ),
       ...openRequests(),
-      ...(opts?.external ? [] : activeSeq()),
+      ...(opts?.external ? [] : activeSeq(opts?.activeSessions)),
       ...(opts?.version === "2.2.5" || opts?.version === "2.2.6"
         ? req("rpc.call", "<any>", { output: null })
         : []),
@@ -573,6 +577,26 @@ const openResumed = Effect.fn("openResumed")(function* (
   });
   return { harness, thread, session: harness.session };
 });
+
+const openFresh = Effect.fnUntraced(function* (
+  entries: ReadonlyArray<ProviderReplayEntry>,
+  opts?: ReplayOpts,
+) {
+  const harness = yield* openHarness(
+    [
+      ...opening,
+      ...reqData("session.create", "<any>", sessionInfo()),
+      ...withInstructions(entries),
+    ],
+    opts,
+  );
+  const thread = yield* harness.ensureThread({ threadId, runtimePolicy: policy() });
+  return { harness, thread };
+});
+const finishedUsage = (harness: Effect.Success<ReturnType<typeof openHarness>>) =>
+  harness
+    .providerTurns()
+    .findLast((turn) => turn.runAttemptId !== null && turn.completedAt !== null)?.turnTokenUsage;
 
 const childCreated = (child: string, ov: Record<string, unknown> = {}) => ({
   sessionID: child,
@@ -782,14 +806,38 @@ const setMcpSession = (
     ...(tools ? { tools } : {}),
   });
 
+const trialSelection: ModelSelection = {
+  instanceId,
+  model: "opencode-go/deepseek-v4.1-flash",
+  options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" }],
+};
+const trialServer =
+  (o: {
+    writeBack: Effect.Effect<void>;
+    checkAdmission: Effect.Effect<void, OpenCodeRuntimeError>;
+  }): NonNullable<NonNullable<ReplayOpts>["makeTrialServer"]> =>
+  (server) =>
+  (mode) =>
+    Effect.succeed({
+      server,
+      sandbox: {
+        mode,
+        cwd: WORK,
+        model: trialSelection.model,
+        command: "",
+        argv: [],
+        checkInputs: () => Effect.void,
+        writeBack: o.writeBack,
+      },
+      checkAdmission: o.checkAdmission,
+      enrolledProjects: [],
+      allowGeneral: true,
+    });
+
 it.layer(testLayer)("OpenCode2 adapter", (it) => {
   it.effect("keeps MCP credentials out of trials and rechecks admission during a session", () =>
     Effect.gen(function* () {
-      const modelSelection: ModelSelection = {
-        instanceId,
-        model: "opencode-go/deepseek-v4.1-flash",
-        options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" }],
-      };
+      const modelSelection = trialSelection;
       const sessions = yield* McpProviderSessions.McpProviderSessions;
       yield* sessions.set({
         environmentId: EnvironmentId.make("environment:opencode2-adapter"),
@@ -833,31 +881,19 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         {
           modelSelection,
           replayGate: gate,
-          makeTrialServer: (server) => (mode) =>
-            Effect.succeed({
-              server,
-              sandbox: {
-                mode,
-                cwd: WORK,
-                model: modelSelection.model,
-                command: "",
-                argv: [],
-                checkInputs: () => Effect.void,
-                writeBack: Effect.sync(() => {
-                  writes++;
-                }),
-              },
-              checkAdmission: Effect.suspend(() =>
-                killSwitch
-                  ? new OpenCodeRuntimeError({
-                      operation: "trialSandbox",
-                      detail: "Trial kill switch is on.",
-                    })
-                  : Effect.void,
-              ),
-              enrolledProjects: [],
-              allowGeneral: true,
+          makeTrialServer: trialServer({
+            writeBack: Effect.sync(() => {
+              writes++;
             }),
+            checkAdmission: Effect.suspend(() =>
+              killSwitch
+                ? new OpenCodeRuntimeError({
+                    operation: "trialSandbox",
+                    detail: "Trial kill switch is on.",
+                  })
+                : Effect.void,
+            ),
+          }),
         },
       ).pipe(
         Effect.provideService(McpProviderSessions.McpProviderSessions, {
@@ -892,6 +928,69 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       assert.strictEqual(sessionReads, 0);
       assert.strictEqual(writes, 0);
     }),
+  );
+
+  // The client sends an unset title as null. The replay server fails the test on any request not
+  // listed, so nothing else can ask for a title.
+  it.effect.each([
+    { kind: "trial", modelSelection: trialSelection, created: { title: "T3 Code trial" } },
+    { kind: "ordinary", modelSelection: bigPickle, created: { title: null } },
+  ])(
+    "creates a session whose title OpenCode generates only outside trials ($kind)",
+    ({ modelSelection, created }) =>
+      Effect.gen(function* () {
+        const [providerID, id] = modelSelection.model.split("/");
+        const harness = yield* AdapterHarness.open(
+          yield* openCode2ReplayAdapter(
+            [
+              ...opening,
+              ...reqData(
+                "session.create",
+                {
+                  ...created,
+                  location: { directory: WORK },
+                  model: { providerID, id },
+                  permissions: "<any>",
+                },
+                sessionInfo({
+                  model: { providerID, id, variant: "default" },
+                  title: created.title ?? undefined,
+                }),
+              ),
+              ...req(
+                "session.update",
+                { sessionID: SESSION, title: "Renamed" },
+                { status: 500, body: { _tag: "UnknownError", message: "Title not saved" } },
+              ),
+              ...withInstructions([...promptSeq(), execOk()]),
+            ],
+            {
+              modelSelection,
+              makeTrialServer: trialServer({
+                writeBack: Effect.void,
+                checkAdmission: Effect.void,
+              }),
+            },
+          ),
+          { threadId, providerSessionId, modelSelection, runtimePolicy: policy() },
+        );
+        const thread = yield* harness.ensureThread({ threadId, runtimePolicy: policy() });
+        yield* harness.session.startTurn({
+          appThread: { ...thread.appThread, title: "Renamed", titleRenamed: true },
+          threadId,
+          modelSelection,
+          runtimePolicy: policy(),
+          runId: RunId.make("run:title"),
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: RunAttemptId.make("att:title"),
+          rootNodeId: NodeId.make("node:title"),
+          providerThread: thread.currentProviderThread(),
+          message: AdapterHarness.turnMessage("hi"),
+        });
+        const terminal = yield* harness.awaitEventOf("turn.terminal", () => true);
+        assert.equal(terminal.status, "completed");
+      }),
   );
 
   it.effect("switches model and variant when changed", () =>
@@ -2886,7 +2985,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     "ends a turn finished during disconnect with the server's outcome and partial usage",
     () =>
       Effect.gen(function* () {
-        const { harness, thread } = yield* openResumed([
+        const { harness, thread } = yield* openFresh([
           ...promptSeq("<any>", PROMPT_ID),
           stepStarted("msg_before_gap"),
           stepEnded(
@@ -2904,6 +3003,7 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         const settled = harness.providerTurns().findLast((t) => t.completedAt !== null);
         const usage = settled?.turnTokenUsage;
         assert.deepInclude(usage, { usageStatus: "partial", inputTokens: 100, outputTokens: 10 });
+        assert.equal(usage?.rawCostComplete, false);
         assert.notProperty(usage, "models");
         assert.isUndefined(settled?.model);
       }),
@@ -4642,6 +4742,182 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
     }),
   );
 
+  const usage = { input: 100, output: 20, reasoning: 0, cache: { read: 0, write: 0 } };
+  const noUsage = { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } };
+  const costed = (msg: string, cost = 0) => [stepStarted(msg), stepEnded(usage, "stop", msg, cost)];
+  const unreadableStep = ev("session.step.ended", { sessionID: SESSION, cost: "free" });
+  it.effect("reports complete cost only for the first turn of a fresh session", () =>
+    Effect.gen(function* () {
+      const { harness, thread } = yield* openFresh([
+        ...promptSeq(),
+        ...costed("msg_a", 0.25),
+        ...costed("msg_b", 0.5),
+        ...costed("msg_c"),
+        ev("session.step.hologram", { sessionID: SESSION }),
+        execOk(),
+        ...promptSeq(),
+        ...costed("msg_d", 0.125),
+        execOk(),
+      ]);
+      yield* thread.turn("hi");
+      assert.deepInclude(finishedUsage(harness), { rawCostComplete: true, rawCostUsd: 0.75 });
+      yield* thread.turn("again");
+      assert.deepInclude(finishedUsage(harness), { rawCostComplete: false, rawCostUsd: 0.125 });
+    }),
+  );
+
+  it.effect(
+    "excludes the cost of an execution joined after resuming an already running session",
+    () =>
+      Effect.gen(function* () {
+        const { harness, thread } = yield* openResumed(
+          [...promptSeq(), ...costed("msg_tail", 0.1), execOk()],
+          { activeSessions: { [SESSION]: { type: "running" } } },
+        );
+        assert.equal((yield* thread.turn("hi")).terminal.status, "completed");
+        assert.deepInclude(finishedUsage(harness), { rawCostUsd: 0.1, rawCostComplete: false });
+      }),
+  );
+
+  it.effect("excludes the cost of an execution joined after reconnect drops a running wake", () =>
+    Effect.gen(function* () {
+      const gate = makeProviderReplayGate(["first-wake"]);
+      const offered = yield* Deferred.make<void>();
+      const { harness, thread } = yield* openFresh(
+        [
+          ev("session.execution.started", { sessionID: SESSION }, "first-wake"),
+          ...costed("msg_before_gap", 0.5),
+          { type: "runtime_exit", status: "success" },
+          out("event.subscribe"),
+          ...activeSeq({ [SESSION]: { type: "running" } }),
+          ...openRequests(),
+          ...reqData("session.get", { sessionID: SESSION }, sessionInfo()),
+          ...promptSeq(),
+          ...costed("msg_tail", 0.1),
+          execOk(),
+        ],
+        { replayGate: gate },
+      ).pipe(offerLayer(() => Deferred.succeed(offered, undefined).pipe(Effect.asVoid)));
+      assert.isTrue(gate.release("first-wake"));
+      yield* Deferred.await(offered);
+      yield* harness.awaitEventOf(
+        "provider_session.updated",
+        (event) => event.providerSession.startupPhase === "connecting",
+      );
+      assert.equal((yield* thread.turn("hi")).terminal.status, "completed");
+      assert.deepInclude(finishedUsage(harness), { rawCostUsd: 0.1, rawCostComplete: false });
+    }),
+  );
+
+  it.effect("invalidates cost when resuming a session that is still loaded", () =>
+    Effect.gen(function* () {
+      const { harness, thread } = yield* openFresh([
+        ...reqData("session.get", { sessionID: SESSION }, sessionInfo()),
+        ...promptSeq(),
+        ...costed("msg_a", 0.5),
+        execOk(),
+      ]);
+      yield* harness.session.resumeThread({ providerThread: thread.currentProviderThread() });
+      yield* thread.turn("hi");
+      assert.deepInclude(finishedUsage(harness), { rawCostUsd: 0.5, rawCostComplete: false });
+    }),
+  );
+
+  it.effect("invalidates cost when a fresh session wakes before its first turn", () =>
+    Effect.gen(function* () {
+      const gate = makeProviderReplayGate(["first-wake"]);
+      const offered =
+        yield* Deferred.make<ProviderContinuationRequests.ProviderContinuationRequest>();
+      const { harness, thread } = yield* openFresh(
+        [
+          ev("session.execution.started", { sessionID: SESSION }, "first-wake"),
+          ...costed("msg_a", 0.5),
+          execOk(),
+        ],
+        { replayGate: gate },
+      ).pipe(offerLayer((offer) => Deferred.succeed(offered, offer).pipe(Effect.asVoid)));
+      assert.isTrue(gate.release("first-wake"));
+      yield* (yield* startContinuation(thread, yield* Deferred.await(offered))).awaitTerminal();
+      assert.deepInclude(finishedUsage(harness), { rawCostUsd: 0.5, rawCostComplete: false });
+    }),
+  );
+
+  it.effect.each([
+    {
+      name: "zero cost has no tokens",
+      events: [stepStarted("msg_b"), stepEnded(noUsage, "stop", "msg_b")],
+    },
+    {
+      name: "one step lost its start and another its end",
+      events: [stepEnded(usage, "stop", "msg_b"), stepStarted("msg_c")],
+    },
+    {
+      name: "a step has no cost",
+      events: [
+        stepStarted("msg_b"),
+        ev("session.step.ended", {
+          sessionID: SESSION,
+          assistantMessageID: "msg_b",
+          finish: "stop",
+          tokens: usage,
+        }),
+      ],
+    },
+    {
+      name: "a child session was created",
+      events: [ev("session.created", childCreated(CHILD))],
+    },
+    {
+      name: "a subagent ran",
+      events: [...subagentStart(SESSION, "call-background", CHILD, "Sleep"), returnedRunning()],
+    },
+    {
+      name: "compaction reported zero",
+      events: [
+        ev("session.compaction.started", { sessionID: SESSION, reason: "auto", recent: "" }),
+        ev("session.compaction.ended", {
+          sessionID: SESSION,
+          reason: "auto",
+          text: "Summary",
+          recent: "",
+          cost: 0,
+          tokens: usage,
+        }),
+      ],
+    },
+    {
+      name: "an unreadable step arrived",
+      events: [unreadableStep],
+      usageStatus: "complete" as const,
+    },
+  ])("cannot report a complete first-turn cost when $name", ({ events, usageStatus }) =>
+    Effect.gen(function* () {
+      const { harness, thread } = yield* openFresh([
+        ...promptSeq(),
+        ...costed("msg_a", 0.5),
+        ...events,
+        execOk(),
+      ]);
+      yield* thread.turn("hi");
+      assert.deepInclude(finishedUsage(harness), {
+        rawCostUsd: 0.5,
+        rawCostComplete: false,
+        ...(usageStatus === undefined ? {} : { usageStatus }),
+      });
+    }),
+  );
+
+  it.effect("leaves rawCostComplete absent on a stored record without it", () =>
+    Effect.gen(function* () {
+      const stored = yield* decodeUsage({
+        usageScope: "main_agent",
+        usageStatus: "unavailable",
+        hasSubagents: false,
+        rawCostUsd: 0,
+      });
+      assert.notProperty(stored, "rawCostComplete");
+    }),
+  );
   it.effect("reads snapshot history and reports cache writes as cache creation", () =>
     Effect.gen(function* () {
       const history = {
