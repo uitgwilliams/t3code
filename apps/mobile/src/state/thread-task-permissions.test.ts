@@ -625,7 +625,11 @@ describe("mobile task permissions", () => {
     state.draft = sent;
     const restoring = useThreadComposerState({ startSideChat });
     expect(await restoring.onSendMessage()).toBeNull();
-    expect(state.holdDraft).toHaveBeenCalledWith("secondary:thread", sent);
+    expect(state.holdDraft).toHaveBeenCalledWith(
+      "secondary:thread",
+      sent,
+      state.thread.runtimeMode,
+    );
     expect(state.finishDraft).toHaveBeenCalledExactlyOnceWith(true);
     expect(state.enqueue).not.toHaveBeenCalled();
     expect(heldDuringStart).toEqual(["file:///shot.png"]);
@@ -680,6 +684,7 @@ describe("mobile task permissions", () => {
       expect(state.holdDraft).toHaveBeenCalledWith(
         "secondary:thread",
         expect.objectContaining({ text: state.draft.text, runtimeMode: "auto" }),
+        state.thread.runtimeMode,
       );
       expect(state.finishDraft).not.toHaveBeenCalled();
     } finally {
@@ -687,6 +692,26 @@ describe("mobile task permissions", () => {
       await queued.promise;
     }
     expect(state.finishDraft).toHaveBeenCalledExactlyOnceWith(false);
+    expect(state.finishDraft).toHaveBeenCalledBefore(state.flushDrafts);
+  });
+
+  it("captures the thread mode for recovery when ordinary enqueue fails during newer typing", async () => {
+    state.grantedEnvironments.add("secondary");
+    state.draft.runtimeMode = "approval-required";
+    const queued = Promise.withResolvers<void>();
+    state.enqueue.mockReturnValueOnce(queued.promise);
+
+    expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
+    state.draft = { ...state.draft, text: "Typed while waiting", runtimeMode: undefined };
+    queued.reject(new Error("Outbox write failed"));
+    await queued.promise.catch(() => {});
+
+    expect(state.holdDraft).toHaveBeenCalledWith(
+      "secondary:thread",
+      expect.objectContaining({ text: "Keep my draft", runtimeMode: "approval-required" }),
+      "full-access",
+    );
+    expect(state.finishDraft).toHaveBeenCalledExactlyOnceWith(true);
     expect(state.finishDraft).toHaveBeenCalledBefore(state.flushDrafts);
   });
 
@@ -1649,6 +1674,7 @@ describe("mobile handoff preview and submission", () => {
         attachments: [attachment],
         runtimeMode: undefined,
       }),
+      state.thread.runtimeMode,
     );
     expect(state.finishDraft).toHaveBeenCalledExactlyOnceWith(true);
     expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toContain(
@@ -1707,6 +1733,7 @@ describe("mobile handoff preview and submission", () => {
     expect(state.holdDraft).toHaveBeenCalledWith(
       workerKey,
       expect.objectContaining({ text: "Status for remote PM", attachments: [attachment] }),
+      state.thread.runtimeMode,
     );
     expect(state.finishDraft).toHaveBeenCalledExactlyOnceWith(true);
     expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toMatch(

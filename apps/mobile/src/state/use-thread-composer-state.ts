@@ -873,7 +873,7 @@ export function useThreadComposerState(input: {
     }
 
     const holdSentDraft = (runtimeMode?: RuntimeMode, clearRuntimeMode = false) => {
-      const release = keepUnsentMessage(threadKey, { ...draft, runtimeMode });
+      const release = keepUnsentMessage(threadKey, { ...draft, runtimeMode }, thread.runtimeMode);
       clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true, clearRuntimeMode });
       return (restore = false) => {
         const active = release(restore);

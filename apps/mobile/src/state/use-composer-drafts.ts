@@ -32,6 +32,7 @@ import {
   type ModelSelection,
 } from "@t3tools/contracts/modelSelection";
 import {
+  isRuntimeModeAbove,
   ProviderInteractionMode as ProviderInteractionModeSchema,
   RuntimeMode as RuntimeModeSchema,
   type ProviderInteractionMode,
@@ -743,33 +744,146 @@ let loadPromise: Promise<void> | null = null;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let persistRetryNeeded = false;
 const persistenceQueue = new SerializedAsyncQueue();
-const unsentMessages = new Set<{ key: string; draft: ComposerDraft }>();
+interface UnsentMessage {
+  key: string;
+  draft: ComposerDraft;
+  threadModeAtSend: RuntimeMode;
+  liveThreadMode: RuntimeMode;
+  liveText: string;
+  textOffset: number;
+  precedingAttachmentIds: ReadonlySet<string>;
+}
 
-function prependDraft(draft: ComposerDraft, sent: ComposerDraft, restore = false): ComposerDraft {
-  const text = [sent.text, draft.text].filter(Boolean).join("\n\n");
-  return {
-    ...draft,
+const unsentMessages = new Set<UnsentMessage>();
+const DRAFT_SEPARATOR = "\n\n";
+
+function recoveryOffset(message: UnsentMessage, text: string): number {
+  const { liveText, textOffset } = message;
+  if (textOffset === 0 || text === liveText) return textOffset;
+
+  // Keep the insertion point within the current text, including edits to an earlier recovered send.
+  let start = 0;
+  while (start < textOffset && liveText[start] === text[start]) start++;
+  if (start === textOffset) return textOffset;
+  const laterText = liveText.slice(textOffset);
+  if (laterText && text.endsWith(laterText)) return text.length - laterText.length;
+
+  let oldEnd = liveText.length;
+  let newEnd = text.length;
+  while (oldEnd > start && newEnd > start && liveText[oldEnd - 1] === text[newEnd - 1]) {
+    oldEnd--;
+    newEnd--;
+  }
+  return oldEnd <= textOffset ? textOffset + newEnd - oldEnd : start;
+}
+
+function recoveredRuntimeMode(
+  live: ComposerDraft,
+  message: UnsentMessage,
+  onlyHeldMessage: boolean,
+): RuntimeMode | undefined {
+  const { draft: sent, threadModeAtSend, liveThreadMode } = message;
+  if (!live.text && !live.attachments.length && live.runtimeMode === undefined) {
+    return onlyHeldMessage || !isRuntimeModeAbove(liveThreadMode, threadModeAtSend)
+      ? sent.runtimeMode
+      : (sent.runtimeMode ?? threadModeAtSend);
+  }
+  const sentMode = sent.runtimeMode ?? threadModeAtSend;
+  const liveMode = live.runtimeMode ?? liveThreadMode;
+  const mode = isRuntimeModeAbove(liveMode, sentMode) ? sentMode : liveMode;
+  return mode === liveThreadMode ? undefined : mode;
+}
+
+function insertHeldMessage(
+  live: ComposerDraft,
+  message: UnsentMessage,
+  offset: number,
+  onlyHeldMessage: boolean,
+) {
+  const { draft: sent, precedingAttachmentIds } = message;
+  const before = live.text.slice(0, offset);
+  const after = live.text.slice(offset);
+  const leading = before && !before.endsWith(DRAFT_SEPARATOR) ? DRAFT_SEPARATOR : "";
+  const trailing = after && !(before && after.startsWith(DRAFT_SEPARATOR)) ? DRAFT_SEPARATOR : "";
+  const inserted = sent.text ? leading + sent.text + trailing : "";
+  const text = before + inserted + after;
+
+  const attachmentOffset =
+    live.attachments.findLastIndex(({ id }) => precedingAttachmentIds.has(id)) + 1;
+  const leadingAttachments = mergeSavedDraftAttachments(
+    live.attachments.slice(0, attachmentOffset),
+    sent.attachments,
+  );
+  const context = mergeReferencedComposerContext(
     text,
-    context: mergeReferencedComposerContext(text, sent.context, draft.context),
-    attachments: mergeSavedDraftAttachments(sent.attachments, draft.attachments),
-    // A saved draft can combine several sends, each with its own permission pick.
-    runtimeMode:
-      (restore ? draft.runtimeMode : undefined) ??
-      (draft.text || draft.attachments.length ? undefined : sent.runtimeMode),
+    referencedComposerContext(before, live.context),
+    mergeReferencedComposerContext(
+      text,
+      sent.context,
+      referencedComposerContext(after, live.context),
+    ),
+  );
+  return {
+    insertedLength: inserted.length,
+    leadingAttachments,
+    draft: {
+      ...live,
+      text,
+      context,
+      attachments: mergeSavedDraftAttachments(
+        leadingAttachments,
+        live.attachments.slice(attachmentOffset),
+      ),
+      runtimeMode: recoveredRuntimeMode(live, message, onlyHeldMessage),
+    },
   };
 }
 
-export function keepUnsentMessage(key: string, draft: ComposerDraft) {
-  const message = { key, draft };
+export function keepUnsentMessage(key: string, draft: ComposerDraft, threadMode: RuntimeMode) {
+  for (const pending of unsentMessages) {
+    if (pending.key === key) pending.liveThreadMode = threadMode;
+  }
+  const message: UnsentMessage = {
+    key,
+    draft,
+    threadModeAtSend: threadMode,
+    liveThreadMode: threadMode,
+    liveText: draft.text,
+    textOffset: 0,
+    precedingAttachmentIds: new Set(),
+  };
   unsentMessages.add(message);
   schedulePersistComposerState();
   return (restore = false) => {
-    if (!unsentMessages.delete(message)) return false;
+    if (!unsentMessages.has(message)) return false;
     if (restore) {
-      updateComposerDrafts((current) => ({
-        ...current,
-        [key]: prependDraft(current[key] ?? EMPTY_DRAFT, draft, true),
-      }));
+      const current = appAtomRegistry.get(composerDraftsAtom);
+      const live = current[key] ?? EMPTY_DRAFT;
+      const offset = recoveryOffset(message, live.text);
+      const onlyHeldMessage = !Array.from(unsentMessages).some(
+        (pending) => pending !== message && pending.key === key,
+      );
+      const recovered = insertHeldMessage(live, message, offset, onlyHeldMessage);
+      let afterRestored = false;
+      for (const pending of unsentMessages) {
+        if (pending === message) {
+          afterRestored = true;
+        } else if (pending.key === key) {
+          pending.textOffset =
+            recoveryOffset(pending, live.text) + (afterRestored ? recovered.insertedLength : 0);
+          pending.liveText = recovered.draft.text;
+          if (afterRestored) {
+            pending.precedingAttachmentIds = new Set([
+              ...pending.precedingAttachmentIds,
+              ...recovered.leadingAttachments.map(({ id }) => id),
+            ]);
+          }
+        }
+      }
+      unsentMessages.delete(message);
+      appAtomRegistry.set(composerDraftsAtom, { ...current, [key]: recovered.draft });
+    } else {
+      unsentMessages.delete(message);
     }
     schedulePersistComposerState();
     return true;
@@ -1076,9 +1190,21 @@ async function writePersistedComposerState(): Promise<void> {
   try {
     const file = await getComposerDraftsFile();
     operation = "encode";
-    const drafts = { ...appAtomRegistry.get(composerDraftsAtom) };
-    for (const { key, draft } of [...unsentMessages].reverse()) {
-      drafts[key] = prependDraft(drafts[key] ?? EMPTY_DRAFT, draft);
+    const liveDrafts = appAtomRegistry.get(composerDraftsAtom);
+    const drafts = { ...liveDrafts };
+    const holdsPerDraft = new Map<string, number>();
+    for (const { key } of unsentMessages) {
+      holdsPerDraft.set(key, (holdsPerDraft.get(key) ?? 0) + 1);
+    }
+    for (const message of [...unsentMessages].reverse()) {
+      const { key } = message;
+      const offset = recoveryOffset(message, (liveDrafts[key] ?? EMPTY_DRAFT).text);
+      drafts[key] = insertHeldMessage(
+        drafts[key] ?? EMPTY_DRAFT,
+        message,
+        offset,
+        holdsPerDraft.get(key) === 1,
+      ).draft;
     }
     const stickyModelSelection = appAtomRegistry.get(stickyComposerModelSelectionAtom);
     const cloudDrafts = appAtomRegistry.get(composerCloudDraftsAtom);
@@ -1653,6 +1779,19 @@ function updateComposerDrafts(
   const next = update(current);
   if (next === current) {
     return;
+  }
+  for (const message of unsentMessages) {
+    const live = next[message.key] ?? EMPTY_DRAFT;
+    message.textOffset = recoveryOffset(message, live.text);
+    message.liveText = live.text;
+    if (
+      message.precedingAttachmentIds.size > 0 &&
+      live.attachments !== current[message.key]?.attachments
+    ) {
+      message.precedingAttachmentIds = new Set(
+        live.attachments.flatMap(({ id }) => (message.precedingAttachmentIds.has(id) ? [id] : [])),
+      );
+    }
   }
   appAtomRegistry.set(composerDraftsAtom, next);
   schedulePersistComposerState();

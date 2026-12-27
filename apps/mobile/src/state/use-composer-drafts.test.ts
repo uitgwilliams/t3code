@@ -1933,10 +1933,10 @@ describe("mobile composer drafts", () => {
       decodePersistedComposerState(JSON.parse(composerDraftFileMocks.getDocument())).drafts[key];
 
     setComposerDraftText(key, "First send");
-    const first = keepUnsentMessage(key, getComposerDraftSnapshot(key));
+    const first = keepUnsentMessage(key, getComposerDraftSnapshot(key), "approval-required");
     clearComposerDraftContent(key, { deferAttachmentCleanup: true });
     appAtomRegistry.set(composerDraftsAtom, { [key]: second });
-    const finishSecond = keepUnsentMessage(key, second);
+    const finishSecond = keepUnsentMessage(key, second, "approval-required");
     clearComposerDraftContent(key, { deferAttachmentCleanup: true });
     setComposerDraftText(key, "New text");
 
@@ -1973,7 +1973,7 @@ describe("mobile composer drafts", () => {
       const environmentId = EnvironmentId.make("environment-1");
       const key = `${environmentId}:thread-1`;
       setComposerDraftText(key, "In flight");
-      const finish = keepUnsentMessage(key, getComposerDraftSnapshot(key));
+      const finish = keepUnsentMessage(key, getComposerDraftSnapshot(key), "approval-required");
       clearComposerDraftContent(key);
       await flushComposerDrafts();
       expect(JSON.parse(composerDraftFileMocks.getDocument()).drafts[key]?.text).toBe("In flight");
@@ -1995,7 +1995,7 @@ describe("mobile composer drafts", () => {
     const key = "environment-1:thread-1";
     setComposerDraftText(key, "Picked full access for this");
     updateComposerDraftSettings(key, { runtimeMode: "full-access" });
-    const finish = keepUnsentMessage(key, getComposerDraftSnapshot(key));
+    const finish = keepUnsentMessage(key, getComposerDraftSnapshot(key), "approval-required");
     clearComposerDraftContent(key, { clearRuntimeMode: true });
     const saved = () => JSON.parse(composerDraftFileMocks.getDocument()).drafts[key];
     await flushComposerDrafts();
@@ -2009,6 +2009,151 @@ describe("mobile composer drafts", () => {
     await flushComposerDrafts();
     expect(saved().runtimeMode).toBeUndefined();
     expect(getComposerDraftSnapshot(key).runtimeMode).toBeUndefined();
+  });
+
+  function holdDraftForSend(
+    key: string,
+    text: string,
+    runtimeMode?: ComposerDraft["runtimeMode"],
+    keepPick = false,
+  ) {
+    setComposerDraftText(key, text);
+    updateComposerDraftSettings(key, { runtimeMode });
+    const finish = keepUnsentMessage(key, getComposerDraftSnapshot(key), "full-access");
+    clearComposerDraftContent(key, { clearRuntimeMode: !keepPick });
+    return finish;
+  }
+
+  function savedDraft(key: string) {
+    return decodePersistedComposerState(JSON.parse(composerDraftFileMocks.getDocument())).drafts[
+      key
+    ];
+  }
+
+  it.each([undefined, "full-access"] as const)(
+    "keeps approval required after a failed ordinary send with newer text picked at %s",
+    async (nextMode) => {
+      vi.useFakeTimers({ toFake: ["Date"], now: 0 });
+      const key = "environment-1:thread-1";
+      const finish = holdDraftForSend(key, "Sent with approval", "approval-required");
+      setComposerDraftText(key, "Typed while waiting");
+      updateComposerDraftSettings(key, { runtimeMode: nextMode });
+
+      finish(true);
+      const expected = {
+        text: "Sent with approval\n\nTyped while waiting",
+        runtimeMode: "approval-required",
+      };
+      expect(getComposerDraftSnapshot(key)).toMatchObject(expected);
+      await flushComposerDrafts();
+      expect(savedDraft(key)).toMatchObject(expected);
+    },
+  );
+
+  it("saves and reloads a pending side chat with its stricter pick and newer typing", async () => {
+    using _load = vi.spyOn(threadOutboxManager, "load").mockResolvedValue(true);
+    vi.useFakeTimers({ toFake: ["Date"], now: 0 });
+    const key = "environment-1:thread-1";
+    holdDraftForSend(key, "/side Check this", "approval-required", true);
+    setComposerDraftText(key, "Follow-up");
+
+    await flushComposerDrafts();
+    const expected = { text: "/side Check this\n\nFollow-up", runtimeMode: "approval-required" };
+    expect(savedDraft(key)).toMatchObject(expected);
+    appAtomRegistry.set(composerDraftsAtom, {});
+    resetComposerDraftsLoadState();
+    await waitForComposerDraftsLoaded();
+    expect(getComposerDraftSnapshot(key)).toMatchObject(expected);
+  });
+
+  it("includes a new permission pick on an empty live draft when saving a pending send", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 0 });
+    const key = "environment-1:thread-1";
+    holdDraftForSend(key, "Pending");
+    updateComposerDraftSettings(key, { runtimeMode: "approval-required" });
+
+    await flushComposerDrafts();
+    expect(savedDraft(key)).toMatchObject({ text: "Pending", runtimeMode: "approval-required" });
+    setComposerDraftText(key, "Next");
+    await flushComposerDrafts();
+    expect(savedDraft(key)).toMatchObject({
+      text: "Pending\n\nNext",
+      runtimeMode: "approval-required",
+    });
+  });
+
+  it.each(["first", "second"] as const)(
+    "keeps failed sends ordered when the %s fails first, including typing between failures",
+    async (firstFailure) => {
+      vi.useFakeTimers({ toFake: ["Date"], now: 0 });
+      const key = "environment-1:thread-1";
+      const first = holdDraftForSend(key, "First", "approval-required");
+      const second = holdDraftForSend(key, "Second");
+      setComposerDraftText(key, "New text");
+      const failures =
+        firstFailure === "first" ? ([first, second] as const) : ([second, first] as const);
+
+      failures[0](true);
+      const firstRestored = firstFailure === "first" ? "First" : "Second";
+      expect(getComposerDraftSnapshot(key).text).toBe(`${firstRestored}\n\nNew text`);
+      await flushComposerDrafts();
+      expect(savedDraft(key)).toMatchObject({
+        text: "First\n\nSecond\n\nNew text",
+        runtimeMode: "approval-required",
+      });
+
+      setComposerDraftText(key, `${firstRestored}\n\nNew text plus more`);
+      failures[1](true);
+      const expected = {
+        text: "First\n\nSecond\n\nNew text plus more",
+        runtimeMode: "approval-required",
+      };
+      expect(getComposerDraftSnapshot(key)).toMatchObject(expected);
+      await flushComposerDrafts();
+      expect(savedDraft(key)).toMatchObject(expected);
+    },
+  );
+
+  it("drops a successful later send and keeps the failed earlier send once", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 0 });
+    const key = "environment-1:thread-1";
+    const first = holdDraftForSend(key, "First");
+    const second = holdDraftForSend(key, "Second");
+    setComposerDraftText(key, "New text");
+
+    first(true);
+    await flushComposerDrafts();
+    expect(savedDraft(key)?.text).toBe("First\n\nSecond\n\nNew text");
+    second();
+    await flushComposerDrafts();
+    expect(savedDraft(key)?.text).toBe("First\n\nNew text");
+    expect(getComposerDraftSnapshot(key).text).toBe("First\n\nNew text");
+  });
+
+  it("keeps three sends in order and does not bring back deleted recovered text", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 0 });
+    const key = "environment-1:thread-1";
+    const first = holdDraftForSend(key, "First");
+    const second = holdDraftForSend(key, "Second", "approval-required");
+    const third = holdDraftForSend(key, "Third", "auto");
+    setComposerDraftText(key, "Second follow-up");
+
+    await flushComposerDrafts();
+    expect(savedDraft(key)).toMatchObject({
+      text: "First\n\nSecond\n\nThird\n\nSecond follow-up",
+      runtimeMode: "approval-required",
+    });
+
+    second(true);
+    setComposerDraftText(key, "Second edited\n\nSecond follow-up");
+    first(true);
+    await flushComposerDrafts();
+    expect(savedDraft(key)?.text).toBe("First\n\nSecond edited\n\nThird\n\nSecond follow-up");
+    setComposerDraftText(key, "First\n\nSecond follow-up");
+    third(true);
+    await flushComposerDrafts();
+    expect(savedDraft(key)?.text).toBe("First\n\nThird\n\nSecond follow-up");
+    expect(getComposerDraftSnapshot(key).text).toBe("First\n\nThird\n\nSecond follow-up");
   });
 
   it("restores the pre-merge snapshot when the draft is untouched since the merge", () => {
