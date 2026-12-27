@@ -761,6 +761,13 @@ function recoveryOffset(message: UnsentMessage, text: string): number {
   const { liveText, textOffset } = message;
   if (textOffset === 0 || text === liveText) return textOffset;
 
+  const offset = editedOffset(liveText, textOffset, text);
+  if (offset === 0 || text.endsWith(DRAFT_SEPARATOR, offset)) return offset;
+  const nextBreak = text.indexOf(DRAFT_SEPARATOR, offset);
+  return nextBreak === -1 ? text.length : nextBreak;
+}
+
+function editedOffset(liveText: string, textOffset: number, text: string): number {
   // Keep the insertion point within the current text, including edits to an earlier recovered send.
   let start = 0;
   while (start < textOffset && liveText[start] === text[start]) start++;
@@ -791,7 +798,10 @@ function recoveredRuntimeMode(
   const sentMode = sent.runtimeMode ?? threadModeAtSend;
   const liveMode = live.runtimeMode ?? liveThreadMode;
   const mode = isRuntimeModeAbove(liveMode, sentMode) ? sentMode : liveMode;
-  return mode === liveThreadMode ? undefined : mode;
+  const hasLimitedPick =
+    isRuntimeModeAbove("full-access", sent.runtimeMode) ||
+    isRuntimeModeAbove("full-access", live.runtimeMode);
+  return mode === liveThreadMode && !hasLimitedPick ? undefined : mode;
 }
 
 function insertHeldMessage(

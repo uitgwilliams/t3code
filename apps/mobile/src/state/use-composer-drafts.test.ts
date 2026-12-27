@@ -2030,6 +2030,41 @@ describe("mobile composer drafts", () => {
     ];
   }
 
+  it.each([
+    ["side chat", "/side Check this", "approval-required", ""],
+    ["both messages", "First", "approval-required", "Next"],
+    ["ordinary send", "First", "auto", "Next"],
+    ["remote lead", "Status for remote PM", "approval-required", "Next"],
+    ["newer text only", "First", "approval-required", "Next"],
+  ] as const)("keeps a pick equal to the thread mode for %s", async (path, text, mode, next) => {
+    const key = "environment-1:thread-1";
+    setComposerDraftText(key, text);
+    if (path !== "newer text only") updateComposerDraftSettings(key, { runtimeMode: mode });
+    const finish = keepUnsentMessage(key, getComposerDraftSnapshot(key), mode);
+    clearComposerDraftContent(key, {
+      clearRuntimeMode: path !== "side chat" && path !== "remote lead",
+    });
+    if (next) setComposerDraftText(key, next);
+    if (path === "both messages" || path === "newer text only") {
+      updateComposerDraftSettings(key, { runtimeMode: mode });
+    }
+
+    await flushComposerDrafts();
+    const pending = savedDraft(key);
+    finish(true);
+    await flushComposerDrafts();
+    const restored = getComposerDraftSnapshot(key);
+    const expected = { text: next ? `${text}\n\n${next}` : text, runtimeMode: mode };
+    expect([pending, restored, savedDraft(key)]).toMatchObject([expected, expected, expected]);
+    if (path === "ordinary send") {
+      const retry = keepUnsentMessage(key, restored, "full-access");
+      clearComposerDraftContent(key, { clearRuntimeMode: true });
+      await flushComposerDrafts();
+      expect(savedDraft(key)).toMatchObject(expected);
+      retry();
+    }
+  });
+
   it.each([undefined, "full-access"] as const)(
     "keeps approval required after a failed ordinary send with newer text picked at %s",
     async (nextMode) => {
@@ -2111,6 +2146,31 @@ describe("mobile composer drafts", () => {
       expect(getComposerDraftSnapshot(key)).toMatchObject(expected);
       await flushComposerDrafts();
       expect(savedDraft(key)).toMatchObject(expected);
+    },
+  );
+
+  it.each([
+    ["Fix the log", "", "Fix the login page", "Fix the login page\n\nSecond"],
+    ["Fix login", "New", "Fix logout", "Fix logout\n\nSecond"],
+    ["Fix the log", "", "Fix the login page\n\nNew", "Fix the login page\n\nSecond\n\nNew"],
+  ])(
+    "keeps the edited paragraph intact when %j followed by %j becomes %j",
+    async (sent, next, edit, expected) => {
+      const key = "environment-1:thread-1";
+      const first = holdDraftForSend(key, sent);
+      const second = holdDraftForSend(key, "Second");
+      if (next) setComposerDraftText(key, next);
+      first(true);
+      setComposerDraftText(key, edit);
+      await flushComposerDrafts();
+      const pending = savedDraft(key)?.text;
+      second(true);
+      await flushComposerDrafts();
+      expect([pending, getComposerDraftSnapshot(key).text, savedDraft(key)?.text]).toEqual([
+        expected,
+        expected,
+        expected,
+      ]);
     },
   );
 
