@@ -56,14 +56,9 @@ import { resolveProjectLead } from "../sidebar/projectLead.logic";
 import { useAtomValue } from "@effect/atom-react";
 import { isListedThreadLineage } from "@t3tools/contracts/orchestrationV2";
 import { LeadMissingBadge, LoadOmittedProjectLead } from "../sidebar/SidebarLeadGroup";
-import { scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { isDeskProject } from "@t3tools/client-runtime/state/threads";
-import {
-  readVisibleThreadShells,
-  useProjects,
-  useQuietThreadShell,
-  useQuietThreadShells,
-} from "../../state/entities";
+import { readVisibleThreadShells, useProjects, useQuietThreadShells } from "../../state/entities";
+import { environmentThreadShells } from "../../state/threads";
 import { useOrchestrationCommand } from "../../state/use-orchestration-command";
 import { projectEnvironment } from "../../state/projects";
 
@@ -741,13 +736,16 @@ function LeadThreadSetting({
 }) {
   const gt = useGT();
   const update = useOrchestrationCommand(projectEnvironment.update);
-  const canEdit = useAtomValue(projectEnvironment.update.permissionAtom(project.environmentId));
+  const { environmentId, leadThreadId } = project;
+  const canEdit = useAtomValue(projectEnvironment.update.permissionAtom(environmentId));
   const [open, setOpen] = useComposerMenuState(!canEdit);
   const [focused, setFocused] = useState(false);
-  const leadThread = useQuietThreadShell(
-    project.leadThreadId == null
+  const leadThread = useAtomValue(environmentThreadShells.quietThreadShellsAtom, (threads) =>
+    leadThreadId == null
       ? null
-      : scopeThreadRef(project.environmentId, project.leadThreadId),
+      : (threads.find(
+          (thread) => thread.environmentId === environmentId && thread.id === leadThreadId,
+        ) ?? null),
   );
   if (!canEdit && focused) setFocused(false);
   const lead = resolveProjectLead(project, leadThread ? [leadThread] : []);

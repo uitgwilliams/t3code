@@ -1,4 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
+import { Profiler } from "react";
 import type {
   DeleteProjectInput,
   UpdateProjectInput,
@@ -35,7 +36,9 @@ import { page, userEvent } from "vite-plus/test/browser";
 import { act, render, type Screen } from "../../../test/render";
 import { stubAppAtom } from "../../../test/stubAppAtom";
 import { environmentCatalog } from "../../connection/catalog";
-import { environmentThreadShells, threadEnvironment } from "../../state/threads";
+import { serverEnvironment } from "../../state/server";
+import { environmentShell } from "../../state/shell";
+import { threadEnvironment } from "../../state/threads";
 import type { Project } from "../../types";
 
 type SessionResult = AsyncResult.AsyncResult<AuthSessionState, Error>;
@@ -61,6 +64,7 @@ const state = vi.hoisted(() => ({
   clearDraft: vi.fn(),
   toast: vi.fn(),
   refreshFavicon: vi.fn(),
+  candidateScan: vi.fn(),
 }));
 
 // Session grants come from the server; each test drives them through these atoms.
@@ -87,25 +91,32 @@ vi.mock(import("~/state/environments"), async (original) => ({
     environments.find((environment) => environment.environmentId === id) ?? null) as never,
   usePrimaryEnvironmentId: () => primaryId,
 }));
-vi.mock(import("~/state/entities"), async (original) => ({
-  ...(await original()),
-  useProjects: (() => state.projects) as never,
-  readThreadShells: () => [],
-  useServerConfigs: (() =>
-    new Map(
-      environments.map((environment) => [environment.environmentId, environment.serverConfig]),
-    )) as never,
-  useProjectOrganizationEnvironmentIds: (() =>
-    new Set(
-      environments
-        .filter(
-          (environment) =>
-            environment.serverConfig?.environment.capabilities.projectOrganization === true,
-        )
-        .map((environment) => environment.environmentId),
-    )) as never,
-  waitForProjectRemoval: async () => true,
-}));
+vi.mock(import("~/state/entities"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    useProjects: (() => state.projects) as never,
+    useQuietThreadShells: (...args: Parameters<typeof actual.useQuietThreadShells>) => {
+      state.candidateScan();
+      return actual.useQuietThreadShells(...args);
+    },
+    readThreadShells: () => [],
+    useServerConfigs: (() =>
+      new Map(
+        environments.map((environment) => [environment.environmentId, environment.serverConfig]),
+      )) as never,
+    useProjectOrganizationEnvironmentIds: (() =>
+      new Set(
+        environments
+          .filter(
+            (environment) =>
+              environment.serverConfig?.environment.capabilities.projectOrganization === true,
+          )
+          .map((environment) => environment.environmentId),
+      )) as never,
+    waitForProjectRemoval: async () => true,
+  };
+});
 vi.mock(import("~/state/projects"), async (original) => {
   const actual = await original();
   return {
@@ -248,7 +259,10 @@ function projectKey() {
   })[0]!.projectKey;
 }
 
-async function mountPanel(search: Omit<SettingsScopeSearch, "project"> = {}) {
+async function mountPanel(
+  search: Omit<SettingsScopeSearch, "project"> = {},
+  onRender?: () => void,
+) {
   const key = projectKey();
   const rootRoute = createRootRoute();
   const settingsRoute = createRoute({
@@ -261,11 +275,13 @@ async function mountPanel(search: Omit<SettingsScopeSearch, "project"> = {}) {
     getParentRoute: () => settingsRoute,
     path: "projects",
     component: () => (
-      <ProjectSettingsPanel
-        projectKey={key}
-        environmentId={search.machine ? EnvironmentId.make(search.machine) : null}
-        checkoutKey={search.checkout ?? null}
-      />
+      <Profiler id="project-settings" onRender={() => onRender?.()}>
+        <ProjectSettingsPanel
+          projectKey={key}
+          environmentId={search.machine ? EnvironmentId.make(search.machine) : null}
+          checkoutKey={search.checkout ?? null}
+        />
+      </Profiler>
     ),
   });
   const query = new URLSearchParams({ project: key });
@@ -740,29 +756,32 @@ describe("lead thread picker", () => {
     ];
 
     using seeded = seedLeadThreads({ primary: [lead, unrelated], remote: [remoteThread] });
-    using quietRead = vi.spyOn(environmentThreadShells.quietThreadShellsAtom, "read");
-    await using screen = await mountPanel();
+    const onRender = vi.fn();
+    await using screen = await mountPanel({}, onRender);
 
     expect(leadTrigger(screen, primaryId).textContent).toContain("Primary PM");
     expect(leadTrigger(screen, remoteId).textContent).toContain("None");
-    expect(quietRead).toHaveBeenCalledTimes(0);
+    expect(state.candidateScan).toHaveBeenCalledTimes(0);
 
+    onRender.mockClear();
     await seeded.setPrimary([lead, { ...unrelated, title: "Unrelated edited" }]);
-    expect(quietRead).toHaveBeenCalledTimes(0);
+    expect(onRender).toHaveBeenCalledTimes(0);
+    expect(state.candidateScan).toHaveBeenCalledTimes(0);
 
     const renamed = { ...lead, title: "Primary PM Renamed" };
     await seeded.setPrimary([renamed, unrelated]);
     await vi.waitFor(() =>
       expect(leadTrigger(screen, primaryId).textContent).toContain("Primary PM Renamed"),
     );
-    expect(quietRead).toHaveBeenCalledTimes(0);
+    expect(onRender.mock.calls.length).toBeGreaterThan(0);
+    expect(state.candidateScan).toHaveBeenCalledTimes(0);
 
     // Moving the lead to another project on the same environment keeps its title visible.
     const moved = { ...renamed, projectId: otherProjectId };
     await seeded.setPrimary([moved, unrelated]);
     expect(leadTrigger(screen, primaryId).textContent).toContain("Primary PM Renamed");
     expect(screen.container.textContent).not.toContain("Lead missing");
-    expect(quietRead).toHaveBeenCalledTimes(0);
+    expect(state.candidateScan).toHaveBeenCalledTimes(0);
 
     // Archiving or deleting the lead shows the missing badge and unavailable text.
     await seeded.setPrimary([{ ...moved, archivedAt: SHELL_TIME }, unrelated]);
@@ -772,7 +791,7 @@ describe("lead thread picker", () => {
       ),
     );
     expect(screen.container.textContent).toContain("Lead missing");
-    expect(quietRead).toHaveBeenCalledTimes(0);
+    expect(state.candidateScan).toHaveBeenCalledTimes(0);
 
     await seeded.setPrimary([renamed, unrelated]);
     await vi.waitFor(() =>
@@ -785,22 +804,115 @@ describe("lead thread picker", () => {
       ),
     );
     expect(screen.container.textContent).toContain("Lead missing");
-    expect(quietRead).toHaveBeenCalledTimes(0);
+    expect(state.candidateScan).toHaveBeenCalledTimes(0);
 
     // Opening one picker computes candidates; closing and blurring stops future scans.
     await userEvent.click(leadTrigger(screen, primaryId));
     await expect.element(page.getByRole("option", { name: "Unrelated thread" })).toBeVisible();
-    expect(quietRead.mock.calls.length).toBeGreaterThan(0);
+    expect(state.candidateScan.mock.calls.length).toBeGreaterThan(0);
 
     await userEvent.keyboard("{Escape}");
     await vi.waitFor(() => expect(document.activeElement).toBe(leadTrigger(screen, primaryId)));
     nameInput(screen).focus();
     await vi.waitFor(() => expect(document.querySelectorAll('[role="option"]')).toHaveLength(0));
     expect(state.update).not.toHaveBeenCalled();
-    quietRead.mockClear();
+    state.candidateScan.mockClear();
+    onRender.mockClear();
     await seeded.setPrimary([{ ...unrelated, title: "Unrelated after close" }]);
-    expect(quietRead).toHaveBeenCalledTimes(0);
+    expect(state.candidateScan).toHaveBeenCalledTimes(0);
+    expect(onRender).toHaveBeenCalledTimes(0);
     expect(state.update).not.toHaveBeenCalled();
+  });
+
+  it("hides a tag-filtered lead while closed and restores it when the tag is shown again", async () => {
+    setup();
+    const [primaryProject, remoteProject] = state.projects;
+    const lead = makeThreadShell("lead-tagged", primaryProject!.id, "Tagged PM", {
+      tags: ["private"],
+    });
+    const other = makeThreadShell("other-thread", primaryProject!.id, "Other thread");
+    state.projects = [{ ...primaryProject!, leadThreadId: lead.id }, remoteProject!];
+
+    using _seeded = seedLeadThreads({ primary: [lead, other], remote: [] });
+    using hiddenTags = stubAppAtom(serverEnvironment.hiddenThreadTagsAtom(primaryId), null);
+    await using screen = await mountPanel();
+
+    expect(leadTrigger(screen, primaryId).textContent).toContain("Tagged PM");
+    expect(screen.container.textContent).not.toContain("Lead missing");
+
+    await act(async () => hiddenTags.set(["private"]));
+    await vi.waitFor(() =>
+      expect(leadTrigger(screen, primaryId).textContent).toContain(
+        "The configured lead thread could not be found.",
+      ),
+    );
+    expect(screen.container.textContent).toContain("Lead missing");
+
+    await userEvent.click(leadTrigger(screen, primaryId));
+    const options = Array.from(document.querySelectorAll('[role="option"]'));
+    expect(options.map((option) => option.textContent)).toEqual([
+      "None",
+      "The configured lead thread could not be found.",
+      "Other thread",
+    ]);
+    expect(options[1]?.getAttribute("aria-disabled")).toBe("true");
+
+    await userEvent.keyboard("{Escape}");
+    await vi.waitFor(() =>
+      expect(leadTrigger(screen, primaryId).getAttribute("aria-expanded")).toBe("false"),
+    );
+    nameInput(screen).focus();
+
+    await act(async () => hiddenTags.set(null));
+    await vi.waitFor(() =>
+      expect(leadTrigger(screen, primaryId).textContent).toContain("Tagged PM"),
+    );
+    expect(screen.container.textContent).not.toContain("Lead missing");
+  });
+
+  it("treats a departed lead whose continuation is confirmed gone as missing", async () => {
+    setup();
+    const [primaryProject, remoteProject] = state.projects;
+    const continuedId = ThreadId.make("continued-remote");
+    const departed = makeThreadShell("lead-departed", primaryProject!.id, "Departed PM", {
+      handoff: {
+        state: "departed",
+        handoffId: "handoff-1",
+        environmentId: remoteId,
+        label: remoteId,
+        threadId: continuedId,
+      },
+    });
+    state.projects = [{ ...primaryProject!, leadThreadId: departed.id }, remoteProject!];
+
+    using _seeded = seedLeadThreads({ primary: [departed], remote: [] });
+    using remoteShell = stubAppAtom(environmentShell.stateValueAtom(remoteId), {
+      snapshot: Option.none(),
+      status: "empty",
+      error: Option.none(),
+      generation: 0,
+      removedAt: new Map(),
+    });
+    await using screen = await mountPanel();
+
+    expect(leadTrigger(screen, primaryId).textContent).toContain("Departed PM");
+    expect(screen.container.textContent).not.toContain("Lead missing");
+
+    await act(async () =>
+      remoteShell.set({
+        snapshot: Option.none(),
+        status: "live",
+        error: Option.none(),
+        generation: 1,
+        removedAt: new Map([[continuedId, 1]]),
+      }),
+    );
+    await vi.waitFor(() =>
+      expect(leadTrigger(screen, primaryId).textContent).toContain(
+        "The configured lead thread could not be found.",
+      ),
+    );
+    expect(screen.container.textContent).toContain("Lead missing");
   });
 
   it("lists candidates in order, sends updates on pick, and ignores disappeared threads", async () => {
@@ -971,8 +1083,8 @@ describe("lead thread picker", () => {
     const zebra = makeThreadShell("thread-zebra", primaryProject!.id, "Zebra lead");
 
     using seeded = seedLeadThreads({ primary: [alpha, zebra], remote: [] });
-    using quietRead = vi.spyOn(environmentThreadShells.quietThreadShellsAtom, "read");
-    await using screen = await mountPanel();
+    const onRender = vi.fn();
+    await using screen = await mountPanel({}, onRender);
 
     const trigger = leadTrigger(screen, primaryId);
     trigger.focus();
@@ -984,9 +1096,11 @@ describe("lead thread picker", () => {
     await vi.waitFor(() => expect(document.querySelectorAll('[role="option"]')).toHaveLength(0));
     expect(state.update).not.toHaveBeenCalled();
 
-    quietRead.mockClear();
+    state.candidateScan.mockClear();
+    onRender.mockClear();
     await seeded.setPrimary([{ ...alpha, title: "Alpha renamed" }, zebra]);
-    expect(quietRead).toHaveBeenCalledTimes(0);
+    expect(state.candidateScan).toHaveBeenCalledTimes(0);
+    expect(onRender).toHaveBeenCalledTimes(0);
     expect(state.update).not.toHaveBeenCalled();
   });
 });
