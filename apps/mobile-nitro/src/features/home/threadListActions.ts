@@ -786,7 +786,15 @@ export async function movePm(plan: PmDropPlan) {
         return false;
       }
     }
-    if (plan.preferences) await savePreferences(plan.preferences);
+    if (plan.preferences) {
+      try {
+        await savePreferences(plan.preferences);
+      } catch (error) {
+        const text = error instanceof Error ? (errorDisplayMessage(error, m) ?? error.message) : "";
+        alert(title, text || m(msg("The thread could not be moved.")));
+        return false;
+      }
+    }
     return true;
   } finally {
     appAtomRegistry.set(threadDropBusyAtom, false);
