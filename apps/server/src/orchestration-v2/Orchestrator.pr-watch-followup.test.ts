@@ -12,7 +12,6 @@ import type {
   OrchestrationV2ServerCommand,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -1531,49 +1530,6 @@ it.effect(
       Story.runs(t, ["completed", "cancelled"]),
     );
   },
-);
-
-it.effect("cancels a possibly-sent trial PR wake and preserves trial start history", () =>
-  Effect.gen(function* () {
-    const t = yield* ownAgentSettle("trial-pr-wake-possibly-sent", {
-      continueThreadsAfterServerUpdate: true,
-      supportsPassiveSteering: false,
-    });
-    const { threadId } = t;
-    const trialSelection = {
-      instanceId: ProviderInstanceId.make("codex"),
-      model: "test-model",
-      options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" }],
-    };
-    yield* t.send(read(threadId, "head-a", true));
-    yield* t.emit(Provider.turnCompleted(threadId));
-    yield* t.drain;
-    yield* t.send(read(threadId, "head-a", false));
-    const before = yield* projectionOf(t.orchestrator, threadId);
-    const wakeRun = before.runs[1]!;
-    const startedAt = yield* DateTime.now;
-    yield* t.eventSink.write({
-      events: [
-        {
-          id: EventId.make("trial-pr-wake:running"),
-          type: "run.updated",
-          threadId,
-          runId: wakeRun.id,
-          providerInstanceId: wakeRun.providerInstanceId,
-          occurredAt: startedAt,
-          payload: { ...wakeRun, modelSelection: trialSelection, status: "running", startedAt },
-        },
-      ],
-    });
-    yield* t.reconcile("startup");
-    yield* t.startPrWakes;
-    yield* t.drain;
-    const after = yield* projectionOf(t.orchestrator, threadId);
-    assert.equal(after.runs[1]?.status, "cancelled");
-    assert.deepEqual(after.runs[1]?.modelSelection, trialSelection);
-    assert.isNotNull(after.runs[1]?.startedAt);
-    assert.isEmpty(t.calls.pending().filter(({ op }) => op === "startTurn"));
-  }).pipe(Effect.scoped),
 );
 
 it.effect("does not resume an accepted running PR wake when continuation is off", () => {

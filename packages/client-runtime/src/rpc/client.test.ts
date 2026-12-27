@@ -26,7 +26,7 @@ import {
 import * as EnvironmentSupervisor from "../connection/supervisor.ts";
 import * as RpcSession from "../rpc/session.ts";
 import type { WsRpcProtocolClient } from "../rpc/protocol.ts";
-import { runStream, subscribe, refreshVcsBranch } from "./client.ts";
+import { runStream, subscribe, subscribeNullable, refreshVcsBranch } from "./client.ts";
 
 const TARGET = new PrimaryConnectionTarget({
   environmentId: EnvironmentId.make("environment-1"),
@@ -471,6 +471,46 @@ describe("environment RPC", () => {
       expect(subscriptions).toEqual(["first", "second"]);
       expect(yield* Ref.get(retryCount)).toBe(0);
     }),
+  );
+
+  it.effect(
+    "subscribeNullable does not reset expected-failure retry backoff by emitting null",
+    () =>
+      Effect.gen(function* () {
+        const attempts = yield* Queue.unbounded<number>();
+        const emitted = yield* Queue.unbounded<unknown>();
+        const client = {
+          [WS_METHODS.subscribeMonitorAlerts]: () =>
+            Stream.fromEffect(
+              Clock.currentTimeMillis.pipe(Effect.flatMap((at) => Queue.offer(attempts, at))),
+            ).pipe(Stream.drain, Stream.concat(Stream.fail(new Error("transient domain error")))),
+        } as unknown as WsRpcProtocolClient;
+        const { activeSession, supervisor } = yield* makeHarness();
+
+        yield* SubscriptionRef.set(activeSession, Option.some(session(client)));
+        const fiber = yield* subscribeNullable(
+          WS_METHODS.subscribeMonitorAlerts,
+          {},
+          { onExpectedFailure: () => Effect.void, retryExpectedFailureAfter: "250 millis" },
+        ).pipe(
+          Stream.runForEach((value) => Queue.offer(emitted, value)),
+          Effect.provideService(EnvironmentSupervisor.EnvironmentSupervisor, supervisor),
+          Effect.forkChild,
+        );
+
+        expect(yield* Queue.take(emitted)).toBeNull();
+        const delays: number[] = [];
+        let prev = yield* Queue.take(attempts);
+        for (const delay of [250, 500, 1_000]) {
+          yield* TestClock.adjust(delay);
+          const next = yield* Queue.take(attempts);
+          delays.push(next - prev);
+          prev = next;
+        }
+        yield* Fiber.interrupt(fiber);
+
+        expect(delays).toEqual([250, 500, 1_000]);
+      }),
   );
 });
 

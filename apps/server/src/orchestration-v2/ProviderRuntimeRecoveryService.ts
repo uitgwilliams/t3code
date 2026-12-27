@@ -37,7 +37,6 @@ import {
 } from "./RestartContinuation.ts";
 import { isBufferedProviderNotification, isUnreadSteer } from "./NotificationMailbox.ts";
 import { isPullRequestWatchWake } from "./Orchestrator.ts";
-import { hasTrialOption } from "./ProviderTurnStartService.ts";
 import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 import {
   endOrphanedNativeSubagent,
@@ -478,11 +477,6 @@ export const make = Effect.gen(function* () {
           )
           .map((message) => message.id),
       );
-      const possiblySentRunIds = new Set(
-        nonterminalRuns(stored).flatMap((run) =>
-          run.status === "running" || run.startedAt !== null ? [run.id] : [],
-        ),
-      );
       const systemMessageIds = new Set(
         queuedMessages
           .filter(
@@ -493,21 +487,14 @@ export const make = Effect.gen(function* () {
           )
           .map((message) => message.id),
       );
-      // A possibly sent trial stays recorded, including when a workflow could resend it.
-      const endedTrials = new Map(
-        stored.runs.flatMap((run) =>
-          hasTrialOption(run.modelSelection) &&
-          (retryableMessageIds.has(run.userMessageId) ||
-            systemMessageIds.has(run.userMessageId) ||
-            prWakeMessageIds.has(run.userMessageId)) &&
-          possiblySentRunIds.has(run.id)
-            ? [[run.id, run] as const]
-            : [],
+      const possiblySentRunIds = new Set(
+        nonterminalRuns(stored).flatMap((run) =>
+          run.status === "running" || run.startedAt !== null ? [run.id] : [],
         ),
       );
       const resendCandidates = continueAfterRestart
         ? unstartedRuns.filter((run) => {
-            if (run.status === "preparing" || endedTrials.has(run.id)) return false;
+            if (run.status === "preparing") return false;
             if (retryableMessageIds.has(run.userMessageId)) {
               // Only the first send, before even a speculative start that recovery rewound.
               return (
@@ -626,7 +613,6 @@ export const make = Effect.gen(function* () {
           (retryableMessageIds.has(run.userMessageId) ||
             // Only a wake never handed to the provider returns to the queue; unknown delivery stays cancelled.
             (prWakeMessageIds.has(run.userMessageId) && !possiblySentRunIds.has(run.id))) &&
-          !endedTrials.has(run.id) &&
           !resentRuns.includes(run),
       );
       const retryablePrWakeRunIds = new Set(
@@ -741,9 +727,7 @@ export const make = Effect.gen(function* () {
           });
         }
       }
-      runs = runs
-        .filter((run) => !keptRuns.some((kept) => kept.id === run.id))
-        .map((run) => endedTrials.get(run.id) ?? run);
+      runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
       const heldRuns = [
         ...retryableRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),

@@ -21,13 +21,13 @@ import * as Duration from "effect/Duration";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as Struct from "effect/Struct";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
@@ -54,6 +54,7 @@ import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "./persistence/Sqlite.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
 import * as AgentAwarenessRelay from "./relay/AgentAwarenessRelay.ts";
+import * as ScheduledTaskService from "./scheduledTasks/ScheduledTaskService.ts";
 import * as ServerLifecycleEvents from "./serverLifecycleEvents.ts";
 import * as ServerSettings from "./serverSettings.ts";
 import { forkParked, forkParkedFiber } from "./serverActivation.ts";
@@ -485,19 +486,15 @@ const startEffectWorkerWithRelay = Effect.fn("ServerRuntimeStartup.startEffectWo
   function* <WorkerContext, RelayContext>(input: {
     readonly runWorker: Effect.Effect<void, never, WorkerContext>;
     readonly startRelay: Effect.Effect<void, never, RelayContext>;
-    readonly workerFiberRef: Ref.Ref<Fiber.Fiber<void, never> | null>;
+    readonly workerScope: Scope.Closeable;
   }) {
-    const workerFiber = yield* forkParkedFiber(input.runWorker);
-    yield* Ref.set(input.workerFiberRef, workerFiber);
+    yield* forkParkedFiber(input.runWorker).pipe(
+      Effect.provideService(Scope.Scope, input.workerScope),
+    );
     yield* input.startRelay.pipe(
-      Effect.onError(() =>
-        Ref.getAndSet(input.workerFiberRef, null).pipe(
-          Effect.flatMap((ownedWorkerFiber) =>
-            ownedWorkerFiber === null
-              ? Effect.void
-              : Fiber.interrupt(ownedWorkerFiber).pipe(Effect.asVoid),
-          ),
-        ),
+      // Only shutdown interrupts startup, and its hook stops timed runs before the worker.
+      Effect.onError((cause) =>
+        Cause.hasInterrupts(cause) ? Effect.void : Scope.close(input.workerScope, Exit.void),
       ),
     );
   },
@@ -561,14 +558,18 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
   const serverEnvironment = yield* ServerEnvironment.ServerEnvironment;
   const random = yield* SecureRandom.SecureRandom;
   const launcher = yield* ServiceLauncherClient.ServiceLauncherClient;
+  const scheduledTimers = yield* ScheduledTaskService.ScheduledTimers;
   const healthTelemetry = yield* Effect.serviceOption(HealthTelemetry.HealthTelemetry);
 
   const commandGate = yield* makeCommandGate;
   const httpListening = yield* Deferred.make<void>();
-  const effectWorkerFiber = yield* Ref.make<Fiber.Fiber<void, never> | null>(null);
+  // Forked before the hook is registered, so shutdown reaches the hook while the worker still runs.
+  const effectWorkerScope = yield* Effect.flatMap(Effect.scope, (scope) => Scope.fork(scope));
 
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
+      // First, while provider sessions live: a timed send that finds its session closed fails for good.
+      yield* scheduledTimers.stop;
       yield* commandGate.failCommandReady(
         new ServerRuntimeStartupError({
           mode: serverConfig.mode,
@@ -577,10 +578,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           cause: "Server runtime is shutting down.",
         }),
       );
-      const workerFiber = yield* Ref.getAndSet(effectWorkerFiber, null);
-      if (workerFiber !== null) {
-        yield* Fiber.interrupt(workerFiber).pipe(Effect.ignore);
-      }
+      yield* Scope.close(effectWorkerScope, Exit.void);
       yield* providerRuntimeRecovery.prepareForShutdown.pipe(
         Effect.ensuring(providerSessions.shutdown),
       );
@@ -685,7 +683,7 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
             startEffectWorkerWithRelay({
               runWorker: EffectWorker.runDaemon,
               startRelay: agentAwarenessRelay.start(),
-              workerFiberRef: effectWorkerFiber,
+              workerScope: effectWorkerScope,
             }),
           ),
         ),
