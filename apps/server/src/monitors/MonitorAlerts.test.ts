@@ -1,0 +1,410 @@
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import {
+  appendMonitorHistory,
+  type HostMonitorSample,
+  type MonitorAlertsState,
+} from "@t3tools/contracts/monitors";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  ServerSettingsError,
+  type ServerSettingsPatch,
+} from "@t3tools/contracts/settings";
+import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as Stream from "effect/Stream";
+import type * as Types from "effect/Types";
+import * as TestClock from "effect/testing/TestClock";
+
+import * as ServerConfig from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import * as CiSnapshotSource from "./CiSnapshotSource.ts";
+import * as MonitorAlerts from "./MonitorAlerts.ts";
+import type { MonitorAlertInputs } from "./monitorAlertRules.ts";
+
+const DISK_ID = "diskSpace:local:/data";
+
+/** A full disk, which alerts on the first check. */
+const sample: HostMonitorSample = {
+  version: 1,
+  type: "sample",
+  sampledAtMs: 0,
+  intervalMs: 30_000,
+  os: "linux",
+  arch: "x64",
+  cpuModel: null,
+  uptimeSec: null,
+  loadAvg: null,
+  cpu: { utilization: null, packageTempC: null, clockMhz: null, throttled: null, cores: [] },
+  memory: {
+    totalBytes: 1000,
+    usedBytes: 500,
+    availableBytes: 500,
+    cachedBytes: null,
+    freeBytes: null,
+    swapTotalBytes: null,
+    swapUsedBytes: null,
+  },
+  pressure: { cpu: null, memory: null, io: null, darwinMemoryLevel: null },
+  disks: [
+    {
+      mount: "/data",
+      device: null,
+      totalBytes: 1000,
+      usedBytes: 990,
+      freeBytes: 10,
+      readBytesPerSec: null,
+      writeBytesPerSec: null,
+    },
+  ],
+  network: null,
+  processes: null,
+};
+
+const ALL_OFF = {
+  monitorAlerts: {
+    jobWaiting: { enabled: false },
+    machineUnreachable: { enabled: false },
+    diskSpace: { enabled: false },
+    temperature: { enabled: false },
+    memoryPressure: { enabled: false },
+    cpuPressure: { enabled: false },
+  },
+} satisfies ServerSettingsPatch;
+
+const unconfigured: CiSnapshotSource.CiCurrentState = {
+  state: "unconfigured",
+  staleCause: null,
+  receivedVersion: null,
+  expectedVersion: null,
+  snapshot: null,
+  lastGoodAtMs: null,
+  repoChecks: null,
+  droppedJobRows: null,
+};
+
+const fixture = () => {
+  const reads = { machine: 0, ci: 0 };
+  const warnings: Array<unknown> = [];
+  const machine: Types.Mutable<Omit<MonitorAlertInputs["machine"], "id">> = {
+    latest: sample,
+    failed: false,
+    recent: [],
+  };
+  const environment = Layer.mergeAll(
+    Layer.succeed(CiSnapshotSource.CiSnapshotSource, {
+      subscribe: () => Stream.empty,
+      current: () =>
+        Effect.sync(() => {
+          reads.ci += 1;
+          return unconfigured;
+        }),
+    }),
+    Logger.layer(
+      [
+        Logger.make(({ logLevel, message }) => {
+          if (logLevel !== "Warn") return;
+          warnings.push(message);
+        }),
+      ],
+      { mergeWithExisting: false },
+    ),
+  );
+  const start = MonitorAlerts.make(() => {
+    reads.machine += 1;
+    return { id: "local", ...machine };
+  });
+  return { reads, warnings, machine, environment, start };
+};
+
+const open = Effect.fn("Fixture.openAlerts")(function* (alerts: Alerts) {
+  const states = yield* Queue.unbounded<MonitorAlertsState>();
+  yield* alerts.subscribeAlerts().pipe(
+    Stream.runForEach((state) => Queue.offer(states, state)),
+    Effect.forkScoped,
+  );
+  const until = Effect.fn("Fixture.untilAlerts")(function* (
+    matches: (state: MonitorAlertsState) => boolean,
+  ) {
+    while (true) {
+      const state = yield* Queue.take(states);
+      if (matches(state)) return state;
+    }
+  });
+  return { until };
+});
+
+/** For tests that move the clock so far that the fixed sample would mean an unreachable machine. */
+const reachableSettings = ServerSettings.layerTest({
+  monitorAlerts: { machineUnreachable: { enabled: false } },
+});
+
+const isAnnounced = ({ active }: MonitorAlertsState) => active.length > 0;
+
+type Alerts = Effect.Success<ReturnType<typeof fixture>["start"]>;
+/** What a client that connects now sees first. */
+const currentAlerts = (alerts: Alerts) =>
+  alerts.subscribeAlerts().pipe(
+    Stream.runHead,
+    Effect.map((state) => Option.getOrThrow(state).active),
+  );
+
+const withMemory = (someAvg10: number): HostMonitorSample => ({
+  ...sample,
+  pressure: { ...sample.pressure, memory: { someAvg10, fullAvg10: 0 } },
+});
+
+describe("monitor alerts", () => {
+  it.effect("starts empty on a restart in the same folder and announces a current problem", () => {
+    const { environment, start, machine } = fixture();
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { stateDir } = yield* ServerConfig.ServerConfig;
+      yield* TestClock.adjust("1 second");
+      yield* Effect.gen(function* () {
+        const alerts = yield* start;
+        const client = yield* open(alerts);
+        yield* client.until(isAnnounced);
+        yield* alerts.snoozeAlert(DISK_ID);
+        yield* client.until(({ active }) => active[0]?.snoozedUntilMs !== null);
+      }).pipe(Effect.scoped);
+
+      machine.latest = null;
+      yield* TestClock.adjust("30 seconds");
+      const restarted = yield* start;
+      const client = yield* open(restarted);
+      expect(yield* currentAlerts(restarted)).toEqual([]);
+
+      machine.latest = { ...sample, sampledAtMs: 31_000 };
+      yield* restarted.machineChanged;
+      const checked = yield* client.until(isAnnounced);
+      expect(checked.active).toMatchObject([
+        { id: DISK_ID, announcedAtMs: 31_000, cantTell: false, snoozedUntilMs: null },
+      ]);
+      const stateFiles = (yield* fs.readDirectory(stateDir)).filter((name) =>
+        name.startsWith("monitor-alerts-"),
+      );
+      expect(stateFiles).toEqual([]);
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          environment,
+          ServerSettings.layerTest(),
+          ServerConfig.layerTest(process.cwd(), { prefix: "monitor-alerts-" }),
+        ).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    );
+  });
+
+  it.effect("shares a snooze with every client until it is undone or an hour passes", () => {
+    const { environment, start } = fixture();
+    return Effect.gen(function* () {
+      const alerts = yield* start;
+      const first = yield* open(alerts);
+      const second = yield* open(alerts);
+      yield* first.until(isAnnounced);
+      yield* second.until(isAnnounced);
+      const snoozed = ({ active }: MonitorAlertsState) => active[0]?.snoozedUntilMs != null;
+      const awake = ({ active }: MonitorAlertsState) => active[0]?.snoozedUntilMs === null;
+
+      yield* alerts.snoozeAlert(DISK_ID);
+      yield* first.until(snoozed);
+      yield* second.until(snoozed);
+      yield* alerts.unsnoozeAlert(DISK_ID);
+      yield* first.until(awake);
+      yield* second.until(awake);
+
+      yield* alerts.snoozeAlert(DISK_ID);
+      yield* TestClock.adjust("59 minutes");
+      expect(yield* currentAlerts(alerts)).toMatchObject([{ snoozedUntilMs: 3_600_000 }]);
+      yield* TestClock.adjust("1 minute");
+      expect(yield* currentAlerts(alerts)).toMatchObject([{ snoozedUntilMs: null }]);
+    }).pipe(Effect.provide(Layer.merge(environment, reachableSettings)));
+  });
+
+  it.effect("checks once a minute, and does nothing at all with every rule off", () => {
+    const { environment, start, reads, machine } = fixture();
+    return Effect.gen(function* () {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const alerts = yield* start;
+      const client = yield* open(alerts);
+      yield* client.until(isAnnounced);
+      yield* TestClock.adjust("10 minutes");
+      expect(reads).toEqual({ machine: 12, ci: 11 });
+
+      yield* settings.updateSettings(ALL_OFF);
+      yield* client.until(({ active, cantTell }) => active.length + cantTell.length === 0);
+      yield* TestClock.adjust("10 minutes");
+      expect(reads).toEqual({ machine: 12, ci: 11 });
+
+      machine.latest = { ...sample, sampledAtMs: 20 * 60_000 };
+      yield* settings.updateSettings({ monitorAlerts: DEFAULT_SERVER_SETTINGS.monitorAlerts });
+      const reenabled = yield* client.until(({ active }) =>
+        active.some((alert) => alert.id === DISK_ID && !alert.cantTell),
+      );
+      expect(reenabled.active).toMatchObject([
+        { id: DISK_ID, announcedAtMs: 20 * 60_000, cantTell: false },
+      ]);
+    }).pipe(Effect.provide(Layer.merge(environment, reachableSettings)));
+  });
+
+  it.effect("tells a caller that snoozes nothing about the alerts", () => {
+    const { environment, start } = fixture();
+    return Effect.gen(function* () {
+      const alerts = yield* start;
+      const client = yield* open(alerts);
+      yield* client.until(isAnnounced);
+      expect(yield* alerts.snoozeAlert(DISK_ID)).toBeUndefined();
+      yield* client.until(({ active }) => active[0]?.snoozedUntilMs === 3_600_000);
+      expect(yield* alerts.unsnoozeAlert(DISK_ID)).toBeUndefined();
+    }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
+  });
+
+  it.effect("shows a short problem and its recovery as two updates in order", () => {
+    const { environment, start, machine } = fixture();
+    machine.latest = withMemory(0);
+    return Effect.gen(function* () {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const alerts = yield* start;
+      const client = yield* open(alerts);
+      yield* client.until(isAnnounced);
+
+      yield* TestClock.adjust("2 seconds");
+      machine.latest = { ...withMemory(99), sampledAtMs: 2000 };
+      yield* alerts.machineChanged;
+      yield* TestClock.adjust("2 seconds");
+      machine.latest = { ...withMemory(0), sampledAtMs: 4000 };
+      yield* alerts.machineChanged;
+
+      // No alerts mark the end of what the client saw.
+      yield* settings.updateSettings(ALL_OFF);
+      const seen: Array<ReadonlyArray<string>> = [];
+      yield* client.until(({ active }) => {
+        seen.push(active.map(({ rule }) => rule));
+        return active.length === 0;
+      });
+      expect(seen).toEqual([["diskSpace", "memoryPressure"], ["diskSpace"], []]);
+    }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
+  });
+
+  it.effect("follows a change of the rules", () => {
+    const { environment, start } = fixture();
+    return Effect.gen(function* () {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const alerts = yield* start;
+      const client = yield* open(alerts);
+      yield* client.until(isAnnounced);
+      yield* settings.updateSettings({ monitorAlerts: { diskSpace: { enabled: false } } });
+      yield* client.until(({ active }) => active.length === 0);
+      yield* settings.updateSettings(ALL_OFF);
+      yield* client.until(({ active, cantTell }) => active.length + cantTell.length === 0);
+    }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
+  });
+
+  it.effect("checks each result of the collector without waiting for the minute", () => {
+    const { environment, start, machine, reads } = fixture();
+    machine.latest = null;
+    return Effect.gen(function* () {
+      const alerts = yield* start;
+      const client = yield* open(alerts);
+      yield* client.until(({ cantTell }) => cantTell.length > 0);
+      machine.latest = sample;
+      yield* alerts.machineChanged;
+      yield* client.until(({ active }) => active[0]?.cantTell === false);
+      machine.failed = true;
+      yield* alerts.machineChanged;
+      yield* client.until(({ active }) => active[0]?.cantTell === true);
+      expect(reads.ci).toBe(1);
+    }).pipe(Effect.provide(Layer.merge(environment, ServerSettings.layerTest())));
+  });
+
+  it.effect("clears with no view open, and still undoes a snooze after that", () => {
+    const { environment, start, machine } = fixture();
+    return Effect.gen(function* () {
+      const alerts = yield* start;
+      const client = yield* open(alerts);
+      yield* client.until(isAnnounced);
+      yield* alerts.snoozeAlert(DISK_ID);
+      yield* client.until(({ active }) => active[0]?.snoozedUntilMs === 3_600_000);
+      const [disk] = sample.disks;
+      for (let atMs = 30_000; atMs <= 11 * 60_000; atMs += 30_000) {
+        yield* TestClock.adjust("30 seconds");
+        const latest = { ...sample, sampledAtMs: atMs, disks: [{ ...disk!, freeBytes: 500 }] };
+        machine.recent = appendMonitorHistory(
+          { recent: machine.recent, minute: [] },
+          latest,
+        ).recent;
+        machine.latest = latest;
+        yield* alerts.machineChanged;
+      }
+      yield* client.until(({ active }) => active.length === 0);
+      yield* alerts.unsnoozeAlert("unknown");
+      yield* alerts.unsnoozeAlert(DISK_ID);
+
+      yield* TestClock.adjust("30 seconds");
+      const again = { ...sample, sampledAtMs: 11 * 60_000 + 30_000 };
+      machine.recent = appendMonitorHistory({ recent: machine.recent, minute: [] }, again).recent;
+      machine.latest = again;
+      yield* alerts.machineChanged;
+      const announced = yield* client.until(isAnnounced);
+      expect(announced.active).toMatchObject([
+        { id: DISK_ID, announcedAtMs: 11 * 60_000 + 30_000, snoozedUntilMs: null },
+      ]);
+    }).pipe(Effect.provide(Layer.merge(environment, reachableSettings)));
+  });
+
+  const failingSettings = (failures: number) => {
+    const failedOnce = Deferred.makeUnsafe<void>();
+    let reads = 0;
+    const layer = Layer.effect(
+      ServerSettings.ServerSettingsService,
+      Effect.map(ServerSettings.ServerSettingsService, (settings) => ({
+        ...settings,
+        getSettings: Effect.suspend(() => {
+          reads += 1;
+          if (reads > failures) return settings.getSettings;
+          Deferred.doneUnsafe(failedOnce, Effect.void);
+          return Effect.fail(
+            new ServerSettingsError({
+              settingsPath: "settings.json",
+              operation: "read-secret",
+              cause: "example",
+            }),
+          );
+        }),
+      })),
+    ).pipe(Layer.provide(ServerSettings.layerTest()));
+    return { layer, failedOnce };
+  };
+
+  it.effect("reads settings again after a failed first read, and warns once", () => {
+    const { environment, start, warnings, machine } = fixture();
+    const { layer, failedOnce } = failingSettings(2);
+    machine.latest = { ...sample, sampledAtMs: 120_000 };
+    return Effect.gen(function* () {
+      const client = yield* open(yield* start);
+      yield* Deferred.await(failedOnce);
+      // One more than the failures, because the first wait may start after the clock moved.
+      for (let minute = 0; minute < 3; minute++) yield* TestClock.adjust("1 minute");
+      yield* client.until(isAnnounced);
+      expect(warnings).toHaveLength(1);
+    }).pipe(Effect.provide(Layer.merge(environment, layer)));
+  });
+
+  it.effect("uses a settings change while the first read keeps failing", () => {
+    const { environment, start } = fixture();
+    const { layer, failedOnce } = failingSettings(Infinity);
+    return Effect.gen(function* () {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      const client = yield* open(yield* start);
+      yield* Deferred.await(failedOnce);
+      yield* settings.updateSettings({ monitorAlerts: { cpuPressure: { enabled: true } } });
+      yield* client.until(isAnnounced);
+    }).pipe(Effect.provide(Layer.merge(environment, layer)));
+  });
+});

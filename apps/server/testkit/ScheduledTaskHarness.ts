@@ -80,6 +80,8 @@ export interface ScheduledTaskDepsOptions {
   readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly providerRegistry?: ProviderRegistry.ProviderRegistry["Service"];
   readonly childProcessSpawner?: ChildProcessSpawner.ChildProcessSpawner["Service"];
+  /** Lets a test hold a projection read the orchestrator makes during a dispatch. */
+  readonly wrapProjectionStore?: ProviderReplayHarness.ProviderReplayLayerOptions["wrapProjectionStore"];
   readonly decorateLaunch?: (
     real: ThreadLaunchService.ThreadLaunchService["Service"],
   ) => ThreadLaunchService.ThreadLaunchService["Service"];
@@ -237,6 +239,9 @@ function makeScheduledTaskDepsLayer(options: ScheduledTaskDepsOptions = {}) {
       databaseLayer: layerDatabase,
       runEffectWorker: false,
       ...(options.policy === undefined ? {} : { managedPolicy: options.policy }),
+      ...(options.wrapProjectionStore === undefined
+        ? {}
+        : { wrapProjectionStore: options.wrapProjectionStore }),
     },
   );
   const layerReceipts = CommandReceiptStore.layer.pipe(

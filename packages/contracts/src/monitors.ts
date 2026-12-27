@@ -186,3 +186,43 @@ export const MonitorsFeedEvent = Schema.Union([
   Schema.Struct({ type: Schema.Literal("ci"), ci: MonitorsCiState }),
 ]);
 export type MonitorsFeedEvent = typeof MonitorsFeedEvent.Type;
+
+export const MonitorAlertRule = Schema.Literals([
+  "jobWaiting",
+  "machineUnreachable",
+  "diskSpace",
+  "temperature",
+  "memoryPressure",
+  "cpuPressure",
+]);
+export type MonitorAlertRule = typeof MonitorAlertRule.Type;
+
+const monitorAlertProblem = {
+  /** The same problem keeps its id across checks. */
+  id: Schema.String,
+  rule: MonitorAlertRule,
+  /** Null for CI problems, which belong to no monitored machine. */
+  machineId: unknownString,
+  /** The disk's mount point, when the rule is per disk. */
+  target: unknownString,
+};
+export const MonitorAlertsState = Schema.Struct({
+  active: Schema.Array(
+    Schema.Struct({
+      ...monitorAlertProblem,
+      /** In the rule's own unit: minutes, percent or degrees Celsius. */
+      value: unknownNumber,
+      /** Notify once per id and time; a problem that comes and goes keeps its time. */
+      announcedAtMs: number,
+      /** The latest reading is missing, so this is the last known state. */
+      cantTell: Schema.Boolean,
+      snoozedUntilMs: unknownNumber,
+    }),
+  ),
+  /** Problems an enabled rule cannot check now. */
+  cantTell: Schema.Array(Schema.Struct(monitorAlertProblem)),
+});
+export type MonitorAlertsState = typeof MonitorAlertsState.Type;
+
+export const MonitorAlertInput = Schema.Struct({ id: Schema.String });
+export type MonitorAlertInput = typeof MonitorAlertInput.Type;

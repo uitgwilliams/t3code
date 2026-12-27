@@ -151,9 +151,6 @@ class WorktreeSetupScriptFailedError extends Schema.TaggedError<WorktreeSetupScr
   }
 }
 
-export const hasTrialOption = (selection: OrchestrationV2Run["modelSelection"]) =>
-  selection.options?.some((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION) === true;
-
 /** Runs that ended without completing: their provider turn may still project as running. */
 const NON_COMPLETING_TERMINAL_RUN_STATUSES: ReadonlySet<OrchestrationV2Run["status"]> = new Set([
   "failed",
@@ -1674,13 +1671,11 @@ export const layer: Layer.Layer<
         });
         return;
       }
-      const trialHistory = projection.omittedCompletedRuns
-        ? projectionStore
-            .getThreadRecords(threadId, ["runs"], { throughRunId: run.id })
-            .pipe(Effect.map(({ runs }) => runs))
-        : Effect.succeed(projection.runs);
+      const hasTrialOption = (selection: OrchestrationV2Run["modelSelection"]) =>
+        selection.options?.some((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION) === true;
       const resolveTrialWorktree = Effect.gen(function* () {
-        const { thread } = projection;
+        const { thread, runs } = projection;
+        const firstRun = runs[0];
         const parentId = thread.lineage.parentThreadId;
         const cwd = resolvedPolicy.success.cwd;
         if (
@@ -1689,11 +1684,7 @@ export const layer: Layer.Layer<
           thread.forkedFrom?.type !== "node" ||
           parentId === null ||
           cwd === null ||
-          cwd !== thread.worktreePath
-        )
-          return undefined;
-        const [firstRun] = yield* trialHistory;
-        if (
+          cwd !== thread.worktreePath ||
           firstRun?.workspacePreparation?.type !== "worktree" ||
           !hasTrialOption(firstRun.modelSelection)
         )
@@ -1730,22 +1721,6 @@ export const layer: Layer.Layer<
           signal: "opencode-trial-worktree-refused",
           title: "OpenCode trial worktree refused",
           error: new Error("OpenCode trials require the delegated task's own worktree."),
-        });
-        return;
-      }
-      if (
-        !trial &&
-        providerThread.driver === "opencode" &&
-        (yield* trialHistory).some(
-          (earlier) => earlier.ordinal < run.ordinal && hasTrialOption(earlier.modelSelection),
-        )
-      ) {
-        yield* settleStartFailure({
-          signal: "opencode-trial-follow-up-refused",
-          title: "OpenCode trial follow-up refused",
-          error: new Error(
-            "This thread ran an OpenCode trial, so OpenCode cannot continue it outside the trial. Start a new thread instead.",
-          ),
         });
         return;
       }
