@@ -258,6 +258,36 @@ it.effect(
     ]),
 );
 
+it.effect.each(["retry", "restart"] as const)(
+  "refuses to reopen a trial rewind with an unmarked selection after %s",
+  (recovery) =>
+    withTrial((cwd) => [
+      completedAndReleased.flat(),
+      Story.when(Thread.rollback(child, 0, { restoreFiles: false })),
+      Story.call(story.providers.opencode.openSession, { threadId: child, cwd }),
+      Story.when(Thread.setModel(child, ordinary)),
+      recovery === "restart"
+        ? Story.reconcile("startup", { abortInFlightCalls: true })
+        : Story.fail(story.providers.opencode.openSession, Provider.openSessionError("transient")),
+      ...Array.from({ length: 4 }, () => Story.advance("1 second")),
+      ...(recovery === "restart" ? Story.turnStarts(parent) : []),
+      Story.projection(child, ({ thread }) => {
+        assert.isDefined(thread.rollbackRequestId);
+        assert.equal(thread.rollbackFailure?.requestId, thread.rollbackRequestId);
+      }),
+    ]).pipe(
+      // The runner lists unanswered calls before failed effects. Allow only the failed rewind.
+      Effect.catchTags({
+        StoryFailure: (error) =>
+          error.reason.startsWith(
+            "failed outbox effects: provider-thread.rollback [failed, attempts=5]",
+          )
+            ? Effect.void
+            : Effect.fail(error),
+      }),
+    ),
+);
+
 it.effect("cancels a steer the trial did not read and sends its sender one notice", () =>
   withTrial(() => [
     Story.when(
