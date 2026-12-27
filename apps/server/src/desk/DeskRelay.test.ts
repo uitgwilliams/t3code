@@ -1656,6 +1656,57 @@ const rotateDesk = (from: ThreadId, to: ThreadId, expectedGeneration: number) =>
   });
 
 describe("Desk fallback", () => {
+  it.effect("scans idle ticks when SQLite prohibits write transactions", () =>
+    withFallback(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const fallback = yield* DeskFallback.DeskFallback;
+        yield* sql`PRAGMA query_only = ON`;
+        yield* fallback.scan();
+        yield* TestClock.adjust("1 second");
+        yield* fallback.scan();
+        assert.deepEqual(yield* fallbackRows, []);
+      }),
+    ).pipe(Effect.provide(Sqlite.layerMemory)),
+  );
+
+  it.effect("rechecks eligibility when work becomes due before the write starts", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* seedDeskAndPm;
+      const { created: acknowledged } = yield* issueAndCreateRelayedQuestion();
+      const { created: arriving } = yield* issueAndCreateRelayedQuestion(
+        { handoffKey: "arriving", originId: "origin-arriving", itemId: "item-arriving" },
+        "inv-arriving",
+      );
+      yield* sql`
+        UPDATE g3_desk_card_relays SET fallback_deadline_at = 30001, expires_at_ms = NULL
+        WHERE environment_id = ${environmentId} AND handoff_key = ${arriving.handoffKey}
+      `;
+      yield* TestClock.adjust(30_000);
+
+      const withTransaction: SqlClient.SqlClient["withTransaction"] = (effect) =>
+        Effect.gen(function* () {
+          yield* sql`
+            UPDATE g3_desk_card_relays SET client_acked_at = '1970-01-01T00:00:30.000Z'
+            WHERE environment_id = ${environmentId} AND handoff_key = ${acknowledged.handoffKey}
+          `;
+          yield* TestClock.adjust(1);
+          return yield* sql.withTransaction(effect);
+        });
+      const interveningWrite = new Proxy(sql, {
+        get: (target, key, receiver) =>
+          key === "withTransaction" ? withTransaction : Reflect.get(target, key, receiver),
+      });
+      yield* withFallback(
+        Effect.flatMap(DeskFallback.DeskFallback, (fallback) => fallback.scan()),
+      ).pipe(Effect.provideService(SqlClient.SqlClient, interveningWrite));
+      assert.deepEqual(yield* sql`SELECT handoff_key FROM g3_desk_fallback_outbox`, [
+        { handoff_key: arriving.handoffKey },
+      ]);
+    }).pipe(Effect.provide(makeLayer(defaultPolicy))),
+  );
+
   it.effect("enqueues one row per due surface and cancels the superseded surface", () =>
     withFallback(
       Effect.gen(function* () {
