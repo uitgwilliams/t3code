@@ -192,7 +192,7 @@ function levelReadings(
 }
 
 const isWithinWindow = (atMs: number, maxAgeMs: number, nowMs: number) =>
-  atMs > 0 && nowMs - atMs <= maxAgeMs && atMs - nowMs <= CLOCK_SKEW_MS;
+  atMs > 0 && atMs <= nowMs && nowMs - atMs <= maxAgeMs;
 
 const isDeadlineLive = (untilMs: number, nowMs: number) => untilMs > 0 && nowMs <= untilMs;
 
@@ -208,8 +208,10 @@ function controllerRowState(
   const occupancyValidUntilMs = validity?.occupancyValidUntilMs ?? null;
   const validUntilMs = validity?.validUntilMs ?? null;
   const measuredAtMs = validity?.measuredAtMs ?? row.measuredAtMs;
+  const pollAtMs = row.lastSuccessfulPollAtMs;
   if (
-    (measuredAtMs !== null && (measuredAtMs <= 0 || measuredAtMs - nowMs > CLOCK_SKEW_MS)) ||
+    (measuredAtMs !== null && (measuredAtMs <= 0 || measuredAtMs > nowMs)) ||
+    (pollAtMs !== null && pollAtMs > nowMs) ||
     (validUntilMs !== null && validUntilMs < 0)
   ) {
     return "unknown";
@@ -226,8 +228,7 @@ function controllerRowState(
   }
 
   if (ACTIVE_CONTROLLER_STATES.has(state)) {
-    const pollAtMs = row.lastSuccessfulPollAtMs;
-    if (pollAtMs === null || pollAtMs <= 0 || pollAtMs - nowMs > CLOCK_SKEW_MS) {
+    if (pollAtMs === null || pollAtMs <= 0) {
       return "unknown";
     }
     if (validUntilMs !== null) {
