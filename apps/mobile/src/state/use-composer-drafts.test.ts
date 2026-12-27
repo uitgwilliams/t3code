@@ -192,6 +192,7 @@ import {
   countComposerDraftAttachmentsAfterSelection,
   getComposerDraftAfterSelection,
   archiveCloudComposerDrafts,
+  clearComposerDraft,
   clearComposerDraftContent,
   clearComposerDraftContentState,
   subscribeComposerDraftModelReconciliation,
@@ -209,6 +210,7 @@ import {
   flushComposerDrafts,
   getComposerCloudAccountId,
   getComposerDraftSnapshot,
+  keepUnsentMessage,
   mergeComposerDraftContentState,
   migrateLegacyNewTaskDraft,
   modelOptionMemoryAtom,
@@ -1897,6 +1899,116 @@ describe("mobile composer drafts", () => {
     expect(JSON.parse(composerDraftFileMocks.getDocument())).toMatchObject({
       drafts: { [draftKey]: { text: "typed right before the restart" } },
     });
+  });
+
+  it("keeps in-flight sends and newer edits in order on disk and restores a failure once", async () => {
+    using _load = vi.spyOn(threadOutboxManager, "load").mockResolvedValue(true);
+    const key = "environment-1:thread-1";
+    const image = {
+      id: "photo",
+      type: "image" as const,
+      name: "photo.png",
+      mimeType: "image/png",
+      sizeBytes: 3,
+      fileUri: "file:///documents/t3-composer-attachments/photo.png",
+      previewUri: "file:///documents/t3-composer-attachments/photo.png",
+    };
+    const record = {
+      version: 1 as const,
+      kind: "terminal" as const,
+      contextId: ComposerContextId.make("build"),
+      label: "Build output",
+      terminalId: "main",
+      terminalLabel: "Terminal",
+      lineStart: 1,
+      lineEnd: 1,
+      text: "Build failed",
+    };
+    const second = {
+      text: formatComposerContextReference(record),
+      context: { version: 1 as const, records: [record] },
+      attachments: [image],
+    };
+    const saved = () =>
+      decodePersistedComposerState(JSON.parse(composerDraftFileMocks.getDocument())).drafts[key];
+
+    setComposerDraftText(key, "First send");
+    const first = keepUnsentMessage(key, getComposerDraftSnapshot(key));
+    clearComposerDraftContent(key, { deferAttachmentCleanup: true });
+    appAtomRegistry.set(composerDraftsAtom, { [key]: second });
+    const finishSecond = keepUnsentMessage(key, second);
+    clearComposerDraftContent(key, { deferAttachmentCleanup: true });
+    setComposerDraftText(key, "New text");
+
+    await flushComposerDrafts();
+    expect(getComposerDraftSnapshot(key).text).toBe("New text");
+    expect(saved()).toMatchObject({
+      ...second,
+      text: `First send\n\n${second.text}\n\nNew text`,
+    });
+    await releaseUnusedComposerAttachmentFiles([image]);
+    expect(composerAttachmentCleanupMocks.remove).not.toHaveBeenCalled();
+
+    first();
+    await flushComposerDrafts();
+    expect(saved()?.text).toBe(`${second.text}\n\nNew text`);
+    finishSecond(true);
+    await flushComposerDrafts();
+    const restored = { ...second, text: `${second.text}\n\nNew text` };
+    expect(getComposerDraftSnapshot(key)).toMatchObject(restored);
+    expect(saved()).toEqual(restored);
+    expect(finishSecond(true)).toBe(false);
+    await flushComposerDrafts();
+    expect(saved()).toEqual(restored);
+    appAtomRegistry.set(composerDraftsAtom, {});
+    resetComposerDraftsLoadState();
+    await waitForComposerDraftsLoaded();
+    expect(getComposerDraftSnapshot(key)).toMatchObject(restored);
+  });
+
+  it.each(["draft", "environment", "account"] as const)(
+    "does not restore a failed send after clearing its %s",
+    async (kind) => {
+      using _load = vi.spyOn(threadOutboxManager, "load").mockResolvedValue(true);
+      const environmentId = EnvironmentId.make("environment-1");
+      const key = `${environmentId}:thread-1`;
+      setComposerDraftText(key, "In flight");
+      const finish = keepUnsentMessage(key, getComposerDraftSnapshot(key));
+      clearComposerDraftContent(key);
+      await flushComposerDrafts();
+      expect(JSON.parse(composerDraftFileMocks.getDocument()).drafts[key]?.text).toBe("In flight");
+
+      if (kind === "draft") clearComposerDraft(key);
+      if (kind === "environment") await clearComposerDraftsEnvironment(environmentId);
+      if (kind === "account") {
+        await archiveCloudComposerDrafts("account-a", new Set([environmentId]), [environmentId]);
+        await restoreCloudComposerDrafts("account-b");
+      }
+      expect(finish(true)).toBe(false);
+      await flushComposerDrafts();
+      expect(getComposerDraftSnapshot(key).text).toBe("");
+      expect(composerDraftFileMocks.getDocument()).not.toContain("In flight");
+    },
+  );
+
+  it("keeps an explicit permission pick with its message and leaves it off a combined draft", async () => {
+    const key = "environment-1:thread-1";
+    setComposerDraftText(key, "Picked full access for this");
+    updateComposerDraftSettings(key, { runtimeMode: "full-access" });
+    const finish = keepUnsentMessage(key, getComposerDraftSnapshot(key));
+    clearComposerDraftContent(key, { clearRuntimeMode: true });
+    const saved = () => JSON.parse(composerDraftFileMocks.getDocument()).drafts[key];
+    await flushComposerDrafts();
+    expect(getComposerDraftSnapshot(key).runtimeMode).toBeUndefined();
+    expect(saved()?.runtimeMode).toBe("full-access");
+
+    setComposerDraftText(key, "Send this next");
+    await flushComposerDrafts();
+    expect(saved().runtimeMode).toBeUndefined();
+    finish(true);
+    await flushComposerDrafts();
+    expect(saved().runtimeMode).toBeUndefined();
+    expect(getComposerDraftSnapshot(key).runtimeMode).toBeUndefined();
   });
 
   it("restores the pre-merge snapshot when the draft is untouched since the merge", () => {

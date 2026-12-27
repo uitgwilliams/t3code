@@ -743,8 +743,50 @@ let loadPromise: Promise<void> | null = null;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let persistRetryNeeded = false;
 const persistenceQueue = new SerializedAsyncQueue();
+const unsentMessages = new Set<{ key: string; draft: ComposerDraft }>();
+
+function prependDraft(draft: ComposerDraft, sent: ComposerDraft, restore = false): ComposerDraft {
+  const text = [sent.text, draft.text].filter(Boolean).join("\n\n");
+  return {
+    ...draft,
+    text,
+    context: mergeReferencedComposerContext(text, sent.context, draft.context),
+    attachments: mergeSavedDraftAttachments(sent.attachments, draft.attachments),
+    // A saved draft can combine several sends, each with its own permission pick.
+    runtimeMode:
+      (restore ? draft.runtimeMode : undefined) ??
+      (draft.text || draft.attachments.length ? undefined : sent.runtimeMode),
+  };
+}
+
+export function keepUnsentMessage(key: string, draft: ComposerDraft) {
+  const message = { key, draft };
+  unsentMessages.add(message);
+  schedulePersistComposerState();
+  return (restore = false) => {
+    if (!unsentMessages.delete(message)) return false;
+    if (restore) {
+      updateComposerDrafts((current) => ({
+        ...current,
+        [key]: prependDraft(current[key] ?? EMPTY_DRAFT, draft, true),
+      }));
+    }
+    schedulePersistComposerState();
+    return true;
+  };
+}
+
+function discardUnsentMessages(matches: (key: string) => boolean): void {
+  for (const message of unsentMessages) {
+    if (!matches(message.key)) continue;
+    unsentMessages.delete(message);
+    schedulePersistComposerState();
+    scheduleUnusedComposerAttachmentCleanup(message.draft.attachments);
+  }
+}
 
 export function resetComposerDraftsLoadState(): void {
+  unsentMessages.clear();
   loadPromise = null;
   appAtomRegistry.set(composerDraftsLoadedAtom, false);
   persistRetryNeeded = false;
@@ -1029,15 +1071,17 @@ async function loadPersistedComposerState(): Promise<
   }
 }
 
-async function writePersistedComposerState(
-  drafts: Record<string, ComposerDraft>,
-  stickyModelSelection: ModelSelection | null,
-  cloudDrafts = appAtomRegistry.get(composerCloudDraftsAtom),
-): Promise<void> {
+async function writePersistedComposerState(): Promise<void> {
   let operation: ComposerDraftPersistenceError["operation"] = "open";
   try {
     const file = await getComposerDraftsFile();
     operation = "encode";
+    const drafts = { ...appAtomRegistry.get(composerDraftsAtom) };
+    for (const { key, draft } of [...unsentMessages].reverse()) {
+      drafts[key] = prependDraft(drafts[key] ?? EMPTY_DRAFT, draft);
+    }
+    const stickyModelSelection = appAtomRegistry.get(stickyComposerModelSelectionAtom);
+    const cloudDrafts = appAtomRegistry.get(composerCloudDraftsAtom);
     const nonEmptyDrafts = Object.fromEntries(
       Object.entries(drafts).filter(([, draft]) => !isEmptyDraft(draft)),
     );
@@ -1097,12 +1141,7 @@ export async function flushComposerDrafts(): Promise<void> {
       persistTimer = null;
       persistRetryNeeded = false;
       try {
-        await persistenceQueue.run(() =>
-          writePersistedComposerState(
-            appAtomRegistry.get(composerDraftsAtom),
-            appAtomRegistry.get(stickyComposerModelSelectionAtom),
-          ),
-        );
+        await persistenceQueue.run(writePersistedComposerState);
       } catch (error) {
         persistRetryNeeded = true;
         throw error;
@@ -1118,6 +1157,7 @@ function savedAttachmentOwners(): ReadonlyArray<{
 }> {
   const signedOut = Object.values(appAtomRegistry.get(composerCloudDraftsAtom).signedOut);
   return [
+    ...Array.from(unsentMessages, ({ draft }) => draft),
     ...unreadableDrafts.map(({ draft }) => unreadableOwnership(draft)),
     ...signedOut.flatMap((saved) => [
       ...Object.values(saved.drafts),
@@ -1331,10 +1371,7 @@ export function schedulePersistComposerState(): void {
     void persistenceQueue.run(async () => {
       try {
         await waitForComposerDraftsLoaded();
-        await writePersistedComposerState(
-          appAtomRegistry.get(composerDraftsAtom),
-          appAtomRegistry.get(stickyComposerModelSelectionAtom),
-        );
+        await writePersistedComposerState();
         persistRetryNeeded = false;
       } catch (error) {
         // Failed debounces leave no timer; final flush must retry after reading persisted ownership.
@@ -1422,6 +1459,7 @@ export async function archiveCloudComposerDrafts(
   await flushThreadOutbox();
   const cloud = appAtomRegistry.get(composerCloudDraftsAtom);
   const owner = accountId ?? cloud.accountId;
+  discardUnsentMessages((key) => [...environmentIds].some((id) => key.startsWith(`${id}:`)));
   if (owner === null) return;
   const queued = Object.values(
     appAtomRegistry.get(threadOutboxManager.queuedMessagesByThreadKeyAtom),
@@ -2191,9 +2229,7 @@ export async function mergeComposerDraftContent(
   if (next !== current) {
     appAtomRegistry.set(composerDraftsAtom, next);
   }
-  await persistenceQueue.run(() =>
-    writePersistedComposerState(next, appAtomRegistry.get(stickyComposerModelSelectionAtom)),
-  );
+  await persistenceQueue.run(writePersistedComposerState);
   return { skippedAttachmentCount };
 }
 
@@ -2283,9 +2319,7 @@ export async function undoComposerDraftMerge(
     merged,
   );
   appAtomRegistry.set(composerDraftsAtom, next);
-  await persistenceQueue.run(() =>
-    writePersistedComposerState(next, appAtomRegistry.get(stickyComposerModelSelectionAtom)),
-  );
+  await persistenceQueue.run(writePersistedComposerState);
 }
 
 export function clearComposerDraftContent(
@@ -2310,6 +2344,7 @@ export function clearComposerDraft(
   draftKey: string,
   options?: { readonly deferAttachmentCleanup?: boolean },
 ): void {
+  discardUnsentMessages((key) => key === draftKey);
   abortComposerDraftOperations(draftKey);
   markComposerDraftReset(draftKey);
   const previousAttachments = getComposerDraftSnapshot(draftKey).attachments;
@@ -2460,6 +2495,7 @@ export async function clearComposerDraftsEnvironment(environmentId: EnvironmentI
   const next = removeComposerDraftsForEnvironment(current, environmentId);
   // Keys with no stored draft yet (an empty thread composer) can still have a pick running.
   const environmentPrefix = `${environmentId}:`;
+  discardUnsentMessages((key) => key.startsWith(environmentPrefix));
   const removedAttachments = [
     ...Object.entries(current)
       .filter(([draftKey]) => next[draftKey] === undefined)
@@ -2482,9 +2518,7 @@ export async function clearComposerDraftsEnvironment(environmentId: EnvironmentI
     persistTimer = null;
   }
   appAtomRegistry.set(composerDraftsAtom, next);
-  await persistenceQueue.run(() =>
-    writePersistedComposerState(next, appAtomRegistry.get(stickyComposerModelSelectionAtom)),
-  );
+  await persistenceQueue.run(writePersistedComposerState);
   await releaseUnusedComposerAttachmentFiles(removedAttachments);
 }
 
