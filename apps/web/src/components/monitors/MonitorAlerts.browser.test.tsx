@@ -37,6 +37,8 @@ import {
   useMonitorAlertsForEnvironment,
   type MonitorAlertsView,
 } from "./MonitorAlertsPopover";
+import { ciAge } from "./ciTab.logic";
+import { MonitorEnvironmentContext, useMonitorNowSecond } from "./monitors.logic";
 import { MonitorReadings, MonitorsWorkspace } from "./MonitorsWorkspace";
 
 const NOW = Date.UTC(2026, 11, 26, 15, 30, 0);
@@ -1041,6 +1043,37 @@ describe("Monitor reading times", () => {
     processes: null,
   };
 
+  it("shows a fresh CI reading as age zero with a fractional server clock offset", async () => {
+    const environmentId = EnvironmentId.make("fractional-monitor-clock");
+    const clientMs = NOW + 1_200_900;
+    using _time = fakeTimers({ now: clientMs });
+    recordServerClock(environmentId, {
+      serverTimeMs: NOW + 400,
+      requestedAtMs: clientMs,
+      receivedAtMs: clientMs,
+    });
+    using _clock = {
+      [Symbol.dispose]: () =>
+        recordServerClock(environmentId, {
+          serverTimeMs: undefined,
+          requestedAtMs: 0,
+          receivedAtMs: 0,
+        }),
+    };
+
+    function ReadingAge() {
+      const age = ciAge(NOW, useMonitorNowSecond());
+      return <output>{age.kind === "age" ? age.sec : age.kind}</output>;
+    }
+
+    await using screen = await render(
+      <MonitorEnvironmentContext value={environmentId}>
+        <ReadingAge />
+      </MonitorEnvironmentContext>,
+    );
+    expect(screen.getByRole("status").element().textContent).toBe("0");
+  });
+
   it.each([20, -20])(
     "uses the source clock when the viewer is %i minutes from it",
     async (offset) => {
@@ -1363,6 +1396,55 @@ describe("MonitorAlertSettingsView", () => {
     const ciTab = screen.getByRole("button", { name: "CI" });
     await expect.element(ciTab).toHaveAttribute("aria-pressed", "true");
     await expect.element(ciTab).toHaveFocus();
+  });
+
+  it("restores settings after a missing environment but closes them after switching environments", async () => {
+    using _time = fakeTimers({ now: NOW });
+    const registry = AtomRegistry.make({
+      initialValues: [
+        [
+          serverEnvironment.monitorAlerts({ environmentId: ENV_ID, input: {} }),
+          AsyncResult.success({ active: [ACTION_ALERT], cantTell: [] }),
+        ],
+      ],
+    });
+    using _registry = { [Symbol.dispose]: () => registry.dispose() };
+    const workspace = (environmentId: EnvironmentId | null) => (
+      <RegistryContext.Provider value={registry}>
+        <input aria-label="Draft" />
+        <MonitorsWorkspace
+          environmentId={environmentId}
+          connected={environmentId !== null}
+          expanded={false}
+          onClose={() => {}}
+          onSwitch={undefined}
+          tab="ci"
+          onTab={() => {}}
+        />
+      </RegistryContext.Provider>
+    );
+
+    await using screen = await render(workspace(ENV_ID));
+    await screen.getByRole("button", { name: "Alerts, 1 active" }).click();
+    await page.getByRole("button", { name: "Alert settings" }).click();
+    const settings = screen.getByRole("heading", { name: "Alert settings" });
+    expect(settings.query()).not.toBeNull();
+
+    await screen.rerender(workspace(null));
+    expect(settings.query()).toBeNull();
+    await screen.rerender(workspace(ENV_ID));
+    expect(settings.query()).not.toBeNull();
+
+    await screen.rerender(workspace(EnvironmentId.make("secondary")));
+    expect(settings.query()).toBeNull();
+    const draft = screen.getByRole("textbox", { name: "Draft" });
+    await draft.click();
+    await screen.rerender(workspace(ENV_ID));
+    expect(settings.query()).toBeNull();
+    expect(screen.getByRole("button", { name: "CI" }).element().getAttribute("aria-pressed")).toBe(
+      "true",
+    );
+    expect(document.activeElement).toBe(draft.element());
   });
 
   it("shows CI without moving focus when the docked workspace unmounts and remounts after opening alert settings", async () => {

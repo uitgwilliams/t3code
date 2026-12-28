@@ -301,6 +301,13 @@ export function MonitorsWorkspace({
   const alerts = useMonitorAlertsForEnvironment(environmentId, connected);
   const [alertsOpen, setAlertsOpen] = useState(false);
   const [settingsEnvironmentId, setSettingsEnvironmentId] = useState<EnvironmentId | null>(null);
+  if (
+    settingsEnvironmentId !== null &&
+    environmentId !== null &&
+    settingsEnvironmentId !== environmentId
+  ) {
+    setSettingsEnvironmentId(null);
+  }
   const settingsOpen = environmentId !== null && settingsEnvironmentId === environmentId;
   if (alertsOpen && !alerts.supported) setAlertsOpen(false);
   const feed = useAtomValue(

@@ -60,7 +60,8 @@ export function resolveCiFeedView(
         : ci.state;
   const snapshot = kind === "loading" || kind === "unconfigured" ? null : (ci?.snapshot ?? null);
   const refMs = snapshot?.updatedAtMs ?? ci?.lastGoodAtMs ?? null;
-  const delta = refMs === null ? null : Math.floor((nowMs - refMs) / 1000);
+  const delta = refMs === null ? null : nowMs - refMs;
+  const ahead = delta !== null && delta <= -1000;
   const staleCause = kind === "stale" ? (ci?.staleCause ?? "age") : null;
   const live = kind === "ok" && !snapshot?.pollFailed;
   return {
@@ -75,10 +76,10 @@ export function resolveCiFeedView(
     clockMs: live ? nowMs : (refMs ?? nowMs),
     // A kept snapshot dated ahead of this clock has no age to state after a failed read.
     ageSec:
-      delta === null || (delta < 0 && kind !== "ok" && kind !== "stale")
+      delta === null || (ahead && kind !== "ok" && kind !== "stale")
         ? null
-        : Math.max(0, delta),
-    aheadSec: staleCause === "future" && delta !== null && delta < 0 ? Math.abs(delta) : null,
+        : Math.max(0, Math.floor(delta / 1000)),
+    aheadSec: staleCause === "future" && ahead ? Math.ceil(-delta / 1000) : null,
     receivedVersion: ci?.receivedVersion ?? null,
     expectedVersion: ci?.expectedVersion ?? null,
   };
@@ -355,9 +356,9 @@ export const ciReportsOverflow = (row: MonitorsCiBairHost) =>
     row.g3OverflowReason,
   ].some((value) => value !== null);
 
-/** Compares whole seconds, the clock's own precision. */
+/** The server-adjusted tick can trail the actual server clock by less than a second. */
 export function ciAge(atMs: number | null, clockMs: number) {
   if (atMs === null) return { kind: "missing" } as const;
-  if (Math.floor(atMs / 1000) > Math.floor(clockMs / 1000)) return { kind: "ahead" } as const;
+  if (atMs - clockMs >= 1000) return { kind: "ahead" } as const;
   return { kind: "age", sec: ciElapsedSec(atMs, clockMs)! } as const;
 }
