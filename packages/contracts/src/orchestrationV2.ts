@@ -940,6 +940,7 @@ export type OrchestrationV2RunBackgroundWorkCancelled =
 const WorktreeLaunchStrategy = Schema.Struct({
   type: Schema.Literal("worktree"),
   baseRef: GitRefName,
+  exactBase: Schema.optional(Schema.Literal(true)),
   branch: Schema.optional(GitRefName),
   startFromOrigin: Schema.optional(Schema.Boolean),
   repositories: Schema.optional(

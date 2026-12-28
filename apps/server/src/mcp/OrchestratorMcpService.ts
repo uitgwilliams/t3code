@@ -3119,6 +3119,9 @@ const make = Effect.gen(function* () {
             : readTask(scope, task.id, false, true);
         }
       }
+      if (input.baseCommit !== undefined) {
+        return yield* failure("invalid_request", "baseCommit requires a local worktree.");
+      }
       // The task's child runs as an ordinary thread there; this thread keeps the task.
       const { taskId } = yield* remoteDelegation.delegate(
         scope,
@@ -3169,6 +3172,15 @@ const make = Effect.gen(function* () {
       operation: "delegate-task",
     });
     const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
+    const baseCommit = isRetryOfAcceptedDelegation ? undefined : input.baseCommit;
+    if (baseCommit !== undefined) {
+      if (input.isolation !== "worktree") {
+        return yield* failure("invalid_request", 'baseCommit requires isolation "worktree".');
+      }
+      if (typeof baseCommit !== "string" || !/^[0-9a-f]{40}$/.test(baseCommit)) {
+        return yield* failure("invalid_request", "baseCommit must be 40 lowercase hex characters.");
+      }
+    }
     const target = yield* resolveTargetRechecking({
       parent,
       target: input.target,
@@ -3216,7 +3228,33 @@ const make = Effect.gen(function* () {
         ? { repositories, discoveredOptional: true }
         : { repositories };
     });
-    if (
+    if (baseCommit !== undefined) {
+      const project = yield* requireProject(parent.thread.projectId);
+      if (yield* threadLaunch.isNonGitProject(project.id)) {
+        return yield* failure("invalid_request", "baseCommit requires a Git project.");
+      }
+      const resolved = yield* gitDriver
+        .execute({
+          operation: "delegate-task.resolve-base-commit",
+          cwd: project.workspaceRoot,
+          args: ["--no-replace-objects", "rev-parse", "--verify", `${baseCommit}^{commit}`],
+          env: { GIT_NO_LAZY_FETCH: "1" },
+        })
+        .pipe(Effect.orElseSucceed(() => undefined));
+      if (resolved?.stdout.trim() !== baseCommit) {
+        return yield* failure(
+          "invalid_request",
+          "baseCommit must name a commit present in the project repository.",
+        );
+      }
+      workspaceStrategy = {
+        type: "worktree",
+        baseRef: baseCommit,
+        exactBase: true,
+        startFromOrigin: false,
+        ...(parent.thread.worktreePath === null ? yield* childRepositories() : {}),
+      };
+    } else if (
       input.isolation === "worktree" &&
       !isRetryOfAcceptedDelegation &&
       (yield* threadLaunch.isNonGitProject(parent.thread.projectId))
@@ -3952,7 +3990,7 @@ const make = Effect.gen(function* () {
               }
             }
             const remoteProject =
-              environmentId === undefined
+              environmentId === undefined || input.baseCommit !== undefined
                 ? undefined
                 : yield* remoteDelegation.resolveProject(
                     scope,

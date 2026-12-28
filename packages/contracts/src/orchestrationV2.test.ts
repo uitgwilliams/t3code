@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import * as Schema from "effect/Schema";
+import * as Struct from "effect/Struct";
 
 import {
   EnvironmentId,
@@ -64,6 +65,24 @@ describe("orchestration V2 contracts", () => {
     };
 
     expect(encode(decode(strategy))).toEqual(strategy);
+  });
+
+  it("round-trips exact preparation bases while older launch decoders ignore the marker", () => {
+    const strategy = OrchestrationV2ThreadLaunchWorkspaceStrategy;
+    const codec = Schema.toCodecJson(strategy);
+    const decode = Schema.decodeUnknownSync(codec);
+    const encode = Schema.encodeSync(codec);
+    const legacyWorktree = strategy.members[2].mapFields(Struct.omit(["exactBase"]));
+    const decodeLegacy = Schema.decodeUnknownSync(Schema.toCodecJson(legacyWorktree));
+    const old = { type: "worktree", baseRef: "main" };
+    const exact = { type: "worktree", baseRef: "a".repeat(40), exactBase: true };
+
+    expect(encode(decode(old))).toEqual(old);
+    expect(encode(decode(exact))).toEqual(exact);
+    expect(decodeLegacy(encode(decode(exact)))).toEqual({
+      type: "worktree",
+      baseRef: exact.baseRef,
+    });
   });
 
   it("decodes thread event types from a newer server as skippable items", () => {
