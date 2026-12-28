@@ -97,6 +97,14 @@ const DEFAULT_HOSTNAME = "127.0.0.1";
 const OPENCODE_SERVER_STARTUP_MAX_OUTPUT_CHARS = 64 * 1024;
 const OPENCODE_SERVER_EXIT_DRAIN_TIMEOUT = "500 millis";
 const OPENCODE_SERVER_TERMINATE_GRACE = "1 second";
+const trialNamespaceInfo = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Struct({ "child-pid": Schema.Int.check(Schema.isGreaterThan(1)) })),
+);
+const trialStopped = () =>
+  new OpenCodeRuntimeError({
+    operation: "trialSandbox",
+    detail: "The OpenCode trial has stopped.",
+  });
 export interface OpenCodeServerProcess {
   readonly url: string;
   readonly serverPassword?: string;
@@ -367,6 +375,10 @@ export class OpenCodeRuntime extends Context.Service<
       readonly timeoutMs?: number;
       readonly verify?: (url: string) => Effect.Effect<string, OpenCodeRuntimeError>;
       readonly trialSandbox?: TrialLaunch;
+      readonly trialProcess?: {
+        readonly launched: Deferred.Deferred<Effect.Effect<boolean>>;
+        readonly isStopped: () => boolean;
+      };
     }) => Effect.Effect<OpenCodeServerProcess, OpenCodeRuntimeError, Scope.Scope>;
     readonly connectToOpenCodeServer: (input: {
       readonly binaryPath: string;
@@ -397,6 +409,42 @@ export class OpenCodeRuntime extends Context.Service<
     ) => Effect.Effect<ReadonlyArray<OpenCodeSkill>, OpenCodeRuntimeError>;
   }
 >()("@t3tools/provider-opencode/server/OpenCodeRuntime") {}
+
+/** Retains only processes launched by this dedicated trial server, including a reconnect in flight. */
+export function controlTrialProcess(runtime: OpenCodeRuntime["Service"]) {
+  let stopped = false;
+  const launches = new Set<Deferred.Deferred<Effect.Effect<boolean>>>();
+  return {
+    runtime: {
+      ...runtime,
+      startOpenCodeServerProcess: Effect.fn("OpenCodeRuntime.startControlledTrial")(
+        function* (input) {
+          const launched = yield* Deferred.make<Effect.Effect<boolean>>();
+          if (stopped) return yield* trialStopped();
+          launches.add(launched);
+          return yield* runtime
+            .startOpenCodeServerProcess({
+              ...input,
+              trialProcess: { launched, isStopped: () => stopped },
+            })
+            .pipe(
+              Effect.filterOrFail(() => !stopped, trialStopped),
+              Effect.onExit(() => Deferred.succeed(launched, Effect.succeed(false))),
+            );
+        },
+      ),
+    } satisfies OpenCodeRuntime["Service"],
+    stop: Effect.suspend(() => {
+      stopped = true;
+      return Effect.forEach(launches, (launch) => Deferred.await(launch).pipe(Effect.flatten), {
+        concurrency: "unbounded",
+      }).pipe(Effect.map((exited) => exited.length > 0 && exited.every(Boolean)));
+    }).pipe(
+      Effect.timeout("4 seconds"),
+      Effect.orElseSucceed(() => false),
+    ),
+  };
+}
 
 export function parseServerUrlFromOutput(output: string): string | null {
   // The last element is an unfinished line; a chunk can end mid-URL.
@@ -554,6 +602,7 @@ function ensureRuntimeError(
 }
 
 const makeOpenCodeRuntime = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const netService = yield* NetService.NetService;
   const hostPlatform = yield* HostProcess.Platform;
@@ -649,6 +698,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
   )(function* (input) {
     const runtimeScope = yield* Scope.Scope;
     const trial = input.trialSandbox;
+    const writeTrial = trial?.mode === "opencode-trial-rw-sandbox";
     const environment = withoutTrialGoCredential(input.environment ?? (trial ? {} : process.env));
 
     const hostname = trial ? DEFAULT_HOSTNAME : (input.hostname ?? DEFAULT_HOSTNAME);
@@ -683,7 +733,10 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     const launch = trialNetwork
       ? {
           command: trialNetwork.sandbox.command,
-          args: trialServerArgs(trialNetwork.sandbox.argv, trialNetwork.network.directory, args),
+          args: [
+            ...(writeTrial ? ["--info-fd", "3"] : []),
+            ...trialServerArgs(trialNetwork.sandbox.argv, trialNetwork.network.directory, args),
+          ],
           unit: undefined,
         }
       : yield* agentScope.wrap({
@@ -712,6 +765,10 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       yield* Scope.addFinalizer(runtimeScope, agentScope.stop(launch.unit));
     }
     const ledgerScope = yield* Scope.fork(runtimeScope);
+    if (input.trialProcess?.isStopped()) {
+      yield* Deferred.succeed(input.trialProcess.launched, Effect.succeed(true));
+      return yield* trialStopped();
+    }
     const child = yield* spawner
       .spawn(
         ChildProcess.make(spawnCommand.command, spawnCommand.args, {
@@ -722,6 +779,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
                 env: {},
                 extendEnv: false,
                 stdin: Stream.make(launchInput(serverPassword)),
+                ...(writeTrial ? { additionalFds: { fd3: { type: "output" } } } : {}),
               }
             : {
                 env: {
@@ -753,6 +811,48 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     // Registered before recording, so an interrupt while the ledger writes
     // still stops the group.
     yield* Scope.addFinalizer(runtimeScope, terminateChild);
+    const namespace = writeTrial
+      ? yield* Effect.cached(
+          collectStreamAsString(child.getOutputFd(3), { maxBytes: 4096 }).pipe(
+            Effect.flatMap(trialNamespaceInfo),
+            Effect.timeout("1 second"),
+            Effect.mapError((cause) =>
+              ensureRuntimeError(
+                "trialSandbox",
+                "Could not identify the trial PID namespace.",
+                cause,
+              ),
+            ),
+          ),
+        )
+      : undefined;
+    if (namespace !== undefined && input.trialProcess !== undefined) {
+      const exited = (pid: number) =>
+        fileSystem.readFileString(`/proc/${pid}/stat`).pipe(
+          Effect.map((stat) => stat[stat.lastIndexOf(")") + 2] === "Z"),
+          Effect.catchIf(
+            (error) => error.reason._tag === "NotFound",
+            () => Effect.succeed(true),
+          ),
+          Effect.repeat({ schedule: Schedule.spaced("20 millis"), until: Boolean }),
+        );
+      // Namespace init exits only after the kernel kills and reaps its descendants.
+      yield* Deferred.succeed(
+        input.trialProcess.launched,
+        Effect.result(namespace).pipe(
+          Effect.tap(() => terminateChild),
+          Effect.flatMap((info) =>
+            Result.isFailure(info)
+              ? Effect.succeed(false)
+              : Effect.all([exited(Number(child.pid)), exited(info.success["child-pid"])]).pipe(
+                  Effect.as(true),
+                ),
+          ),
+          Effect.timeout("3 seconds"),
+          Effect.orElseSucceed(() => false),
+        ),
+      );
+    }
     yield* trackAgentProcess(agentScope, runtimeScope, Number(child.pid), "opencode");
     if (launch.unit !== undefined) yield* agentScope.hold(launch.unit, Number(child.pid));
     const forgetServer = yield* serverLedger.track({ pid: Number(child.pid), port, args });
@@ -876,6 +976,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         serverPassword,
       }).pipe(Effect.flatMap((client) => verifyOpenCodeServerVersion(client, input.environment)))
     );
+    if (namespace !== undefined) yield* namespace;
 
     return {
       url,
@@ -904,7 +1005,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         Effect.retry({
           times: 3,
           schedule: Schedule.spaced("250 millis"),
-          while: (error) => error.reason === "databaseLocked",
+          while: (error) => input.trialProcess === undefined && error.reason === "databaseLocked",
         }),
       );
     });

@@ -295,6 +295,11 @@ interface OpenBlock {
 }
 
 interface ThreadState {
+  copyingBack?: { readonly turn: ActiveTurn; admitted: boolean };
+  trialCancellation?: {
+    readonly turnId: OrchestrationV2ProviderTurn["id"];
+    readonly done: Deferred.Deferred<void>;
+  };
   readonly sessionId: string;
   providerThread: OrchestrationV2ProviderThread;
   publishedBackgroundWork?: boolean;
@@ -944,6 +949,7 @@ interface TrialServer {
   readonly server: OpenCode2Server.OpenCode2Server["Service"];
   readonly sandbox: OpenCodeTrialSandbox.TrialSandbox;
   readonly checkAdmission: Effect.Effect<void, OpenCodeRuntime.OpenCodeRuntimeError>;
+  readonly stop?: Effect.Effect<boolean>;
   readonly enrolledProjects: ReadonlyArray<string>;
   readonly allowGeneral: boolean;
 }
@@ -1008,6 +1014,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
   ) {
     let connection = initial.connection;
     const trialMode = initial.trialMode;
+    const stopWriteTrial =
+      initial.trial?.sandbox.mode === "opencode-trial-rw-sandbox"
+        ? yield* Effect.cached(initial.trial.stop ?? Effect.succeed(false))
+        : undefined;
     const trialLevel = OpenCodeRuntime.openCodeVariant(input.modelSelection);
     let trialSealed = false;
     const checkSelection = (selection: ModelSelection, cwd: string | null) => {
@@ -2971,9 +2981,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       state: ThreadState,
       terminal: TurnTerminal,
       threadDisposition: "reusable" | "broken" = "reusable",
+      turn = state.active,
     ) {
-      const turn = state.active;
-      if (turn === undefined) return;
+      if (turn === undefined || (state.active !== turn && state.copyingBack?.turn !== turn)) return;
       const directory = directoryOf(turn.input.runtimePolicy.cwd);
       const lastStep = turn.lastStep;
       let window = windowOf(turn.input.runtimePolicy.cwd, turn.input.modelSelection.model);
@@ -2993,9 +3003,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         }
         window = windowOf(turn.input.runtimePolicy.cwd, turn.input.modelSelection.model);
       }
-      const promptDropped = terminal.status === "interrupted" && turn.unsent;
-      // Background subagents have their own sessions, so only losing OpenCode's session ends them.
-      const endsBackground = terminal.status === "failed" && threadDisposition === "broken";
       // A bare /goal adds nothing to OpenCode's history unless an execution joined its turn.
       if (turn.goalShowStarts === state.starts && !turn.missedEvents) {
         turn.providerTurn = {
@@ -3006,15 +3013,32 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       const costEligible = state.costEligible;
       state.costEligible = false;
       state.active = undefined;
+      delete state.copyingBack;
       if (
         terminal.status === "completed" &&
         state.subagent === undefined &&
-        initial.trial !== undefined
+        initial.trial !== undefined &&
+        !(stopWriteTrial !== undefined && turn.interrupted)
       ) {
+        const copyBack = { turn, admitted: false };
+        state.copyingBack = copyBack;
+        const admission = initial.trial.checkAdmission.pipe(
+          Effect.andThen(() => {
+            if (stopWriteTrial !== undefined && turn.interrupted)
+              return new OpenCodeRuntime.OpenCodeRuntimeError({
+                operation: "trialSandbox",
+                detail: "The OpenCode trial was cancelled before publication.",
+              });
+            copyBack.admitted = true;
+            return Effect.void;
+          }),
+        );
         const result = yield* initial.trial.checkAdmission.pipe(
-          Effect.andThen(initial.trial.sandbox.writeBack(initial.trial.checkAdmission)),
+          Effect.andThen(initial.trial.sandbox.writeBack(admission)),
           Effect.result,
         );
+        if (state.copyingBack !== copyBack) return;
+        delete state.copyingBack;
         if (Result.isFailure(result)) {
           terminal = {
             status: "failed",
@@ -3026,6 +3050,21 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           threadDisposition = "broken";
         }
       }
+      const cancelled =
+        stopWriteTrial !== undefined && state.subagent === undefined && turn.interrupted;
+      if (cancelled) {
+        trialSealed = true;
+        terminal = (yield* stopWriteTrial)
+          ? { status: "interrupted" }
+          : {
+              status: "failed",
+              failure: makeProviderFailure({
+                class: "provider_error",
+                code: "opencode_trial_processes_survived",
+                message: "OpenCode trial processes survived forced cancellation.",
+              }),
+            };
+      }
       if (
         initial.trial !== undefined &&
         state.subagent === undefined &&
@@ -3034,6 +3073,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         trialSealed = true;
         threadDisposition = "broken";
       }
+      const promptDropped = terminal.status === "interrupted" && turn.unsent;
+      const endsBackground =
+        cancelled || (terminal.status === "failed" && threadDisposition === "broken");
       yield* stopSteerReconciliation(turn);
       for (const [inboxID, steer] of turn.steers) {
         state.strandedSteers.add(inboxID);
@@ -4397,6 +4439,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     });
 
     const handleEvent = Effect.fnUntraced(function* (event: SessionEvent) {
+      if (stopWriteTrial !== undefined && trialSealed) return;
       if (event.type === "mcp.status.changed") {
         for (const { mcp } of threads.values()) {
           if (mcp?.name !== event.data.server) continue;
@@ -5212,6 +5255,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         Effect.exit,
         Effect.flatMap(() =>
           Effect.gen(function* () {
+            if (stopWriteTrial !== undefined && trialSealed) return;
             streamFailure = "The OpenCode event stream was lost. Reconnecting.";
             yield* lock.withPermit(
               Effect.forEach(
@@ -6980,6 +7024,27 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           const state = threads.get(sessionId);
           if (state === undefined) return;
           const turn = state.active;
+          if (stopWriteTrial !== undefined && state.subagent === undefined) {
+            const cancellation = state.trialCancellation;
+            if (cancellation?.turnId === interruptInput.providerTurnId)
+              return yield* Deferred.await(cancellation.done);
+            const target = turn ?? state.copyingBack?.turn;
+            if (target?.providerTurn.id !== interruptInput.providerTurnId) return;
+            if (turn === undefined && state.copyingBack?.admitted) return;
+            const done = Deferred.makeUnsafe<void>();
+            state.trialCancellation = { turnId: target.providerTurn.id, done };
+            target.interrupted = true;
+            const native = client.session.interrupt({ sessionID: Session.ID.make(sessionId) });
+            return yield* (
+              turn ? native.pipe(Effect.timeout(INTERRUPT_TIMEOUT), Effect.ignore) : Effect.void
+            ).pipe(
+              Effect.andThen(finishTurn(state, { status: "interrupted" }, "broken", target)),
+              // A native event can claim settlement and still be waiting for the processes.
+              Effect.andThen(stopWriteTrial),
+              Effect.asVoid,
+              Effect.ensuring(Deferred.succeed(done, undefined)),
+            );
+          }
           // User Stop must end background children and their report execution; steering leaves them running.
           if (interruptInput.requestRuntimeRestart === true) yield* stopBackground(state);
           if (turn === undefined || turn.providerTurn.id !== interruptInput.providerTurnId) {
