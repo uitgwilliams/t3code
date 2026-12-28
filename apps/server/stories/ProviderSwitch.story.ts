@@ -1315,6 +1315,46 @@ describe("Regressions: Provider Switch & Fork Recovery", () => {
     },
   );
 
+  it.effect("keeps a parent's fresh scheduled run out of the fork's provider switch", () => {
+    const parent = Thread.ref("scheduled-fork-parent");
+    const child = Thread.ref("scheduled-fork-child");
+    return story(
+      Story.runningTurn(parent, "ordinary parent prompt"),
+      Story.emit(Provider.assistantMessage(parent, "ordinary parent answer")),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.when(
+        Thread.send(parent, "PRIVATE_FORK_PROMPT", {
+          freshContext: true,
+          scheduledTaskId: ScheduledTaskId.make("task:fork-check"),
+        }),
+      ),
+      Story.turnStarts(parent, /PRIVATE_FORK_PROMPT/),
+      Story.emit(Provider.assistantMessage(parent, "PRIVATE_FORK_ANSWER")),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.when(Thread.send(parent, "parent fork point")),
+      Story.turnStarts(parent, /parent fork point$/),
+      Story.emit(Provider.turnCompleted(parent)),
+
+      Story.when(Thread.fork(parent, child)),
+      Story.when(Thread.send(child, "ordinary child prompt")),
+      Story.call(codex.forkThread, { threadId: child }),
+      Story.succeed(codex.forkThread),
+      Story.turnStarts(child, /ordinary child prompt$/),
+      Story.emit(Provider.turnCompleted(child)),
+
+      Story.when(Thread.switchProvider(child, claudeModel)),
+      Story.when(Thread.send(child, "continue in the fork")),
+      Story.call(codex.unloadThread, { threadId: child }),
+      Story.succeed(codex.unloadThread),
+      Story.turnStarts(
+        child,
+        /^(?![\s\S]*PRIVATE_FORK_(?:PROMPT|ANSWER))[\s\S]*ordinary parent prompt[\s\S]*ordinary parent answer[\s\S]*parent fork point[\s\S]*ordinary child prompt[\s\S]*continue in the fork$/,
+        { provider: claude },
+      ),
+      Story.emit(Provider.turnCompleted(child)),
+    );
+  });
+
   it.effect(
     "preserves inherited parent history and side-chat context across provider switches, parent rewinds, dropped prompts, forks, and /clear",
     () => {
