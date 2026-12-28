@@ -1944,23 +1944,73 @@ export const layer: Layer.Layer<
           ...(openCodeTrialPriorStop !== undefined &&
           !manualResume &&
           !run.freshContext &&
+          !(message.createdBy === "agent" && message.creationSource === "provider") &&
           run.restartContinuationOfRunId === undefined
             ? {
-                readOpenCodeTrialMessage: (messageId: MessageId) =>
-                  projectionStore
-                    .getThreadRecords(threadId, ["messages"], { messageIds: [messageId] })
-                    .pipe(
-                      Effect.map(({ messages: [saved, ...others] }) =>
-                        saved?.threadId === threadId &&
-                        saved.role === "user" &&
-                        saved.id === messageId &&
-                        saved.runId !== null &&
-                        others.length === 0
-                          ? saved.text
-                          : undefined,
-                      ),
-                      Effect.orElseSucceed(() => undefined),
-                    ),
+                readOpenCodeTrialMessage: Effect.fn(
+                  "ProviderTurnStartService.readOpenCodeTrialMessage",
+                )(
+                  function* (messageId: MessageId, requireCleanHistory: boolean) {
+                    const {
+                      messages: [saved, ...others],
+                    } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
+                      messageIds: [messageId],
+                    });
+                    if (
+                      saved?.threadId !== threadId ||
+                      saved.role !== "user" ||
+                      saved.id !== messageId ||
+                      saved.runId === null ||
+                      others.length !== 0
+                    )
+                      return undefined;
+                    if (!requireCleanHistory) return saved.text;
+
+                    const { runs, turnItems } = yield* projectionStore.getThreadRecords(
+                      threadId,
+                      ["runs", "turnItems"],
+                      { turnItemTypes: ["run_interrupt_request", "error"] },
+                    );
+                    const admitted = runs.find((prior) => prior.id === saved.runId);
+                    if (
+                      admitted === undefined ||
+                      admitted.ordinal >= run.ordinal ||
+                      admitted.userMessageId !== saved.id ||
+                      !hasOpenCodeWriteTrialOption(admitted.modelSelection)
+                    )
+                      return undefined;
+                    const prior = runs
+                      .filter(({ ordinal }) => ordinal >= admitted.ordinal && ordinal < run.ordinal)
+                      .toSorted((a, b) => a.ordinal - b.ordinal);
+                    if (
+                      prior.length !== run.ordinal - admitted.ordinal ||
+                      prior.some(
+                        (record, i) =>
+                          record.ordinal !== admitted.ordinal + i ||
+                          record.status !== "completed" ||
+                          record.completedAt === null,
+                      )
+                    )
+                      return undefined;
+                    const priorIds = new Set(prior.map(({ id }) => id));
+                    // An idle Stop records a request with no provider turn to interrupt.
+                    if (
+                      turnItems.some(
+                        (item) =>
+                          item.runId !== null &&
+                          priorIds.has(item.runId) &&
+                          ((item.type === "run_interrupt_request" &&
+                            item.status !== "cancelled" &&
+                            item.providerTurnId !== null) ||
+                            (item.type === "error" &&
+                              item.failure.code === "opencode_trial_processes_survived")),
+                      )
+                    )
+                      return undefined;
+                    return saved.text;
+                  },
+                  Effect.orElseSucceed(() => undefined),
+                ),
               }
             : {}),
           ...(requireExistingSession ? { requireExistingSession } : {}),

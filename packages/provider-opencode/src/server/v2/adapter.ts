@@ -1053,6 +1053,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     const testTrial = runningTests !== undefined || initial.priorRound !== undefined;
     if (testTrial) trialRounds.set(input.providerSessionId, null);
     let trialSealed = false;
+    let requiresOpeningClaim = initial.recoveredClaim;
     const checkSelection = (selection: ModelSelection, cwd: string | null) => {
       const selected = OpenCodeTrialSandbox.trialSandboxOption(selection);
       if (
@@ -6881,7 +6882,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
                 turnInput.resume === true ||
                 turnInput.nativeThreadHasTurns === true ||
                 turnInput.restartContinuationOfRunId !== undefined,
-              requireClaim: initial.recoveredClaim,
+              get requireClaim() {
+                // Read the requirement when checkInputs runs inside the write-session gate.
+                return requiresOpeningClaim;
+              },
               ...(marker === undefined
                 ? {}
                 : {
@@ -6950,6 +6954,12 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
               if (testTrial)
                 yield* checkSelection(turnInput.modelSelection, turnInput.runtimePolicy.cwd);
               if (testTrial) trialRounds.set(input.providerSessionId, null);
+              if (requiresOpeningClaim && isContinuation(turnInput)) {
+                return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver,
+                  detail: OpenCodeTrialSandbox.missingClaimOnResume,
+                });
+              }
               if (trialMode === "opencode-trial-rw-sandbox" && checkTrialInputs !== undefined) {
                 yield* checkTrialInputs;
               }
@@ -7033,6 +7043,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
               if (stagedReverts.has(sessionId)) yield* clearRevert(sessionId);
               yield* prepareTurn(sessionId, state, turnInput, model.variant);
               const turn = yield* begin;
+              requiresOpeningClaim = false;
               turn.unsent = true;
               yield* lock.withPermit(takeRunningWake(state, turn));
               return { state, sessionId, turn, promptId };
@@ -7075,7 +7086,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             Effect.onError(() =>
               Effect.gen(function* () {
                 if (
-                  (!testTrial && !initial.recoveredClaim) ||
+                  (!testTrial && !requiresOpeningClaim) ||
                   trialSealed ||
                   stopWriteTrial === undefined ||
                   [...threads.values()].some((state) => state.active || state.copyingBack)
@@ -7787,15 +7798,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             return yield* endedTrial();
         }
         // The marker selects an admitted message in this thread's own saved history.
+        const readTrialMessage = input.readOpenCodeTrialMessage;
         const restored =
           claimMarkerStatus === "present" &&
           claimMarker &&
-          input.readOpenCodeTrialMessage &&
+          readTrialMessage &&
           !input.requireExistingSession
             ? yield* claimMarker.recover(
                 input.providerSessionId,
                 input.runtimePolicy.cwd,
-                input.readOpenCodeTrialMessage,
+                (messageId, tested) => readTrialMessage(messageId, !tested && previous == null),
               )
             : undefined;
         if (restored?.tested && previous == null) return yield* endedTrial();

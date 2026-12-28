@@ -660,7 +660,10 @@ export interface ProviderAdapterOpenSessionInput {
   readonly backgroundCompaction?: Effect.Effect<boolean>;
   readonly resumeFromSession?: OrchestrationV2ProviderSession;
   readonly initialNativeThreadId?: string;
-  readonly readOpenCodeTrialMessage?: (messageId: MessageId) => Effect.Effect<string | undefined>;
+  readonly readOpenCodeTrialMessage?: (
+    messageId: MessageId,
+    requireCleanHistory: boolean,
+  ) => Effect.Effect<string | undefined>;
   /**
    * Fail when `initialNativeThreadId` cannot be loaded instead of opening another session. For a
    * caller with nothing to carry into a replacement: a history read, or an import T3 holds no copy of.

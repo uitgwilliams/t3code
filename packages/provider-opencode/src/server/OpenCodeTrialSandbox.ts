@@ -176,7 +176,7 @@ export function writeClaimMarker(stateDir: string, threadId: string) {
     recover: Effect.fn("OpenCodeTrialSandbox.recoverClaim")(function* (
       sessionId: string,
       cwd: string | null,
-      readMessage: (messageId: MessageId) => Effect.Effect<string | undefined>,
+      readMessage: (messageId: MessageId, tested: boolean) => Effect.Effect<string | undefined>,
     ) {
       const saved = yield* Effect.promise(async () => {
         try {
@@ -191,13 +191,14 @@ export function writeClaimMarker(stateDir: string, threadId: string) {
         }
       });
       if (saved?.sessionId !== sessionId) return undefined;
-      const text = yield* readMessage(saved.messageId);
+      const tested = saved.tested === true;
+      const text = yield* readMessage(saved.messageId, tested);
       if (text === undefined) return undefined;
       const raw = claimLines(text)[0]?.[1];
       if (raw === undefined || claimDigest(raw) !== saved.digest) return undefined;
       const inputs = taskInputs("/", () => false, true);
       return yield* inputs.checkInputs(text, []).pipe(
-        Effect.map(() => ({ claim: inputs.claim(), tested: saved.tested === true })),
+        Effect.map(() => ({ claim: inputs.claim(), tested })),
         Effect.orElseSucceed(() => undefined),
       );
     }),

@@ -12,6 +12,7 @@ import {
   EventId,
   MessageId,
   ProjectId,
+  RunId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -231,6 +232,7 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
       | "repeat"
       | "survivor"
       | "completed"
+      | "idle-stop"
       | "fresh-same-claim"
       | "fresh-wider-claim"
       | "background-stop"
@@ -256,11 +258,13 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
       | "unknown-result",
     recovery?: {
       readonly boundary: "idle release" | "restart";
+      readonly next?: "wake" | "plain" | "compact" | "different" | "overlap" | "wake opening";
       readonly claim:
         | "same"
         | "different"
         | "omitted"
         | "missing record"
+        | "missing run"
         | "copied record"
         | "unreadable record"
         | "ambiguous record";
@@ -271,7 +275,8 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
       scenario.startsWith("background-") || scenario === "survivor" || scenario === "revoked";
     const admitted = scenario === "admitted" || scenario === "background-admitted";
     const freshFollowUp = scenario === "fresh-same-claim" || scenario === "fresh-wider-claim";
-    const completed = scenario === "completed" || scenario === "background-stop" || freshFollowUp;
+    const completed =
+      ["completed", "idle-stop", "background-stop"].includes(scenario) || freshFollowUp;
     const claim = (paths: ReadonlyArray<string>) =>
       `Lead claim: ${JSON.stringify({ repo: "owner/project", paths })}`;
     const bothPaths = ["owner/project:source.txt", "owner/project:other.txt"];
@@ -335,6 +340,8 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
     let terminalCount = 0;
     let jobPids: ReadonlyArray<number> = [];
     let promptCount = 0;
+    let compactions = 0;
+    let lastPromptLaunch = 0;
     let interruptCount = 0;
     let eventSubscriptions = 0;
     let shellStops = 0;
@@ -447,15 +454,33 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
           case `/api/experimental/session/${nativeSession()}/instructions/entries/t3-code`:
             response = new Response(null, { status: 204 });
             break;
+          case `/api/session/${nativeSession()}/compact`:
+            compactions++;
+            response = json({
+              data: {
+                id: body.id,
+                sessionID: nativeSession(),
+                time: { created: 1 },
+                type: "compaction",
+                payload: {},
+                delivery: "steer",
+              },
+            });
+            break;
           case `/api/session/${nativeSession()}/prompt`: {
             promptCount += 1;
             if (copy === undefined) return yield* Effect.die(new Error("Sandbox missing"));
             assert.isString(body.id);
-            const job = yield* observeJob(copy).pipe(Effect.orDie);
-            yield* Scope.addFinalizer(fixtureScope, Effect.sync(job.close));
-            yield* Deferred.succeed(ready, job);
-            emit("session.execution.started", 1);
-            if (background) {
+            const firstPrompt = lastPromptLaunch !== launches;
+            if (firstPrompt) {
+              lastPromptLaunch = launches;
+              const job = yield* observeJob(copy).pipe(Effect.orDie);
+              yield* Scope.addFinalizer(fixtureScope, Effect.sync(job.close));
+              yield* Deferred.succeed(ready, job);
+            }
+            const secondSession = recovery?.next !== undefined && launches === 2;
+            emit("session.execution.started", firstPrompt ? 1 : promptCount * 10);
+            if ((background || secondSession) && firstPrompt) {
               const tool = { id: "tool_shell", assistantMessageID: "msg_assistant" };
               emit("session.tool.input.started", 10, { ...tool, name: "shell" });
               emit("session.tool.called", 11, {
@@ -831,7 +856,11 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
       const task = (yield* orchestrator.getThreadProjection(parent)).subagents[0]!;
       const child = task.childThreadId!;
       const run = (yield* orchestrator.getThreadProjection(child)).runs[0]!;
-      const send = (n: number, text = `${claim(bothPaths)}\nEdit source.txt again.`) =>
+      const send = (
+        n: number,
+        text = `${claim(bothPaths)}\nEdit source.txt again.`,
+        wake = false,
+      ) =>
         orchestrator.dispatch({
           type: "message.dispatch",
           commandId: CommandId.make(`fix-round-${n}`),
@@ -841,8 +870,8 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
           attachments: [],
           dispatchMode: { type: "queue_after_active" },
           modelSelection: trial,
-          createdBy: "user",
-          creationSource: "web",
+          createdBy: wake ? "agent" : "user",
+          creationSource: wake ? "provider" : "web",
         });
       const claimMarkers = () =>
         fs
@@ -1117,7 +1146,10 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
           after.turnItems.flatMap((item) => (item.type === "error" ? [item.failure.code] : [])),
           "opencode_trial_processes_survived",
         );
-      } else if (!published && scenario !== "revoked" && scenario !== "background-failure") {
+      } else if (
+        !published &&
+        !["revoked", "background-failure", "copy-back-error"].includes(scenario)
+      ) {
         assert.deepStrictEqual(
           observations,
           [],
@@ -1189,6 +1221,14 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
       if (recovery !== undefined) {
         yield* Deferred.await(sessionReleased);
         assert.isTrue(Option.isNone(yield* providerSessions.get(before.providerSessions[0]!.id)));
+        if (scenario === "idle-stop") {
+          yield* orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make("stop-idle-trial"),
+            threadId: child,
+          });
+          yield* worker.drain();
+        }
         if (recovery.boundary === "restart") replayAdapter = yield* makeAdapter();
         const [name] = yield* claimMarkers();
         assert(name !== undefined);
@@ -1205,19 +1245,22 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         } else if (recovery.claim === "unreadable record") {
           yield* fs.remove(marker);
           yield* fs.makeDirectory(marker);
-        } else if (recovery.claim === "ambiguous record") {
+        } else if (recovery.claim === "ambiguous record" || recovery.claim === "missing run") {
           const saved = before.messages.find(({ id }) => id === run.userMessageId)!;
           yield* eventSink.write({
             events: [
               {
-                id: EventId.make("ambiguous-trial-claim"),
+                id: EventId.make("updated-trial-claim"),
                 threadId: child,
                 runId: run.id,
                 nodeId: run.rootNodeId!,
                 providerInstanceId: trial.instanceId,
                 occurredAt: yield* DateTime.now,
                 type: "message.updated",
-                payload: { ...saved, text: `${saved.text}\n${claim(bothPaths)}` },
+                payload:
+                  recovery.claim === "missing run"
+                    ? { ...saved, runId: RunId.make("run:missing") }
+                    : { ...saved, text: `${saved.text}\n${claim(bothPaths)}` },
               },
             ],
           });
@@ -1226,21 +1269,24 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
           recovery.claim === "different" ? bothPaths.slice(0, 1) : bothPaths.toReversed();
         yield* send(
           1,
-          recovery.claim === "omitted"
+          recovery.claim === "omitted" || recovery.next === "wake opening"
             ? "Edit both files again."
             : `${claim(paths)}\nEdit both files again.`,
+          recovery.next === "wake opening",
         );
         yield* worker.drain();
-        const opens = recovery.claim === "same";
+        const clean = scenario === "completed" || scenario === "idle-stop";
+        const opens = clean && recovery.claim === "same" && recovery.next !== "wake opening";
         // Open refusals can use the normal retry budget.
-        if (!opens) {
+        const drainRetry = Effect.gen(function* () {
           for (let attempt = 0; attempt < 5; attempt++) {
             const next = yield* worker.nextClaimableAt();
             if (Option.isNone(next)) break;
             yield* clock.setTime(DateTime.toEpochMillis(next.value));
             yield* worker.drain().pipe(Effect.provideService(Clock.Clock, clock));
           }
-        }
+        });
+        if (!opens) yield* drainRetry;
         const settled = yield* orchestrator.getThreadProjection(child);
         const errors = settled.turnItems.flatMap((item) =>
           item.type === "error" ? [item.failure.message] : [],
@@ -1253,11 +1299,35 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         assert.strictEqual(promptCount, opens ? 2 : 1);
         if (!opens) {
           assert.isNotEmpty(errors);
-          assert.strictEqual(yield* fs.readFileString(path.join(cwd, "source.txt")), "trial");
+          if (!clean || recovery.claim === "missing run") {
+            assert.include(errors, Sandbox.missingClaimOnResume);
+            assert.strictEqual(launches, 1);
+          }
+          if (recovery.next === "wake opening") {
+            assert.include(errors, Sandbox.missingClaimOnResume);
+            assert.strictEqual(launches, 1);
+          }
+          if (recovery.claim === "different") {
+            const priorLaunches = launches;
+            yield* send(2);
+            yield* worker.drain();
+            yield* drainRetry;
+            const refused = yield* orchestrator.getThreadProjection(child);
+            assert.deepEqual(
+              refused.runs.map(({ status }) => status),
+              ["completed", "failed", "failed"],
+            );
+            assert.strictEqual(launches, priorLaunches);
+          }
+          assert.strictEqual(
+            yield* fs.readFileString(path.join(cwd, "source.txt")),
+            published ? "trial" : scenario === "copy-back-error" ? "host change" : "original",
+          );
           return;
         }
+        if (recovery.next !== undefined) yield* Deferred.await(backgroundStarted);
         const prior = yield* eventSink.latestSequence({ threadId: child });
-        emit("session.execution.succeeded", 2);
+        emit("session.execution.succeeded", recovery.next === undefined ? 2 : 13);
         yield* eventSink.stream({ threadId: child, afterSequence: prior }).pipe(
           Stream.filter(
             ({ event }) =>
@@ -1269,6 +1339,76 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         );
         yield* worker.drain();
         assert.strictEqual(yield* fs.readFileString(path.join(cwd, "source.txt")), "trial again");
+        if (recovery.next !== undefined) {
+          const { next } = recovery;
+          const afterOpening = yield* eventSink.latestSequence({ threadId: child });
+          const message =
+            next === "compact"
+              ? "/compact"
+              : next === "different"
+                ? `${claim(bothPaths.slice(0, 1))}\nContinue.`
+                : "Continue.";
+          if (next === "overlap") {
+            yield* Effect.all([send(2, message), send(3, message)], { concurrency: 2 });
+          } else {
+            yield* send(2, message, next === "wake");
+          }
+          yield* worker.drain();
+          if (next === "wake") {
+            yield* eventSink.stream({ threadId: child, afterSequence: afterOpening }).pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.payload.ordinal === 3 &&
+                  (event.payload.status === "completed" || event.payload.status === "failed"),
+              ),
+              Stream.runHead,
+            );
+            yield* worker.drain();
+          }
+          const result = yield* orchestrator.getThreadProjection(child);
+          assert.deepEqual(
+            result.runs.slice(2).map(({ status }) => status),
+            next === "overlap"
+              ? ["running", "queued"]
+              : [next === "wake" ? "completed" : next === "different" ? "failed" : "running"],
+          );
+          assert.strictEqual(promptCount, next === "plain" || next === "overlap" ? 3 : 2);
+          assert.strictEqual(compactions, next === "compact" ? 1 : 0);
+          assert.strictEqual(launches, 2);
+          assert.isTrue(Option.isSome(yield* providerSessions.get(before.providerSessions[0]!.id)));
+          if (next === "overlap") {
+            const afterSequence = yield* eventSink.latestSequence({ threadId: child });
+            emit("session.execution.succeeded", 31);
+            yield* eventSink.stream({ threadId: child, afterSequence }).pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.payload.id === result.runs[2]?.id &&
+                  event.payload.status === "completed",
+              ),
+              Stream.runHead,
+            );
+            yield* worker.drain();
+            yield* eventSink.stream({ threadId: child, afterSequence }).pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "run.updated" &&
+                  event.payload.id === result.runs[3]?.id &&
+                  event.payload.status !== "queued",
+              ),
+              Stream.runHead,
+            );
+            yield* worker.drain();
+            const queued = yield* orchestrator.getThreadProjection(child);
+            assert.deepEqual(
+              queued.runs.slice(2).map(({ status }) => status),
+              ["completed", "running"],
+            );
+            assert.strictEqual(promptCount, 4);
+            assert.strictEqual(launches, 2);
+          }
+        }
         return;
       }
       const assertClosed = Effect.gen(function* () {
@@ -1493,11 +1633,29 @@ for (const followUp of [
 }
 
 for (const boundary of ["idle release", "restart"] as const) {
+  for (const scenario of [
+    "ack",
+    "before",
+    "admitted",
+    "after",
+    "survivor",
+    "copy-back-error",
+    "background-failure",
+    "background-stop",
+    "revoked",
+    "idle-stop",
+  ] as const) {
+    it.live.skipIf(!supportsTrial)(
+      `checks write claim recovery after ${boundary} and ${scenario}`,
+      () => cancelTrial(scenario, undefined, undefined, { boundary, claim: "same" }),
+    );
+  }
   for (const claim of [
     "same",
     "different",
     "omitted",
     "missing record",
+    "missing run",
     "unreadable record",
     "ambiguous record",
   ] as const) {
@@ -1506,6 +1664,11 @@ for (const boundary of ["idle release", "restart"] as const) {
       () => cancelTrial("completed", undefined, undefined, { boundary, claim }),
     );
   }
+}
+for (const next of ["wake", "plain", "compact", "different", "overlap", "wake opening"] as const) {
+  it.live.skipIf(!supportsTrial)(`handles ${next} in write claim recovery`, () =>
+    cancelTrial("completed", undefined, undefined, { boundary: "restart", claim: "same", next }),
+  );
 }
 it.live.skipIf(!supportsTrial)("refuses to recover a matching claim from another thread", () =>
   cancelTrial("completed", undefined, undefined, { boundary: "restart", claim: "copied record" }),
