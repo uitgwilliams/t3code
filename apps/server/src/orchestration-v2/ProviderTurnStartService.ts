@@ -1693,8 +1693,7 @@ export const layer: Layer.Layer<
         return;
       }
       const resolveTrialWorktree = Effect.gen(function* () {
-        const { thread, runs } = projection;
-        const firstRun = runs[0];
+        const { thread } = projection;
         const parentId = thread.lineage.parentThreadId;
         const cwd = resolvedPolicy.success.cwd;
         if (
@@ -1703,8 +1702,17 @@ export const layer: Layer.Layer<
           thread.forkedFrom?.type !== "node" ||
           parentId === null ||
           cwd === null ||
-          cwd !== thread.worktreePath ||
-          firstRun?.workspacePreparation?.type !== "worktree" ||
+          cwd !== thread.worktreePath
+        )
+          return undefined;
+
+        // The bounded turn-start context can omit the delegated thread's first run.
+        const firstRun = yield* projectionStore
+          .getRun(thread.id, idAllocator.derive.run({ threadId: thread.id, ordinal: 1 }))
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (
+          firstRun?.ordinal !== 1 ||
+          firstRun.workspacePreparation?.type !== "worktree" ||
           !hasOpenCodeTrialOption(firstRun.modelSelection)
         )
           return undefined;

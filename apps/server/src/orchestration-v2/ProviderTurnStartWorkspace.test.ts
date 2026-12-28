@@ -46,6 +46,7 @@ import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ProviderTurnStartFixtures from "../../testkit/ProviderTurnStartFixtures.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import * as EventSink from "./EventSink.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
@@ -335,6 +336,13 @@ it.effect("leaves a managed non-Git directory with user files intact", () =>
 const openCodeInstance = ProviderInstanceId.make("opencode");
 const openCodeDriver = ProviderDriverKind.make("opencode");
 const ordinaryOpenCode = { instanceId: openCodeInstance, model: "test-model" };
+const trialSelection = (value: string): ModelSelection => ({
+  ...ordinaryOpenCode,
+  options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value }],
+});
+const readOnly = trialSelection("opencode-trial-ro");
+const writeTrial = trialSelection("opencode-trial-rw-sandbox");
+const prepareWorktree = { type: "worktree", baseRef: "main" } as const;
 
 function workspaceTurnRuntime(worktreesDir: string, worktreePath: string) {
   const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
@@ -344,7 +352,10 @@ function workspaceTurnRuntime(worktreesDir: string, worktreePath: string) {
       driver: openCodeDriver,
       model: ordinaryOpenCode.model,
       cwd: worktreePath,
-      capabilities: CodexProviderCapabilities,
+      capabilities: {
+        ...CodexProviderCapabilities,
+        threads: { ...CodexProviderCapabilities.threads, canForkThread: false },
+      },
       turns,
     }),
   ]);
@@ -391,6 +402,87 @@ const sendWorkspaceMessage = (
     creationSource: "web",
   });
 
+const completeWorkspaceTurn = (
+  orchestrator: Orchestrator.OrchestratorV2["Service"],
+  { turn, events }: McpToolkitSupport.ScriptedStartedTurn,
+) =>
+  Effect.gen(function* () {
+    const providerTurnId = ProviderTurnId.make(`provider-turn:${turn.attemptId}`);
+    yield* Queue.offer(events, {
+      type: "turn.terminal",
+      driver: openCodeDriver,
+      providerTurnId,
+      providerThreadId: turn.providerThread.id,
+      runOrdinal: turn.runOrdinal,
+      status: "completed",
+      failure: null,
+      threadDisposition: "reusable",
+    });
+    yield* orchestrator
+      .streamStoredEventsFrom({
+        threadId: turn.threadId,
+        afterSequence: 0,
+        eventType: "run.updated",
+      })
+      .pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.payload.id === turn.runId &&
+            event.payload.status === "completed",
+        ),
+        Stream.runHead,
+      );
+  });
+
+const createWorkspaceThread = (
+  orchestrator: Orchestrator.OrchestratorV2["Service"],
+  projectId: ProjectId,
+  threadId: ThreadId,
+  checkout: { readonly branch: string; readonly worktreePath: string } | null = null,
+) =>
+  orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make(`create:${threadId}`),
+    threadId,
+    projectId,
+    title: "Workspace thread",
+    modelSelection: ordinaryOpenCode,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    branch: checkout?.branch ?? null,
+    worktreePath: checkout?.worktreePath ?? null,
+    createdBy: "user",
+    creationSource: "web",
+  });
+
+const prepareDelegatedWorkspaceRun = (
+  orchestrator: Orchestrator.OrchestratorV2["Service"],
+  parentThreadId: ThreadId,
+  modelSelection: ModelSelection,
+) =>
+  Effect.gen(function* () {
+    const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+    const { storedEvents } = yield* orchestrator.dispatch({
+      type: "delegated_task.request",
+      commandId: CommandId.make(`delegate:${parentThreadId}`),
+      parentThreadId,
+      parentRunId: parentRun.id,
+      parentNodeId: parentRun.rootNodeId!,
+      task: "Prepare the checkout",
+      modelSelection,
+      runtimeMode: "full-access",
+      interactionMode: "default",
+      workspaceStrategy: prepareWorktree,
+      completionWake: "settled_only",
+      createdBy: "agent",
+      creationSource: "mcp",
+    });
+    const child = storedEvents.find(({ event }) => event.type === "run.created")?.event;
+    if (child?.type !== "run.created") return yield* Effect.die("Delegated run was not created");
+    return child.payload;
+  });
+
 it.effect.each(["write trial", "read-only trial"] as const)(
   "keeps setup pending when a %s restores a worktree used by a write trial",
   (restoredBy) =>
@@ -401,12 +493,6 @@ it.effect.each(["write trial", "read-only trial"] as const)(
       if (!recreateOnWrite) {
         yield* git(workspaceRoot, ["worktree", "add", worktreePath, thread.branch]);
       }
-      const selection = (...modes: ReadonlyArray<string>): ModelSelection => ({
-        ...ordinaryOpenCode,
-        options: modes.map((value) => ({ id: OPENCODE_TRIAL_SANDBOX_OPTION, value })),
-      });
-      const readOnly = selection("opencode-trial-ro");
-      const writeTrial = selection("opencode-trial-rw-sandbox");
       const { layer, tracer, turns, setupCalls } = workspaceTurnRuntime(worktreesDir, worktreePath);
       yield* Effect.gen(function* () {
         const projectService = yield* ProjectService.ProjectService;
@@ -420,42 +506,11 @@ it.effect.each(["write trial", "read-only trial"] as const)(
         const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
         const restore = yield* WorktreeRestore.ThreadWorktreeRestore;
         const parentId = ThreadId.make("restore-parent");
-        yield* orchestrator.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make("restore-parent"),
-          threadId: parentId,
-          projectId: thread.projectId,
-          title: "Delegate a trial",
-          modelSelection: ordinaryOpenCode,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: null,
-          createdBy: "user",
-          creationSource: "web",
-        });
+        yield* createWorkspaceThread(orchestrator, thread.projectId, parentId);
         yield* sendWorkspaceMessage(orchestrator, parentId, "Delegate", ordinaryOpenCode);
         yield* worker.drain();
-        const parentRun = (yield* orchestrator.getThreadProjection(parentId)).runs[0]!;
-        const { storedEvents } = yield* orchestrator.dispatch({
-          type: "delegated_task.request",
-          commandId: CommandId.make("delegate-write-trial"),
-          parentThreadId: parentId,
-          parentRunId: parentRun.id,
-          parentNodeId: parentRun.rootNodeId!,
-          task: "Write",
-          modelSelection: writeTrial,
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          workspaceStrategy: { type: "worktree", baseRef: "main" },
-          completionWake: "settled_only",
-          createdBy: "agent",
-          creationSource: "mcp",
-        });
-        const child = storedEvents.find(({ event }) => event.type === "run.created")?.event;
-        assert.isDefined(child);
-        if (child?.type !== "run.created") return yield* Effect.die("Trial run was not created");
-        const threadId = child.payload.threadId;
+        const child = yield* prepareDelegatedWorkspaceRun(orchestrator, parentId, writeTrial);
+        const { threadId } = child;
         yield* orchestrator.dispatch({
           type: "thread.metadata.update",
           commandId: CommandId.make("bind-trial-worktree"),
@@ -468,7 +523,7 @@ it.effect.each(["write trial", "read-only trial"] as const)(
           type: "prepared-run.release",
           commandId: CommandId.make("release-trial"),
           threadId,
-          runId: child.payload.id,
+          runId: child.id,
         });
         yield* worker.drain();
         assert.isTrue(yield* fs.exists(path.join(worktreePath, ".git")));
@@ -483,25 +538,7 @@ it.effect.each(["write trial", "read-only trial"] as const)(
         yield* fs.writeFileString(path.join(worktreePath, fileName), "written by the trial\n");
         yield* git(worktreePath, ["add", fileName]);
         yield* git(worktreePath, ["commit", "-m", "Save trial output"]);
-        const { turn, events } = childTurns()[0]!;
-        yield* Queue.offer(events, {
-          type: "turn.terminal",
-          driver: openCodeDriver,
-          providerTurnId: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
-          providerThreadId: turn.providerThread.id,
-          runOrdinal: turn.runOrdinal,
-          status: "completed",
-          failure: null,
-          threadDisposition: "reusable",
-        });
-        yield* orchestrator
-          .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "run.updated" })
-          .pipe(
-            Stream.filter(
-              ({ event }) => event.type === "run.updated" && event.payload.status === "completed",
-            ),
-            Stream.runHead,
-          );
+        yield* completeWorkspaceTurn(orchestrator, childTurns()[0]!);
         yield* worker.drain();
         if (!recreateOnWrite) {
           yield* git(workspaceRoot, ["worktree", "remove", worktreePath]);
@@ -521,8 +558,161 @@ it.effect.each(["write trial", "read-only trial"] as const)(
         );
         assert.equal((yield* restore.pendingSetup(thread))?.worktreePath, worktreePath);
         assert.equal(setupCalls(), 0);
+
+        const store = yield* ProjectionStore.ProjectionStoreV2;
+        const laterSelection = recreateOnWrite ? writeTrial : readOnly;
+        for (const ordinal of [3, 4, 5]) {
+          yield* completeWorkspaceTurn(orchestrator, childTurns().at(-1)!);
+          yield* worker.drain();
+          const { storedEvents: followUpEvents } = yield* sendWorkspaceMessage(
+            orchestrator,
+            threadId,
+            `Follow-up ${ordinal}`,
+            laterSelection,
+          );
+          const created = followUpEvents.find(({ event }) => event.type === "run.created")?.event;
+          if (created?.type !== "run.created")
+            return yield* Effect.die("Follow-up run was not created");
+          yield* orchestrator.resumeQueuedRuns;
+          yield* worker.drain();
+          const context = yield* store.getTurnStartContext(threadId, created.payload.id);
+          assert.notInclude(
+            context.runs.map((run) => run.id),
+            child.id,
+          );
+          const full = yield* orchestrator.getThreadProjection(threadId);
+          const error = full.turnItems.findLast((item) => item.type === "error")?.failure;
+          assert.lengthOf(childTurns(), ordinal, error?.message ?? `Turn ${ordinal} did not start`);
+        }
       }).pipe(Effect.provide(layer), Effect.withTracer(tracer), Effect.withTracerEnabled(true));
     }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect.each([
+  "an ordinary first run",
+  "a trial first run without worktree preparation",
+  "a checkout shared with another live thread",
+  "a side chat",
+  "an ordinary thread",
+] as const)("refuses a third trial turn for %s", (scenario) =>
+  Effect.gen(function* () {
+    const { git, workspaceRoot, worktreesDir, worktreePath, thread } = yield* fixture;
+    yield* git(workspaceRoot, ["worktree", "add", "-b", thread.branch, worktreePath]);
+    const { layer, turns } = workspaceTurnRuntime(worktreesDir, worktreePath);
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const projectService = yield* ProjectService.ProjectService;
+      yield* projectService.create({
+        commandId: CommandId.make("trial-control-project"),
+        projectId: thread.projectId,
+        title: "Workspace",
+        workspaceRoot,
+      });
+      const parentId = ThreadId.make("trial-control-parent");
+      const normalThread = scenario === "a side chat" || scenario === "an ordinary thread";
+      const modelSelection =
+        normalThread || scenario === "an ordinary first run" ? ordinaryOpenCode : writeTrial;
+      let threadId = ThreadId.make("trial-control-thread");
+      if (scenario === "an ordinary thread") {
+        yield* createWorkspaceThread(orchestrator, thread.projectId, threadId, thread);
+      } else {
+        yield* createWorkspaceThread(
+          orchestrator,
+          thread.projectId,
+          parentId,
+          normalThread ? thread : null,
+        );
+        yield* sendWorkspaceMessage(orchestrator, parentId, "Parent prompt", ordinaryOpenCode);
+        yield* worker.drain();
+        if (scenario === "a side chat") {
+          yield* completeWorkspaceTurn(orchestrator, turns[0]!);
+          yield* worker.drain();
+          yield* orchestrator.dispatch({
+            type: "thread.fork",
+            commandId: CommandId.make("trial-control-side-chat"),
+            sourceThreadId: parentId,
+            targetThreadId: threadId,
+            sourcePoint: { type: "latest_stable" },
+            sideChat: true,
+            createdBy: "user",
+            creationSource: "web",
+          });
+        } else {
+          const child = yield* prepareDelegatedWorkspaceRun(orchestrator, parentId, modelSelection);
+          threadId = child.threadId;
+          yield* orchestrator.dispatch({
+            type: "thread.metadata.update",
+            commandId: CommandId.make("trial-control-bind-worktree"),
+            threadId,
+            branch: thread.branch,
+            worktreePath,
+          });
+          yield* orchestrator.dispatch({
+            type: "prepared-run.release",
+            commandId: CommandId.make("trial-control-release"),
+            threadId,
+            runId: child.id,
+          });
+        }
+      }
+      if (normalThread) {
+        yield* sendWorkspaceMessage(orchestrator, threadId, "First prompt", modelSelection);
+      }
+      const threadTurns = () => turns.filter(({ turn }) => turn.threadId === threadId);
+      yield* worker.drain();
+      assert.lengthOf(threadTurns(), 1);
+      yield* completeWorkspaceTurn(orchestrator, threadTurns()[0]!);
+      yield* worker.drain();
+      yield* sendWorkspaceMessage(orchestrator, threadId, "Second prompt", modelSelection);
+      yield* orchestrator.resumeQueuedRuns;
+      yield* worker.drain();
+      assert.lengthOf(threadTurns(), 2);
+      yield* completeWorkspaceTurn(orchestrator, threadTurns()[1]!);
+      yield* worker.drain();
+
+      if (scenario === "a trial first run without worktree preparation") {
+        // Seed an ineligible historical first run after exercising two completed turns.
+        const [first] = (yield* orchestrator.getThreadProjection(threadId)).runs;
+        if (first === undefined) return yield* Effect.die("First run was not created");
+        const sink = yield* EventSink.EventSinkV2;
+        yield* sink.write({
+          events: [
+            {
+              type: "run.updated",
+              id: EventId.make("trial-control-remove-preparation"),
+              threadId,
+              runId: first.id,
+              occurredAt: first.requestedAt,
+              providerInstanceId: first.providerInstanceId,
+              payload: { ...first, workspacePreparation: undefined },
+            },
+          ],
+        });
+      }
+      if (scenario === "a checkout shared with another live thread") {
+        yield* createWorkspaceThread(
+          orchestrator,
+          thread.projectId,
+          ThreadId.make("trial-control-shared-thread"),
+          thread,
+        );
+      }
+
+      yield* sendWorkspaceMessage(orchestrator, threadId, "Third prompt", readOnly);
+      yield* orchestrator.resumeQueuedRuns;
+      yield* worker.drain();
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const last = projection.runs.at(-1);
+      assert.equal(last?.ordinal, 3);
+      assert.equal(last?.status, "failed");
+      assert.lengthOf(threadTurns(), 2);
+      const refusal = projection.turnItems.find(
+        (item) => item.type === "error" && item.runId === last?.id,
+      );
+      assert.include(refusal?.id ?? "", "opencode-trial-worktree-refused");
+    }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(layerTest)),
 );
 
 it.effect("runs pending setup once for ordinary turns sharing a restored checkout", () =>
