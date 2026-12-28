@@ -872,7 +872,11 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
         const order: string[] = [];
         const adapter = yield* openCode2ReplayAdapter(
           [
-            ...opening,
+            out("event.subscribe"),
+            ...req("model.list", "<any>", {
+              ...modelCatalog,
+              data: [{ ...modelCatalog.data[0], ...trialModel, modelID: trialModel.id }],
+            }),
             ...reqData(
               "session.create",
               "<any>",
