@@ -126,6 +126,30 @@ export const trialSandboxInstructions =
   "Dependencies are not installed in this sandbox; do not install packages or run tests, typecheck, or builds, and state what checks should be run instead.";
 export const trialTestInstructions =
   "Run one test file with t3-trial-test <file>. Treat a passing trial test as provisional. CI must verify the change. Do not install packages.";
+export const missingClaimOnResume =
+  "OpenCode write trials cannot be resumed without the original claim. Start a new trial thread.";
+
+export function writeClaimMarker(stateDir: string, threadId: string) {
+  const hash = NodeCrypto.createHash("sha256").update(threadId).digest("hex");
+  const marker = NodePath.join(stateDir, `opencode-write-claim-${hash}`);
+  return {
+    status: Effect.promise(() =>
+      NodeFSP.lstat(marker).then(
+        () => "present" as const,
+        (cause: NodeJS.ErrnoException) => (cause.code === "ENOENT" ? "absent" : "unreadable"),
+      ),
+    ),
+    record: Effect.tryPromise({
+      try: async () => {
+        await using directory = await NodeFSP.open(stateDir, NodeFS.constants.O_DIRECTORY);
+        await using file = await NodeFSP.open(marker, "wx", 0o600);
+        await file.sync();
+        await directory.sync();
+      },
+      catch: () => new TrialWorkspaceError({ detail: missingClaimOnResume }),
+    }),
+  };
+}
 
 export const trialResultsDirectory = (stateDir: string, sessionId: string) =>
   NodePath.join(
@@ -245,6 +269,12 @@ function protectedPath(relative: string, extraGlobs: ReadonlyArray<string>): boo
   );
 }
 
+interface TrialInputContext {
+  readonly inlineContextLength?: number;
+  readonly continuing: boolean;
+  readonly recordClaim?: Effect.Effect<void, TrialWorkspaceError>;
+}
+
 export interface TrialSandbox {
   readonly mode: OpenCodeTrialSandboxMode;
   readonly cwd: string;
@@ -261,6 +291,7 @@ export interface TrialSandbox {
   readonly checkInputs: (
     text: string,
     attachments: ReadonlyArray<string>,
+    context?: TrialInputContext,
   ) => Effect.Effect<void, TrialWorkspaceError>;
   readonly writeBack: <E>(
     checkAdmission: Effect.Effect<void, E>,
@@ -572,16 +603,24 @@ async function checkRepository(cwd: string): Promise<void> {
   }
 }
 
-function taskInputs(cwd: string, isOmitted: (relative: string) => boolean) {
-  let admitted = false;
-  return Effect.fn("OpenCodeTrialSandbox.checkInputs")(function* (
+function taskInputs(cwd: string, isOmitted: (relative: string) => boolean, writable: boolean) {
+  let admitted: { repo: string; paths: ReadonlySet<string> } | undefined;
+  const checkInputs = Effect.fn("OpenCodeTrialSandbox.checkInputs")(function* (
     text: string,
     attachments: ReadonlyArray<string>,
+    context?: TrialInputContext,
   ) {
-    yield* Effect.try({
+    const screenedClaim = yield* Effect.try({
       try: () => {
-        const claims = Array.from(text.matchAll(/^Lead claim:\s*(\{[^\r\n]*\})\s*$/gm));
-        if (claims.length > 1 || (claims.length === 0 && !admitted))
+        if (writable && context?.continuing && admitted === undefined)
+          throw new Error(missingClaimOnResume);
+        const message = writable ? text.slice(context?.inlineContextLength) : text;
+        const claims = Array.from(message.matchAll(/^Lead claim:\s*(\{[^\r\n]*\})\s*$/gm));
+        if (
+          claims.length > 1 ||
+          (claims.length === 0 && admitted === undefined) ||
+          (writable && Array.from(message.matchAll(/^Lead claim:/gm)).length !== claims.length)
+        )
           throw new Error("OpenCode trials require a single protected-work claim.");
         const claim = claims[0]?.[1] === undefined ? undefined : decodeClaim(claims[0][1]);
         if (
@@ -591,6 +630,7 @@ function taskInputs(cwd: string, isOmitted: (relative: string) => boolean) {
         ) {
           throw new Error("OpenCode trials exclude protected repositories.");
         }
+        const paths = new Set<string>();
         for (const entry of claim?.paths ?? []) {
           const [path, relative] = entry.split(":");
           const candidate = relative ?? path ?? "";
@@ -602,6 +642,17 @@ function taskInputs(cwd: string, isOmitted: (relative: string) => boolean) {
           ) {
             throw new Error("The trial claim touches a protected, omitted, or invalid path.");
           }
+          paths.add(candidate);
+        }
+        if (
+          writable &&
+          claim &&
+          admitted &&
+          (admitted.repo !== claim.repo ||
+            admitted.paths.size !== paths.size ||
+            ![...admitted.paths].every((path) => paths.has(path)))
+        ) {
+          throw new Error("OpenCode write trials cannot change the admitted claim.");
         }
         const mentions = text.match(/[\w.~/*?\x5b\x5d-]+/g) ?? [];
         for (const mention of [...mentions.filter((entry) => /[./]/.test(entry)), ...attachments]) {
@@ -615,7 +666,7 @@ function taskInputs(cwd: string, isOmitted: (relative: string) => boolean) {
             throw new Error("OpenCode trial inputs touch a protected or omitted path.");
           }
         }
-        admitted = true;
+        return claim && admitted === undefined ? { repo: claim.repo, paths } : undefined;
       },
       catch: (cause) =>
         new TrialWorkspaceError({
@@ -623,7 +674,12 @@ function taskInputs(cwd: string, isOmitted: (relative: string) => boolean) {
             cause instanceof Error ? cause.message : "Could not screen OpenCode trial inputs.",
         }),
     });
+    if (screenedClaim !== undefined) {
+      if (writable && context?.recordClaim !== undefined) yield* context.recordClaim;
+      admitted = screenedClaim;
+    }
   });
+  return { checkInputs, claimedPaths: () => admitted?.paths };
 }
 
 export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (input: {
@@ -703,7 +759,8 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
       }),
   });
   const suppliedWorktreesRoot = NodePath.resolve(input.worktreesRoot);
-  const readTests = input.mode === "opencode-trial-rw-sandbox" ? input.readTestSupport : undefined;
+  const writable = input.mode === "opencode-trial-rw-sandbox";
+  const readTests = writable ? input.readTestSupport : undefined;
   const image =
     readTests === undefined || input.resultsDirectory === undefined
       ? undefined
@@ -753,7 +810,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
   const workspace = yield* prepareWorktree({
     cwd,
     protectedPath: (path) => protectedPath(path, input.extraProtectedPathGlobs),
-    writable: input.mode === "opencode-trial-rw-sandbox",
+    writable,
   }).pipe(
     Effect.onError(() =>
       stagedBinary === undefined
@@ -830,18 +887,24 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
             ),
           ),
         );
+  const { checkInputs, claimedPaths } = taskInputs(cwd, workspace.isOmitted, writable);
   return {
     mode: input.mode,
     cwd,
     command: BWRAP,
     model: input.model,
-    checkInputs: taskInputs(cwd, workspace.isOmitted),
+    checkInputs,
     ...(tests === undefined ? {} : { tests }),
-    writeBack:
-      input.mode === "opencode-trial-rw-sandbox"
-        ? (check) =>
-            workspace.writeBack(check, tests?.started === undefined ? undefined : tests.mountpoints)
-        : () => Effect.void,
+    writeBack: writable
+      ? (check) =>
+          Effect.suspend(() =>
+            workspace.writeBack(
+              check,
+              tests?.started === undefined ? undefined : tests.mountpoints,
+              claimedPaths(),
+            ),
+          )
+      : () => Effect.void,
     argv: [
       // Preserve the private network namespace when adopting changes to the bench mounts.
       "--unshare-all",

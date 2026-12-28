@@ -52,6 +52,7 @@ import type {
   ProviderApprovalDecision,
   OpenCodeTrialSandboxMode,
 } from "@t3tools/contracts/providerPolicy";
+import { ProviderSetupError } from "@t3tools/contracts/providerSetup";
 import type * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -1017,6 +1018,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       readonly server: OpenCode2Server.OpenCode2Server["Service"];
       readonly trialMode: OpenCodeTrialSandboxMode | undefined;
       readonly trial: TrialServer | undefined;
+      readonly claimMarker: ReturnType<typeof OpenCodeTrialSandbox.writeClaimMarker> | undefined;
     },
   ) {
     let connection = initial.connection;
@@ -6750,6 +6752,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
               : threadInput.runtimePolicy.cwd,
           );
           const sessionId = yield* sessionIdOf(threadInput.providerThread);
+          if (
+            trialMode === "opencode-trial-rw-sandbox" &&
+            initial.trial !== undefined &&
+            !threads.has(sessionId)
+          ) {
+            yield* initial.trial.sandbox.checkInputs("", [], { continuing: true });
+          }
           if (threadInput.runtimePolicy !== undefined) {
             yield* readModelsOnce(threadInput.runtimePolicy.cwd);
           }
@@ -6811,6 +6820,20 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         function* (turnInput) {
           if (turnInput.resume) invalidateCost(turnInput.providerThread.nativeThreadRef?.nativeId);
           yield* checkSelection(turnInput.modelSelection, turnInput.runtimePolicy.cwd);
+          const checkTrialInputs = initial.trial?.sandbox.checkInputs(
+            turnInput.message.text,
+            turnInput.message.attachments.map((attachment) => attachment.name),
+            {
+              inlineContextLength: turnInput.inlineContextLength ?? 0,
+              continuing:
+                turnInput.resume === true ||
+                turnInput.nativeThreadHasTurns === true ||
+                turnInput.restartContinuationOfRunId !== undefined,
+              ...(initial.claimMarker === undefined
+                ? {}
+                : { recordClaim: initial.claimMarker.record }),
+            },
+          );
           if (initial.trial !== undefined) {
             yield* initial.trial.checkAdmission;
             if (
@@ -6823,10 +6846,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
                 detail: "OpenCode trial sessions require an enrolled task thread.",
               });
             }
-            yield* initial.trial.sandbox.checkInputs(
-              turnInput.message.text,
-              turnInput.message.attachments.map((attachment) => attachment.name),
-            );
+            if (trialMode !== "opencode-trial-rw-sandbox" && checkTrialInputs !== undefined) {
+              yield* checkTrialInputs;
+            }
           }
           // Waited out before the session's gate, so a rollback or fork is not
           // held behind a reconnect.
@@ -6857,6 +6879,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
                   detail: `OpenCode session ${sessionId} already has an active turn`,
                   reason: "previous_turn_active",
                 });
+              }
+              if (trialMode === "opencode-trial-rw-sandbox" && checkTrialInputs !== undefined) {
+                yield* checkTrialInputs;
               }
               if (isContinuation(turnInput)) return yield* runWake(state, turnInput);
               const afterUnsettled = state.unsettled;
@@ -7636,8 +7661,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       function* (input) {
         const trialOption = OpenCodeTrialSandbox.trialSandboxOption(input.modelSelection);
         const trialMode = OpenCodeTrialSandbox.trialSandboxMode(input.modelSelection);
+        const claimMarker =
+          trialMode === "opencode-trial-rw-sandbox"
+            ? OpenCodeTrialSandbox.writeClaimMarker(host.paths.stateDir, input.threadId)
+            : undefined;
+        const claimMarkerStatus = claimMarker === undefined ? "absent" : yield* claimMarker.status;
         if (
           trialMode === "opencode-trial-rw-sandbox" &&
+          claimMarkerStatus !== "unreadable" &&
           (input.resumeFromSession?.extensionStatuses?.some(
             ({ key }) => key === TRIAL_TEST_STATUS,
           ) ||
@@ -7650,6 +7681,18 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             driver,
             detail: "OpenCode test trials cannot be resumed. Start a new trial thread.",
           });
+        if (
+          trialMode === "opencode-trial-rw-sandbox" &&
+          (input.resumeFromSession !== undefined ||
+            input.initialNativeThreadId !== undefined ||
+            claimMarkerStatus !== "absent")
+        ) {
+          return yield* new ProviderSetupError({
+            instanceId,
+            operation: "resume",
+            detail: OpenCodeTrialSandbox.missingClaimOnResume,
+          });
+        }
         if (
           trialOption !== undefined &&
           (trialMode === undefined ||
@@ -7685,6 +7728,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           server: sessionServer,
           trialMode,
           trial,
+          claimMarker,
         });
       },
       (effect, input) =>

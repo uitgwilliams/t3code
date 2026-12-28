@@ -111,6 +111,22 @@ const workspaceError = (cause: unknown) =>
         detail: trialSetupErrorDetail(cause, "Could not validate the OpenCode trial worktree"),
       });
 
+function quotedPath(path: string): string {
+  const quoted = JSON.stringify(path);
+  const limit = 200;
+  if (quoted.length <= limit) return quoted;
+  const suffix = '… [truncated]"';
+  let prefix = '"';
+  for (const character of path) {
+    const escaped = JSON.stringify(character).slice(1, -1);
+    if (prefix.length + escaped.length + suffix.length > limit) break;
+    prefix += escaped;
+  }
+  return prefix + suffix;
+}
+
+const outputPath = (path: string, report: boolean) => (report ? ` (${quotedPath(path)})` : "");
+
 function rejectToolingChange(path: string, directory: boolean, file: boolean): void {
   const lower = path.toLowerCase();
   const components = lower.split("/");
@@ -137,7 +153,7 @@ function rejectToolingChange(path: string, directory: boolean, file: boolean): v
     return;
   }
   throw new TrialWorkspaceError({
-    detail: `OpenCode trial output changes ${JSON.stringify(path)}, a ${kind}.`,
+    detail: `OpenCode trial output changes ${quotedPath(path)}, a ${kind}.`,
   });
 }
 
@@ -155,6 +171,7 @@ async function snapshot(
   } = {},
 ): Promise<Tree> {
   const entries = new Map<string, Entry>();
+  const location = (path: string) => outputPath(path, options.rejectInvalidEntry !== undefined);
 
   async function visit(source: string, relative: string, copy: boolean): Promise<void> {
     if (
@@ -167,10 +184,12 @@ async function snapshot(
       if (relative.split("/").some((part) => part.toLowerCase() === ".git")) {
         throw new TrialWorkspaceError({
           reason: "nested-git-dir",
-          detail: "OpenCode trial output contains a protected or omitted path.",
+          detail: `OpenCode trial output contains a protected or omitted path${location(relative)}.`,
         });
       }
-      throw new Error("OpenCode trial output contains a protected or omitted path.");
+      throw new Error(
+        `OpenCode trial output contains a protected or omitted path${location(relative)}.`,
+      );
     }
     const expected = await NodeFSP.lstat(source, { bigint: true });
     const destination =
@@ -193,11 +212,15 @@ async function snapshot(
     const mode = Number(expected.mode & 0o7777n);
     if (!expected.isDirectory() && (!expected.isFile() || expected.nlink !== 1n)) {
       options.rejectInvalidEntry?.(relative, false);
-      throw new Error("The trial worktree contains a hard link or special file.");
+      throw new Error(
+        `The trial worktree contains a hard link or special file${location(relative)}.`,
+      );
     }
     if (options.reject && (mode & 0o7000) !== 0) {
       options.rejectInvalidEntry?.(relative, expected.isDirectory());
-      throw new Error("OpenCode trial output contains a privileged file mode.");
+      throw new Error(
+        `OpenCode trial output contains a privileged file mode${location(relative)}.`,
+      );
     }
     await using handle = await NodeFSP.open(
       source,
@@ -230,7 +253,9 @@ async function snapshot(
       const gitPointer = prefix.toString("ascii").toLowerCase() === "gitdir:";
       if (gitPointer && options.reject) {
         options.rejectInvalidEntry?.(relative, false);
-        throw new Error("OpenCode trial output contains a Git directory pointer.");
+        throw new Error(
+          `OpenCode trial output contains a Git directory pointer${location(relative)}.`,
+        );
       }
       await using output =
         destination !== undefined && !(gitPointer && options.omitGitPointers)
@@ -275,6 +300,56 @@ function sameTree(left: Tree, right: Tree): boolean {
     left.size === right.size &&
     Array.from(left).every(([path, entry]) => sameEntry(entry, right.get(path)))
   );
+}
+
+function rejectUnclaimedChanges(
+  before: Tree,
+  after: Tree,
+  changes: ReadonlyArray<string>,
+  claimed: ReadonlySet<string> | undefined,
+): void {
+  if (claimed === undefined) {
+    const path = changes[0];
+    throw new Error(
+      path === undefined
+        ? "OpenCode trial output has no recorded claim."
+        : `OpenCode trial output has no recorded claim for ${quotedPath(path)}.`,
+    );
+  }
+  const addedParents = new Set<string>();
+  const removedParents = new Set<string>();
+  const addedFiles: string[] = [];
+  const removedFileNames = new Set<string>();
+  const unclaimed = (path: string) =>
+    new Error(`OpenCode trial output changes ${quotedPath(path)} outside the admitted claim.`);
+  for (const path of changes) {
+    const previous = before.get(path);
+    const next = after.get(path);
+    if (previous?.kind === "directory" || next?.kind === "directory") continue;
+    if (!claimed.has(path)) throw unclaimed(path);
+    if (previous && next) continue;
+    if (previous === undefined) addedFiles.push(path);
+    else removedFileNames.add(path.toLowerCase());
+    const parents = previous === undefined ? addedParents : removedParents;
+    for (let parent = NodePath.dirname(path); parent !== "."; parent = NodePath.dirname(parent)) {
+      if (parents.has(parent)) break;
+      parents.add(parent);
+    }
+  }
+  for (const path of addedFiles) {
+    if (removedFileNames.has(path.toLowerCase()))
+      throw new Error(
+        `OpenCode trial output changes the case of a filename at ${quotedPath(path)}.`,
+      );
+  }
+  for (const path of changes) {
+    const previous = before.get(path);
+    const next = after.get(path);
+    if (previous?.kind !== "directory" && next?.kind !== "directory") continue;
+    if (previous === undefined && addedParents.has(path)) continue;
+    if (next === undefined && removedParents.has(path)) continue;
+    throw unclaimed(path);
+  }
 }
 
 async function setModes(root: string, entries: Tree): Promise<void> {
@@ -581,10 +656,10 @@ const isGitDirSubentry = (entry: Entry) =>
   entry.kind === "link" ||
   (entry.kind === "file" && (entry.mode & 0o111) !== 0);
 
-function nestedGitDirError() {
+function nestedGitDirError(path: string, reportPath: boolean) {
   return new TrialWorkspaceError({
     reason: "nested-git-dir",
-    detail: "OpenCode trial output contains a nested Git repository or Git directory.",
+    detail: `OpenCode trial output contains a nested Git repository or Git directory${outputPath(path || ".", reportPath)}.`,
   });
 }
 
@@ -593,10 +668,11 @@ function rejectNestedGitDirs(
   baseline: Tree,
   isOmitted: (path: string) => boolean,
   changes: ReadonlyArray<string>,
+  reportPath: boolean,
 ): void {
   for (const changed of changes) {
     if (changed.split("/").some((part) => part.toLowerCase() === ".git")) {
-      throw nestedGitDirError();
+      throw nestedGitDirError(changed, reportPath);
     }
   }
   const shapes = new Map<string, number>();
@@ -613,7 +689,7 @@ function rejectNestedGitDirs(
     const dir = parent === "." ? "" : parent;
     const mask = (shapes.get(dir) ?? 0) | bit;
     if ((mask & 1) !== 0 && ((mask & 6) === 6 || (mask & 8) !== 0)) {
-      throw nestedGitDirError();
+      throw nestedGitDirError(dir, reportPath);
     }
     shapes.set(dir, mask);
   };
@@ -627,6 +703,7 @@ async function rejectIgnored(
   cwd: string,
   gitDirectory: string,
   paths: ReadonlyArray<string>,
+  reportPath: boolean,
 ): Promise<void> {
   const result = await trialGit(
     cwd,
@@ -640,7 +717,11 @@ async function rejectIgnored(
     ],
     { stdin: paths.map((path) => `./${path}\0`).join("") },
   );
-  if (result.found) throw new Error("OpenCode trial output changes a Git-ignored path.");
+  if (result.found) {
+    const path = result.stdout.split("\0", 1)[0]?.replace(/^\.\//, "");
+    const location = path ? outputPath(path, reportPath) : "";
+    throw new Error(`OpenCode trial output changes a Git-ignored path${location}.`);
+  }
 }
 
 async function exchange(source: string, destination: string): Promise<void> {
@@ -666,6 +747,7 @@ interface DetachedWorktree {
   readonly writeBack: <E>(
     checkAdmission: Effect.Effect<void, E>,
     emptyMounts?: ReadonlyArray<string>,
+    claimedPaths?: ReadonlySet<string>,
   ) => Effect.Effect<void, TrialWorkspaceError | E>;
 }
 
@@ -800,6 +882,7 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
       const writeBack = Effect.fn("OpenCodeTrialWorktree.writeBack")(function* <E>(
         checkAdmission: Effect.Effect<void, E>,
         emptyMounts?: ReadonlyArray<string>,
+        claimedPaths?: ReadonlySet<string>,
       ) {
         if (hasOmittedDirectory) {
           return yield* new TrialWorkspaceError({ detail: NODE_MODULES_RW_ERROR });
@@ -809,6 +892,7 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
             try: async () => {
               const result = NodePath.join(scratch, "result");
               const staged = NodePath.join(scratch, "staged");
+              const pathLocation = (path: string) => outputPath(path, input.writable);
               const output = await snapshot(directory, {
                 destination: result,
                 reject: isOmitted,
@@ -833,15 +917,20 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
                 ) {
                   if (!isOmitted(parent) && !sameEntry(visible.get(parent), output.get(parent))) {
                     throw new Error(
-                      "OpenCode trial output changes an ancestor of a protected path.",
+                      `OpenCode trial output changes an ancestor of a protected path${pathLocation(parent)}.`,
                     );
                   }
                 }
               }
               if (!sameEntry(visible.get(""), output.get(""))) {
-                throw new Error("OpenCode trial output changes the worktree root mode.");
+                throw new Error(
+                  `OpenCode trial output changes the worktree root mode${pathLocation(".")}.`,
+                );
               }
-              if (sameTree(visible, output)) return;
+              if (sameTree(visible, output)) {
+                if (input.writable) rejectUnclaimedChanges(visible, output, [], claimedPaths);
+                return;
+              }
 
               const changes = Array.from(new Set([...visible.keys(), ...output.keys()])).filter(
                 (path) => !sameEntry(visible.get(path), output.get(path)),
@@ -857,28 +946,34 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
                       (after !== undefined && after !== "directory"),
                   );
                 }
-                if (changes.some((path) => output.get(path)?.kind === "link"))
-                  throw new Error("OpenCode trial output contains a symlink.");
+                const link = changes.find((path) => output.get(path)?.kind === "link");
+                if (link !== undefined)
+                  throw new Error(`OpenCode trial output contains a symlink${pathLocation(link)}.`);
               }
-              rejectNestedGitDirs(output, baseline, isOmitted, changes);
+              rejectNestedGitDirs(output, baseline, isOmitted, changes, input.writable);
               const currentHooks = await hooksPath(input.cwd);
-              if (changes.some((path) => underPath(input.cwd, path, currentHooks)))
-                throw new Error("OpenCode trial output changes the configured Git hooks path.");
+              const changedHook = changes.find((path) => underPath(input.cwd, path, currentHooks));
+              if (changedHook !== undefined)
+                throw new Error(
+                  `OpenCode trial output changes the configured Git hooks path${pathLocation(changedHook)}.`,
+                );
               const currentMonitors = await fsmonitorPaths(input.cwd);
-              if (
-                changes.some((path) =>
-                  currentMonitors.some((monitor) => underPath(input.cwd, path, monitor)),
-                )
-              )
-                throw new Error("OpenCode trial output changes the configured Git fsmonitor path.");
+              const changedMonitor = changes.find((path) =>
+                currentMonitors.some((monitor) => underPath(input.cwd, path, monitor)),
+              );
+              if (changedMonitor !== undefined)
+                throw new Error(
+                  `OpenCode trial output changes the configured Git fsmonitor path${pathLocation(changedMonitor)}.`,
+                );
               const currentConfig = await gitConfigPaths(input.cwd);
-              if (
-                changes.some((path) =>
-                  currentConfig.some((file) => underPath(input.cwd, path, file)),
-                )
-              )
-                throw new Error("OpenCode trial output changes Git configuration.");
-              await rejectIgnored(input.cwd, gitDirectory, changes);
+              const changedConfig = changes.find((path) =>
+                currentConfig.some((file) => underPath(input.cwd, path, file)),
+              );
+              if (changedConfig !== undefined)
+                throw new Error(
+                  `OpenCode trial output changes Git configuration${pathLocation(changedConfig)}.`,
+                );
+              await rejectIgnored(input.cwd, gitDirectory, changes, input.writable);
               const current = await snapshot(input.cwd, { destination: staged });
               if (!sameTree(baseline, current))
                 throw new Error("The task worktree changed while the trial ran.");
@@ -907,12 +1002,14 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
                 }),
                 ...Array.from(baseline).filter(([path]) => isOmitted(path)),
               ]);
-              await rejectIgnored(staged, gitDirectory, changes);
+              await rejectIgnored(staged, gitDirectory, changes, input.writable);
               await setModes(staged, next);
               if (!sameTree(baseline, await snapshot(input.cwd))) {
                 throw new Error("The task worktree changed while trial output was being staged.");
               }
               await rejectGitCommandDrivers(input.cwd);
+              // The staged files came from this snapshot, even if the trial kept writing to its copy.
+              if (input.writable) rejectUnclaimedChanges(visible, output, changes, claimedPaths);
               return { staged, next, output };
             },
             catch: workspaceError,

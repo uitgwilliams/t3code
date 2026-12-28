@@ -238,7 +238,9 @@ for (const { action, path, kind } of refusedChanges) {
             yield* fs.symlink(ordinary, copy);
             break;
         }
-        const result = yield* trial.writeBack(Effect.void).pipe(Effect.result);
+        const result = yield* trial
+          .writeBack(Effect.void, undefined, new Set([ordinary, path, "renamed.txt"]))
+          .pipe(Effect.result);
         if (result._tag !== "Failure") assert.fail(`unexpectedly copied back ${path}`);
         assert.include(result.failure.detail, JSON.stringify(path));
         assert.include(result.failure.detail, kind);
@@ -284,12 +286,171 @@ it.live.skipIf(!mvExchangeAvailable)(
         yield* fs.makeDirectory(NodePath.dirname(copy), { recursive: true });
         yield* fs.writeFileString(copy, file);
       }
-      yield* trial.writeBack(Effect.void);
+      yield* trial.writeBack(Effect.void, undefined, new Set(files));
       for (const file of files)
         assert.strictEqual(yield* fs.readFileString(NodePath.join(cwd, file)), file);
       assert.strictEqual(yield* fs.readFileString(NodePath.join(cwd, "package.json")), "{}");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
+
+it.live.skipIf(!mvExchangeAvailable)(
+  "publishes claimed edits, additions, deletions and renames from the validated copy",
+  () =>
+    Effect.gen(function* () {
+      const { fs, cwd } = yield* makeTempGitWorktree();
+      yield* fs.makeDirectory(NodePath.join(cwd, "old"));
+      for (const file of ["edit.txt", "old/delete.txt", "from.txt"])
+        yield* fs.writeFileString(NodePath.join(cwd, file), file);
+      const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: true });
+      const copy = (file: string) => NodePath.join(trial.directory, file);
+      yield* fs.writeFileString(copy("edit.txt"), "edited");
+      yield* fs.remove(copy("old"), { recursive: true });
+      yield* fs.makeDirectory(copy("new/deep"), { recursive: true });
+      yield* fs.writeFileString(copy("new/deep/add.txt"), "added");
+      yield* fs.rename(copy("from.txt"), copy("to.txt"));
+      yield* trial.writeBack(
+        fs
+          .writeFileString(copy("late.txt"), "too late to enter the staged snapshot")
+          .pipe(Effect.orDie),
+        undefined,
+        new Set(["edit.txt", "old/delete.txt", "new/deep/add.txt", "from.txt", "to.txt"]),
+      );
+      assert.strictEqual(yield* fs.readFileString(NodePath.join(cwd, "edit.txt")), "edited");
+      assert.strictEqual(yield* fs.readFileString(NodePath.join(cwd, "new/deep/add.txt")), "added");
+      assert.strictEqual(yield* fs.readFileString(NodePath.join(cwd, "to.txt")), "from.txt");
+      for (const file of ["old", "from.txt", "late.txt"])
+        assert.isFalse(yield* fs.exists(NodePath.join(cwd, file)), file);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+const signIn = "apps/web/src/components/onboarding/DesktopSignInStep.tsx";
+const permissions = "packages/contracts/src/clientRpcPermissions.ts";
+const renamedPermissions = "packages/contracts/src/renamedPermissions.ts";
+
+const claimCases = [
+  { action: "edit", path: signIn },
+  { action: "edit", path: permissions },
+  { action: "add", path: "pkg/nested/.npmrc" },
+  { action: "rename", path: permissions },
+  { action: "rename", path: permissions, claimed: [renamedPermissions] },
+  { action: "rename", path: renamedPermissions, claimed: [permissions] },
+  { action: "add", path: "case.txt", claimed: ["Case.txt"] },
+  { action: "case-only rename", path: "original.txt", claimed: ["Original.txt", "original.txt"] },
+  { action: "mkdir", path: "empty" },
+  { action: "rmdir", path: "existing/empty" },
+  { action: "chmod", path: "existing", claimed: ["existing/file.txt"] },
+  { action: "directory to file", path: "existing", claimed: ["existing", "existing/file.txt"] },
+  {
+    action: "file to directory",
+    path: "Original.txt",
+    claimed: ["Original.txt", "Original.txt/file.txt"],
+  },
+  { action: "symlink", path: "linked.txt" },
+  { action: "hard link", path: "linked.txt" },
+];
+
+it.live.skipIf(!mvExchangeAvailable)("bounds the quoted path in a write-trial refusal", () =>
+  Effect.gen(function* () {
+    const { fs, cwd } = yield* makeTempGitWorktree();
+    const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: true });
+    const path = `file-\n\t"${"\u0001".repeat(100)}.txt`;
+    yield* fs.writeFileString(NodePath.join(trial.directory, path), "unclaimed change");
+    const result = yield* trial.writeBack(Effect.void, undefined, new Set()).pipe(Effect.result);
+    assert(result._tag === "Failure");
+    const quoted = result.failure.detail.match(/(".*") outside the admitted claim/)?.[1];
+    assert(quoted !== undefined);
+    assert.isAtMost(quoted.length, 200);
+    assert.match(quoted, /\\n\\t\\"\\u0001/);
+    assert.notMatch(quoted, /\p{Cc}/u);
+    assert.match(JSON.parse(quoted) as string, /… \[truncated\]$/);
+    assert.isFalse(yield* fs.exists(NodePath.join(cwd, path)));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+for (const { action, path, claimed } of claimCases) {
+  it.live.skipIf(!mvExchangeAvailable)(
+    `refuses ${action} at ${path} with claim ${claimed?.join(", ") ?? "none"}`,
+    () =>
+      Effect.gen(function* () {
+        const { fs, cwd, repo } = yield* makeTempGitWorktree();
+        for (const dir of [
+          NodePath.dirname(signIn),
+          NodePath.dirname(permissions),
+          "existing/empty",
+        ])
+          yield* fs.makeDirectory(NodePath.join(cwd, dir), { recursive: true });
+        const files = [signIn, permissions, "Original.txt", "existing/file.txt", "claimed.txt"];
+        for (const file of files) yield* fs.writeFileString(NodePath.join(cwd, file), file);
+        git(cwd, "add", ".");
+        const inode = (yield* Effect.promise(() => NodeFSP.stat(cwd, { bigint: true }))).ino;
+        const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: true });
+        const copy = (file: string) => NodePath.join(trial.directory, file);
+        yield* fs.writeFileString(copy("claimed.txt"), "trial");
+        switch (action) {
+          case "add":
+            yield* fs.makeDirectory(NodePath.dirname(copy(path)), { recursive: true });
+            yield* fs.writeFileString(copy(path), "trial");
+            break;
+          case "edit":
+            yield* fs.writeFileString(copy(path), "trial");
+            break;
+          case "rename":
+            yield* fs.rename(copy(permissions), copy(renamedPermissions));
+            break;
+          case "case-only rename":
+            yield* fs.rename(copy("Original.txt"), copy(path));
+            break;
+          case "mkdir":
+            yield* fs.makeDirectory(copy(path));
+            break;
+          case "rmdir":
+            yield* fs.remove(copy(path));
+            break;
+          case "chmod":
+            yield* fs.chmod(copy(path), 0o700);
+            break;
+          case "directory to file":
+            yield* fs.remove(copy(path), { recursive: true });
+            yield* fs.writeFileString(copy(path), "trial");
+            break;
+          case "file to directory":
+            yield* fs.remove(copy(path));
+            yield* fs.makeDirectory(copy(path));
+            yield* fs.writeFileString(copy(`${path}/file.txt`), "trial");
+            break;
+          case "symlink":
+            yield* fs.symlink("claimed.txt", copy(path));
+            break;
+          case "hard link":
+            yield* fs.writeFileString(NodePath.join(repo, "fixture.txt"), "fixture");
+            yield* Effect.promise(() =>
+              NodeFSP.link(NodePath.join(repo, "fixture.txt"), copy(path)),
+            );
+            break;
+        }
+        let published = false;
+        const result = yield* trial
+          .writeBack(
+            Effect.sync(() => {
+              published = true;
+            }),
+            undefined,
+            new Set(["claimed.txt", ...(claimed ?? [])]),
+          )
+          .pipe(Effect.result);
+        assert(result._tag === "Failure", `Unexpectedly accepted ${action} at ${path}`);
+        assert.include(result.failure.detail, JSON.stringify(path));
+        assert.isFalse(published);
+        assert.strictEqual(
+          (yield* Effect.promise(() => NodeFSP.stat(cwd, { bigint: true }))).ino,
+          inode,
+        );
+        assert.strictEqual(git(cwd, "diff", "--name-only").toString(), "");
+        assert.strictEqual(git(cwd, "ls-files", "--others", "--exclude-standard").toString(), "");
+        assert.isTrue(yield* fs.exists(NodePath.join(cwd, "existing/empty")));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+}
 
 it.live.skipIf(!mvExchangeAvailable)(
   "leaves the write-back guard inactive for read-only trials",
@@ -314,7 +475,9 @@ it.live.skipIf(!mvExchangeAvailable)(
       yield* fs.makeDirectory(modules);
       yield* fs.writeFileString(NodePath.join(modules, "unexpected"), "fixture");
       yield* fs.writeFileString(NodePath.join(trial.directory, "change"), "fixture");
-      const result = yield* trial.writeBack(Effect.void, ["node_modules"]).pipe(Effect.flip);
+      const result = yield* trial
+        .writeBack(Effect.void, ["node_modules"], new Set(["change"]))
+        .pipe(Effect.flip);
       assert.include(result.detail, "protected or omitted path");
       assert.isFalse(yield* fs.exists(NodePath.join(cwd, "node_modules")));
       assert.isFalse(yield* fs.exists(NodePath.join(cwd, "change")));
@@ -329,7 +492,9 @@ it.live.skipIf(!mvExchangeAvailable)(
       const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: true });
       yield* fs.makeDirectory(NodePath.join(trial.directory, "node_modules"));
       yield* fs.writeFileString(NodePath.join(trial.directory, "package.json"), "{}");
-      const result = yield* trial.writeBack(Effect.void, ["node_modules"]).pipe(Effect.flip);
+      const result = yield* trial
+        .writeBack(Effect.void, ["node_modules"], new Set(["package.json"]))
+        .pipe(Effect.flip);
       assert.include(result.detail, "package file");
       assert.isFalse(yield* fs.exists(NodePath.join(cwd, "node_modules")));
       assert.isFalse(yield* fs.exists(NodePath.join(cwd, "package.json")));
@@ -459,7 +624,7 @@ it.live.skipIf(!mvExchangeAvailable || process.getuid?.() === 0)(
           }).pipe(Effect.orDie),
         );
         yield* fs.writeFileString(NodePath.join(trial.directory, "edit.txt"), "written back");
-        yield* trial.writeBack(Effect.void);
+        yield* trial.writeBack(Effect.void, undefined, new Set(["edit.txt"]));
         assert.deepStrictEqual(yield* fs.readDirectory(root), ["copy"]);
         assert.strictEqual(
           yield* fs.readFileString(NodePath.join(cwd, "edit.txt")),

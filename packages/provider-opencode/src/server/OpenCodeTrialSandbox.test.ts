@@ -44,6 +44,29 @@ case "$1" in
   mode) chmod 0700 -- "$2" ;;
   delete) rm -r -- "$2" ;;
   absent) test ! -e "$2" ;;
+  claim-mounts)
+    shift
+    exec /usr/bin/python3 -IS -c '
+import errno, pathlib, sys
+copied_state, omitted_link, *host_paths = map(pathlib.Path, sys.argv[1:])
+for path in host_paths:
+    for operation in (lambda: path.write_text("changed"), path.unlink):
+        try:
+            operation()
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.EROFS):
+                raise
+assert copied_state.read_text() == ""
+copied_state.write_text("detached edit")
+copied_state.unlink()
+assert not omitted_link.is_symlink()
+omitted_link.touch(exist_ok=False)
+omitted_link.unlink()
+for directory in ("/tmp", "/trial-home", "/trial-network"):
+    local = pathlib.Path(directory) / copied_state.name
+    local.touch(exist_ok=False)
+    local.unlink()
+' "$@" ;;
   network)
     test ! -e /etc/resolv.conf || exit 1
     /usr/bin/python3 -IS -c '
@@ -137,6 +160,8 @@ const skipWithoutRwSandbox =
   !isLinux || (!requireLinuxTrialCapabilities && (!bwrapAvailable || !mvExchangeAvailable));
 
 const goCredential = Redacted.make("go-fixture");
+const leadClaim = (paths: ReadonlyArray<string>, repo = "owner/project") =>
+  `Lead claim: ${JSON.stringify({ repo, paths: paths.map((path) => `${repo}:${path}`) })}`;
 const git = (cwd: string, ...args: string[]) =>
   NodeChildProcess.execFileSync("/usr/bin/git", args, {
     cwd,
@@ -427,6 +452,111 @@ const userManager =
     env: makeTestLimits(".").env,
   }).status === 0;
 
+it.live.skipIf(skipWithoutRwSandbox)(
+  "keeps server write claim markers out of the trial's writable mounts",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const preparation = yield* preparedImage(fixture);
+      const base = NodePath.dirname(fixture.worktreesRoot);
+      const stateInsideCopy = NodePath.join(fixture.cwd, "server-state");
+      const alias = NodePath.join(base, "state-alias");
+      yield* fs.makeDirectory(stateInsideCopy);
+      yield* fs.symlink(stateInsideCopy, alias);
+      const stateFolders = [base, NodePath.join(base, "repo"), alias];
+      for (const state of stateFolders) yield* Sandbox.writeClaimMarker(state, "fixture").record;
+      const [markerName] = yield* fs.readDirectory(alias);
+      assert(markerName !== undefined);
+      const hostMarker = NodePath.join(base, markerName);
+      const worktreeLink = NodePath.join(fixture.cwd, "outside-state");
+      yield* fs.symlink(hostMarker, worktreeLink);
+      const trial = yield* Sandbox.prepare({
+        ...fixture,
+        ...preparation,
+        mode: "opencode-trial-rw-sandbox",
+      });
+      const tests = trial.tests;
+      assert(tests !== undefined);
+      const resultFile = NodePath.join(tests.limits.directory, "fixture-result");
+      yield* fs.writeFileString(resultFile, "host result");
+      const record = Sandbox.writeClaimMarker(alias, "new-thread").record;
+      yield* trial.checkInputs(leadClaim([`server-state/${markerName}`]), [], {
+        continuing: false,
+        recordClaim: record,
+      });
+      yield* trial.checkInputs("Continue", [], { continuing: true, recordClaim: record });
+      const copiedMarker = NodePath.join(stateInsideCopy, markerName);
+      const hostPaths = [
+        hostMarker,
+        NodePath.join(base, "repo", markerName),
+        ...(yield* fs.readDirectory(alias)).map((name) => NodePath.join(alias, name)),
+        resultFile,
+      ];
+      const readHostFile = (path: string) => {
+        const stat = NodeFS.lstatSync(path, { bigint: true, throwIfNoEntry: false });
+        if (stat === undefined) return undefined;
+        return {
+          contents: NodeFS.readFileSync(path),
+          device: stat.dev,
+          inode: stat.ino,
+          mtimeNs: stat.mtimeNs,
+        };
+      };
+      const checkHostFile = (path: string) => {
+        const before = readHostFile(path);
+        assert.isDefined(before, path);
+        return () => assert.deepEqual(readHostFile(path), before, `Host file changed: ${path}`);
+      };
+      const launch = (args: ReadonlyArray<string>, mounts: ReadonlyArray<string> = []) =>
+        Effect.gen(function* () {
+          const network = yield* openTrialNetwork({
+            credential: Redacted.make("fixture"),
+            model: fixture.model,
+          });
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve, reject) => {
+                const child = NodeChildProcess.execFile(
+                  trial.command,
+                  Sandbox.trialServerArgs(
+                    [...tests.args(trial.argv), ...mounts],
+                    network.directory,
+                    args,
+                  ),
+                  { env: {}, timeout: 8_000 },
+                  (error, _stdout, stderr) =>
+                    error === null ? resolve() : reject(new Error(stderr)),
+                );
+                child.stdin?.end(Sandbox.launchInput("fixture"));
+              }),
+          );
+        });
+
+      // The job can use the same absolute paths in private tmpfs and in the detached worktree.
+      const checkHostFiles = [...hostPaths, copiedMarker].map(checkHostFile);
+      yield* launch(["claim-mounts", copiedMarker, worktreeLink, ...hostPaths]);
+      for (const check of checkHostFiles) check();
+      assert.strictEqual(yield* fs.readLink(worktreeLink), hostMarker);
+
+      const controlDir = NodePath.join(base, "writable-control");
+      yield* fs.makeDirectory(controlDir);
+      yield* Sandbox.writeClaimMarker(controlDir, "fixture").record;
+      const checkControl = checkHostFile(NodePath.join(controlDir, markerName));
+      yield* launch(
+        ["delete", `/tmp/writable-control/${markerName}`],
+        ["--bind", controlDir, "/tmp/writable-control"],
+      );
+      assert.throws(checkControl, "Host file changed:");
+
+      tests.started = tests.limits.finish(Effect.succeed(0));
+      const write = yield* trial.writeBack(Effect.void).pipe(Effect.result);
+      assert(write._tag === "Failure");
+      assert.include(write.failure.message, "task worktree changed while the trial ran");
+      assert.strictEqual(yield* fs.readFileString(copiedMarker), "");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live.skipIf(skipWithoutRwSandbox)("never reads an old result for a fresh job", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;
@@ -466,6 +596,7 @@ for (const mode of ["enabled", "fallback"] as const) {
           ...preparation,
           mode: "opencode-trial-rw-sandbox",
         });
+        yield* trial.checkInputs(leadClaim(["trial-output.txt"]), []);
         const tests = trial.tests;
         assert(tests !== undefined);
         const limits = Object.assign(
@@ -596,6 +727,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
       yield* fs.writeFileString(manifest, "{}\n");
       const ro = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-ro" });
       const rw = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+      yield* rw.checkInputs(leadClaim(["package.json"]), []);
       for (const sandbox of [ro, rw]) {
         const read = runSandbox(sandbox, fixture.environment, "read", manifest);
         assert.strictEqual(read.status, 0, read.stderr);
@@ -621,6 +753,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
       const fixture = yield* setup();
       const ro = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-ro" });
       const rw = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+      yield* rw.checkInputs(leadClaim(["workspace-write"]), []);
       const outside = (...args: string[]) =>
         NodeChildProcess.spawnSync(fixture.binaryPath, args, {
           env: fixture.environment,
@@ -996,7 +1129,8 @@ it.live.skipIf(skipWithoutMvExchange)("rechecks Git command drivers before write
     const included = NodePath.join(fixture.worktreesRoot, "settings");
     git(fixture.cwd, "config", "include.path", included);
     yield* fs.writeFileString(included, '[filter "fixture"]\n\tclean = fixture-command\n');
-    const lateRefusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
+    const claim = new Set(["edit.txt"]);
+    const lateRefusal = yield* trial.writeBack(Effect.void, undefined, claim).pipe(Effect.flip);
     assert.strictEqual(lateRefusal.reason, "git-command-driver");
     assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
     git(fixture.cwd, "config", "--unset", "include.path");
@@ -1008,7 +1142,7 @@ it.live.skipIf(skipWithoutMvExchange)("rechecks Git command drivers before write
       ["remote.origin.uploadpack", "fixture-uploadpack"],
     ] as const) {
       git(fixture.cwd, "config", setting, value);
-      const refusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
+      const refusal = yield* trial.writeBack(Effect.void, undefined, claim).pipe(Effect.flip);
       assert.strictEqual(refusal.reason, "git-command-driver", `write-back ${setting}`);
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
       git(fixture.cwd, "config", "--unset", setting);
@@ -1029,13 +1163,14 @@ it.live.skipIf(skipWithoutMvExchange)(
       };
       const trial = yield* prepareWorktree(worktree);
       yield* fs.writeFileString(NodePath.join(trial.directory, "edit.txt"), "trial edit");
+      const claimed = new Set(["edit.txt"]);
 
       // Nested bare repository created by the trial.
       const bareRepo = NodePath.join(trial.directory, "nested", "bare-repo");
       yield* fs.makeDirectory(NodePath.join(bareRepo, "objects"), { recursive: true });
       yield* fs.makeDirectory(NodePath.join(bareRepo, "refs"), { recursive: true });
       yield* fs.writeFileString(NodePath.join(bareRepo, "HEAD"), "ref: refs/heads/main\n");
-      const bareRefusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
+      const bareRefusal = yield* trial.writeBack(Effect.void, undefined, claimed).pipe(Effect.flip);
       assert.strictEqual(bareRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", "bare-repo")));
@@ -1045,7 +1180,9 @@ it.live.skipIf(skipWithoutMvExchange)(
       const nestedGit = NodePath.join(trial.directory, "nested", ".git");
       yield* fs.makeDirectory(nestedGit, { recursive: true });
       yield* fs.writeFileString(NodePath.join(nestedGit, "HEAD"), "ref: refs/heads/main\n");
-      const nestedGitRefusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
+      const nestedGitRefusal = yield* trial
+        .writeBack(Effect.void, undefined, claimed)
+        .pipe(Effect.flip);
       assert.strictEqual(nestedGitRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", ".git")));
@@ -1059,7 +1196,9 @@ it.live.skipIf(skipWithoutMvExchange)(
       yield* fs.writeFileString(NodePath.join(execFilesBare, "refs"), "placeholder\n");
       yield* fs.chmod(NodePath.join(execFilesBare, "refs"), 0o755);
       yield* fs.writeFileString(NodePath.join(execFilesBare, "HEAD"), "ref: refs/heads/main\n");
-      const execFilesRefusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
+      const execFilesRefusal = yield* trial
+        .writeBack(Effect.void, undefined, claimed)
+        .pipe(Effect.flip);
       assert.strictEqual(execFilesRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", "exec-files-bare")));
@@ -1075,7 +1214,9 @@ it.live.skipIf(skipWithoutMvExchange)(
         NodePath.join(trial2.directory, "nested", "partial-bare", "HEAD"),
         "ref: refs/heads/main\n",
       );
-      const completedBareRefusal = yield* trial2.writeBack(Effect.void).pipe(Effect.flip);
+      const completedBareRefusal = yield* trial2
+        .writeBack(Effect.void, undefined, new Set(["edit2.txt", "nested/partial-bare/HEAD"]))
+        .pipe(Effect.flip);
       assert.strictEqual(completedBareRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit2.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(partial, "HEAD")));
@@ -1091,7 +1232,9 @@ it.live.skipIf(skipWithoutMvExchange)(
         NodePath.join(trial3.directory, "nested", "existing-bare", "config"),
         "[core]\n\tbare = true\n",
       );
-      const modifiedBareRefusal = yield* trial3.writeBack(Effect.void).pipe(Effect.flip);
+      const modifiedBareRefusal = yield* trial3
+        .writeBack(Effect.void, undefined, new Set(["edit3.txt", "nested/existing-bare/config"]))
+        .pipe(Effect.flip);
       assert.strictEqual(modifiedBareRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit3.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(existingBare, "config")));
@@ -1111,7 +1254,9 @@ it.live.skipIf(skipWithoutMvExchange)(
         NodePath.join(trial4.directory, "nested", "symlink-head-bare", "refs"),
         { recursive: true },
       );
-      const symlinkHeadRefusal = yield* trial4.writeBack(Effect.void).pipe(Effect.flip);
+      const symlinkHeadRefusal = yield* trial4
+        .writeBack(Effect.void, undefined, new Set(["edit4.txt"]))
+        .pipe(Effect.flip);
       assert.strictEqual(symlinkHeadRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit4.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(symlinkHeadBare, "objects")));
@@ -1131,7 +1276,9 @@ it.live.skipIf(skipWithoutMvExchange)(
         NodePath.join(trial5.directory, "nested", "omitted-bare", "HEAD"),
         "ref: refs/heads/main\n",
       );
-      const omittedBareRefusal = yield* trial5.writeBack(Effect.void).pipe(Effect.flip);
+      const omittedBareRefusal = yield* trial5
+        .writeBack(Effect.void, undefined, new Set(["edit5.txt", "nested/omitted-bare/HEAD"]))
+        .pipe(Effect.flip);
       assert.strictEqual(omittedBareRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit5.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(omittedBare, "HEAD")));
@@ -1147,7 +1294,13 @@ it.live.skipIf(skipWithoutMvExchange)(
         NodePath.join(trial6.directory, "nested", "symlink-entries-bare", "HEAD"),
         "ref: refs/heads/main\n",
       );
-      const symlinkEntriesRefusal = yield* trial6.writeBack(Effect.void).pipe(Effect.flip);
+      const symlinkEntriesRefusal = yield* trial6
+        .writeBack(
+          Effect.void,
+          undefined,
+          new Set(["edit6.txt", "nested/symlink-entries-bare/HEAD"]),
+        )
+        .pipe(Effect.flip);
       assert.strictEqual(symlinkEntriesRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit6.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(symlinkEntriesBare, "HEAD")));
@@ -1170,7 +1323,9 @@ it.live.skipIf(skipWithoutMvExchange)(
       yield* fs.makeDirectory(NodePath.join(mixedBare, "Objects"), { recursive: true });
       yield* fs.makeDirectory(NodePath.join(mixedBare, "REFS"), { recursive: true });
       yield* fs.writeFileString(NodePath.join(mixedBare, "head"), "ref: refs/heads/main\n");
-      const refusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
+      const refusal = yield* trial
+        .writeBack(Effect.void, undefined, new Set(["edit.txt", "nested/mixed-case-bare/head"]))
+        .pipe(Effect.flip);
       assert.strictEqual(refusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", "mixed-case-bare")));
@@ -1201,7 +1356,9 @@ it.live.skipIf(skipWithoutMvExchange)(
         NodePath.join(trial.directory, "nested", "shared-common", "config"),
         "[core]\n\tfsmonitor = /bin/true\n",
       );
-      const refusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
+      const refusal = yield* trial
+        .writeBack(Effect.void, undefined, new Set(["nested/shared-common/config"]))
+        .pipe(Effect.flip);
       assert.strictEqual(refusal.reason, "nested-git-dir");
       assert.strictEqual(
         yield* fs.readFileString(NodePath.join(sharedCommonDir, "config")),
@@ -1234,7 +1391,7 @@ it.live.skipIf(skipWithoutMvExchange)(
         "updated objects notes\n",
       );
       yield* fs.chmod(NodePath.join(trial.directory, "docs", "git-terms", "objects"), 0o644);
-      yield* trial.writeBack(Effect.void);
+      yield* trial.writeBack(Effect.void, undefined, new Set(["docs/git-terms/objects"]));
       assert.strictEqual(
         yield* fs.readFileString(NodePath.join(plainDir, "objects")),
         "updated objects notes\n",
@@ -1287,6 +1444,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
         yield* Effect.scoped(
           Effect.gen(function* () {
             const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+            yield* trial.checkInputs(leadClaim(["workspace-write"]), []);
             for (const [op, path] of [
               ["write", fixture.workspaceWrite],
               [operation, destination],
@@ -1314,6 +1472,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
         yield* Effect.scoped(
           Effect.gen(function* () {
             const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+            yield* trial.checkInputs(leadClaim(["workspace-write", "source.txt"]), []);
             const run = (...args: string[]) => runSandbox(trial, fixture.environment, ...args);
             assert.strictEqual(run("write", fixture.workspaceWrite).status, 0);
             const protectedParent = NodePath.dirname(fixture.protectedFile);
@@ -1357,6 +1516,87 @@ it.effect.skipIf(skipWithoutBwrap)(
 );
 
 it.live.skipIf(skipWithoutRwSandbox)(
+  "refuses copy-back without a recorded claim even when the copy is unchanged",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+      const copy = trial.argv[trial.argv.indexOf("--bind") + 1]!;
+      const resumed = yield* trial
+        .checkInputs(leadClaim(["source.txt"]), [], { continuing: true })
+        .pipe(Effect.result);
+      assert(resumed._tag === "Failure", "Unexpectedly admitted a claim on resume");
+      assert.include(resumed.failure.detail, "cannot be resumed without the original claim");
+      for (const changed of [false, true]) {
+        if (changed) yield* fs.writeFileString(NodePath.join(copy, "source.txt"), "trial");
+        const result = yield* trial.writeBack(Effect.void).pipe(Effect.result);
+        assert(
+          result._tag === "Failure",
+          `Unexpectedly copied back without a claim (changed=${changed})`,
+        );
+        assert.include(result.failure.detail, "no recorded claim");
+        assert.strictEqual(
+          yield* fs.readFileString(NodePath.join(fixture.cwd, "source.txt")),
+          "workspace-fixture\n",
+        );
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutRwSandbox)(
+  "records the first fully screened write claim and uses it at copy-back",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+      const claim = leadClaim(["source.txt", "add.txt"]);
+      const copy = trial.argv[trial.argv.indexOf("--bind") + 1]!;
+      for (const [prompt, attachments, expected] of [
+        ["No claim", [], "single protected-work claim"],
+        [leadClaim(["first.txt"]), ["private.env"], "protected or omitted path"],
+        [`${claim}\n${claim}`, [], "single protected-work claim"],
+        [`${claim}\nLead claim: invalid`, [], "single protected-work claim"],
+      ] as const) {
+        const result = yield* trial.checkInputs(prompt, attachments).pipe(Effect.result);
+        assert(result._tag === "Failure", `Unexpectedly admitted ${prompt}`);
+        assert.include(result.failure.detail, expected);
+      }
+      yield* fs.writeFileString(NodePath.join(copy, "source.txt"), "trial");
+      yield* trial.checkInputs(claim.replace("Lead claim: ", "Lead claim:\n"), []);
+      yield* trial.checkInputs("Continue with the task.", []);
+      yield* trial.checkInputs(leadClaim(["add.txt", "source.txt"]), []);
+      const earlier = `${leadClaim(["first.txt"])}\n\n`;
+      yield* trial.checkInputs(`${earlier}Continue with the task.`, [], {
+        continuing: true,
+        inlineContextLength: earlier.length,
+      });
+      for (const different of [
+        leadClaim(["source.txt"]),
+        leadClaim(["source.txt", "add.txt", "extra.txt"]),
+        leadClaim(["Source.txt", "add.txt"]),
+        leadClaim(["source.txt", "add.txt"], "owner/other"),
+      ]) {
+        const error = yield* trial.checkInputs(different, []).pipe(Effect.flip);
+        assert.include(error.detail, "cannot change the admitted claim");
+      }
+      yield* fs.writeFileString(NodePath.join(copy, "add.txt"), "new");
+      yield* fs.writeFileString(NodePath.join(copy, "first.txt"), "out of scope");
+      const mixed = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
+      assert.include(mixed.detail, '"first.txt"');
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "add.txt")));
+      yield* fs.remove(NodePath.join(copy, "first.txt"));
+      yield* trial.writeBack(Effect.void);
+      assert.strictEqual(
+        yield* fs.readFileString(NodePath.join(fixture.cwd, "source.txt")),
+        "trial",
+      );
+      assert.strictEqual(yield* fs.readFileString(NodePath.join(fixture.cwd, "add.txt")), "new");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutRwSandbox)(
   "rejects an allowed-path output symlink to a protected file or outside the worktree",
   () =>
     Effect.gen(function* () {
@@ -1371,6 +1611,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
         yield* Effect.scoped(
           Effect.gen(function* () {
             const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+            yield* trial.checkInputs(leadClaim(["workspace-write", "output-link"]), []);
             const run = (...args: string[]) => runSandbox(trial, fixture.environment, ...args);
             assert.strictEqual(run("write", fixture.workspaceWrite).status, 0);
             const attempt = run("symlink", target, link);
@@ -1397,6 +1638,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
       const fs = yield* FileSystem.FileSystem;
       const fixture = yield* setup();
       const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+      yield* trial.checkInputs(leadClaim(["workspace-write"]), []);
       assert.strictEqual(
         runSandbox(trial, fixture.environment, "write", fixture.workspaceWrite).status,
         0,
@@ -1551,14 +1793,17 @@ it.live.skipIf(skipWithoutMvExchange)(
       const output = NodePath.join(trial.directory, "edit.txt");
       const live = NodePath.join(fixture.cwd, "edit.txt");
       const hardLink = NodePath.join(trial.directory, "hard-linked-output.txt");
+      const claim = new Set(["edit.txt", "hard-linked-output.txt"]);
       NodeFS.linkSync(NodePath.join(trial.directory, "source.txt"), hardLink);
-      const hardLinkRefusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
+      const hardLinkRefusal = yield* trial
+        .writeBack(Effect.void, undefined, claim)
+        .pipe(Effect.flip);
       assert.include(hardLinkRefusal.detail, "hard link or special file");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "hard-linked-output.txt")));
       yield* fs.remove(hardLink);
 
       yield* fs.writeFileString(output, "first trial edit");
-      yield* trial.writeBack(Effect.void);
+      yield* trial.writeBack(Effect.void, undefined, claim);
       assert.strictEqual(yield* fs.readFileString(live), "first trial edit");
       assert.strictEqual(yield* fs.readFileString(protectedFile), "protected data");
 
@@ -1566,7 +1811,7 @@ it.live.skipIf(skipWithoutMvExchange)(
       yield* fs.writeFileString(save, "concurrent save");
       yield* fs.rename(save, protectedFile);
       yield* fs.writeFileString(output, "second trial edit");
-      const result = yield* Effect.result(trial.writeBack(Effect.void));
+      const result = yield* Effect.result(trial.writeBack(Effect.void, undefined, claim));
       assert(
         result._tag === "Failure",
         "Write-back unexpectedly accepted the concurrent protected save",
