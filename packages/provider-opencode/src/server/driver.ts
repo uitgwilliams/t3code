@@ -531,6 +531,10 @@ export const OpenCodeDriver: ProviderDriver<
             }),
           ),
         );
+        const process =
+          mode === "opencode-trial-rw-sandbox"
+            ? OpenCodeRuntime.controlTrialProcess(openCodeRuntime)
+            : undefined;
         const server = yield* OpenCode2Server.make({
           binaryPath: config.binary?.path ?? effectiveConfig.binaryPath,
           serverUrl: "",
@@ -538,10 +542,16 @@ export const OpenCodeDriver: ProviderDriver<
           directory: sandbox.cwd,
           environment: {},
           trialSandbox: { ...sandbox, goCredential },
-        });
+        }).pipe(
+          Effect.provideService(
+            OpenCodeRuntime.OpenCodeRuntime,
+            process?.runtime ?? openCodeRuntime,
+          ),
+        );
         return {
           server,
           sandbox,
+          stop: process?.stop ?? Effect.succeed(false),
           checkAdmission: admitTrial(model, level).pipe(
             Effect.flatMap((current) =>
               current.trialEpoch === config.trialEpoch &&
