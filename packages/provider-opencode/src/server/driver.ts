@@ -470,12 +470,18 @@ export const OpenCodeDriver: ProviderDriver<
         yield* Effect.logWarning("OpenCode trial admission refused.", {
           reason: admission.failure,
         });
+        const details = {
+          "config-unavailable":
+            "The Router config does not admit this OpenCode trial model because the settings are unavailable.",
+          "kill-switch": "The OpenCode trial kill switch is on.",
+          "trials-disabled": "OpenCode trials are disabled in the Router config.",
+          "level-not-admitted": "The Router config does not admit this OpenCode trial level.",
+          "model-not-admitted": "The Router config does not admit this OpenCode trial model.",
+          "invalid-config": "The Router config does not admit this OpenCode trial model.",
+        };
         return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
           operation: "trialSandbox",
-          detail:
-            admission.failure === "level-not-admitted"
-              ? "The Router config does not admit this OpenCode trial level."
-              : "The Router config does not admit this OpenCode trial model.",
+          detail: details[admission.failure],
         });
       }
       return admission.success;

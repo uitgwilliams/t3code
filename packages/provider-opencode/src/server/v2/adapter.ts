@@ -3012,7 +3012,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         initial.trial !== undefined
       ) {
         const result = yield* initial.trial.checkAdmission.pipe(
-          Effect.andThen(initial.trial.sandbox.writeBack),
+          Effect.andThen(initial.trial.sandbox.writeBack(initial.trial.checkAdmission)),
           Effect.result,
         );
         if (Result.isFailure(result)) {

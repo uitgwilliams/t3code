@@ -405,7 +405,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
       assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
       assert.strictEqual(run(rw, "write", fixture.protectedFile).status, 0);
       assert.strictEqual(run(rw, "delete", fixture.protectedFile).status, 0);
-      yield* rw.writeBack;
+      yield* rw.writeBack(Effect.void);
       assert.strictEqual(yield* fs.readFileString(fixture.workspaceWrite), "written");
       assert.strictEqual(Number((yield* fs.stat(fixture.workspaceWrite)).mode) & 0o777, 0o755);
       assert.strictEqual(yield* fs.readFileString(fixture.protectedFile), "private-fixture\n");
@@ -736,7 +736,7 @@ it.live.skipIf(skipWithoutMvExchange)("rechecks Git command drivers before write
     const included = NodePath.join(fixture.worktreesRoot, "settings");
     git(fixture.cwd, "config", "include.path", included);
     yield* fs.writeFileString(included, '[filter "fixture"]\n\tclean = fixture-command\n');
-    const lateRefusal = yield* trial.writeBack.pipe(Effect.flip);
+    const lateRefusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
     assert.strictEqual(lateRefusal.reason, "git-command-driver");
     assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
     git(fixture.cwd, "config", "--unset", "include.path");
@@ -748,7 +748,7 @@ it.live.skipIf(skipWithoutMvExchange)("rechecks Git command drivers before write
       ["remote.origin.uploadpack", "fixture-uploadpack"],
     ] as const) {
       git(fixture.cwd, "config", setting, value);
-      const refusal = yield* trial.writeBack.pipe(Effect.flip);
+      const refusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
       assert.strictEqual(refusal.reason, "git-command-driver", `write-back ${setting}`);
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
       git(fixture.cwd, "config", "--unset", setting);
@@ -775,7 +775,7 @@ it.live.skipIf(skipWithoutMvExchange)(
       yield* fs.makeDirectory(NodePath.join(bareRepo, "objects"), { recursive: true });
       yield* fs.makeDirectory(NodePath.join(bareRepo, "refs"), { recursive: true });
       yield* fs.writeFileString(NodePath.join(bareRepo, "HEAD"), "ref: refs/heads/main\n");
-      const bareRefusal = yield* trial.writeBack.pipe(Effect.flip);
+      const bareRefusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
       assert.strictEqual(bareRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", "bare-repo")));
@@ -785,7 +785,7 @@ it.live.skipIf(skipWithoutMvExchange)(
       const nestedGit = NodePath.join(trial.directory, "nested", ".git");
       yield* fs.makeDirectory(nestedGit, { recursive: true });
       yield* fs.writeFileString(NodePath.join(nestedGit, "HEAD"), "ref: refs/heads/main\n");
-      const nestedGitRefusal = yield* trial.writeBack.pipe(Effect.flip);
+      const nestedGitRefusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
       assert.strictEqual(nestedGitRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", ".git")));
@@ -799,7 +799,7 @@ it.live.skipIf(skipWithoutMvExchange)(
       yield* fs.writeFileString(NodePath.join(execFilesBare, "refs"), "placeholder\n");
       yield* fs.chmod(NodePath.join(execFilesBare, "refs"), 0o755);
       yield* fs.writeFileString(NodePath.join(execFilesBare, "HEAD"), "ref: refs/heads/main\n");
-      const execFilesRefusal = yield* trial.writeBack.pipe(Effect.flip);
+      const execFilesRefusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
       assert.strictEqual(execFilesRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", "exec-files-bare")));
@@ -815,7 +815,7 @@ it.live.skipIf(skipWithoutMvExchange)(
         NodePath.join(trial2.directory, "nested", "partial-bare", "HEAD"),
         "ref: refs/heads/main\n",
       );
-      const completedBareRefusal = yield* trial2.writeBack.pipe(Effect.flip);
+      const completedBareRefusal = yield* trial2.writeBack(Effect.void).pipe(Effect.flip);
       assert.strictEqual(completedBareRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit2.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(partial, "HEAD")));
@@ -831,7 +831,7 @@ it.live.skipIf(skipWithoutMvExchange)(
         NodePath.join(trial3.directory, "nested", "existing-bare", "config"),
         "[core]\n\tbare = true\n",
       );
-      const modifiedBareRefusal = yield* trial3.writeBack.pipe(Effect.flip);
+      const modifiedBareRefusal = yield* trial3.writeBack(Effect.void).pipe(Effect.flip);
       assert.strictEqual(modifiedBareRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit3.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(existingBare, "config")));
@@ -851,7 +851,7 @@ it.live.skipIf(skipWithoutMvExchange)(
         NodePath.join(trial4.directory, "nested", "symlink-head-bare", "refs"),
         { recursive: true },
       );
-      const symlinkHeadRefusal = yield* trial4.writeBack.pipe(Effect.flip);
+      const symlinkHeadRefusal = yield* trial4.writeBack(Effect.void).pipe(Effect.flip);
       assert.strictEqual(symlinkHeadRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit4.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(symlinkHeadBare, "objects")));
@@ -871,7 +871,7 @@ it.live.skipIf(skipWithoutMvExchange)(
         NodePath.join(trial5.directory, "nested", "omitted-bare", "HEAD"),
         "ref: refs/heads/main\n",
       );
-      const omittedBareRefusal = yield* trial5.writeBack.pipe(Effect.flip);
+      const omittedBareRefusal = yield* trial5.writeBack(Effect.void).pipe(Effect.flip);
       assert.strictEqual(omittedBareRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit5.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(omittedBare, "HEAD")));
@@ -887,7 +887,7 @@ it.live.skipIf(skipWithoutMvExchange)(
         NodePath.join(trial6.directory, "nested", "symlink-entries-bare", "HEAD"),
         "ref: refs/heads/main\n",
       );
-      const symlinkEntriesRefusal = yield* trial6.writeBack.pipe(Effect.flip);
+      const symlinkEntriesRefusal = yield* trial6.writeBack(Effect.void).pipe(Effect.flip);
       assert.strictEqual(symlinkEntriesRefusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit6.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(symlinkEntriesBare, "HEAD")));
@@ -910,7 +910,7 @@ it.live.skipIf(skipWithoutMvExchange)(
       yield* fs.makeDirectory(NodePath.join(mixedBare, "Objects"), { recursive: true });
       yield* fs.makeDirectory(NodePath.join(mixedBare, "REFS"), { recursive: true });
       yield* fs.writeFileString(NodePath.join(mixedBare, "head"), "ref: refs/heads/main\n");
-      const refusal = yield* trial.writeBack.pipe(Effect.flip);
+      const refusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
       assert.strictEqual(refusal.reason, "nested-git-dir");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "edit.txt")));
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested", "mixed-case-bare")));
@@ -941,7 +941,7 @@ it.live.skipIf(skipWithoutMvExchange)(
         NodePath.join(trial.directory, "nested", "shared-common", "config"),
         "[core]\n\tfsmonitor = /bin/true\n",
       );
-      const refusal = yield* trial.writeBack.pipe(Effect.flip);
+      const refusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
       assert.strictEqual(refusal.reason, "nested-git-dir");
       assert.strictEqual(
         yield* fs.readFileString(NodePath.join(sharedCommonDir, "config")),
@@ -974,7 +974,7 @@ it.live.skipIf(skipWithoutMvExchange)(
         "updated objects notes\n",
       );
       yield* fs.chmod(NodePath.join(trial.directory, "docs", "git-terms", "objects"), 0o644);
-      yield* trial.writeBack;
+      yield* trial.writeBack(Effect.void);
       assert.strictEqual(
         yield* fs.readFileString(NodePath.join(plainDir, "objects")),
         "updated objects notes\n",
@@ -1034,7 +1034,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
               const write = runSandbox(trial, fixture.environment, op, path);
               assert.strictEqual(write.status, 0, write.stderr);
             }
-            const failure = yield* trial.writeBack.pipe(Effect.flip);
+            const failure = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
             assert.include(failure.detail, detail);
             assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
             assert.isFalse(yield* fs.exists(destination));
@@ -1063,7 +1063,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
                 : [operation === "write" ? fixture.protectedFile : protectedParent];
             const attempt = run(operation, ...args);
             assert.strictEqual(attempt.status, 0, attempt.stderr);
-            const rejected = yield* trial.writeBack.pipe(Effect.flip);
+            const rejected = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
             assert.match(rejected.detail, /protected or omitted path|ancestor of a protected path/);
             assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
             assert.strictEqual(
@@ -1115,7 +1115,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
             assert.strictEqual(run("write", fixture.workspaceWrite).status, 0);
             const attempt = run("symlink", target, link);
             assert.strictEqual(attempt.status, 0, attempt.stderr);
-            const refused = yield* trial.writeBack.pipe(Effect.flip);
+            const refused = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
             assert.include(refused.detail, "output contains a symlink");
             assert.isFalse(yield* fs.exists(link));
             assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
@@ -1143,7 +1143,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
       );
       const edited = NodePath.join(fixture.cwd, "source.txt");
       yield* fs.writeFileString(edited, "external change\n");
-      const refused = yield* trial.writeBack.pipe(Effect.flip);
+      const refused = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
       assert.include(refused.detail, "task worktree changed");
       assert.strictEqual(yield* fs.readFileString(edited), "external change\n");
       assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
@@ -1207,7 +1207,7 @@ it.live.skipIf(skipWithoutMvExchange)(
       assert.deepEqual(readLiveTree(), before);
 
       // Defense in depth: writeBack still refuses if invoked on a worktree snapshot with node_modules.
-      const writeBackResult = yield* Effect.result(ro.writeBack);
+      const writeBackResult = yield* Effect.result(ro.writeBack(Effect.void));
       assert(
         writeBackResult._tag === "Failure",
         "Write-back unexpectedly succeeded with node_modules",
@@ -1292,13 +1292,13 @@ it.live.skipIf(skipWithoutMvExchange)(
       const live = NodePath.join(fixture.cwd, "edit.txt");
       const hardLink = NodePath.join(trial.directory, "hard-linked-output.txt");
       NodeFS.linkSync(NodePath.join(trial.directory, "source.txt"), hardLink);
-      const hardLinkRefusal = yield* trial.writeBack.pipe(Effect.flip);
+      const hardLinkRefusal = yield* trial.writeBack(Effect.void).pipe(Effect.flip);
       assert.include(hardLinkRefusal.detail, "hard link or special file");
       assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "hard-linked-output.txt")));
       yield* fs.remove(hardLink);
 
       yield* fs.writeFileString(output, "first trial edit");
-      yield* trial.writeBack;
+      yield* trial.writeBack(Effect.void);
       assert.strictEqual(yield* fs.readFileString(live), "first trial edit");
       assert.strictEqual(yield* fs.readFileString(protectedFile), "protected data");
 
@@ -1306,7 +1306,7 @@ it.live.skipIf(skipWithoutMvExchange)(
       yield* fs.writeFileString(save, "concurrent save");
       yield* fs.rename(save, protectedFile);
       yield* fs.writeFileString(output, "second trial edit");
-      const result = yield* Effect.result(trial.writeBack);
+      const result = yield* Effect.result(trial.writeBack(Effect.void));
       assert(
         result._tag === "Failure",
         "Write-back unexpectedly accepted the concurrent protected save",

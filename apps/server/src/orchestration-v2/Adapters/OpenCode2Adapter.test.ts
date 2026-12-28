@@ -827,7 +827,7 @@ const trialServer =
         command: "",
         argv: [],
         checkInputs: () => Effect.void,
-        writeBack: o.writeBack,
+        writeBack: () => o.writeBack,
       },
       checkAdmission: o.checkAdmission,
       enrolledProjects: [],

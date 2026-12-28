@@ -223,7 +223,9 @@ export interface TrialSandbox {
     text: string,
     attachments: ReadonlyArray<string>,
   ) => Effect.Effect<void, TrialWorkspaceError>;
-  readonly writeBack: Effect.Effect<void, TrialWorkspaceError>;
+  readonly writeBack: <E>(
+    checkAdmission: Effect.Effect<void, E>,
+  ) => Effect.Effect<void, TrialWorkspaceError | E>;
 }
 
 export interface TrialLaunch extends Pick<
@@ -707,7 +709,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
     command: BWRAP,
     model: input.model,
     checkInputs: taskInputs(cwd, workspace.isOmitted),
-    writeBack: input.mode === "opencode-trial-rw-sandbox" ? workspace.writeBack : Effect.void,
+    writeBack: input.mode === "opencode-trial-rw-sandbox" ? workspace.writeBack : () => Effect.void,
     argv: [
       // Preserve the private network namespace when adopting changes to the bench mounts.
       "--unshare-all",
