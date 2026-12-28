@@ -8114,15 +8114,13 @@ describe("bounded storage cleanup sweeps", () => {
               outcome: "kept",
               reason: "Publication check could not be completed",
             });
-            expect(warnings).toHaveLength(2);
-            for (const warning of warnings) {
-              expect(warning).toEqual([
-                "storage cleanup publication check failed",
-                expect.objectContaining({ error: expect.anything() }),
-              ]);
-              const payload = (warning as ReadonlyArray<unknown>)[1] as Record<string, unknown>;
-              expect(Object.keys(payload)).toEqual(["error"]);
-            }
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toEqual([
+              "storage cleanup publication check failed",
+              expect.objectContaining({ error: expect.anything() }),
+            ]);
+            const payload = (warnings[0] as ReadonlyArray<unknown>)[1] as Record<string, unknown>;
+            expect(Object.keys(payload)).toEqual(["error"]);
 
             // When `ls-remote --symref` succeeds but names no default branch (detached bare HEAD),
             // the keep reason stays "Unpublished commits" with zero warnings.
@@ -8349,6 +8347,375 @@ describe("bounded storage cleanup sweeps", () => {
               trackedReport.entries.find((entry) => entry.path === projectCheckout),
             ).toMatchObject({ outcome: "kept" });
             expect(warnings).toHaveLength(0);
+          }),
+        ),
+    );
+
+    it.effect(
+      "logs a cached failed remote default-branch lookup once when the eligibility check fails first",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const warnings: Array<unknown> = [];
+            const loggerLayer = Logger.layer(
+              [
+                Logger.make(({ logLevel, message }) => {
+                  if (logLevel === "Warn") warnings.push(message);
+                }),
+              ],
+              { mergeWithExisting: false },
+            );
+
+            const eligibilityFixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnMerge: true,
+              worktreeUnchanged: true,
+              worktreeAfterDays: 7,
+              worktreeSettledAfterDays: null,
+            }).pipe(Effect.provide(loggerLayer));
+            const remote = yield* eligibilityFixture.fs.makeTempDirectoryScoped({
+              prefix: "cleanup-remote-",
+            });
+            yield* eligibilityFixture.command(remote, ["init", "--bare", "-b", "main"]);
+            yield* eligibilityFixture.command(eligibilityFixture.repo, [
+              "remote",
+              "add",
+              "origin",
+              remote,
+            ]);
+            yield* eligibilityFixture.command(eligibilityFixture.repo, ["push", "origin", "main"]);
+            const eligibilityWorktree = `${eligibilityFixture.config.worktreesDir}/aaa-eligibility`;
+            const pubWorktreeOne = `${eligibilityFixture.config.worktreesDir}/bbb-pub-1`;
+            const pubWorktreeTwo = `${eligibilityFixture.config.worktreesDir}/ccc-pub-2`;
+            yield* eligibilityFixture.command(eligibilityFixture.repo, [
+              "worktree",
+              "add",
+              "-b",
+              "aaa-eligibility",
+              eligibilityWorktree,
+            ]);
+            yield* eligibilityFixture.command(eligibilityFixture.repo, [
+              "worktree",
+              "add",
+              "-b",
+              "bbb-pub-1",
+              pubWorktreeOne,
+            ]);
+            yield* eligibilityFixture.fs.writeFileString(
+              `${pubWorktreeOne}/tracked.txt`,
+              "private 1\n",
+            );
+            yield* eligibilityFixture.command(pubWorktreeOne, ["commit", "-am", "private 1"]);
+            yield* eligibilityFixture.command(eligibilityFixture.repo, [
+              "worktree",
+              "add",
+              "-b",
+              "ccc-pub-2",
+              pubWorktreeTwo,
+            ]);
+            yield* eligibilityFixture.fs.writeFileString(
+              `${pubWorktreeTwo}/tracked.txt`,
+              "private 2\n",
+            );
+            yield* eligibilityFixture.command(pubWorktreeTwo, ["commit", "-am", "private 2"]);
+            eligibilityFixture.setThreads([
+              shell({
+                id: ThreadId.make("t-1"),
+                branch: "aaa-eligibility",
+                worktreePath: eligibilityWorktree,
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+              shell({
+                id: ThreadId.make("t-2"),
+                branch: "bbb-pub-1",
+                worktreePath: pubWorktreeOne,
+              }),
+              shell({
+                id: ThreadId.make("t-3"),
+                branch: "ccc-pub-2",
+                worktreePath: pubWorktreeTwo,
+              }),
+            ]);
+            eligibilityFixture.setStoredWorktreePaths([
+              eligibilityWorktree,
+              pubWorktreeOne,
+              pubWorktreeTwo,
+            ]);
+            yield* eligibilityFixture.command(eligibilityFixture.repo, [
+              "remote",
+              "set-url",
+              "origin",
+              `${remote}-missing`,
+            ]);
+            let resolveDefaultCalls = 0;
+            let sawPubCommitCheckBeforeResolve = false;
+            let sawPubCommitCheck = false;
+            eligibilityFixture.setOnGitExecute((input) =>
+              Effect.sync(() => {
+                if (input.cwd === pubWorktreeOne || input.cwd === pubWorktreeTwo) {
+                  sawPubCommitCheck = true;
+                }
+                if (input.operation === "StorageCleanup.resolveDefaultBranch") {
+                  resolveDefaultCalls++;
+                  if (sawPubCommitCheck) sawPubCommitCheckBeforeResolve = true;
+                }
+              }),
+            );
+
+            const eligibilityReport = yield* eligibilityFixture.service.runNow.pipe(
+              Effect.provide(loggerLayer),
+            );
+            expect(resolveDefaultCalls).toBe(1);
+            expect(sawPubCommitCheckBeforeResolve).toBe(false);
+            expect(
+              eligibilityReport.entries.find((entry) => entry.path === eligibilityWorktree),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Default branch is unavailable",
+            });
+            expect(
+              eligibilityReport.entries.find((entry) => entry.path === pubWorktreeOne),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Publication check could not be completed",
+            });
+            expect(
+              eligibilityReport.entries.find((entry) => entry.path === pubWorktreeTwo),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Publication check could not be completed",
+            });
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toEqual([
+              "storage cleanup publication check failed",
+              expect.objectContaining({ error: expect.anything() }),
+            ]);
+          }),
+        ),
+    );
+
+    it.effect(
+      "logs a cached failed remote default-branch lookup once when the tracked pull request check fails first",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const warnings: Array<unknown> = [];
+            const loggerLayer = Logger.layer(
+              [
+                Logger.make(({ logLevel, message }) => {
+                  if (logLevel === "Warn") warnings.push(message);
+                }),
+              ],
+              { mergeWithExisting: false },
+            );
+            const trackedFixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeUnchanged: false,
+              worktreeAfterDays: 7,
+              worktreeSettledAfterDays: null,
+            }).pipe(Effect.provide(loggerLayer));
+            const projectRemote = yield* trackedFixture.fs.makeTempDirectoryScoped({
+              prefix: "cleanup-remote-",
+            });
+            yield* trackedFixture.command(projectRemote, ["init", "--bare", "-b", "main"]);
+            yield* trackedFixture.command(trackedFixture.repo, [
+              "remote",
+              "add",
+              "origin",
+              projectRemote,
+            ]);
+            yield* trackedFixture.command(trackedFixture.repo, ["push", "origin", "main"]);
+            const trackedRemote = yield* trackedFixture.fs.makeTempDirectoryScoped({
+              prefix: "cleanup-tracked-remote-",
+            });
+            yield* trackedFixture.command(trackedRemote, ["init", "--bare", "-b", "main"]);
+            const folder = `${trackedFixture.repo}/dist/api`;
+            yield* trackedFixture.fs.makeDirectory(folder, { recursive: true });
+            yield* trackedFixture.command(folder, ["init", "-b", "main"]);
+            yield* trackedFixture.command(folder, ["config", "user.email", "cleanup@example.test"]);
+            yield* trackedFixture.command(folder, ["config", "user.name", "Cleanup test"]);
+            yield* trackedFixture.fs.writeFileString(`${folder}/tracked.txt`, "original\n");
+            yield* trackedFixture.command(folder, ["add", "."]);
+            yield* trackedFixture.command(folder, ["commit", "-m", "initial"]);
+            yield* trackedFixture.command(folder, ["remote", "add", "origin", trackedRemote]);
+            yield* trackedFixture.command(folder, ["push", "origin", "main"]);
+            const context = yield* Layer.build(
+              layerTaskFoldersWithGit({
+                refreshIndexBeforeReturning: true,
+                workspaceRoot: trackedFixture.repo,
+                trackedFolders: [{ name: "api", path: folder }],
+                thread: null,
+              }).pipe(Layer.provide(NodeCrypto.layer)),
+            );
+            const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+            const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+            const createdTasks = [
+              {
+                branch: "tracked-1",
+                taskFolder: (yield* taskFolders.create({
+                  plan: plan!,
+                  branch: "tracked-1",
+                  projectStart: { refName: "main", baseRefName: "main" },
+                  startFromOrigin: false,
+                  projectCommands: "permitted",
+                })).taskFolder,
+              },
+              {
+                branch: "tracked-2",
+                taskFolder: (yield* taskFolders.create({
+                  plan: plan!,
+                  branch: "tracked-2",
+                  projectStart: { refName: "main", baseRefName: "main" },
+                  startFromOrigin: false,
+                  projectCommands: "permitted",
+                })).taskFolder,
+              },
+              {
+                branch: "tracked-3",
+                taskFolder: (yield* taskFolders.create({
+                  plan: plan!,
+                  branch: "tracked-3",
+                  projectStart: { refName: "main", baseRefName: "main" },
+                  startFromOrigin: false,
+                  projectCommands: "permitted",
+                })).taskFolder,
+              },
+            ].toSorted((left, right) =>
+              left.taskFolder.projectPath < right.taskFolder.projectPath
+                ? -1
+                : left.taskFolder.projectPath > right.taskFolder.projectPath
+                  ? 1
+                  : 0,
+            );
+            const [prEntry, pubEntryOne, pubEntryTwo] = createdTasks as [
+              (typeof createdTasks)[number],
+              (typeof createdTasks)[number],
+              (typeof createdTasks)[number],
+            ];
+            const prTask = prEntry.taskFolder;
+            const pubTaskOne = pubEntryOne.taskFolder;
+            const pubTaskTwo = pubEntryTwo.taskFolder;
+            const prTrackedCheckout = prTask.repositories[0]!.worktreePath;
+            const pubTrackedOne = pubTaskOne.repositories[0]!.worktreePath;
+            const pubTrackedTwo = pubTaskTwo.repositories[0]!.worktreePath;
+            yield* trackedFixture.fs.writeFileString(`${prTrackedCheckout}/tracked.txt`, "ship\n");
+            yield* trackedFixture.command(prTrackedCheckout, ["commit", "-am", "ship"]);
+            yield* trackedFixture.command(prTrackedCheckout, ["push", "origin", prEntry.branch]);
+            const prHeadSha = (yield* trackedFixture.command(prTrackedCheckout, [
+              "rev-parse",
+              "HEAD",
+            ])).stdout.trim();
+            yield* trackedFixture.command(folder, ["fetch", "origin"]);
+            yield* trackedFixture.command(folder, [
+              "merge",
+              "--no-ff",
+              "-m",
+              "merge pull request",
+              `origin/${prEntry.branch}`,
+            ]);
+            yield* trackedFixture.command(folder, ["push", "origin", "main"]);
+            yield* trackedFixture.command(prTrackedCheckout, ["fetch", "origin"]);
+            yield* trackedFixture.fs.writeFileString(`${pubTrackedOne}/tracked.txt`, "private 1\n");
+            yield* trackedFixture.command(pubTrackedOne, ["commit", "-am", "private 1"]);
+            yield* trackedFixture.fs.writeFileString(`${pubTrackedTwo}/tracked.txt`, "private 2\n");
+            yield* trackedFixture.command(pubTrackedTwo, ["commit", "-am", "private 2"]);
+            yield* trackedFixture.command(folder, ["update-ref", "-d", "refs/remotes/origin/HEAD"]);
+            yield* trackedFixture.command(folder, [
+              "remote",
+              "set-url",
+              "origin",
+              `${trackedRemote}-missing`,
+            ]);
+            let trackedResolveDefaultCalls = 0;
+            let sawTrackedPubBeforeResolve = false;
+            let sawTrackedPub = false;
+            const resolvedFolder = yield* trackedFixture.fs.realPath(folder);
+            trackedFixture.setOnGitExecute((input) =>
+              Effect.sync(() => {
+                if (input.cwd === pubTrackedOne || input.cwd === pubTrackedTwo) {
+                  sawTrackedPub = true;
+                }
+                if (
+                  input.operation === "StorageCleanup.resolveDefaultBranch" &&
+                  input.cwd === resolvedFolder
+                ) {
+                  trackedResolveDefaultCalls++;
+                  if (sawTrackedPub) sawTrackedPubBeforeResolve = true;
+                }
+              }),
+            );
+            trackedFixture.setBranchPullRequests({
+              [`${prTrackedCheckout}#${prEntry.branch}`]: {
+                number: 8,
+                title: "Task",
+                url: "https://github.com/example/api/pull/8",
+                baseRef: "main",
+                headRef: prEntry.branch,
+                headSha: prHeadSha,
+                state: "merged",
+                repositoryKey: null,
+                updatedAt: "2026-06-08T12:00:00.000Z",
+              } as GitManager.GitBranchPullRequest,
+            });
+            trackedFixture.setTaskFolders(taskFolders);
+            trackedFixture.setThreads([
+              shell({
+                id: ThreadId.make("t-1"),
+                branch: prEntry.branch,
+                worktreePath: prTask.projectPath,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+              shell({
+                id: ThreadId.make("t-2"),
+                branch: pubEntryOne.branch,
+                worktreePath: pubTaskOne.projectPath,
+                status: "completed",
+              }),
+              shell({
+                id: ThreadId.make("t-3"),
+                branch: pubEntryTwo.branch,
+                worktreePath: pubTaskTwo.projectPath,
+                status: "completed",
+              }),
+            ]);
+
+            const trackedReport = yield* trackedFixture.service.runNow.pipe(
+              Effect.provide(loggerLayer),
+            );
+            expect(trackedResolveDefaultCalls).toBe(1);
+            expect(sawTrackedPubBeforeResolve).toBe(false);
+            expect(yield* trackedFixture.fs.exists(prTask.root)).toBe(true);
+            expect(yield* trackedFixture.fs.exists(pubTaskOne.root)).toBe(true);
+            expect(yield* trackedFixture.fs.exists(pubTaskTwo.root)).toBe(true);
+            expect(
+              trackedReport.entries.find((entry) => entry.path === prTask.projectPath),
+            ).toMatchObject({ outcome: "kept" });
+            expect(
+              trackedReport.entries.find((entry) => entry.path === pubTrackedOne),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Publication check could not be completed",
+            });
+            expect(
+              trackedReport.entries.find((entry) => entry.path === pubTrackedTwo),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Publication check could not be completed",
+            });
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toEqual([
+              "storage cleanup publication check failed",
+              expect.objectContaining({ error: expect.anything() }),
+            ]);
           }),
         ),
     );

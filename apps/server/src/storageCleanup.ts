@@ -2780,13 +2780,16 @@ const make = Effect.gen(function* () {
     // Failures are cached too, so one broken repository costs one fetch per sweep.
     const refreshedDefaultRefs = new Map<string, Map<string, Exit.Exit<void, GitCommandError>>>();
     const defaultBranches = new Map<string, Exit.Exit<string | null, GitCommandError>>();
+    const warnedDefaultBranchFailures = new Set<string>();
+    const defaultBranchCacheKey = (cwd: string, remote: string) =>
+      `${path.resolve(cwd)}\0${remote}`;
     // Pre-lease screening caches project realPaths per sweep; under-lease checks always resolve afresh.
     const projectRealPaths = new Map<string, string>();
     const resolveDefaultBranch = Effect.fnUntraced(function* (
       repositoryCwd: string,
       remote: string,
     ) {
-      const defaultBranchKey = `${repositoryCwd}\0${remote}`;
+      const defaultBranchKey = defaultBranchCacheKey(repositoryCwd, remote);
       let resolved = defaultBranches.get(defaultBranchKey);
       if (resolved !== undefined) return resolved;
       const localBranch = yield* git.resolveDefaultBranchName(repositoryCwd, remote);
@@ -2836,7 +2839,19 @@ const make = Effect.gen(function* () {
         if (remotes.stdout.trim() === "") return "unpublished commits";
         const remote = yield* git.resolvePrimaryRemoteName(repository);
         const branchExit = yield* resolveDefaultBranch(repository, remote);
-        const branch = yield* branchExit;
+        const branch = yield* branchExit.pipe(
+          Effect.catch((error) =>
+            Effect.gen(function* () {
+              const branchKey = defaultBranchCacheKey(repository, remote);
+              if (!warnedDefaultBranchFailures.has(branchKey)) {
+                yield* Effect.logWarning("storage cleanup publication check failed", { error });
+                warnedDefaultBranchFailures.add(branchKey);
+              }
+              return undefined;
+            }),
+          ),
+        );
+        if (branch === undefined) return "publication check could not be completed";
         if (branch === null) return "unpublished commits";
         const key = `${repository}\0${remote}\0${branch}`;
         const merged = mergedCommits.get(key) ?? new Set<string>();
