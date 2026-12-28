@@ -4,6 +4,7 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
+import { MessageId } from "@t3tools/contracts/baseSchemas";
 import type { Permission } from "@opencode/client/effect";
 import {
   OPENCODE_TRIAL_SANDBOX_OPTION,
@@ -38,7 +39,7 @@ const TEST_BIN = "/opt/trial-bin";
 const SANDBOX_BINARY = "/opt/opencode";
 const LAUNCH_FILE = `${SANDBOX_HOME}/.launch`;
 const PINNED_BINARY_COPY_CHUNK_BYTES = 1024 * 1024;
-const PINNED_BINARY_OPEN_FLAGS =
+const NOFOLLOW_READ_FLAGS =
   NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
 const isTrialMode = Schema.is(OpenCodeTrialSandboxMode);
 
@@ -129,25 +130,76 @@ export const trialTestInstructions =
 export const missingClaimOnResume =
   "OpenCode write trials cannot be resumed without the original claim. Start a new trial thread.";
 
+const claimRecord = Schema.fromJsonString(
+  Schema.Struct({
+    sessionId: Schema.String,
+    messageId: MessageId,
+    digest: Schema.String,
+    tested: Schema.optionalKey(Schema.Boolean),
+  }),
+);
+const encodeClaimRecord = Schema.encodeSync(claimRecord);
+const decodeClaimRecord = Schema.decodeUnknownSync(claimRecord);
+const claimDigest = (claim: string) => NodeCrypto.createHash("sha256").update(claim).digest("hex");
+const claimLines = (text: string) =>
+  Array.from(text.matchAll(/^Lead claim:\s*(\{[^\r\n]*\})\s*$/gm));
+
 export function writeClaimMarker(stateDir: string, threadId: string) {
   const hash = NodeCrypto.createHash("sha256").update(threadId).digest("hex");
   const marker = NodePath.join(stateDir, `opencode-write-claim-${hash}`);
   return {
     status: Effect.promise(() =>
       NodeFSP.lstat(marker).then(
-        (entry) =>
-          entry.isFile() && entry.size === 0 ? ("present" as const) : ("unreadable" as const),
+        (entry) => (entry.isFile() ? ("present" as const) : ("unreadable" as const)),
         (cause: NodeJS.ErrnoException) => (cause.code === "ENOENT" ? "absent" : "unreadable"),
       ),
     ),
-    record: Effect.tryPromise({
-      try: async () => {
-        await using directory = await NodeFSP.open(stateDir, NodeFS.constants.O_DIRECTORY);
-        await using file = await NodeFSP.open(marker, "wx", 0o600);
-        await file.sync();
-        await directory.sync();
-      },
-      catch: () => new TrialWorkspaceError({ detail: missingClaimOnResume }),
+    record: (admission?: {
+      sessionId: string;
+      messageId: MessageId;
+      claim: string;
+      tested?: true;
+    }) =>
+      Effect.tryPromise({
+        try: async () => {
+          await using directory = await NodeFSP.open(stateDir, NodeFS.constants.O_DIRECTORY);
+          await using file = await NodeFSP.open(marker, "wx", 0o600);
+          if (admission !== undefined) {
+            const { claim, ...identity } = admission;
+            await file.writeFile(encodeClaimRecord({ ...identity, digest: claimDigest(claim) }));
+          }
+          await file.sync();
+          await directory.sync();
+        },
+        catch: () => new TrialWorkspaceError({ detail: missingClaimOnResume }),
+      }),
+    recover: Effect.fn("OpenCodeTrialSandbox.recoverClaim")(function* (
+      sessionId: string,
+      cwd: string | null,
+      readMessage: (messageId: MessageId) => Effect.Effect<string | undefined>,
+    ) {
+      const saved = yield* Effect.promise(async () => {
+        try {
+          // A later worktree exchange must never publish into server state.
+          if (cwd === null || isAtOrInside(cwd, await NodeFSP.realpath(stateDir))) return undefined;
+          await using file = await NodeFSP.open(marker, NOFOLLOW_READ_FLAGS);
+          return (await file.stat()).isFile()
+            ? decodeClaimRecord(await file.readFile("utf8"))
+            : undefined;
+        } catch {
+          return undefined;
+        }
+      });
+      if (saved?.sessionId !== sessionId) return undefined;
+      const text = yield* readMessage(saved.messageId);
+      if (text === undefined) return undefined;
+      const raw = claimLines(text)[0]?.[1];
+      if (raw === undefined || claimDigest(raw) !== saved.digest) return undefined;
+      const inputs = taskInputs("/", () => false, true);
+      return yield* inputs.checkInputs(text, []).pipe(
+        Effect.map(() => ({ claim: inputs.claim(), tested: saved.tested === true })),
+        Effect.orElseSucceed(() => undefined),
+      );
     }),
   };
 }
@@ -273,7 +325,8 @@ function protectedPath(relative: string, extraGlobs: ReadonlyArray<string>): boo
 interface TrialInputContext {
   readonly inlineContextLength?: number;
   readonly continuing: boolean;
-  readonly recordClaim?: Effect.Effect<void, TrialWorkspaceError>;
+  readonly recordClaim?: (claim: string) => Effect.Effect<void, TrialWorkspaceError>;
+  readonly requireClaim?: boolean;
 }
 
 export interface TrialSandbox {
@@ -485,7 +538,7 @@ async function stagePinnedBinary(
       "The pinned OpenCode binary must not reside inside the managed worktrees directory.",
     );
   }
-  await using source = await NodeFSP.open(resolved, PINNED_BINARY_OPEN_FLAGS);
+  await using source = await NodeFSP.open(resolved, NOFOLLOW_READ_FLAGS);
   const openedPath = await NodeFSP.realpath(`/proc/self/fd/${source.fd}`);
   if (isInsideNodeModules(openedPath)) {
     throw new Error("The pinned OpenCode binary must not resolve inside node_modules.");
@@ -499,7 +552,7 @@ async function stagePinnedBinary(
   if (!info.isFile()) {
     throw new Error("The pinned OpenCode binary must be a regular file.");
   }
-  const directoryOpenFlags = PINNED_BINARY_OPEN_FLAGS | NodeFS.constants.O_DIRECTORY;
+  const directoryOpenFlags = NOFOLLOW_READ_FLAGS | NodeFS.constants.O_DIRECTORY;
   await using sourceParent = await NodeFSP.open(resolvedParent, directoryOpenFlags);
   await using rootHandle = await NodeFSP.open(worktreesRoot, directoryOpenFlags);
   await using projectHandle = await NodeFSP.open(stagingParent, directoryOpenFlags);
@@ -626,10 +679,10 @@ function taskInputs(
         if (writable && context?.continuing && admitted === undefined)
           throw new Error(missingClaimOnResume);
         const message = writable ? text.slice(context?.inlineContextLength) : text;
-        const claims = Array.from(message.matchAll(/^Lead claim:\s*(\{[^\r\n]*\})\s*$/gm));
+        const claims = claimLines(message);
         if (
           claims.length > 1 ||
-          (claims.length === 0 && admitted === undefined) ||
+          (claims.length === 0 && (admitted === undefined || context?.requireClaim)) ||
           (writable && Array.from(message.matchAll(/^Lead claim:/gm)).length !== claims.length)
         )
           throw new Error("OpenCode trials require a single protected-work claim.");
@@ -678,7 +731,9 @@ function taskInputs(
             throw new Error("OpenCode trial inputs touch a protected or omitted path.");
           }
         }
-        return claim && admitted === undefined ? { repo: claim.repo, paths } : undefined;
+        return claim && rawClaim !== undefined && admitted === undefined
+          ? { claim: { repo: claim.repo, paths }, rawClaim }
+          : undefined;
       },
       catch: (cause) =>
         new TrialWorkspaceError({
@@ -687,8 +742,9 @@ function taskInputs(
         }),
     });
     if (screenedClaim !== undefined) {
-      if (writable && context?.recordClaim !== undefined) yield* context.recordClaim;
-      admitted = screenedClaim;
+      if (writable && context?.recordClaim !== undefined)
+        yield* context.recordClaim(screenedClaim.rawClaim);
+      admitted = screenedClaim.claim;
     }
   });
   return { checkInputs, claim: () => admitted };
@@ -906,6 +962,9 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
             Effect.logWarning("OpenCode test support is off.", failure).pipe(Effect.as(undefined)),
           ),
         );
+  if (input.priorClaim && [...input.priorClaim.paths].some(workspace.isOmitted)) {
+    return yield* new TrialSandboxError({ detail: missingClaimOnResume });
+  }
   const { checkInputs, claim } = taskInputs(cwd, workspace.isOmitted, writable, input.priorClaim);
   return {
     mode: input.mode,

@@ -1941,6 +1941,28 @@ export const layer: Layer.Layer<
             ? {}
             : { resumeFromSession: existingSessionProjection }),
           ...(initialNativeThreadId == null ? {} : { initialNativeThreadId }),
+          ...(openCodeTrialPriorStop !== undefined &&
+          !manualResume &&
+          !run.freshContext &&
+          run.restartContinuationOfRunId === undefined
+            ? {
+                readOpenCodeTrialMessage: (messageId: MessageId) =>
+                  projectionStore
+                    .getThreadRecords(threadId, ["messages"], { messageIds: [messageId] })
+                    .pipe(
+                      Effect.map(({ messages: [saved, ...others] }) =>
+                        saved?.threadId === threadId &&
+                        saved.role === "user" &&
+                        saved.id === messageId &&
+                        saved.runId !== null &&
+                        others.length === 0
+                          ? saved.text
+                          : undefined,
+                      ),
+                      Effect.orElseSucceed(() => undefined),
+                    ),
+              }
+            : {}),
           ...(requireExistingSession ? { requireExistingSession } : {}),
           ...(providerThread.nativeMetadata?.itemIdentityVersion === undefined
             ? {}

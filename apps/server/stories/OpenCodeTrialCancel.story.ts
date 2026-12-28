@@ -9,6 +9,7 @@ import { assert, it } from "@effect/vitest";
 import {
   CommandId,
   EnvironmentId,
+  EventId,
   MessageId,
   ProjectId,
   ThreadId,
@@ -251,7 +252,19 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
       | "partial-proof"
       | "unreadable-proof"
       | "restart"
+      | "lost-results-after-restart"
       | "unknown-result",
+    recovery?: {
+      readonly boundary: "idle release" | "restart";
+      readonly claim:
+        | "same"
+        | "different"
+        | "omitted"
+        | "missing record"
+        | "copied record"
+        | "unreadable record"
+        | "ambiguous record";
+    },
   ) {
     const limited = testSupport === "enabled";
     const background =
@@ -261,6 +274,7 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
     const completed = scenario === "completed" || scenario === "background-stop" || freshFollowUp;
     const claim = (paths: ReadonlyArray<string>) =>
       `Lead claim: ${JSON.stringify({ repo: "owner/project", paths })}`;
+    const bothPaths = ["owner/project:source.txt", "owner/project:other.txt"];
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const parentCwd = yield* checkpointWorkspace("trial-cancel-parent");
@@ -786,7 +800,10 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         commandId: CommandId.make("start-parent"),
         threadId: parent,
         messageId: MessageId.make("message:trial-cancel-parent"),
-        text: "Delegate an edit",
+        text:
+          recovery?.claim === "copied record"
+            ? `${claim(bothPaths)}\nDelegate an edit`
+            : "Delegate an edit",
         attachments: [],
         dispatchMode: { type: "start_immediately" },
         createdBy: "user",
@@ -802,7 +819,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         parentNodeId: parentRun.rootNodeId!,
         task: freshFollowUp
           ? `${claim(["owner/project:source.txt"])}\nEdit source.txt.`
-          : 'Lead claim: {"repo":"owner/project","paths":["owner/project:source.txt","owner/project:other.txt"]}\nEdit source.txt and other.txt.',
+          : `${claim(bothPaths)}\nEdit source.txt and other.txt.`,
         modelSelection: trial,
         runtimeMode: "full-access",
         interactionMode: "default",
@@ -814,6 +831,27 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
       const task = (yield* orchestrator.getThreadProjection(parent)).subagents[0]!;
       const child = task.childThreadId!;
       const run = (yield* orchestrator.getThreadProjection(child)).runs[0]!;
+      const send = (n: number, text = `${claim(bothPaths)}\nEdit source.txt again.`) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`fix-round-${n}`),
+          threadId: child,
+          messageId: MessageId.make(`message:fix-round-${n}`),
+          text,
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          modelSelection: trial,
+          createdBy: "user",
+          creationSource: "web",
+        });
+      const claimMarkers = () =>
+        fs
+          .readDirectory(base)
+          .pipe(
+            Effect.map((entries) =>
+              entries.filter((name) => name.startsWith("opencode-write-claim-")),
+            ),
+          );
       yield* orchestrator.dispatch({
         type: "thread.metadata.update",
         commandId: CommandId.make("trial-worktree"),
@@ -1148,19 +1186,91 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         assert.strictEqual(yield* fs.readFileString(path.join(cwd, "other.txt")), "also original");
       }
       if (scenario === "background-stream-loss") assert.strictEqual(eventSubscriptions, 1);
-      const send = (n: number) =>
-        orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(`fix-round-${n}`),
-          threadId: child,
-          messageId: MessageId.make(`message:fix-round-${n}`),
-          text: "Edit source.txt again.",
-          attachments: [],
-          dispatchMode: { type: "queue_after_active" },
-          modelSelection: trial,
-          createdBy: "user",
-          creationSource: "web",
-        });
+      if (recovery !== undefined) {
+        yield* Deferred.await(sessionReleased);
+        assert.isTrue(Option.isNone(yield* providerSessions.get(before.providerSessions[0]!.id)));
+        if (recovery.boundary === "restart") replayAdapter = yield* makeAdapter();
+        const [name] = yield* claimMarkers();
+        assert(name !== undefined);
+        const marker = path.join(base, name);
+        if (recovery.claim === "missing record" || recovery.claim === "copied record") {
+          const codec = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
+          const record = yield* Schema.decodeEffect(codec)(yield* fs.readFileString(marker));
+          const messageId =
+            recovery.claim === "missing record" ? "missing" : "message:trial-cancel-parent";
+          yield* fs.writeFileString(
+            marker,
+            yield* Schema.encodeEffect(codec)({ ...record, messageId }),
+          );
+        } else if (recovery.claim === "unreadable record") {
+          yield* fs.remove(marker);
+          yield* fs.makeDirectory(marker);
+        } else if (recovery.claim === "ambiguous record") {
+          const saved = before.messages.find(({ id }) => id === run.userMessageId)!;
+          yield* eventSink.write({
+            events: [
+              {
+                id: EventId.make("ambiguous-trial-claim"),
+                threadId: child,
+                runId: run.id,
+                nodeId: run.rootNodeId!,
+                providerInstanceId: trial.instanceId,
+                occurredAt: yield* DateTime.now,
+                type: "message.updated",
+                payload: { ...saved, text: `${saved.text}\n${claim(bothPaths)}` },
+              },
+            ],
+          });
+        }
+        const paths =
+          recovery.claim === "different" ? bothPaths.slice(0, 1) : bothPaths.toReversed();
+        yield* send(
+          1,
+          recovery.claim === "omitted"
+            ? "Edit both files again."
+            : `${claim(paths)}\nEdit both files again.`,
+        );
+        yield* worker.drain();
+        const opens = recovery.claim === "same";
+        // Open refusals can use the normal retry budget.
+        if (!opens) {
+          for (let attempt = 0; attempt < 5; attempt++) {
+            const next = yield* worker.nextClaimableAt();
+            if (Option.isNone(next)) break;
+            yield* clock.setTime(DateTime.toEpochMillis(next.value));
+            yield* worker.drain().pipe(Effect.provideService(Clock.Clock, clock));
+          }
+        }
+        const settled = yield* orchestrator.getThreadProjection(child);
+        const errors = settled.turnItems.flatMap((item) =>
+          item.type === "error" ? [item.failure.message] : [],
+        );
+        assert.strictEqual(
+          settled.runs.at(-1)?.status,
+          opens ? "running" : "failed",
+          errors.join("\n"),
+        );
+        assert.strictEqual(promptCount, opens ? 2 : 1);
+        if (!opens) {
+          assert.isNotEmpty(errors);
+          assert.strictEqual(yield* fs.readFileString(path.join(cwd, "source.txt")), "trial");
+          return;
+        }
+        const prior = yield* eventSink.latestSequence({ threadId: child });
+        emit("session.execution.succeeded", 2);
+        yield* eventSink.stream({ threadId: child, afterSequence: prior }).pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "run.updated" &&
+              event.payload.id === settled.runs.at(-1)?.id &&
+              event.payload.status === "completed",
+          ),
+          Stream.runHead,
+        );
+        yield* worker.drain();
+        assert.strictEqual(yield* fs.readFileString(path.join(cwd, "source.txt")), "trial again");
+        return;
+      }
       const assertClosed = Effect.gen(function* () {
         for (const n of [1, 2]) {
           yield* send(n);
@@ -1192,6 +1302,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         followUp === "partial-proof" ||
         followUp === "unreadable-proof" ||
         followUp === "restart" ||
+        followUp === "lost-results-after-restart" ||
         followUp === "unknown-result"
       ) {
         const proof = path.join(first, "copy-back-completed");
@@ -1206,7 +1317,9 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         } else if (followUp === "unreadable-proof") {
           yield* fs.remove(proof);
           yield* fs.makeDirectory(proof);
-        } else if (followUp === "restart") {
+        } else if (followUp === "restart" || followUp === "lost-results-after-restart") {
+          if (followUp === "lost-results-after-restart")
+            yield* fs.remove(first, { recursive: true });
           replayAdapter = yield* makeAdapter();
         } else {
           yield* fs.writeFileString(path.join(first, "result"), "partial");
@@ -1370,6 +1483,7 @@ for (const followUp of [
   "partial-proof",
   "unreadable-proof",
   "restart",
+  "lost-results-after-restart",
   "unknown-result",
 ] as const) {
   it.live.skipIf(!supportsTrial || !userManager)(
@@ -1377,3 +1491,22 @@ for (const followUp of [
     () => cancelTrial("completed", "enabled", followUp),
   );
 }
+
+for (const boundary of ["idle release", "restart"] as const) {
+  for (const claim of [
+    "same",
+    "different",
+    "omitted",
+    "missing record",
+    "unreadable record",
+    "ambiguous record",
+  ] as const) {
+    it.live.skipIf(!supportsTrial)(
+      `recovers the first write claim after ${boundary}: ${claim}`,
+      () => cancelTrial("completed", undefined, undefined, { boundary, claim }),
+    );
+  }
+}
+it.live.skipIf(!supportsTrial)("refuses to recover a matching claim from another thread", () =>
+  cancelTrial("completed", undefined, undefined, { boundary: "restart", claim: "copied record" }),
+);

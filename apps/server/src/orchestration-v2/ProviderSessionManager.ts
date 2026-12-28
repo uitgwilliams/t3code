@@ -299,6 +299,7 @@ export interface ProviderSessionManagerV2Shape {
     readonly initialTurnAllowsPromptSuggestions?: boolean;
     readonly resumeFromSession?: OrchestrationV2ProviderSession;
     readonly initialNativeThreadId?: string;
+    readonly readOpenCodeTrialMessage?: ProviderAdapter.ProviderAdapterOpenSessionInput["readOpenCodeTrialMessage"];
     readonly requireExistingSession?: boolean;
     readonly initialProviderItemIdentityVersion?: 2;
   }) => Effect.Effect<
@@ -4204,6 +4205,9 @@ export const layerWithOptions = (
                     ...(input.initialNativeThreadId === undefined
                       ? {}
                       : { initialNativeThreadId: input.initialNativeThreadId }),
+                    ...(input.readOpenCodeTrialMessage === undefined
+                      ? {}
+                      : { readOpenCodeTrialMessage: input.readOpenCodeTrialMessage }),
                     ...(input.requireExistingSession === true
                       ? { requireExistingSession: true }
                       : {}),
