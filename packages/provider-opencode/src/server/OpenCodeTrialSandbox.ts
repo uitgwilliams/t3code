@@ -245,10 +245,16 @@ const packageManagerDenyResources = [
 export function permissionRules(
   mode: OpenCodeTrialSandboxMode,
   policy: Pick<ProviderAdapterRuntimePolicy, "runtimeMode" | "interactionMode">,
+  readableSource: ReadonlyArray<string> = [],
+  cwd?: string,
 ): ReadonlyArray<Permission.Rule> {
   const writable = mode === "opencode-trial-rw-sandbox" && policy.interactionMode !== "plan";
   const shell = writable && policy.runtimeMode === "full-access";
   const edit = shell || (writable && policy.runtimeMode === "auto-accept-edits");
+  const paths =
+    cwd !== undefined && /^\/[\w./+-]+(?![\s\S])/.test(cwd)
+      ? readableSource.flatMap((path) => [path, NodePath.join(cwd, path)])
+      : readableSource;
   const rule = (action: string, effect: Permission.Rule["effect"]): Permission.Rule => ({
     action,
     resource: "*",
@@ -277,6 +283,12 @@ export function permissionRules(
       { action: "read", resource, effect: "deny" },
       { action: "edit", resource, effect: "deny" },
     ]),
+    ...(mode === "opencode-trial-rw-sandbox"
+      ? paths.flatMap((resource): Permission.Rule[] => [
+          { action: "read", resource, effect: "allow" },
+          { action: "edit", resource, effect: "deny" },
+        ])
+      : []),
   ];
 }
 
@@ -336,6 +348,7 @@ export interface TrialSandbox {
   readonly command: string;
   readonly model: string;
   readonly argv: ReadonlyArray<string>;
+  readonly readableSource?: ReadonlyArray<string>;
   readonly tests?: {
     readonly args: (base: ReadonlyArray<string>) => ReadonlyArray<string>;
     readonly limits: ReturnType<typeof makeTestLimits>;
@@ -831,8 +844,13 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
   const suppliedWorktreesRoot = NodePath.resolve(input.worktreesRoot);
   const writable = input.mode === "opencode-trial-rw-sandbox";
   const readTests = writable ? input.readTestSupport : undefined;
+  const sourceCandidate = (path: string) =>
+    protectedPath(path, []) &&
+    !input.extraProtectedPathGlobs.some((glob) =>
+      matchesPathGlob(path.toLowerCase().split("/"), glob.toLowerCase()),
+    );
   const image =
-    readTests === undefined || input.resultsDirectory === undefined
+    readTests === undefined
       ? undefined
       : yield* Effect.gen(function* () {
           const commit = yield* Effect.tryPromise({
@@ -843,6 +861,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
             cwd,
             startCommit: commit.stdout.trim(),
             worktreesRoot: suppliedWorktreesRoot,
+            sourceCandidate,
           });
         }).pipe(
           Effect.catch((reason) =>
@@ -881,6 +900,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
     cwd,
     protectedPath: (path) => protectedPath(path, input.extraProtectedPathGlobs),
     writable,
+    sources: image?.sources,
   }).pipe(
     Effect.onError(() =>
       stagedBinary === undefined
@@ -893,9 +913,11 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
     ),
   );
   const results = input.resultsDirectory;
+  if (workspace.sourceMountsFailed)
+    yield* Effect.logWarning("OpenCode source reads are off.", { reason: "mount-preparation" });
   let missingCache: string | undefined;
   const tests: TrialSandbox["tests"] =
-    image === undefined || results === undefined
+    image?.node === undefined || results === undefined
       ? undefined
       : yield* Effect.tryPromise({
           try: async () => {
@@ -974,6 +996,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
     model: input.model,
     checkInputs,
     claim,
+    readableSource: workspace.readableSource,
     ...(tests === undefined ? {} : { tests }),
     writeBack: writable
       ? (check) =>
@@ -1026,6 +1049,11 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
       input.mode === "opencode-trial-ro" ? "--ro-bind" : "--bind",
       workspace.directory,
       cwd,
+      ...workspace.sourceMounts.flatMap((path) => [
+        "--ro-bind",
+        NodePath.join(workspace.directory, path),
+        NodePath.join(cwd, path),
+      ]),
       "--perms",
       "0600",
       "--file",

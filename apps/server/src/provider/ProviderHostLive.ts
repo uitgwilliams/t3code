@@ -62,7 +62,11 @@ export const layer = Layer.effect(
       readOpenCodeTrialConfig: readOpenCodeTrialConfig(),
       readOpenCodeTestSupport: Effect.fn("ProviderHost.readOpenCodeTestSupport")((input) =>
         readOpenCodeTestSupport({ ...input, dataRoot: config.baseDir }).pipe(
-          Effect.map((result) => (result.status === "verified" ? result : undefined)),
+          Effect.map((result) =>
+            result.status === "verified" || ("sources" in result && result.sources?.size)
+              ? result
+              : undefined,
+          ),
         ),
       ),
       isBaseDirShared: Effect.sync(() => isOtherServerOnBaseDir(config.baseDir, config.stateDir)),

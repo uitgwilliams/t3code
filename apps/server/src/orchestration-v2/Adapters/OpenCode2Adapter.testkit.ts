@@ -167,6 +167,7 @@ const replayHttpClient = (
   replayGate: ProviderReplayGate | undefined,
   onPrompt: ((input: unknown) => void) | undefined,
   beforeResponse: ((path: string) => Effect.Effect<void>) | undefined,
+  onSessionPermissions: ((operation: string, input: unknown) => void) | undefined,
 ) =>
   HttpClient.make((request, url) =>
     Effect.tryPromise({
@@ -190,6 +191,8 @@ const replayHttpClient = (
           await controller.untilInboundDelivered();
           onPrompt?.(operation.input);
         }
+        if (operation.type === "session.create" || operation.type === "session.update")
+          onSessionPermissions?.(operation.type, operation.input);
         await controller.expectOutbound(operation, {
           waitForInbound: operation.type !== "event.subscribe",
         });
@@ -242,6 +245,7 @@ export const replayServer = (
     readonly processExit?: Effect.Effect<void>;
     readonly beforeResponse?: (path: string) => Effect.Effect<void>;
     readonly onPrompt?: (input: unknown) => void;
+    readonly onSessionPermissions?: (operation: string, input: unknown) => void;
     readonly replayGate?: ProviderReplayGate;
     readonly borrowers?: { current: number };
   },
@@ -262,6 +266,7 @@ export const replayServer = (
           options?.replayGate,
           options?.onPrompt,
           options?.beforeResponse,
+          options?.onSessionPermissions,
         ),
       ),
     );
@@ -309,6 +314,7 @@ const makeReplayAdapter = (
     readonly processExit?: Effect.Effect<void>;
     readonly beforeResponse?: (path: string) => Effect.Effect<void>;
     readonly onPrompt?: (input: unknown) => void;
+    readonly onSessionPermissions?: (operation: string, input: unknown) => void;
     readonly replayGate?: ProviderReplayGate;
     readonly borrowers?: { current: number };
     readonly makeTrialServer?: (
@@ -371,6 +377,7 @@ export const openCode2ReplayAdapter = (
     readonly beforeResponse?: (path: string) => Effect.Effect<void>;
     readonly version?: string;
     readonly onPrompt?: (input: unknown) => void;
+    readonly onSessionPermissions?: (operation: string, input: unknown) => void;
     readonly borrowers?: { current: number };
     readonly replayGate?: ProviderReplayGate;
     readonly attachmentsDir?: string;
