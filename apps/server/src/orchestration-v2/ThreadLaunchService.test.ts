@@ -2,6 +2,7 @@ import { assert, it } from "@effect/vitest";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { CommandId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -51,6 +52,11 @@ const codexAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
   planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" }),
   openSession: () => Effect.die("provider execution is disabled in launch tests"),
 };
+const openCodeAdapter = {
+  ...codexAdapter,
+  instanceId: ProviderInstanceId.make("opencode-alt"),
+  driver: ProviderDriverKind.make("opencode"),
+};
 
 interface LaunchFixtureOptions {
   readonly workspaceRoot: string;
@@ -83,7 +89,7 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     prefix: "t3-launch-test-",
     name: "thread-launch",
     baseDir: options.workspaceRoot,
-    adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([codexAdapter]),
+    adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([codexAdapter, openCodeAdapter]),
     ...(options.serverSettings === undefined ? {} : { settings: options.serverSettings }),
   });
   const overrides = Layer.mergeAll(
@@ -625,6 +631,86 @@ it.live("a plain worktree checkout skips project setup scripts for links below f
       assert.equal(fixture.setupCalls.length, 1);
     }).pipe(Effect.provide(fixture.layer));
   }),
+);
+
+it.effect.each([
+  {
+    label: "OpenCode write trial",
+    adapter: openCodeAdapter,
+    mode: "opencode-trial-rw-sandbox",
+    skipped: true,
+  },
+  {
+    label: "OpenCode read-only trial",
+    adapter: openCodeAdapter,
+    mode: "opencode-trial-ro",
+    skipped: false,
+  },
+  { label: "ordinary worktree", adapter: codexAdapter, mode: undefined, skipped: false },
+  {
+    label: "another driver with the write option",
+    adapter: codexAdapter,
+    mode: "opencode-trial-rw-sandbox",
+    skipped: false,
+  },
+])("prepares a worktree for $label", ({ adapter, mode, skipped }) =>
+  withGitRepo("launch-trial-setup-", ({ repo }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const fixture = makeLaunchFixture({
+        workspaceRoot: repo,
+        serverSettings: {
+          providerInstances: {
+            [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
+          },
+        },
+        runSetup: ({ worktreePath }) =>
+          fs.makeDirectory(path.join(worktreePath, "node_modules")).pipe(
+            Effect.orDie,
+            Effect.as({
+              status: "started",
+              scriptId: "install",
+              terminalId: "setup",
+              scriptName: "Install",
+              scriptCommand: "install",
+              cwd: worktreePath,
+              async: false,
+            }),
+          ),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+        const input = launchInput({
+          command: "launch:trial-setup",
+          message: "Start",
+          workspace: { type: "worktree", baseRef: "main", branch: "feature/trial-setup" },
+        });
+        const { threadId } = yield* launches.launch({
+          ...input,
+          initialMessage: {
+            ...input.initialMessage!,
+            modelSelection: {
+              instanceId: adapter.instanceId,
+              model: "test-model",
+              ...(mode === undefined
+                ? {}
+                : { options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: mode }] }),
+            },
+          },
+        });
+        const { thread, runs } = yield* preparationSettled(threadId);
+        assert.equal(runs[0]?.status, "starting");
+        assert.isNotNull(thread.worktreePath);
+        assert.equal(yield* fs.exists(path.join(thread.worktreePath!, "node_modules")), !skipped);
+        const stage = (yield* tracker.get(threadId))?.stages.find(
+          ({ id }) => id === "setup-script",
+        );
+        assert.equal(stage?.status, skipped ? "skipped" : "done");
+      }).pipe(Effect.provide(fixture.layer));
+    }),
+  ),
 );
 
 it.live(

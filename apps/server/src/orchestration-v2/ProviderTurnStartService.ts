@@ -9,6 +9,7 @@ import {
   type ProviderTurnId,
 } from "@t3tools/contracts/baseSchemas";
 import { PROVIDER_SEND_TURN_MAX_INPUT_CHARS } from "@t3tools/contracts/chatAttachment";
+import { hasOpenCodeWriteTrialOption } from "@t3tools/contracts/providerPolicy";
 import {
   WORKSPACE_MISSING_ERROR_CODE,
   missingWorkspaceMessage,
@@ -1592,7 +1593,9 @@ export const layer: Layer.Layer<
         yield* worktreeRestore.markSetupPending(recreateResult.success.worktreePath);
       const recreated =
         recreateResult.success ?? (yield* worktreeRestore.pendingSetup(projection.thread));
-      if (recreated !== undefined) {
+      const skipTrialSetup =
+        providerThread.driver === "opencode" && hasOpenCodeWriteTrialOption(run.modelSelection);
+      if (recreated !== undefined && !skipTrialSetup) {
         const { project, worktreePath } = recreated;
         // Opening the setup terminal takes its own workspace lease.
         return {

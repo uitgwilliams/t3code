@@ -29,7 +29,11 @@ import type {
   ThreadGroup,
 } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
-import type { ProviderInteractionMode, RuntimeMode } from "@t3tools/contracts/providerPolicy";
+import {
+  hasOpenCodeWriteTrialOption,
+  type ProviderInteractionMode,
+  type RuntimeMode,
+} from "@t3tools/contracts/providerPolicy";
 import {
   TASK_FOLDER_DEFAULT_REPOSITORIES_MAX,
   TaskFolderError,
@@ -73,6 +77,7 @@ import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Orchestrator from "./Orchestrator.ts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -161,6 +166,7 @@ type PreparationInput = Pick<
   ThreadLaunchInput,
   | "commandId"
   | "projectId"
+  | "modelSelection"
   | "workspaceStrategy"
   | "initialMessage"
   | "linkOrigin"
@@ -365,6 +371,7 @@ const make = Effect.gen(function* () {
   const git = yield* GitWorkflow.GitWorkflowService;
   const checkpointStore = yield* CheckpointStore.CheckpointStore;
   const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
+  const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const textGeneration = yield* TextGeneration.TextGeneration;
@@ -1230,7 +1237,14 @@ const make = Effect.gen(function* () {
         yield* stopBranchName;
       }
 
-      if (runId !== null && worktreePath !== null) {
+      const skipTrialSetup =
+        worktreePath !== null &&
+        hasOpenCodeWriteTrialOption(input.modelSelection) &&
+        (yield* providerAdapters.get(input.modelSelection.instanceId).pipe(
+          Effect.map((adapter) => adapter.driver === "opencode"),
+          Effect.orElseSucceed(() => false),
+        ));
+      if (!skipTrialSetup && runId !== null && worktreePath !== null) {
         yield* threads
           .dispatch({
             type: "prepared-run.progress",
@@ -1241,9 +1255,9 @@ const make = Effect.gen(function* () {
           })
           .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
       }
-      yield* setupTracker.stageStatus(threadId, "setup-script", "running");
+      if (!skipTrialSetup) yield* setupTracker.stageStatus(threadId, "setup-script", "running");
       const setup =
-        worktreePath === null || (yield* projectCommandsNow) !== "permitted"
+        skipTrialSetup || worktreePath === null || (yield* projectCommandsNow) !== "permitted"
           ? ({ status: "no-script" } as const)
           : yield* setupScripts
               .runForThread({
@@ -1947,6 +1961,7 @@ const make = Effect.gen(function* () {
             {
               ...preparation,
               commandId,
+              modelSelection: acceptedRun?.modelSelection ?? committedThread.modelSelection,
               ...askedBy,
               workspaceStrategy: preparationStrategy,
               ...(committedThread.linkOrigin === undefined
@@ -2062,6 +2077,7 @@ const make = Effect.gen(function* () {
       {
         commandId: input.commandId,
         projectId: thread.projectId,
+        modelSelection: run.modelSelection,
         workspaceStrategy: reuse?.strategy ?? workspacePreparation,
         ...(thread.linkOrigin === undefined ? {} : { linkOrigin: thread.linkOrigin }),
         ...askedByAgent(thread, message),
