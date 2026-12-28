@@ -16,6 +16,7 @@ import { isOtherServerOnBaseDir } from "../serverOwnership.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DocumentText from "./DocumentText.ts";
 import * as ModelManifest from "./ModelManifest.ts";
+import { readOpenCodeTestSupport } from "./OpenCodeTestSupport.ts";
 import { readOpenCodeTrialConfig } from "./OpenCodeTrialConfig.ts";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
 
@@ -59,6 +60,11 @@ export const layer = Layer.effect(
       },
       shouldRunBackgroundWork: backgroundPolicy.shouldRunScopeWork,
       readOpenCodeTrialConfig: readOpenCodeTrialConfig(),
+      readOpenCodeTestSupport: Effect.fn("ProviderHost.readOpenCodeTestSupport")((input) =>
+        readOpenCodeTestSupport({ ...input, dataRoot: config.baseDir }).pipe(
+          Effect.map((result) => (result.status === "verified" ? result : undefined)),
+        ),
+      ),
       isBaseDirShared: Effect.sync(() => isOtherServerOnBaseDir(config.baseDir, config.stateDir)),
       ...Option.match(lifecycleEvents, {
         onNone: () => ({}),

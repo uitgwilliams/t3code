@@ -254,7 +254,12 @@ export const readOpenCodeTestSupport = Effect.fn("OpenCodeTestSupport.read")(fun
     try: () => verify(input, home, BigInt(uid), arch),
     catch: () => off("dependency-unavailable"),
   }).pipe(Effect.catch(Effect.succeed));
-  if (result.status === "off")
-    yield* Effect.logWarning("OpenCode test support is off.", { reason: result.reason });
+  if (result.status === "off") {
+    const log =
+      result.reason === "disabled" || result.reason === "settings-missing"
+        ? Effect.logDebug
+        : Effect.logWarning;
+    yield* log("OpenCode test support is off.", { reason: result.reason });
+  }
   return result;
 });

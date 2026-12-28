@@ -151,11 +151,18 @@ async function snapshot(
     readonly rejectInvalidEntry?: (relative: string, directory: boolean) => void;
     readonly omitLinks?: boolean;
     readonly omitGitPointers?: boolean;
+    readonly emptyMounts?: ReadonlySet<string>;
   } = {},
 ): Promise<Tree> {
   const entries = new Map<string, Entry>();
 
   async function visit(source: string, relative: string, copy: boolean): Promise<void> {
+    if (
+      options.emptyMounts?.has(relative) &&
+      (await NodeFSP.lstat(source)).isDirectory() &&
+      (await NodeFSP.readdir(source)).length === 0
+    )
+      return;
     if (relative && options.reject?.(relative)) {
       if (relative.split("/").some((part) => part.toLowerCase() === ".git")) {
         throw new TrialWorkspaceError({
@@ -658,6 +665,7 @@ interface DetachedWorktree {
   readonly isOmitted: (relative: string) => boolean;
   readonly writeBack: <E>(
     checkAdmission: Effect.Effect<void, E>,
+    emptyMounts?: ReadonlyArray<string>,
   ) => Effect.Effect<void, TrialWorkspaceError | E>;
 }
 
@@ -791,6 +799,7 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
 
       const writeBack = Effect.fn("OpenCodeTrialWorktree.writeBack")(function* <E>(
         checkAdmission: Effect.Effect<void, E>,
+        emptyMounts?: ReadonlyArray<string>,
       ) {
         if (hasOmittedDirectory) {
           return yield* new TrialWorkspaceError({ detail: NODE_MODULES_RW_ERROR });
@@ -814,6 +823,7 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
                         ),
                     }
                   : {}),
+                ...(emptyMounts === undefined ? {} : { emptyMounts: new Set(emptyMounts) }),
               });
               for (const masked of omitted) {
                 for (
@@ -930,7 +940,7 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
       return {
         directory,
         isOmitted,
-        writeBack: (checkAdmission) => writeBackLock.withPermit(writeBack(checkAdmission)),
+        writeBack: (...args) => writeBackLock.withPermit(writeBack(...args)),
       };
     },
     catch: workspaceError,

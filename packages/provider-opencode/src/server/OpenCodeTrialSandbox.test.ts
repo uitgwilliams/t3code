@@ -16,8 +16,12 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
+import * as Scope from "effect/Scope";
+import * as Exit from "effect/Exit";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
+import { makeTestLimits } from "./OpenCodeTestLimits.ts";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
 import * as Sandbox from "./OpenCodeTrialSandbox.ts";
 import { openTrialNetwork, trialGoBaseUrl } from "./OpenCodeTrialNetwork.ts";
@@ -78,6 +82,11 @@ with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stub:
   serve)
     test -n "$OPENCODE_PASSWORD" && test -z "\${HOST_TEST_TOKEN:-}" || exit 1
     test ! -e "$HOME/.launch" && test ! -e "$HOME/.local/share/opencode/auth.json" || exit 1
+    if test -f trial-output.txt; then
+      printf live > node_modules/.vite/live-job || exit 1
+      printf live > "$HOME/.local/share/vitest/live-job" || exit 1
+      printf live > /tmp/live-job || exit 1
+    fi
     exec /usr/bin/python3 -IS -c '
 import http.server, json, os, sys
 config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
@@ -291,9 +300,14 @@ it("evaluates non-interactive OpenCode permissions for every trial and runtime m
   }
 });
 
-const setup = Effect.fn("OpenCodeTrialSandboxTest.setup")(function* () {
+const setup = Effect.fn("OpenCodeTrialSandboxTest.setup")(function* (directory?: string) {
   const fs = yield* FileSystem.FileSystem;
-  const base = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "opencode-trial-" }));
+  const base = yield* fs.realPath(
+    yield* fs.makeTempDirectoryScoped({
+      prefix: "opencode-trial-",
+      directory,
+    }),
+  );
   const home = NodePath.join(base, "home");
   const worktreesRoot = NodePath.join(base, "worktrees");
   const cwd = NodePath.join(worktreesRoot, "project", "current");
@@ -353,6 +367,224 @@ const setup = Effect.fn("OpenCodeTrialSandboxTest.setup")(function* () {
     environment: { HOME: home, PATH: "/usr/bin:/bin", HOST_TEST_TOKEN: "other-token" },
   };
 });
+
+const preparedImage = Effect.fn("OpenCodeTrialSandboxTest.prepareImage")(function* (
+  fixture: Effect.Success<ReturnType<typeof setup>>,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const imageRoot = yield* fs.makeTempDirectoryScoped({ prefix: "trial-image-" });
+  const modules = NodePath.join(imageRoot, "node_modules");
+  const resultsDirectory = Sandbox.trialResultsDirectory(
+    NodePath.dirname(fixture.binaryPath),
+    "fixture",
+  );
+  for (const dir of [".vite", ".vite-temp", ".vitest-cache", ".bin"])
+    yield* fs.makeDirectory(NodePath.join(modules, dir), { recursive: true });
+  yield* fs.writeFileString(NodePath.join(imageRoot, ".modules.yaml"), "outside-image-fixture");
+  yield* fs.writeFileString(NodePath.join(modules, "package.js"), "shared dependency");
+  yield* fs.writeFileString(NodePath.join(modules, ".bin/vp"), "#!/bin/sh\nnode --version\n");
+  yield* fs.chmod(NodePath.join(modules, ".bin/vp"), 0o755);
+  return {
+    resultsDirectory,
+    readTestSupport: () =>
+      Effect.succeed({
+        node: process.execPath,
+        nodeModules: [{ source: modules, target: "node_modules" }],
+      }),
+  };
+});
+
+it.live.skipIf(skipWithoutRwSandbox)("preserves read-only and opt-out sandbox arguments", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    const preparation = yield* preparedImage(fixture);
+    let reads = 0;
+    const expectedScratch = NodePath.join(NodePath.dirname(fixture.cwd), ".opencode-trial-");
+    for (const mode of ["opencode-trial-ro", "opencode-trial-rw-sandbox"] as const) {
+      const old = yield* Sandbox.prepare({ ...fixture, mode });
+      const current = yield* Sandbox.prepare({
+        ...fixture,
+        ...preparation,
+        mode,
+        readTestSupport: () =>
+          Effect.sync(() => {
+            reads++;
+            return undefined;
+          }),
+      });
+      const normalize = (args: ReadonlyArray<string>) =>
+        args.map((arg) => (arg.startsWith(expectedScratch) ? "fixture-snapshot" : arg));
+      assert.equal(current.command, old.command);
+      assert.deepEqual(normalize(current.argv), normalize(old.argv));
+      assert.isUndefined(current.tests);
+    }
+    assert.equal(reads, 1);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+const userManager =
+  NodeChildProcess.spawnSync("/usr/bin/systemctl", ["--user", "show", "-p", "Version", "--value"], {
+    env: makeTestLimits(".").env,
+  }).status === 0;
+
+it.live.skipIf(skipWithoutRwSandbox)("never reads an old result for a fresh job", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const fixture = yield* setup();
+    const preparation = yield* preparedImage(fixture);
+    const prepare = Sandbox.prepare({
+      ...fixture,
+      ...preparation,
+      mode: "opencode-trial-rw-sandbox",
+    });
+    const first = yield* prepare;
+    const previous = first.tests?.limits;
+    assert(previous);
+    yield* fs.writeFileString(NodePath.join(previous.directory, "result"), "success 0 100 42\n");
+    yield* fs.writeFileString(NodePath.join(previous.directory, "released"), "");
+    const next = yield* prepare;
+    const current = next.tests?.limits;
+    assert(current);
+    assert.notEqual(previous.directory, current.directory);
+    assert.equal((yield* previous.outcome).outcome, "completed");
+    assert.equal((yield* current.outcome).outcome, "not-started");
+    assert.notEqual((yield* previous.finish(Effect.succeed(0))).outcome, "completed");
+    assert.isTrue(yield* Sandbox.testTrialStarted(NodePath.dirname(fixture.binaryPath), "fixture"));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+for (const mode of ["enabled", "fallback"] as const) {
+  it.live.skipIf(skipWithoutRwSandbox || !userManager)(
+    `keeps the ${mode} test launch and copy-back isolated${userManager ? "" : " (systemd user manager unavailable)"}`,
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const fixture = yield* setup("/tmp");
+        const preparation = yield* preparedImage(fixture);
+        const trial = yield* Sandbox.prepare({
+          ...fixture,
+          ...preparation,
+          mode: "opencode-trial-rw-sandbox",
+        });
+        const tests = trial.tests;
+        assert(tests !== undefined);
+        const limits = Object.assign(
+          tests.limits,
+          makeTestLimits(tests.limits.directory, { fixture: true, seconds: 12 }),
+        );
+        const inSandbox = (script: string) =>
+          NodeChildProcess.spawnSync(
+            trial.command,
+            [...tests.args(trial.argv), "--remount-ro", "/", "--", "/bin/sh", "-ec", script],
+            { input: "", encoding: "utf8" },
+          );
+        if (mode === "enabled") {
+          const shell = inSandbox(`
+          file=node_modules/package.js
+          test -r "$file"
+          test ! -e node_modules/.modules.yaml
+          ! (printf bad >> "$file") || exit 31
+          ! ln "$file" ./dependency-link || exit 32
+          ! mv --no-copy "$file" ./dependency-rename || exit 33
+          ! mount --bind node_modules /tmp || exit 34
+          printf test > node_modules/.vite/cache
+          printf test > "$HOME/.local/share/vitest/output"
+          printf test > /tmp/output
+          printf edit > trial-output.txt
+          t3-trial-test source.txt
+        `);
+          assert.equal(shell.status, 0, shell.stderr);
+          assert.equal(shell.stdout.trim(), process.version);
+        }
+        const limited =
+          mode === "enabled"
+            ? tests
+            : {
+                ...tests,
+                limits: {
+                  ...limits,
+                  args: (command: string, args: ReadonlyArray<string>) =>
+                    limits
+                      .args(command, args)
+                      .map((arg) =>
+                        arg === "--property=TasksMax=512" ? "--property=TasksMax=511" : arg,
+                      ),
+                },
+              };
+        const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+        const commands: { command: string; args: ReadonlyArray<string> }[] = [];
+        const record = Layer.succeed(
+          ChildProcessSpawner.ChildProcessSpawner,
+          ChildProcessSpawner.make((command) => {
+            if (command._tag === "StandardCommand")
+              commands.push({ command: command.command, args: command.args.map(String) });
+            return spawner.spawn(command);
+          }),
+        );
+        const runtime = yield* OpenCodeRuntime.OpenCodeRuntime.pipe(
+          Effect.provide(
+            OpenCodeRuntime.layer.pipe(
+              Layer.provide(record),
+              Layer.provide(OpenCodeServerLedger.layerTest),
+            ),
+          ),
+        );
+        const scope = yield* Scope.make();
+        yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void));
+        const start = (sandbox: Sandbox.TrialSandbox) =>
+          runtime
+            .startOpenCodeServerProcess({
+              binaryPath: fixture.binaryPath,
+              directory: fixture.cwd,
+              environment: fixture.environment,
+              trialSandbox: { ...sandbox, goCredential },
+              verify: () => Effect.succeed("2.0.0"),
+            })
+            .pipe(Effect.provideService(Scope.Scope, scope));
+        yield* start({ ...trial, tests: limited });
+        if (mode === "fallback") {
+          assert.isTrue(limited.disabled);
+          assert.isUndefined(limited.started);
+          const fallback = commands.find(({ command }) => command === trial.command);
+          assert(fallback !== undefined);
+          const { tests: _tests, ...plainTrial } = trial;
+          yield* start(plainTrial);
+          const plain = commands.filter(({ command }) => command === trial.command).at(-1);
+          assert(plain !== undefined);
+          const normalize = (args: ReadonlyArray<string>) =>
+            args.map((arg, index) =>
+              args[index + 1] === "/trial-network" ? "fixture-network" : arg,
+            );
+          assert.deepEqual(normalize(fallback.args), normalize(plain.args));
+          return;
+        }
+        const finish = limited.started;
+        assert(finish !== undefined);
+        const secondJob = inSandbox(`
+        test ! -e node_modules/.vite/live-job
+        test ! -e "$HOME/.local/share/vitest/live-job"
+        test ! -e /tmp/live-job
+      `);
+        assert.equal(secondJob.status, 0, secondJob.stderr);
+        const output = NodePath.join(fixture.cwd, "trial-output.txt");
+        assert.isFalse(yield* fs.exists(output));
+        assert.equal((yield* finish).outcome, "completed");
+        const snapshot = trial.argv[trial.argv.indexOf("--bind") + 1]!;
+        assert.deepEqual(yield* fs.readDirectory(NodePath.join(snapshot, "node_modules")), []);
+        yield* trial.writeBack(Effect.void);
+        assert.equal(yield* fs.readFileString(output), "edit");
+        assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "node_modules")));
+        yield* Scope.close(scope, Exit.void);
+        const recovered = yield* makeTestLimits(limits.directory).outcome;
+        assert.isTrue(
+          yield* Sandbox.testTrialStarted(NodePath.dirname(fixture.binaryPath), "fixture"),
+        );
+        assert.equal(recovered.outcome, "completed");
+        assert.isAbove("peakMemoryBytes" in recovered ? recovered.peakMemoryBytes : 0, 0);
+        assert.isAbove("durationMs" in recovered ? recovered.durationMs : 0, 0);
+      }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, PlatformNodeCrypto.layer))),
+  );
+}
 
 it.live.skipIf(skipWithoutRwSandbox)(
   "lets both trial modes read package files while refusing to publish package edits",

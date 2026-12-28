@@ -76,6 +76,12 @@ function launch(
     exit,
     directory,
     result,
+    loadState: () =>
+      NodeChildProcess.spawnSync(
+        control,
+        ["--user", "show", "--property=LoadState", "--value", unit],
+        { env: limits.env, encoding: "utf8" },
+      ).stdout.trim(),
     signalMain: (signal: string) =>
       NodeChildProcess.execFileSync(
         control,
@@ -342,6 +348,54 @@ signal.pause()
       }),
     );
 
+    it.live("collects a failed unit while keeping its result record", () =>
+      Effect.gen(function* () {
+        const job = yield* fixture("pass");
+        yield* Effect.promise(job.start);
+        expect(yield* job.exit).not.toBe(0);
+        expect(yield* job.waitForResult).toMatchObject({
+          outcome: "safety-failure",
+          durationMs: expect.any(Number),
+          peakMemoryBytes: expect.any(Number),
+        });
+        expect(job.loadState()).toBe("not-found");
+      }),
+    );
+
+    it.live("waits for the release byte before allowing a clean finish", () =>
+      Effect.gen(function* () {
+        const job = yield* fixture("import signal; print('running', flush=True); signal.pause()");
+        expect(yield* Effect.promise(job.nextLine)).toBe(testLimitsReady.trimEnd());
+        expect((yield* job.limits.finish(job.exit)).outcome).toBe("safety-failure");
+        expect(NodeFS.existsSync(job.result)).toBe(false);
+        yield* Effect.sync(() => job.stdin.end("1"));
+        expect(yield* Effect.promise(job.nextLine)).toBe("running");
+        expect((yield* job.limits.finish(job.exit)).outcome).toBe("completed");
+      }),
+    );
+
+    it.live("does not accept a completed record unless this finish requested the stop", () =>
+      Effect.gen(function* () {
+        const job = yield* fixture(pause);
+        yield* Effect.promise(job.start);
+        job.signalMain("USR1");
+        expect(yield* job.exit).toBe(0);
+        expect((yield* job.limits.outcome).outcome).toBe("completed");
+        expect((yield* job.limits.finish(job.exit)).outcome).toBe("safety-failure");
+      }),
+    );
+
+    it.live("does not accept a completed record with an unsuccessful launcher exit", () =>
+      Effect.gen(function* () {
+        const job = yield* fixture("import signal; print('running', flush=True); signal.pause()");
+        yield* Effect.promise(job.start);
+        expect(yield* Effect.promise(job.nextLine)).toBe("running");
+        const failedExit = job.exit.pipe(Effect.as(1));
+        expect((yield* job.limits.finish(failedExit)).outcome).toBe("safety-failure");
+        expect((yield* job.limits.outcome).outcome).toBe("completed");
+      }),
+    );
+
     it.live("refuses a pending finish when the deadline wins", () =>
       Effect.gen(function* () {
         const job = yield* fixture("import signal; print('running', flush=True); signal.pause()", {
@@ -382,29 +436,27 @@ signal.pause()
         }),
     );
 
-    it.live.each(["invalid-unit", "kernel-mismatch"] as const)(
-      "releases no workload for %s",
-      (failure) =>
-        Effect.gen(function* () {
-          const job = yield* fixture("import pathlib; pathlib.Path('launched').touch()", {
-            argv: (args) =>
-              args.map((arg) =>
-                arg === "--property=TasksMax=512"
-                  ? failure === "invalid-unit"
-                    ? "--property=MissingFixtureProperty=1"
-                    : "--property=TasksMax=511"
-                  : arg,
-              ),
-          });
-          const stdout: Buffer[] = [];
-          job.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
-          job.stdin.end("1");
-          expect(yield* job.exit).not.toBe(0);
-          expect(Buffer.concat(stdout).toString("utf8")).not.toContain(testLimitsReady.trimEnd());
-          expect(NodeFS.existsSync(NodePath.join(job.directory, "launched"))).toBe(false);
-          expect(yield* job.limits.admitted).toBe(false);
-          expect((yield* job.limits.outcome).outcome).toBe("not-started");
-        }),
+    it.live.each([
+      ["invalid-unit", "TasksMax=512", "MissingFixtureProperty=1"],
+      ["tasks mismatch", "TasksMax=512", "TasksMax=511"],
+      ["memory mismatch", "MemoryMax=4294967296", "MemoryMax=3221225472"],
+      ["swap mismatch", "MemorySwapMax=0", "MemorySwapMax=1M"],
+      ["CPU mismatch", "CPUQuota=200%", "CPUQuota=100%"],
+    ] as const)("releases no workload for %s", ([, from, to]) =>
+      Effect.gen(function* () {
+        const job = yield* fixture("import pathlib; pathlib.Path('launched').touch()", {
+          argv: (args) =>
+            args.map((arg) => (arg === `--property=${from}` ? `--property=${to}` : arg)),
+        });
+        const stdout: Buffer[] = [];
+        job.stdout.on("data", (chunk: Buffer) => stdout.push(chunk));
+        job.stdin.end("1");
+        expect(yield* job.exit).not.toBe(0);
+        expect(Buffer.concat(stdout).toString("utf8")).not.toContain(testLimitsReady.trimEnd());
+        expect(NodeFS.existsSync(NodePath.join(job.directory, "launched"))).toBe(false);
+        expect(yield* job.limits.admitted).toBe(false);
+        expect((yield* job.limits.outcome).outcome).toBe("not-started");
+      }),
     );
   },
 );

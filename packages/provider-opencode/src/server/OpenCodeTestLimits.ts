@@ -21,7 +21,7 @@ if len(sys.argv) == 1:
     started = pathlib.Path("started")
     if not started.exists():
         sys.exit()
-    elapsed = clock() - int(started.read_text())
+    elapsed = clock() - int(started.read_text().splitlines()[0])
     peak = (group / "memory.peak").read_text().strip()
     result = os.environ["SERVICE_RESULT"]
     status = os.environ.get("EXIT_STATUS", "-")
@@ -34,13 +34,14 @@ if any((group / name).read_text().strip() != value for name, value in expected.i
     sys.exit(1)
 signal.signal(signal.SIGUSR1, lambda *_: os._exit(0))
 signal.signal(signal.SIGUSR2, lambda *_: os._exit(2))
-pathlib.Path("started").write_text(str(clock()))
+pathlib.Path("started").write_text(f"{clock()}\\n{group}\\n")
 with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as notify:
     address = os.environ["NOTIFY_SOCKET"]
     notify.connect("\\0" + address[1:] if address.startswith("@") else address)
     notify.sendall(b"READY=1")
 print(${JSON.stringify(testLimitsReady.trimEnd())}, flush=True)
 if os.read(0, 1) == b"1":
+    pathlib.Path("released").touch()
     subprocess.call(sys.argv[1:], env={}, close_fds=True)
 sys.exit(1)
 `.trim();
@@ -77,9 +78,10 @@ export function makeTestLimits(
   const unit = `${prefix}-${NodeCrypto.randomUUID()}.service`;
   const env = { XDG_RUNTIME_DIR: `/run/user/${process.getuid?.()}`, LC_ALL: "C" };
   const control = (args: string[]) =>
-    Effect.promise(() =>
+    Effect.promise((signal) =>
       exec("/usr/bin/systemctl", ["--user", "--no-ask-password", ...args, unit], {
         env,
+        signal,
         timeout: 8_000,
       }).then(
         () => true,
@@ -91,6 +93,16 @@ export function makeTestLimits(
       NodeFSP.readFile(NodePath.join(directory, name), "utf8").catch(() => undefined),
     );
   const admitted = read("started").pipe(Effect.map((text) => text !== undefined));
+  const empty = Effect.gen(function* () {
+    const group = (yield* read("started"))?.split("\n")[1];
+    if (!group?.startsWith("/sys/fs/cgroup/") || NodePath.basename(group) !== unit) return false;
+    return yield* Effect.promise(() =>
+      NodeFSP.readFile(NodePath.join(group, "cgroup.events"), "utf8").then(
+        (events) => events.split("\n").includes("populated 0"),
+        (error: NodeJS.ErrnoException) => error.code === "ENOENT",
+      ),
+    );
+  });
   const outcome = Effect.gen(function* () {
     const text = yield* read("result");
     if (text !== undefined) return testLimitOutcome(text, seconds);
@@ -104,11 +116,12 @@ export function makeTestLimits(
     const status = yield* exit.pipe(Effect.timeoutOption("8 seconds"));
     const measured = yield* outcome;
     return measured.outcome === "completed" &&
-      (signal !== "USR1" || !requested || Option.getOrNull(status) !== 0)
+      (signal !== "USR1" || !requested || Option.getOrNull(status) !== 0 || !(yield* empty))
       ? { ...measured, outcome: "safety-failure" as const }
       : measured;
   });
   return {
+    directory,
     env,
     supervisor: supervisor(memoryBytes),
     args: (command: string, args: ReadonlyArray<string>) => [
@@ -117,6 +130,7 @@ export function makeTestLimits(
       "--no-ask-password",
       "--pipe",
       "--wait",
+      "--collect",
       "--expand-environment=no",
       `--unit=${unit}`,
       `--working-directory=${directory}`,
@@ -143,10 +157,18 @@ export function makeTestLimits(
     ],
     outcome,
     admitted,
-    finish: (exit: Effect.Effect<number>) => end("USR1", exit),
+    empty,
+    finish: (exit: Effect.Effect<number>) =>
+      read("released").pipe(
+        Effect.flatMap((released) =>
+          released === undefined
+            ? Effect.succeed({ outcome: "safety-failure" as const })
+            : end("USR1", exit),
+        ),
+      ),
     dispose: (exit?: Effect.Effect<number>) =>
       (exit === undefined ? Effect.void : end("USR2", exit)).pipe(
-        Effect.ensuring(control(["stop"]).pipe(Effect.andThen(control(["reset-failed"])))),
+        Effect.ensuring(control(["stop"])),
       ),
   };
 }

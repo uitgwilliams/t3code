@@ -49,6 +49,7 @@ import {
 import { parseSemver } from "@t3tools/shared/semver";
 import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import { withoutTrialGoCredential } from "./OpenCodeTrialConfig.ts";
+import { testLimitsCommand, testLimitsReady } from "./OpenCodeTestLimits.ts";
 import { launchInput, trialServerArgs, type TrialLaunch } from "./OpenCodeTrialSandbox.ts";
 import { openTrialNetwork, TRIAL_CONTROL_PORT } from "./OpenCodeTrialNetwork.ts";
 const encodeUnknownJsonStringExit = Schema.encodeUnknownExit(Schema.fromJsonString(Schema.Unknown));
@@ -699,7 +700,15 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
   ) {
     const runtimeScope = yield* Scope.Scope;
     const trial = input.trialSandbox;
-    const writeTrial = trial?.mode === "opencode-trial-rw-sandbox";
+    const tests = trial?.tests?.disabled === true ? undefined : trial?.tests;
+    if (tests?.started)
+      return yield* new OpenCodeRuntimeError({
+        operation: "trialSandbox",
+        detail: "This OpenCode trial has ended.",
+      });
+    const gate = tests === undefined ? undefined : yield* Deferred.make<void>();
+    // Extra descriptors cannot pass through a transient systemd service.
+    const useInfoFd = trial?.mode === "opencode-trial-rw-sandbox" && tests === undefined;
     const environment = withoutTrialGoCredential(input.environment ?? (trial ? {} : process.env));
 
     const hostname = trial ? DEFAULT_HOSTNAME : (input.hostname ?? DEFAULT_HOSTNAME);
@@ -735,8 +744,12 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       ? {
           command: trialNetwork.sandbox.command,
           args: [
-            ...(writeTrial ? ["--info-fd", "3"] : []),
-            ...trialServerArgs(trialNetwork.sandbox.argv, trialNetwork.network.directory, args),
+            ...(useInfoFd ? ["--info-fd", "3"] : []),
+            ...trialServerArgs(
+              tests?.args(trialNetwork.sandbox.argv) ?? trialNetwork.sandbox.argv,
+              trialNetwork.network.directory,
+              args,
+            ),
           ],
           unit: undefined,
         }
@@ -747,7 +760,11 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
           env: environment,
           shared: true,
         });
-    const spawnCommand = yield* resolveCommand(launch.command, launch.args, environment);
+    const spawnCommand = yield* resolveCommand(
+      tests === undefined ? launch.command : testLimitsCommand,
+      tests === undefined ? launch.args : tests.limits.args(launch.command, launch.args),
+      environment,
+    );
     // A server T3 starts always has a password; without a configured one it is generated and
     // kept in memory.
     const serverPassword =
@@ -777,10 +794,15 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
           shell: spawnCommand.shell,
           ...(trial
             ? {
-                env: {},
+                env: tests?.limits.env ?? {},
                 extendEnv: false,
-                stdin: Stream.make(launchInput(serverPassword)),
-                ...(writeTrial ? { additionalFds: { fd3: { type: "output" } } } : {}),
+                stdin:
+                  gate === undefined
+                    ? Stream.make(launchInput(serverPassword))
+                    : Stream.fromEffect(
+                        Deferred.await(gate).pipe(Effect.as(launchInput(`1${serverPassword}`))),
+                      ),
+                ...(useInfoFd ? { additionalFds: { fd3: { type: "output" } } } : {}),
               }
             : {
                 env: {
@@ -819,7 +841,7 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     // Registered before recording, so an interrupt while the ledger writes
     // still stops the group.
     yield* Scope.addFinalizer(runtimeScope, terminateChild);
-    const namespace = writeTrial
+    const namespace = useInfoFd
       ? yield* Effect.cached(
           collectStreamAsString(child.getOutputFd(3), { maxBytes: 4096 }).pipe(
             Effect.flatMap(trialNamespaceInfo),
@@ -866,6 +888,42 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         ),
       );
     }
+    const exit = child.exitCode.pipe(
+      Effect.map(Number),
+      Effect.orElseSucceed(() => -1),
+    );
+    let finish = false;
+    const end =
+      tests &&
+      (yield* Effect.cached(
+        Effect.suspend(() =>
+          finish
+            ? tests.limits.finish(exit)
+            : tests.limits
+                .dispose(exit)
+                .pipe(Effect.map((receipt) => receipt ?? { outcome: "safety-failure" as const })),
+        ),
+      ));
+    const stopped =
+      end &&
+      tests &&
+      end.pipe(
+        Effect.andThen(tests.limits.empty),
+        Effect.flatMap((empty) =>
+          empty ? child.isRunning.pipe(Effect.map((running) => !running)) : Effect.succeed(false),
+        ),
+        Effect.orElseSucceed(() => false),
+      );
+    if (tests && stopped) {
+      yield* Scope.addFinalizer(
+        runtimeScope,
+        Effect.suspend(() =>
+          tests.started === undefined
+            ? tests.limits.dispose()
+            : stopped.pipe(Effect.flatMap((gone) => (gone ? Effect.void : tests.limits.dispose()))),
+        ),
+      );
+    }
     yield* trackAgentProcess(agentScope, runtimeScope, Number(child.pid), "opencode");
     if (launch.unit !== undefined) yield* agentScope.hold(launch.unit, Number(child.pid));
     const forgetServer = yield* serverLedger.track({ pid: Number(child.pid), port, args });
@@ -878,18 +936,40 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     const setReadyFromStdoutChunk = (chunk: string) =>
       Ref.modify(stdoutRef, (stdout) => {
         if (stdout === null) {
-          return [null, null] as const;
+          return [{ admitted: false, url: null }, null] as const;
         }
         const nextStdout = `${stdout}${chunk}`;
         const reportedUrl = parseServerUrlFromOutput(nextStdout);
         const expectedUrl = `http://${hostname}:${port}`;
         return [
-          trial && reportedUrl !== expectedUrl ? null : reportedUrl,
+          {
+            admitted: gate !== undefined && nextStdout.startsWith(testLimitsReady),
+            url: trial && reportedUrl !== expectedUrl ? null : reportedUrl,
+          },
           nextStdout.slice(-OPENCODE_SERVER_STARTUP_MAX_OUTPUT_CHARS),
         ] as const;
       }).pipe(
-        Effect.flatMap((parsed) =>
-          parsed ? Deferred.succeed(readyDeferred, parsed).pipe(Effect.ignore) : Effect.void,
+        Effect.flatMap(({ admitted, url }) =>
+          Effect.gen(function* () {
+            if (
+              admitted &&
+              gate !== undefined &&
+              tests !== undefined &&
+              tests.started === undefined &&
+              end !== undefined &&
+              stopped !== undefined
+            ) {
+              if (input.trialProcess?.isStopped())
+                return yield* Deferred.fail(readyDeferred, trialStopped());
+              tests.started = Effect.suspend(() => {
+                finish = true;
+                return end;
+              });
+              if (input.trialProcess) yield* Deferred.succeed(input.trialProcess.launched, stopped);
+              yield* Deferred.succeed(gate, undefined);
+            }
+            if (url) yield* Deferred.succeed(readyDeferred, url);
+          }),
         ),
       );
 
@@ -1006,6 +1086,8 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
   const startOpenCodeServerProcess: OpenCodeRuntime["Service"]["startOpenCodeServerProcess"] =
     Effect.fn("OpenCodeRuntime.startOpenCodeServerProcess")(function* (input) {
       const ownerScope = yield* Scope.Scope;
+      const tests = input.trialSandbox?.tests;
+      const canFallback = () => tests && !tests.disabled && !tests.started;
       const attempt = Effect.gen(function* () {
         const attemptScope = yield* Scope.fork(ownerScope);
         let spawned = false;
@@ -1013,7 +1095,8 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
           Effect.provideService(Scope.Scope, attemptScope),
           Effect.onError((cause) => Scope.close(attemptScope, Exit.failCause(cause))),
           Effect.onError(() =>
-            !spawned && input.trialProcess
+            input.trialProcess &&
+            ((!spawned && !canFallback()) || (canFallback() && input.trialProcess.isStopped()))
               ? Deferred.succeed(input.trialProcess.launched, Effect.succeed(true))
               : Effect.void,
           ),
@@ -1025,6 +1108,14 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
           times: 3,
           schedule: Schedule.spaced("250 millis"),
           while: (error) => input.trialProcess === undefined && error.reason === "databaseLocked",
+        }),
+        Effect.catch((error) => {
+          if (tests === undefined || !canFallback() || input.trialProcess?.isStopped())
+            return Effect.fail(error);
+          tests.disabled = true;
+          return Effect.logWarning("OpenCode test support is off.", {
+            reason: "limits-unavailable",
+          }).pipe(Effect.andThen(attempt));
         }),
       );
     });

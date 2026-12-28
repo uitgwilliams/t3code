@@ -40,6 +40,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as TestClock from "effect/testing/TestClock";
+import { makeTestLimits } from "../../../packages/provider-opencode/src/server/OpenCodeTestLimits.ts";
 import * as Sandbox from "../../../packages/provider-opencode/src/server/OpenCodeTrialSandbox.ts";
 import * as OrchestratorMcpService from "../src/mcp/OrchestratorMcpService.ts";
 import * as McpInvocationContext from "../src/mcp/McpInvocationContext.ts";
@@ -215,6 +216,7 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
       | "unanswered"
       | "error"
       | "before"
+      | "finishing"
       | "admitted"
       | "after"
       | "revoked"
@@ -228,7 +230,9 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
       | "background-stream-loss"
       | "starting"
       | "missing-namespace",
+    testSupport?: "enabled" | "fallback",
   ) {
+    const limited = testSupport === "enabled";
     const background =
       scenario.startsWith("background-") || scenario === "survivor" || scenario === "revoked";
     const admitted = scenario === "admitted" || scenario === "background-admitted";
@@ -245,6 +249,10 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
     const cwd = path.join(root, "repo", "trial");
     const binary = path.join(base, "fixture");
     const missingInfoLauncher = path.join(base, "missing-info");
+    const modules = path.join(base, "dependencies", "node_modules");
+    if (testSupport)
+      for (const name of [".vite", ".vite-temp", ".vitest-cache"])
+        yield* fs.makeDirectory(path.join(modules, name), { recursive: true });
     yield* fs.makeDirectory(path.dirname(cwd), { recursive: true });
     yield* fs.writeFileString(binary, standIn);
     yield* fs.chmod(binary, 0o755);
@@ -482,6 +490,16 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
             model: selectedModel,
             environment: { PATH: "/usr/bin:/bin" },
             extraProtectedPathGlobs: [],
+            ...(testSupport
+              ? {
+                  resultsDirectory: Sandbox.trialResultsDirectory(base, session),
+                  readTestSupport: () =>
+                    Effect.succeed({
+                      node: process.execPath,
+                      nodeModules: [{ source: modules, target: "node_modules" }],
+                    }),
+                }
+              : {}),
           }).pipe(
             Effect.mapError(
               (cause) =>
@@ -492,6 +510,29 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
                 }),
             ),
           );
+          if (testSupport) {
+            assert.isDefined(sandbox.tests);
+            const tests = sandbox.tests!;
+            const limits = makeTestLimits(tests.limits.directory, { fixture: true, seconds: 30 });
+            Object.assign(tests.limits, limits, {
+              args: (command: string, args: ReadonlyArray<string>) =>
+                limits
+                  .args(command, args)
+                  .map((arg) =>
+                    testSupport === "fallback" && arg === "--property=TasksMax=512"
+                      ? "--property=TasksMax=511"
+                      : arg,
+                  ),
+              empty: scenario === "survivor" ? Effect.succeed(false) : limits.empty,
+              finish: (exit: Effect.Effect<number>) =>
+                scenario === "finishing"
+                  ? Deferred.succeed(atExchange, undefined).pipe(
+                      Effect.andThen(Deferred.await(continueExchange)),
+                      Effect.andThen(limits.finish(exit)),
+                    )
+                  : limits.finish(exit),
+            });
+          }
           copy = sandbox.argv[sandbox.argv.indexOf(cwd) - 1];
           trialLaunch = {
             ...sandbox,
@@ -540,13 +581,18 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
                   ),
             },
             stop:
-              scenario === "survivor"
+              scenario === "survivor" && !limited
                 ? Effect.succeed(false)
                 : Deferred.succeed(confirmingExit, undefined).pipe(
                     Effect.tap(() =>
                       Effect.sync(() => {
                         if (scenario === "background-stream-loss") terminal?.close();
                       }),
+                    ),
+                    Effect.andThen(
+                      limited && scenario === "ack"
+                        ? Deferred.await(continueExchange)
+                        : Effect.void,
                     ),
                     Effect.andThen(control.stop),
                     Effect.tap(() => Deferred.succeed(confirmedExit, undefined)),
@@ -600,7 +646,16 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
               ),
             ),
             interruptTurn: (input: Parameters<typeof active.interruptTurn>[0]) =>
-              active.interruptTurn(input).pipe(
+              (scenario === "finishing"
+                ? Effect.gen(function* () {
+                    const result = yield* active
+                      .interruptTurn(input)
+                      .pipe(Effect.forkChild({ startImmediately: true }));
+                    yield* Deferred.succeed(reachedInterrupt, undefined);
+                    return yield* Fiber.join(result);
+                  })
+                : active.interruptTurn(input)
+              ).pipe(
                 Effect.provideService(Clock.Clock, scenario === "unanswered" ? clock : liveClock),
                 Effect.tap(() =>
                   scenario === "completion"
@@ -715,9 +770,25 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
       if (background) yield* Deferred.await(backgroundStarted);
       assert.strictEqual(innerPids.length, 2);
       assert.strictEqual(yield* fs.readFileString(path.join(copy!, "source.txt")), "trial");
-      const launcherPid = yield* Deferred.await(startPid);
-      const tree = namespaceTree(launcherPid);
-      jobPids = tree.map(({ pid }) => pid);
+      const firstPid = yield* Deferred.await(startPid);
+      const launcherPid = testSupport === "fallback" ? latestPid : firstPid;
+      if (testSupport === "fallback") {
+        assert.notStrictEqual(launcherPid, firstPid);
+        assert.isTrue(trialLaunch?.tests?.disabled);
+        assert.isUndefined(trialLaunch?.tests?.started);
+      }
+      const group = limited
+        ? (yield* fs.readFileString(
+            path.join(trialLaunch!.tests!.limits.directory, "started"),
+          )).split("\n")[1]!
+        : undefined;
+      const tree = group
+        ? (yield* fs.readFileString(path.join(group, "cgroup.procs")))
+            .trim()
+            .split("\n")
+            .flatMap((pid) => namespaceTree(Number(pid)))
+        : namespaceTree(launcherPid);
+      jobPids = [...new Set([launcherPid, ...tree.map(({ pid }) => pid)])];
       if (scenario === "starting" && trialLaunch) {
         const refused = yield* control.runtime
           .startOpenCodeServerProcess({
@@ -788,10 +859,12 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
           error: { type: "provider", message: "The fixture failed." },
         });
       }
-      if (completed || admitted || ["before", "after", "revoked"].includes(scenario)) {
+      if (completed || admitted || ["before", "after", "revoked", "finishing"].includes(scenario)) {
         emit("session.execution.succeeded", background ? 13 : 2);
         if (!completed) {
           yield* Deferred.await(atExchange);
+          if (limited && scenario !== "finishing")
+            assert.deepEqual(yield* survivingProcesses(jobPids, 0), []);
           assert.strictEqual(
             (yield* orchestrator.getThreadProjection(child)).runs[0]?.status,
             "running",
@@ -843,6 +916,15 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
       }
       if (scenario === "before" || admitted || scenario === "after")
         yield* Deferred.await(adapterInterrupted);
+      if (limited && (scenario === "ack" || scenario === "finishing")) {
+        yield* Deferred.await(scenario === "ack" ? confirmingExit : reachedInterrupt);
+        assert.strictEqual(
+          (yield* orchestrator.getThreadProjection(child)).runs[0]?.status,
+          "running",
+        );
+        assert.isFalse(yield* Deferred.isDone(providerTerminal));
+        assert.isNotEmpty(yield* survivingProcesses(jobPids, 0));
+      }
       yield* Deferred.succeed(continueExchange, undefined);
       yield* Fiber.join(drain);
       if (scenario === "completion")
@@ -889,11 +971,15 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
             .join("\n")}`,
         );
       assert.strictEqual(terminalStatus, expectedStatus);
+      if (limited && scenario !== "survivor") {
+        assert.deepEqual(observations, [], "Processes still alive at the limited trial terminal");
+        assert.isFalse(yield* fs.exists(path.join(cwd, "node_modules")));
+      }
       assert.strictEqual(terminalCount, 1);
       assert.strictEqual(promptCount, 1);
       if (scenario === "repeat") assert.strictEqual(interruptCount, 1);
       if (scenario === "survivor") {
-        assert.isNotEmpty(observations);
+        if (!limited) assert.isNotEmpty(observations);
         assert.include(
           after.turnItems.flatMap((item) => (item.type === "error" ? [item.failure.code] : [])),
           "opencode_trial_processes_survived",
@@ -983,3 +1069,31 @@ for (const [scenario, name] of [
 ] as const) {
   it.live.skipIf(!supportsTrial)(name, () => cancelTrial(scenario));
 }
+
+const userManager =
+  NodeChildProcess.spawnSync("/usr/bin/systemctl", ["--user", "show", "-p", "Version", "--value"], {
+    env: makeTestLimits(".").env,
+  }).status === 0;
+
+for (const scenario of [
+  "ack",
+  "finishing",
+  "before",
+  "admitted",
+  "after",
+  "survivor",
+  "completed",
+  "revoked",
+] as const) {
+  it.live.skipIf(!supportsTrial || !userManager)(
+    `limited trial ${scenario}${userManager ? "" : " (systemd user manager unavailable)"}`,
+    () => cancelTrial(scenario, "enabled"),
+    15_000,
+  );
+}
+
+it.live.skipIf(!supportsTrial || !userManager)(
+  `unavailable limits preserve ordinary trial cancellation${userManager ? "" : " (systemd user manager unavailable)"}`,
+  () => cancelTrial("ack", "fallback"),
+  15_000,
+);
