@@ -289,7 +289,11 @@ import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import { BackgroundCompactions } from "./BackgroundCompactionService.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2, ProviderSwitchPlanError } from "./ProviderSwitchService.ts";
-import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import {
+  isAutomaticCompletionRun,
+  isPersonTypedMessage,
+  queuedRunsInDeliveryOrder,
+} from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import {
   endOrphanedNativeSubagent,
@@ -11087,6 +11091,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         !holdPrWake &&
         (steerFollowUpSource?.status === "completed" ||
           steerFollowUpSource?.status === "cancelled");
+      let priorityQueuePosition: number | undefined;
+      if (
+        queuedRunStop === undefined &&
+        steerFollowUpQueuePosition === undefined &&
+        steerWhenReadyRunId === undefined &&
+        isPersonTypedMessage(
+          { ...command, role: "user", notification, delegatedCompletion },
+          isDirectInputCommand(command) ? yield* AuthenticatedInput : undefined,
+        )
+      ) {
+        const typedIds = new Set(
+          projection.messages
+            .filter((message) => isPersonTypedMessage(message, message.authenticatedEvidence))
+            .map((message) => message.id),
+        );
+        priorityQueuePosition =
+          projection.runs.reduce(
+            (last, queued) =>
+              queued.status === "queued" && typedIds.has(queued.userMessageId)
+                ? Math.max(last, queued.queuePosition ?? queued.ordinal)
+                : last,
+            0,
+          ) + 1;
+      }
+      const insertQueuePosition = steerFollowUpQueuePosition ?? priorityQueuePosition;
       const run: OrchestrationV2Run = {
         id: runId,
         threadId: command.threadId,
@@ -11117,7 +11146,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         queuePosition:
           queuedRunStop !== undefined
             ? 1
-            : (steerFollowUpQueuePosition ??
+            : (insertQueuePosition ??
               Math.max(
                 0,
                 ...projection.runs
@@ -11222,11 +11251,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: run,
       });
-      if (steerFollowUpQueuePosition !== undefined) {
+      if (insertQueuePosition !== undefined) {
+        const automaticIds =
+          priorityQueuePosition === undefined
+            ? undefined
+            : new Set(
+                projection.messages
+                  .filter((message) => message.delegatedCompletion || message.notification)
+                  .map((message) => message.id),
+              );
         for (const queued of projection.runs) {
           if (
             queued.status !== "queued" ||
-            (queued.queuePosition ?? queued.ordinal) < steerFollowUpQueuePosition
+            (queued.queuePosition ?? queued.ordinal) < insertQueuePosition ||
+            automaticIds?.has(queued.userMessageId)
           )
             continue;
           yield* emitEvent({

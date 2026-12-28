@@ -1843,7 +1843,7 @@ it.effect("holds a queued PR wake when the failed turn was itself a PR wake", ()
 });
 
 it.effect(
-  "keeps usage_limit, Stop hold, and validation_error behavior unchanged for PR wakes",
+  "holds PR wakes after usage limits or Stop and drains the queue after validation errors",
   () => {
     const s = Story.make({
       name: "pr-wake-controls",
@@ -1878,7 +1878,7 @@ it.effect(
       Story.runs(stopped, ["interrupted", "queued:held"]),
       Story.reconcile("startup"),
       Story.runs(stopped, ["interrupted", "queued:held"]),
-      // validation_error: does not hold the queue (PR wake and user message both proceed as before).
+      // Validation errors leave both runs eligible, so the typed message starts first.
       Story.runningTurn(validated, "work"),
       Story.when(watch(validated, true), read(validated, "head-c", true)),
       Story.when(Thread.queue(validated, "user after validation")),
@@ -1889,9 +1889,9 @@ it.effect(
           class: "validation_error",
         }),
       ),
-      Story.turnStarts(validated, "head-c passed"),
-      Story.emit(Provider.turnCompleted(validated)),
       Story.turnStarts(validated, "user after validation"),
+      Story.emit(Provider.turnCompleted(validated)),
+      Story.turnStarts(validated, "head-c passed"),
       Story.emit(Provider.turnCompleted(validated)),
       Story.runs(validated, ["failed", "completed", "completed"]),
     );
