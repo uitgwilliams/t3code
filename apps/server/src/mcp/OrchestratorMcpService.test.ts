@@ -45,6 +45,7 @@ import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ScheduledTask, ScheduledTaskUpsertInput } from "@t3tools/contracts/scheduledTask";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as DateTime from "effect/DateTime";
@@ -64,6 +65,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+import { makeProviderThread } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -86,6 +88,7 @@ import {
   type DispatchModeRefusal,
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
@@ -927,6 +930,97 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
                     : Effect.succeed(awaitsRestart),
                 dispatch: () =>
                   Ref.update(dispatched, (count) => count + 1).pipe(Effect.as(emptyDispatchResult)),
+              }),
+          }),
+        ),
+      );
+    }),
+  );
+
+  it.effect("reports a published trial through task_status before the parent has a result", () =>
+    Effect.gen(function* () {
+      const parentThreadId = ThreadId.make("thread:trial-status-parent");
+      const childThreadId = ThreadId.make("thread:trial-status-child");
+      const taskId = NodeId.make("node:trial-status");
+      const runId = RunId.make("run:trial-status");
+      const providerThreadId = ProviderThreadId.make("provider-thread:trial-status");
+      const driver = ProviderDriverKind.make("opencode");
+      const instanceId = ProviderInstanceId.make("opencode");
+      const ambientSelection = { instanceId, model: "opencode-go/test" };
+      const trialSelection = {
+        ...ambientSelection,
+        options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" }],
+      };
+      const parent = makeThreadProjection(parentThreadId, {
+        subagents: [
+          makeSubagent({
+            id: taskId,
+            threadId: parentThreadId,
+            childThreadId,
+            driver,
+            providerInstanceId: instanceId,
+            cancelledRunId: runId,
+          }),
+        ],
+      });
+      const child = makeThreadProjection(childThreadId, {
+        thread: { modelSelection: ambientSelection },
+        providerThreads: [
+          makeProviderThread(childThreadId, providerThreadId, EPOCH, {
+            driver,
+            providerInstanceId: instanceId,
+          }),
+        ],
+        runs: [
+          makeRun({
+            id: runId,
+            threadId: childThreadId,
+            providerThreadId,
+            providerInstanceId: instanceId,
+            modelSelection: trialSelection,
+            delegatedTaskId: taskId,
+            status: "completed",
+            startedAt: EPOCH,
+            completedAt: EPOCH,
+          }),
+        ],
+        messages: [
+          makeMessage({
+            id: MessageId.make("message:trial-status"),
+            threadId: childThreadId,
+            runId,
+            role: "assistant",
+            text: "Trial result.",
+          }),
+        ],
+      });
+      const owner: McpInvocationScope = {
+        environmentId: defaultEnvDescriptor.environmentId,
+        requestNamespace: "provider-session:trial-status",
+        thread: {
+          threadId: parentThreadId,
+          providerSessionId: "provider-session:trial-status",
+          providerInstanceId: instanceId,
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const status = yield* service.taskStatus(owner, taskId);
+        assert.equal(status.status, "completed");
+        assert.equal(status.summary, "Trial result.");
+      }).pipe(
+        Effect.provide(
+          layerOrchestratorMcp({
+            wrapThreads: (real) =>
+              ThreadManagementService.ThreadManagementService.of({
+                ...real,
+                getThreadRecords: (threadId) =>
+                  Effect.succeed(threadId === parentThreadId ? parent : child),
+                delegatedTaskResultPending: () => Effect.succeed(false),
+                dispatch: () => Effect.succeed(emptyDispatchResult),
               }),
           }),
         ),
@@ -6217,5 +6311,514 @@ describe("OrchestratorMcpService thread stop", () => {
           assert.isFalse(Orchestrator.threadHasUnfinishedWork(childAfter));
         }).pipe(Effect.provide(layerTest));
       }),
+  );
+
+  it.effect.each([
+    {
+      name: "late write-trial cancel",
+      action: "cancel",
+      mode: "opencode-trial-rw-sandbox",
+      terminal: "completed",
+      expected: "completed",
+      wakes: 1,
+    },
+    {
+      name: "late parent Stop",
+      action: "stop",
+      mode: "opencode-trial-rw-sandbox",
+      terminal: "completed",
+      expected: "completed",
+      wakes: 0,
+    },
+    {
+      name: "late write-trial cancel followed by archive before capture",
+      action: "archive",
+      mode: "opencode-trial-rw-sandbox",
+      terminal: "completed",
+      expected: "completed",
+      wakes: 1,
+    },
+    {
+      name: "late ordinary cancel",
+      action: "cancel",
+      mode: undefined,
+      terminal: "completed",
+      expected: "interrupted",
+      wakes: 0,
+    },
+    {
+      name: "late read-only trial cancel",
+      action: "cancel",
+      mode: "opencode-trial-ro",
+      terminal: "completed",
+      expected: "interrupted",
+      wakes: 0,
+    },
+    {
+      name: "write trial interrupted in time",
+      action: "cancel",
+      mode: "opencode-trial-rw-sandbox",
+      terminal: "interrupted",
+      expected: "interrupted",
+      wakes: 0,
+    },
+    {
+      name: "write trial whose copy-back fails",
+      action: "cancel",
+      mode: "opencode-trial-rw-sandbox",
+      terminal: "failed",
+      expected: "failed",
+      wakes: 0,
+    },
+    {
+      name: "write trial restarted between cancel and provider settlement",
+      action: "restart",
+      mode: "opencode-trial-rw-sandbox",
+      terminal: "failed",
+      expected: "failed",
+      wakes: 0,
+    },
+    ...(
+      [
+        { name: "ordinary run", mode: undefined, expected: "completed" },
+        { name: "read-only trial", mode: "opencode-trial-ro", expected: "completed" },
+        { name: "write trial", mode: "opencode-trial-rw-sandbox", expected: "interrupted" },
+      ] as const
+    ).map(({ name, mode, expected }) => ({
+      name: `${name} after an interrupted workspace handoff`,
+      action: "handoff" as const,
+      mode,
+      terminal: "interrupted" as const,
+      expected,
+      wakes: 1,
+    })),
+    {
+      name: "write trial after a workspace handoff detaches the provider",
+      action: "detach",
+      mode: "opencode-trial-rw-sandbox",
+      terminal: "failed",
+      expected: "failed",
+      wakes: 1,
+    },
+  ] as const)("settles $name", ({ action, mode, terminal, expected, wakes }) =>
+    Effect.gen(function* () {
+      const handoff = action === "handoff" || action === "detach";
+      const driver = ProviderDriverKind.make("opencode");
+      const instanceId = ProviderInstanceId.make("opencode");
+      const modelSelection = { instanceId, model: "opencode-go/test" };
+      const childSelection = {
+        ...modelSelection,
+        ...(mode === undefined
+          ? {}
+          : { options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: mode }] }),
+      };
+      const cwd = yield* checkpointWorkspace("task-cancel-trial");
+      const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+      const adapter = McpToolkitSupport.makeScriptedProviderAdapter({
+        instanceId,
+        driver,
+        model: modelSelection.model,
+        cwd,
+        capabilities: CodexProviderCapabilities,
+        turns,
+      });
+      const fs = yield* FileSystem.FileSystem;
+      const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-task-cancel-trial-" });
+      const makeLayer = (recoverOnStartup: boolean) =>
+        OrchestratorMcpService.layer.pipe(
+          Layer.provideMerge(
+            McpToolkitSupport.makeMcpTestBaseLayer({
+              name: "task-cancel-trial",
+              settings: {
+                ...ProviderReplayHarness.enabledInstanceSettings({ driver, modelSelection }),
+                worktreesDirectory: `${directory}/worktrees`,
+              },
+              adapterRegistry: ProviderAdapterRegistry.layerSingle(adapter),
+              databaseLayer: SqlitePersistence.layerFromPath(`${directory}/state.sqlite`).pipe(
+                Layer.provide(NodeServices.layer),
+              ),
+              environmentDescriptor: defaultEnvDescriptor,
+              recoverOnStartup,
+            }),
+          ),
+        );
+      const parentThreadId = ThreadId.make("thread:task-cancel-trial-parent");
+      const owner: McpInvocationScope = {
+        environmentId: defaultEnvDescriptor.environmentId,
+        requestNamespace: "provider-session:task-cancel-trial",
+        thread: {
+          threadId: parentThreadId,
+          providerSessionId: "provider-session:task-cancel-trial",
+          providerInstanceId: instanceId,
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const report =
+        terminal === "failed" ? "The task worktree changed while the trial ran." : "Trial result.";
+      const taskId = yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const launch = yield* ThreadLaunchService.ThreadLaunchService;
+        const projects = yield* ProjectService.ProjectService;
+        const projectId = ProjectId.make("project:task-cancel-trial");
+        yield* projects.create({
+          commandId: CommandId.make("create-project"),
+          projectId,
+          title: "Trial project",
+          workspaceRoot: cwd,
+        });
+        const watch = (predicate: (event: OrchestrationV2StoredEvent["event"]) => boolean) =>
+          sink.latestSequence().pipe(
+            Effect.flatMap((afterSequence) =>
+              sink.stream({ afterSequence }).pipe(
+                Stream.map((stored) => stored.event),
+                Stream.filter(predicate),
+                Stream.take(1),
+                Stream.runDrain,
+                Effect.forkScoped,
+              ),
+            ),
+          );
+        const running = () =>
+          watch(
+            (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+          );
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("create-parent"),
+          threadId: parentThreadId,
+          projectId,
+          title: "Parent",
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: cwd,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const parentRunning = yield* running();
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("start-parent"),
+          threadId: parentThreadId,
+          messageId: MessageId.make("message:start-parent"),
+          text: "Delegate a task",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* worker.drain();
+        assert.lengthOf(turns, 1);
+        yield* Fiber.join(parentRunning);
+        const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+        const childRunning = yield* running();
+        const delegateCommandId = CommandId.make("delegate");
+        yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: delegateCommandId,
+          parentThreadId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Make the change",
+          modelSelection: childSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: { type: "worktree", baseRef: "HEAD", branch: "task-trial" },
+          completionWake: "always",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const parentProjection = orchestrator.getThreadProjection(parentThreadId);
+        const task = (yield* parentProjection).subagents[0]!;
+        const childThreadId = task.childThreadId!;
+        const childProjection = orchestrator.getThreadProjection(childThreadId);
+        const prepared = yield* watch(
+          (event) =>
+            event.type === "run.updated" &&
+            event.threadId === childThreadId &&
+            ["starting", "failed", "cancelled"].includes(event.payload.status),
+        );
+        yield* launch.prepareRun({
+          commandId: delegateCommandId,
+          threadId: childThreadId,
+          runId: (yield* childProjection).runs[0]!.id,
+        });
+        yield* Fiber.join(prepared);
+        yield* worker.drain();
+        const startedChild = yield* childProjection;
+        assert.lengthOf(
+          turns,
+          2,
+          startedChild.turnItems
+            .filter((item) => item.type === "error")
+            .map((item) => item.failure.message)
+            .join(", "),
+        );
+        yield* Fiber.join(childRunning);
+        const endTurn = Effect.fnUntraced(function* (
+          threadId: ThreadId,
+          status: "completed" | "interrupted" | "failed",
+          runStatus: "completed" | "interrupted" | "failed" = status,
+        ) {
+          const started = turns.findLast((entry) => entry.turn.threadId === threadId)!;
+          const { providerTurns } = yield* orchestrator.getThreadProjection(threadId);
+          const turn = providerTurns.find(
+            (entry) => entry.runAttemptId === started.turn.attemptId,
+          )!;
+          const settled = yield* watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === started.turn.runId &&
+              ["completed", "interrupted", "cancelled", "failed"].includes(event.payload.status),
+          );
+          if (threadId === childThreadId && status === "completed") {
+            yield* Queue.offer(started.events, {
+              type: "message.updated",
+              driver,
+              message: makeMessage({
+                id: MessageId.make("message:trial-result"),
+                threadId,
+                runId: started.turn.runId,
+                nodeId: started.turn.rootNodeId,
+                role: "assistant",
+                text: report,
+              }),
+            });
+          }
+          yield* Queue.offer(started.events, {
+            type: "provider_turn.updated",
+            driver,
+            providerTurn: { ...turn, status, completedAt: yield* DateTime.now },
+          });
+          yield* Queue.offer(started.events, {
+            type: "turn.terminal",
+            driver,
+            providerThreadId: turn.providerThreadId,
+            providerTurnId: turn.id,
+            runOrdinal: started.turn.runOrdinal,
+            threadDisposition: status === "failed" ? "broken" : "reusable",
+            ...(status === "failed"
+              ? {
+                  status,
+                  failure: makeProviderFailure({ message: report, class: "validation_error" }),
+                  failureItemOrdinal: 100,
+                }
+              : { status, failure: null }),
+          });
+          yield* Fiber.join(settled);
+          const { runs } = yield* orchestrator.getThreadProjection(threadId);
+          assert.equal(runs.find((run) => run.id === started.turn.runId)?.status, runStatus);
+        });
+        const cancel = (clientRequestId: string) =>
+          service.cancelTask(owner, { taskId: task.id, clientRequestId });
+        let stopEffects:
+          | Fiber.Fiber<number, EffectWorker.OrchestrationEffectWorkerError>
+          | undefined;
+        const holdUserQueue =
+          action === "stop" || (action === "cancel" && expected === "completed");
+        if (holdUserQueue) {
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("queue-child"),
+            threadId: childThreadId,
+            messageId: MessageId.make("message:queue-child"),
+            text: "Keep this user message in the queue",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            explicitQueue: true,
+            createdBy: "user",
+            creationSource: "web",
+          });
+        }
+        if (action === "stop") {
+          const childStopReached = yield* watch(
+            (event) =>
+              event.type === "turn-item.updated" &&
+              event.threadId === childThreadId &&
+              event.payload.type === "run_interrupt_request" &&
+              event.payload.providerTurnId !== null,
+          );
+          yield* orchestrator.dispatch({
+            type: "thread.stop",
+            commandId: CommandId.make("stop-parent"),
+            threadId: parentThreadId,
+          });
+          yield* endTurn(parentThreadId, "interrupted");
+          stopEffects = yield* worker.drain().pipe(Effect.forkScoped);
+          yield* Fiber.join(childStopReached);
+        } else {
+          yield* endTurn(parentThreadId, "completed");
+          yield* worker.drain();
+          if (handoff) {
+            const now = yield* DateTime.now;
+            // Project the workspace change without involving the worktree tooling.
+            yield* sink.writeWithEffects({
+              effects: [],
+              events: [
+                {
+                  id: EventId.make("event:moved-child"),
+                  type: "thread.metadata-updated",
+                  threadId: childThreadId,
+                  occurredAt: now,
+                  payload: { ...startedChild.thread, worktreePath: cwd, updatedAt: now },
+                },
+              ],
+            });
+          } else {
+            assert.equal((yield* cancel("cancel-first")).status, "cancel_requested");
+            assert.equal(
+              (yield* parentProjection).subagents[0]?.cancelledRunId,
+              (yield* childProjection).runs[0]?.id,
+            );
+            if (action === "restart") {
+              assert.equal((yield* childProjection).runs[0]?.status, "running");
+              assert.isNull((yield* parentProjection).subagents[0]?.result);
+              return task.id;
+            }
+            if (wakes === 1)
+              assert.equal((yield* cancel("cancel-second")).status, "cancel_requested");
+          }
+        }
+        if (action === "detach") {
+          const childRun = startedChild.runs[0]!;
+          const settled = yield* watch(
+            (event) =>
+              event.type === "run.updated" &&
+              event.payload.id === childRun.id &&
+              event.payload.completedAt !== null,
+          );
+          const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          yield* sessions.detach({
+            threadId: childThreadId,
+            providerSessionId: startedChild.providerThreads.find(
+              (thread) => thread.id === childRun.providerThreadId,
+            )!.providerSessionId!,
+          });
+          yield* Fiber.join(settled);
+        } else {
+          yield* endTurn(childThreadId, terminal, handoff ? expected : terminal);
+        }
+        if (action === "cancel" && expected === "completed") {
+          assert.isNull((yield* parentProjection).subagents[0]?.result);
+          const status = yield* service.taskStatus(owner, task.id);
+          assert.equal(status.status, "completed");
+          assert.include(status.summary ?? "", report);
+        }
+        if (action === "archive") {
+          const {
+            runs: [run],
+          } = yield* childProjection;
+          const now = yield* DateTime.now;
+          yield* sink.writeWithEffects({
+            effects: [],
+            events: [
+              {
+                id: EventId.make("event:child-cohort"),
+                type: "run.updated",
+                threadId: childThreadId,
+                runId: run!.id,
+                occurredAt: now,
+                payload: {
+                  ...run!,
+                  delegatedCompletion: { disposition: "open", delivery: null, nextGeneration: 1 },
+                },
+              },
+            ],
+          });
+          yield* orchestrator.dispatch({
+            type: "thread.archive",
+            commandId: CommandId.make("archive-child"),
+            threadId: childThreadId,
+          });
+          assert.equal((yield* childProjection).runs[0]?.status, "completed");
+        }
+        if (stopEffects !== undefined) yield* Fiber.join(stopEffects);
+        yield* worker.drain();
+        const child = yield* childProjection;
+        const run = child.runs[0]!;
+        assert.isString(run.checkpointId);
+        if (mode === "opencode-trial-rw-sandbox" || handoff) {
+          assert.equal(run.status, handoff ? expected : terminal);
+          assert.equal(child.nodes.find((node) => node.id === run.rootNodeId)?.status, run.status);
+          assert.equal(
+            child.attempts.find((attempt) => attempt.id === run.activeAttemptId)?.status,
+            run.status,
+          );
+        }
+        if (!handoff && expected === "completed") {
+          assert.isTrue(child.turnItems.some((item) => item.type === "run_interrupt_request"));
+          assert.isFalse(child.turnItems.some((item) => item.type === "run_interrupt_result"));
+        }
+        if (holdUserQueue) {
+          const held = child.runs.find((run) => run.userMessageId === "message:queue-child");
+          assert.equal(held?.status, "queued");
+          assert.isTrue(held?.queueHeld);
+        }
+        assert.equal((yield* parentProjection).subagents[0]?.status, expected);
+        if (action === "cancel") assert.equal((yield* cancel("cancel-settled")).status, expected);
+        const delivery = (yield* parentProjection).runs[0]?.delegatedCompletion?.delivery;
+        if (wakes === 1) {
+          assert.deepEqual(delivery?.taskIds, [task.id]);
+          assert.equal(delivery?.generation, 1);
+          // The MCP harness leaves continuations for the test to drive from their durable reservation.
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("completion-wake"),
+            threadId: parentThreadId,
+            messageId: delivery!.messageId,
+            text: "",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+            delegatedCompletion: {
+              parentRunId: parentRun.id,
+              generation: delivery!.generation,
+              taskIds: delivery!.taskIds,
+            },
+          });
+        } else {
+          assert.notExists(delivery);
+        }
+        const status = yield* service.taskStatus(owner, task.id);
+        assert.equal(status.status, expected);
+        if (!handoff && terminal !== "interrupted") assert.include(status.summary ?? "", report);
+        const wakeMessages = (yield* parentProjection).messages.filter(
+          (message) => message.delegatedCompletion !== undefined,
+        );
+        assert.lengthOf(wakeMessages, wakes);
+        for (const wake of wakeMessages) {
+          assert.include(wake.text, `[${expected}]`);
+          if (!handoff) assert.include(wake.text, report);
+        }
+        return task.id;
+      }).pipe(Effect.provide(makeLayer(false)));
+      if (action === "restart" || (action === "cancel" && wakes === 1)) {
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          yield* orchestrator.recoverDelegatedTasks;
+          const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+          const status = yield* service.taskStatus(owner, taskId);
+          assert.equal(status.status, expected);
+          assert.include(
+            status.summary ?? "",
+            action === "restart" ? "restarted before this OpenCode trial finished" : report,
+          );
+          const parent = yield* orchestrator.getThreadProjection(parentThreadId);
+          assert.equal(parent.subagents[0]?.status, expected);
+          if (action === "restart") assert.notExists(parent.runs[0]?.delegatedCompletion?.delivery);
+          assert.lengthOf(
+            parent.messages.filter((message) => message.delegatedCompletion !== undefined),
+            wakes,
+          );
+        }).pipe(Effect.provide(makeLayer(true)));
+      }
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

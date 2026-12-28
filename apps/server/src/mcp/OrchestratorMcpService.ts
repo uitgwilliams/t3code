@@ -75,6 +75,8 @@ import {
 } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
+  hasOpenCodeWriteTrialOption,
+  isCompletedOpenCodeWriteTrial,
   type ProviderInteractionMode,
   type RuntimeMode,
   ProviderRequestKind,
@@ -2487,9 +2489,17 @@ const make = Effect.gen(function* () {
       childControls,
       task,
     );
+    const resultRun = taskResultRun ?? childRun;
+    const publishedTrial = isCompletedOpenCodeWriteTrial(resultRun, childControls.providerThreads);
+    const stoppedAfterPublication =
+      publishedTrial &&
+      progress.onlyAwaitsUserRun &&
+      (task.cancelledRunId !== undefined || task.completionDelivery?.state === "disposed");
     const taskWorkState =
       followupRuns === undefined
-        ? progress.state
+        ? stoppedAfterPublication
+          ? "result_available"
+          : progress.state
         : !isTerminalTaskStatus(taskStatusForRun(taskResultRun))
           ? "working"
           : delegatedTaskAwaitsWork(followupRuns, childControls)
@@ -2497,6 +2507,7 @@ const make = Effect.gen(function* () {
             : "result_available";
     const heldForRestart =
       task.result === null &&
+      !stoppedAfterPublication &&
       taskWorkState === "result_available" &&
       (yield* threadManagement
         .delegatedTaskResultPending(task.childThreadId, childRun?.delegatedTaskId)
@@ -2513,7 +2524,7 @@ const make = Effect.gen(function* () {
     );
     const workState =
       task.result !== null ? "result_available" : heldForRestart ? "working" : taskWorkState;
-    const runStatus = taskStatusForRun(taskResultRun ?? childRun);
+    const runStatus = publishedTrial ? "completed" : taskStatusForRun(resultRun);
     const status =
       task.result !== null
         ? taskStatusForRun(
@@ -2527,6 +2538,7 @@ const make = Effect.gen(function* () {
         : workState === "result_available"
           ? // A cancelled or watch-stopped task's finished turn settles it as interrupted.
             runStatus === "completed" &&
+            !publishedTrial &&
             (task.cancelledRunId !== undefined ||
               (yield* delegatedTaskWatchStopped(childControls.thread, task.id)))
             ? "interrupted"
@@ -4077,8 +4089,15 @@ const make = Effect.gen(function* () {
       const parentTask = (yield* loadTasks(scope.thread.threadId, [input.taskId])).find(
         (task) => task.id === input.taskId && task.origin === "app_owned",
       );
+      // Let the finalizer decide delivery for an in-flight write trial: the cancel marker
+      // suppresses its wake if the trial actually stops, but copy-back may already be committed.
+      const preserveTrialDelivery =
+        parentTask?.driver === "opencode" &&
+        current.childRunId !== null &&
+        hasOpenCodeWriteTrialOption(current) &&
+        (current.status === "completed" || !isTerminalTaskStatus(current.status));
       const disposeCompletionDelivery =
-        parentTask?.completionDelivery?.state === "disposed"
+        preserveTrialDelivery || parentTask?.completionDelivery?.state === "disposed"
           ? Effect.void
           : threadManagement
               .dispatch({

@@ -7,6 +7,7 @@ import type {
   OrchestrationV2Run,
   OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
+import { isCompletedOpenCodeWriteTrial } from "@t3tools/contracts/providerPolicy";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -264,10 +265,11 @@ export const layer: Layer.Layer<
           ) {
             return;
           }
-          // A Stop accepted once the provider's turn had ended stored only its request: the
-          // terminal already wrote `completed` (or legacy `waiting`). That Stop still wins here.
+          // A late Stop still blocks follow-up work, but it cannot undo a published trial.
           const stopSignals =
-            !legacyWaiting && currentRun.status !== "completed"
+            !legacyWaiting &&
+            (currentRun.status !== "completed" ||
+              isCompletedOpenCodeWriteTrial(currentRun, [providerThread]))
               ? []
               : (yield* projections.getThreadRecords(input.threadId, ["turnItems"], {
                   turnItemTypes: ["run_interrupt_request", "run_interrupt_result"],

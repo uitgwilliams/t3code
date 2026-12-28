@@ -7,6 +7,7 @@ import * as Schema from "effect/Schema";
 
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 import type { ModelSelection } from "./modelSelection.ts";
+import type { OrchestrationV2ProviderThread, OrchestrationV2Run } from "./orchestrationV2.ts";
 
 export const ProviderApprovalPolicy = Schema.Literals([
   "untrusted",
@@ -30,11 +31,27 @@ export const OpenCodeTrialSandboxMode = Schema.Literals([
 ]);
 export type OpenCodeTrialSandboxMode = typeof OpenCodeTrialSandboxMode.Type;
 
-export function hasOpenCodeWriteTrialOption(selection: ModelSelection): boolean {
+export function hasOpenCodeWriteTrialOption(selection: {
+  readonly options?: ModelSelection["options"];
+}): boolean {
   const options = selection.options?.filter(
     (option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION,
   );
   return options?.length === 1 && options[0]?.value === "opencode-trial-rw-sandbox";
+}
+
+/** The OpenCode adapter awaits copy-back before reporting a write trial as completed. */
+export function isCompletedOpenCodeWriteTrial(
+  run: Pick<OrchestrationV2Run, "status" | "modelSelection" | "providerThreadId"> | undefined,
+  providerThreads: ReadonlyArray<Pick<OrchestrationV2ProviderThread, "id" | "driver">>,
+): boolean {
+  return (
+    run?.status === "completed" &&
+    hasOpenCodeWriteTrialOption(run.modelSelection) &&
+    providerThreads.some(
+      (thread) => thread.id === run.providerThreadId && thread.driver === "opencode",
+    )
+  );
 }
 
 export const RuntimeMode = Schema.Literals([
