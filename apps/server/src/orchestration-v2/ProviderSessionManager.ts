@@ -81,6 +81,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as AgentPullRequestEnds from "./AgentPullRequestEnds.ts";
+import { hasOpenCodeTrialOption } from "./CommandPolicy.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
 import {
@@ -398,6 +399,7 @@ export class ProviderSessionManagerV2 extends Context.Service<
 
 interface LiveSessionEntry {
   readonly openedCwd: string | null;
+  readonly isOpenCodeTrial: boolean;
   readonly attachedThreadIds: ReadonlySet<ThreadId>;
   readonly lastDetachedThreadId?: ThreadId;
   readonly loadedProviderThreadKeyByThread: ReadonlyMap<ThreadId, string>;
@@ -4032,6 +4034,21 @@ export const layerWithOptions = (
                 instanceId: input.modelSelection.instanceId,
                 expectedDriver: input.expectedDriver,
               };
+              const isOpenCodeTrial =
+                hasOpenCodeTrialOption(input.modelSelection) &&
+                (existing?.runtime.driver ??
+                  input.expectedDriver ??
+                  (yield* lookupAdapter(target)).driver) === "opencode";
+              if (
+                isOpenCodeTrial &&
+                input.providerSessionId ===
+                  idAllocator.derive.providerSession({ providerInstanceId: target.instanceId })
+              ) {
+                return yield* new ProviderSessionOpenError({
+                  ...target,
+                  cause: "This saved OpenCode trial used a shared session. Start a new trial turn.",
+                });
+              }
               if (existing !== undefined) {
                 yield* checkDriver(target, existing.runtime.driver);
               }
@@ -4064,6 +4081,7 @@ export const layerWithOptions = (
               // Shared sessions may legitimately serve threads in different directories.
               const workspaceChanged =
                 existing !== undefined &&
+                !existing.isOpenCodeTrial &&
                 !existing.supportsMultipleProviderThreads &&
                 existing.attachedThreadIds.has(input.threadId) &&
                 existing.openedCwd !== cwd;
@@ -4229,10 +4247,12 @@ export const layerWithOptions = (
                 readyCompactions,
               );
               const shared =
+                !isOpenCodeTrial &&
                 runtime.providerSession.capabilities.sessions
                   .supportsMultipleProviderThreadsPerSession;
               const entry: LiveSessionEntry = {
                 openedCwd: cwd,
+                isOpenCodeTrial,
                 attachedThreadIds: new Set([input.threadId]),
                 loadedProviderThreadKeyByThread: new Map(),
                 mcpCredentialIdByThread:

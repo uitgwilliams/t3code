@@ -2567,6 +2567,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       ),
     );
 
+  const trialProviderSessionId = (providerInstanceId: ProviderInstanceId, threadId: ThreadId) =>
+    idAllocator.derive.providerSession({ providerInstanceId, trialThreadId: threadId });
+
+  const trialProviderSessionIdFor = (
+    driver: ProviderDriverKind,
+    selection: ModelSelection,
+    threadId: ThreadId,
+  ) =>
+    driver === "opencode" && hasOpenCodeTrialOption(selection)
+      ? trialProviderSessionId(selection.instanceId, threadId)
+      : undefined;
+
   const providerSessionIdFor = (input: {
     readonly adapter: ProviderAdapter.ProviderAdapter["Service"];
     readonly providerInstanceId: ProviderInstanceId;
@@ -4255,6 +4267,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           })
           .pipe(mapQueuedStartError));
       const providerSessionId =
+        trialProviderSessionIdFor(
+          queuedProviderThread.driver,
+          queuedRun.modelSelection,
+          threadId,
+        ) ??
         (!canResumeAcrossInstances &&
         queuedProviderThread.providerSessionId !== null &&
         !switchPlan?.releaseProviderSessionIds.includes(queuedProviderThread.providerSessionId)
@@ -9221,6 +9238,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* readProviderThreadsRetiredByCompaction(input.projection),
       ).find((candidate) => candidate.id !== providerThread.id);
       const targetProviderSessionId =
+        trialProviderSessionIdFor(
+          targetAdapter.driver,
+          input.modelSelection,
+          input.command.threadId,
+        ) ??
         existingTargetProviderThread?.providerSessionId ??
         (yield* mapDispatchError(input.command)(
           providerSessionIdFor({
@@ -11472,6 +11494,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
       );
       const providerSessionId =
+        trialProviderSessionIdFor(adapter.driver, modelSelection, command.threadId) ??
         reusableProviderThread?.providerSessionId ??
         (yield* mapDispatchError(command)(
           providerSessionIdFor({
@@ -11929,6 +11952,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           )[0]
         : activeProviderThread;
     const providerSessionId =
+      trialProviderSessionIdFor(adapter.driver, modelSelection, command.threadId) ??
       (canResumeAcrossInstances ? undefined : targetProviderThread?.providerSessionId) ??
       (yield* mapDispatchError(command)(
         providerSessionIdFor({
@@ -20024,7 +20048,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             if (
               session.status === "stopped" ||
               session.status === "error" ||
-              session.capabilities.sessions.supportsMultipleProviderThreadsPerSession
+              (session.capabilities.sessions.supportsMultipleProviderThreadsPerSession &&
+                session.id !== trialProviderSessionId(session.providerInstanceId, childThreadId))
             )
               continue;
             // A resumed Claude subagent or a command past its wait limit can still

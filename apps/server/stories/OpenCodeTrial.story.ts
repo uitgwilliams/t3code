@@ -1,5 +1,6 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
+import type { ProviderSessionId } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as Effect from "effect/Effect";
@@ -36,54 +37,64 @@ const open = (threadId: typeof child, operation: typeof Provider.openSession, cw
   Story.succeed(operation),
 ];
 
+const startParent = [
+  Story.when(Thread.create(parent)),
+  Story.when(Thread.send(parent, "delegate work")),
+  ...open(parent, story.providers.codex.openSession),
+  Story.turnStarts(parent, "delegate work"),
+];
+
+function startTrial(thread: typeof child, cwd: string, modelSelection = trial) {
+  const delegate = Thread.delegate(parent, "trial task", {
+    as: thread,
+    completionWake: "settled_only",
+  });
+  const request: CommandBuilder = {
+    ...delegate,
+    build: Effect.fn("OpenCodeTrialStory.delegate")(function* (ctx, threadId) {
+      const command = yield* delegate.build(ctx, threadId, threadId);
+      if (command.type !== "delegated_task.request")
+        return yield* Effect.die("Expected a local task");
+      return {
+        ...command,
+        modelSelection,
+        workspaceStrategy: { type: "worktree" as const, baseRef: "main" },
+      };
+    }),
+  };
+  const release: CommandBuilder = {
+    _tag: "CommandBuilder",
+    label: "finish preparing worktree",
+    threadId: thread,
+    build: Effect.fn("OpenCodeTrialStory.release")(function* (ctx, threadId) {
+      const projection = yield* projectionOf(ctx.orchestrator, threadId);
+      return {
+        type: "prepared-run.release" as const,
+        commandId: ctx.nextCommandId("release"),
+        threadId,
+        runId: projection.runs[0]!.id,
+      };
+    }),
+  };
+  return [
+    Story.when(request),
+    Story.when(Thread.updateMetadata(thread, { worktreePath: cwd, branch: "trial" })),
+    Story.when(release),
+    ...open(thread, story.providers.opencode.openSession, cwd),
+    Story.turnStarts(thread, /trial task$/),
+  ];
+}
+
+const trialWorktree = Effect.fn("OpenCodeTrialStory.worktree")(function* () {
+  return yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
+    prefix: "t3-trial-worktree-",
+  });
+});
+
 const withTrial = Effect.fn("OpenCodeTrialStory.withTrial")(
   function* (steps: (cwd: string) => ReadonlyArray<Steps>) {
-    const cwd = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped({
-      prefix: "t3-trial-worktree-",
-    });
-    const delegate = Thread.delegate(parent, "trial task", {
-      as: child,
-      completionWake: "settled_only",
-    });
-    const startTrial: CommandBuilder = {
-      ...delegate,
-      build: Effect.fn("OpenCodeTrialStory.delegate")(function* (ctx, threadId) {
-        const command = yield* delegate.build(ctx, threadId, threadId);
-        if (command.type !== "delegated_task.request")
-          return yield* Effect.die("Expected a local task");
-        return {
-          ...command,
-          modelSelection: trial,
-          workspaceStrategy: { type: "worktree" as const, baseRef: "main" },
-        };
-      }),
-    };
-    const release: CommandBuilder = {
-      _tag: "CommandBuilder",
-      label: "finish preparing worktree",
-      threadId: child,
-      build: Effect.fn("OpenCodeTrialStory.release")(function* (ctx, threadId) {
-        const projection = yield* projectionOf(ctx.orchestrator, threadId);
-        return {
-          type: "prepared-run.release" as const,
-          commandId: ctx.nextCommandId("release"),
-          threadId,
-          runId: projection.runs[0]!.id,
-        };
-      }),
-    };
-    yield* story(
-      Story.when(Thread.create(parent)),
-      Story.when(Thread.send(parent, "delegate work")),
-      open(parent, story.providers.codex.openSession),
-      Story.turnStarts(parent, "delegate work"),
-      Story.when(startTrial),
-      Story.when(Thread.updateMetadata(child, { worktreePath: cwd, branch: "trial" })),
-      Story.when(release),
-      open(child, story.providers.opencode.openSession, cwd),
-      Story.turnStarts(child, /trial task$/),
-      ...steps(cwd),
-    );
+    const cwd = yield* trialWorktree();
+    yield* story(...startParent, ...startTrial(child, cwd), ...steps(cwd));
   },
   Effect.scoped,
   Effect.provide(NodeServices.layer),
@@ -167,15 +178,130 @@ it.effect("starts a marked follow-up after releasing the trial session", () =>
   ]),
 );
 
-it.effect("starts an ordinary OpenCode thread", () => {
-  const normal = Thread.ref("ordinary");
-  return story(
-    Story.when(Thread.create(normal, { modelSelection: ordinary })),
-    Story.when(Thread.send(normal, "ordinary prompt")),
-    open(normal, story.providers.opencode.openSession),
-    Story.turnStarts(normal, "ordinary prompt"),
-    Story.runs(normal, ["running"]),
-  );
+it.effect.each(["trial first", "ordinary first"] as const)(
+  "keeps ordinary threads on the same shared session ($0)",
+  (order) =>
+    Effect.gen(function* () {
+      const cwd = yield* trialWorktree();
+      const first = Thread.ref("first-ordinary");
+      const second = Thread.ref("second-ordinary");
+      const startOrdinary = [
+        Story.when(Thread.create(first, { modelSelection: ordinary })),
+        Story.when(Thread.send(first, "ordinary prompt")),
+        ...open(first, story.providers.opencode.openSession),
+        Story.turnStarts(first, "ordinary prompt"),
+      ];
+      yield* story(
+        ...startParent,
+        ...(order === "trial first"
+          ? [...startTrial(child, cwd), ...startOrdinary]
+          : [...startOrdinary, ...startTrial(child, cwd)]),
+        Story.when(Thread.create(second, { modelSelection: ordinary })),
+        Story.when(Thread.send(second, "another ordinary prompt")),
+        Story.turnStarts(second, "another ordinary prompt"),
+        completedAndReleased.flat(),
+        ...[first, second].flatMap((thread) => [
+          Story.runs(thread, ["running"]),
+          Story.projection(thread, ({ providerSessions }) => {
+            assert.deepEqual(
+              providerSessions.map(({ id }) => id),
+              ["provider-session:provider-instance:opencode:shared"],
+            );
+            assert.isTrue(providerSessions.some(({ status }) => status === "ready"));
+          }),
+        ]),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect.each(["completion", "failure", "cancellation"] as const)(
+  "keeps a write trial running when another trial closes after $0",
+  (reason) =>
+    Effect.gen(function* () {
+      const firstCwd = yield* trialWorktree();
+      const secondCwd = yield* trialWorktree();
+      const thirdCwd = yield* trialWorktree();
+      const second = Thread.ref("write-trial");
+      const third = Thread.ref("third-trial");
+      const writeTrial = {
+        ...trial,
+        options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" }],
+      };
+      const closeFirst =
+        reason === "completion"
+          ? [Story.emit(Provider.turnCompleted(child))]
+          : reason === "failure"
+            ? [
+                Story.emit(
+                  Provider.turnFailed(child, {
+                    message: "Trial process failed",
+                    class: "transport_error",
+                  }),
+                ),
+                Story.emit(Provider.streamEnded(child)),
+              ]
+            : [
+                Story.when(Thread.interrupt(child)),
+                ...Story.turnInterrupts(child),
+                Story.emit(Provider.streamEnded(child)),
+              ];
+      let firstSessionId: ProviderSessionId | undefined;
+      yield* story(
+        ...startParent,
+        ...startTrial(child, firstCwd),
+        Story.projection(child, ({ providerSessions }) => {
+          firstSessionId = providerSessions[0]?.id;
+          assert.isDefined(firstSessionId);
+        }),
+        ...startTrial(second, secondCwd, writeTrial),
+        Story.projection(second, ({ providerSessions }) => {
+          assert.lengthOf(providerSessions, 1);
+          assert.notEqual(providerSessions[0]?.id, firstSessionId);
+          assert.equal(providerSessions[0]?.cwd, secondCwd);
+        }),
+        ...startTrial(third, thirdCwd),
+        Story.runs(child, ["running"]),
+        Story.runs(second, ["running"]),
+        Story.runs(third, ["running"]),
+        ...closeFirst,
+        Story.events(child, (events) => {
+          const update = events
+            .flatMap((event) => (event.type === "provider-session.updated" ? [event.payload] : []))
+            .at(-1);
+          assert.equal(update?.id, firstSessionId);
+          assert.oneOf(update?.status, ["stopped", "error"]);
+        }),
+        Story.runs(second, ["running"]),
+        Story.runs(third, ["running"]),
+        Story.emit(Provider.turnCompleted(second)),
+        Story.runs(second, ["completed"]),
+        Story.emit(Provider.turnCompleted(third)),
+        Story.runs(third, ["completed"]),
+      );
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
+
+it.effect("uses the saved trial session ID after startup recovery", () => {
+  let savedSessionId: ProviderSessionId | undefined;
+  return withTrial((cwd) => [
+    Story.projection(child, ({ providerSessions }) => {
+      savedSessionId = providerSessions[0]?.id;
+      assert.isDefined(savedSessionId);
+    }),
+    completedAndReleased.flat(),
+    Story.reconcile("startup"),
+    Story.turnStarts(parent),
+    Story.when(Thread.send(child, "after startup", { modelSelection: trial })),
+    open(child, story.providers.opencode.openSession, cwd),
+    Story.turnStarts(child, /after startup$/),
+    Story.projection(child, ({ providerThreads, providerSessions }) => {
+      assert.deepEqual(
+        providerSessions.map(({ id }) => id),
+        [savedSessionId],
+      );
+      assert.equal(providerThreads.at(-1)?.providerSessionId, savedSessionId);
+    }),
+  ]);
 });
 
 it.effect("remembers a trial run after editing its queued selection", () => {
