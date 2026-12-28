@@ -162,7 +162,7 @@ Queued messages appear at the end of the thread (web/desktop) or above the compo
 - **Edit**: Opens the message and its attachments in the composer without losing your existing draft.
 - **Remove**: Cancels the queued message.
 
-Messages you type move ahead of waiting automated messages unless you reorder the queue.
+If no typed message is waiting, a new typed message goes ahead of waiting agent messages, even one moved to the front by hand. Otherwise it goes just after the last waiting typed message.
 
 If you stop the agent or the server restarts, queued messages pause in order. Click **Resume** in an empty composer (or send a new message) to continue. When the provider supports native continuation, **Resume** continues without sending a new prompt.
 

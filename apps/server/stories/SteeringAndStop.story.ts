@@ -16,6 +16,7 @@ import type {
   OrchestrationV2InternalCommand,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProjectionStoreReadError } from "../src/orchestration-v2/ProjectionStore.ts";
+import { AuthenticatedInput } from "../src/orchestration-v2/Orchestrator.ts";
 import { threadPullRequestsOf } from "../src/sourceControl/threadPullRequests.ts";
 import {
   projectionOf,
@@ -226,6 +227,88 @@ describe("Spec: Steering & Completion Races", () => {
       );
     },
   );
+
+  for (const outcome of ["declined", "unread"] as const) {
+    for (const variant of [
+      "basic",
+      "later typed send",
+      "earlier typed send",
+      "two steers",
+    ] as const) {
+      it.effect(`keeps a ${outcome} typed steer in order with ${variant}`, () => {
+        const thread = Thread.ref("typed-steer-order");
+        const earlier = variant === "earlier typed send" ? ["before"] : [];
+        const steers = variant === "two steers" ? ["steer one", "steer two"] : ["steer one"];
+        const later = variant === "later typed send" ? ["later"] : [];
+        const steerResult =
+          outcome === "declined"
+            ? [Story.fail(Provider.steerTurn, Provider.steerDeclined())]
+            : [
+                Story.succeed(Provider.steerTurn),
+                Story.emit(Provider.steerUpdated(thread, { status: "pending" })),
+              ];
+        return story(
+          Story.runningTurn(thread, "active"),
+          Story.when(
+            Thread.queue(thread, "agent A", { createdBy: "agent", creationSource: "mcp" }),
+            ...earlier.map((text) => Thread.queue(thread, text)),
+            Thread.steer(thread, "steer one"),
+          ),
+          Story.call(Provider.steerTurn, { threadId: thread, text: "steer one" }),
+          ...(variant === "two steers" ? [] : [Story.when(Thread.queue(thread, "typed"))]),
+          ...steerResult,
+          ...(variant === "two steers"
+            ? [
+                Story.when(Thread.steer(thread, "steer two")),
+                Story.call(Provider.steerTurn, { threadId: thread, text: "steer two" }),
+                Story.when(Thread.queue(thread, "typed")),
+                ...steerResult,
+              ]
+            : []),
+          ...(outcome === "declined"
+            ? later.map((text) => Story.when(Thread.queue(thread, text)))
+            : []),
+          Story.emit(Provider.turnCompleted(thread)),
+          Story.turnStarts(thread, earlier[0] ?? "steer one"),
+          ...(outcome === "unread"
+            ? later.map((text) => Story.when(Thread.queue(thread, text)))
+            : []),
+          Story.emit(Provider.turnCompleted(thread)),
+          ...[...earlier, ...steers, "typed", ...later, /\bagent A$/]
+            .slice(1)
+            .flatMap((text) => [
+              Story.turnStarts(thread, text),
+              Story.emit(Provider.turnCompleted(thread)),
+            ]),
+        );
+      });
+    }
+  }
+
+  it.effect("keeps a requeued agent-session steer behind a typed send", () => {
+    const thread = Thread.ref("agent-steer-order");
+    return story(
+      Story.runningTurn(thread, "active"),
+      Story.when(
+        Thread.queue(thread, "agent A", { createdBy: "agent", creationSource: "mcp" }),
+        Thread.steer(thread, "agent steer"),
+      ),
+      Story.call(Provider.steerTurn, { threadId: thread, text: "agent steer" }),
+      Story.fail(Provider.steerTurn, Provider.steerDeclined()),
+      Story.when(Thread.queue(thread, "typed", { creationSource: "server" })),
+      Story.emit(Provider.turnCompleted(thread)),
+      ...["typed", /\bagent A$/, /\bagent steer$/].flatMap((text) => [
+        Story.turnStarts(thread, text),
+        Story.emit(Provider.turnCompleted(thread)),
+      ]),
+    ).pipe(
+      Effect.provideService(AuthenticatedInput, {
+        status: "unverified",
+        reason: "agent-origin",
+        transportClass: "unknown",
+      }),
+    );
+  });
 
   it.effect(
     "queues a steering message when the provider supports neither native steering nor interrupt-restart",
