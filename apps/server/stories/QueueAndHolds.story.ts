@@ -9,6 +9,7 @@ import type { OrchestrationV2InternalCommand } from "@t3tools/contracts/orchestr
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Effect from "effect/Effect";
 
+import { AuthenticatedInput } from "../src/orchestration-v2/Orchestrator.ts";
 import { threadPullRequestsOf } from "../src/sourceControl/threadPullRequests.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 import {
@@ -69,6 +70,116 @@ const altModel = { instanceId: ProviderInstanceId.make("codex_alt"), model: "gpt
 const claudeModel = { instanceId: ProviderInstanceId.make("claude"), model: "claude-sonnet-4-6" };
 
 describe("Spec: Queue and Holds", () => {
+  it.effect("delivers typed messages in order before waiting agents and a finished child", () => {
+    const story = Story.make({ name: "queue-typed-before-child" });
+    const parent = Thread.ref("typed-parent");
+    const child = Thread.ref("typed-child");
+    const agent = { createdBy: "agent", creationSource: "mcp" } as const;
+    return story(
+      Story.runningTurn(parent, "active"),
+      Story.when(Thread.delegate(parent, "child work", { as: child, completionWake: "always" })),
+      Story.turnStarts(child, /child work/),
+      Story.when(
+        Thread.queue(parent, "agent one", agent),
+        Thread.queue(parent, "agent two", agent),
+      ),
+      Story.emit(Provider.assistantMessage(child, "WORK_FINISHED")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.call(Provider.steerTurn, { threadId: parent, delegatedCompletion: true }),
+      Story.fail(Provider.steerTurn, Provider.steerDeclined()),
+      Story.runs(parent, ["running", "queued", "queued", "queued"]),
+      Story.when(Thread.queue(parent, "typed one"), Thread.queue(parent, "typed two")),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.turnStarts(parent, "typed one"),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.turnStarts(parent, "typed two"),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.turnStarts(parent, /WORK_FINISHED/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.turnStarts(parent, /\bagent one$/),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.turnStarts(parent, /\bagent two$/),
+      Story.emit(Provider.turnCompleted(parent)),
+    );
+  });
+
+  it.effect.each(["failure", "restart"] as const)(
+    "keeps manual placement through %s and Resume after another typed message",
+    (hold) => {
+      const story = Story.make({
+        name: `queue-typed-${hold}`,
+        continueThreadsAfterServerUpdate: false,
+      });
+      const thread = Thread.ref("typed-reorder");
+      return story(
+        Story.runningTurn(thread, "active"),
+        Story.when(
+          Thread.queue(thread, "moved agent", { createdBy: "agent", creationSource: "mcp" }),
+          Thread.queue(thread, "typed one"),
+        ),
+        Story.projection(thread, (p) => {
+          assert.equal(p.runs[2]?.queuePosition, 1);
+        }),
+        Story.when(Thread.reorderQueued(thread, 1, 0)),
+        Story.when(
+          Thread.queue(thread, "scheduled", {
+            scheduledTaskId: ScheduledTaskId.make("task:queued"),
+          }),
+          Thread.queue(thread, "typed two"),
+          Thread.queue(thread, "later agent", { createdBy: "agent", creationSource: "mcp" }),
+        ),
+        hold === "restart"
+          ? Story.reconcile("startup")
+          : Story.emit(Provider.turnFailed(thread, { message: "HTTP 502" })),
+        Story.runs(thread, [
+          hold === "restart" ? "cancelled" : "failed",
+          "queued:held",
+          "queued:held",
+          "queued:held",
+          "queued:held",
+          "queued:held",
+        ]),
+        Story.when(Thread.resumeQueue(thread)),
+        ...[/\bmoved agent$/, "typed one", "typed two", /\bscheduled$/, /\blater agent$/].flatMap(
+          (text) => [Story.turnStarts(thread, text), Story.emit(Provider.turnCompleted(thread))],
+        ),
+      );
+    },
+  );
+
+  it.effect("leaves agent-session sends behind waiting messages despite their user stamp", () => {
+    const story = Story.make({ name: "queue-agent-session" });
+    const thread = Thread.ref("agent-session");
+    return story(
+      Story.runningTurn(thread, "active"),
+      Story.when(
+        Thread.queue(thread, "first agent", { createdBy: "agent", creationSource: "mcp" }),
+        Thread.queue(thread, "headless agent"),
+        Thread.queue(thread, "forwarded user", { creationSource: "server" }),
+      ),
+      Story.projection(thread, (p) => {
+        const headless = p.messages.find((message) => message.text === "headless agent");
+        assert.equal(headless?.createdBy, "user");
+        assert.equal(
+          headless?.authenticatedEvidence?.status === "unverified" &&
+            headless.authenticatedEvidence.reason,
+          "agent-origin",
+        );
+      }),
+      Story.emit(Provider.turnCompleted(thread)),
+      ...["forwarded user", /\bfirst agent$/, "headless agent"].flatMap((text) => [
+        Story.turnStarts(thread, text),
+        Story.emit(Provider.turnCompleted(thread)),
+      ]),
+    ).pipe(
+      Effect.provideService(AuthenticatedInput, {
+        status: "unverified",
+        reason: "agent-origin",
+        transportClass: "unknown",
+      }),
+    );
+  });
+
   it.effect.each(["provider_error", "usage_limit"] as const)(
     "holds a queued message after a %s failure until resumed or reset passes",
     (failureClass) => {
@@ -349,7 +460,7 @@ describe("Spec: Queue and Holds", () => {
           }),
           Thread.queue(t1, "queued-user"),
         ),
-        // Wake notifications stay ahead of user-queued messages.
+        // The reorder command cannot target a wake notification.
         Story.when(Thread.reorderQueued(t1, 1, 0)),
         Story.rejected("OrchestratorDispatchError", /cannot be reordered ahead/),
 

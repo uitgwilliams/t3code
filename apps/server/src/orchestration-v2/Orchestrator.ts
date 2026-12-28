@@ -289,7 +289,11 @@ import { makeInterruptResultTurnItem } from "./runInterruptResult.ts";
 import { BackgroundCompactions } from "./BackgroundCompactionService.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2, ProviderSwitchPlanError } from "./ProviderSwitchService.ts";
-import { isAutomaticCompletionRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import {
+  isAutomaticCompletionRun,
+  isPersonTypedMessage,
+  queuedRunsInDeliveryOrder,
+} from "./QueuedRunOrder.ts";
 import { isRuntimePolicyAboveCeilingError, RuntimePolicyV2 } from "./RuntimePolicy.ts";
 import {
   endOrphanedNativeSubagent,
@@ -2607,6 +2611,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command: OrchestrationV2ServerCommand,
       event: Omit<Event, "id">,
       answerEvidence?: UnboundAnswerEvidence,
+      agentOriginatedSteer?: boolean,
     ) {
       const eventId = yield* mapDispatchError(command)(
         idAllocator.allocate.event({
@@ -2624,15 +2629,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (domainEvent.type === "message.updated" && domainEvent.payload.role === "user") {
         const message = domainEvent.payload;
         if (
-          command.type === "message.dispatch" &&
-          message.id === command.messageId &&
-          isDirectInputCommand(command)
+          agentOriginatedSteer === true ||
+          (command.type === "message.dispatch" &&
+            message.id === command.messageId &&
+            isDirectInputCommand(command))
         ) {
-          const evidence = messageEvidence(
-            message,
-            yield* AuthenticatedInput,
-            yield* AcceptedAttachmentDigests,
-          );
+          const evidence =
+            agentOriginatedSteer === true
+              ? unverifiedInput("agent-origin")
+              : messageEvidence(
+                  message,
+                  yield* AuthenticatedInput,
+                  yield* AcceptedAttachmentDigests,
+                );
           return {
             ...event,
             id: eventId,
@@ -2671,9 +2680,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     <Event extends OrchestrationV2DomainEvent>(
       event: Omit<Event, "id">,
       answerEvidence?: UnboundAnswerEvidence,
+      agentOriginatedSteer?: boolean,
     ) =>
       Effect.gen(function* () {
-        const withId = yield* makeEvent(command, event, answerEvidence);
+        const withId = yield* makeEvent(command, event, answerEvidence, agentOriginatedSteer);
         yield* Ref.update(events, (existing) => [...existing, withId]);
         return withId;
       });
@@ -9801,13 +9811,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const retriedPrWake = prWake && command.steerFollowUpOfRunId !== undefined;
     let holdPrWake = false;
     let steerItems = projection.turnItems;
-    // An answer declined as a steer comes back as a follow-up of its stored message.
-    const askedOn =
-      options?.askingProviderThreadId ??
-      (command.steerFollowUpOfRunId === undefined
+    const steerFollowUpMessage =
+      command.steerFollowUpOfRunId === undefined
         ? undefined
-        : projection.messages.find((message) => message.id === command.messageId)
-            ?.askingProviderThreadId);
+        : projection.messages.find((message) => message.id === command.messageId);
+    // An answer declined as a steer comes back as a follow-up of its stored message.
+    const askedOn = options?.askingProviderThreadId ?? steerFollowUpMessage?.askingProviderThreadId;
     const askingSession = askingScheduledSession(projection, askedOn);
     const askingProviderThreadId = askingSession?.id;
     const launchNotice = isLaunchCompletion(command);
@@ -9831,9 +9840,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (
         source === undefined ||
         command.dispatchMode.type !== "queue_after_active" ||
-        !projection.messages.some(
-          (message) => message.id === command.messageId && message.runId === source.id,
-        ) ||
+        steerFollowUpMessage?.runId !== source.id ||
         projection.thread.archivedAt !== null ||
         projection.thread.deletedAt !== null ||
         (retriedPrWake
@@ -11052,14 +11059,31 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                 itemId: idAllocator.derive.userTurnItem({ messageId: command.messageId }),
               })
               .pipe(mapDispatchError(command)));
-      let steerFollowUpQueuePosition: number | undefined;
-      if (command.steerFollowUpAfterRunOrdinal !== undefined) {
-        const afterRunOrdinal = command.steerFollowUpAfterRunOrdinal;
+      const afterRunOrdinal = command.steerFollowUpAfterRunOrdinal;
+      const steerEvidence = steerFollowUpMessage?.authenticatedEvidence;
+      const personTyped =
+        afterRunOrdinal !== undefined
+          ? isPersonTypedMessage(steerFollowUpMessage, steerEvidence)
+          : queuedRunStop === undefined &&
+            steerWhenReadyRunId === undefined &&
+            isPersonTypedMessage(
+              { ...command, role: "user", notification, delegatedCompletion },
+              isDirectInputCommand(command) ? yield* AuthenticatedInput : undefined,
+            );
+      const typedIds = personTyped
+        ? new Set(
+            projection.messages
+              .filter((message) => isPersonTypedMessage(message, message.authenticatedEvidence))
+              .map((message) => message.id),
+          )
+        : undefined;
+      let earlierSteerItemIds: Set<string> | undefined;
+      if (afterRunOrdinal !== undefined) {
         const steerItemId = idAllocator.derive.userTurnItem({ messageId: command.messageId });
         const steerOrdinal =
           (steerItems.find((item) => item.id === steerItemId) ?? existingItem)?.ordinal ?? -1;
         // Earlier declined steers have newer runs but retain their original turn-item ordinals.
-        const earlierSteerItemIds = new Set(
+        earlierSteerItemIds = new Set(
           steerItems.flatMap((item) =>
             (item.type === "user_message" || item.type === "notification") &&
             item.ordinal < steerOrdinal
@@ -11067,21 +11091,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               : [],
           ),
         );
-        steerFollowUpQueuePosition =
-          Math.max(
-            0,
-            ...projection.runs
-              .filter(
-                (candidate) =>
-                  candidate.status === "queued" &&
-                  (candidate.ordinal <= afterRunOrdinal ||
-                    earlierSteerItemIds.has(
-                      idAllocator.derive.userTurnItem({ messageId: candidate.userMessageId }),
-                    )),
-              )
-              .map((candidate) => candidate.queuePosition ?? candidate.ordinal),
-          ) + 1;
       }
+      const insertQueuePosition =
+        afterRunOrdinal === undefined && typedIds === undefined
+          ? undefined
+          : projection.runs.reduce(
+              (last, queued) =>
+                queued.status === "queued" &&
+                (typedIds === undefined || typedIds.has(queued.userMessageId)) &&
+                (afterRunOrdinal === undefined ||
+                  queued.ordinal <= afterRunOrdinal ||
+                  earlierSteerItemIds?.has(
+                    idAllocator.derive.userTurnItem({ messageId: queued.userMessageId }),
+                  ))
+                  ? Math.max(last, queued.queuePosition ?? queued.ordinal)
+                  : last,
+              0,
+            ) + 1;
       const retryPrWake =
         retriedPrWake &&
         !holdPrWake &&
@@ -11117,7 +11143,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         queuePosition:
           queuedRunStop !== undefined
             ? 1
-            : (steerFollowUpQueuePosition ??
+            : (insertQueuePosition ??
               Math.max(
                 0,
                 ...projection.runs
@@ -11222,11 +11248,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         occurredAt: now,
         payload: run,
       });
-      if (steerFollowUpQueuePosition !== undefined) {
+      if (insertQueuePosition !== undefined) {
+        const automaticIds =
+          afterRunOrdinal !== undefined
+            ? undefined
+            : new Set(
+                projection.messages
+                  .filter((message) => message.delegatedCompletion || message.notification)
+                  .map((message) => message.id),
+              );
         for (const queued of projection.runs) {
           if (
             queued.status !== "queued" ||
-            (queued.queuePosition ?? queued.ordinal) < steerFollowUpQueuePosition
+            (queued.queuePosition ?? queued.ordinal) < insertQueuePosition ||
+            automaticIds?.has(queued.userMessageId)
           )
             continue;
           yield* emitEvent({
@@ -11273,15 +11308,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           payload: checkpointScope,
         });
       }
-      yield* emitEvent({
-        type: "message.updated",
-        threadId: command.threadId,
-        runId,
-        nodeId: rootNodeId,
-        providerInstanceId: modelSelection.instanceId,
-        occurredAt: now,
-        payload: message,
-      });
+      yield* emitEvent(
+        {
+          type: "message.updated",
+          threadId: command.threadId,
+          runId,
+          nodeId: rootNodeId,
+          providerInstanceId: modelSelection.instanceId,
+          occurredAt: now,
+          payload: message,
+        },
+        undefined,
+        steerEvidence?.status === "unverified" && steerEvidence.reason === "agent-origin",
+      );
       if (existingItem?.type === "user_message") {
         yield* emitEvent({
           type: "turn-item.updated",

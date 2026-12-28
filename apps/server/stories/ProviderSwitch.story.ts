@@ -1034,6 +1034,7 @@ describe("Spec: Provider Switch & Context Handoff", () => {
         ),
         Story.when(Thread.queue(t, "queued reply", { modelSelection: claudeModel })),
         Story.when(Thread.queue(t, "second reply", { modelSelection: claudeModel })),
+        Story.when(Thread.reorderQueued(t, 2, 0)),
         Story.emit(Provider.assistantMessage(t, "CODEX_PLAN")),
         Story.emit(Provider.turnCompleted(t)),
         Story.call(codex.unloadThread, { threadId: t }),

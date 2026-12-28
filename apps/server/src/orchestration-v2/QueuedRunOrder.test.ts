@@ -17,6 +17,46 @@ const notification = {
 
 describe("queued run delivery order", () => {
   it.each([
+    { name: "missing evidence", priority: true },
+    { name: "unknown origin", reason: "session-provenance-missing", priority: true },
+    { name: "agent origin", reason: "agent-origin", priority: false },
+  ])("ranks the message lane head with $name", ({ reason, priority }) => {
+    const projection = {
+      messages: [
+        { id: "completion", delegatedCompletion },
+        { id: "wake", notification },
+        {
+          id: "typed",
+          createdBy: "user",
+          role: "user",
+          ...(reason === undefined
+            ? {}
+            : { authenticatedEvidence: { status: "unverified", reason } }),
+        },
+        { id: "agent", createdBy: "agent", role: "user" },
+      ],
+      runs: [
+        { id: "completion", position: 1, time: "10:00:00" },
+        { id: "wake", position: 1, time: "10:01:00" },
+        { id: "typed", position: 2, time: "10:02:00" },
+        { id: "agent", position: 1, time: "10:00:30" },
+      ].map(({ id, position, time }, index) => ({
+        id,
+        userMessageId: id,
+        queuePosition: position,
+        ordinal: index + 1,
+        status: "queued",
+        requestedAt: at(time),
+      })),
+    } as never;
+    expect(queuedRunsInDeliveryOrder(projection).map((run) => run.id)).toEqual([
+      "completion",
+      "agent",
+      ...(priority ? ["typed", "wake"] : ["wake", "typed"]),
+    ]);
+  });
+
+  it.each([
     ["completions", { delegatedCompletion }],
     ["wake notifications", { notification }],
   ])("delivers %s and queued messages in request order, keeping manual queue order", (_, kind) => {

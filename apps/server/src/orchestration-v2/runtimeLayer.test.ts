@@ -5148,7 +5148,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
 
         // An unmarked run ahead of the answer in its own thread is not started in its place.
         yield* card.send("later", "agent", true);
-        yield* card.send("ahead", "agent", false);
+        yield* card.send("ahead", "user", false);
         yield* card.answer("answer");
         yield* card.end("later", "completed", "", {}, "provider_error", unhandled);
         yield* orchestrator.startRecoveredCardAnswers;
