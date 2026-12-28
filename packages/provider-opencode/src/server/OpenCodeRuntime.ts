@@ -693,9 +693,10 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     });
   });
 
-  const startServerAttempt: OpenCodeRuntime["Service"]["startOpenCodeServerProcess"] = Effect.fn(
-    "OpenCodeRuntime.startServerAttempt",
-  )(function* (input) {
+  const startServerAttempt = Effect.fn("OpenCodeRuntime.startServerAttempt")(function* (
+    input: Parameters<OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]>[0],
+    markSpawned: () => void,
+  ) {
     const runtimeScope = yield* Scope.Scope;
     const trial = input.trialSandbox;
     const writeTrial = trial?.mode === "opencode-trial-rw-sandbox";
@@ -792,6 +793,13 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
         }),
       )
       .pipe(
+        (spawn) =>
+          input.trialProcess === undefined
+            ? spawn
+            : spawn.pipe(
+                Effect.tap(() => Effect.sync(markSpawned)),
+                Effect.uninterruptible,
+              ),
         Effect.provideService(Scope.Scope, runtimeScope),
         Effect.mapError(
           (cause) =>
@@ -995,9 +1003,15 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
       const ownerScope = yield* Scope.Scope;
       const attempt = Effect.gen(function* () {
         const attemptScope = yield* Scope.fork(ownerScope);
-        return yield* startServerAttempt(input).pipe(
+        let spawned = false;
+        return yield* startServerAttempt(input, () => (spawned = true)).pipe(
           Effect.provideService(Scope.Scope, attemptScope),
           Effect.onError((cause) => Scope.close(attemptScope, Exit.failCause(cause))),
+          Effect.onError(() =>
+            !spawned && input.trialProcess
+              ? Deferred.succeed(input.trialProcess.launched, Effect.succeed(true))
+              : Effect.void,
+          ),
         );
       });
       // Shared opencode.db locks are transient; retry those, not configuration/executable errors.

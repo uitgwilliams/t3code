@@ -31,6 +31,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
@@ -48,6 +49,7 @@ import * as EffectWorker from "../src/orchestration-v2/EffectWorker.ts";
 import * as EventSink from "../src/orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../src/orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "../src/orchestration-v2/ProviderSessionManager.ts";
 import { openCode2ReplayAdapter } from "../src/orchestration-v2/Adapters/OpenCode2Adapter.testkit.ts";
 import { ClaudeProviderCapabilities } from "../src/orchestration-v2/Adapters/ClaudeAdapter.ts";
 import * as McpToolkitSupport from "../testkit/McpToolkitSupport.ts";
@@ -59,6 +61,7 @@ const trial: ModelSelection = {
 };
 const parentModel = { instanceId: ProviderInstanceId.make("claudeAgent"), model: "fixture" };
 const session = "ses_cancel_trial";
+const shell = "sh_trial_background";
 const model = { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "default" };
 const decodeRequest = Schema.decodeUnknownSync(
   Schema.fromJsonString(
@@ -92,10 +95,11 @@ with control:
         control.close()
         os.setsid()
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        os.write(notify, b"1")
-        os.close(notify)
-        while True:
-            signal.pause()
+        hold, keep_open = os.pipe()
+        for fd in (notify, hold, keep_open):
+            os.set_inheritable(fd, True)
+        os.execl("/bin/sh", "sh", "-c",
+                 f"printf 1 > /proc/self/fd/{notify}; read line < /proc/self/fd/{hold}")
     os.close(notify)
     assert os.read(ready, 1) == b"1"
     os.close(ready)
@@ -208,9 +212,18 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
       | "repeat"
       | "survivor"
       | "completed"
+      | "background-stop"
+      | "background-cancel"
+      | "background-failure"
+      | "background-admitted"
+      | "background-stream-loss"
       | "starting"
       | "missing-namespace",
   ) {
+    const background =
+      scenario.startsWith("background-") || scenario === "survivor" || scenario === "revoked";
+    const admitted = scenario === "admitted" || scenario === "background-admitted";
+    const completed = scenario === "completed" || scenario === "background-stop";
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const parentCwd = yield* checkpointWorkspace("trial-cancel-parent");
@@ -253,9 +266,11 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
     const atExchange = yield* Deferred.make<void>();
     const continueExchange = yield* Deferred.make<void>();
     const providerTerminal = yield* Deferred.make<string>();
+    const backgroundStarted = yield* Deferred.make<void>();
     const launchFailure = yield* Deferred.make<Error>();
     const verifying = yield* Deferred.make<void>();
     const finishVerifying = yield* Deferred.make<void>();
+    const exitProbes = new Set<string>();
     const liveClock = yield* Clock.Clock;
     const clock = yield* TestClock.make();
     let observations: ReadonlyArray<number> = [];
@@ -263,6 +278,9 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
     let jobPids: ReadonlyArray<number> = [];
     let promptCount = 0;
     let interruptCount = 0;
+    let eventSubscriptions = 0;
+    let shellStops = 0;
+    let shellEnds = 0;
     let revoked = false;
     let copy: string | undefined;
     let trialLaunch: Parameters<
@@ -270,7 +288,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
     >[0]["trialSandbox"];
     let latestPid = 0;
     let terminal: ReadableStreamDefaultController<Uint8Array> | undefined;
-    const emit = (type: string, seq: number) => {
+    const emit = (type: string, seq: number, data: Record<string, unknown> = {}) => {
       terminal?.enqueue(
         new TextEncoder().encode(
           `data: ${JSON.stringify({
@@ -280,8 +298,13 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
             data: {
               sessionID: session,
               ...(type === "session.execution.interrupted" ? { reason: "user" } : {}),
+              ...data,
             },
-            durable: { aggregateID: session, seq, version: 1 },
+            durable: {
+              aggregateID: session,
+              seq,
+              version: type === "session.tool.success" ? 2 : 1,
+            },
           })}\n\n`,
         ),
       );
@@ -315,6 +338,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
             response = json({ version: "2.0.18", pid: 1, urls: [], paths: { tmp: "/tmp" } });
             break;
           case "/api/event":
+            eventSubscriptions += 1;
             response = new Response(
               new ReadableStream<Uint8Array>({
                 start: (controller) => {
@@ -349,6 +373,22 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
             yield* Scope.addFinalizer(fixtureScope, Effect.sync(job.close));
             yield* Deferred.succeed(ready, job);
             emit("session.execution.started", 1);
+            if (background) {
+              const tool = { id: "tool_shell", assistantMessageID: "msg_assistant" };
+              emit("session.tool.input.started", 10, { ...tool, name: "shell" });
+              emit("session.tool.called", 11, {
+                ...tool,
+                name: "shell",
+                input: { command: "background fixture", background: true },
+                executed: false,
+              });
+              emit("session.tool.success", 12, {
+                ...tool,
+                content: [{ type: "text", text: "Started" }],
+                metadata: { shellID: shell },
+                executed: false,
+              });
+            }
             response = json({
               data: {
                 id: body.id,
@@ -374,10 +414,22 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
               scenario === "completion"
                 ? "session.execution.succeeded"
                 : "session.execution.interrupted",
-              2,
+              background ? 13 : 2,
             );
             if (scenario === "completion") yield* Deferred.await(confirmingExit);
             response = json({ interrupted: true });
+            break;
+          case `/api/shell/${shell}/output`:
+            response = json({
+              location: { directory: cwd },
+              data: { output: "started", cursor: 7, size: 7, truncated: false },
+            });
+            break;
+          case `/api/shell/${shell}`:
+            assert.strictEqual(request.method, "DELETE");
+            shellStops += 1;
+            yield* Deferred.await(ready).pipe(Effect.flatMap((job) => job.interrupt));
+            response = new Response(null, { status: 204 });
             break;
           default:
             return yield* Effect.die(
@@ -392,6 +444,13 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
     );
     const runtime = yield* OpenCodeRuntime.OpenCodeRuntime.pipe(
       Effect.provide(OpenCodeRuntime.layer),
+      Effect.provideService(FileSystem.FileSystem, {
+        ...fs,
+        readFileString: (file, encoding) =>
+          Effect.sync(() => {
+            if (scenario === "starting" && file.startsWith("/proc/")) exitProbes.add(file);
+          }).pipe(Effect.andThen(fs.readFileString(file, encoding))),
+      }),
       Effect.provideService(OpenCodeServerLedger.OpenCodeServerLedger, {
         track: ({ pid }) =>
           Effect.sync(() => {
@@ -453,7 +512,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
                           Effect.andThen(Deferred.await(continueExchange)),
                           Effect.andThen(admit),
                         )
-                      : scenario === "admitted"
+                      : admitted
                         ? admit.pipe(
                             Effect.andThen(Deferred.succeed(atExchange, undefined)),
                             Effect.andThen(Deferred.await(continueExchange)),
@@ -474,6 +533,11 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
               scenario === "survivor"
                 ? Effect.succeed(false)
                 : Deferred.succeed(confirmingExit, undefined).pipe(
+                    Effect.tap(() =>
+                      Effect.sync(() => {
+                        if (scenario === "background-stream-loss") terminal?.close();
+                      }),
+                    ),
                     Effect.andThen(control.stop),
                     Effect.tap(() => Deferred.succeed(confirmedExit, undefined)),
                     Effect.provideService(Clock.Clock, liveClock),
@@ -503,6 +567,20 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
             events: active.events.pipe(
               Stream.tap((event) =>
                 Effect.gen(function* () {
+                  if (
+                    event.type === "provider_thread.updated" &&
+                    event.providerThread.pendingBackgroundTasks?.some(
+                      (task) => task.taskId === shell,
+                    )
+                  )
+                    yield* Deferred.succeed(backgroundStarted, undefined);
+                  if (
+                    event.type === "turn_item.updated" &&
+                    event.turnItem.type === "command_execution" &&
+                    event.turnItem.nativeItemRef?.nativeId === shell &&
+                    event.turnItem.completedAt !== null
+                  )
+                    shellEnds += 1;
                   if (event.type !== "turn.terminal") return;
                   terminalCount += 1;
                   observations = yield* survivingProcesses(jobPids, 0).pipe(Effect.orDie);
@@ -539,6 +617,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
     yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const providerSessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
       const eventSink = yield* EventSink.EventSinkV2;
       const toolkit = yield* OrchestratorToolkit.pipe(
         Effect.provide(McpToolAccess.HandlersLayer.layer(OrchestratorHandlers.layer)),
@@ -611,6 +690,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         assert.strictEqual(promptCount, 0);
         assert.isAbove(jobPids.length, 1);
         assert.deepStrictEqual(yield* survivingProcesses(jobPids, 2_000), []);
+        assert.isFalse(yield* control.stop);
         return;
       }
       assert.strictEqual(
@@ -621,11 +701,23 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
           .join("\n"),
       );
       const { pids: innerPids } = yield* Deferred.await(ready);
+      if (background) yield* Deferred.await(backgroundStarted);
       assert.strictEqual(innerPids.length, 2);
       assert.strictEqual(yield* fs.readFileString(path.join(copy!, "source.txt")), "trial");
       const launcherPid = yield* Deferred.await(startPid);
       const tree = namespaceTree(launcherPid);
       jobPids = tree.map(({ pid }) => pid);
+      if (scenario === "starting" && trialLaunch) {
+        const refused = yield* control.runtime
+          .startOpenCodeServerProcess({
+            binaryPath: binary,
+            directory: cwd,
+            environment: {},
+            trialSandbox: { ...trialLaunch, command: path.join(base, "missing") },
+          })
+          .pipe(Effect.flip);
+        assert.include(refused.detail, "Failed to spawn OpenCode server process");
+      }
       const reconnect =
         scenario === "starting" && trialLaunch
           ? yield* control.runtime
@@ -642,10 +734,18 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
               })
               .pipe(Effect.exit, Effect.forkScoped)
           : undefined;
+      const exitPids = [launcherPid];
       if (reconnect) {
         yield* Deferred.await(verifying);
         assert.notStrictEqual(latestPid, launcherPid);
-        jobPids = [...jobPids, ...namespaceTree(latestPid).map(({ pid }) => pid)];
+        const nextTree = namespaceTree(latestPid);
+        jobPids = [...jobPids, ...nextTree.map(({ pid }) => pid)];
+        for (const entries of [tree, nextTree]) {
+          const init = entries.find(({ innerPid }) => innerPid === 1);
+          assert.isDefined(init);
+          exitPids.push(init!.pid);
+        }
+        exitPids.push(latestPid);
       }
       const roles = new Map([[launcherPid, "sandbox launcher"]]);
       for (const [index, name] of ["stand-in", "detached child"].entries()) {
@@ -672,20 +772,54 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         }),
       );
       const beforeCompletion = yield* eventSink.latestSequence({ threadId: child });
-      if (["before", "admitted", "after", "revoked", "completed"].includes(scenario)) {
-        emit("session.execution.succeeded", 2);
-        if (scenario !== "completed") {
+      if (scenario === "background-failure") {
+        emit("session.execution.failed", 13, {
+          error: { type: "provider", message: "The fixture failed." },
+        });
+      }
+      if (completed || admitted || ["before", "after", "revoked"].includes(scenario)) {
+        emit("session.execution.succeeded", background ? 13 : 2);
+        if (!completed) {
           yield* Deferred.await(atExchange);
           assert.strictEqual(
             (yield* orchestrator.getThreadProjection(child)).runs[0]?.status,
             "running",
           );
-          if (scenario === "admitted")
+          if (admitted)
             assert.strictEqual(yield* fs.readFileString(path.join(cwd, "source.txt")), "original");
         }
       }
       if (scenario === "revoked") revoked = true;
-      if (scenario !== "revoked" && scenario !== "completed") {
+      if (scenario === "background-stop") {
+        yield* eventSink.stream({ threadId: child, afterSequence: beforeCompletion }).pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "run.updated" &&
+              event.payload.id === run.id &&
+              event.payload.status === "completed",
+          ),
+          Stream.runHead,
+        );
+        yield* worker.drain();
+        assert.isString((yield* orchestrator.getThreadProjection(child)).runs[0]?.checkpointId);
+        for (const index of [1, 2]) {
+          yield* orchestrator
+            .dispatch({
+              type: "run.interrupt",
+              commandId: CommandId.make(`stop-background-${index}`),
+              threadId: child,
+              runId: run.id,
+            })
+            .pipe(
+              Effect.catchIf(
+                (error) => index === 2 && String(error.cause).includes("is not interruptible"),
+                () => Effect.void,
+              ),
+            );
+          yield* worker.drain();
+        }
+        assert.strictEqual(shellStops, 1);
+      } else if (scenario !== "revoked" && !completed && scenario !== "background-failure") {
         assert.deepInclude(yield* cancel, { status: "cancel_requested" });
         if (scenario === "repeat")
           assert.deepInclude(yield* cancel, { status: "cancel_requested" });
@@ -696,23 +830,24 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         yield* Deferred.await(reachedInterrupt);
         yield* clock.adjust("11 seconds");
       }
-      if (scenario === "before" || scenario === "admitted" || scenario === "after")
+      if (scenario === "before" || admitted || scenario === "after")
         yield* Deferred.await(adapterInterrupted);
       yield* Deferred.succeed(continueExchange, undefined);
       yield* Fiber.join(drain);
       if (scenario === "completion")
         assert.isTrue(yield* Deferred.await(confirmedAtInterruptReturn));
       if (reconnect) {
+        for (const pid of exitPids) assert.include([...exitProbes], `/proc/${pid}/stat`);
         yield* Deferred.succeed(finishVerifying, undefined);
         assert.isTrue((yield* Fiber.join(reconnect))._tag === "Failure");
       }
-      const published = scenario === "after" || scenario === "admitted" || scenario === "completed";
+      const published = scenario === "after" || admitted || completed;
       const expectedStatus = published
         ? "completed"
-        : scenario === "survivor" || scenario === "revoked"
+        : scenario === "survivor" || scenario === "revoked" || scenario === "background-failure"
           ? "failed"
           : "interrupted";
-      if (scenario === "completed" || scenario === "revoked") {
+      if (completed || scenario === "revoked" || scenario === "background-failure") {
         yield* eventSink.stream({ threadId: child, afterSequence: beforeCompletion }).pipe(
           Stream.filter(
             ({ event }) =>
@@ -733,9 +868,16 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         published ? "also trial" : "also original",
       );
       const after = yield* orchestrator.getThreadProjection(child);
-      if (scenario !== "after" && scenario !== "admitted")
-        assert.strictEqual(after.runs[0]?.status, expectedStatus);
-      assert.strictEqual(yield* Deferred.await(providerTerminal), expectedStatus);
+      const terminalStatus = yield* Deferred.await(providerTerminal);
+      if (scenario !== "after" && !admitted)
+        assert.strictEqual(
+          after.runs[0]?.status,
+          expectedStatus,
+          `Provider terminal: ${terminalStatus}. ${after.turnItems
+            .flatMap((item) => (item.type === "error" ? [item.failure.message] : []))
+            .join("\n")}`,
+        );
+      assert.strictEqual(terminalStatus, expectedStatus);
       assert.strictEqual(terminalCount, 1);
       assert.strictEqual(promptCount, 1);
       if (scenario === "repeat") assert.strictEqual(interruptCount, 1);
@@ -745,20 +887,37 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
           after.turnItems.flatMap((item) => (item.type === "error" ? [item.failure.code] : [])),
           "opencode_trial_processes_survived",
         );
-      } else if (!published && scenario !== "revoked") {
+      } else if (!published && scenario !== "revoked" && scenario !== "background-failure") {
         assert.deepStrictEqual(
           observations,
           [],
           "Processes still alive when the turn was reported interrupted",
         );
       }
-      if (scenario === "survivor") return;
+      if (background) {
+        if (admitted) assert.strictEqual(shellStops, 1);
+        assert.deepStrictEqual(after.providerThreads[0]?.pendingBackgroundTasks, []);
+        assert.strictEqual(shellEnds, 1);
+        assert.deepEqual(
+          after.turnItems
+            .filter(
+              (item) => item.type === "command_execution" && item.nativeItemRef?.nativeId === shell,
+            )
+            .map(({ status }) => status),
+          ["interrupted"],
+        );
+      }
       const survivors = yield* survivingProcesses(jobPids, 2_000);
       assert.deepStrictEqual(
         survivors.map((pid) => roles.get(pid) ?? "sandbox namespace monitor"),
         [],
         "Processes still alive two seconds after cancellation settled",
       );
+      if (background) {
+        yield* worker.drain();
+        assert.isTrue(Option.isNone(yield* providerSessions.get(before.providerSessions[0]!.id)));
+      }
+      if (scenario === "background-stream-loss") assert.strictEqual(eventSubscriptions, 1);
     }).pipe(
       Effect.provide(
         OrchestratorMcpService.layer.pipe(
@@ -796,6 +955,14 @@ for (const [scenario, name] of [
   ["repeat", "settles the job once when task_cancel is requested twice"],
   ["survivor", "reports a distinct failure when the exit check detects a survivor"],
   ["completed", "publishes both files on normal completion"],
+  ["background-stop", "run.interrupt stops a completed trial's background shell once"],
+  ["background-cancel", "task_cancel clears a cancelled trial's background shell before release"],
+  [
+    "background-failure",
+    "native failure clears the sealed trial's background shell before release",
+  ],
+  ["background-admitted", "task_cancel after admission stops the background shell and publishes"],
+  ["background-stream-loss", "releases a sealed trial after losing its event stream"],
   ["starting", "also reaps a reconnect launched during the trial before verification finishes"],
   ["missing-namespace", "fails and reaps the sandbox when its PID namespace is unknown"],
 ] as const) {

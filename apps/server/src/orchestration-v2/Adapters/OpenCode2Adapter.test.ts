@@ -817,6 +817,7 @@ const trialServer =
   (o: {
     writeBack: Effect.Effect<void>;
     checkAdmission: Effect.Effect<void, OpenCodeRuntimeError>;
+    stop?: Effect.Effect<boolean>;
   }): NonNullable<NonNullable<ReplayOpts>["makeTrialServer"]> =>
   (server) =>
   (mode) =>
@@ -832,7 +833,7 @@ const trialServer =
         writeBack: () => o.writeBack,
       },
       checkAdmission: o.checkAdmission,
-      stop: Effect.succeed(true),
+      stop: o.stop ?? Effect.succeed(true),
       enrolledProjects: [],
       allowGeneral: true,
     });
@@ -2097,69 +2098,133 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       }),
   );
 
-  it.effect(
-    "ignores stale and repeated write-trial cancels and discards events after sealing",
-    () =>
-      Effect.gen(function* () {
-        const gate = makeProviderReplayGate(["late", "after-late"]);
-        let writes = 0;
-        const harness = yield* AdapterHarness.open(
-          yield* openCode2ReplayAdapter(
-            [
-              out("event.subscribe"),
-              ...req("model.list", "<any>", {
-                ...modelCatalog,
-                data: [{ ...modelCatalog.data[0], ...trialModel, modelID: trialModel.id }],
+  it.effect("ignores stale and repeated write-trial cancels and discards events while sealed", () =>
+    Effect.gen(function* () {
+      const gate = makeProviderReplayGate(["late", "after-late"]);
+      const stopping = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+      const offers: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
+      let writes = 0;
+      const harness = yield* AdapterHarness.open(
+        yield* openCode2ReplayAdapter(
+          [
+            out("event.subscribe"),
+            ...req("model.list", "<any>", {
+              ...modelCatalog,
+              data: [{ ...modelCatalog.data[0], ...trialModel, modelID: trialModel.id }],
+            }),
+            ...reqData("session.create", "<any>", sessionInfo({ model: trialModel })),
+            ...withInstructions([
+              ...promptSeq(),
+              execOk(),
+              ...promptSeq(),
+              execStart(),
+              ...interruptSeq(),
+              ev("session.execution.succeeded", { sessionID: SESSION }, "late"),
+              execStart(),
+              ...toolOk("late-tool", "shell", {}, [{ type: "text", text: "late tool output" }]),
+              textEnded("late-text", "late event"),
+              ev("session.execution.started", { sessionID: SESSION }, "after-late"),
+            ]),
+          ],
+          {
+            modelSelection: trialSelection,
+            replayGate: gate,
+            makeTrialServer: trialServer({
+              stop: Deferred.succeed(stopping, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.as(true),
+              ),
+              writeBack: Effect.sync(() => {
+                writes++;
               }),
-              ...reqData("session.create", "<any>", sessionInfo({ model: trialModel })),
-              ...withInstructions([
-                ...promptSeq(),
-                execOk(),
-                ...promptSeq(),
-                execStart(),
-                ...interruptSeq(),
-                ev("session.execution.succeeded", { sessionID: SESSION }, "late"),
-                ...toolOk("late-tool", "shell", {}, [{ type: "text", text: "late tool output" }]),
-                textEnded("late-text", "late event"),
-                ev("session.execution.started", { sessionID: SESSION }, "after-late"),
-              ]),
-            ],
-            {
-              modelSelection: trialSelection,
-              replayGate: gate,
-              makeTrialServer: trialServer({
-                writeBack: Effect.sync(() => {
-                  writes++;
-                }),
-                checkAdmission: Effect.void,
-              }),
-            },
-          ),
-          { threadId, providerSessionId, modelSelection: trialSelection, runtimePolicy: policy() },
+              checkAdmission: Effect.void,
+            }),
+          },
+        ).pipe(offerLayer((offer) => Effect.sync(() => void offers.push(offer)))),
+        { threadId, providerSessionId, modelSelection: trialSelection, runtimePolicy: policy() },
+      );
+      const thread = yield* harness.ensureThread({ threadId, runtimePolicy: policy() });
+      const { turn: oldTurn } = yield* thread.turn("first");
+      const current = yield* thread.startTurn("second");
+      yield* current.awaitStarted();
+      const stale = yield* oldTurn
+        .interrupt()
+        .pipe(
+          Effect.timeout("1 second"),
+          Effect.exit,
+          Effect.forkScoped({ startImmediately: true }),
         );
-        const thread = yield* harness.ensureThread({ threadId, runtimePolicy: policy() });
-        const { turn: oldTurn } = yield* thread.turn("first");
-        const current = yield* thread.startTurn("second");
-        yield* oldTurn.interrupt({ requestRuntimeRestart: true });
-        yield* current.interrupt({ requestRuntimeRestart: true });
-        yield* current.interrupt({ requestRuntimeRestart: true });
-        assert.strictEqual((yield* current.awaitTerminal()).status, "interrupted");
-        assert.isTrue(yield* Effect.promise(() => gate.waitForReached("late")));
-        assert.isTrue(gate.release("late"));
-        assert.isTrue(gate.release("after-late"));
-        assert.isTrue(yield* Effect.promise(() => gate.waitForReached("after-late")));
-        const refusal = yield* thread.startTurn("third").pipe(Effect.flip);
-        assert.include(JSON.stringify(refusal), "cannot change trial isolation");
-        assert.strictEqual(writes, 1);
-        assert.notInclude(asstTexts(harness), "late event");
-        assert.notInclude(JSON.stringify(harness.turnItems()), "late tool output");
-        assert.deepEqual(
-          harness
-            .events()
-            .flatMap((event) => (event.type === "turn.terminal" ? [event.status] : [])),
-          ["completed", "interrupted"],
-        );
-      }),
+      yield* TestClock.adjust("1 second");
+      assert.isTrue(Exit.isSuccess(yield* Fiber.join(stale)));
+      const first = yield* current.interrupt().pipe(Effect.forkScoped);
+      yield* Deferred.await(stopping);
+      const repeat = yield* current.interrupt().pipe(Effect.forkScoped({ startImmediately: true }));
+      assert.isUndefined(repeat.pollUnsafe());
+      assert.isTrue(yield* Effect.promise(() => gate.waitForReached("late")));
+      assert.isTrue(gate.release("late"));
+      assert.isTrue(yield* Effect.promise(() => gate.waitForReached("after-late")));
+      assert.isTrue(gate.release("after-late"));
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(first);
+      yield* Fiber.join(repeat);
+      assert.strictEqual((yield* current.awaitTerminal()).status, "interrupted");
+      const refusal = yield* thread.startTurn("third").pipe(Effect.flip);
+      assert.include(JSON.stringify(refusal), "cannot change trial isolation");
+      assert.strictEqual(writes, 1);
+      assert.notInclude(asstTexts(harness), "late event");
+      assert.notInclude(JSON.stringify(harness.turnItems()), "late tool output");
+      assert.isEmpty(offers);
+      assert.deepEqual(
+        harness.events().flatMap((event) => (event.type === "turn.terminal" ? [event.status] : [])),
+        ["completed", "interrupted"],
+      );
+    }),
+  );
+
+  it.effect("finishes a write-trial cancel after its first caller is interrupted", () =>
+    Effect.gen(function* () {
+      const stopping = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+      const confirmed = yield* Deferred.make<void>();
+      const harness = yield* AdapterHarness.open(
+        yield* openCode2ReplayAdapter(
+          [
+            out("event.subscribe"),
+            ...req("model.list", "<any>", modelCatalog),
+            ...reqData("session.create", "<any>", sessionInfo({ model: trialModel })),
+            ...withInstructions([...promptSeq(), execStart(), ...interruptSeq()]),
+          ],
+          {
+            modelSelection: trialSelection,
+            makeTrialServer: trialServer({
+              writeBack: Effect.die("Cancelled trial tried to write back"),
+              checkAdmission: Effect.void,
+              stop: Deferred.succeed(stopping, undefined).pipe(
+                Effect.andThen(Deferred.await(release)),
+                Effect.andThen(Deferred.succeed(confirmed, undefined)),
+                Effect.as(true),
+              ),
+            }),
+          },
+        ),
+        { threadId, providerSessionId, modelSelection: trialSelection, runtimePolicy: policy() },
+      );
+      const thread = yield* harness.ensureThread({ threadId, runtimePolicy: policy() });
+      const turn = yield* thread.startTurn("cancel");
+      const first = yield* turn.interrupt().pipe(Effect.forkScoped);
+      yield* Deferred.await(stopping);
+      yield* Fiber.interrupt(first);
+      const repeat = yield* turn.interrupt().pipe(Effect.forkScoped({ startImmediately: true }));
+      assert.isUndefined(repeat.pollUnsafe());
+      yield* Deferred.succeed(release, undefined);
+      yield* Fiber.join(repeat);
+      assert.isTrue(yield* Deferred.isDone(confirmed));
+      assert.strictEqual((yield* turn.awaitTerminal()).status, "interrupted");
+      assert.lengthOf(harness.eventsOf("turn.terminal"), 1);
+    }),
   );
 
   // regression: #65644
