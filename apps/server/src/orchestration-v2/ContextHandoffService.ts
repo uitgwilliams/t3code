@@ -29,7 +29,7 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { collectComposerContextReferences } from "@t3tools/shared/composerContextReferences";
 import { createOrchestrationV2TurnItemVisibility } from "@t3tools/shared/orchestrationV2Timeline";
-import { turnItemsSinceContextBoundary } from "./contextBoundary.ts";
+import { contextBoundaryOrdinal, findRunPrompt, isScheduledFreshRun } from "./contextBoundary.ts";
 import type {
   HandoffHistoryItem,
   ProjectionStoreV2Shape,
@@ -162,7 +162,7 @@ const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHis
   function* (
     projectionStore: ForkHistoryStore,
     source: ForkHistorySource,
-    throughRun: Pick<OrchestrationV2Run, "ordinal">,
+    throughRun: Pick<OrchestrationV2Run, "id" | "ordinal">,
     fork: OrchestrationV2AppThread,
   ) {
     const inheritedRunIds = new Set(yield* projectionStore.getForkSourceRunIds(fork.id));
@@ -180,24 +180,48 @@ const readOwnHistoryItems = Effect.fn("orchestrationV2.contextHandoff.readOwnHis
       ...throughRuns.map((run) => run.id),
       ...(source.thread.historyOrigin === "v1_import" ? [null] : []),
     ]);
-    const { boundary, turnItems } = turnItemsSinceContextBoundary({
-      runs: throughRuns,
-      turnItems: items.flatMap((item) => ("unread" in item ? [] : [item])),
+    // The history read leaves old tool rows unread, but keeps prompts from superseded attempts.
+    const turnItems = items.flatMap((item) => ("unread" in item ? [] : [item]));
+    const missingPromptRunIds = throughRuns
+      .filter((run) => run.freshContext === true && findRunPrompt(run, turnItems) === undefined)
+      .map((run) => run.id);
+    const scheduledRunIds = new Set(
+      throughRuns.filter((run) => isScheduledFreshRun(run, turnItems)).map((run) => run.id),
+    );
+    if (missingPromptRunIds.length > 0) {
+      const { messages } = yield* projectionStore.getThreadRecords(source.thread.id, ["messages"], {
+        messageRunIds: missingPromptRunIds,
+        messageRoles: ["user"],
+      });
+      // The message projection still records the origin when a fresh run has no prompt item.
+      const seen = new Set<RunId>();
+      for (const message of messages) {
+        if (message.runId === null || seen.has(message.runId)) continue;
+        seen.add(message.runId);
+        if (message.scheduledTaskId !== undefined) scheduledRunIds.add(message.runId);
+      }
+    }
+    const boundary = contextBoundaryOrdinal({
+      runs: throughRuns.filter((run) => !scheduledRunIds.has(run.id)),
+      turnItems,
     });
+    const excludedRunIds = new Set(
+      throughRuns
+        .filter(
+          (run) =>
+            run.ordinal < boundary || (run.id !== throughRun.id && scheduledRunIds.has(run.id)),
+        )
+        .map((run) => run.id),
+    );
     const visible = new Set<HandoffHistoryItem>(
       visibleConversationItems({ runs: throughRuns, attempts: source.attempts }, turnItems),
     );
-    const clearedRunIds = new Set(
-      throughRuns.filter((run) => run.ordinal < boundary).map((run) => run.id),
-    );
     return {
       // Tool rows are hidden only with their run, and no run here is rolled back.
-      items: items.filter((item) =>
-        "unread" in item
-          ? item.runId === null
-            ? boundary === 0
-            : !clearedRunIds.has(item.runId)
-          : visible.has(item),
+      items: items.filter(
+        (item) =>
+          (item.runId === null ? boundary === 0 : !excludedRunIds.has(item.runId)) &&
+          ("unread" in item || visible.has(item)),
       ),
       cleared: boundary > 0,
     };

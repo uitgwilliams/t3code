@@ -27,6 +27,13 @@ export function scheduledRunTaskId(
   run: Pick<OrchestrationV2Run, "id" | "userMessageId">,
   turnItems: OrchestrationV2ThreadProjection["turnItems"],
 ): ScheduledTaskId | undefined {
+  return findRunPrompt(run, turnItems)?.scheduledTaskId;
+}
+
+export function findRunPrompt(
+  run: Pick<OrchestrationV2Run, "id" | "userMessageId">,
+  turnItems: OrchestrationV2ThreadProjection["turnItems"],
+): Prompt | undefined {
   // A steering restart replaces userMessageId; the run's first prompt still records its origin.
   // A command read loads these prompts for every fresh-context run and the thread's first run.
   if (turnItems.length === 0) return undefined;
@@ -45,7 +52,7 @@ export function scheduledRunTaskId(
     }
     promptIndexes.set(turnItems, index);
   }
-  return (index.byRun.get(run.id) ?? index.byMessage.get(run.userMessageId))?.scheduledTaskId;
+  return index.byRun.get(run.id) ?? index.byMessage.get(run.userMessageId);
 }
 
 /** Ordinal of the latest started, not rolled back, fresh-context run. Runs before it never reach a provider again. */

@@ -8,6 +8,7 @@ import {
   ProjectId,
   ProviderThreadId,
   RunId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
@@ -22,9 +23,18 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
 import * as ServerConfig from "../config.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import {
+  makeMessage,
+  makeRun,
+  messageUpdatedEvent,
+  runEvent,
+  threadCreatedEvent,
+  turnItemUpdatedEvent,
+} from "../../testkit/PersistenceFixtures.ts";
 import * as ContextHandoffService from "./ContextHandoffService.ts";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
-import { ProjectionStoreThreadNotFoundError } from "./ProjectionStore.ts";
+import * as ProjectionStore from "./ProjectionStore.ts";
 
 const layerTest = ContextHandoffService.layer.pipe(
   Layer.provide(IdAllocator.layer),
@@ -445,7 +455,9 @@ it.effect("inherited history stops at a missing fork ancestor", () =>
         getBoundedHandoffItems: () => Effect.succeed([]),
         getForkSourceRunIds: () => Effect.succeed([]),
         getThreadRecords: (missing) =>
-          Effect.fail(new ProjectionStoreThreadNotFoundError({ threadId: missing })),
+          Effect.fail(
+            new ProjectionStore.ProjectionStoreThreadNotFoundError({ threadId: missing }),
+          ),
       },
       thread,
     );
@@ -589,4 +601,113 @@ it.effect("portable fork history stops at /clear (freshContext) and drops ancest
     );
     assert.deepEqual(texts, ["after clear"]);
   }),
+);
+
+const forkStoreLayer = ProjectionStore.layer.pipe(
+  Layer.provide(NodeCrypto.layerDigest),
+  Layer.provide(SqlitePersistence.layerMemory),
+);
+
+it.effect.each([
+  { name: "drops private scheduled history from a fork and its descendant", atSchedule: false },
+  { name: "keeps the selected fresh scheduled run and drops earlier ones", atSchedule: true },
+])("$name", ({ atSchedule }) =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const parent = clearThread(clearAncestorId, null);
+    yield* store.apply(threadCreatedEvent("event:parent", parent));
+    const taskId = ScheduledTaskId.make("task:fork-history");
+    const runs = [
+      { name: "ordinary with no prompt row" },
+      { name: "private with replaced prompt", freshContext: true, replaced: true },
+      { name: "shared schedule", scheduledTaskId: taskId },
+      { name: "private with missing prompt", freshContext: true, missing: true },
+      { name: "selected schedule", freshContext: true, scheduledTaskId: taskId },
+      { name: "ordinary fork point" },
+    ];
+    const saved = [];
+    for (const [index, row] of runs.entries()) {
+      const run = makeRun(parent.id, RunId.make(`run:${index}`), clearNow, {
+        ordinal: index + 1,
+        ...(row.freshContext ? { freshContext: true } : {}),
+      });
+      saved.push(run);
+      yield* store.apply(runEvent(`event:run:${index}`, "run.created", run));
+      if (row.missing) {
+        yield* store.apply(
+          messageUpdatedEvent(
+            `event:message:${index}`,
+            makeMessage(parent.id, run.userMessageId, clearNow, {
+              runId: run.id,
+              role: "user",
+              scheduledTaskId: taskId,
+            }),
+          ),
+        );
+      } else if (index !== 0) {
+        yield* store.apply(
+          turnItemUpdatedEvent(
+            `event:prompt:${index}`,
+            clearUserItem(
+              `prompt:${index}`,
+              parent.id,
+              run.id,
+              `${row.name} prompt`,
+              index * 10,
+              row.replaced ? taskId : row.scheduledTaskId,
+            ),
+          ),
+        );
+      }
+      if (row.replaced) {
+        yield* store.apply(
+          runEvent(`event:restart:${index}`, "run.updated", {
+            ...run,
+            userMessageId: MessageId.make("message:replacement"),
+          }),
+        );
+      }
+      yield* store.apply(
+        turnItemUpdatedEvent(`event:answer:${index}`, {
+          ...importedItem({
+            role: "assistant",
+            id: `answer:${index}`,
+            text: `${row.name} answer`,
+            ordinal: index * 10 + 1,
+          }),
+          threadId: parent.id,
+          runId: run.id,
+        }),
+      );
+    }
+    const through = saved[atSchedule ? 4 : 5]!;
+    const child = clearThread(clearSourceId, {
+      type: "run",
+      threadId: parent.id,
+      runId: through.id,
+    });
+    yield* store.apply(threadCreatedEvent("event:child", child));
+    const childRun = makeRun(child.id, RunId.make("run:child"), clearNow);
+    yield* store.apply(runEvent("event:child-run", "run.created", childRun));
+    const descendant = clearThread(ThreadId.make("thread:descendant"), {
+      type: "run",
+      threadId: child.id,
+      runId: childRun.id,
+    });
+    yield* store.apply(threadCreatedEvent("event:descendant", descendant));
+
+    const portable = yield* ContextHandoffService.readForkHistoryItems(store, through, child);
+    const inherited = yield* ContextHandoffService.readInheritedHandoffItems(store, descendant);
+    const texts = (items: typeof inherited) =>
+      items.flatMap((item) => ("text" in item ? [item.text] : []));
+    const expected = [
+      "ordinary with no prompt row answer",
+      "shared schedule prompt",
+      "shared schedule answer",
+      ...(atSchedule
+        ? ["selected schedule prompt", "selected schedule answer"]
+        : ["ordinary fork point prompt", "ordinary fork point answer"]),
+    ];
+    assert.deepEqual([texts(portable.items), texts(inherited)], [expected, expected]);
+  }).pipe(Effect.provide(forkStoreLayer)),
 );
