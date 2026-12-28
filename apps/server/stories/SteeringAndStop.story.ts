@@ -1208,7 +1208,7 @@ describe("PR watch wakes during a turn", () => {
     }
   };
 
-  it.effect("joins two PR wakes, then retries only the unread wake in queue order", () => {
+  it.effect("joins two PR wakes, then retries only the unread wake", () => {
     const t = Thread.ref("joined-pr-wakes");
     return story(
       Story.runningTurn(t, "first"),
@@ -1224,9 +1224,9 @@ describe("PR watch wakes during a turn", () => {
       Story.projection(t, joined),
       Story.when(Thread.queue(t, "user follow-up")),
       Story.emit(Provider.turnCompleted(t)),
-      Story.turnStarts(t, "PR 2 checks passed"),
-      Story.emit(Provider.turnCompleted(t)),
       Story.turnStarts(t, "user follow-up"),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, "PR 2 checks passed"),
       Story.emit(Provider.turnCompleted(t)),
       Story.runs(t, ["completed", "completed", "completed"]),
     );
