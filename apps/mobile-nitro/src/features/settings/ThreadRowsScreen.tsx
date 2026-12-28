@@ -542,6 +542,7 @@ export function ThreadRowsScreen() {
                           </Text>
                           <Icon name="chevron.up.chevron.down" size={10} color={theme.tertiary} />
                           <MenuOverlay
+                            accessibilityTitle={`${tokenShortLabel(token, m)}, ${lineLabels[line]}`}
                             items={chipMenuItems(line, token, tokens)}
                             onSelect={(id) => handleChipAction(line, token, id)}
                           />
