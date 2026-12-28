@@ -12033,6 +12033,8 @@
   "e5e8ba5c8b18773d": ["Resets in ", ["duration"]],
   "1f5170cd896d32b1": [["provider"], " · ", ["window"], " · ", ["percent"], " spent"],
   "9400a257f2f7e8e5": [["provider"], " · ", ["window"], " · ", ["percent"], " remaining"],
+  "550b361d99ce9c2c": [["percent"], " spent"],
+  "f71d6d91d10953e3": [["percent"], " remaining"],
   "7050cdcaffc2e4e1": "Auto-order by remaining",
   "cd4270c0ddbfc53f": "Some machines download first. This app restarts last.",
   "ffe227e826a69b4a": "Updates that are still preparing finish downloading before they install.",

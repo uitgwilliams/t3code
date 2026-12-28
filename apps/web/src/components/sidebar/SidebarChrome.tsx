@@ -340,31 +340,8 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
     void navigateToMainApp();
   };
 
-  return (
-    // Keep room for undo and updates at the minimum sidebar width.
-    <SidebarMenu className="flex-row items-center @max-[14.5rem]:has-[[data-host-pressure]]:[&_[data-size=icon]]:max-w-6">
-      {isOnUtilityPage ? (
-        <SidebarMenuItem className="min-w-0 flex-1">
-          <SidebarMenuButton onClick={handleBackClick}>
-            <ArrowLeftIcon />
-            <span>
-              <T>Back</T>
-            </span>
-          </SidebarMenuButton>
-        </SidebarMenuItem>
-      ) : (
-        <SidebarUsageCounters
-          onClick={() => handleUsageClick(true)}
-          fallback={
-            <SidebarUtilityItem
-              className="me-auto"
-              icon={<ChartNoAxesColumnIcon />}
-              label={gt`Usage`}
-              onClick={() => handleUsageClick(false)}
-            />
-          }
-        />
-      )}
+  const actions = (
+    <SidebarMenu className="flex-row items-center justify-end @max-[14.5rem]:has-[[data-host-pressure]]:[&_[data-size=icon]]:max-w-6">
       {!isOnUtilityPage && hasOperations && (
         <SidebarUtilityItem
           className="[inset-inline-start:var(--sidebar-update-unused-width,0px)]"
@@ -379,7 +356,7 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
       {isOnUtilityPage ? null : (
         <SidebarUtilityItem
           // In a narrow sidebar, gives its room to an undo, update or memory item before Settings.
-          className="[inset-inline-start:var(--sidebar-update-unused-width,0px)] @max-[18rem]:not-nth-last-2:hidden"
+          className="[inset-inline-start:var(--sidebar-update-unused-width,0px)] @max-[17rem]:not-nth-last-2:hidden"
           icon={
             <>
               <GiftIcon />
@@ -415,6 +392,36 @@ const SidebarUtilityMenu = memo(function SidebarUtilityMenu() {
           onClick={handleSettingsClick}
         />
       )}
+    </SidebarMenu>
+  );
+
+  return (
+    <SidebarMenu className="flex-row flex-wrap items-center">
+      {isOnUtilityPage ? (
+        <SidebarMenuItem className="min-w-0 flex-1">
+          <SidebarMenuButton onClick={handleBackClick}>
+            <ArrowLeftIcon />
+            <span>
+              <T>Back</T>
+            </span>
+          </SidebarMenuButton>
+        </SidebarMenuItem>
+      ) : (
+        <SidebarUsageCounters
+          onClick={() => handleUsageClick(true)}
+          fallback={
+            <SidebarUtilityItem
+              className="me-auto"
+              icon={<ChartNoAxesColumnIcon />}
+              label={gt`Usage`}
+              onClick={() => handleUsageClick(false)}
+            />
+          }
+        />
+      )}
+      <SidebarMenuItem className="min-w-min flex-1 has-[>ul:empty]:hidden">
+        {actions}
+      </SidebarMenuItem>
     </SidebarMenu>
   );
 });

@@ -2345,6 +2345,7 @@ code {
 
 /* Keep parent scrollbar styles off iframe owners to avoid WebKit resize loops: https://webkit.org/b/324485 */
 :where(:not(iframe))::-webkit-scrollbar {
+  height: var(--app-scrollbar-width);
   width: var(--app-scrollbar-width);
 }
 

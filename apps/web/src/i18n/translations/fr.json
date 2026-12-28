@@ -12626,6 +12626,8 @@
   "e5e8ba5c8b18773d": ["Réinitialisation dans ", ["duration"]],
   "1f5170cd896d32b1": [["provider"], " · ", ["window"], " · ", ["percent"], " utilisé"],
   "9400a257f2f7e8e5": [["provider"], " · ", ["window"], " · ", ["percent"], " restant"],
+  "550b361d99ce9c2c": [["percent"], " utilisé"],
+  "f71d6d91d10953e3": [["percent"], " restant"],
   "7050cdcaffc2e4e1": "Trier par quota restant",
   "cd4270c0ddbfc53f": "Certaines machines téléchargent d’abord. Cette application redémarre en dernier.",
   "ffe227e826a69b4a": "Les téléchargements en cours se terminent avant l’installation.",

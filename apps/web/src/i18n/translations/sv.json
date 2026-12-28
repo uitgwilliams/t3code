@@ -12307,6 +12307,8 @@
   "e5e8ba5c8b18773d": ["Återställs om ", ["duration"]],
   "1f5170cd896d32b1": [["provider"], " · ", ["window"], " · ", ["percent"], " använt"],
   "9400a257f2f7e8e5": [["provider"], " · ", ["window"], " · ", ["percent"], " kvar"],
+  "550b361d99ce9c2c": [["percent"], " använt"],
+  "f71d6d91d10953e3": [["percent"], " kvar"],
   "7050cdcaffc2e4e1": "Sortera efter återstående kvot",
   "cd4270c0ddbfc53f": "Vissa datorer laddar ner först. Den här appen startar om sist.",
   "ffe227e826a69b4a": "Pågående nedladdningar slutförs före installationen.",
