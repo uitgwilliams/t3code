@@ -43,6 +43,7 @@ case "$1" in
   pointer) printf 'gitdir: /synthetic/git\\n' > "$2" ;;
   rename) mv -- "$2" "$3" ;;
   symlink) ln -s -- "$2" "$3" ;;
+  hardlink) ln -- "$2" "$3" ;;
   mode) chmod 0700 -- "$2" ;;
   delete) rm -r -- "$2" ;;
   absent) test ! -e "$2" ;;
@@ -1558,6 +1559,179 @@ it.live.skipIf(skipWithoutRwSandbox)(
           }),
         );
       }
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutRwSandbox)(
+  "mounts only verified public source and refuses writes while allowing claimed output",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const contents = "export const value = 1;\n";
+      const source = "nested/auth.ts";
+      const listed = "nested/auth-configured.ts";
+      const changed = "nested/auth-changed.ts";
+      const symlink = "nested/auth-link.ts";
+      const parentLink = "nested/auth-folder";
+      const protectedSource = "auth-directory/index.ts";
+      for (const path of [source, listed, changed, protectedSource]) {
+        const target = NodePath.join(fixture.cwd, path);
+        yield* fs.makeDirectory(NodePath.dirname(target), { recursive: true });
+        yield* fs.writeFileString(target, path === changed ? "locally changed\n" : contents);
+      }
+      yield* fs.symlink("auth.ts", NodePath.join(fixture.cwd, symlink));
+      yield* fs.symlink("../auth-directory", NodePath.join(fixture.cwd, parentLink));
+      const checked = [source, listed, changed, symlink, `${parentLink}/index.ts`, protectedSource];
+      const bytes = Buffer.from(contents);
+      const trial = yield* Sandbox.prepare({
+        ...fixture,
+        mode: "opencode-trial-rw-sandbox",
+        extraProtectedPathGlobs: [listed],
+        readTestSupport: ({ sourceCandidate }) =>
+          Effect.succeed({
+            node: process.execPath,
+            nodeModules: [],
+            sources: new Map(checked.filter(sourceCandidate!).map((path) => [path, bytes])),
+          }),
+      });
+      assert.deepEqual(trial.readableSource, [source, protectedSource]);
+      assert.isUndefined(trial.tests);
+      const run = (op: string, ...paths: string[]) =>
+        runSandbox(
+          trial,
+          fixture.environment,
+          op,
+          ...paths.map((path) => NodePath.join(fixture.cwd, path)),
+        );
+      assert.equal(run("read", source).stdout, contents.trimEnd());
+      assert.equal(run("read", protectedSource).stdout, contents.trimEnd());
+      for (const path of [listed, changed, symlink, `${parentLink}/index.ts`])
+        assert.equal(run("absent", path).status, 0);
+      for (const [op, ...paths] of [
+        ["write", source],
+        ["rename", source, "moved.ts"],
+        ["delete", source],
+        ["rename", "source.txt", source],
+        ["hardlink", source, "linked.ts"],
+        ["mode", source],
+      ]) {
+        assert.notEqual(run(op!, ...paths).status, 0, op);
+      }
+      assert.match(
+        (yield* trial.checkInputs(leadClaim([source]), []).pipe(Effect.flip)).detail,
+        /protected/,
+      );
+      yield* trial.checkInputs(leadClaim(["workspace-write"]), []);
+      assert.equal(run("write", "workspace-write").status, 0);
+      yield* trial.writeBack(Effect.void);
+      assert.equal(yield* fs.readFileString(fixture.workspaceWrite), "written");
+      assert.equal(yield* fs.readFileString(NodePath.join(fixture.cwd, source)), contents);
+      assert.equal(run("write", "nested/auth-new.ts").status, 0);
+      assert.match((yield* trial.writeBack(Effect.void).pipe(Effect.flip)).detail, /protected/);
+      assert.isFalse(yield* fs.exists(NodePath.join(fixture.cwd, "nested/auth-new.ts")));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutRwSandbox)(
+  "launches with public source when a dependency target is under a protected folder",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const image = yield* preparedImage(fixture);
+      const prepared = yield* image.readTestSupport();
+      const parent = "packages/secret-fixture/nested";
+      const path = `${parent}/index.ts`;
+      const source = NodePath.join(fixture.cwd, path);
+      const bytes = Buffer.from("export const value = 1;\n");
+      yield* fs.makeDirectory(NodePath.dirname(source), { recursive: true });
+      yield* fs.writeFile(source, bytes);
+      const warnings: Array<unknown> = [];
+      const logger = Logger.make(({ message }) => {
+        if (Array.isArray(message) && message[0] === "OpenCode test support is off.")
+          warnings.push(message[1]);
+      });
+      const trial = yield* Sandbox.prepare({
+        ...fixture,
+        ...image,
+        mode: "opencode-trial-rw-sandbox",
+        readTestSupport: () =>
+          Effect.succeed({
+            ...prepared,
+            nodeModules: [
+              ...prepared.nodeModules,
+              { source: prepared.nodeModules[0]!.source, target: `${parent}/node_modules` },
+            ],
+            sources: new Map([[path, bytes]]),
+          }),
+      }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+      const run = runSandbox(
+        { ...trial, argv: trial.tests?.args(trial.argv) ?? trial.argv },
+        fixture.environment,
+        "read",
+        source,
+      );
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(run.stdout, bytes.toString().trimEnd());
+      assert.isUndefined(trial.tests);
+      assert.deepEqual(warnings, [{ reason: "mount-preparation", missingCache: undefined }]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutRwSandbox)("refuses copy-back after a source mount's parent moves", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const fixture = yield* setup();
+    const path = "nested/auth.ts";
+    const bytes = Buffer.from("public\n");
+    yield* fs.writeFile(NodePath.join(fixture.cwd, path), bytes);
+    const trial = yield* Sandbox.prepare({
+      ...fixture,
+      mode: "opencode-trial-rw-sandbox",
+      readTestSupport: () => Effect.succeed({ sources: new Map([[path, bytes]]) }),
+    });
+    yield* trial.checkInputs(leadClaim(["workspace-write"]), []);
+    assert.equal(runSandbox(trial, fixture.environment, "write", fixture.workspaceWrite).status, 0);
+    const parent = NodePath.join(fixture.cwd, "nested");
+    const rename = runSandbox(trial, fixture.environment, "rename", parent, `${parent}-moved`);
+    assert.equal(rename.status, 0, rename.stderr);
+    assert.match((yield* trial.writeBack(Effect.void).pipe(Effect.flip)).detail, /protected/);
+    assert.isFalse(yield* fs.exists(fixture.workspaceWrite));
+    assert.deepEqual(yield* fs.readFile(NodePath.join(fixture.cwd, path)), bytes);
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutRwSandbox)(
+  "rolls back source preparation before launching the ordinary write sandbox",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const path = "nested/auth.ts";
+      const bytes = Buffer.from("public\n");
+      const target = NodePath.join(fixture.cwd, path);
+      yield* fs.writeFile(target, bytes);
+      class InterruptedSources extends Map<string, Uint8Array> {
+        override *[Symbol.iterator](): Generator<[string, Uint8Array], undefined, unknown> {
+          yield* super[Symbol.iterator]();
+          throw new Error("Fixture stops after preparing the first source copy");
+        }
+      }
+      const trial = yield* Sandbox.prepare({
+        ...fixture,
+        mode: "opencode-trial-rw-sandbox",
+        readTestSupport: () => Effect.succeed({ sources: new InterruptedSources([[path, bytes]]) }),
+      });
+      assert.deepEqual(trial.readableSource, []);
+      assert.equal(runSandbox(trial, fixture.environment, "absent", target).status, 0);
+      yield* trial.checkInputs(leadClaim(["workspace-write"]), []);
+      assert.equal(
+        runSandbox(trial, fixture.environment, "write", fixture.workspaceWrite).status,
+        0,
+      );
+      yield* trial.writeBack(Effect.void);
+      assert.equal(yield* fs.readFileString(fixture.workspaceWrite), "written");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

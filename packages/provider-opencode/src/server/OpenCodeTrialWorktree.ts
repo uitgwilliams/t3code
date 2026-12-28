@@ -65,6 +65,8 @@ const trialSafetyFiles = new Set(
     "apps/server/src/orchestration-v2/ThreadLaunchService.ts",
     "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts",
     "apps/server/src/provider/ProviderHostLive.ts",
+    "apps/server/src/provider/OpenCodeSourceRead.ts",
+    "apps/server/src/provider/OpenCodeSourceRead.test.ts",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/orchestratorMcp.ts",
     "packages/contracts/src/providerPolicy.ts",
@@ -168,12 +170,28 @@ async function snapshot(
     readonly omitLinks?: boolean;
     readonly omitGitPointers?: boolean;
     readonly emptyMounts?: ReadonlySet<string>;
+    readonly sourceMounts?: ReadonlyMap<string, { identity: NodeFS.BigIntStats; tree: Tree }>;
+    readonly sourceRead?: {
+      readonly candidates: ReadonlyMap<string, Uint8Array>;
+      readonly matches: Set<string>;
+    };
   } = {},
 ): Promise<Tree> {
   const entries = new Map<string, Entry>();
+  let sourceMountsSeen = 0;
   const location = (path: string) => outputPath(path, options.rejectInvalidEntry !== undefined);
 
   async function visit(source: string, relative: string, copy: boolean): Promise<void> {
+    const mounted = options.sourceMounts?.get(relative);
+    if (mounted !== undefined) {
+      if (
+        !stable(mounted.identity, await NodeFSP.lstat(source, { bigint: true })) ||
+        !sameTree(mounted.tree, await snapshot(source))
+      )
+        throw new Error("OpenCode trial output changes a protected source mount.");
+      sourceMountsSeen++;
+      return;
+    }
     if (
       options.emptyMounts?.has(relative) &&
       (await NodeFSP.lstat(source)).isDirectory() &&
@@ -263,13 +281,21 @@ async function snapshot(
           : undefined;
       const hash = NodeCrypto.createHash("sha256");
       const buffer = Buffer.allocUnsafe(64 * 1024);
+      let candidate = options.sourceRead?.candidates.get(relative);
+      let offset = 0;
       for (;;) {
         const { bytesRead } = await handle.read(buffer, 0, buffer.length);
         if (bytesRead === 0) break;
         const chunk = buffer.subarray(0, bytesRead);
+        if (candidate !== undefined) {
+          if (!chunk.equals(candidate.subarray(offset, offset + bytesRead))) candidate = undefined;
+          offset += bytesRead;
+        }
         hash.update(chunk);
         await output?.writeFile(chunk);
       }
+      if (candidate !== undefined && offset === candidate.length)
+        options.sourceRead!.matches.add(relative);
       entries.set(relative, { kind: "file", mode, hash: hash.digest("hex"), gitPointer });
     }
     if (
@@ -281,6 +307,8 @@ async function snapshot(
   }
 
   await visit(root, "", options.destination !== undefined);
+  if (options.sourceMounts && sourceMountsSeen !== options.sourceMounts.size)
+    throw new Error("OpenCode trial output removes a protected source mount.");
   return entries;
 }
 
@@ -743,6 +771,9 @@ async function exchange(source: string, destination: string): Promise<void> {
 
 interface DetachedWorktree {
   readonly directory: string;
+  readonly readableSource: ReadonlyArray<string>;
+  readonly sourceMounts: ReadonlyArray<string>;
+  readonly sourceMountsFailed: boolean;
   readonly isOmitted: (relative: string) => boolean;
   readonly writeBack: <E>(
     checkAdmission: Effect.Effect<void, E>,
@@ -807,6 +838,7 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
   readonly cwd: string;
   readonly protectedPath: (relative: string) => boolean;
   readonly writable: boolean;
+  readonly sources?: ReadonlyMap<string, Uint8Array> | undefined;
 }) {
   const { path: root } = yield* Effect.acquireRelease(
     createScratch(NodePath.join(NodePath.dirname(input.cwd), ".opencode-trial-")),
@@ -838,18 +870,22 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
       if (initialMonitors.some((path) => underPath(input.cwd, "", path)))
         throw new Error("The trial worktree is inside its Git fsmonitor path.");
       const initialConfig = await gitConfigPaths(input.cwd);
-      const protectedPath = (relative: string) =>
-        input.protectedPath(relative) ||
+      const runtimeProtected = (relative: string) =>
         relative.split("/").includes("node_modules") ||
         underPath(input.cwd, relative, initialHooks) ||
         initialMonitors.some((path) => underPath(input.cwd, relative, path)) ||
         initialConfig.some((file) => underPath(input.cwd, relative, file));
+      const protectedPath = (relative: string) =>
+        input.protectedPath(relative) || runtimeProtected(relative);
+      const matches = new Set<string>();
+      const candidates = input.writable ? input.sources : undefined;
       const source = await snapshot(input.cwd, {
         destination: directory,
         omit: (path) => path !== "" && protectedPath(path),
         omitNodeModules: true,
         omitLinks: true,
         omitGitPointers: true,
+        ...(candidates === undefined ? {} : { sourceRead: { candidates, matches } }),
       });
       const omitted = new Set(
         Array.from(source)
@@ -877,6 +913,48 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
       }
       let baseline = source;
       let visible: Tree = new Map(Array.from(source).filter(([path]) => !isOmitted(path)));
+      const readableSource: string[] = [];
+      const mounts = new Map<string, { identity: NodeFS.BigIntStats; tree: Tree }>();
+      const roots = new Set<string>();
+      let sourceMountsFailed = false;
+      try {
+        for (const [path, bytes] of candidates ?? []) {
+          const entry = source.get(path);
+          if (
+            entry?.kind !== "file" ||
+            entry.gitPointer ||
+            !isOmitted(path) ||
+            runtimeProtected(path) ||
+            !matches.has(path)
+          )
+            continue;
+          let root = path;
+          while (isOmitted(NodePath.dirname(root))) root = NodePath.dirname(root);
+          roots.add(root);
+          const target = NodePath.join(directory, path);
+          await NodeFSP.mkdir(NodePath.dirname(target), { recursive: true, mode: 0o700 });
+          await NodeFSP.writeFile(target, bytes, { flag: "wx", mode: 0o400 });
+          readableSource.push(path);
+        }
+        const mountBytes = [...roots].reduce(
+          (total, path) => total + Buffer.byteLength(directory + input.cwd + path + path) + 16,
+          0,
+        );
+        if (mountBytes > 512 * 1024) throw new Error("Public source mount argument limit.");
+        for (const root of roots) {
+          const target = NodePath.join(directory, root);
+          mounts.set(root, {
+            identity: await NodeFSP.lstat(target, { bigint: true }),
+            tree: await snapshot(target),
+          });
+        }
+      } catch {
+        for (const root of roots)
+          await NodeFSP.rm(NodePath.join(directory, root), { recursive: true, force: true });
+        readableSource.length = 0;
+        mounts.clear();
+        sourceMountsFailed = true;
+      }
       await setModes(directory, visible);
 
       const writeBack = Effect.fn("OpenCodeTrialWorktree.writeBack")(function* <E>(
@@ -896,6 +974,7 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
               const output = await snapshot(directory, {
                 destination: result,
                 reject: isOmitted,
+                ...(mounts.size === 0 ? {} : { sourceMounts: mounts }),
                 omitLinks: input.writable,
                 ...(input.writable
                   ? {
@@ -1036,6 +1115,9 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
       }, Effect.uninterruptible);
       return {
         directory,
+        readableSource,
+        sourceMounts: [...mounts.keys()],
+        sourceMountsFailed,
         isOmitted,
         writeBack: (...args) => writeBackLock.withPermit(writeBack(...args)),
       };

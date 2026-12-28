@@ -47,11 +47,20 @@ export class ProviderHost extends Context.Service<
       readonly cwd: string;
       readonly startCommit: string;
       readonly worktreesRoot: string;
+      readonly sourceCandidate?: (path: string) => boolean;
     }) => Effect.Effect<
-      | {
-          readonly node: string;
-          readonly nodeModules: ReadonlyArray<{ readonly source: string; readonly target: string }>;
-        }
+      | ({
+          readonly sources?: ReadonlyMap<string, Uint8Array>;
+        } & (
+          | {
+              readonly node: string;
+              readonly nodeModules: ReadonlyArray<{
+                readonly source: string;
+                readonly target: string;
+              }>;
+            }
+          | { readonly node?: undefined }
+        ))
       | undefined
     >;
     /** Completes once server startup finishes; first provider checks wait for it. */

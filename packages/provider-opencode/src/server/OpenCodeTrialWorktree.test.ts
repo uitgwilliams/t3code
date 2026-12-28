@@ -164,6 +164,7 @@ const refusedChanges = [
     "apps/server/src/orchestration-v2/RunExecutionService.ts",
     "apps/server/src/orchestration-v2/ThreadLaunchService.ts",
     "apps/server/src/provider/ProviderHostLive.ts",
+    "apps/server/src/provider/OpenCodeSourceRead.test.ts",
     "packages/contracts/src/providerPolicy.ts",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/orchestratorMcp.ts",

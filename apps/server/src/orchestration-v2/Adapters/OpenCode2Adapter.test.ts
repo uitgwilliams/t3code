@@ -827,6 +827,7 @@ const trialServer =
     checkAdmission: Effect.Effect<void, OpenCodeRuntimeError>;
     stop?: Effect.Effect<boolean>;
     finishTests?: Effect.Effect<TrialTestOutcome>;
+    readableSource?: ReadonlyArray<string>;
   }): NonNullable<NonNullable<ReplayOpts>["makeTrialServer"]> =>
   (server) =>
   (mode) =>
@@ -838,6 +839,7 @@ const trialServer =
         model: trialSelection.model,
         command: "",
         argv: [],
+        ...(o.readableSource === undefined ? {} : { readableSource: o.readableSource }),
         checkInputs: () => Effect.void,
         writeBack: () => o.writeBack,
         ...(o.finishTests === undefined
@@ -868,6 +870,57 @@ const trialServer =
     });
 
 it.layer(testLayer)("OpenCode2 adapter", (it) => {
+  it.effect("scopes source read permissions to exact paths on session creation and updates", () =>
+    Effect.gen(function* () {
+      const path = "src/auth.ts";
+      const captured: Array<{ operation: string; rules: ReturnType<typeof rule>[] }> = [];
+      const { thread } = yield* openFresh(
+        [...req("session.update", "<any>"), ...promptSeq(), execOk()],
+        {
+          modelSelection: trialSelection,
+          makeTrialServer: trialServer({
+            writeBack: Effect.void,
+            checkAdmission: Effect.void,
+            readableSource: [path],
+          }),
+          onSessionPermissions: (operation, input) =>
+            captured.push({
+              operation,
+              rules: (input as { permissions: ReturnType<typeof rule>[] }).permissions,
+            }),
+        },
+        { model: trialModel },
+      );
+      assert.equal(
+        (yield* thread.turn("hi", { runtimePolicy: policy("approval-required") })).terminal.status,
+        "completed",
+      );
+      assert.deepEqual(
+        captured.map(({ operation }) => operation),
+        ["session.create", "session.update"],
+      );
+      for (const { rules } of captured) {
+        assert.deepEqual(rules.slice(-4), [
+          rule("read", path, "allow"),
+          rule("edit", path, "deny"),
+          rule("read", `${WORK}/${path}`, "allow"),
+          rule("edit", `${WORK}/${path}`, "deny"),
+        ]);
+        assert.deepEqual(
+          rules.filter(({ action, effect }) => action === "read" && effect === "allow"),
+          [
+            rule("read", "*", "allow"),
+            rule("read", path, "allow"),
+            rule("read", `${WORK}/${path}`, "allow"),
+          ],
+        );
+        assert.includeDeepMembers(rules, [
+          rule("read", "*auth*", "deny"),
+          rule("edit", "*auth*", "deny"),
+        ]);
+      }
+    }),
+  );
   it.effect.each([
     "completed",
     "time-limit",

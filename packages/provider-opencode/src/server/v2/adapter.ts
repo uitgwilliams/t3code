@@ -5570,7 +5570,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       appThreadId: string | null,
       registered: ReadonlyArray<{ readonly name: string }> = [],
     ) {
-      if (trialMode !== undefined) return OpenCodeTrialSandbox.permissionRules(trialMode, policy);
+      if (trialMode !== undefined)
+        return OpenCodeTrialSandbox.permissionRules(
+          trialMode,
+          policy,
+          initial.trial?.sandbox.readableSource,
+          initial.trial?.sandbox.cwd,
+        );
       const plan = policy.interactionMode === "plan";
       const paths =
         policy.runtimeMode === "full-access" && !plan
