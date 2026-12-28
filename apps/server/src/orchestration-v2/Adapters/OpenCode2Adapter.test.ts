@@ -54,6 +54,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Scope from "effect/Scope";
 import * as TestClock from "effect/testing/TestClock";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { openCode2ReplayAdapter } from "./OpenCode2Adapter.testkit.ts";
@@ -2225,6 +2226,54 @@ it.layer(testLayer)("OpenCode2 adapter", (it) => {
       assert.strictEqual((yield* turn.awaitTerminal()).status, "interrupted");
       assert.lengthOf(harness.eventsOf("turn.terminal"), 1);
     }),
+  );
+
+  it.effect(
+    "unblocks both write-trial cancel callers when the session closes during process wait",
+    () =>
+      Effect.gen(function* () {
+        const sessionScope = yield* Scope.fork(yield* Effect.scope);
+        const stopping = yield* Deferred.make<void>();
+        const { harness, thread } = yield* openFresh(
+          [
+            ...promptSeq(),
+            execStart(),
+            ...req("session.interrupt", { sessionID: SESSION }, "<hang>"),
+            execInt(),
+          ],
+          {
+            modelSelection: trialSelection,
+            makeTrialServer: trialServer({
+              writeBack: Effect.die("Cancelled trial tried to write back"),
+              checkAdmission: Effect.void,
+              stop: Deferred.succeed(stopping, undefined).pipe(Effect.andThen(Effect.never)),
+            }),
+          },
+          { model: trialModel },
+        ).pipe(Effect.provideService(Scope.Scope, sessionScope));
+        const turn = yield* thread.startTurn("cancel");
+        const cancel = turn
+          .interrupt()
+          .pipe(
+            Effect.timeout("1 second"),
+            Effect.exit,
+            Effect.forkScoped({ startImmediately: true }),
+          );
+        const first = yield* cancel;
+        yield* Deferred.await(stopping);
+        const repeat = yield* cancel;
+        assert.isUndefined(first.pollUnsafe());
+        assert.isUndefined(repeat.pollUnsafe());
+
+        yield* Scope.close(sessionScope, Exit.void);
+        yield* TestClock.adjust("11 seconds");
+        assert.deepEqual(
+          [Exit.isSuccess(yield* Fiber.join(first)), Exit.isSuccess(yield* Fiber.join(repeat))],
+          [true, true],
+          "first and repeat cancels should both return",
+        );
+        assert.isEmpty(harness.eventsOf("turn.terminal"));
+      }),
   );
 
   // regression: #65644

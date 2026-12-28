@@ -33,6 +33,7 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Predicate from "effect/Predicate";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Scope from "effect/Scope";
@@ -137,9 +138,17 @@ const observeJob = (directory: string) =>
   });
 
 const namespaceTree = (pid: number): ReadonlyArray<{ pid: number; innerPid: number }> => {
-  const status = NodeFS.readFileSync(`/proc/${pid}/status`, "utf8");
+  let status: string;
+  let children: string;
+  try {
+    status = NodeFS.readFileSync(`/proc/${pid}/status`, "utf8");
+    children = NodeFS.readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim();
+  } catch (error) {
+    if (Predicate.hasProperty(error, "code") && (error.code === "ENOENT" || error.code === "ESRCH"))
+      return [];
+    throw error;
+  }
   const ids = /^NSpid:\s+([\d\t ]+)$/m.exec(status)?.[1]?.split(/\s+/);
-  const children = NodeFS.readFileSync(`/proc/${pid}/task/${pid}/children`, "utf8").trim();
   return [
     { pid, innerPid: Number(ids?.at(-1)) },
     ...children
@@ -266,6 +275,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
     const atExchange = yield* Deferred.make<void>();
     const continueExchange = yield* Deferred.make<void>();
     const providerTerminal = yield* Deferred.make<string>();
+    const sessionReleased = yield* Deferred.make<void>();
     const backgroundStarted = yield* Deferred.make<void>();
     const launchFailure = yield* Deferred.make<Error>();
     const verifying = yield* Deferred.make<void>();
@@ -560,7 +570,8 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
     const trialAdapter = {
       ...replayAdapter,
       openSession: (input: Parameters<typeof replayAdapter.openSession>[0]) =>
-        replayAdapter.openSession(input).pipe(
+        Effect.addFinalizer(() => Deferred.succeed(sessionReleased, undefined)).pipe(
+          Effect.andThen(replayAdapter.openSession(input)),
           Effect.tapError((error) => Deferred.succeed(launchFailure, error)),
           Effect.map((active) => ({
             ...active,
@@ -914,7 +925,11 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         "Processes still alive two seconds after cancellation settled",
       );
       if (background) {
-        yield* worker.drain();
+        const released = yield* Deferred.await(sessionReleased).pipe(
+          Effect.timeoutOption("5 seconds"),
+          Effect.provideService(Clock.Clock, liveClock),
+        );
+        assert.isTrue(Option.isSome(released), "Trial session scope did not close");
         assert.isTrue(Option.isNone(yield* providerSessions.get(before.providerSessions[0]!.id)));
       }
       if (scenario === "background-stream-loss") assert.strictEqual(eventSubscriptions, 1);

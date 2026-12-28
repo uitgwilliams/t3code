@@ -2992,7 +2992,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         return stopSteerReconciliation(turn);
       });
 
-    const finishTurn = Effect.fnUntraced(function* (
+    const settleTurn = Effect.fnUntraced(function* (
       state: ThreadState,
       terminal: TurnTerminal,
       threadDisposition: "reusable" | "broken" = "reusable",
@@ -3070,6 +3070,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       const cancelled =
         stopWriteTrial !== undefined && state.subagent === undefined && turn.interrupted;
       if (cancelled) {
+        const cancellation = state.trialCancellation;
+        if (cancellation !== undefined && cancellation.turnId === turn.providerTurn.id)
+          yield* Effect.addFinalizer(() => Deferred.succeed(cancellation.done, undefined));
         trialSealed = true;
         terminal = (yield* stopWriteTrial)
           ? { status: "interrupted" }
@@ -3258,14 +3261,13 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             }
           : { ...base, status: terminal.status, failure: null },
       );
-      const cancellation = state.trialCancellation;
-      if (cancellation !== undefined && cancellation.turnId === turn.providerTurn.id)
-        yield* Deferred.succeed(cancellation.done, undefined);
       // Cold servers list models lazily; refresh unknown windows off-stream for the next turn.
       if (window === undefined && !waitedForModels && threadDisposition === "reusable") {
         yield* startModelRefresh(directory);
       }
     });
+    const finishTurn = (...args: Parameters<typeof settleTurn>) =>
+      Effect.scoped(settleTurn(...args));
 
     // OpenCode waits forever on unanswered requests; stop that run and keep its end from settling the next.
     const abandonRequest = Effect.fnUntraced(function* (state: ThreadState, reason: string) {

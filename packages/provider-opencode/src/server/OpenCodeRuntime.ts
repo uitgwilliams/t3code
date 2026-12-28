@@ -837,9 +837,14 @@ const makeOpenCodeRuntime = Effect.gen(function* () {
     if (namespace !== undefined && input.trialProcess !== undefined) {
       const exited = (pid: number) =>
         fileSystem.readFileString(`/proc/${pid}/stat`).pipe(
-          Effect.map((stat) => stat[stat.lastIndexOf(")") + 2] === "Z"),
+          Effect.map((stat) => {
+            const commandEnd = stat.lastIndexOf(") ");
+            return commandEnd >= 0 && stat.startsWith("Z ", commandEnd + 2);
+          }),
           Effect.catchIf(
-            (error) => error.reason._tag === "NotFound",
+            ({ reason }) =>
+              reason._tag === "NotFound" ||
+              (P.hasProperty(reason.cause, "code") && reason.cause.code === "ESRCH"),
             () => Effect.succeed(true),
           ),
           Effect.repeat({ schedule: Schedule.spaced("20 millis"), until: Boolean }),
