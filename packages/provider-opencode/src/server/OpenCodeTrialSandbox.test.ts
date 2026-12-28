@@ -1633,6 +1633,52 @@ it.live.skipIf(skipWithoutRwSandbox)(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live.skipIf(skipWithoutRwSandbox)(
+  "launches with public source when a dependency target is under a protected folder",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const image = yield* preparedImage(fixture);
+      const prepared = yield* image.readTestSupport();
+      const parent = "packages/secret-fixture/nested";
+      const path = `${parent}/index.ts`;
+      const source = NodePath.join(fixture.cwd, path);
+      const bytes = Buffer.from("export const value = 1;\n");
+      yield* fs.makeDirectory(NodePath.dirname(source), { recursive: true });
+      yield* fs.writeFile(source, bytes);
+      const warnings: Array<unknown> = [];
+      const logger = Logger.make(({ message }) => {
+        if (Array.isArray(message) && message[0] === "OpenCode test support is off.")
+          warnings.push(message[1]);
+      });
+      const trial = yield* Sandbox.prepare({
+        ...fixture,
+        ...image,
+        mode: "opencode-trial-rw-sandbox",
+        readTestSupport: () =>
+          Effect.succeed({
+            ...prepared,
+            nodeModules: [
+              ...prepared.nodeModules,
+              { source: prepared.nodeModules[0]!.source, target: `${parent}/node_modules` },
+            ],
+            sources: new Map([[path, bytes]]),
+          }),
+      }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+      const run = runSandbox(
+        { ...trial, argv: trial.tests?.args(trial.argv) ?? trial.argv },
+        fixture.environment,
+        "read",
+        source,
+      );
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(run.stdout, bytes.toString().trimEnd());
+      assert.isUndefined(trial.tests);
+      assert.deepEqual(warnings, [{ reason: "mount-preparation", missingCache: undefined }]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.live.skipIf(skipWithoutRwSandbox)("refuses copy-back after a source mount's parent moves", () =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

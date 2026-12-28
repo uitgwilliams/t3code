@@ -26,7 +26,9 @@ For a write trial without test support, repeat the original claim in the first m
 
 Once a session accepts its opening message, later messages in that session, including `/compact`, can omit the claim. Any claim they include must match the original. T3 Code can wake a live session for background work without a claim. An automatic wake cannot reopen a released trial.
 
-To enable read-only access to eligible protected source files in write trials, set `sourceRead` to `true` in `~/.config/uit-agent/opencode-test-support.json` on the server. Set `publicSourceRepo` to the owner and name of a public GitHub repository with an HTTPS origin. Each session checks the checkout's origin, its local record of the remote main branch, and whether the file matches the starting revision byte for byte. This setting is off by default. Extra path exclusions still apply, and trials cannot claim or change the exposed files.
+To enable read-only access to protected source files in write trials, set `sourceRead` to `true` in `~/.config/uit-agent/opencode-test-support.json` on the server. Set `publicSourceRepo` to `owner/repo` for a public GitHub repository with an HTTPS origin. T3 Code relies on you to confirm that the repository is public. The file also requires `schema` set to `1`, a `testSupport` boolean, a `dependencyPath` string, and a `dependencySha256` string of 64 lowercase hex digits. Set `testSupport` to `false` for source reads alone.
+
+Each session checks the checkout's origin, its local record of the remote main branch, and whether each file matches the starting revision byte for byte. Only eligible tracked `.ts`, `.tsx`, `.js`, `.mjs`, and `.cjs` files can open. Dotfiles, files in dot directories, and key, certificate, and data file types stay hidden. Extra path exclusions still apply. Source reads are off by default, and trials cannot claim or change the exposed files.
 
 ## Compaction, approvals, and catalog refresh
 

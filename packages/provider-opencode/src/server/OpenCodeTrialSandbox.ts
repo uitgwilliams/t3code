@@ -941,7 +941,9 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
             ];
             // The trusted service user publishes immutable images. Node and the trees mount by checked path.
             for (const { source, target } of image.nodeModules) {
-              const parent = NodePath.join(workspace.directory, NodePath.dirname(target));
+              const relativeParent = NodePath.dirname(target);
+              if (workspace.isOmitted(relativeParent)) throw new Error();
+              const parent = NodePath.join(workspace.directory, relativeParent);
               if (!(await NodeFSP.lstat(parent)).isDirectory()) throw new Error();
               const destination = NodePath.join(cwd, target);
               args.push("--ro-bind", source, destination);

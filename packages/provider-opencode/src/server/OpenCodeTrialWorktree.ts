@@ -66,6 +66,7 @@ const trialSafetyFiles = new Set(
     "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts",
     "apps/server/src/provider/ProviderHostLive.ts",
     "apps/server/src/provider/OpenCodeSourceRead.ts",
+    "apps/server/src/provider/OpenCodeSourceRead.test.ts",
     "packages/contracts/src/orchestrationV2.ts",
     "packages/contracts/src/orchestratorMcp.ts",
     "packages/contracts/src/providerPolicy.ts",
