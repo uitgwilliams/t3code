@@ -355,6 +355,34 @@ const setup = Effect.fn("OpenCodeTrialSandboxTest.setup")(function* () {
 });
 
 it.live.skipIf(skipWithoutRwSandbox)(
+  "lets both trial modes read package files while refusing to publish package edits",
+  () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup();
+      const fs = yield* FileSystem.FileSystem;
+      const manifest = NodePath.join(fixture.cwd, "package.json");
+      yield* fs.writeFileString(manifest, "{}\n");
+      const ro = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-ro" });
+      const rw = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+      for (const sandbox of [ro, rw]) {
+        const read = runSandbox(sandbox, fixture.environment, "read", manifest);
+        assert.strictEqual(read.status, 0, read.stderr);
+        assert.strictEqual(read.stdout, "{}");
+      }
+      const roWrite = runSandbox(ro, fixture.environment, "write", manifest);
+      assert.notStrictEqual(roWrite.status, 0);
+      yield* ro.writeBack(Effect.void);
+      const rwWrite = runSandbox(rw, fixture.environment, "write", manifest);
+      assert.strictEqual(rwWrite.status, 0, rwWrite.stderr);
+      const result = yield* rw.writeBack(Effect.void).pipe(Effect.result);
+      if (result._tag !== "Failure") assert.fail("unexpectedly copied back package.json");
+      assert.include(result.failure.detail, '"package.json"');
+      assert.include(result.failure.detail, "package file");
+      assert.strictEqual(yield* fs.readFileString(manifest), "{}\n");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutRwSandbox)(
   "contains mock OpenCode reads, bash, and writes in both trial modes",
   () =>
     Effect.gen(function* () {

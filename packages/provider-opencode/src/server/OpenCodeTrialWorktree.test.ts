@@ -76,6 +76,124 @@ const makeTempGitWorktree = () =>
     return { fs, repo, cwd, configPath: NodePath.join(repo, ".git", "config") };
   });
 
+const refusedChanges = [
+  { action: "add", path: "PACKAGE.JSON", kind: "package file" },
+  { action: "edit", path: "pkg/PNPM-LOCK.YAML", kind: "package file" },
+  { action: "delete", path: ".VITE-HOOKS/task.txt", kind: "build or test system path" },
+  { action: "rename in", path: "infra/TASK-CACHE/task.txt", kind: "build or test system path" },
+  { action: "rename out", path: "pkg/TestKit/task.txt", kind: "build or test system path" },
+  { action: "edit", path: "pkg/build.CONFIG.ts", kind: "build or test system path" },
+  { action: "chmod", path: "pkg/TestKit", kind: "build or test system path" },
+  { action: "mkdir", path: "pkg/TestKit", kind: "build or test system path" },
+  { action: "rmdir", path: "pkg/TestKit", kind: "build or test system path" },
+  { action: "replace directory with file", path: "pkg/TestKit", kind: "build or test system path" },
+  {
+    action: "replace directory with link",
+    path: "infra/task-cache",
+    kind: "build or test system path",
+  },
+  { action: "symlink", path: "pkg/package.json", kind: "package file" },
+] as const;
+for (const { action, path, kind } of refusedChanges) {
+  it.live.skipIf(!mvExchangeAvailable)(
+    `refuses ${action} of ${path} and discards the whole write-back`,
+    () =>
+      Effect.gen(function* () {
+        const { fs, cwd } = yield* makeTempGitWorktree();
+        const live = NodePath.join(cwd, path);
+        const ordinary = "ordinary.txt";
+        yield* fs.writeFileString(NodePath.join(cwd, ordinary), "live");
+        yield* fs.makeDirectory(NodePath.dirname(live), { recursive: true });
+        const directory =
+          action === "chmod" ||
+          action === "rmdir" ||
+          action === "replace directory with file" ||
+          action === "replace directory with link";
+        const absent =
+          action === "add" || action === "rename in" || action === "mkdir" || action === "symlink";
+        if (directory) yield* fs.makeDirectory(live, { mode: 0o755 });
+        else if (!absent) yield* fs.writeFileString(live, "original");
+        const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: true });
+        const copy = NodePath.join(trial.directory, path);
+        const ordinaryCopy = NodePath.join(trial.directory, ordinary);
+        yield* fs.writeFileString(ordinaryCopy, "trial");
+        switch (action) {
+          case "add":
+          case "edit":
+            yield* fs.writeFileString(copy, "trial");
+            break;
+          case "delete":
+          case "rmdir":
+            yield* fs.remove(copy);
+            break;
+          case "rename in":
+            yield* fs.rename(ordinaryCopy, copy);
+            break;
+          case "rename out":
+            yield* fs.rename(copy, NodePath.join(trial.directory, "renamed.txt"));
+            break;
+          case "chmod":
+            yield* fs.chmod(copy, 0o700);
+            break;
+          case "mkdir":
+            yield* fs.makeDirectory(copy);
+            break;
+          case "replace directory with file":
+            yield* fs.remove(copy);
+            yield* fs.writeFileString(copy, "trial");
+            break;
+          case "replace directory with link":
+            yield* fs.remove(copy);
+            yield* fs.symlink(ordinary, copy);
+            break;
+          case "symlink":
+            yield* fs.symlink(ordinary, copy);
+            break;
+        }
+        const result = yield* trial.writeBack(Effect.void).pipe(Effect.result);
+        if (result._tag !== "Failure") assert.fail(`unexpectedly copied back ${path}`);
+        assert.include(result.failure.detail, JSON.stringify(path));
+        assert.include(result.failure.detail, kind);
+        assert.strictEqual(yield* fs.readFileString(NodePath.join(cwd, ordinary)), "live");
+        assert.isFalse(yield* fs.exists(NodePath.join(cwd, "renamed.txt")));
+        if (directory) {
+          const info = yield* fs.stat(live);
+          assert.strictEqual(info.type, "Directory");
+          assert.strictEqual(Number(info.mode) & 0o777, 0o755);
+        } else if (absent) assert.isFalse(yield* fs.exists(live));
+        else assert.strictEqual(yield* fs.readFileString(live), "original");
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+}
+
+it.live.skipIf(!mvExchangeAvailable)(
+  "copies ordinary source, tests and docs alongside an unchanged manifest",
+  () =>
+    Effect.gen(function* () {
+      const { fs, cwd } = yield* makeTempGitWorktree();
+      const files = [
+        "apps/server/src/feature.test.ts",
+        "apps/web/src/components/feature.test.tsx",
+        "apps/server/src/config.ts",
+        "packages/contracts/src/providerSetup.ts",
+        "packages/client-runtime/src/worktreeSetup.ts",
+        "apps/web/src/components/Feature.tsx",
+        "docs/build.md",
+      ];
+      yield* fs.writeFileString(NodePath.join(cwd, "package.json"), "{}");
+      const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: true });
+      for (const file of files) {
+        const copy = NodePath.join(trial.directory, file);
+        yield* fs.makeDirectory(NodePath.dirname(copy), { recursive: true });
+        yield* fs.writeFileString(copy, file);
+      }
+      yield* trial.writeBack(Effect.void);
+      for (const file of files)
+        assert.strictEqual(yield* fs.readFileString(NodePath.join(cwd, file)), file);
+      assert.strictEqual(yield* fs.readFileString(NodePath.join(cwd, "package.json")), "{}");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it("surfaces Node ERR_* and POSIX codes in trialSetupErrorDetail without leaking system messages", () => {
   const fallback = "Could not validate the OpenCode trial worktree";
   const maxBufferError = Object.assign(

@@ -25,6 +25,19 @@ const TRIAL_GIT_TIMEOUT_MS = 5_000;
 const TRIAL_GIT_MAX_BUFFER = 64 * 1024;
 const NODE_MODULES_RW_ERROR =
   "Read-write OpenCode trials are not supported yet for worktrees with node_modules.";
+const packageFile =
+  /^(?:package\.json|pnpm-lock\.yaml|pnpm-workspace\.yaml|package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|bun\.lockb?)$/;
+const rootToolingPath =
+  /^(?:\.github|\.vite-hooks|\.devcontainer|\.vscode|\.cargo|\.macroscope|patches|scripts|packaging|oxlint-plugin-t3code)$/;
+const toolingDirectory =
+  /^(?:scripts|patches|testkit|testutils|testing|test-utils|test-support|__mocks__|provider-testing|source-control-testing)$/;
+const toolingFiles = [
+  /\.(?:config|testkit|setup|fixture|test-support)\./,
+  /(?:testharness|contractharness)\./,
+  /^(?:tsconfig.*\.json|\.pnpmfile\.cjs|\.task-cache\.json|cargo\.toml|cargo\.lock|gradle\.properties|shardweights\.json)$/s,
+  /^(?:knip\.json|\.oxlintrc|\.oxfmtrc|gradlew|gradle-wrapper\.|podfile|browsersetup\.)/,
+  /\.(?:gradle(?:\.kts)?|sh)$/,
+];
 const flags = NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
 const fdPath = (fd: number) => `/proc/self/fd/${fd}`;
 const writeBackLock = Semaphore.makeUnsafe(1);
@@ -61,6 +74,25 @@ const workspaceError = (cause: unknown) =>
         detail: trialSetupErrorDetail(cause, "Could not validate the OpenCode trial worktree"),
       });
 
+function rejectToolingChange(path: string, directory: boolean, file: boolean): void {
+  const lower = path.toLowerCase();
+  const components = lower.split("/");
+  const name = components.pop()!;
+  const kind = file && packageFile.test(name) ? "package file" : "build or test system path";
+  if (
+    kind === "package file" ||
+    rootToolingPath.test(components[0] ?? name) ||
+    lower.startsWith("infra/task-cache/") ||
+    (directory && (lower === "infra/task-cache" || toolingDirectory.test(name))) ||
+    components.some((part) => toolingDirectory.test(part)) ||
+    (file && toolingFiles.some((pattern) => pattern.test(name)))
+  ) {
+    throw new TrialWorkspaceError({
+      detail: `OpenCode trial output changes ${JSON.stringify(path)}, a ${kind}.`,
+    });
+  }
+}
+
 async function snapshot(
   root: string,
   options: {
@@ -68,6 +100,7 @@ async function snapshot(
     readonly omit?: (relative: string) => boolean;
     readonly omitNodeModules?: boolean;
     readonly reject?: (relative: string) => boolean;
+    readonly rejectInvalidEntry?: (relative: string, directory: boolean) => void;
     readonly omitLinks?: boolean;
     readonly omitGitPointers?: boolean;
   } = {},
@@ -90,7 +123,8 @@ async function snapshot(
         ? NodePath.join(options.destination, relative)
         : undefined;
     if (expected.isSymbolicLink()) {
-      if (options.reject) throw new Error("OpenCode trial output contains a symlink.");
+      if (options.reject && !options.omitLinks)
+        throw new Error("OpenCode trial output contains a symlink.");
       const target = await NodeFSP.readlink(source);
       if (!stable(expected, await NodeFSP.lstat(source, { bigint: true }))) {
         throw new Error("A worktree symlink changed during validation.");
@@ -103,9 +137,11 @@ async function snapshot(
 
     const mode = Number(expected.mode & 0o7777n);
     if (!expected.isDirectory() && (!expected.isFile() || expected.nlink !== 1n)) {
+      options.rejectInvalidEntry?.(relative, false);
       throw new Error("The trial worktree contains a hard link or special file.");
     }
     if (options.reject && (mode & 0o7000) !== 0) {
+      options.rejectInvalidEntry?.(relative, expected.isDirectory());
       throw new Error("OpenCode trial output contains a privileged file mode.");
     }
     await using handle = await NodeFSP.open(
@@ -137,8 +173,10 @@ async function snapshot(
         offset += bytesRead;
       }
       const gitPointer = prefix.toString("ascii").toLowerCase() === "gitdir:";
-      if (gitPointer && options.reject)
+      if (gitPointer && options.reject) {
+        options.rejectInvalidEntry?.(relative, false);
         throw new Error("OpenCode trial output contains a Git directory pointer.");
+      }
       await using output =
         destination !== undefined && !(gitPointer && options.omitGitPointers)
           ? await NodeFSP.open(destination, "wx", 0o600)
@@ -717,6 +755,17 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
               const output = await snapshot(directory, {
                 destination: result,
                 reject: isOmitted,
+                omitLinks: input.writable,
+                ...(input.writable
+                  ? {
+                      rejectInvalidEntry: (path: string, directory: boolean) =>
+                        rejectToolingChange(
+                          path,
+                          directory || visible.get(path)?.kind === "directory",
+                          !directory,
+                        ),
+                    }
+                  : {}),
               });
               for (const masked of omitted) {
                 for (
@@ -739,6 +788,20 @@ export const prepareWorktree = Effect.fn("OpenCodeTrialWorktree.prepare")(functi
               const changes = Array.from(new Set([...visible.keys(), ...output.keys()])).filter(
                 (path) => !sameEntry(visible.get(path), output.get(path)),
               );
+              if (input.writable) {
+                for (const path of changes) {
+                  const before = visible.get(path)?.kind;
+                  const after = output.get(path)?.kind;
+                  rejectToolingChange(
+                    path,
+                    before === "directory" || after === "directory",
+                    (before !== undefined && before !== "directory") ||
+                      (after !== undefined && after !== "directory"),
+                  );
+                }
+                if (changes.some((path) => output.get(path)?.kind === "link"))
+                  throw new Error("OpenCode trial output contains a symlink.");
+              }
               rejectNestedGitDirs(output, baseline, isOmitted, changes);
               const currentHooks = await hooksPath(input.cwd);
               if (changes.some((path) => underPath(input.cwd, path, currentHooks)))
