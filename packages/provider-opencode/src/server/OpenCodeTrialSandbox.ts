@@ -129,6 +129,28 @@ export const trialTestInstructions =
 export const missingClaimOnResume =
   "OpenCode write trials cannot be resumed without the original claim. Start a new trial thread.";
 
+export function writeClaimMarker(stateDir: string, threadId: string) {
+  const hash = NodeCrypto.createHash("sha256").update(threadId).digest("hex");
+  const marker = NodePath.join(stateDir, `opencode-write-claim-${hash}`);
+  return {
+    status: Effect.promise(() =>
+      NodeFSP.lstat(marker).then(
+        () => "present" as const,
+        (cause: NodeJS.ErrnoException) => (cause.code === "ENOENT" ? "absent" : "unreadable"),
+      ),
+    ),
+    record: Effect.tryPromise({
+      try: async () => {
+        await using directory = await NodeFSP.open(stateDir, NodeFS.constants.O_DIRECTORY);
+        await using file = await NodeFSP.open(marker, "wx", 0o600);
+        await file.sync();
+        await directory.sync();
+      },
+      catch: () => new TrialWorkspaceError({ detail: missingClaimOnResume }),
+    }),
+  };
+}
+
 export const trialResultsDirectory = (stateDir: string, sessionId: string) =>
   NodePath.join(
     stateDir,
@@ -250,6 +272,7 @@ function protectedPath(relative: string, extraGlobs: ReadonlyArray<string>): boo
 interface TrialInputContext {
   readonly inlineContextLength?: number;
   readonly continuing: boolean;
+  readonly recordClaim?: Effect.Effect<void, TrialWorkspaceError>;
 }
 
 export interface TrialSandbox {
@@ -587,7 +610,7 @@ function taskInputs(cwd: string, isOmitted: (relative: string) => boolean, writa
     attachments: ReadonlyArray<string>,
     context?: TrialInputContext,
   ) {
-    yield* Effect.try({
+    const screenedClaim = yield* Effect.try({
       try: () => {
         if (writable && context?.continuing && admitted === undefined)
           throw new Error(missingClaimOnResume);
@@ -643,7 +666,7 @@ function taskInputs(cwd: string, isOmitted: (relative: string) => boolean, writa
             throw new Error("OpenCode trial inputs touch a protected or omitted path.");
           }
         }
-        if (claim && admitted === undefined) admitted = { repo: claim.repo, paths };
+        return claim && admitted === undefined ? { repo: claim.repo, paths } : undefined;
       },
       catch: (cause) =>
         new TrialWorkspaceError({
@@ -651,6 +674,10 @@ function taskInputs(cwd: string, isOmitted: (relative: string) => boolean, writa
             cause instanceof Error ? cause.message : "Could not screen OpenCode trial inputs.",
         }),
     });
+    if (screenedClaim !== undefined) {
+      if (writable && context?.recordClaim !== undefined) yield* context.recordClaim;
+      admitted = screenedClaim;
+    }
   });
   return { checkInputs, claimedPaths: () => admitted?.paths };
 }

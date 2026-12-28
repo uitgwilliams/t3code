@@ -1018,6 +1018,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       readonly server: OpenCode2Server.OpenCode2Server["Service"];
       readonly trialMode: OpenCodeTrialSandboxMode | undefined;
       readonly trial: TrialServer | undefined;
+      readonly claimMarker: ReturnType<typeof OpenCodeTrialSandbox.writeClaimMarker> | undefined;
     },
   ) {
     let connection = initial.connection;
@@ -6828,6 +6829,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
                 turnInput.resume === true ||
                 turnInput.nativeThreadHasTurns === true ||
                 turnInput.restartContinuationOfRunId !== undefined,
+              ...(initial.claimMarker === undefined
+                ? {}
+                : { recordClaim: initial.claimMarker.record }),
             },
           );
           if (initial.trial !== undefined) {
@@ -7657,8 +7661,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       function* (input) {
         const trialOption = OpenCodeTrialSandbox.trialSandboxOption(input.modelSelection);
         const trialMode = OpenCodeTrialSandbox.trialSandboxMode(input.modelSelection);
+        const claimMarker =
+          trialMode === "opencode-trial-rw-sandbox"
+            ? OpenCodeTrialSandbox.writeClaimMarker(host.paths.stateDir, input.threadId)
+            : undefined;
+        const claimMarkerStatus = claimMarker === undefined ? "absent" : yield* claimMarker.status;
         if (
           trialMode === "opencode-trial-rw-sandbox" &&
+          claimMarkerStatus !== "unreadable" &&
           (input.resumeFromSession?.extensionStatuses?.some(
             ({ key }) => key === TRIAL_TEST_STATUS,
           ) ||
@@ -7673,7 +7683,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           });
         if (
           trialMode === "opencode-trial-rw-sandbox" &&
-          (input.resumeFromSession !== undefined || input.initialNativeThreadId !== undefined)
+          (input.resumeFromSession !== undefined ||
+            input.initialNativeThreadId !== undefined ||
+            claimMarkerStatus !== "absent")
         ) {
           return yield* new ProviderSetupError({
             instanceId,
@@ -7716,6 +7728,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           server: sessionServer,
           trialMode,
           trial,
+          claimMarker,
         });
       },
       (effect, input) =>

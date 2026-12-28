@@ -16,14 +16,17 @@ import {
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
-import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
+import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as OpenCodeRuntime from "@t3tools/provider-opencode/server/OpenCodeRuntime";
 import * as OpenCodeServerLedger from "@t3tools/provider-opencode/server/OpenCodeServerLedger";
+import * as OpenCode2Adapter from "@t3tools/provider-opencode/server/v2/adapter";
 import * as OpenCode2Server from "@t3tools/provider-opencode/server/v2/OpenCode2Server";
 import * as OpenCode2Client from "@t3tools/provider-opencode/server/v2/OpenCode2Client";
+import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -52,7 +55,6 @@ import * as EventSink from "../src/orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../src/orchestration-v2/Orchestrator.ts";
 import * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "../src/orchestration-v2/ProviderSessionManager.ts";
-import { openCode2ReplayAdapter } from "../src/orchestration-v2/Adapters/OpenCode2Adapter.testkit.ts";
 import { ClaudeProviderCapabilities } from "../src/orchestration-v2/Adapters/ClaudeAdapter.ts";
 import * as McpToolkitSupport from "../testkit/McpToolkitSupport.ts";
 
@@ -76,7 +78,7 @@ class TrialObservationError extends Schema.TaggedError<TrialObservationError>()(
   { message: Schema.String, cause: Schema.optional(Schema.Unknown) },
 ) {}
 
-const standIn = `#!/usr/bin/python3 -IS
+const standIn = (freshFollowUp: boolean) => `#!/usr/bin/python3 -IS
 import os, signal, socket, sys
 
 with socket.socket(socket.AF_UNIX) as listener:
@@ -86,10 +88,12 @@ with socket.socket(socket.AF_UNIX) as listener:
     control, _ = listener.accept()
 os.unlink("control.sock")
 with control:
+    write_other = ${freshFollowUp ? 'open("source.txt").read() == "trial"' : "True"}
     with open("source.txt", "w") as source:
         source.write("trial")
-    with open("other.txt", "w") as source:
-        source.write("also trial")
+    if write_other:
+        with open("other.txt", "w") as source:
+            source.write("also trial")
     ready, notify = os.pipe()
     detached = os.fork()
     if detached == 0:
@@ -223,6 +227,8 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
       | "repeat"
       | "survivor"
       | "completed"
+      | "fresh-same-claim"
+      | "fresh-wider-claim"
       | "background-stop"
       | "background-cancel"
       | "background-failure"
@@ -236,7 +242,10 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
     const background =
       scenario.startsWith("background-") || scenario === "survivor" || scenario === "revoked";
     const admitted = scenario === "admitted" || scenario === "background-admitted";
-    const completed = scenario === "completed" || scenario === "background-stop";
+    const freshFollowUp = scenario === "fresh-same-claim" || scenario === "fresh-wider-claim";
+    const completed = scenario === "completed" || scenario === "background-stop" || freshFollowUp;
+    const claim = (paths: ReadonlyArray<string>) =>
+      `Lead claim: ${JSON.stringify({ repo: "owner/project", paths })}`;
     const fs = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const parentCwd = yield* checkpointWorkspace("trial-cancel-parent");
@@ -254,7 +263,7 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
       for (const name of [".vite", ".vite-temp", ".vitest-cache"])
         yield* fs.makeDirectory(path.join(modules, name), { recursive: true });
     yield* fs.makeDirectory(path.dirname(cwd), { recursive: true });
-    yield* fs.writeFileString(binary, standIn);
+    yield* fs.writeFileString(binary, standIn(freshFollowUp));
     yield* fs.chmod(binary, 0o755);
     if (scenario === "missing-namespace") {
       yield* fs.writeFileString(
@@ -478,8 +487,26 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
     );
     const random = yield* SecureRandom.SecureRandom;
     const control = OpenCodeRuntime.controlTrialProcess(runtime);
-    const replayAdapter = yield* openCode2ReplayAdapter([], {
-      makeTrialServer: () => (mode, policy, selectedModel) =>
+    const makeServer = (sandbox: typeof trialLaunch) =>
+      OpenCode2Server.make({
+        binaryPath: binary,
+        directory: cwd,
+        serverUrl: "",
+        serverPassword: "",
+        environment: {},
+        ...(sandbox === undefined ? {} : { trialSandbox: sandbox }),
+      }).pipe(
+        Effect.provideService(OpenCode2Client.OpenCode2Client, client),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, control.runtime),
+        Effect.provideService(SecureRandom.SecureRandom, random),
+      );
+    const adapterServices = yield* Layer.build(
+      Layer.mergeAll(AdapterHarness.testLayer(), ProviderContinuationRequests.layer),
+    );
+    const ordinaryServer = yield* makeServer(undefined);
+    const replayAdapter = yield* OpenCode2Adapter.make(
+      trial.instanceId,
+      (mode, policy, selectedModel) =>
         Effect.gen(function* () {
           const sandbox = yield* Sandbox.prepare({
             mode,
@@ -539,18 +566,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
             command: scenario === "missing-namespace" ? missingInfoLauncher : sandbox.command,
             goCredential: Redacted.make("fixture"),
           };
-          const server = yield* OpenCode2Server.make({
-            binaryPath: binary,
-            directory: cwd,
-            serverUrl: "",
-            serverPassword: "",
-            environment: {},
-            trialSandbox: trialLaunch,
-          }).pipe(
-            Effect.provideService(OpenCode2Client.OpenCode2Client, client),
-            Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, control.runtime),
-            Effect.provideService(SecureRandom.SecureRandom, random),
-          );
+          const server = yield* makeServer(trialLaunch);
           return {
             server,
             sandbox: {
@@ -612,7 +628,10 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
         ),
-    }).pipe(Effect.provide(McpProviderSessions.layer));
+    ).pipe(
+      Effect.provideService(OpenCode2Server.OpenCode2Server, ordinaryServer),
+      Effect.provide(adapterServices),
+    );
     const trialAdapter = {
       ...replayAdapter,
       openSession: (input: Parameters<typeof replayAdapter.openSession>[0]) =>
@@ -722,7 +741,9 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         parentThreadId: parent,
         parentRunId: parentRun.id,
         parentNodeId: parentRun.rootNodeId!,
-        task: 'Lead claim: {"repo":"owner/project","paths":["owner/project:source.txt","owner/project:other.txt"]}\nEdit source.txt and other.txt.',
+        task: freshFollowUp
+          ? `${claim(["owner/project:source.txt"])}\nEdit source.txt.`
+          : 'Lead claim: {"repo":"owner/project","paths":["owner/project:source.txt","owner/project:other.txt"]}\nEdit source.txt and other.txt.',
         modelSelection: trial,
         runtimeMode: "full-access",
         interactionMode: "default",
@@ -958,7 +979,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
       );
       assert.strictEqual(
         yield* fs.readFileString(path.join(cwd, "other.txt")),
-        published ? "also trial" : "also original",
+        published && !freshFollowUp ? "also trial" : "also original",
       );
       const after = yield* orchestrator.getThreadProjection(child);
       const terminalStatus = yield* Deferred.await(providerTerminal);
@@ -1010,13 +1031,47 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         [],
         "Processes still alive two seconds after cancellation settled",
       );
-      if (background) {
+      if (background || freshFollowUp) {
         const released = yield* Deferred.await(sessionReleased).pipe(
           Effect.timeoutOption("5 seconds"),
           Effect.provideService(Clock.Clock, liveClock),
         );
         assert.isTrue(Option.isSome(released), "Trial session scope did not close");
         assert.isTrue(Option.isNone(yield* providerSessions.get(before.providerSessions[0]!.id)));
+      }
+      if (freshFollowUp) {
+        const paths = ["owner/project:source.txt"];
+        if (scenario === "fresh-wider-claim") paths.push("owner/project:other.txt");
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("fresh-follow-up"),
+          threadId: child,
+          messageId: MessageId.make("message:fresh-follow-up"),
+          text: `${claim(paths)}\nContinue editing.`,
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          freshContext: true,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const next = yield* worker.nextClaimableAt();
+          if (Option.isNone(next)) break;
+          yield* clock.setTime(DateTime.toEpochMillis(next.value));
+          yield* worker.drain().pipe(Effect.provideService(Clock.Clock, clock));
+          assert.strictEqual(promptCount, 1, "A fresh-context follow-up reached the provider");
+        }
+        const followUp = yield* orchestrator.getThreadProjection(child);
+        assert.deepEqual(followUp.runs.map(({ status }) => status).sort(), ["completed", "failed"]);
+        assert.include(
+          followUp.turnItems.flatMap((item) =>
+            item.type === "error" ? [item.failure.message] : [],
+          ),
+          Sandbox.missingClaimOnResume,
+        );
+        assert.isEmpty(followUp.providerSessions);
+        assert.isTrue(Option.isNone(yield* providerSessions.get(before.providerSessions[0]!.id)));
+        assert.strictEqual(yield* fs.readFileString(path.join(cwd, "other.txt")), "also original");
       }
       if (scenario === "background-stream-loss") assert.strictEqual(eventSubscriptions, 1);
     }).pipe(
@@ -1056,6 +1111,8 @@ for (const [scenario, name] of [
   ["repeat", "settles the job once when task_cancel is requested twice"],
   ["survivor", "reports a distinct failure when the exit check detects a survivor"],
   ["completed", "publishes both files on normal completion"],
+  ["fresh-same-claim", "refuses a finished trial's fresh-context follow-up with the same claim"],
+  ["fresh-wider-claim", "refuses a finished trial's fresh-context follow-up with a wider claim"],
   ["background-stop", "run.interrupt stops a completed trial's background shell once"],
   ["background-cancel", "task_cancel clears a cancelled trial's background shell before release"],
   [

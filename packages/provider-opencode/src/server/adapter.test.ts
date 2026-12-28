@@ -93,8 +93,11 @@ const openLevelHarness = Effect.fn("openLevelHarness")(function* (
   trial: boolean | "write",
   switchError?: InvalidRequestError,
   sandbox?: OpenCodeTrialSandbox.TrialSandbox,
+  options: Pick<AdapterHarness.OpenHarnessOptions, "threadId" | "providerSessionId"> & {
+    readonly instanceId?: ProviderInstanceId;
+  } = {},
 ) {
-  const instanceId = ProviderInstanceId.make("opencode");
+  const { instanceId = ProviderInstanceId.make("opencode"), ...harnessOptions } = options;
   const providerID = "opencode-go";
   const id = "deepseek-v4.1-flash";
   const cwd = sandbox?.cwd ?? "/work/level-fixture";
@@ -184,12 +187,52 @@ const openLevelHarness = Effect.fn("openLevelHarness")(function* (
     }),
   ).pipe(Effect.provideService(OpenCode2Server.OpenCode2Server, server));
   const harness = yield* AdapterHarness.open(adapter, {
+    ...harnessOptions,
     modelSelection: selection("low"),
     cwd,
     runtimeMode: "full-access",
   });
   const thread = yield* harness.ensureThread();
   return { adapter, harness, thread, requests, selection, cwd };
+});
+
+const trialSandboxFixture = Effect.fn("trialSandboxFixture")(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const base = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+  const repo = path.join(base, "repo");
+  const worktreesRoot = path.join(base, "worktrees");
+  const cwd = path.join(worktreesRoot, "project", "task");
+  yield* fs.makeDirectory(repo);
+  yield* Effect.promise(async () => {
+    await trialGit(repo, ["init", "--quiet"]);
+    await trialGit(repo, [
+      "-c",
+      "user.name=Trial Test",
+      "-c",
+      "user.email=trial@example.invalid",
+      "commit",
+      "--quiet",
+      "--allow-empty",
+      "-m",
+      "fixture",
+    ]);
+    await trialGit(repo, ["worktree", "add", "--quiet", "--detach", cwd]);
+  });
+  return {
+    base,
+    prepare: (mode: OpenCodeTrialSandbox.TrialSandbox["mode"] = "opencode-trial-rw-sandbox") =>
+      OpenCodeTrialSandbox.prepare({
+        mode,
+        cwd,
+        ownedWorktree: cwd,
+        worktreesRoot,
+        binaryPath: "/usr/bin/true",
+        model: "opencode-go/deepseek-v4.1-flash",
+        environment: { PATH: "/usr/bin:/bin" },
+        extraProtectedPathGlobs: [],
+      }),
+  };
 });
 
 it.layer(Layer.mergeAll(testLayer, ProviderContinuationRequests.layer))(
@@ -310,38 +353,8 @@ it.layer(Layer.mergeAll(testLayer, ProviderContinuationRequests.layer))(
       "screens each write-trial steer against the admitted claim before prompting",
       () =>
         Effect.gen(function* () {
-          const fs = yield* FileSystem.FileSystem;
-          const path = yield* Path.Path;
-          const base = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
-          const repo = path.join(base, "repo");
-          const worktreesRoot = path.join(base, "worktrees");
-          const cwd = path.join(worktreesRoot, "project", "task");
-          yield* fs.makeDirectory(repo);
-          yield* Effect.promise(async () => {
-            await trialGit(repo, ["init", "--quiet"]);
-            await trialGit(repo, [
-              "-c",
-              "user.name=Trial Test",
-              "-c",
-              "user.email=trial@example.invalid",
-              "commit",
-              "--quiet",
-              "--allow-empty",
-              "-m",
-              "fixture",
-            ]);
-            await trialGit(repo, ["worktree", "add", "--quiet", "--detach", cwd]);
-          });
-          const sandbox = yield* OpenCodeTrialSandbox.prepare({
-            mode: "opencode-trial-rw-sandbox",
-            cwd,
-            ownedWorktree: cwd,
-            worktreesRoot,
-            binaryPath: "/usr/bin/true",
-            model: "opencode-go/deepseek-v4.1-flash",
-            environment: { PATH: "/usr/bin:/bin" },
-            extraProtectedPathGlobs: [],
-          });
+          const { prepare } = yield* trialSandboxFixture();
+          const sandbox = yield* prepare();
           const { thread, requests } = yield* openLevelHarness("write", undefined, sandbox);
           const before = requests.length;
           const resumed = yield* thread
@@ -372,6 +385,145 @@ it.layer(Layer.mergeAll(testLayer, ProviderContinuationRequests.layer))(
             { method: "session.prompt", input: same },
             { method: "session.prompt", input: "Continue" },
           ]);
+        }),
+    );
+
+    it.effect.skipIf(!trialWorktreeAvailable)(
+      "keeps the first claim for an app thread across a race, adapter restart and instance switch",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const host = yield* ProviderHost.ProviderHost;
+          const threadId = ThreadId.make("thread:write-claim-race");
+          const { prepare, base } = yield* trialSandboxFixture();
+          const stateDir = path.join(base, "state");
+          yield* fs.makeDirectory(stateDir);
+          const open = (instance: string, session: string, appThread = threadId, writable = true) =>
+            Effect.gen(function* () {
+              const sandbox = yield* prepare(
+                writable ? "opencode-trial-rw-sandbox" : "opencode-trial-ro",
+              );
+              return yield* openLevelHarness(writable ? "write" : true, undefined, sandbox, {
+                threadId: appThread,
+                instanceId: ProviderInstanceId.make(instance),
+                providerSessionId: ProviderSessionId.make(session),
+              });
+            }).pipe(
+              Effect.provideService(ProviderHost.ProviderHost, {
+                ...host,
+                paths: { ...host.paths, stateDir },
+              }),
+            );
+          const claim = 'Lead claim: {"repo":"owner/project","paths":["one.txt"]}';
+          yield* Effect.scoped(
+            Effect.gen(function* () {
+              const left = yield* open("opencode", "session:left");
+              const right = yield* open("opencode", "session:right");
+              const refused = yield* left.thread.startTurn("No claim").pipe(Effect.result);
+              assert(refused._tag === "Failure");
+              assert.isEmpty(yield* fs.readDirectory(stateDir));
+              const results = yield* Effect.forEach(
+                [left, right],
+                ({ thread, requests }) =>
+                  thread.startTurn(claim).pipe(
+                    Effect.result,
+                    Effect.map((result) => ({ result, requests })),
+                  ),
+                { concurrency: 2 },
+              );
+              assert.deepEqual(results.map(({ result }) => result._tag).sort(), [
+                "Failure",
+                "Success",
+              ]);
+              for (const { result, requests } of results) {
+                const prompts = requests.filter(({ method }) => method === "session.prompt");
+                assert.lengthOf(prompts, result._tag === "Success" ? 1 : 0);
+                if (result._tag === "Failure")
+                  assert.include(
+                    JSON.stringify(result.failure),
+                    OpenCodeTrialSandbox.missingClaimOnResume,
+                  );
+              }
+              const entries = yield* fs.readDirectory(stateDir);
+              assert.lengthOf(entries, 1);
+              assert.match(entries[0]!, /^opencode-write-claim-[a-f0-9]{64}$/);
+              assert.strictEqual(yield* fs.readFileString(path.join(stateDir, entries[0]!)), "");
+            }),
+          );
+          for (const instance of ["opencode", "opencode-second"]) {
+            const reopened = yield* open(instance, "session:fresh").pipe(Effect.result);
+            assert(reopened._tag === "Failure");
+            assert.strictEqual(
+              knownProviderFailureMessage(reopened.failure),
+              OpenCodeTrialSandbox.missingClaimOnResume,
+            );
+          }
+          const readOnly = yield* open("opencode", "session:read-only", threadId, false);
+          yield* readOnly.thread.startTurn(claim);
+          const newReadOnly = yield* open(
+            "opencode",
+            "session:another-read-only",
+            ThreadId.make("thread:read-only"),
+            false,
+          );
+          yield* newReadOnly.thread.startTurn(claim);
+          assert.lengthOf(yield* fs.readDirectory(stateDir), 1);
+          const unrelated = yield* open(
+            "opencode",
+            "session:other",
+            ThreadId.make("thread:unrelated"),
+          );
+          yield* unrelated.thread.startTurn(claim);
+          assert.lengthOf(yield* fs.readDirectory(stateDir), 2);
+        }),
+    );
+
+    it.effect.skipIf(!trialWorktreeAvailable)(
+      "fails closed when the app thread marker cannot be read or created",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const host = yield* ProviderHost.ProviderHost;
+          const { base, prepare } = yield* trialSandboxFixture();
+          const stateDir = path.join(base, "state");
+          const open = Effect.gen(function* () {
+            const sandbox = yield* prepare();
+            return yield* openLevelHarness("write", undefined, sandbox, {
+              threadId: ThreadId.make("thread:unavailable-claim-marker"),
+            });
+          }).pipe(
+            Effect.provideService(ProviderHost.ProviderHost, {
+              ...host,
+              paths: { ...host.paths, stateDir },
+            }),
+          );
+          yield* fs.writeFileString(stateDir, "not a directory");
+          const unreadable = yield* open.pipe(Effect.result);
+          assert(unreadable._tag === "Failure");
+          assert.strictEqual(
+            knownProviderFailureMessage(unreadable.failure),
+            OpenCodeTrialSandbox.missingClaimOnResume,
+          );
+          yield* fs.remove(stateDir);
+          yield* fs.makeDirectory(stateDir);
+          const { thread, requests } = yield* open;
+          yield* fs.remove(stateDir);
+          const claim = 'Lead claim: {"repo":"owner/project","paths":["one.txt"]}';
+          const unwritable = yield* thread.startTurn(claim).pipe(Effect.result);
+          assert(unwritable._tag === "Failure");
+          assert.include(
+            JSON.stringify(unwritable.failure),
+            OpenCodeTrialSandbox.missingClaimOnResume,
+          );
+          assert.isFalse(requests.some(({ method }) => method === "session.prompt"));
+          yield* fs.makeDirectory(stateDir);
+          yield* thread.startTurn('Lead claim: {"repo":"owner/project","paths":["different.txt"]}');
+          assert.lengthOf(
+            requests.filter(({ method }) => method === "session.prompt"),
+            1,
+          );
         }),
     );
   },

@@ -44,6 +44,30 @@ case "$1" in
   mode) chmod 0700 -- "$2" ;;
   delete) rm -r -- "$2" ;;
   absent) test ! -e "$2" ;;
+  claim-mounts)
+    shift
+    exec /usr/bin/python3 -IS -c '
+import errno, pathlib, sys
+copied_state, omitted_link, *hidden_paths = map(pathlib.Path, sys.argv[1:])
+for path in hidden_paths:
+    for operation in (lambda: path.write_text("changed"), path.unlink):
+        try:
+            operation()
+        except OSError as error:
+            if error.errno not in (errno.ENOENT, errno.EROFS):
+                raise
+        else:
+            raise AssertionError(path)
+copied_state.write_text("detached edit")
+copied_state.unlink()
+assert not omitted_link.is_symlink()
+omitted_link.touch(exist_ok=False)
+omitted_link.unlink()
+for directory in ("/tmp", "/trial-home", "/trial-network"):
+    local = pathlib.Path(directory) / copied_state.name
+    local.touch(exist_ok=False)
+    local.unlink()
+' "$@" ;;
   network)
     test ! -e /etc/resolv.conf || exit 1
     /usr/bin/python3 -IS -c '
@@ -428,6 +452,77 @@ const userManager =
   NodeChildProcess.spawnSync("/usr/bin/systemctl", ["--user", "show", "-p", "Version", "--value"], {
     env: makeTestLimits(".").env,
   }).status === 0;
+
+it.live.skipIf(skipWithoutRwSandbox)(
+  "keeps server write claim markers out of the trial's writable mounts",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const preparation = yield* preparedImage(fixture);
+      const base = NodePath.dirname(fixture.worktreesRoot);
+      const stateInsideCopy = NodePath.join(fixture.cwd, "server-state");
+      const alias = NodePath.join(base, "state-alias");
+      yield* fs.makeDirectory(stateInsideCopy);
+      yield* fs.symlink(stateInsideCopy, alias);
+      const stateFolders = [base, NodePath.join(base, "repo"), alias];
+      for (const state of stateFolders) yield* Sandbox.writeClaimMarker(state, "fixture").record;
+      const [markerName] = yield* fs.readDirectory(alias);
+      assert(markerName !== undefined);
+      const hostMarker = NodePath.join(base, markerName);
+      const worktreeLink = NodePath.join(fixture.cwd, "outside-state");
+      yield* fs.symlink(hostMarker, worktreeLink);
+      const trial = yield* Sandbox.prepare({
+        ...fixture,
+        ...preparation,
+        mode: "opencode-trial-rw-sandbox",
+      });
+      const tests = trial.tests;
+      assert(tests !== undefined);
+      const resultFile = NodePath.join(tests.limits.directory, "fixture-result");
+      yield* fs.writeFileString(resultFile, "host result");
+      const record = Sandbox.writeClaimMarker(alias, "new-thread").record;
+      yield* trial.checkInputs(leadClaim([`server-state/${markerName}`]), [], {
+        continuing: false,
+        recordClaim: record,
+      });
+      yield* trial.checkInputs("Continue", [], { continuing: true, recordClaim: record });
+      const network = yield* openTrialNetwork({
+        credential: Redacted.make("fixture"),
+        model: fixture.model,
+      });
+      const copiedMarker = NodePath.join(stateInsideCopy, markerName);
+      yield* Effect.promise(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const child = NodeChildProcess.execFile(
+              trial.command,
+              Sandbox.trialServerArgs(tests.args(trial.argv), network.directory, [
+                "claim-mounts",
+                copiedMarker,
+                worktreeLink,
+                hostMarker,
+                NodePath.join(base, "repo", markerName),
+                NodePath.join(alias, markerName),
+                resultFile,
+              ]),
+              { env: {}, timeout: 8_000 },
+              (error, _stdout, stderr) => (error === null ? resolve() : reject(new Error(stderr))),
+            );
+            child.stdin?.end(Sandbox.launchInput("fixture"));
+          }),
+      );
+      for (const state of stateFolders)
+        assert.strictEqual(yield* fs.readFileString(NodePath.join(state, markerName)), "");
+      assert.strictEqual(yield* fs.readLink(worktreeLink), hostMarker);
+      assert.strictEqual(yield* fs.readFileString(resultFile), "host result");
+      tests.started = tests.limits.finish(Effect.succeed(0));
+      const write = yield* trial.writeBack(Effect.void).pipe(Effect.result);
+      assert(write._tag === "Failure");
+      assert.include(write.failure.message, "task worktree changed while the trial ran");
+      assert.strictEqual(yield* fs.readFileString(copiedMarker), "");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
 
 it.live.skipIf(skipWithoutRwSandbox)("never reads an old result for a fresh job", () =>
   Effect.gen(function* () {

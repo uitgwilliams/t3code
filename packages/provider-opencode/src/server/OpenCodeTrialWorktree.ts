@@ -111,7 +111,21 @@ const workspaceError = (cause: unknown) =>
         detail: trialSetupErrorDetail(cause, "Could not validate the OpenCode trial worktree"),
       });
 
-const outputPath = (path: string, report: boolean) => (report ? ` (${JSON.stringify(path)})` : "");
+function quotedPath(path: string): string {
+  const quoted = JSON.stringify(path);
+  const limit = 200;
+  if (quoted.length <= limit) return quoted;
+  const suffix = '… [truncated]"';
+  let prefix = '"';
+  for (const character of path) {
+    const escaped = JSON.stringify(character).slice(1, -1);
+    if (prefix.length + escaped.length + suffix.length > limit) break;
+    prefix += escaped;
+  }
+  return prefix + suffix;
+}
+
+const outputPath = (path: string, report: boolean) => (report ? ` (${quotedPath(path)})` : "");
 
 function rejectToolingChange(path: string, directory: boolean, file: boolean): void {
   const lower = path.toLowerCase();
@@ -139,7 +153,7 @@ function rejectToolingChange(path: string, directory: boolean, file: boolean): v
     return;
   }
   throw new TrialWorkspaceError({
-    detail: `OpenCode trial output changes ${JSON.stringify(path)}, a ${kind}.`,
+    detail: `OpenCode trial output changes ${quotedPath(path)}, a ${kind}.`,
   });
 }
 
@@ -299,7 +313,7 @@ function rejectUnclaimedChanges(
     throw new Error(
       path === undefined
         ? "OpenCode trial output has no recorded claim."
-        : `OpenCode trial output has no recorded claim for ${JSON.stringify(path)}.`,
+        : `OpenCode trial output has no recorded claim for ${quotedPath(path)}.`,
     );
   }
   const addedParents = new Set<string>();
@@ -307,7 +321,7 @@ function rejectUnclaimedChanges(
   const addedFiles: string[] = [];
   const removedFileNames = new Set<string>();
   const unclaimed = (path: string) =>
-    new Error(`OpenCode trial output changes ${JSON.stringify(path)} outside the admitted claim.`);
+    new Error(`OpenCode trial output changes ${quotedPath(path)} outside the admitted claim.`);
   for (const path of changes) {
     const previous = before.get(path);
     const next = after.get(path);
@@ -325,7 +339,7 @@ function rejectUnclaimedChanges(
   for (const path of addedFiles) {
     if (removedFileNames.has(path.toLowerCase()))
       throw new Error(
-        `OpenCode trial output changes the case of a filename at ${JSON.stringify(path)}.`,
+        `OpenCode trial output changes the case of a filename at ${quotedPath(path)}.`,
       );
   }
   for (const path of changes) {

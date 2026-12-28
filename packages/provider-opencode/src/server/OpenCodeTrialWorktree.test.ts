@@ -348,6 +348,25 @@ const claimCases = [
   { action: "symlink", path: "linked.txt" },
   { action: "hard link", path: "linked.txt" },
 ];
+
+it.live.skipIf(!mvExchangeAvailable)("bounds the quoted path in a write-trial refusal", () =>
+  Effect.gen(function* () {
+    const { fs, cwd } = yield* makeTempGitWorktree();
+    const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: true });
+    const path = `file-\n\t"${"\u0001".repeat(100)}.txt`;
+    yield* fs.writeFileString(NodePath.join(trial.directory, path), "unclaimed change");
+    const result = yield* trial.writeBack(Effect.void, undefined, new Set()).pipe(Effect.result);
+    assert(result._tag === "Failure");
+    const quoted = result.failure.detail.match(/(".*") outside the admitted claim/)?.[1];
+    assert(quoted !== undefined);
+    assert.isAtMost(quoted.length, 200);
+    assert.match(quoted, /\\n\\t\\"\\u0001/);
+    assert.notMatch(quoted, /\p{Cc}/u);
+    assert.match(JSON.parse(quoted) as string, /… \[truncated\]$/);
+    assert.isFalse(yield* fs.exists(NodePath.join(cwd, path)));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 for (const { action, path, claimed } of claimCases) {
   it.live.skipIf(!mvExchangeAvailable)(
     `refuses ${action} at ${path} with claim ${claimed?.join(", ") ?? "none"}`,
