@@ -1,11 +1,15 @@
 import type { MessageId } from "@t3tools/contracts/baseSchemas";
-import type {
-  AuthenticatedInputContext,
-  OrchestrationV2ConversationMessage,
-  OrchestrationV2Run,
-  OrchestrationV2ThreadProjection,
+import {
+  parseGoalCommand,
+  type AuthenticatedInputContext,
+  type OrchestrationV2ConversationMessage,
+  type OrchestrationV2Run,
+  type OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
+import { isSlashCommand } from "@t3tools/shared/composerTrigger";
 import * as DateTime from "effect/DateTime";
+
+import { isQuestionCardAnswerMessage } from "./UserInputProvenance.ts";
 
 // Stored queue positions only order runs within one of these lanes; nothing keeps them comparable
 // across lanes, so each lane is ordered by itself.
@@ -33,6 +37,38 @@ export function isPersonTypedMessage(
     message.context?.guest === undefined &&
     queueLane(message) === "message" &&
     !(evidence?.status === "unverified" && evidence.reason === "agent-origin")
+  );
+}
+
+/** Whether a run carries a plain agent message eligible to host or join a folded turn. */
+export function isFoldableAgentRun(
+  run: OrchestrationV2Run,
+  message: OrchestrationV2ConversationMessage | undefined,
+  options?: { readonly ignoreHeld?: boolean },
+): boolean {
+  return (
+    message !== undefined &&
+    message.role === "user" &&
+    message.createdBy === "agent" &&
+    message.creationSource !== "provider" &&
+    queueLane(message) === "message" &&
+    message.scheduledTaskId === undefined &&
+    message.context?.guest === undefined &&
+    message.idleCompaction === undefined &&
+    message.askingProviderThreadId === undefined &&
+    message.workflowScript !== true &&
+    !isQuestionCardAnswerMessage(message) &&
+    !isSlashCommand(message) &&
+    parseGoalCommand(message) === null &&
+    (options?.ignoreHeld === true || run.queueHeld !== true) &&
+    run.freshContext !== true &&
+    run.outputSchema === undefined &&
+    run.answersRuntimeRequestId === undefined &&
+    run.delegatedTaskId === undefined &&
+    run.restartContinuationOfRunId === undefined &&
+    run.manualContinuationOfRunId === undefined &&
+    run.usageLimitContinuationOfRunId === undefined &&
+    run.sourcePlanRef === undefined
   );
 }
 

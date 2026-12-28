@@ -1,16 +1,32 @@
 import { assert, describe, it } from "@effect/vitest";
 import {
   CommandId,
+  EnvironmentId,
   MessageId,
+  ProjectId,
+  ProviderTurnId,
   ScheduledTaskId,
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
-import type { OrchestrationV2InternalCommand } from "@t3tools/contracts/orchestrationV2";
-import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import type {
+  OrchestrationV2DomainEvent,
+  OrchestrationV2InternalCommand,
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Queue from "effect/Queue";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 
-import { AuthenticatedInput } from "../src/orchestration-v2/Orchestrator.ts";
+import { CodexProviderCapabilities } from "../src/orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import { AuthenticatedInput, OrchestratorV2 } from "../src/orchestration-v2/Orchestrator.ts";
+import * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ThreadManagementService from "../src/orchestration-v2/ThreadManagementService.ts";
+import * as ThreadSendReceipts from "../src/persistence/ThreadSendReceipts.ts";
 import { threadPullRequestsOf } from "../src/sourceControl/threadPullRequests.ts";
+import * as McpToolkitSupport from "../testkit/McpToolkitSupport.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 import {
   type CommandBuilder,
@@ -68,6 +84,7 @@ const prWake = (threadId: ThreadId, headSha: string): CommandBuilder => ({
 const codexModel = { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" };
 const altModel = { instanceId: ProviderInstanceId.make("codex_alt"), model: "gpt-5.5" };
 const claudeModel = { instanceId: ProviderInstanceId.make("claude"), model: "claude-sonnet-4-6" };
+const queuedAgent = { createdBy: "agent", creationSource: "mcp", explicitQueue: true } as const;
 
 describe("Spec: Queue and Holds", () => {
   it.effect("delivers typed messages in order before waiting agents and a finished child", () => {
@@ -97,8 +114,8 @@ describe("Spec: Queue and Holds", () => {
       Story.turnStarts(parent, /WORK_FINISHED/),
       Story.emit(Provider.turnCompleted(parent)),
       Story.turnStarts(parent, /\bagent one$/),
-      Story.emit(Provider.turnCompleted(parent)),
-      Story.turnStarts(parent, /\bagent two$/),
+      Story.call(Provider.steerTurn, { threadId: parent, text: /\bagent two$/ }),
+      Story.succeed(Provider.steerTurn),
       Story.emit(Provider.turnCompleted(parent)),
     );
   });
@@ -233,6 +250,7 @@ describe("Spec: Queue and Holds", () => {
       // A new turn completing releases the held agent message while leaving the user's held.
       Story.when(Thread.send(t1, "tick", { createdBy: "agent", creationSource: "server" })),
       Story.turnStarts(t1, "tick"),
+      Story.runs(t1, ["failed", "queued:held", "queued:held", "running"]),
       Story.emit(Provider.turnCompleted(t1)),
       Story.turnStarts(t1, "agent-issue"),
       Story.emit(Provider.turnCompleted(t1)),
@@ -533,5 +551,274 @@ describe("Spec: Queue and Holds", () => {
       Story.emit(Provider.turnCompleted(t1)),
       Story.runs(t1, ["completed", "completed", "cancelled"]),
     );
+  });
+
+  it.effect("folds waiting plain agent messages into one turn while keeping each separate", () => {
+    const story = Story.make({ name: "queue-fold-three-agents" });
+    const t = Thread.ref("fold-three");
+    const [senderA, senderB] = [Thread.ref("sender-a"), Thread.ref("sender-b")];
+    const linked = {
+      environmentId: EnvironmentId.make("env:peer"),
+      threadId: Thread.ref("peer-sender"),
+      title: "Peer",
+    };
+    return story(
+      Story.runningTurn(t, "active"),
+      Story.when(
+        Thread.queue(t, "agent one", { ...queuedAgent, senderThreadId: senderA }),
+        Thread.queue(t, "agent two", { ...queuedAgent, senderThreadId: senderB }),
+        Thread.queue(t, "agent three", { ...queuedAgent, linkedSender: linked }),
+      ),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, /\bagent one$/),
+      Story.call(Provider.steerTurn, { threadId: t, text: /\bagent two$/ }),
+      Story.succeed(Provider.steerTurn),
+      Story.call(Provider.steerTurn, { threadId: t, text: /\bagent three$/ }),
+      Story.succeed(Provider.steerTurn),
+      Story.projection(t, (p) => {
+        const running = p.runs.find((run) => run.status === "running");
+        const folded = p.messages.filter((m) => m.runId === running?.id);
+        assert.deepEqual(
+          folded.map((m) => m.text),
+          ["agent one", "agent two", "agent three"],
+        );
+        assert.equal(new Set(folded.map((m) => m.id)).size, 3);
+        assert.deepEqual(
+          [folded[0]?.senderThreadId, folded[1]?.senderThreadId],
+          [senderA, senderB],
+        );
+        assert.deepEqual(folded[2]?.linkedSender, linked);
+      }),
+      Story.when(Thread.queue(t, "agent late", queuedAgent)),
+      Story.emit(Provider.turnRunning(t, 120)),
+      Story.runs(t, ["completed", "running", "cancelled", "cancelled", "queued"]),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.turnStarts(t, /\bagent late$/),
+      Story.emit(Provider.turnCompleted(t)),
+    );
+  });
+
+  it.effect("respects person, completion, model and person-turn fold boundaries", () => {
+    const story = Story.make({ name: "queue-fold-boundaries", defaultModel: codexModel });
+    const [personT, parent, child, models] = [
+      Thread.ref("fold-person"),
+      Thread.ref("fold-comp-parent"),
+      Thread.ref("fold-comp-child"),
+      Thread.ref("fold-models"),
+    ];
+    const otherModel = { ...codexModel, model: "gpt-5.5" };
+    return story(
+      Story.runningTurn(personT, "active"),
+      Story.when(
+        Thread.queue(personT, "agent one", queuedAgent),
+        Thread.queue(personT, "person stop"),
+        Thread.queue(personT, "agent after person", queuedAgent),
+      ),
+      Story.when(Thread.reorderQueued(personT, 1, 0)),
+      Story.emit(Provider.turnCompleted(personT)),
+      Story.turnStarts(personT, /\bagent one$/),
+      Story.runs(personT, ["completed", "running", "queued", "queued"]),
+      Story.emit(Provider.turnCompleted(personT)),
+      Story.turnStarts(personT, "person stop"),
+      Story.runs(personT, ["completed", "completed", "running", "queued"]),
+      Story.emit(Provider.turnCompleted(personT)),
+      Story.turnStarts(personT, /\bagent after person$/),
+      Story.emit(Provider.turnCompleted(personT)),
+
+      Story.runningTurn(parent, "active"),
+      Story.when(Thread.delegate(parent, "child work", { as: child, completionWake: "always" })),
+      Story.turnStarts(child, /child work/),
+      Story.when(Thread.queue(parent, "agent first", queuedAgent)),
+      Story.advance("1 second"),
+      Story.emit(Provider.assistantMessage(child, "CHILD_DONE")),
+      Story.emit(Provider.turnCompleted(child)),
+      Story.call(Provider.steerTurn, { threadId: parent, delegatedCompletion: true }),
+      Story.fail(Provider.steerTurn, Provider.steerDeclined()),
+      Story.advance("1 second"),
+      Story.when(Thread.queue(parent, "agent second", queuedAgent)),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.turnStarts(parent, /\bagent first$/),
+      Story.call(Provider.steerTurn, { threadId: parent, text: /\bagent second$/ }),
+      Story.succeed(Provider.steerTurn),
+      Story.emit(Provider.turnCompleted(parent)),
+      Story.turnStarts(parent, /CHILD_DONE/),
+      Story.emit(Provider.turnCompleted(parent)),
+
+      Story.runningTurn(models, "active"),
+      Story.when(
+        Thread.queue(models, "same one", { ...queuedAgent, modelSelection: codexModel }),
+        Thread.queue(models, "other model", { ...queuedAgent, modelSelection: otherModel }),
+        Thread.queue(models, "same after", { ...queuedAgent, modelSelection: codexModel }),
+      ),
+      Story.emit(Provider.turnCompleted(models)),
+      Story.turnStarts(models, /\bsame one$/),
+      Story.runs(models, ["completed", "running", "queued", "queued"]),
+      Story.emit(Provider.turnCompleted(models)),
+      Story.turnStarts(models, /\bother model$/),
+      Story.runs(models, ["completed", "completed", "running", "queued"]),
+      Story.emit(Provider.turnCompleted(models)),
+      Story.turnStarts(models, /\bsame after$/),
+      Story.emit(Provider.turnCompleted(models)),
+    );
+  });
+
+  it.effect.each(["declined", "unread"] as const)(
+    "returns %s folded agent messages in order, behind a person's message, with no duplicate",
+    (outcome) => {
+      const story = Story.make({
+        name: `queue-fold-${outcome}`,
+        ...(outcome === "unread"
+          ? { providers: { codex: { driver: "codex", reportsSteerAcceptance: true } } }
+          : {}),
+      });
+      const t = Thread.ref(`fold-${outcome}`);
+      const answerSteer = (op: typeof Provider.steerTurn) =>
+        outcome === "declined" ? Story.fail(op, Provider.steerDeclined()) : Story.succeed(op);
+      return story(
+        Story.runningTurn(t, "active"),
+        Story.when(
+          Thread.queue(t, "agent one", queuedAgent),
+          Thread.queue(t, "agent two", queuedAgent),
+          Thread.queue(t, "agent three", queuedAgent),
+          Thread.queue(t, "agent fresh", { ...queuedAgent, freshContext: true }),
+        ),
+        Story.emit(Provider.turnCompleted(t)),
+        Story.turnStarts(t, /\bagent one$/),
+        Story.call(Provider.steerTurn, { threadId: t, text: /\bagent two$/ }),
+        Story.when(Thread.queue(t, "person priority")),
+        answerSteer(Provider.steerTurn),
+        Story.call(Provider.steerTurn, { threadId: t, text: /\bagent three$/ }),
+        answerSteer(Provider.steerTurn),
+        Story.emit(Provider.turnCompleted(t)),
+        Story.turnStarts(t, "person priority"),
+        Story.projection(t, (p) => {
+          const queued = p.runs
+            .filter((run) => run.status === "queued")
+            .toSorted((a, b) => (a.queuePosition ?? a.ordinal) - (b.queuePosition ?? b.ordinal));
+          assert.deepEqual(
+            queued.map((run) => p.messages.find((m) => m.id === run.userMessageId)?.text),
+            ["agent two", "agent three", "agent fresh"],
+          );
+          assert.equal(p.messages.filter((m) => m.text === "agent two").length, 1);
+          assert.equal(p.messages.filter((m) => m.text === "agent three").length, 1);
+        }),
+        Story.emit(Provider.turnCompleted(t)),
+        Story.turnStarts(t, /\bagent two$/),
+        Story.call(Provider.steerTurn, { threadId: t, text: /\bagent three$/ }),
+        Story.succeed(Provider.steerTurn),
+        ...(outcome === "unread"
+          ? [Story.emit(Provider.steerUpdated(t, { status: "completed" }))]
+          : []),
+        Story.emit(Provider.turnCompleted(t)),
+        Story.turnStarts(t, /\bagent fresh$/),
+        Story.emit(Provider.turnCompleted(t)),
+      );
+    },
+  );
+
+  it.effect("resolves a waiting sender and keeps its send receipt when its message folds", () => {
+    const driver = ProviderDriverKind.make("codex");
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    let onSteer: (text: string) => Effect.Effect<boolean> = () => Effect.succeed(false);
+    const base = McpToolkitSupport.makeScriptedProviderAdapter({
+      instanceId: codexModel.instanceId,
+      driver,
+      model: codexModel.model,
+      cwd: process.cwd(),
+      capabilities: CodexProviderCapabilities,
+      turns,
+    });
+    const adapter = {
+      ...base,
+      openSession: (input: Parameters<typeof base.openSession>[0]) =>
+        base.openSession(input).pipe(
+          Effect.map((s) => ({
+            ...s,
+            steerTurn: (st: Parameters<typeof s.steerTurn>[0]) =>
+              onSteer(st.message.text).pipe(Effect.asVoid),
+          })),
+        ),
+    };
+    const layer = McpToolkitSupport.makeMcpTestBaseLayer({
+      prefix: "t3-queue-fold-wait-",
+      runEffectWorker: true,
+      adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([adapter]),
+      settings: { providerInstances: { [codexModel.instanceId]: { driver, enabled: true } } },
+    });
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const orchestrator = yield* OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
+      const [projectId, threadId] = [ProjectId.make("project:fold-wait"), Thread.ref("fold-wait")];
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("create:fold-wait"),
+        threadId,
+        projectId,
+        title: "Fold wait",
+        modelSelection: codexModel,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const finish = (i: number) =>
+        Queue.offer(turns[i]!.events, {
+          type: "turn.terminal",
+          driver,
+          providerThreadId: turns[i]!.turn.providerThread.id,
+          providerTurnId: ProviderTurnId.make(`provider-turn:${turns[i]!.turn.attemptId}`),
+          runOrdinal: turns[i]!.turn.runOrdinal,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+      const awaitEvent = (pred: (event: OrchestrationV2DomainEvent) => boolean) =>
+        orchestrator.streamDomainEvents.pipe(
+          Stream.filter(pred),
+          Stream.take(1),
+          Stream.runDrain,
+          Effect.forkScoped,
+        );
+      const send = (key: string, text: string, agent: boolean) =>
+        threads.sendToThread({
+          projectId,
+          commandId: CommandId.make(`send:${key}`),
+          threadId,
+          messageId: MessageId.make(`msg:${key}`),
+          ...(agent ? { recordSendReceipt: true as const } : {}),
+          text,
+          attachments: [],
+          mode: agent ? "queue" : "auto",
+          createdBy: agent ? "agent" : "user",
+          creationSource: agent ? "mcp" : "web",
+        });
+      const firstRun = yield* awaitEvent(
+        (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
+      );
+      yield* send("active", "active", false);
+      yield* Fiber.join(firstRun);
+      const [a1, a2] = [yield* send("a1", "agent one", true), yield* send("a2", "agent two", true)];
+      const waiter = yield* threads
+        .waitForThread({ projectId, threadId, runId: a2.run.id, timeoutMs: 60_000 })
+        .pipe(Effect.forkScoped);
+      const steeredSignal = yield* Deferred.make<string>();
+      onSteer = (text) => Deferred.succeed(steeredSignal, text);
+      yield* finish(0);
+      assert.include(yield* Deferred.await(steeredSignal), "agent two");
+      assert.isUndefined(waiter.pollUnsafe());
+      yield* finish(1);
+      const waited = yield* Fiber.join(waiter);
+      assert.equal(waited.timedOut, false);
+      assert.equal(waited.run?.id, a1.run.id);
+      assert.equal(waited.run?.status, "completed");
+      const receipt = yield* ThreadSendReceipts.get(threadId, a2.message.id).pipe(
+        Effect.provideService(SqlClient.SqlClient, sql),
+      );
+      assert.equal(receipt?.state, "committed");
+      assert.equal(receipt?.commandId, CommandId.make("send:a2"));
+    }).pipe(Effect.provide(layer), Effect.scoped);
   });
 });

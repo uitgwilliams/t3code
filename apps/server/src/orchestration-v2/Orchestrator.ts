@@ -291,6 +291,7 @@ import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
 import { ProviderSwitchServiceV2, ProviderSwitchPlanError } from "./ProviderSwitchService.ts";
 import {
   isAutomaticCompletionRun,
+  isFoldableAgentRun,
   isPersonTypedMessage,
   queuedRunsInDeliveryOrder,
 } from "./QueuedRunOrder.ts";
@@ -2479,6 +2480,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   // Usage snapshots repeat the running turn. Once the queue is empty, only parking
   // another steer under the thread lock can give this attempt something to deliver.
   const checkedSteers = new Map<
+    ThreadId,
+    NonNullable<OrchestrationV2ProviderTurn["runAttemptId"]>
+  >();
+  // Folding runs at most once per started attempt so later arrivals queue normally.
+  const foldedAttempts = new Map<
     ThreadId,
     NonNullable<OrchestrationV2ProviderTurn["runAttemptId"]>
   >();
@@ -9156,6 +9162,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         providerThreadId: providerThread.id,
         providerInstanceId: targetRun.providerInstanceId,
       });
+      const queuedRunId =
+        input.command.type === "queued-message.promote-to-steer"
+          ? input.command.queuedRunId
+          : undefined;
       yield* Ref.update(input.effects, (existing) => [
         ...existing,
         {
@@ -9171,7 +9181,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ...(steerCarriesSelection ? { modelSelection: input.modelSelection } : {}),
             steerFollowUpAfterRunOrdinal: Math.max(
               0,
-              ...input.projection.runs.map((run) => run.ordinal),
+              queuedRunId === undefined
+                ? Math.max(...input.projection.runs.map((run) => run.ordinal))
+                : (input.projection.runs.find((run) => run.id === queuedRunId)?.ordinal ?? 1) - 1,
             ),
           },
         } satisfies PendingOrchestrationEffectV2,
@@ -11070,13 +11082,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               { ...command, role: "user", notification, delegatedCompletion },
               isDirectInputCommand(command) ? yield* AuthenticatedInput : undefined,
             );
-      const typedIds = personTyped
-        ? new Set(
-            projection.messages
-              .filter((message) => isPersonTypedMessage(message, message.authenticatedEvidence))
-              .map((message) => message.id),
-          )
-        : undefined;
+      const keepBehindTyped =
+        !personTyped &&
+        afterRunOrdinal !== undefined &&
+        notification === undefined &&
+        delegatedCompletion === undefined;
+      const typedIds =
+        personTyped || keepBehindTyped
+          ? new Set(
+              projection.messages
+                .filter((message) => isPersonTypedMessage(message, message.authenticatedEvidence))
+                .map((message) => message.id),
+            )
+          : undefined;
       let earlierSteerItemIds: Set<string> | undefined;
       if (afterRunOrdinal !== undefined) {
         const steerItemId = idAllocator.derive.userTurnItem({ messageId: command.messageId });
@@ -11095,19 +11113,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const insertQueuePosition =
         afterRunOrdinal === undefined && typedIds === undefined
           ? undefined
-          : projection.runs.reduce(
-              (last, queued) =>
-                queued.status === "queued" &&
-                (typedIds === undefined || typedIds.has(queued.userMessageId)) &&
-                (afterRunOrdinal === undefined ||
-                  queued.ordinal <= afterRunOrdinal ||
-                  earlierSteerItemIds?.has(
-                    idAllocator.derive.userTurnItem({ messageId: queued.userMessageId }),
-                  ))
-                  ? Math.max(last, queued.queuePosition ?? queued.ordinal)
-                  : last,
-              0,
-            ) + 1;
+          : projection.runs.reduce((last, queued) => {
+              if (queued.status !== "queued") return last;
+              const inTyped = typedIds?.has(queued.userMessageId) ?? false;
+              const beforeOrder =
+                afterRunOrdinal === undefined ||
+                queued.ordinal <= afterRunOrdinal ||
+                earlierSteerItemIds?.has(
+                  idAllocator.derive.userTurnItem({ messageId: queued.userMessageId }),
+                ) === true;
+              const staysAhead = keepBehindTyped
+                ? inTyped || beforeOrder
+                : (typedIds === undefined || inTyped) && beforeOrder;
+              return staysAhead ? Math.max(last, queued.queuePosition ?? queued.ordinal) : last;
+            }, 0) + 1;
       const retryPrWake =
         retriedPrWake &&
         !holdPrWake &&
@@ -22312,7 +22331,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.type === "thread.delete"
     ) {
       checkedSteers.delete(command.threadId);
-      if (command.type === "thread.delete") postedCardThreads.delete(command.threadId);
+      if (command.type === "thread.delete") {
+        foldedAttempts.delete(command.threadId);
+        postedCardThreads.delete(command.threadId);
+      }
     }
     const cancelledTask = delegatedCancellation?.marker;
     const deskGuard = yield* DeskDispatchCommitGuard;
@@ -23322,7 +23344,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       // while writing child events, so nesting parent inside child would invert the order.
       // The keyed semaphores are neither reentrant nor deadlock-aware.
       const terminal = delegatedTaskTerminalStatus(run.status) !== null;
-      if (terminal) checkedSteers.delete(threadId);
+      if (terminal) {
+        if (checkedSteers.get(threadId) === run.activeAttemptId) checkedSteers.delete(threadId);
+        if (foldedAttempts.get(threadId) === run.activeAttemptId) foldedAttempts.delete(threadId);
+      }
       const awaitingCapture = terminal && (yield* awaitsCheckpointCapture(run));
       if (awaitingCapture) yield* reactAfterFailedCapture(stored);
       if (terminal && !awaitingCapture) {
@@ -23500,7 +23525,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (stored) =>
           stored.event.type === "provider-turn.updated" &&
           stored.event.payload.status === "running" &&
-          checkedSteers.get(stored.event.threadId) !== stored.event.payload.runAttemptId,
+          (checkedSteers.get(stored.event.threadId) !== stored.event.payload.runAttemptId ||
+            foldedAttempts.get(stored.event.threadId) !== stored.event.payload.runAttemptId),
       ),
       Stream.runForEach(
         Effect.fn("Orchestrator.deliverDeferredSteers")(
@@ -23508,8 +23534,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             if (stored.event.type !== "provider-turn.updated") return;
             const threadId = stored.event.threadId;
             const turn = stored.event.payload;
+            const checkSteers = checkedSteers.get(threadId) !== turn.runAttemptId;
+            const foldAttempt =
+              turn.runAttemptId !== null && foldedAttempts.get(threadId) !== turn.runAttemptId;
             // An earlier check may have finished while this update waited for the lock.
-            if (checkedSteers.get(threadId) === turn.runAttemptId) return;
+            if (!checkSteers && !foldAttempt) return;
             // A thread with no projection, like a nested subagent's, has no queued messages.
             const projection = yield* projectionStore
               .getThreadRecords(threadId, ["runs"], { runStatuses: ["queued", "running"] })
@@ -23551,6 +23580,88 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
                   }),
                 ),
               );
+            }
+            if (!foldAttempt || turn.runAttemptId === null) return;
+            foldedAttempts.set(threadId, turn.runAttemptId);
+            const foldRuns =
+              pending.length === 0
+                ? projection.runs
+                : (yield* projectionStore
+                    .getThreadRecords(threadId, ["runs"], { runStatuses: ["queued", "running"] })
+                    .pipe(
+                      Effect.catchTags({
+                        ProjectionStoreThreadNotFoundError: () => Effect.succeed({ runs: [] }),
+                      }),
+                    )).runs;
+            const targetRun = foldRuns.find(
+              (candidate) =>
+                candidate.activeAttemptId === turn.runAttemptId && candidate.status === "running",
+            );
+            const queuedRuns = foldRuns.filter((candidate) => candidate.status === "queued");
+            if (
+              targetRun === undefined ||
+              queuedRuns.length === 0 ||
+              queuedRuns.some((candidate) => candidate.queueHeld === true)
+            )
+              return;
+            const foldProjection = yield* projectionStore
+              .getThreadRecords(threadId, ["messages"], {
+                messageIds: [targetRun.userMessageId, ...queuedRuns.map((c) => c.userMessageId)],
+              })
+              .pipe(
+                Effect.catchTags({
+                  ProjectionStoreThreadNotFoundError: () => Effect.undefined,
+                }),
+              );
+            if (foldProjection === undefined) return;
+            const messageById = new Map(foldProjection.messages.map((m) => [m.id, m]));
+            if (
+              !isFoldableAgentRun(targetRun, messageById.get(targetRun.userMessageId), {
+                ignoreHeld: true,
+              })
+            )
+              return;
+            for (const queued of queuedRunsInDeliveryOrder({
+              runs: queuedRuns,
+              messages: foldProjection.messages,
+            })) {
+              const queuedMessage = messageById.get(queued.userMessageId);
+              if (
+                queuedMessage?.delegatedCompletion !== undefined ||
+                queuedMessage?.notification !== undefined
+              )
+                continue;
+              if (
+                !isFoldableAgentRun(queued, queuedMessage) ||
+                !modelSelectionsEqual(
+                  targetRun.modelSelection,
+                  queuedRunModelSelection(foldProjection, queued),
+                )
+              )
+                break;
+              const promoted = yield* dispatchWithReceiptEffect({
+                type: "queued-message.promote-to-steer",
+                commandId: CommandId.make(
+                  `command:fold-agent-queue:${queued.id}:${targetRun.id}:${turn.runAttemptId}`,
+                ),
+                threadId,
+                queuedRunId: queued.id,
+                targetRunId: targetRun.id,
+                unattended: true,
+              }).pipe(
+                Effect.as(true),
+                Effect.catchTags({
+                  OrchestratorDispatchError: () => Effect.succeed(false),
+                }),
+                Effect.catchCause((cause) =>
+                  Effect.logWarning("Failed to fold a waiting agent message", {
+                    threadId,
+                    runId: queued.id,
+                    cause,
+                  }).pipe(Effect.as(false)),
+                ),
+              );
+              if (!promoted) break;
             }
           },
           (effect, stored) => threadDispatch.withLock(stored.event.threadId, effect),

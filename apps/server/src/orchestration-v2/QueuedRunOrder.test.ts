@@ -1,7 +1,7 @@
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import { isFoldableAgentRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
 
 const at = (time: string) => DateTime.makeUnsafe(`2026-01-01T${time}Z`);
 const delegatedCompletion = {
@@ -225,5 +225,57 @@ describe("queued run delivery order", () => {
       "run:requeued",
       "run:waiting",
     ]);
+  });
+});
+
+describe("foldable plain agent run eligibility", () => {
+  const baseRun = {};
+  const baseMessage = {
+    id: "message:agent",
+    role: "user",
+    createdBy: "agent",
+    creationSource: "mcp",
+    text: "Check the PR status",
+    attachments: [],
+  };
+
+  it("accepts plain agent messages including explicitQueue, attachments, and ignoreHeld", () => {
+    expect(isFoldableAgentRun(baseRun as never, baseMessage as never)).toBe(true);
+    expect(
+      isFoldableAgentRun(
+        { explicitQueue: true, queueHeld: true } as never,
+        { ...baseMessage, attachments: [{ id: "att:1" }], text: "/not-slash-with-file" } as never,
+        { ignoreHeld: true },
+      ),
+    ).toBe(true);
+  });
+
+  it.each([
+    ["missing message", {}, undefined],
+    ["assistant role", {}, { ...baseMessage, role: "assistant" }],
+    ["user createdBy", {}, { ...baseMessage, createdBy: "user" }],
+    ["system createdBy", {}, { ...baseMessage, createdBy: "system" }],
+    ["provider source", {}, { ...baseMessage, creationSource: "provider" }],
+    ["delegatedCompletion", {}, { ...baseMessage, delegatedCompletion }],
+    ["notification", {}, { ...baseMessage, notification }],
+    ["scheduledTaskId", {}, { ...baseMessage, scheduledTaskId: "task:1" }],
+    ["guest context", {}, { ...baseMessage, context: { guest: { shareId: "s:1" } } }],
+    ["idleCompaction", {}, { ...baseMessage, idleCompaction: "beforeCacheExpires" }],
+    ["askingProviderThreadId", {}, { ...baseMessage, askingProviderThreadId: "pt:1" }],
+    ["workflowScript", {}, { ...baseMessage, workflowScript: true }],
+    ["question-card answer id", {}, { ...baseMessage, id: "async-answer:req:1" }],
+    ["slash command", {}, { ...baseMessage, text: "/review" }],
+    ["goal command", {}, { ...baseMessage, text: "/goal finish tests" }],
+    ["held run", { queueHeld: true }, baseMessage],
+    ["freshContext", { freshContext: true }, baseMessage],
+    ["outputSchema", { outputSchema: { type: "object" } }, baseMessage],
+    ["answersRuntimeRequestId", { answersRuntimeRequestId: "req:1" }, baseMessage],
+    ["delegatedTaskId", { delegatedTaskId: "node:task:1" }, baseMessage],
+    ["restartContinuationOfRunId", { restartContinuationOfRunId: "run:1" }, baseMessage],
+    ["manualContinuationOfRunId", { manualContinuationOfRunId: "run:1" }, baseMessage],
+    ["usageLimitContinuationOfRunId", { usageLimitContinuationOfRunId: "run:1" }, baseMessage],
+    ["sourcePlanRef", { sourcePlanRef: { threadId: "t:1", planId: "p:1" } }, baseMessage],
+  ])("excludes %s", (_, runPatch, message) => {
+    expect(isFoldableAgentRun({ ...baseRun, ...runPatch } as never, message as never)).toBe(false);
   });
 });
