@@ -199,7 +199,7 @@ it.live.skipIf(!mvExchangeAvailable || process.getuid?.() === 0)(
           }).pipe(Effect.orDie),
         );
         yield* fs.writeFileString(NodePath.join(trial.directory, "edit.txt"), "written back");
-        yield* trial.writeBack;
+        yield* trial.writeBack(Effect.void);
         assert.deepStrictEqual(yield* fs.readDirectory(root), ["copy"]);
         assert.strictEqual(
           yield* fs.readFileString(NodePath.join(cwd, "edit.txt")),

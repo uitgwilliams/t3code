@@ -1,15 +1,19 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Context from "effect/Context";
 import type * as Digest from "effect/crypto/Digest";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Deferred from "effect/Deferred";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -68,6 +72,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as DateTime from "effect/DateTime";
 import { CodexProviderCapabilities } from "./orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as PlatformError from "effect/PlatformError";
+import { GitCommandError } from "@t3tools/contracts/git";
 import { TaskFolderError } from "@t3tools/contracts/workspaceFolders";
 
 const NOW_MS = Date.parse("2026-06-10T12:00:00.000Z");
@@ -398,6 +403,10 @@ const cleanupFixture = (
     let scheduledThreadIds: string[] = [];
     let branchPullRequests: Record<string, GitManager.GitBranchPullRequest> = {};
     let duringPullRequestLookup: (cwd: string) => Effect.Effect<unknown> = () => Effect.void;
+    let onCommitPullRequest: (input: {
+      cwd: string;
+      commit: string;
+    }) => Effect.Effect<void, GitCommandError> = () => Effect.void;
     let onGitExecute: (
       input: Parameters<GitVcsDriver.GitVcsDriver["Service"]["execute"]>[0],
     ) => Effect.Effect<void> = () => Effect.void;
@@ -636,15 +645,18 @@ const cleanupFixture = (
               ),
             ),
           ),
-        commitPullRequest: (input: { commit: string }) =>
-          Effect.sync(() => {
-            commitPullRequestCalls++;
-            return (
-              Object.values(branchPullRequests).find(
-                (pullRequest) => pullRequest.headSha === input.commit,
-              ) ?? null
-            );
-          }),
+        commitPullRequest: (input: { cwd: string; commit: string }) =>
+          Effect.andThen(
+            onCommitPullRequest(input),
+            Effect.sync(() => {
+              commitPullRequestCalls++;
+              return (
+                Object.values(branchPullRequests).find(
+                  (pullRequest) => pullRequest.headSha === input.commit,
+                ) ?? null
+              );
+            }),
+          ),
       } as unknown as GitManager.GitManager["Service"]),
       Effect.provideService(TerminalManager.TerminalManager, {
         listMetadata: Effect.sync(() => terminals),
@@ -719,6 +731,9 @@ const cleanupFixture = (
       },
       setDuringPullRequestLookup: (next: typeof duringPullRequestLookup) => {
         duringPullRequestLookup = next;
+      },
+      setOnCommitPullRequest: (next: typeof onCommitPullRequest) => {
+        onCommitPullRequest = next;
       },
       setBranchPullRequests: (next: typeof branchPullRequests) => {
         branchPullRequests = next;
@@ -7461,5 +7476,1557 @@ describe("bounded storage cleanup sweeps", () => {
           ),
       );
     });
+  });
+
+  describe("storage report fixes", () => {
+    it.effect.each(["remote-timeout", "unreadable-reflog"] as const)(
+      "distinguishes publication check %s from unpublished commits and logs once",
+      (failureMode) =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const warnings: Array<unknown> = [];
+            const fs = yield* FileSystem.FileSystem;
+            const loggerLayer = Logger.layer(
+              [
+                Logger.make(({ logLevel, message }) => {
+                  if (logLevel === "Warn") warnings.push(message);
+                }),
+              ],
+              { mergeWithExisting: false },
+            );
+            let failReflogRead = false;
+            const fixture = yield* cleanupFixture().pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...fs,
+                readFileString: (target, encoding) =>
+                  failReflogRead && target.endsWith("/logs/HEAD")
+                    ? Effect.fail(
+                        PlatformError.systemError({
+                          _tag: "PermissionDenied",
+                          module: "FileSystem",
+                          method: "readFileString",
+                          pathOrDescriptor: target,
+                        }),
+                      )
+                    : fs.readFileString(target, encoding),
+              }),
+              Effect.provide(loggerLayer),
+            );
+            const remote = yield* fixture.fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+            yield* fixture.command(remote, ["init", "--bare", "-b", "main"]);
+            yield* fixture.command(fixture.repo, ["remote", "add", "origin", remote]);
+            yield* fixture.command(fixture.repo, ["push", "origin", "main"]);
+            if (failureMode === "remote-timeout") {
+              yield* fixture.fs.writeFileString(`${fixture.worktree}/tracked.txt`, "local\n");
+              yield* fixture.command(fixture.worktree, ["commit", "-am", "local commit"]);
+              fixture.setOnCommitPullRequest(({ cwd }) =>
+                Effect.fail(
+                  new GitCommandError({
+                    operation: "GitManager.commitPullRequest",
+                    command: "git ls-remote",
+                    cwd,
+                    detail: "timed out",
+                  }),
+                ),
+              );
+            } else {
+              failReflogRead = true;
+            }
+
+            const report = yield* fixture.service.runNow.pipe(Effect.provide(loggerLayer));
+            expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+            expect(report.entries[0]).toMatchObject({
+              outcome: "kept",
+              reason: "Publication check could not be completed",
+            });
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toEqual([
+              "storage cleanup publication check failed",
+              expect.objectContaining({ error: expect.anything() }),
+            ]);
+            const payload = (warnings[0] as ReadonlyArray<unknown>)[1] as Record<string, unknown>;
+            expect(Object.keys(payload)).toEqual(["error"]);
+          }),
+        ),
+    );
+
+    it.effect(
+      "preserves unpublished-commit wording, deferred sentinel, and sweep interruption in publication checks",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const warnings: Array<unknown> = [];
+            const loggerLayer = Logger.layer(
+              [
+                Logger.make(({ logLevel, message }) => {
+                  if (logLevel === "Warn") warnings.push(message);
+                }),
+              ],
+              { mergeWithExisting: false },
+            );
+            const fixture = yield* cleanupFixture().pipe(Effect.provide(loggerLayer));
+            const remote = yield* fixture.fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+            yield* fixture.command(remote, ["init", "--bare", "-b", "main"]);
+            yield* fixture.command(fixture.repo, ["remote", "add", "origin", remote]);
+            yield* fixture.command(fixture.repo, ["push", "origin", "main"]);
+            yield* fixture.fs.writeFileString(`${fixture.worktree}/tracked.txt`, "local\n");
+            yield* fixture.command(fixture.worktree, ["commit", "-am", "local commit"]);
+
+            // Real unpublished commit keeps today's text with no warning.
+            const realReport = yield* fixture.service.runNow.pipe(Effect.provide(loggerLayer));
+            expect(realReport.entries[0]).toMatchObject({
+              outcome: "kept",
+              reason: "Unpublished commits",
+            });
+            expect(warnings).toHaveLength(0);
+
+            // Deferred sentinel still passes through unchanged when PR refresh cap is exhausted by an earlier candidate.
+            const secondWorktree = `${fixture.config.worktreesDir}/zzz-second`;
+            yield* fixture.command(fixture.repo, [
+              "worktree",
+              "add",
+              "-b",
+              "zzz-second",
+              secondWorktree,
+            ]);
+            yield* fixture.fs.writeFileString(`${secondWorktree}/tracked.txt`, "local 2\n");
+            yield* fixture.command(secondWorktree, ["commit", "-am", "local commit 2"]);
+            fixture.setThreads([
+              shell({
+                id: ThreadId.make("t-1"),
+                branch: "feature",
+                worktreePath: fixture.worktree,
+              }),
+              shell({
+                id: ThreadId.make("t-2"),
+                branch: "zzz-second",
+                worktreePath: secondWorktree,
+              }),
+            ]);
+            fixture.setStoredWorktreePaths([fixture.worktree, secondWorktree]);
+            const cappedService = yield* fixture.rebuildService.pipe(
+              Effect.provideService(StorageCleanup.SweepLimits, { maxPullRequestRefreshes: 1 }),
+              Effect.provide(loggerLayer),
+            );
+            const cappedReport = yield* cappedService.runNow.pipe(Effect.provide(loggerLayer));
+            expect(cappedReport.deferred).toEqual({
+              count: 1,
+              reasons: [{ reason: "pr-refresh-cap", count: 1 }],
+            });
+            expect(
+              cappedReport.entries.find((entry) => entry.path === secondWorktree),
+            ).toBeUndefined();
+            expect(warnings).toHaveLength(0);
+
+            // Interruption stops the sweep instead of becoming a keep reason.
+            fixture.setThreads([shell({ branch: "feature", worktreePath: fixture.worktree })]);
+            const interruptService = yield* fixture.rebuildService.pipe(
+              Effect.provide(loggerLayer),
+            );
+            fixture.setOnCommitPullRequest(() => Effect.interrupt);
+            const exit = yield* Effect.exit(interruptService.runNow).pipe(
+              Effect.provide(loggerLayer),
+            );
+            expect(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause)).toBe(true);
+            expect(yield* interruptService.latestReport).toBeNull();
+            expect(warnings).toHaveLength(0);
+          }),
+        ),
+    );
+
+    it.effect(
+      "retries timed-out orphan measurements without blocking other orphans or repeating the same first walk",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fs = yield* FileSystem.FileSystem;
+            let slowPathA = "";
+            let slowPathB = "";
+            let fastPath = "";
+            let slowA = true;
+            let slowB = true;
+            const readOrder: Array<string> = [];
+            const fixture = yield* cleanupFixture().pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...fs,
+                readDirectoryEntries: (target) =>
+                  fs
+                    .readDirectoryEntries(target)
+                    .pipe(
+                      Effect.map((entries) =>
+                        [...entries].sort((a, b) => a.name.localeCompare(b.name)),
+                      ),
+                    ),
+                readDirectory: (target, options) =>
+                  Effect.gen(function* () {
+                    if (target === slowPathA || target === slowPathB || target === fastPath) {
+                      readOrder.push(target);
+                    }
+                    if ((slowA && target === slowPathA) || (slowB && target === slowPathB)) {
+                      yield* Effect.forkDetach(
+                        Effect.yieldNow.pipe(Effect.andThen(TestClock.adjust("30 seconds"))),
+                      );
+                      return yield* Effect.never;
+                    }
+                    return yield* fs.readDirectory(target, options);
+                  }),
+              }),
+            );
+            const repoDir = `${fixture.config.worktreesDir}/repository`;
+            slowPathA = `${repoDir}/aaa-slow`;
+            slowPathB = `${repoDir}/bbb-slow`;
+            fastPath = `${repoDir}/zzz-fast`;
+            for (const dir of [slowPathA, slowPathB, fastPath]) {
+              yield* fixture.fs.makeDirectory(dir, { recursive: true });
+              yield* fixture.fs.writeFileString(`${dir}/data.txt`, "orphan bytes\n");
+              yield* fixture.fs.utimes(dir, 1, 1);
+            }
+            slowPathA = yield* fs.realPath(slowPathA);
+            slowPathB = yield* fs.realPath(slowPathB);
+            fastPath = yield* fs.realPath(fastPath);
+            fixture.setThreads([]);
+            fixture.setStoredWorktreePaths([fixture.worktree]);
+
+            yield* fixture.activate(Stream.empty);
+            const reportQueue = yield* fixture.service.reports.pipe(
+              Stream.filter((report) => report !== null),
+              Stream.toQueue({ capacity: "unbounded" }),
+            );
+            const nextReport = () => Queue.take(reportQueue);
+
+            // Pass 1 (automatic): first slow folder times out at 30s.
+            const pass1 = yield* nextReport();
+            expect(pass1.trigger).toBe("automatic");
+            const firstWalked = readOrder[0];
+            expect(firstWalked).toBeDefined();
+            expect(pass1.entries.find((e) => e.path === slowPathA)?.bytes).toBeNull();
+            expect(pass1.entries.find((e) => e.path === fastPath)?.bytes).toBeNull();
+
+            // Pass 2 (automatic): previously timed-out folder does NOT take the first walk again.
+            readOrder.length = 0;
+            yield* TestClock.adjust("1 hour");
+            yield* nextReport();
+            expect(readOrder[0]).not.toBe(firstWalked);
+
+            // Pass 3 (automatic): fast folder is measured and the first slow folder rotates back in.
+            readOrder.length = 0;
+            yield* TestClock.adjust("1 hour");
+            const pass3 = yield* nextReport();
+            expect(pass3.entries.find((e) => e.path === fastPath)?.bytes).toBeGreaterThan(0);
+            expect(readOrder).toContain(firstWalked);
+
+            // Pass 4 (automatic): the two slow folders rotate so neither always takes the first walk.
+            const thirdSlow = readOrder.find((p) => p === slowPathA || p === slowPathB);
+            readOrder.length = 0;
+            yield* TestClock.adjust("1 hour");
+            yield* nextReport();
+            const fourthSlow = readOrder.find((p) => p === slowPathA || p === slowPathB);
+            expect(fourthSlow).toBeDefined();
+            expect(fourthSlow).not.toBe(thirdSlow);
+
+            // Pass 5 (automatic): once the first slow folder becomes fast, automatic pass retries it.
+            slowA = false;
+            yield* TestClock.adjust("1 hour");
+            const pass5 = yield* nextReport();
+            expect(pass5.trigger).toBe("automatic");
+            expect(pass5.entries.find((e) => e.path === slowPathA)?.bytes).toBeGreaterThan(0);
+            expect(pass5.entries.find((e) => e.path === slowPathB)?.bytes).toBeNull();
+            expect(pass5.entries.find((e) => e.path === fastPath)?.bytes).toBeGreaterThan(0);
+
+            // Pass 6 (manual): once the second slow folder becomes fast, manual pass retries it too.
+            slowB = false;
+            const pass6 = yield* fixture.service.runNow;
+            expect(pass6.trigger).toBe("manual");
+            expect(pass6.entries.find((e) => e.path === slowPathB)?.bytes).toBeGreaterThan(0);
+          }),
+        ),
+    );
+
+    it.effect(
+      "does not re-walk an orphan that reached the measurement entry limit on later automatic or manual passes",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fs = yield* FileSystem.FileSystem;
+            let hugePath = "";
+            let hugeReads = 0;
+            const hugeNames = new Array<string>(2_000_001);
+            const fixture = yield* cleanupFixture().pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...fs,
+                readDirectoryEntries: (target) =>
+                  fs
+                    .readDirectoryEntries(target)
+                    .pipe(
+                      Effect.map((entries) =>
+                        [...entries].sort((a, b) => a.name.localeCompare(b.name)),
+                      ),
+                    ),
+                readDirectory: (target, options) => {
+                  if (target === hugePath) {
+                    hugeReads++;
+                    return Effect.succeed(hugeNames);
+                  }
+                  return fs.readDirectory(target, options);
+                },
+              }),
+            );
+            hugePath = `${fixture.config.worktreesDir}/repository/huge-orphan`;
+            yield* fixture.fs.makeDirectory(hugePath, { recursive: true });
+            yield* fixture.fs.utimes(hugePath, 1, 1);
+            hugePath = yield* fs.realPath(hugePath);
+            fixture.setThreads([]);
+            fixture.setStoredWorktreePaths([fixture.worktree]);
+
+            // Pass 1 (manual): hits entry limit and caches null.
+            const manual1 = yield* fixture.service.runNow;
+            expect(manual1.entries.find((e) => e.path === hugePath)?.bytes).toBeNull();
+            expect(hugeReads).toBe(1);
+
+            // Pass 2 (automatic): skips cached entry-limit folder.
+            yield* fixture.activate(Stream.empty);
+            const [autoReport] = yield* fixture.service.reports.pipe(
+              Stream.filter((report) => report !== null && report.trigger === "automatic"),
+              Stream.take(1),
+              Stream.runCollect,
+            );
+            yield* fixture.service.drain;
+            expect(autoReport?.entries.find((e) => e.path === hugePath)?.bytes).toBeNull();
+            expect(hugeReads).toBe(1);
+
+            // Pass 3 (manual): skips null cached entry-limit folder.
+            const manual2 = yield* fixture.service.runNow;
+            expect(manual2.entries.find((e) => e.path === hugePath)?.bytes).toBeNull();
+            expect(hugeReads).toBe(1);
+          }),
+        ),
+    );
+
+    it.effect(
+      "does not count the deferred notice row as kept while preserving its entry, position, and deferred count",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeAfterDays: 8,
+            }).pipe(
+              Effect.provideService(HostProcess.Platform, "linux"),
+              Effect.provideService(StorageCleanup.SweepLimits, { maxCandidates: 2 }),
+            );
+
+            // Startup memory-pressure stop: 1 eligible checkout deferred, 0 items inspected.
+            fixture.setProcMeminfo("MemTotal:       16777216 kB\nMemAvailable:     262144 kB\n");
+            const stoppedReport = yield* fixture.service.runNow;
+            expect(stoppedReport.deferred).toEqual({
+              count: 1,
+              reasons: [{ reason: "memory-pressure", count: 1 }],
+            });
+            expect(stoppedReport.counts).toEqual({ removed: 0, kept: 0, failed: 0 });
+            expect(stoppedReport.entries).toEqual([
+              expect.objectContaining({
+                kind: "worktree",
+                outcome: "kept",
+                path: null,
+                reason: expect.stringMatching(/^Deferred up to 1 worktree candidate/),
+              }),
+            ]);
+
+            // Mid-sweep cap: 1 kept, 1 removed, 1 deferred; deferred notice stays at priority 1 and uncounted.
+            fixture.setProcMeminfo("MemTotal:       16777216 kB\nMemAvailable:    8388608 kB\n");
+            const wtDirty = `${fixture.config.worktreesDir}/aaa-dirty`;
+            const wtClean = `${fixture.config.worktreesDir}/bbb-clean`;
+            const wtDeferred = `${fixture.config.worktreesDir}/ccc-deferred`;
+            for (const [branch, dir] of [
+              ["aaa-dirty", wtDirty],
+              ["bbb-clean", wtClean],
+              ["ccc-deferred", wtDeferred],
+            ] as const) {
+              yield* fixture.command(fixture.repo, ["worktree", "add", "-b", branch, dir]);
+            }
+            yield* fixture.fs.writeFileString(`${wtDirty}/tracked.txt`, "unsaved\n");
+            fixture.setThreads([
+              shell({ id: ThreadId.make("t-1"), branch: "aaa-dirty", worktreePath: wtDirty }),
+              shell({ id: ThreadId.make("t-2"), branch: "bbb-clean", worktreePath: wtClean }),
+              shell({ id: ThreadId.make("t-3"), branch: "ccc-deferred", worktreePath: wtDeferred }),
+            ]);
+            fixture.setStoredWorktreePaths([fixture.worktree, wtDirty, wtClean, wtDeferred]);
+
+            const capReport = yield* fixture.service.runNow;
+            expect(capReport.deferred).toEqual({
+              count: 1,
+              reasons: [{ reason: "candidate-cap", count: 1 }],
+            });
+            expect(capReport.counts).toEqual({ removed: 1, kept: 1, failed: 0 });
+            expect(capReport.entries[0]).toMatchObject({
+              kind: "worktree",
+              outcome: "kept",
+              path: null,
+              reason: expect.stringMatching(/^Deferred up to 1 worktree candidate/),
+            });
+            expect(capReport.entries[1]).toMatchObject({ outcome: "removed", path: wtClean });
+            expect(capReport.entries[2]).toMatchObject({ outcome: "kept", path: wtDirty });
+          }),
+        ),
+    );
+
+    it.effect(
+      "shares the manual orphan measurement window fairly between retries and refreshes in both directions",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fs = yield* FileSystem.FileSystem;
+            let fastPath = "";
+            let slowPath = "";
+            let secondRefreshPath = "";
+            const mode = {
+              fast: "normal" as "normal" | "timeout" | "slow-15s",
+              slow: "timeout" as "timeout" | "slow-20s" | "normal",
+              secondRefresh: "normal" as "normal" | "timeout",
+            };
+            const reads: Array<string> = [];
+            const fixture = yield* cleanupFixture().pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...fs,
+                readDirectoryEntries: (target) =>
+                  fs
+                    .readDirectoryEntries(target)
+                    .pipe(
+                      Effect.map((entries) =>
+                        [...entries].sort((a, b) => a.name.localeCompare(b.name)),
+                      ),
+                    ),
+                readDirectory: (target, options) =>
+                  Effect.gen(function* () {
+                    if (
+                      target === fastPath ||
+                      target === slowPath ||
+                      target === secondRefreshPath
+                    ) {
+                      reads.push(target);
+                    }
+                    const currentMode =
+                      target === fastPath
+                        ? mode.fast
+                        : target === slowPath
+                          ? mode.slow
+                          : target === secondRefreshPath
+                            ? mode.secondRefresh
+                            : "normal";
+                    if (currentMode === "timeout") {
+                      yield* Effect.forkDetach(
+                        Effect.yieldNow.pipe(Effect.andThen(TestClock.adjust("30 seconds"))),
+                      );
+                      return yield* Effect.never;
+                    }
+                    if (currentMode === "slow-15s" || currentMode === "slow-20s") {
+                      const duration = currentMode === "slow-15s" ? "15 seconds" : "20 seconds";
+                      yield* Effect.forkDetach(
+                        Effect.yieldNow.pipe(Effect.andThen(TestClock.adjust(duration))),
+                      );
+                      yield* Effect.sleep(duration);
+                    }
+                    return yield* fs.readDirectory(target, options);
+                  }),
+              }),
+            );
+            const repoDir = `${fixture.config.worktreesDir}/repository`;
+            fastPath = `${repoDir}/aaa-fast`;
+            yield* fixture.fs.makeDirectory(fastPath, { recursive: true });
+            yield* fixture.fs.writeFileString(`${fastPath}/data.txt`, "small\n");
+            yield* fixture.fs.utimes(fastPath, 1, 1);
+            fastPath = yield* fs.realPath(fastPath);
+            fixture.setThreads([]);
+            fixture.setStoredWorktreePaths([fixture.worktree]);
+
+            // Initial manual pass caches fastPath's numeric size.
+            const initial = yield* fixture.service.runNow;
+            const initialBytes = initial.entries.find((e) => e.path === fastPath)?.bytes;
+            expect(initialBytes).toBeGreaterThan(0);
+
+            // Direction A: a permanently slow retry must not starve manual refresh of fastPath.
+            yield* fixture.fs.writeFileString(`${fastPath}/big.bin`, "x".repeat(128 * 1024));
+            yield* fixture.fs.utimes(fastPath, 1, 1);
+            slowPath = `${repoDir}/bbb-slow`;
+            yield* fixture.fs.makeDirectory(slowPath, { recursive: true });
+            yield* fixture.fs.writeFileString(`${slowPath}/data.txt`, "slow orphan\n");
+            yield* fixture.fs.utimes(slowPath, 1, 1);
+            slowPath = yield* fs.realPath(slowPath);
+
+            // Manual pass 1: never-tried slowPath goes first, takes the full 30s, and times out.
+            reads.length = 0;
+            const manual1 = yield* fixture.service.runNow;
+            expect(reads).toEqual([slowPath]);
+            expect(manual1.entries.find((e) => e.path === slowPath)?.bytes).toBeNull();
+            expect(manual1.entries.find((e) => e.path === fastPath)?.bytes).toBe(initialBytes);
+
+            // Manual pass 2: fastPath gets refreshed even though slowPath is still timing out.
+            reads.length = 0;
+            const manual2 = yield* fixture.service.runNow;
+            const grownBytes = manual2.entries.find((e) => e.path === fastPath)?.bytes;
+            expect(grownBytes).toBeGreaterThan(initialBytes!);
+            expect(manual2.entries.find((e) => e.path === slowPath)?.bytes).toBeNull();
+            expect(reads[0]).toBe(fastPath);
+
+            // Automatic pass still retries slowPath and does not refresh known sizes.
+            yield* fixture.activate(Stream.empty);
+            const reportQueue = yield* fixture.service.reports.pipe(
+              Stream.filter(
+                (report): report is NonNullable<typeof report> =>
+                  report !== null && report.trigger === "automatic",
+              ),
+              Stream.toQueue({ capacity: "unbounded" }),
+            );
+            reads.length = 0;
+            const autoPass = yield* Queue.take(reportQueue);
+            expect(reads).toEqual([slowPath]);
+            expect(autoPass.entries.find((e) => e.path === fastPath)?.bytes).toBe(grownBytes);
+            expect(autoPass.entries.find((e) => e.path === slowPath)?.bytes).toBeNull();
+
+            // Direction B: refreshes that consume the full window must not starve a waiting retry.
+            secondRefreshPath = `${repoDir}/ccc-refresh`;
+            yield* fixture.fs.makeDirectory(secondRefreshPath, { recursive: true });
+            yield* fixture.fs.writeFileString(`${secondRefreshPath}/data.txt`, "second refresh\n");
+            yield* fixture.fs.utimes(secondRefreshPath, 1, 1);
+            secondRefreshPath = yield* fs.realPath(secondRefreshPath);
+            // Measure secondRefreshPath once while it is fast; it is never-tried so it goes first.
+            mode.fast = "timeout";
+            const seedSecond = yield* fixture.service.runNow;
+            const secondInitialBytes = seedSecond.entries.find(
+              (e) => e.path === secondRefreshPath,
+            )?.bytes;
+            expect(secondInitialBytes).toBeGreaterThan(0);
+
+            // Now both refreshable orphans consume the full 30s window while slowPath needs 20s.
+            mode.fast = "timeout";
+            mode.secondRefresh = "timeout";
+            mode.slow = "slow-20s";
+            let slowBytes: number | null | undefined = null;
+            for (let pass = 0; pass < 3 && slowBytes == null; pass++) {
+              const report = yield* fixture.service.runNow;
+              slowBytes = report.entries.find((e) => e.path === slowPath)?.bytes;
+            }
+            expect(slowBytes).toBeGreaterThan(0);
+
+            // Partial-window timeout case: a 15s refresh leaves only 15s for a 20s retry,
+            // so the retry must still receive a full 30s walk on the following manual pass.
+            const partialRetryPath = `${repoDir}/ddd-partial`;
+            yield* fixture.fs.makeDirectory(partialRetryPath, { recursive: true });
+            yield* fixture.fs.writeFileString(`${partialRetryPath}/data.txt`, "partial retry\n");
+            yield* fixture.fs.utimes(partialRetryPath, 1, 1);
+            slowPath = yield* fs.realPath(partialRetryPath);
+            mode.slow = "timeout";
+            // First manual pass puts the new slowPath into retry state.
+            yield* fixture.service.runNow;
+            // Make fastPath take 15s (completes), secondRefreshPath take 30s, slowPath take 20s.
+            mode.fast = "slow-15s";
+            mode.secondRefresh = "timeout";
+            mode.slow = "slow-20s";
+            let partialSlowBytes: number | null | undefined = null;
+            for (let pass = 0; pass < 4 && partialSlowBytes == null; pass++) {
+              const report = yield* fixture.service.runNow;
+              partialSlowBytes = report.entries.find((e) => e.path === slowPath)?.bytes;
+            }
+            expect(partialSlowBytes).toBeGreaterThan(0);
+          }),
+        ),
+    );
+
+    it.effect(
+      "reports and caches failed remote default-branch lookups in publication checks while preserving no-default-branch wording",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const warnings: Array<unknown> = [];
+            const loggerLayer = Logger.layer(
+              [
+                Logger.make(({ logLevel, message }) => {
+                  if (logLevel === "Warn") warnings.push(message);
+                }),
+              ],
+              { mergeWithExisting: false },
+            );
+            const fixture = yield* cleanupFixture().pipe(Effect.provide(loggerLayer));
+            const remote = yield* fixture.fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+            yield* fixture.command(remote, ["init", "--bare", "-b", "main"]);
+            yield* fixture.command(fixture.repo, ["remote", "add", "origin", remote]);
+            yield* fixture.command(fixture.repo, ["push", "origin", "main"]);
+
+            // Create two eligible checkouts with private commits on the same repository.
+            yield* fixture.fs.writeFileString(`${fixture.worktree}/tracked.txt`, "private 1\n");
+            yield* fixture.command(fixture.worktree, ["commit", "-am", "private 1"]);
+            const secondWorktree = `${fixture.config.worktreesDir}/zzz-second`;
+            yield* fixture.command(fixture.repo, [
+              "worktree",
+              "add",
+              "-b",
+              "zzz-second",
+              secondWorktree,
+            ]);
+            yield* fixture.fs.writeFileString(`${secondWorktree}/tracked.txt`, "private 2\n");
+            yield* fixture.command(secondWorktree, ["commit", "-am", "private 2"]);
+            fixture.setThreads([
+              shell({
+                id: ThreadId.make("t-1"),
+                branch: "feature",
+                worktreePath: fixture.worktree,
+              }),
+              shell({
+                id: ThreadId.make("t-2"),
+                branch: "zzz-second",
+                worktreePath: secondWorktree,
+              }),
+            ]);
+            fixture.setStoredWorktreePaths([fixture.worktree, secondWorktree]);
+
+            // Point origin to a missing local directory so `ls-remote --symref` fails.
+            const missingRemote = `${remote}-missing`;
+            yield* fixture.command(fixture.repo, ["remote", "set-url", "origin", missingRemote]);
+            let resolveDefaultCalls = 0;
+            fixture.setOnGitExecute((input) =>
+              Effect.sync(() => {
+                if (input.operation === "StorageCleanup.resolveDefaultBranch") {
+                  resolveDefaultCalls++;
+                }
+              }),
+            );
+
+            const failedReport = yield* fixture.service.runNow.pipe(Effect.provide(loggerLayer));
+            expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+            expect(yield* fixture.fs.exists(secondWorktree)).toBe(true);
+            expect(resolveDefaultCalls).toBe(1);
+            expect(
+              failedReport.entries.find((entry) => entry.path === fixture.worktree),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Publication check could not be completed",
+            });
+            expect(
+              failedReport.entries.find((entry) => entry.path === secondWorktree),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Publication check could not be completed",
+            });
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toEqual([
+              "storage cleanup publication check failed",
+              expect.objectContaining({ error: expect.anything() }),
+            ]);
+            const payload = (warnings[0] as ReadonlyArray<unknown>)[1] as Record<string, unknown>;
+            expect(Object.keys(payload)).toEqual(["error"]);
+
+            // When `ls-remote --symref` succeeds but names no default branch (detached bare HEAD),
+            // the keep reason stays "Unpublished commits" with zero warnings.
+            warnings.length = 0;
+            resolveDefaultCalls = 0;
+            const mainSha = (yield* fixture.command(fixture.repo, [
+              "rev-parse",
+              "refs/heads/main",
+            ])).stdout.trim();
+            yield* fixture.command(remote, [
+              "--git-dir=.",
+              "update-ref",
+              "--no-deref",
+              "HEAD",
+              mainSha,
+            ]);
+            yield* fixture.command(fixture.repo, ["remote", "set-url", "origin", remote]);
+
+            const noDefaultReport = yield* fixture.service.runNow.pipe(Effect.provide(loggerLayer));
+            expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+            expect(yield* fixture.fs.exists(secondWorktree)).toBe(true);
+            expect(resolveDefaultCalls).toBe(1);
+            expect(
+              noDefaultReport.entries.find((entry) => entry.path === fixture.worktree),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Unpublished commits",
+            });
+            expect(
+              noDefaultReport.entries.find((entry) => entry.path === secondWorktree),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Unpublished commits",
+            });
+            expect(warnings).toHaveLength(0);
+          }),
+        ),
+    );
+
+    it.effect(
+      "treats failed remote default-branch lookups as null for the eligibility check caller",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const warnings: Array<unknown> = [];
+            const loggerLayer = Logger.layer(
+              [
+                Logger.make(({ logLevel, message }) => {
+                  if (logLevel === "Warn") warnings.push(message);
+                }),
+              ],
+              { mergeWithExisting: false },
+            );
+            const eligibilityFixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnMerge: true,
+              worktreeUnchanged: true,
+              worktreeAfterDays: null,
+              worktreeSettledAfterDays: null,
+            }).pipe(Effect.provide(loggerLayer));
+            const missingRemote = `${eligibilityFixture.repo}-missing-remote`;
+            yield* eligibilityFixture.command(eligibilityFixture.repo, [
+              "remote",
+              "add",
+              "origin",
+              missingRemote,
+            ]);
+            let resolveDefaultCalls = 0;
+            eligibilityFixture.setOnGitExecute((input) =>
+              Effect.sync(() => {
+                if (input.operation === "StorageCleanup.resolveDefaultBranch") {
+                  resolveDefaultCalls++;
+                }
+              }),
+            );
+            const eligibilityReport = yield* eligibilityFixture.service.runNow.pipe(
+              Effect.provide(loggerLayer),
+            );
+            expect(resolveDefaultCalls).toBe(1);
+            expect(yield* eligibilityFixture.fs.exists(eligibilityFixture.worktree)).toBe(true);
+            expect(eligibilityReport.entries[0]).toMatchObject({
+              outcome: "kept",
+              reason: "Default branch is unavailable",
+            });
+            expect(warnings).toHaveLength(0);
+          }),
+        ),
+    );
+
+    it.effect(
+      "treats failed remote default-branch lookups as null for the tracked repository pull request caller",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const warnings: Array<unknown> = [];
+            const loggerLayer = Logger.layer(
+              [
+                Logger.make(({ logLevel, message }) => {
+                  if (logLevel === "Warn") warnings.push(message);
+                }),
+              ],
+              { mergeWithExisting: false },
+            );
+            const trackedFixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeUnchanged: false,
+              worktreeAfterDays: null,
+              worktreeSettledAfterDays: null,
+            }).pipe(Effect.provide(loggerLayer));
+            const remote = yield* trackedFixture.fs.makeTempDirectoryScoped({
+              prefix: "cleanup-remote-",
+            });
+            yield* trackedFixture.command(remote, ["init", "--bare", "-b", "main"]);
+            yield* trackedFixture.command(trackedFixture.repo, ["remote", "add", "origin", remote]);
+            yield* trackedFixture.command(trackedFixture.repo, ["push", "origin", "main"]);
+            const trackedRemote = yield* trackedFixture.fs.makeTempDirectoryScoped({
+              prefix: "cleanup-tracked-remote-",
+            });
+            yield* trackedFixture.command(trackedRemote, ["init", "--bare", "-b", "main"]);
+            const folder = `${trackedFixture.repo}/dist/api`;
+            yield* trackedFixture.fs.makeDirectory(folder, { recursive: true });
+            yield* trackedFixture.command(folder, ["init", "-b", "main"]);
+            yield* trackedFixture.command(folder, ["config", "user.email", "cleanup@example.test"]);
+            yield* trackedFixture.command(folder, ["config", "user.name", "Cleanup test"]);
+            yield* trackedFixture.fs.writeFileString(`${folder}/tracked.txt`, "original\n");
+            yield* trackedFixture.command(folder, ["add", "."]);
+            yield* trackedFixture.command(folder, ["commit", "-m", "initial"]);
+            yield* trackedFixture.command(folder, ["remote", "add", "origin", trackedRemote]);
+            yield* trackedFixture.command(folder, ["push", "origin", "main"]);
+            const context = yield* Layer.build(
+              layerTaskFoldersWithGit({
+                refreshIndexBeforeReturning: true,
+                workspaceRoot: trackedFixture.repo,
+                trackedFolders: [{ name: "api", path: folder }],
+                thread: null,
+              }).pipe(Layer.provide(NodeCrypto.layer)),
+            );
+            const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+            const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+            const { taskFolder } = yield* taskFolders.create({
+              plan: plan!,
+              branch: "task",
+              projectStart: { refName: "main", baseRefName: "main" },
+              startFromOrigin: false,
+              projectCommands: "permitted",
+            });
+            const projectCheckout = taskFolder.projectPath;
+            const trackedCheckout = taskFolder.repositories[0]!.worktreePath;
+            yield* trackedFixture.fs.writeFileString(`${trackedCheckout}/tracked.txt`, "shipped\n");
+            yield* trackedFixture.command(trackedCheckout, ["commit", "-am", "ship"]);
+            yield* trackedFixture.command(trackedCheckout, ["push", "origin", "task"]);
+            const headSha = (yield* trackedFixture.command(trackedCheckout, [
+              "rev-parse",
+              "HEAD",
+            ])).stdout.trim();
+            yield* trackedFixture.command(folder, ["fetch", "origin"]);
+            yield* trackedFixture.command(folder, [
+              "merge",
+              "--no-ff",
+              "-m",
+              "merge pull request",
+              "origin/task",
+            ]);
+            yield* trackedFixture.command(folder, ["push", "origin", "main"]);
+            yield* trackedFixture.command(trackedCheckout, ["fetch", "origin"]);
+            // Remove any local origin/HEAD and break origin URL so tracked `ls-remote --symref` fails.
+            yield* trackedFixture.command(folder, ["update-ref", "-d", "refs/remotes/origin/HEAD"]);
+            yield* trackedFixture.command(folder, [
+              "remote",
+              "set-url",
+              "origin",
+              `${trackedRemote}-missing`,
+            ]);
+            let trackedResolveDefaultCalls = 0;
+            const resolvedFolder = yield* trackedFixture.fs.realPath(folder);
+            trackedFixture.setOnGitExecute((input) =>
+              Effect.sync(() => {
+                if (
+                  input.operation === "StorageCleanup.resolveDefaultBranch" &&
+                  input.cwd === resolvedFolder
+                ) {
+                  trackedResolveDefaultCalls++;
+                }
+              }),
+            );
+            trackedFixture.setBranchPullRequests({
+              [`${trackedCheckout}#task`]: {
+                number: 7,
+                title: "Task",
+                url: "https://github.com/example/api/pull/7",
+                baseRef: "main",
+                headRef: "task",
+                headSha,
+                state: "merged",
+                repositoryKey: null,
+                updatedAt: "2026-06-08T12:00:00.000Z",
+              } as GitManager.GitBranchPullRequest,
+            });
+            trackedFixture.setTaskFolders(taskFolders);
+            trackedFixture.setThreads([
+              shell({
+                branch: "task",
+                worktreePath: projectCheckout,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+
+            const trackedReport = yield* trackedFixture.service.runNow.pipe(
+              Effect.provide(loggerLayer),
+            );
+            expect(trackedResolveDefaultCalls).toBe(1);
+            expect(yield* trackedFixture.fs.exists(taskFolder.root)).toBe(true);
+            expect(yield* trackedFixture.fs.exists(trackedCheckout)).toBe(true);
+            expect(trackedReport.counts.removed).toBe(0);
+            expect(trackedReport.counts.failed).toBe(0);
+            expect(
+              trackedReport.entries.find((entry) => entry.path === projectCheckout),
+            ).toMatchObject({ outcome: "kept" });
+            expect(warnings).toHaveLength(0);
+          }),
+        ),
+    );
+
+    it.effect(
+      "logs a cached failed remote default-branch lookup once when the eligibility check fails first",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const warnings: Array<unknown> = [];
+            const loggerLayer = Logger.layer(
+              [
+                Logger.make(({ logLevel, message }) => {
+                  if (logLevel === "Warn") warnings.push(message);
+                }),
+              ],
+              { mergeWithExisting: false },
+            );
+
+            const eligibilityFixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnMerge: true,
+              worktreeUnchanged: true,
+              worktreeAfterDays: 7,
+              worktreeSettledAfterDays: null,
+            }).pipe(Effect.provide(loggerLayer));
+            const remote = yield* eligibilityFixture.fs.makeTempDirectoryScoped({
+              prefix: "cleanup-remote-",
+            });
+            yield* eligibilityFixture.command(remote, ["init", "--bare", "-b", "main"]);
+            yield* eligibilityFixture.command(eligibilityFixture.repo, [
+              "remote",
+              "add",
+              "origin",
+              remote,
+            ]);
+            yield* eligibilityFixture.command(eligibilityFixture.repo, ["push", "origin", "main"]);
+            const eligibilityWorktree = `${eligibilityFixture.config.worktreesDir}/aaa-eligibility`;
+            const pubWorktreeOne = `${eligibilityFixture.config.worktreesDir}/bbb-pub-1`;
+            const pubWorktreeTwo = `${eligibilityFixture.config.worktreesDir}/ccc-pub-2`;
+            yield* eligibilityFixture.command(eligibilityFixture.repo, [
+              "worktree",
+              "add",
+              "-b",
+              "aaa-eligibility",
+              eligibilityWorktree,
+            ]);
+            yield* eligibilityFixture.command(eligibilityFixture.repo, [
+              "worktree",
+              "add",
+              "-b",
+              "bbb-pub-1",
+              pubWorktreeOne,
+            ]);
+            yield* eligibilityFixture.fs.writeFileString(
+              `${pubWorktreeOne}/tracked.txt`,
+              "private 1\n",
+            );
+            yield* eligibilityFixture.command(pubWorktreeOne, ["commit", "-am", "private 1"]);
+            yield* eligibilityFixture.command(eligibilityFixture.repo, [
+              "worktree",
+              "add",
+              "-b",
+              "ccc-pub-2",
+              pubWorktreeTwo,
+            ]);
+            yield* eligibilityFixture.fs.writeFileString(
+              `${pubWorktreeTwo}/tracked.txt`,
+              "private 2\n",
+            );
+            yield* eligibilityFixture.command(pubWorktreeTwo, ["commit", "-am", "private 2"]);
+            eligibilityFixture.setThreads([
+              shell({
+                id: ThreadId.make("t-1"),
+                branch: "aaa-eligibility",
+                worktreePath: eligibilityWorktree,
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+              shell({
+                id: ThreadId.make("t-2"),
+                branch: "bbb-pub-1",
+                worktreePath: pubWorktreeOne,
+              }),
+              shell({
+                id: ThreadId.make("t-3"),
+                branch: "ccc-pub-2",
+                worktreePath: pubWorktreeTwo,
+              }),
+            ]);
+            eligibilityFixture.setStoredWorktreePaths([
+              eligibilityWorktree,
+              pubWorktreeOne,
+              pubWorktreeTwo,
+            ]);
+            yield* eligibilityFixture.command(eligibilityFixture.repo, [
+              "remote",
+              "set-url",
+              "origin",
+              `${remote}-missing`,
+            ]);
+            let resolveDefaultCalls = 0;
+            let sawPubCommitCheckBeforeResolve = false;
+            let sawPubCommitCheck = false;
+            eligibilityFixture.setOnGitExecute((input) =>
+              Effect.sync(() => {
+                if (input.cwd === pubWorktreeOne || input.cwd === pubWorktreeTwo) {
+                  sawPubCommitCheck = true;
+                }
+                if (input.operation === "StorageCleanup.resolveDefaultBranch") {
+                  resolveDefaultCalls++;
+                  if (sawPubCommitCheck) sawPubCommitCheckBeforeResolve = true;
+                }
+              }),
+            );
+
+            const eligibilityReport = yield* eligibilityFixture.service.runNow.pipe(
+              Effect.provide(loggerLayer),
+            );
+            expect(resolveDefaultCalls).toBe(1);
+            expect(sawPubCommitCheckBeforeResolve).toBe(false);
+            expect(
+              eligibilityReport.entries.find((entry) => entry.path === eligibilityWorktree),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Default branch is unavailable",
+            });
+            expect(
+              eligibilityReport.entries.find((entry) => entry.path === pubWorktreeOne),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Publication check could not be completed",
+            });
+            expect(
+              eligibilityReport.entries.find((entry) => entry.path === pubWorktreeTwo),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Publication check could not be completed",
+            });
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toEqual([
+              "storage cleanup publication check failed",
+              expect.objectContaining({ error: expect.anything() }),
+            ]);
+          }),
+        ),
+    );
+
+    it.effect(
+      "logs a cached failed remote default-branch lookup once when the tracked pull request check fails first",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const warnings: Array<unknown> = [];
+            const loggerLayer = Logger.layer(
+              [
+                Logger.make(({ logLevel, message }) => {
+                  if (logLevel === "Warn") warnings.push(message);
+                }),
+              ],
+              { mergeWithExisting: false },
+            );
+            const trackedFixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeUnchanged: false,
+              worktreeAfterDays: 7,
+              worktreeSettledAfterDays: null,
+            }).pipe(Effect.provide(loggerLayer));
+            const projectRemote = yield* trackedFixture.fs.makeTempDirectoryScoped({
+              prefix: "cleanup-remote-",
+            });
+            yield* trackedFixture.command(projectRemote, ["init", "--bare", "-b", "main"]);
+            yield* trackedFixture.command(trackedFixture.repo, [
+              "remote",
+              "add",
+              "origin",
+              projectRemote,
+            ]);
+            yield* trackedFixture.command(trackedFixture.repo, ["push", "origin", "main"]);
+            const trackedRemote = yield* trackedFixture.fs.makeTempDirectoryScoped({
+              prefix: "cleanup-tracked-remote-",
+            });
+            yield* trackedFixture.command(trackedRemote, ["init", "--bare", "-b", "main"]);
+            const folder = `${trackedFixture.repo}/dist/api`;
+            yield* trackedFixture.fs.makeDirectory(folder, { recursive: true });
+            yield* trackedFixture.command(folder, ["init", "-b", "main"]);
+            yield* trackedFixture.command(folder, ["config", "user.email", "cleanup@example.test"]);
+            yield* trackedFixture.command(folder, ["config", "user.name", "Cleanup test"]);
+            yield* trackedFixture.fs.writeFileString(`${folder}/tracked.txt`, "original\n");
+            yield* trackedFixture.command(folder, ["add", "."]);
+            yield* trackedFixture.command(folder, ["commit", "-m", "initial"]);
+            yield* trackedFixture.command(folder, ["remote", "add", "origin", trackedRemote]);
+            yield* trackedFixture.command(folder, ["push", "origin", "main"]);
+            const context = yield* Layer.build(
+              layerTaskFoldersWithGit({
+                refreshIndexBeforeReturning: true,
+                workspaceRoot: trackedFixture.repo,
+                trackedFolders: [{ name: "api", path: folder }],
+                thread: null,
+              }).pipe(Layer.provide(NodeCrypto.layer)),
+            );
+            const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+            const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+            const createdTasks = [
+              {
+                branch: "tracked-1",
+                taskFolder: (yield* taskFolders.create({
+                  plan: plan!,
+                  branch: "tracked-1",
+                  projectStart: { refName: "main", baseRefName: "main" },
+                  startFromOrigin: false,
+                  projectCommands: "permitted",
+                })).taskFolder,
+              },
+              {
+                branch: "tracked-2",
+                taskFolder: (yield* taskFolders.create({
+                  plan: plan!,
+                  branch: "tracked-2",
+                  projectStart: { refName: "main", baseRefName: "main" },
+                  startFromOrigin: false,
+                  projectCommands: "permitted",
+                })).taskFolder,
+              },
+              {
+                branch: "tracked-3",
+                taskFolder: (yield* taskFolders.create({
+                  plan: plan!,
+                  branch: "tracked-3",
+                  projectStart: { refName: "main", baseRefName: "main" },
+                  startFromOrigin: false,
+                  projectCommands: "permitted",
+                })).taskFolder,
+              },
+            ].toSorted((left, right) =>
+              left.taskFolder.projectPath < right.taskFolder.projectPath
+                ? -1
+                : left.taskFolder.projectPath > right.taskFolder.projectPath
+                  ? 1
+                  : 0,
+            );
+            const [prEntry, pubEntryOne, pubEntryTwo] = createdTasks as [
+              (typeof createdTasks)[number],
+              (typeof createdTasks)[number],
+              (typeof createdTasks)[number],
+            ];
+            const prTask = prEntry.taskFolder;
+            const pubTaskOne = pubEntryOne.taskFolder;
+            const pubTaskTwo = pubEntryTwo.taskFolder;
+            const prTrackedCheckout = prTask.repositories[0]!.worktreePath;
+            const pubTrackedOne = pubTaskOne.repositories[0]!.worktreePath;
+            const pubTrackedTwo = pubTaskTwo.repositories[0]!.worktreePath;
+            yield* trackedFixture.fs.writeFileString(`${prTrackedCheckout}/tracked.txt`, "ship\n");
+            yield* trackedFixture.command(prTrackedCheckout, ["commit", "-am", "ship"]);
+            yield* trackedFixture.command(prTrackedCheckout, ["push", "origin", prEntry.branch]);
+            const prHeadSha = (yield* trackedFixture.command(prTrackedCheckout, [
+              "rev-parse",
+              "HEAD",
+            ])).stdout.trim();
+            yield* trackedFixture.command(folder, ["fetch", "origin"]);
+            yield* trackedFixture.command(folder, [
+              "merge",
+              "--no-ff",
+              "-m",
+              "merge pull request",
+              `origin/${prEntry.branch}`,
+            ]);
+            yield* trackedFixture.command(folder, ["push", "origin", "main"]);
+            yield* trackedFixture.command(prTrackedCheckout, ["fetch", "origin"]);
+            yield* trackedFixture.fs.writeFileString(`${pubTrackedOne}/tracked.txt`, "private 1\n");
+            yield* trackedFixture.command(pubTrackedOne, ["commit", "-am", "private 1"]);
+            yield* trackedFixture.fs.writeFileString(`${pubTrackedTwo}/tracked.txt`, "private 2\n");
+            yield* trackedFixture.command(pubTrackedTwo, ["commit", "-am", "private 2"]);
+            yield* trackedFixture.command(folder, ["update-ref", "-d", "refs/remotes/origin/HEAD"]);
+            yield* trackedFixture.command(folder, [
+              "remote",
+              "set-url",
+              "origin",
+              `${trackedRemote}-missing`,
+            ]);
+            let trackedResolveDefaultCalls = 0;
+            let sawTrackedPubBeforeResolve = false;
+            let sawTrackedPub = false;
+            const resolvedFolder = yield* trackedFixture.fs.realPath(folder);
+            trackedFixture.setOnGitExecute((input) =>
+              Effect.sync(() => {
+                if (input.cwd === pubTrackedOne || input.cwd === pubTrackedTwo) {
+                  sawTrackedPub = true;
+                }
+                if (
+                  input.operation === "StorageCleanup.resolveDefaultBranch" &&
+                  input.cwd === resolvedFolder
+                ) {
+                  trackedResolveDefaultCalls++;
+                  if (sawTrackedPub) sawTrackedPubBeforeResolve = true;
+                }
+              }),
+            );
+            trackedFixture.setBranchPullRequests({
+              [`${prTrackedCheckout}#${prEntry.branch}`]: {
+                number: 8,
+                title: "Task",
+                url: "https://github.com/example/api/pull/8",
+                baseRef: "main",
+                headRef: prEntry.branch,
+                headSha: prHeadSha,
+                state: "merged",
+                repositoryKey: null,
+                updatedAt: "2026-06-08T12:00:00.000Z",
+              } as GitManager.GitBranchPullRequest,
+            });
+            trackedFixture.setTaskFolders(taskFolders);
+            trackedFixture.setThreads([
+              shell({
+                id: ThreadId.make("t-1"),
+                branch: prEntry.branch,
+                worktreePath: prTask.projectPath,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+              shell({
+                id: ThreadId.make("t-2"),
+                branch: pubEntryOne.branch,
+                worktreePath: pubTaskOne.projectPath,
+                status: "completed",
+              }),
+              shell({
+                id: ThreadId.make("t-3"),
+                branch: pubEntryTwo.branch,
+                worktreePath: pubTaskTwo.projectPath,
+                status: "completed",
+              }),
+            ]);
+
+            const trackedReport = yield* trackedFixture.service.runNow.pipe(
+              Effect.provide(loggerLayer),
+            );
+            expect(trackedResolveDefaultCalls).toBe(1);
+            expect(sawTrackedPubBeforeResolve).toBe(false);
+            expect(yield* trackedFixture.fs.exists(prTask.root)).toBe(true);
+            expect(yield* trackedFixture.fs.exists(pubTaskOne.root)).toBe(true);
+            expect(yield* trackedFixture.fs.exists(pubTaskTwo.root)).toBe(true);
+            expect(
+              trackedReport.entries.find((entry) => entry.path === prTask.projectPath),
+            ).toMatchObject({ outcome: "kept" });
+            expect(
+              trackedReport.entries.find((entry) => entry.path === pubTrackedOne),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Publication check could not be completed",
+            });
+            expect(
+              trackedReport.entries.find((entry) => entry.path === pubTrackedTwo),
+            ).toMatchObject({
+              outcome: "kept",
+              reason: "Publication check could not be completed",
+            });
+            expect(warnings).toHaveLength(1);
+            expect(warnings[0]).toEqual([
+              "storage cleanup publication check failed",
+              expect.objectContaining({ error: expect.anything() }),
+            ]);
+          }),
+        ),
+    );
+
+    it.effect(
+      "propagates without caching a local default-branch lookup failure at the eligibility check caller",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const git = yield* GitVcsDriver.GitVcsDriver;
+            let resolveDefaultNameCalls = 0;
+            const fixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnMerge: true,
+              worktreeUnchanged: true,
+              worktreeAfterDays: null,
+              worktreeSettledAfterDays: null,
+            }).pipe(
+              Effect.provideService(GitVcsDriver.GitVcsDriver, {
+                ...git,
+                resolveDefaultBranchName: (cwd, remote) => {
+                  resolveDefaultNameCalls++;
+                  if (resolveDefaultNameCalls === 1) {
+                    return Effect.fail(
+                      new GitCommandError({
+                        operation: "GitVcsDriver.resolveDefaultBranchName",
+                        command: "git rev-parse",
+                        cwd,
+                        detail: "local rev-parse timed out",
+                      }),
+                    );
+                  }
+                  return git.resolveDefaultBranchName(cwd, remote);
+                },
+              }),
+            );
+            const remote = yield* fixture.fs.makeTempDirectoryScoped({ prefix: "cleanup-remote-" });
+            yield* fixture.command(remote, ["init", "--bare", "-b", "main"]);
+            yield* fixture.command(fixture.repo, ["remote", "add", "origin", remote]);
+            yield* fixture.command(fixture.repo, ["push", "origin", "main"]);
+            const secondWorktree = `${fixture.config.worktreesDir}/zzz-second`;
+            yield* fixture.command(fixture.repo, [
+              "worktree",
+              "add",
+              "-b",
+              "zzz-second",
+              secondWorktree,
+            ]);
+            fixture.setThreads([
+              shell({
+                id: ThreadId.make("t-1"),
+                branch: "feature",
+                worktreePath: fixture.worktree,
+                archivedAt: at(-2 * DAY_MS),
+              }),
+              shell({
+                id: ThreadId.make("t-2"),
+                branch: "zzz-second",
+                worktreePath: secondWorktree,
+                archivedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+            fixture.setStoredWorktreePaths([fixture.worktree, secondWorktree]);
+
+            const report = yield* fixture.service.runNow;
+            expect(resolveDefaultNameCalls).toBe(2);
+            expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+            expect(report.entries.find((entry) => entry.path === fixture.worktree)).toMatchObject({
+              outcome: "failed",
+            });
+            expect(report.entries.find((entry) => entry.path === secondWorktree)).toMatchObject({
+              outcome: "removed",
+            });
+          }),
+        ),
+    );
+
+    it.effect(
+      "propagates a local default-branch lookup failure at the tracked repository pull request caller",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const git = yield* GitVcsDriver.GitVcsDriver;
+            let trackedRepoPath = "";
+            let trackedResolveNameCalls = 0;
+            const trackedFixture = yield* cleanupFixture({
+              ...DEFAULT_SERVER_SETTINGS.storageCleanup,
+              worktreeOnMerge: true,
+              worktreeOnDelete: true,
+              worktreeUnchanged: false,
+              worktreeAfterDays: null,
+              worktreeSettledAfterDays: null,
+            }).pipe(
+              Effect.provideService(GitVcsDriver.GitVcsDriver, {
+                ...git,
+                resolveDefaultBranchName: (cwd, remote) => {
+                  if (trackedRepoPath !== "" && cwd === trackedRepoPath) {
+                    trackedResolveNameCalls++;
+                    return Effect.fail(
+                      new GitCommandError({
+                        operation: "GitVcsDriver.resolveDefaultBranchName",
+                        command: "git rev-parse",
+                        cwd,
+                        detail: "local rev-parse timed out",
+                      }),
+                    );
+                  }
+                  return git.resolveDefaultBranchName(cwd, remote);
+                },
+              }),
+            );
+            const remote = yield* trackedFixture.fs.makeTempDirectoryScoped({
+              prefix: "cleanup-remote-",
+            });
+            yield* trackedFixture.command(remote, ["init", "--bare", "-b", "main"]);
+            yield* trackedFixture.command(trackedFixture.repo, ["remote", "add", "origin", remote]);
+            yield* trackedFixture.command(trackedFixture.repo, ["push", "origin", "main"]);
+            const trackedRemote = yield* trackedFixture.fs.makeTempDirectoryScoped({
+              prefix: "cleanup-tracked-remote-",
+            });
+            yield* trackedFixture.command(trackedRemote, ["init", "--bare", "-b", "main"]);
+            const folder = `${trackedFixture.repo}/dist/api`;
+            yield* trackedFixture.fs.makeDirectory(folder, { recursive: true });
+            yield* trackedFixture.command(folder, ["init", "-b", "main"]);
+            yield* trackedFixture.command(folder, ["config", "user.email", "cleanup@example.test"]);
+            yield* trackedFixture.command(folder, ["config", "user.name", "Cleanup test"]);
+            yield* trackedFixture.fs.writeFileString(`${folder}/tracked.txt`, "original\n");
+            yield* trackedFixture.command(folder, ["add", "."]);
+            yield* trackedFixture.command(folder, ["commit", "-m", "initial"]);
+            yield* trackedFixture.command(folder, ["remote", "add", "origin", trackedRemote]);
+            yield* trackedFixture.command(folder, ["push", "origin", "main"]);
+            const context = yield* Layer.build(
+              layerTaskFoldersWithGit({
+                refreshIndexBeforeReturning: true,
+                workspaceRoot: trackedFixture.repo,
+                trackedFolders: [{ name: "api", path: folder }],
+                thread: null,
+              }).pipe(Layer.provide(NodeCrypto.layer)),
+            );
+            const taskFolders = Context.get(context, TaskFolders.TaskFolders);
+            const plan = yield* taskFolders.plan({ projectId: ProjectId.make("project-1") });
+            const { taskFolder } = yield* taskFolders.create({
+              plan: plan!,
+              branch: "task",
+              projectStart: { refName: "main", baseRefName: "main" },
+              startFromOrigin: false,
+              projectCommands: "permitted",
+            });
+            const projectCheckout = taskFolder.projectPath;
+            const trackedCheckout = taskFolder.repositories[0]!.worktreePath;
+            trackedRepoPath = taskFolder.repositories[0]!.repositoryPath;
+            yield* trackedFixture.fs.writeFileString(`${trackedCheckout}/tracked.txt`, "shipped\n");
+            yield* trackedFixture.command(trackedCheckout, ["commit", "-am", "ship"]);
+            yield* trackedFixture.command(trackedCheckout, ["push", "origin", "task"]);
+            const headSha = (yield* trackedFixture.command(trackedCheckout, [
+              "rev-parse",
+              "HEAD",
+            ])).stdout.trim();
+            yield* trackedFixture.command(folder, ["fetch", "origin"]);
+            yield* trackedFixture.command(folder, [
+              "merge",
+              "--no-ff",
+              "-m",
+              "merge pull request",
+              "origin/task",
+            ]);
+            yield* trackedFixture.command(folder, ["push", "origin", "main"]);
+            yield* trackedFixture.command(trackedCheckout, ["fetch", "origin"]);
+            trackedFixture.setBranchPullRequests({
+              [`${trackedCheckout}#task`]: {
+                number: 7,
+                title: "Task",
+                url: "https://github.com/example/api/pull/7",
+                baseRef: "main",
+                headRef: "task",
+                headSha,
+                state: "merged",
+                repositoryKey: null,
+                updatedAt: "2026-06-08T12:00:00.000Z",
+              } as GitManager.GitBranchPullRequest,
+            });
+            trackedFixture.setTaskFolders(taskFolders);
+            trackedFixture.setThreads([
+              shell({
+                branch: "task",
+                worktreePath: projectCheckout,
+                status: "completed",
+                createdAt: at(-3 * DAY_MS),
+                latestRunCompletedAt: at(-2 * DAY_MS),
+                updatedAt: at(-2 * DAY_MS),
+              }),
+            ]);
+
+            const trackedReport = yield* trackedFixture.service.runNow;
+            expect(trackedResolveNameCalls).toBe(1);
+            expect(yield* trackedFixture.fs.exists(taskFolder.root)).toBe(true);
+            expect(yield* trackedFixture.fs.exists(trackedCheckout)).toBe(true);
+            expect(trackedReport.counts.removed).toBe(0);
+            expect(trackedReport.counts.failed).toBe(1);
+            expect(
+              trackedReport.entries.find((entry) => entry.path === projectCheckout),
+            ).toMatchObject({ outcome: "failed" });
+          }),
+        ),
+    );
+
+    it.effect(
+      "clears cached orphan size when a manual refresh hits the entry cap, but keeps it on failed or timed-out refreshes",
+      () =>
+        runCleanupTest(
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW_MS);
+            const fs = yield* FileSystem.FileSystem;
+            let orphanPath = "";
+            let readCount = 0;
+            let refreshMode: "normal" | "fail" | "timeout" | "cap" = "normal";
+            const hugeNames = new Array<string>(2_000_001);
+            const fixture = yield* cleanupFixture().pipe(
+              Effect.provideService(FileSystem.FileSystem, {
+                ...fs,
+                readDirectoryEntries: (target) =>
+                  fs
+                    .readDirectoryEntries(target)
+                    .pipe(
+                      Effect.map((entries) =>
+                        [...entries].sort((a, b) => a.name.localeCompare(b.name)),
+                      ),
+                    ),
+                readDirectory: (target, options) => {
+                  if (target === orphanPath) {
+                    readCount++;
+                    if (refreshMode === "fail") {
+                      return Effect.fail(
+                        PlatformError.systemError({
+                          _tag: "PermissionDenied",
+                          module: "FileSystem",
+                          method: "readDirectory",
+                          pathOrDescriptor: target,
+                        }),
+                      );
+                    }
+                    if (refreshMode === "timeout") {
+                      return Effect.gen(function* () {
+                        yield* Effect.forkDetach(
+                          Effect.yieldNow.pipe(Effect.andThen(TestClock.adjust("30 seconds"))),
+                        );
+                        return yield* Effect.never;
+                      });
+                    }
+                    if (refreshMode === "cap") {
+                      return Effect.succeed(hugeNames);
+                    }
+                  }
+                  return fs.readDirectory(target, options);
+                },
+              }),
+            );
+            orphanPath = `${fixture.config.worktreesDir}/repository/growing-orphan`;
+            yield* fixture.fs.makeDirectory(orphanPath, { recursive: true });
+            yield* fixture.fs.writeFileString(`${orphanPath}/data.txt`, "initial bytes\n");
+            yield* fixture.fs.utimes(orphanPath, 1, 1);
+            orphanPath = yield* fs.realPath(orphanPath);
+            fixture.setThreads([]);
+            fixture.setStoredWorktreePaths([fixture.worktree]);
+
+            // Step 1: initial manual pass caches a numeric size.
+            const initial = yield* fixture.service.runNow;
+            const initialBytes = initial.entries.find((e) => e.path === orphanPath)?.bytes;
+            expect(initialBytes).toBeGreaterThan(0);
+            expect(readCount).toBe(1);
+
+            // Step 2: a failed measurement during refresh retains the previous numeric size.
+            refreshMode = "fail";
+            const failedRefresh = yield* fixture.service.runNow;
+            expect(failedRefresh.entries.find((e) => e.path === orphanPath)?.bytes).toBe(
+              initialBytes,
+            );
+            expect(readCount).toBe(2);
+
+            // Step 3: a timed-out measurement during refresh retains the previous numeric size.
+            refreshMode = "timeout";
+            const timedOutRefresh = yield* fixture.service.runNow;
+            expect(timedOutRefresh.entries.find((e) => e.path === orphanPath)?.bytes).toBe(
+              initialBytes,
+            );
+            expect(readCount).toBe(3);
+
+            // Step 4: a completed refresh that hits the entry cap stores null and clears the stale number.
+            refreshMode = "cap";
+            const cappedRefresh = yield* fixture.service.runNow;
+            expect(cappedRefresh.entries.find((e) => e.path === orphanPath)?.bytes).toBeNull();
+            expect(readCount).toBe(4);
+
+            // Step 5: subsequent automatic and manual passes skip re-walking the capped orphan.
+            yield* fixture.activate(Stream.empty);
+            const [autoReport] = yield* fixture.service.reports.pipe(
+              Stream.filter((report) => report !== null && report.trigger === "automatic"),
+              Stream.take(1),
+              Stream.runCollect,
+            );
+            yield* fixture.service.drain;
+            expect(autoReport?.entries.find((e) => e.path === orphanPath)?.bytes).toBeNull();
+            expect(readCount).toBe(4);
+
+            const manualAfterCap = yield* fixture.service.runNow;
+            expect(manualAfterCap.entries.find((e) => e.path === orphanPath)?.bytes).toBeNull();
+            expect(readCount).toBe(4);
+          }),
+        ),
+    );
   });
 });

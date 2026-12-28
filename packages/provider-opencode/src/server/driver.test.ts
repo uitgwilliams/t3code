@@ -1,9 +1,10 @@
 // oxlint-disable effecttsgo/node-builtin-import -- lays out fake opencode binaries with chmod and symlinks synchronously
 import * as NodeFS from "node:fs";
+import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, it } from "@effect/vitest";
+import { assert, describe, it } from "@effect/vitest";
 import {
   ProviderSessionId,
   ThreadId,
@@ -63,6 +64,8 @@ import * as HttpClientError from "effect/http/HttpClientError";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import { OPENCODE_TRIAL_GO_API_KEY } from "./OpenCodeTrialConfig.ts";
 import { appThread } from "@t3tools/provider-testing/adapterHarness";
+import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
+import { vi } from "vite-plus/test";
 
 const serverStarts: Array<string> = [];
 const reachedServer = (operation: string) =>
@@ -531,6 +534,231 @@ const setupDriverTrialWorktree = Effect.fn("driverTest.setupDriverTrialWorktree"
   yield* fs.chmod(pinnedPath, 0o755);
   const pinnedSha256 = NodeCrypto.createHash("sha256").update(pinnedContent).digest("hex");
   return { base, cwd, pinnedPath, pinnedSha256 };
+});
+
+const exchangeAvailable =
+  bwrapAvailableForDriverTests &&
+  NodeChildProcess.spawnSync("/usr/bin/mv", ["--help"], { encoding: "utf8" }).stdout?.includes(
+    "--exchange",
+  );
+
+describe.skipIf(!exchangeAvailable)("OpenCode trial write-back", () => {
+  it.effect.each([
+    {
+      name: "the kill switch is turned on",
+      config: { ...admittedTrialConfig, killSwitch: true },
+      reason: "kill-switch",
+      detail: "The OpenCode trial kill switch is on.",
+    },
+    {
+      name: "the admitted category is disabled",
+      config: {
+        ...admittedTrialConfig,
+        arms: {
+          flash: {
+            ...admittedTrialConfig.arms.flash,
+            categories: {
+              mechanical: {
+                ...admittedTrialConfig.arms.flash.categories.mechanical,
+                enabled: false,
+              },
+            },
+          },
+        },
+      },
+      reason: "model-not-admitted",
+      detail: "The Router config does not admit this OpenCode trial model.",
+    },
+    {
+      name: "the settings file is removed",
+      config: null,
+      reason: "config-unavailable",
+      detail:
+        "The Router config does not admit this OpenCode trial model because the settings are unavailable.",
+    },
+  ])("refuses staged trial output when $name", ({ config, reason, detail }) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { home } = yield* withIsolatedTrialHostEnv();
+      const host = yield* ProviderHost.ProviderHost;
+      const { base, cwd, pinnedPath, pinnedSha256 } = yield* setupDriverTrialWorktree();
+      const settings = NodePath.join(base, "trial-settings.json");
+      const binary = { path: pinnedPath, sha256: pinnedSha256 };
+      yield* fs.writeFileString(settings, JSON.stringify({ ...admittedTrialConfig, binary }));
+      const readSettings = fs.readFileString(settings).pipe(
+        Effect.map((contents): unknown => JSON.parse(contents)),
+        Effect.orElseSucceed(() => null),
+      );
+      const sessionID = "ses_trialwritebackfixture";
+      const model = {
+        providerID: "opencode-go",
+        id: "deepseek-v4.1-flash",
+        variant: "low",
+      };
+      let events: ReadableStreamDefaultController<Uint8Array> | undefined;
+      const fallback = makeFakeOpenCode2Http();
+      const http = HttpClient.make((request, url) => {
+        switch (url.pathname) {
+          case "/api/event":
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                new Response(
+                  new ReadableStream<Uint8Array>({
+                    start(controller) {
+                      events = controller;
+                    },
+                  }),
+                  { headers: { "content-type": "text/event-stream" } },
+                ),
+              ),
+            );
+          case "/api/session":
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  data: {
+                    id: sessionID,
+                    title: "Trial write-back",
+                    permissions: [],
+                    projectID: "global",
+                    model,
+                    cost: 0,
+                    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                    time: { created: 1, updated: 1 },
+                    location: { directory: cwd },
+                  },
+                }),
+              ),
+            );
+          case `/api/session/${sessionID}/prompt`:
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  data: {
+                    id: "msg_trialwritebackfixture",
+                    sessionID,
+                    time: { created: 1 },
+                    type: "user",
+                    payload: { text: "Apply the trial edit." },
+                    delivery: "steer",
+                  },
+                }),
+              ),
+            );
+          case `/api/experimental/session/${sessionID}/instructions/entries/t3-code`:
+          case `/api/session/${sessionID}/model`:
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(request, new Response(null, { status: 204 })),
+            );
+          default:
+            return fallback.execute(request);
+        }
+      });
+      let copy: string | undefined;
+      const runtime = makeStubOpenCode2Runtime(({ trialSandbox }) => {
+        const argv = trialSandbox?.argv;
+        copy = argv?.[argv.indexOf("--bind") + 1];
+      });
+      const instance = yield* create({ binaryPath: pinnedPath }, http, true, [
+        ...defaultEnvironment,
+        {
+          name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
+          value: "trial-credential-fixture",
+          sensitive: true,
+        },
+      ]).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          paths: { ...host.paths, baseDir: base },
+          readOpenCodeTrialConfig: readSettings,
+        }),
+      );
+      const source = NodePath.join(cwd, "source.txt");
+      yield* fs.chmod(source, 0o640);
+      const tree = () =>
+        Object.fromEntries(
+          ["", ...NodeFS.readdirSync(cwd, { recursive: true, encoding: "utf8" })].map((name) => {
+            const path = NodePath.join(cwd, name);
+            const stat = NodeFS.lstatSync(path);
+            return [
+              name,
+              { mode: stat.mode, bytes: stat.isFile() ? NodeFS.readFileSync(path) : null },
+            ];
+          }),
+        );
+      const baseline = tree();
+      const refusals: unknown[] = [];
+      const logger = Logger.make(({ message }) => {
+        if (Array.isArray(message) && message[0] === "OpenCode trial admission refused.")
+          refusals.push(message[1]);
+      });
+      yield* Effect.gen(function* () {
+        const harness = yield* AdapterHarness.open(instance.orchestrationAdapter, {
+          modelSelection: {
+            instanceId: instance.instanceId,
+            model: `${model.providerID}/${model.id}`,
+            options: [
+              { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" },
+              { id: "variant", value: model.variant },
+            ],
+          },
+          runtimePolicy: { cwd, openCodeTrialWorktree: cwd, runtimeMode: "full-access" },
+        });
+        const thread = yield* harness.ensureThread();
+        const turn = yield* thread.startTurn(
+          'Lead claim: {"repo":"owner/project","paths":["source.txt"]}\nApply the trial edit.',
+        );
+        const privateCopy = copy;
+        assert(privateCopy !== undefined && events !== undefined);
+        yield* fs.writeFileString(NodePath.join(privateCopy, "source.txt"), "trial edit\n");
+        yield* fs.chmod(NodePath.join(privateCopy, "source.txt"), 0o755);
+        const native = NodeFS.promises;
+        const { copyFile } = native;
+        let stagingCopies = 0;
+        using _sync = { [Symbol.dispose]: NodeModule.syncBuiltinESMExports };
+        using _copy = vi.spyOn(native, "copyFile").mockImplementation(async (src, dest, mode) => {
+          await copyFile(src, dest, mode);
+          if (
+            typeof dest === "string" &&
+            NodePath.dirname(dest).startsWith(
+              NodePath.join(NodePath.dirname(privateCopy), "writeback-"),
+            ) &&
+            dest.endsWith("/staged/source.txt")
+          ) {
+            stagingCopies++;
+            if (config === null) await native.unlink(settings);
+            else await native.writeFile(settings, JSON.stringify({ ...config, binary }));
+          }
+        });
+        NodeModule.syncBuiltinESMExports();
+        const terminalEvent = {
+          id: "evt_trialwritebacksucceeded0000",
+          created: 1,
+          type: "session.execution.succeeded",
+          data: { sessionID },
+          durable: { aggregateID: sessionID, seq: 1, version: 1 },
+        };
+        events.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(terminalEvent)}\n\n`));
+        const terminal = yield* turn.awaitTerminal();
+        assert.strictEqual(stagingCopies, 1);
+        assert.deepStrictEqual(
+          { status: terminal.status, tree: tree() },
+          { status: "failed", tree: baseline },
+        );
+        assert(terminal.status === "failed");
+        assert.strictEqual(terminal.failure.message, detail);
+        assert.deepStrictEqual(refusals, [{ reason }]);
+      }).pipe(
+        Effect.provideService(HostProcess.HomeDirectory, home),
+        Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
+      );
+    }).pipe(Effect.provide(layer)),
+  );
 });
 
 it.effect.skipIf(!bwrapAvailableForDriverTests)(
