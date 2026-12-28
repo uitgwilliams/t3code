@@ -176,6 +176,20 @@ const admittedTrialConfig = {
   },
 };
 
+const readOnlyTrialCategories = {
+  "log-analysis": admittedTrialConfig.arms.flash.categories.mechanical,
+};
+
+const mixedTrialConfig = {
+  ...admittedTrialConfig,
+  arms: {
+    flash: {
+      ...admittedTrialConfig.arms.flash,
+      categories: { ...readOnlyTrialCategories, ...admittedTrialConfig.arms.flash.categories },
+    },
+  },
+};
+
 it.effect.each([
   {
     name: "an external server is configured",
@@ -220,6 +234,18 @@ it.effect.each([
     level: null,
   },
   {
+    name: "only a read category admits the requested write trial level",
+    serverUrl: "",
+    reason: "Router config does not admit this OpenCode trial mode",
+    data: {
+      ...admittedTrialConfig,
+      arms: { flash: { ...admittedTrialConfig.arms.flash, categories: readOnlyTrialCategories } },
+    },
+    loggedReason: "mode-not-admitted",
+    trialKeyEnv: "trial-credential-fixture",
+    mode: "opencode-trial-rw-sandbox",
+  },
+  {
     name: "only the ordinary OpenCode Go credential is available",
     serverUrl: "",
     reason: "require a dedicated OpenCode Go API credential",
@@ -238,7 +264,16 @@ it.effect.each([
   },
 ])(
   "refuses an OpenCode trial before opening a server when $name",
-  ({ serverUrl, reason, data, loggedReason, trialKeyEnv, setupStage, level = "low" }) =>
+  ({
+    serverUrl,
+    reason,
+    data,
+    loggedReason,
+    trialKeyEnv,
+    setupStage,
+    level = "low",
+    mode = "opencode-trial-ro",
+  }) =>
     Effect.gen(function* () {
       const { home } = yield* withIsolatedTrialHostEnv();
       const host = yield* ProviderHost.ProviderHost;
@@ -287,7 +322,7 @@ it.effect.each([
             instanceId: instance.instanceId,
             model: "opencode-go/deepseek-v4.1-flash",
             options: [
-              { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" },
+              { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: mode },
               ...(level === null ? [] : [{ id: "variant", value: level }]),
             ],
           },
@@ -576,7 +611,28 @@ describe.skipIf(!exchangeAvailable)("OpenCode trial write-back", () => {
       detail:
         "The Router config does not admit this OpenCode trial model because the settings are unavailable.",
     },
-  ])("refuses staged trial output when $name", ({ config, reason, detail }) =>
+    {
+      name: "the write category is disabled while a read category stays live",
+      initialConfig: mixedTrialConfig,
+      config: {
+        ...mixedTrialConfig,
+        arms: {
+          flash: {
+            ...mixedTrialConfig.arms.flash,
+            categories: {
+              ...readOnlyTrialCategories,
+              mechanical: {
+                ...admittedTrialConfig.arms.flash.categories.mechanical,
+                enabled: false,
+              },
+            },
+          },
+        },
+      },
+      reason: "mode-not-admitted",
+      detail: "The Router config does not admit this OpenCode trial mode.",
+    },
+  ])("refuses staged trial output when $name", ({ config, reason, detail, initialConfig }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const { home } = yield* withIsolatedTrialHostEnv();
@@ -584,7 +640,10 @@ describe.skipIf(!exchangeAvailable)("OpenCode trial write-back", () => {
       const { base, cwd, pinnedPath, pinnedSha256 } = yield* setupDriverTrialWorktree();
       const settings = NodePath.join(base, "trial-settings.json");
       const binary = { path: pinnedPath, sha256: pinnedSha256 };
-      yield* fs.writeFileString(settings, JSON.stringify({ ...admittedTrialConfig, binary }));
+      yield* fs.writeFileString(
+        settings,
+        JSON.stringify({ ...(initialConfig ?? admittedTrialConfig), binary }),
+      );
       const readSettings = fs.readFileString(settings).pipe(
         Effect.map((contents): unknown => JSON.parse(contents)),
         Effect.orElseSucceed(() => null),
