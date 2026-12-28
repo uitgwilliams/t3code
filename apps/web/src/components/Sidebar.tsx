@@ -504,6 +504,9 @@ const EMPTY_DRAFT_IDS: readonly DraftId[] = [];
 const EMPTY_LOCAL_VISITS: Readonly<Record<string, string | undefined>> = {};
 
 const FOLDER_PREVIEW_COUNT = 10;
+const DRAFT_PREVIEW_COUNT = 3;
+const LIST_SECTION_HEADING_CLASS_NAME =
+  "list-none px-2 pt-1 pb-0.5 max-md:pt-0.5 max-md:pb-0 text-sm max-md:text-base font-semibold text-sidebar-muted-foreground";
 const REVEAL_ROW_CLASS_NAME =
   "flex h-9 max-md:h-11 w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 text-left text-sm text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground aria-disabled:cursor-default";
 const INACTIVE_PM_EXPANDED_KEY = "t3code:sidebar:inactive-pms-expanded";
@@ -2610,7 +2613,17 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
     excludedEnvironmentIds,
   );
   // Drafts follow the pinned area. Search hides them from keyboard navigation.
-  const listedDraftIds = showThreadList ? draftIds : EMPTY_DRAFT_IDS;
+  const [draftsExpanded, setDraftsExpanded] = useState(false);
+  const previewDraftIds = draftIds.filter(
+    (id, index) => index < DRAFT_PREVIEW_COUNT || id === routeDraftIdForRows,
+  );
+  const toggleDraftsExpanded = useStableCallback(() => setDraftsExpanded((expanded) => !expanded));
+  const hiddenDraftCount = draftIds.length - previewDraftIds.length;
+  const listedDraftIds = showThreadList
+    ? draftsExpanded
+      ? draftIds
+      : previewDraftIds
+    : EMPTY_DRAFT_IDS;
   const draftIdByRowKey = new Map<string, DraftId>(listedDraftIds.map((id) => [`draft:${id}`, id]));
   const orderedRowKeys = [
     ...topThreadKeys,
@@ -3598,7 +3611,8 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
           `${folder.group.projectKey}:${sidebarFolderSection(folder.group)}:${folder.canShowLess}:${folder.threads.map(threadShellKey).join(",")}`,
       )
       .join("\n") ?? "",
-    draftIds.join("\n"),
+    listedDraftIds.join("\n"),
+    draftIds.length,
   ].join("\0");
   const listMotionAnimate = dragState === null && sidebarListItems.length + draftIds.length > 0;
   // Cache on both fields so layout-key changes trigger the effect even when animate is unchanged.
@@ -5770,10 +5784,10 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                               <li
                                 key="threads-section-heading"
                                 className={cn(
-                                  "list-none px-2 pb-0.5 max-md:pb-0 text-sm max-md:text-base font-semibold text-sidebar-muted-foreground",
-                                  pinnedThreads.length + pmThreads.length > 0
-                                    ? "pt-2 max-md:pt-1.5"
-                                    : "pt-1 max-md:pt-0.5",
+                                  LIST_SECTION_HEADING_CLASS_NAME,
+                                  listedDraftIds.length === 0 &&
+                                    pinnedThreads.length + pmThreads.length > 0 &&
+                                    "pt-2 max-md:pt-1.5",
                                 )}
                               >
                                 {gt({ context: "sidebar section" })`Threads`}
@@ -5943,23 +5957,51 @@ export default function Sidebar({ routeReveal }: { routeReveal: SidebarRouteReve
                                 firstGroup: pinnedThreads.length === 0,
                               }),
                             );
-                            items.push(
-                              <SidebarDraftBlock
-                                key="draft-sessions"
-                                draftIds={draftIds}
-                                routeDraftComposer={routeDraftComposer}
-                                terminalLabels={draftTerminalLabels}
-                                jumpLabelByDraftId={draftJumpLabelById}
-                                projectByKey={projectByKey}
-                                projectIconFallbacksByKey={projectIconFallbacksByKey}
-                                projectDisplayNameByKey={projectDisplayNameByKey}
-                                routeDraftId={routeDraftIdForRows}
-                                layout={rowLayout}
-                                onNavigateToDraft={navigateToDraft}
-                                onDraftContextMenu={handleDraftContextMenu}
-                                onFileDropDraft={handleFileDrop}
-                              />,
-                            );
+                            if (listedDraftIds.length > 0) {
+                              if (
+                                pmThreads.length > 0 ||
+                                pinnedThreads.length > 0 ||
+                                hasPinnedFolders
+                              ) {
+                                items.push(
+                                  <li
+                                    key="drafts-section-divider"
+                                    aria-hidden
+                                    className="mx-2 my-1.5 h-px list-none bg-sidebar-border"
+                                  />,
+                                );
+                              }
+                              items.push(
+                                <li
+                                  key="drafts-section-heading"
+                                  className={LIST_SECTION_HEADING_CLASS_NAME}
+                                >
+                                  <h2 className="flex items-center gap-1.5">
+                                    {gt({ context: "sidebar section" })`Drafts`}{" "}
+                                    {draftIds.length > 1 && (
+                                      <span className="font-normal text-secondary-label tabular-nums">
+                                        · {draftIds.length}
+                                      </span>
+                                    )}
+                                  </h2>
+                                </li>,
+                                <SidebarDraftBlock
+                                  key="draft-sessions"
+                                  draftIds={listedDraftIds}
+                                  routeDraftComposer={routeDraftComposer}
+                                  terminalLabels={draftTerminalLabels}
+                                  jumpLabelByDraftId={draftJumpLabelById}
+                                  projectDisplayNameByKey={projectDisplayNameByKey}
+                                  routeDraftId={routeDraftIdForRows}
+                                  hiddenCount={hiddenDraftCount}
+                                  expanded={draftsExpanded}
+                                  onToggleExpanded={toggleDraftsExpanded}
+                                  onNavigateToDraft={navigateToDraft}
+                                  onDraftContextMenu={handleDraftContextMenu}
+                                  onFileDropDraft={handleFileDrop}
+                                />,
+                              );
+                            }
                             items.push(
                               <SidebarDragBoundary
                                 key="pinned-divider"

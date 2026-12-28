@@ -3757,6 +3757,7 @@
   "cbe7b2d6bc34a814": ["Aún no hay hilos en ", ["project"]],
   "a91cc6e129cab524": "Hilos",
   "3b95396860ac55ae": "En transición",
+  "fabe33b2e2c27b73": "Borradores",
   "9d9449dceadb1b2c": [["count", "plural", { "one": ["Mostrar ", ["count"], " más"], "other": ["Mostrar ", ["count"], " más"] }]],
   "a23adc330fb9a3a3": "Mostrar menos",
   "be739968c6a72e81": "Esperando comprobaciones",

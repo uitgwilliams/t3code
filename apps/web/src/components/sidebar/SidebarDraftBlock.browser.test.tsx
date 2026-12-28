@@ -1,13 +1,15 @@
+import appCss from "../../index.css?inline";
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
 import { EnvironmentId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { Profiler, type DragEvent as ReactDragEvent } from "react";
 import { expect, it, vi } from "vite-plus/test";
+import { userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
 import { formatAssistantCitationForComposer } from "../../composer-logic";
 import { DraftId, useComposerDraftStore } from "../../composerDraftStore";
 import { SidebarDraftBlock, useSidebarDrafts } from "./SidebarDraftBlock";
-import { DEFAULT_SIDEBAR_ROW_LAYOUT } from "./sidebarRowLayout";
+import { SharedTooltipProvider } from "../ui/shared-tooltip";
 
 const NO_TERMINAL_LABELS: ReadonlyMap<string, string> = new Map();
 
@@ -15,6 +17,7 @@ function DraftBlock(props: {
   routeDraftId?: string | null;
   terminalLabels?: ReadonlyMap<string, string>;
   projectDisplayNameByKey?: ReadonlyMap<string, string>;
+  onNavigateToDraft?: (draftId: DraftId) => void;
   onFileDropDraft?: (draftId: DraftId, files: File[]) => void;
 }) {
   const routeDraftId = props.routeDraftId ?? null;
@@ -26,11 +29,12 @@ function DraftBlock(props: {
       routeDraftComposer={routeDraftComposer}
       terminalLabels={terminalLabels}
       jumpLabelByDraftId={null}
-      projectByKey={new Map()}
       projectDisplayNameByKey={props.projectDisplayNameByKey ?? new Map()}
       routeDraftId={routeDraftId}
-      layout={DEFAULT_SIDEBAR_ROW_LAYOUT}
-      onNavigateToDraft={vi.fn()}
+      hiddenCount={0}
+      expanded={false}
+      onToggleExpanded={() => {}}
+      onNavigateToDraft={props.onNavigateToDraft ?? vi.fn()}
       onDraftContextMenu={vi.fn()}
       onFileDropDraft={props.onFileDropDraft ?? vi.fn()}
     />
@@ -105,7 +109,7 @@ it("keeps draft previews current through edits, promotion and removal", async ()
   await expect.element(row).not.toBeInTheDocument();
 });
 
-it("lays a right-to-left project name out right to left above the draft preview", async () => {
+it("lays a right-to-left project name out right to left beside the draft preview", async () => {
   const initial = useComposerDraftStore.getState();
   using _store = {
     [Symbol.dispose]: () => useComposerDraftStore.setState(initial, true),
@@ -218,4 +222,68 @@ it("claims file drags so the sidebar folder drop zone leaves them alone", async 
   expect(onFileDropDraft).toHaveBeenCalledWith(draftId, [
     expect.objectContaining({ name: "shot.png" }),
   ]);
+});
+
+it("truncates long drafts before the project and discards by mouse or keyboard", async () => {
+  using stack = new DisposableStack();
+  const initial = useComposerDraftStore.getState();
+  stack.defer(() => useComposerDraftStore.setState(initial, true));
+  useComposerDraftStore.setState({
+    draftsByThreadKey: {},
+    draftThreadsByThreadKey: {},
+    logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+  });
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  const environmentId = EnvironmentId.make("draft-actions-environment");
+  const projectId = ProjectId.make("draft-actions-project");
+  const projectName = "General";
+  const longPrompt = "Investigate why the nightly backup ran twice and review the scheduler logs.";
+  const draftIds = [DraftId.make("mouse-draft"), DraftId.make("keyboard-draft")];
+  for (const [index, id] of draftIds.entries()) {
+    initial.setProjectDraftThreadId(scopeProjectRef(environmentId, projectId), id, {
+      createdAt: `2026-01-0${2 - index}T00:00:00.000Z`,
+    });
+    initial.setPrompt(id, index === 0 ? longPrompt : "Press Space to discard");
+  }
+  const onNavigateToDraft = vi.fn();
+  await using screen = await render(
+    <SharedTooltipProvider>
+      <ul className="w-64">
+        <DraftBlock
+          projectDisplayNameByKey={new Map([[`${environmentId}:${projectId}`, projectName]])}
+          onNavigateToDraft={onNavigateToDraft}
+        />
+      </ul>
+    </SharedTooltipProvider>,
+  );
+  const mouseRow = screen.getByRole("button", { name: new RegExp(`^${longPrompt}`) });
+  const preview = mouseRow.getByText(longPrompt).element();
+  const projectLabel = mouseRow.getByText(projectName);
+  const projectRect = projectLabel.element().getBoundingClientRect();
+  const previewRect = preview.getBoundingClientRect();
+  expect(preview.scrollWidth).toBeGreaterThan(preview.clientWidth);
+  expect(getComputedStyle(preview).textOverflow).toBe("ellipsis");
+  expect(previewRect.right).toBeLessThan(projectRect.left);
+  expect(projectRect.right).toBeLessThan(mouseRow.element().getBoundingClientRect().right);
+  expect(mouseRow.element().getBoundingClientRect().height).toBe(32);
+
+  (mouseRow.element() as HTMLElement).focus();
+  await userEvent.tab();
+  const mouseDiscard = mouseRow.getByRole("button", { name: "Discard draft" });
+  await expect.element(mouseDiscard).toHaveFocus();
+  await expect.element(projectLabel).not.toBeVisible();
+  await mouseDiscard.click();
+  await expect.element(mouseRow).not.toBeInTheDocument();
+
+  const keyboardRow = screen.getByRole("button", { name: /^Press Space to discard/ });
+  (keyboardRow.element() as HTMLElement).focus();
+  await userEvent.tab();
+  const discard = keyboardRow.getByRole("button", { name: "Discard draft" });
+  await expect.element(discard).toHaveFocus();
+  await userEvent.keyboard(" ");
+  await expect.element(keyboardRow).not.toBeInTheDocument();
+  expect(onNavigateToDraft).not.toHaveBeenCalled();
 });
