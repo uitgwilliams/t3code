@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 
 import { parseDeskJson } from "../desk/DeskJson.ts";
+import { readPublicSource, SourceReadError } from "./OpenCodeSourceRead.ts";
 
 const sha256 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
 const relativePath = Schema.String.check(
@@ -37,6 +38,7 @@ const manifest = Schema.Struct({
 });
 const decodeSettings = Schema.decodeUnknownSync(settings);
 const decodeManifest = Schema.decodeUnknownSync(manifest);
+const isSourceReadError = Schema.is(SourceReadError);
 
 const { O_RDONLY, O_NOFOLLOW, O_NONBLOCK, O_DIRECTORY } = NodeFS.constants;
 const flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK;
@@ -122,9 +124,19 @@ interface AdmissionInput {
   readonly startCommit: string;
   readonly worktreesRoot: string;
   readonly dataRoot: string;
+  readonly sourceCandidate?: (path: string) => boolean;
 }
 
-async function verify(input: AdmissionInput, home: string, uid: bigint, arch: string) {
+async function verify(
+  input: AdmissionInput,
+  home: string,
+  uid: bigint,
+  arch: string,
+  sourceFailure: (reason: string) => void,
+) {
+  let sources: Awaited<ReturnType<typeof readPublicSource>> | undefined;
+  const sourceFiles = () => (sources === undefined ? {} : { sources });
+  const off = (reason: string) => ({ status: "off" as const, reason, ...sourceFiles() });
   await using opened = new AsyncDisposableStack();
   const directories = new Map<string, NodeFSP.FileHandle>();
   const pin = async (path: string): Promise<NodeFSP.FileHandle> => {
@@ -163,6 +175,19 @@ async function verify(input: AdmissionInput, home: string, uid: bigint, arch: st
       return off("settings-changed");
     failure = "settings-invalid";
     const config = decodeSettings(parseDeskJson(file.value), { onExcessProperty: "error" });
+    if (config.sourceRead && input.sourceCandidate && !config.publicSourceRepo)
+      sourceFailure("public-repository-missing");
+    if (config.sourceRead && config.publicSourceRepo && input.sourceCandidate) {
+      sources = await readPublicSource({
+        ...input,
+        home,
+        repo: config.publicSourceRepo,
+        candidate: input.sourceCandidate,
+      }).catch((cause) => {
+        sourceFailure(isSourceReadError(cause) ? cause.message : "source-unavailable");
+        return undefined;
+      });
+    }
     if (!config.testSupport) return off("disabled");
 
     failure = "dependency-unavailable";
@@ -233,7 +258,7 @@ async function verify(input: AdmissionInput, home: string, uid: bigint, arch: st
     if (!stable(index.before, await stat(NodePath.join(root, "manifest.json"))))
       return off("manifest-unsafe");
     if (!stable(executable.before, await stat(node))) return off("node-unsafe");
-    return { status: "verified", node, nodeModules } as const;
+    return { status: "verified", node, nodeModules, ...sourceFiles() } as const;
   } catch (error) {
     if (failure === "settings-unavailable" && isMissing(error)) return off("settings-missing");
     return off(failure);
@@ -250,10 +275,16 @@ export const readOpenCodeTestSupport = Effect.fn("OpenCodeTestSupport.read")(fun
   }
   const home = yield* HostProcess.HomeDirectory;
   const arch = yield* HostProcess.Architecture;
+  let sourceReason: string | undefined;
   const result = yield* Effect.tryPromise({
-    try: () => verify(input, home, BigInt(uid), arch),
+    try: () =>
+      verify(input, home, BigInt(uid), arch, (reason) => {
+        sourceReason = reason;
+      }),
     catch: () => off("dependency-unavailable"),
   }).pipe(Effect.catch(Effect.succeed));
+  if (sourceReason !== undefined)
+    yield* Effect.logWarning("OpenCode source reads are off.", { reason: sourceReason });
   if (result.status === "off") {
     const log =
       result.reason === "disabled" || result.reason === "settings-missing"

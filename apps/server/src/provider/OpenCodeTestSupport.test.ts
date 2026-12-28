@@ -90,8 +90,15 @@ function setup() {
   const logger = Logger.make((entry) => {
     log.push(Logger.formatJson.log(entry));
   });
-  const readEffect = (startCommit = input.startCommit) =>
-    readOpenCodeTestSupport({ ...input, startCommit }).pipe(
+  const readEffect = (
+    startCommit = input.startCommit,
+    sourceCandidate?: (path: string) => boolean,
+  ) =>
+    readOpenCodeTestSupport({
+      ...input,
+      startCommit,
+      ...(sourceCandidate && { sourceCandidate }),
+    }).pipe(
       Effect.provideService(HostProcess.HomeDirectory, home),
       Effect.provide(Logger.layer([logger], { mergeWithExisting: false })),
     );
@@ -114,9 +121,80 @@ function setup() {
   };
 }
 
+const publicContent = "export const answer = 42;\n";
+function commitSource(f: ReturnType<typeof setup>) {
+  NodeFS.writeFileSync(NodePath.join(f.input.cwd, "auth.ts"), publicContent);
+  f.git("add", "auth.ts");
+  f.git("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "Source");
+  const revision = f.git("rev-parse", "HEAD");
+  f.git("remote", "add", "origin", "https://github.com/example/project.git");
+  f.git("update-ref", "refs/remotes/origin/main", revision);
+  return revision;
+}
+
 describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
   "OpenCode test support admission",
   () => {
+    it.effect.each([
+      [false, false],
+      [false, true],
+      [true, false],
+      [true, true],
+    ] as const)(
+      "admits source reads %s and test support %s independently",
+      ([sourceRead, testSupport]) =>
+        Effect.gen(function* () {
+          using f = setup();
+          const revision = commitSource(f);
+          f.writeSettings({ ...f.settings, sourceRead, testSupport });
+          const result = yield* f.read(revision, () => true);
+          expect(result.status).toBe(testSupport ? "verified" : "off");
+          expect("sources" in result ? result.sources?.get("auth.ts")?.toString() : undefined).toBe(
+            sourceRead ? publicContent : undefined,
+          );
+        }),
+    );
+
+    it.effect.each([
+      ["settings-missing", (f) => NodeFS.unlinkSync(f.settingsFile)],
+      ["settings-invalid", (f) => NodeFS.writeFileSync(f.settingsFile, "{")],
+      ["settings-invalid", (f) => f.writeSettings({ ...f.settings, unexpected: true })],
+      ["settings-invalid", (f) => f.writeSettings({ ...f.settings, schema: 2 })],
+    ] satisfies ReadonlyArray<readonly [string, (f: ReturnType<typeof setup>) => void]>)(
+      "turns both features off and logs %s",
+      ([reason, change]) =>
+        Effect.gen(function* () {
+          using f = setup();
+          const revision = commitSource(f);
+          change(f);
+          const result = yield* f
+            .read(revision, () => true)
+            .pipe(Effect.provideService(References.MinimumLogLevel, "Debug"));
+          expect(result).toEqual({ status: "off", reason });
+          expect(f.log.join("\n")).toContain(reason);
+        }),
+    );
+
+    it.effect(
+      "keeps source admission when the image fails, and logs a separate origin refusal",
+      () =>
+        Effect.gen(function* () {
+          using f = setup();
+          const revision = commitSource(f);
+          f.writeSettings({ ...f.settings, dependencySha256: sha("different image") });
+          const result = yield* f.read(revision, () => true);
+          expect(result).toMatchObject({ status: "off", reason: "manifest-mismatch" });
+          expect("sources" in result && result.sources?.has("auth.ts")).toBe(true);
+          expect(f.log.join("\n")).toContain("manifest-mismatch");
+
+          f.writeSettings();
+          f.git("remote", "set-url", "origin", "https://github.com/example/private.git");
+          const refused = yield* f.read(revision, () => true);
+          expect(refused.status).toBe("verified");
+          expect("sources" in refused ? refused.sources : undefined).toBeUndefined();
+          expect(f.log.join("\n")).toContain("Source origin is unverified.");
+        }),
+    );
     it.effect(
       "returns mount paths using the start commit even after the working copy and HEAD change",
       () =>
