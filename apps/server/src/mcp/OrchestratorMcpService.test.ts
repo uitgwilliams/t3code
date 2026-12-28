@@ -500,6 +500,7 @@ const layerOrchestratorMcp = (
 
 const layerIsolatedMcpEnvironment = (options: {
   readonly name: string;
+  readonly deferWorktreePreparation?: boolean;
   readonly runtimePolicyOverride?: { readonly cwd?: string };
   readonly settings?: TestServerSettingsInput;
   readonly providers?: ReadonlyArray<ServerProvider>;
@@ -586,11 +587,20 @@ const layerIsolatedMcpEnvironment = (options: {
             return options.wrapRemoteDelegation!(real, orchestrator);
           }),
         );
+  const layerLaunch = options.deferWorktreePreparation
+    ? Layer.effect(
+        ThreadLaunchService.ThreadLaunchService,
+        Effect.map(ThreadLaunchService.ThreadLaunchService, (real) =>
+          ThreadLaunchService.ThreadLaunchService.of({ ...real, prepareRun: () => Effect.void }),
+        ),
+      )
+    : Layer.empty;
   return OrchestratorMcpService.layer.pipe(
     Layer.provide(layerProviders),
     Layer.provide(layerAdapters),
     Layer.provide(layerThreads),
     Layer.provide(layerRemote),
+    Layer.provide(layerLaunch),
     Layer.provideMerge(layerSupport),
     Layer.fresh,
   );
@@ -1876,6 +1886,130 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       });
     }
   });
+
+  it.effect("validates and persists exact worktree bases with delegation replay", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixtures = yield* fs.makeTempDirectoryScoped({ prefix: "t3-mcp-exact-base-" });
+      const cwd = `${fixtures}/repo`;
+      const plain = `${fixtures}/plain`;
+      yield* fs.makeDirectory(cwd);
+      yield* fs.makeDirectory(plain);
+      const driver = ProviderDriverKind.make("codex");
+      yield* Effect.gen(function* () {
+        const git = yield* GitVcsDriver.GitVcsDriver;
+        const runGit = (args: readonly string[]) =>
+          git
+            .execute({ operation: "exact-base-test", cwd, args })
+            .pipe(Effect.map(({ stdout }) => stdout.trim()));
+        yield* runGit(["init", "-b", "main"]);
+        yield* runGit(["config", "user.name", "Delegate"]);
+        yield* runGit(["config", "user.email", "delegate@example.test"]);
+        yield* runGit(["commit", "--allow-empty", "-m", "Parent"]);
+        yield* runGit(["tag", "-a", "tagged", "-m", "Tagged parent"]);
+        const head = yield* runGit(["rev-parse", "HEAD"]);
+        const tree = yield* runGit(["rev-parse", "HEAD^{tree}"]);
+        const tagObject = yield* runGit(["rev-parse", "refs/tags/tagged"]);
+        const baseCommit = yield* runGit(["commit-tree", tree, "-p", head, "-m", "Newer"]);
+        yield* runGit(["update-ref", "refs/remotes/origin/main", baseCommit]);
+
+        const projects = yield* ProjectService.ProjectService;
+        const plainId = ProjectId.make("project:mcp-exact-base-plain");
+        for (const [id, workspaceRoot] of [
+          [projectId, cwd],
+          [plainId, plain],
+        ] as const) {
+          yield* projects.create({
+            commandId: CommandId.make(`create:${id}`),
+            projectId: id,
+            title: id,
+            workspaceRoot,
+          });
+        }
+        yield* seedLogicalCaller(parentThreadId);
+        const plainThreadId = ThreadId.make("thread:mcp-exact-base-plain");
+        yield* seedLogicalCaller(plainThreadId, plainId);
+
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const orchestration = yield* Orchestrator.OrchestratorV2;
+        const request = {
+          task: "Inspect the chosen commit.",
+          isolation: "worktree",
+          baseCommit,
+        } as const;
+        const invalid = [
+          ...[
+            baseCommit.slice(0, 7),
+            "main",
+            "tagged",
+            baseCommit.toUpperCase(),
+            42,
+            `${baseCommit}\n`,
+          ].map((baseCommit) => ({ ...request, baseCommit })),
+          ...[tree, tagObject, "0".repeat(40)].map((baseCommit) => ({ ...request, baseCommit })),
+          { ...request, isolation: "shared" as const },
+          { task: request.task, baseCommit },
+          { ...request, target: { environmentId: EnvironmentId.make("linked") } },
+          {
+            ...request,
+            logicalRequestId: "remote-exact-base",
+            target: { environmentId: EnvironmentId.make("linked") },
+          },
+        ];
+        for (const input of invalid) {
+          const error = yield* mcp.delegateTask(scope, input).pipe(Effect.flip);
+          assert.equal(error.code, "invalid_request");
+          assert.include(error.message, "baseCommit");
+        }
+        const plainScope = { ...scope, thread: { ...scope.thread!, threadId: plainThreadId } };
+        const plainError = yield* mcp.delegateTask(plainScope, request).pipe(Effect.flip);
+        assert.equal(plainError.code, "invalid_request");
+        assert.include(plainError.message, "Git project");
+        assert.isEmpty((yield* orchestration.getThreadProjection(parentThreadId)).subagents);
+        assert.isEmpty((yield* orchestration.getThreadProjection(plainThreadId)).subagents);
+
+        const legacy = { ...request, clientRequestId: "exact-base-legacy" };
+        const logical = { ...request, logicalRequestId: "exact-base-logical" };
+        const first = yield* mcp.delegateTask(scope, legacy);
+        const second = yield* mcp.delegateTask(scope, logical);
+        assert.isNotNull(first.childThreadId);
+        const child = yield* orchestration.getThreadProjection(first.childThreadId!);
+        assert.deepEqual(child.runs[0]?.workspacePreparation, {
+          type: "worktree",
+          baseRef: baseCommit,
+          exactBase: true,
+          startFromOrigin: false,
+        });
+        assert.equal(yield* runGit(["rev-parse", "HEAD"]), head);
+        yield* runGit(["update-ref", "-d", "refs/remotes/origin/main"]);
+        yield* runGit(["prune", "--expire=all"]);
+        yield* runGit(["cat-file", "-t", baseCommit]).pipe(Effect.flip);
+        assert.equal((yield* mcp.delegateTask(scope, legacy)).taskId, first.taskId);
+        assert.equal(
+          (yield* mcp.delegateTask(scope, { ...legacy, baseCommit: head })).taskId,
+          first.taskId,
+        );
+        assert.equal((yield* mcp.delegateTask(scope, logical)).taskId, second.taskId);
+        const conflict = yield* mcp
+          .delegateTask(scope, { ...logical, baseCommit: head })
+          .pipe(Effect.flip);
+        assert.equal(conflict.code, "invalid_request");
+        assert.include(conflict.message, "different request content");
+        assert.lengthOf((yield* orchestration.getThreadProjection(parentThreadId)).subagents, 2);
+      }).pipe(
+        Effect.provide(
+          layerIsolatedMcpEnvironment({
+            name: "mcp-exact-base",
+            deferWorktreePreparation: true,
+            providers: [
+              providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" }),
+            ],
+            adapters: [makeStubAdapter(codexInstanceId, driver)],
+          }),
+        ),
+      );
+    }),
+  );
 
   it.effect.each(["delegate_task", "t3_thread_send"] as const)(
     "replays logical requests for %s only within the calling thread across sessions and restart",
@@ -3389,9 +3523,9 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
 
   // Past TASK_FOLDER_DEFAULT_REPOSITORIES_MAX the launch's default selection takes none,
   // and delegate_task cannot name repositories, so a Git-root project must pass them itself.
-  it.effect(
-    "a worktree child of a Git-root project with more than 8 nested repositories gets them",
-    () =>
+  it.effect.each(["parent", "exact"] as const)(
+    "a worktree child with a %s base keeps more than 8 discovered nested repositories",
+    (base) =>
       Effect.scoped(
         Effect.gen(function* () {
           const fileSystem = yield* FileSystem.FileSystem;
@@ -3407,6 +3541,7 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
           ]) {
             yield* git.execute({ operation: "delegate-nested-test", cwd: workspaceRoot, args });
           }
+          const { commitSha } = yield* git.resolveCommit({ cwd: workspaceRoot, revision: "HEAD" });
           const nested = Array.from({ length: 9 }, (_, index) => ({
             path: `${workspaceRoot}/nested${index + 1}`,
           }));
@@ -3425,18 +3560,24 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
               .delegateTask(scope, {
                 task: "List your folder.",
                 isolation: "worktree",
+                ...(base === "exact" ? { baseCommit: commitSha } : {}),
                 mode: "async",
                 clientRequestId: "worktree-git-root-many-nested",
               })
               .pipe(Effect.result);
-            // Refusing with a reason is also acceptable; launching silently without them is not.
-            if (Result.isFailure(result)) return;
+            assert.isTrue(Result.isSuccess(result));
             const workspaceStrategy = (commands[0] as { workspaceStrategy?: object })
               .workspaceStrategy;
             assert.deepInclude(
               workspaceStrategy,
               { repositories: nested, discoveredOptional: true },
               `the child launched without the project's nested repositories: ${JSON.stringify(workspaceStrategy)}`,
+            );
+            assert.deepInclude(
+              workspaceStrategy,
+              base === "exact"
+                ? { baseRef: commitSha, exactBase: true, startFromOrigin: false }
+                : { baseRef: "main", startFromOrigin: false },
             );
           }).pipe(
             Effect.provide(
