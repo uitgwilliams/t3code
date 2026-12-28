@@ -66,7 +66,7 @@ import {
 } from "@t3tools/shared/git";
 import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
-import type * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
@@ -101,6 +101,7 @@ export type ThreadLaunchWorkspaceStrategy =
   | {
       readonly type: "worktree";
       readonly baseRef: string;
+      readonly exactBase?: true | undefined;
       readonly branch?: string | undefined;
       readonly startFromOrigin?: boolean | undefined;
       readonly repositories?: ReadonlyArray<{ readonly path: string }> | undefined;
@@ -369,6 +370,7 @@ const make = Effect.gen(function* () {
   const cloneTracker = yield* ProjectCloneTracker.ProjectCloneTracker;
   const terminals = yield* TerminalManager.TerminalManager;
   const git = yield* GitWorkflow.GitWorkflowService;
+  const gitDriver = yield* GitVcsDriver.GitVcsDriver;
   const checkpointStore = yield* CheckpointStore.CheckpointStore;
   const setupScripts = yield* ProjectSetupScriptRunner.ProjectSetupScriptRunner;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
@@ -754,6 +756,28 @@ const make = Effect.gen(function* () {
     const projectCommandsNow = projectCommandsFor(input, threadId);
     yield* Effect.gen(function* () {
       const initialMessage = input.initialMessage;
+      const exactBase =
+        input.workspaceStrategy.type === "worktree" && input.workspaceStrategy.exactBase === true
+          ? input.workspaceStrategy.baseRef
+          : undefined;
+      if (exactBase !== undefined) {
+        const resolved = yield* gitDriver
+          .execute({
+            operation: "thread-launch.resolve-exact-base",
+            cwd: project.workspaceRoot,
+            args: ["--no-replace-objects", "rev-parse", "--verify", `${exactBase}^{commit}`],
+            env: { GIT_NO_LAZY_FETCH: "1" },
+          })
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (resolved?.stdout.trim() !== exactBase) {
+          return yield* new ThreadLaunchBaseRefError({
+            projectId: project.id,
+            projectTitle: project.title,
+            workspaceRoot: project.workspaceRoot,
+            baseRef: exactBase,
+          });
+        }
+      }
       const generateBranchNameFor = Effect.fn("ThreadLaunchService.generateBranchNameFor")(
         function* (cwd: string, message: ThreadLaunchInitialMessage) {
           const settings = resolveProjectSettings(
@@ -867,10 +891,13 @@ const make = Effect.gen(function* () {
             .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
         }
         const requestedBaseRef = input.workspaceStrategy.baseRef;
-        let startRef = requestedBaseRef;
-        let baseRefName = requestedBaseRef;
+        // The Git driver qualifies bare names that also name a local branch.
+        let startRef = exactBase === undefined ? requestedBaseRef : `${exactBase}^{commit}`;
+        let baseRefName = startRef;
+        const startFromOrigin =
+          exactBase === undefined && input.workspaceStrategy.startFromOrigin === true;
         const remote =
-          input.workspaceStrategy.startFromOrigin === true && projectIsRepository
+          startFromOrigin && projectIsRepository
             ? yield* git
                 .resolveWorktreeBaseRemote({
                   cwd: project.workspaceRoot,
@@ -907,6 +934,7 @@ const make = Effect.gen(function* () {
         // `:/text` bases are commit searches, not refs; `hasCommit` treats the appended
         // `^{commit}` as part of the pattern (same guard as checkWorktreeBase).
         const recordedBaseResolves =
+          exactBase !== undefined ||
           !projectIsRepository ||
           fetchedBase ||
           startRef.startsWith(":") ||
@@ -1035,7 +1063,7 @@ const make = Effect.gen(function* () {
                   branch: branch!,
                   projectStart: { refName: startRef, baseRefName },
                   baseBranch: input.workspaceStrategy.baseRef,
-                  startFromOrigin: input.workspaceStrategy.startFromOrigin === true,
+                  startFromOrigin,
                   projectCommands: projectCommandsNow,
                   projectProgress: progress,
                   onClaimed: (taskFolder, claimedBranch) =>
@@ -1074,6 +1102,18 @@ const make = Effect.gen(function* () {
         branch = worktree.refName;
         createdWorktreePath = worktreePath;
         createdBranch = branch;
+        if (
+          exactBase !== undefined &&
+          (yield* gitDriver
+            .resolveCommit({ cwd: worktreePath, revision: "HEAD" })
+            .pipe(Effect.orElseSucceed(() => undefined)))?.commitSha !== exactBase
+        ) {
+          return yield* mapError(
+            input,
+            "provision-worktree",
+            threadId,
+          )(`The project worktree did not check out the requested commit ${exactBase}.`);
+        }
         yield* setupTracker.update(threadId, (snapshot) => ({
           ...snapshot,
           worktreePath,

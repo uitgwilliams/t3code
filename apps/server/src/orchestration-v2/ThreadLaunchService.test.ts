@@ -19,6 +19,7 @@ import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ServerConfig from "../config.ts";
 import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
@@ -60,6 +61,7 @@ const openCodeAdapter = {
 
 interface LaunchFixtureOptions {
   readonly workspaceRoot: string;
+  readonly databasePath?: string;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
@@ -90,6 +92,13 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     name: "thread-launch",
     baseDir: options.workspaceRoot,
     adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([codexAdapter, openCodeAdapter]),
+    ...(options.databasePath === undefined
+      ? {}
+      : {
+          databaseLayer: SqlitePersistence.layerFromPath(options.databasePath).pipe(
+            Layer.provide(NodeServices.layer),
+          ),
+        }),
     ...(options.serverSettings === undefined ? {} : { settings: options.serverSettings }),
   });
   const overrides = Layer.mergeAll(
@@ -994,6 +1003,135 @@ it.live("a chosen thread or task title names the branch without asking a model",
       assert.equal(yield* delegate("titled", "Session length"), "t3/session-length");
       assert.equal(yield* delegate("untitled"), "generated-branch-1");
     }).pipe(Effect.provide(makeLaunchFixture({ workspaceRoot: repo }).layer)),
+  ),
+);
+
+it.live("prepares an exact delegated commit after restart and never falls back on retry", () =>
+  withGitRepo("launch-exact-delegated-", ({ tmp, repo, git }) =>
+    Effect.gen(function* () {
+      const runGit = (cwd: string, args: readonly string[]) =>
+        git
+          .execute({ operation: "launch-exact-test", cwd, args })
+          .pipe(Effect.map(({ stdout }) => stdout.trim()));
+      const parentHead = yield* runGit(repo, ["rev-parse", "HEAD"]);
+      const tree = yield* runGit(repo, ["rev-parse", "HEAD^{tree}"]);
+      const exact = yield* runGit(repo, ["commit-tree", tree, "-p", parentHead, "-m", "New"]);
+      const lost = yield* runGit(repo, ["commit-tree", tree, "-p", parentHead, "-m", "Lost"]);
+      yield* runGit(repo, ["clone", repo, "api"]);
+      yield* runGit(repo, ["update-ref", "refs/remotes/origin/main", exact]);
+      // A SHA-shaped local branch must not shadow the exact object at checkout.
+      yield* runGit(repo, ["branch", exact, parentHead]);
+      yield* runGit(repo, ["update-ref", "refs/remotes/origin/lost", lost]);
+      const fixture = () =>
+        makeLaunchFixture({
+          workspaceRoot: repo,
+          databasePath: `${tmp}/launch.sqlite`,
+          generateBranchName: () => Effect.die("The test uses named tasks."),
+        });
+      const [available, missing, ordinary] = yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const parent = yield* launches.launch(
+          launchInput({ command: "exact:parent", message: "Start the parent." }),
+        );
+        const settled = yield* preparationSettled(parent.threadId);
+        const run = settled.runs[0]!;
+        const delegate = Effect.fnUntraced(function* (
+          title: string,
+          baseRef: string,
+          pin: boolean,
+        ) {
+          const commandId = CommandId.make(`exact:delegate:${title}`);
+          const { storedEvents } = yield* threads.dispatch({
+            type: "delegated_task.request",
+            commandId,
+            parentThreadId: parent.threadId,
+            parentRunId: run.id,
+            parentNodeId: run.rootNodeId!,
+            task: "Check the worktree.",
+            title,
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            workspaceStrategy: {
+              type: "worktree",
+              baseRef,
+              ...(pin ? { exactBase: true as const } : {}),
+              startFromOrigin: false,
+            },
+            createdBy: "agent",
+            creationSource: "mcp",
+          });
+          const child = storedEvents.flatMap(({ event }) =>
+            event.type === "run.created" ? [event.payload] : [],
+          )[0]!;
+          return { commandId, threadId: child.threadId, runId: child.id };
+        });
+        return [
+          yield* delegate("Available commit", exact, true),
+          yield* delegate("Missing commit", lost, true),
+          yield* delegate("Ordinary fallback", lost, false),
+        ] as const;
+      }).pipe(Effect.provide(fixture().layer, { local: true }));
+      yield* runGit(repo, ["update-ref", "-d", "refs/remotes/origin/lost"]);
+      yield* runGit(repo, ["prune", "--expire=all"]);
+      yield* runGit(repo, ["cat-file", "-t", lost]).pipe(Effect.flip);
+
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const folders = yield* TaskFolders.TaskFolders;
+        yield* launches.prepareRun(available);
+        const child = yield* preparationSettled(available.threadId);
+        assert.equal(child.runs[0]?.status, "starting");
+        assert.isNotNull(child.thread.worktreePath);
+        const childPath = child.thread.worktreePath!;
+        assert.equal(yield* runGit(childPath, ["rev-parse", "HEAD"]), exact);
+        const folder = yield* folders.find(childPath);
+        assert.equal(folder?.baseBranch, exact);
+        assert.equal(
+          yield* runGit(folder!.repositories[0]!.worktreePath, ["rev-parse", "HEAD"]),
+          parentHead,
+        );
+        assert.equal(yield* runGit(repo, ["rev-parse", "HEAD"]), parentHead);
+        assert.equal(yield* runGit(repo, ["rev-parse", "refs/remotes/origin/main"]), exact);
+
+        const threads = yield* ThreadManagement.ThreadManagementService;
+        const assertMissing = Effect.fnUntraced(function* (commandId: CommandId) {
+          yield* threads.streamStoredEventsFrom({ threadId: missing.threadId }).pipe(
+            Stream.filter(
+              ({ commandId: id, event }) =>
+                id === `${commandId}:fail` &&
+                event.type === "run.updated" &&
+                event.payload.status === "failed",
+            ),
+            Stream.take(1),
+            Stream.runDrain,
+          );
+          const failed = yield* threads.getThreadProjection(missing.threadId);
+          assert.equal(failed.runs[0]?.status, "failed");
+          assert.isNull(failed.thread.worktreePath);
+          const failure = failed.turnItems.find(
+            (item) => item.type === "error" && item.status === "failed",
+          );
+          assert.equal(failure?.type, "error");
+          if (failure?.type === "error") assert.include(failure.failure.message, lost);
+        });
+        yield* launches.prepareRun(missing);
+        yield* assertMissing(missing.commandId);
+        const retry = CommandId.make("exact:retry");
+        yield* launches.retryPreparation({ ...missing, commandId: retry });
+        yield* assertMissing(retry);
+
+        yield* launches.prepareRun(ordinary);
+        const fallback = yield* preparationSettled(ordinary.threadId);
+        assert.equal(fallback.runs[0]?.status, "starting");
+        assert.isNotNull(fallback.thread.worktreePath);
+        assert.equal(
+          yield* runGit(fallback.thread.worktreePath!, ["rev-parse", "HEAD"]),
+          parentHead,
+        );
+      }).pipe(Effect.provide(fixture().layer, { local: true }));
+    }),
   ),
 );
 
