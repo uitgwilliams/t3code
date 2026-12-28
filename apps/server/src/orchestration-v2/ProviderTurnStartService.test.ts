@@ -298,6 +298,16 @@ describe("ProviderTurnStartService recovery", () => {
                   nativeThreadId: /:fresh-2$/,
                   text: recoveredPrompt,
                 }),
+                Story.events(parent, (events) => {
+                  assert.isTrue(
+                    events.some(
+                      (event) =>
+                        event.type === "provider-thread.updated" &&
+                        replacementNative.test(event.payload.nativeThreadRef?.nativeId ?? "") &&
+                        event.payload.status === "error",
+                    ),
+                  );
+                }),
                 Story.succeed(codex.startTurn),
                 Story.emit(Provider.turnRunning(parent)),
               ]

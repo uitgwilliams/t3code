@@ -2,6 +2,8 @@ import { assert, describe, it } from "@effect/vitest";
 import { ScheduledTaskId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ChatAttachmentId, ChatFileAttachment } from "@t3tools/contracts/chatAttachment";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { CodexProviderCapabilities } from "../src/orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import type { ProviderEventBuilder } from "../testkit/story/ProviderEvents.ts";
 import { Provider, Story, Thread } from "../testkit/story/Story.ts";
 import * as Effect from "effect/Effect";
@@ -199,6 +201,238 @@ describe("Spec: Provider Switch & Context Handoff", () => {
       }),
       Story.emit(Provider.turnCompleted(t1)),
       Story.runs(t1, ["completed", "completed", "completed"]),
+    );
+  });
+
+  it.effect.each([
+    "failure",
+    "success",
+    "stop",
+    "crash",
+    "resume failure",
+    "restore failure",
+    "missing kept turns",
+    "rejected history",
+    "exhausted budget",
+    "unknown replacement outcome",
+    "pending work",
+  ] as const)("handles a return to a replaceable session with %s", (scenario) => {
+    let pending = false;
+    const scripted = Story.make({
+      name: "return-replacement",
+      defaultModel: codexModel,
+      providers: {
+        codex: {
+          driver: "codex",
+          scriptEnsureThread: true,
+          scriptResumeThread: true,
+          hasPendingBackgroundWork: Effect.sync(() => pending),
+          capabilities: {
+            threads: { canReplaceNativeThread: true },
+            ...(scenario === "missing kept turns"
+              ? {
+                  checkpointing: {
+                    ...CodexProviderCapabilities.checkpointing,
+                    providerCanRollbackConversation: false,
+                  },
+                }
+              : {}),
+          },
+        },
+        claude: { driver: "claudeAgent" },
+      },
+    });
+    const { codex, claude } = scripted.providers;
+    const t = Thread.ref("return-replacement");
+    const nativeThreadId = `native:codex:${t}`;
+    const otherProviderContext =
+      /^(?![\s\S]*OTHER_PROVIDER_FINDING[\s\S]*OTHER_PROVIDER_FINDING)[\s\S]*OTHER_PROVIDER_FINDING[\s\S]*Verify the finding$/;
+    const resume = Story.call(codex.resumeThread, { threadId: t, nativeThreadId });
+    const cannotResume = Story.fail(
+      codex.resumeThread,
+      ({ driver }) =>
+        new ProviderAdapter.ProviderAdapterProtocolError({
+          driver,
+          detail: "Cannot resume the native conversation",
+        }),
+    );
+    const abandonFirst =
+      scenario === "resume failure" ||
+      scenario === "rejected history" ||
+      scenario === "missing kept turns" ||
+      scenario === "exhausted budget";
+    const ensure = Story.call(codex.ensureThread, { threadId: t });
+    const failReplacement = Story.fail(
+      codex.ensureThread,
+      Provider.ensureThreadError("initialize timeout"),
+    );
+    const checkOriginal = (abandoned: boolean) =>
+      Story.projection(t, ({ providerThreads, runs }) => {
+        const original = providerThreads.find((thread) => thread.id === runs[0]?.providerThreadId);
+        assert.equal(original?.nativeThreadRef?.nativeId, nativeThreadId);
+        assert.equal(original?.status === "error", abandoned);
+      });
+    const startOnOriginal = Story.turnStarts(t, otherProviderContext, {
+      provider: codex,
+      nativeThreadId,
+    });
+    const startOnReplacement = Story.turnStarts(t, otherProviderContext, {
+      provider: codex,
+      nativeThreadId: /:fresh-1$/,
+    });
+    const fallback = [failReplacement, resume, Story.succeed(codex.resumeThread)];
+    const finishReturn = () => {
+      switch (scenario) {
+        case "stop":
+          return [
+            Story.when(Thread.stop(t)),
+            Story.runs(t, ["completed", "completed", "interrupted"]),
+            checkOriginal(false),
+          ];
+        case "crash":
+          return [
+            Story.reconcile("startup", { abortInFlightCalls: true }),
+            checkOriginal(false),
+            Story.runs(t, ["completed", "completed", "queued:held"]),
+            Story.when(Thread.resumeQueue(t)),
+            resume,
+            Story.succeed(codex.resumeThread),
+            ensure,
+            ...fallback,
+            ...startOnOriginal,
+            Story.emit(Provider.turnCompleted(t)),
+            Story.runs(t, ["completed", "completed", "completed"]),
+          ];
+        case "restore failure":
+          return [
+            failReplacement,
+            resume,
+            cannotResume,
+            checkOriginal(true),
+            Story.when(Thread.stop(t)),
+            Story.runs(t, ["completed", "completed", "interrupted"]),
+          ];
+        case "unknown replacement outcome":
+          return [
+            Story.fail(
+              codex.ensureThread,
+              Provider.ensureThreadError({ _tag: "CodexAppServerUnresponsiveError" }),
+            ),
+            Story.runs(t, ["completed", "completed", "failed"]),
+            checkOriginal(true),
+          ];
+        case "missing kept turns":
+        case "exhausted budget":
+        case "rejected history":
+        case "resume failure":
+        case "success":
+          return [
+            Story.succeed(codex.ensureThread),
+            ...startOnReplacement,
+            Story.events(t, (events) => {
+              const abandoned = events.findIndex(
+                (event) =>
+                  event.type === "provider-thread.updated" &&
+                  event.payload.nativeThreadRef?.nativeId === nativeThreadId &&
+                  event.payload.status === "error",
+              );
+              const replacement = events.findIndex(
+                (event) =>
+                  event.type === "provider-thread.updated" &&
+                  event.payload.nativeThreadRef?.nativeId?.endsWith(":fresh-1"),
+              );
+              assert.isAtLeast(abandoned, 0);
+              assert.isAbove(replacement, abandoned);
+            }),
+            Story.emit(Provider.turnCompleted(t)),
+          ];
+        case "failure":
+        case "pending work":
+          return [
+            ...(scenario === "failure" ? fallback : []),
+            ...startOnOriginal,
+            Story.emit(Provider.turnCompleted(t)),
+            Story.projection(t, ({ contextHandoffs, runs, turnItems }) => {
+              const delivered = contextHandoffs.filter(
+                (handoff) => handoff.targetRunId === runs[2]?.id,
+              );
+              assert.lengthOf(delivered, 1);
+              assert.equal(delivered[0]?.delivery?.nativeThreadId, nativeThreadId);
+              assert.isFalse(turnItems.some((item) => item.title === "Recovered context"));
+            }),
+            checkOriginal(false),
+            Story.events(t, (events) => {
+              assert.isFalse(
+                events.some(
+                  (event) =>
+                    event.type === "provider-thread.updated" &&
+                    event.payload.nativeThreadRef?.nativeId === nativeThreadId &&
+                    event.payload.status === "error",
+                ),
+              );
+            }),
+            Story.when(Thread.send(t, "Follow up")),
+            ...Story.turnStarts(t, "Follow up", { provider: codex, nativeThreadId }),
+            Story.emit(Provider.turnCompleted(t)),
+            Story.runs(t, ["completed", "completed", "completed", "completed"]),
+          ];
+      }
+    };
+    return scripted(
+      Story.when(Thread.create(t)),
+      Story.when(Thread.send(t, "Investigate")),
+      Story.call(codex.ensureThread, { threadId: t }),
+      Story.succeed(codex.ensureThread),
+      Story.turnStarts(t, "Investigate", { provider: codex, nativeThreadId }),
+      scenario === "exhausted budget"
+        ? Story.emit(Provider.contextUsage(t, { usedTokens: 128_000, maxTokens: 128_000 }))
+        : [],
+      Story.emit(Provider.turnCompleted(t)),
+      scenario === "rejected history"
+        ? [
+            Story.when(Thread.send(t, "Review the input")),
+            ...Story.turnStarts(t, "Review the input", { provider: codex }),
+            Story.emit(
+              Provider.turnFailed(t, {
+                code: "invalid_encrypted_content",
+                message: "Encrypted content could not be verified",
+              }),
+            ),
+          ]
+        : [],
+      scenario === "missing kept turns"
+        ? [
+            Story.when(Thread.send(t, "Temporary direction")),
+            ...Story.turnStarts(t, "Temporary direction", { provider: codex }),
+            Story.emit(Provider.turnCompleted(t)),
+            Story.when(Thread.rollback(t, 1, { restoreFiles: false })),
+            Story.call(codex.rollbackThread, { threadId: t }),
+            Story.succeed(codex.rollbackThread),
+            Story.runs(t, ["completed", "rolled_back"]),
+          ]
+        : [],
+      Story.when(Thread.switchProvider(t, claudeModel)),
+      Story.when(Thread.send(t, "Check another approach")),
+      Story.call(codex.unloadThread, { threadId: t }),
+      Story.succeed(codex.unloadThread),
+      Story.turnStarts(t, /Check another approach$/, { provider: claude }),
+      Story.emit(Provider.assistantMessage(t, "OTHER_PROVIDER_FINDING")),
+      Story.emit(Provider.turnCompleted(t)),
+      Story.when(Thread.switchProvider(t, codexModel)),
+      Story.when(Thread.send(t, "Verify the finding")),
+      Story.call(claude.unloadThread, { threadId: t }),
+      Story.succeed(claude.unloadThread),
+      Story.projection(t, () => {
+        pending = scenario === "pending work";
+      }),
+      scenario === "rejected history" || scenario === "missing kept turns"
+        ? []
+        : [
+            resume,
+            scenario === "resume failure" ? cannotResume : Story.succeed(codex.resumeThread),
+          ],
+      scenario === "pending work" ? [] : [ensure, checkOriginal(abandonFirst)],
+      finishReturn(),
     );
   });
 
