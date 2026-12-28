@@ -93,6 +93,94 @@ const refusedChanges = [
     kind: "build or test system path",
   },
   { action: "symlink", path: "pkg/package.json", kind: "package file" },
+  ...[
+    "pkg/TestHarness.ts",
+    "pkg/ProviderContractHarness.ts",
+    "tsconfig.server.json",
+    ".pnpmfile.cjs",
+    ".task-cache.json",
+    "native/Cargo.toml",
+    "native/Cargo.lock",
+    "android/gradle.properties",
+    "shardWeights.json",
+    "knip.json",
+    "pkg/.oxlintrc.json",
+    "pkg/.oxfmtrc.json",
+    "android/gradlew.bat",
+    "android/gradle/wrapper/gradle-wrapper.properties",
+    "ios/Podfile",
+    "pkg/browserSetup.ts",
+    "android/build.gradle",
+    "android/build.gradle.kts",
+    "pkg/bootstrap.sh",
+    "testing.ts",
+    "pkg/TESTING.TS",
+    "TESTING.TSX",
+    "pkg/testing.tsx",
+    "eas.json",
+    "apps/mobile/EAS.JSON",
+    "BUILD.RS",
+    "native/build.rs",
+    "apps/web/VITE/plugins/entry.ts",
+  ].map((path) => ({ action: "add" as const, path, kind: "build or test system path" })),
+  { action: "mkdir", path: "apps/web/vite", kind: "build or test system path" },
+  { action: "mkdir", path: "packages/provider-opencode/src/server", kind: "trial safety file" },
+  {
+    action: "edit",
+    path: "packages/provider-opencode/SRC/SERVER/nested/worker.ts",
+    kind: "trial safety file",
+  },
+  {
+    action: "rename out",
+    path: "packages/provider-opencode/src/server/worker.ts",
+    kind: "trial safety file",
+  },
+  {
+    action: "delete",
+    path: "packages/provider-opencode/src/server/fixture.ts",
+    kind: "trial safety file",
+  },
+  {
+    action: "mkdir",
+    path: "apps/server/src/mcp/OrchestratorMcpService.ts",
+    kind: "trial safety file",
+  },
+  ...[
+    "OpenCodeTrial.ts",
+    "pkg/OPENCODETRIAL.spec.ts",
+    "OPENCODETEST",
+    "pkg/OpenCodeTestHarness",
+    "apps/server/src/mcp/OrchestratorMcpService.ts",
+    "apps/server/src/orchestration-v2/CheckpointCaptureService.ts",
+    "apps/server/src/orchestration-v2/CheckpointRollbackService.ts",
+    "apps/server/src/orchestration-v2/CommandPolicy.ts",
+    "apps/server/src/orchestration-v2/Orchestrator.ts",
+    "apps/server/src/orchestration-v2/ProjectionStore.ts",
+    "apps/server/src/orchestration-v2/ProviderContinuationService.ts",
+    "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts",
+    "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+    "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
+    "apps/server/src/orchestration-v2/RestartContinuation.ts",
+    "apps/server/src/orchestration-v2/RunExecutionService.ts",
+    "apps/server/src/orchestration-v2/ThreadLaunchService.ts",
+    "apps/server/src/provider/ProviderHostLive.ts",
+    "packages/contracts/src/providerPolicy.ts",
+    "packages/contracts/src/orchestrationV2.ts",
+    "packages/contracts/src/orchestratorMcp.ts",
+    "packages/provider-core/src/server/IdAllocator.ts",
+    "packages/provider-core/src/server/ProviderAdapter.ts",
+    "packages/provider-core/src/server/ProviderHost.ts",
+    "packages/provider-core/src/server/failure.ts",
+    "apps/server/src/mcp/OrchestratorMcpService.test.ts",
+    "apps/server/src/orchestration-v2/CheckpointCaptureService.test.ts",
+    "apps/server/src/orchestration-v2/ProjectionRecovery.test.ts",
+    "apps/server/src/orchestration-v2/ProviderContinuationService.test.ts",
+    "apps/server/src/orchestration-v2/ProviderTurnStartWorkspace.test.ts",
+    "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts",
+    "apps/server/src/orchestration-v2/Adapters/OpenCode2Adapter.test.ts",
+    "packages/provider-core/src/server/failure.test.ts",
+    "PACKAGES/CONTRACTS/SRC/PROVIDERPOLICY.TS",
+  ].map((path) => ({ action: "add" as const, path, kind: "trial safety file" })),
 ] as const;
 for (const { action, path, kind } of refusedChanges) {
   it.live.skipIf(!mvExchangeAvailable)(
@@ -179,6 +267,15 @@ it.live.skipIf(!mvExchangeAvailable)(
         "packages/client-runtime/src/worktreeSetup.ts",
         "apps/web/src/components/Feature.tsx",
         "docs/build.md",
+        "apps/web/src/vite.ts",
+        "apps/web/viteother/x.ts",
+        "packages/provider-opencode/src/serverother.ts",
+        "apps/server/src/testing.test.ts",
+        "Orchestrator.pr-watch-followup.test.ts",
+        "apps/server/src/usage/UsageService.test.ts",
+        "ScheduledTaskService.ts",
+        "pkg/testing.ts/entry.ts",
+        "pkg/OpenCodeTrial/entry.ts",
       ];
       yield* fs.writeFileString(NodePath.join(cwd, "package.json"), "{}");
       const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: true });
@@ -191,6 +288,19 @@ it.live.skipIf(!mvExchangeAvailable)(
       for (const file of files)
         assert.strictEqual(yield* fs.readFileString(NodePath.join(cwd, file)), file);
       assert.strictEqual(yield* fs.readFileString(NodePath.join(cwd, "package.json")), "{}");
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(!mvExchangeAvailable)(
+  "leaves the write-back guard inactive for read-only trials",
+  () =>
+    Effect.gen(function* () {
+      const { fs, cwd } = yield* makeTempGitWorktree();
+      const file = "OpenCodeTrialControl.ts";
+      const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: false });
+      yield* fs.writeFileString(NodePath.join(trial.directory, file), "trial");
+      yield* trial.writeBack(Effect.void);
+      assert.strictEqual(yield* fs.readFileString(NodePath.join(cwd, file)), "trial");
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 

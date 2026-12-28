@@ -31,13 +31,50 @@ const rootToolingPath =
   /^(?:\.github|\.vite-hooks|\.devcontainer|\.vscode|\.cargo|\.macroscope|patches|scripts|packaging|oxlint-plugin-t3code)$/;
 const toolingDirectory =
   /^(?:scripts|patches|testkit|testutils|testing|test-utils|test-support|__mocks__|provider-testing|source-control-testing)$/;
+const webVitePath = /^apps\/web\/vite(?:\/|$)/;
 const toolingFiles = [
+  /^(?:testing\.tsx?|eas\.json|build\.rs)$/,
   /\.(?:config|testkit|setup|fixture|test-support)\./,
   /(?:testharness|contractharness)\./,
   /^(?:tsconfig.*\.json|\.pnpmfile\.cjs|\.task-cache\.json|cargo\.toml|cargo\.lock|gradle\.properties|shardweights\.json)$/s,
   /^(?:knip\.json|\.oxlintrc|\.oxfmtrc|gradlew|gradle-wrapper\.|podfile|browsersetup\.)/,
   /\.(?:gradle(?:\.kts)?|sh)$/,
 ];
+const trialSafetyPath = /^packages\/provider-opencode\/src\/server(?:\/|$)/;
+const trialSafetyFile = /^(?:opencodetrial|opencodetest)/;
+const trialSafetyFiles = new Set(
+  [
+    "apps/server/src/mcp/OrchestratorMcpService.ts",
+    "apps/server/src/mcp/OrchestratorMcpService.test.ts",
+    "apps/server/src/orchestration-v2/Adapters/OpenCode2Adapter.test.ts",
+    "apps/server/src/orchestration-v2/CheckpointCaptureService.ts",
+    "apps/server/src/orchestration-v2/CheckpointCaptureService.test.ts",
+    "apps/server/src/orchestration-v2/CheckpointRollbackService.ts",
+    "apps/server/src/orchestration-v2/CommandPolicy.ts",
+    "apps/server/src/orchestration-v2/Orchestrator.ts",
+    "apps/server/src/orchestration-v2/ProjectionRecovery.test.ts",
+    "apps/server/src/orchestration-v2/ProjectionStore.ts",
+    "apps/server/src/orchestration-v2/ProviderContinuationService.ts",
+    "apps/server/src/orchestration-v2/ProviderContinuationService.test.ts",
+    "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts",
+    "apps/server/src/orchestration-v2/ProviderSessionManager.ts",
+    "apps/server/src/orchestration-v2/ProviderTurnStartService.ts",
+    "apps/server/src/orchestration-v2/ProviderTurnStartWorkspace.test.ts",
+    "apps/server/src/orchestration-v2/RestartContinuation.ts",
+    "apps/server/src/orchestration-v2/RunExecutionService.ts",
+    "apps/server/src/orchestration-v2/ThreadLaunchService.ts",
+    "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts",
+    "apps/server/src/provider/ProviderHostLive.ts",
+    "packages/contracts/src/orchestrationV2.ts",
+    "packages/contracts/src/orchestratorMcp.ts",
+    "packages/contracts/src/providerPolicy.ts",
+    "packages/provider-core/src/server/failure.ts",
+    "packages/provider-core/src/server/failure.test.ts",
+    "packages/provider-core/src/server/IdAllocator.ts",
+    "packages/provider-core/src/server/ProviderAdapter.ts",
+    "packages/provider-core/src/server/ProviderHost.ts",
+  ].map((path) => path.toLowerCase()),
+);
 const flags = NodeFS.constants.O_RDONLY | NodeFS.constants.O_NOFOLLOW | NodeFS.constants.O_NONBLOCK;
 const fdPath = (fd: number) => `/proc/self/fd/${fd}`;
 const writeBackLock = Semaphore.makeUnsafe(1);
@@ -78,19 +115,30 @@ function rejectToolingChange(path: string, directory: boolean, file: boolean): v
   const lower = path.toLowerCase();
   const components = lower.split("/");
   const name = components.pop()!;
-  const kind = file && packageFile.test(name) ? "package file" : "build or test system path";
+  let kind: string;
   if (
-    kind === "package file" ||
+    trialSafetyPath.test(lower) ||
+    trialSafetyFiles.has(lower) ||
+    (file && trialSafetyFile.test(name))
+  ) {
+    kind = "trial safety file";
+  } else if (file && packageFile.test(name)) {
+    kind = "package file";
+  } else if (
     rootToolingPath.test(components[0] ?? name) ||
+    webVitePath.test(lower) ||
     lower.startsWith("infra/task-cache/") ||
     (directory && (lower === "infra/task-cache" || toolingDirectory.test(name))) ||
     components.some((part) => toolingDirectory.test(part)) ||
     (file && toolingFiles.some((pattern) => pattern.test(name)))
   ) {
-    throw new TrialWorkspaceError({
-      detail: `OpenCode trial output changes ${JSON.stringify(path)}, a ${kind}.`,
-    });
+    kind = "build or test system path";
+  } else {
+    return;
   }
+  throw new TrialWorkspaceError({
+    detail: `OpenCode trial output changes ${JSON.stringify(path)}, a ${kind}.`,
+  });
 }
 
 async function snapshot(
