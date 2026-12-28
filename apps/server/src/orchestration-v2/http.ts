@@ -276,6 +276,23 @@ export const layer = HttpApiBuilder.group(
         }),
       )
       .handle(
+        "threadHeld",
+        Effect.fn("environment.orchestration.threadHeld")(function* (args) {
+          yield* annotateEnvironmentRequest(args.endpoint.identifier);
+          yield* requireEnvironmentScope(AuthOrchestrationReadScope);
+          const rows = yield* threadManagement
+            .getHeldMessages(args.params.threadId)
+            .pipe(
+              Effect.catch((error) =>
+                isThreadNotFound(error)
+                  ? Effect.succeed(null)
+                  : failEnvironmentInternal("orchestration_thread_held_failed"),
+              ),
+            );
+          return rows ?? (yield* failEnvironmentNotFound("thread_not_found"));
+        }),
+      )
+      .handle(
         "threadBoundedSnapshot",
         Effect.fn("environment.orchestration.threadBoundedSnapshot")(function* (args) {
           yield* annotateEnvironmentRequest(args.endpoint.identifier);

@@ -1,4 +1,4 @@
-import type { AuthEnvironmentScope } from "@t3tools/contracts/auth";
+import { AuthOrchestrationReadScope, type AuthEnvironmentScope } from "@t3tools/contracts/auth";
 import {
   AuthSessionId,
   CheckpointId,
@@ -26,6 +26,7 @@ import {
 import {
   OrchestrationV2AppThread,
   OrchestrationV2ConversationMessage,
+  OrchestrationV2HeldMessages,
   OrchestrationV2ProviderThread,
   OrchestrationV2Run,
   OrchestrationV2ShellHttpSnapshot,
@@ -42,6 +43,7 @@ import { boundedSnapshotProjection } from "@t3tools/shared/orchestrationV2Bounde
 import { restoreHistoryPageBodies } from "@t3tools/shared/orchestrationV2DedupedBodies";
 import { threadTranscriptHeader } from "@t3tools/shared/threadTranscript";
 import * as Effect from "effect/Effect";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Layer from "effect/Layer";
@@ -59,6 +61,11 @@ import * as HttpApiBuilder from "effect/http-api/HttpApiBuilder";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as ServerConfig from "../config.ts";
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as AuthHttp from "../auth/http.ts";
+import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import {
@@ -87,6 +94,11 @@ const decodeTranscript = Schema.decodeUnknownEffect(
 const decodeShellHttp = Schema.decodeUnknownEffect(
   Schema.toCodecJson(OrchestrationV2ShellHttpSnapshot),
 );
+const decodeHeldMessages = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(OrchestrationV2HeldMessages),
+);
+const decodeHeldFixtureMessage = Schema.decodeUnknownSync(OrchestrationV2ConversationMessage);
+const decodeHeldFixtureNotice = Schema.decodeUnknownSync(OrchestrationV2TurnItem);
 
 const now = DateTime.makeUnsafe("2026-09-29T00:00:00.000Z");
 const environmentId = EnvironmentId.make("source-بيئة");
@@ -158,6 +170,7 @@ const rolledBackRun = Schema.decodeSync(OrchestrationV2Run)({
 const serveOrchestrationHttp = (
   allowed: () => boolean,
   getThreadSnapshot?: ThreadManagementService.ThreadManagementServiceShape["getThreadSnapshot"],
+  auth?: Layer.Layer<EnvironmentAuthenticatedAuth>,
 ) =>
   Effect.gen(function* () {
     const runtime = ProviderReplayHarness.layerWithRegistry(
@@ -189,6 +202,18 @@ const serveOrchestrationHttp = (
         },
       ],
     });
+    const testAuth = Layer.succeed(EnvironmentAuthenticatedAuth, (effect) =>
+      Effect.suspend(() =>
+        effect.pipe(
+          Effect.provideService(EnvironmentAuthenticatedPrincipal, {
+            sessionId: AuthSessionId.make("test-session"),
+            subject: "test",
+            method: "bearer-access-token",
+            scopes: new Set<AuthEnvironmentScope>(allowed() ? ["orchestration:read"] : []),
+          }),
+        ),
+      ),
+    );
     const routes = HttpApiBuilder.layer(TranscriptTestApi).pipe(
       Layer.provide(OrchestrationHttp.layer),
       Layer.provide(
@@ -196,20 +221,7 @@ const serveOrchestrationHttp = (
           getEnvironmentId: Effect.succeed(environmentId),
         }),
       ),
-      Layer.provide(
-        Layer.succeed(EnvironmentAuthenticatedAuth, (effect) =>
-          Effect.suspend(() =>
-            effect.pipe(
-              Effect.provideService(EnvironmentAuthenticatedPrincipal, {
-                sessionId: AuthSessionId.make("test-session"),
-                subject: "test",
-                method: "bearer-access-token",
-                scopes: new Set<AuthEnvironmentScope>(allowed() ? ["orchestration:read"] : []),
-              }),
-            ),
-          ),
-        ),
-      ),
+      Layer.provide(auth ?? testAuth),
       Layer.provide(
         Layer.succeedContext(
           getThreadSnapshot === undefined
@@ -250,6 +262,162 @@ const serveOrchestrationHttp = (
     yield* Effect.addFinalizer(() => Effect.promise(dispose));
     return { services, eventSink, handler };
   });
+
+it.effect("lists only stored refusal metadata for sessions with orchestration read access", () =>
+  Effect.gen(function* () {
+    const auth = yield* EnvironmentAuth.EnvironmentAuth;
+    const requestContext = Context.make(Clock.Clock, yield* Clock.Clock);
+    const { handler, services, eventSink } = yield* serveOrchestrationHttp(
+      () => true,
+      undefined,
+      AuthHttp.layerAuthenticatedAuth.pipe(
+        Layer.provide(Layer.succeed(EnvironmentAuth.EnvironmentAuth, auth)),
+      ),
+    );
+    const read = (id: string, token?: string, method = "GET") =>
+      Effect.promise(() =>
+        handler(
+          new Request(`http://localhost/api/orchestration/threads/${id}/held`, {
+            method,
+            headers: {
+              [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+              ...(token ? { authorization: `Bearer ${token}` } : {}),
+            },
+          }),
+          requestContext,
+        ),
+      );
+    const wrongScope = yield* auth.issueSession({ scopes: ["settings:write"] });
+    const permitted = yield* auth.issueSession({ scopes: [AuthOrchestrationReadScope] });
+    expect((yield* read("missing")).status).toBe(401);
+    expect((yield* read("missing", wrongScope.token)).status).toBe(403);
+    expect((yield* read("missing", permitted.token)).status).toBe(404);
+    const empty = yield* read(thread.id, permitted.token);
+    expect(empty.status).toBe(200);
+    expect(yield* Effect.promise(() => empty.json())).toEqual([]);
+    expect((yield* read(thread.id, permitted.token, "POST")).status).toBe(404);
+    const sql = Context.get(services, SqlClient.SqlClient);
+    const scheduleId = "schedule-1";
+    const prefix = `scheduled-task-message:${scheduleId}`;
+    const authenticatedEvidence = {
+      version: 1,
+      threadId: thread.id,
+      eventId: "agent-event",
+      commandId: "agent-command",
+      status: "unverified",
+      reason: "agent-origin",
+      transportClass: "direct_local",
+    };
+    const delegatedCompletion = { parentRunId: "parent", generation: 1, taskIds: ["child"] };
+    const notification = {
+      source: { kind: "background_task" },
+      outcome: "completed",
+      summary: "private notification",
+    };
+    const fixtures = [
+      ["typed", "typed", { creationSource: "web" }],
+      ["agent", "agent", { creationSource: "web", authenticatedEvidence }],
+      ["completion", "completion", { delegatedCompletion }],
+      ["notification", "notification", { notification }],
+      ["unknown", "unknown", {}],
+      [`${prefix}:123:scheduled`, "scheduled", { scheduledTaskId: scheduleId }],
+      [`${prefix}:webhook:delivery-a`, "webhook", { scheduledTaskId: scheduleId }],
+      [
+        `${prefix}:webhook:window-a`,
+        "webhook",
+        { scheduledTaskId: scheduleId, text: "private delivery A\nprivate delivery B" },
+      ],
+    ] as const;
+    const ids = fixtures.map(([id]) => id);
+    const blocked =
+      "UserPromptSubmit operation blocked by hook:\n[uit-held:v1] This message was not sent.\nprivate hook reason";
+    const occurrences = [...ids, null, null, "typed", "near-miss"];
+    yield* eventSink.write({
+      events: [
+        ...fixtures.map(([id, , metadata]) => ({
+          id: EventId.make(`held-message-${id}`),
+          type: "message.updated" as const,
+          threadId: thread.id,
+          occurredAt: now,
+          payload: decodeHeldFixtureMessage({
+            id,
+            threadId: thread.id,
+            runId: null,
+            nodeId: null,
+            role: "user",
+            createdBy: "user",
+            creationSource: "server",
+            streaming: false,
+            attachments: [],
+            text: "private message text",
+            createdAt: now,
+            updatedAt: now,
+            ...metadata,
+          }),
+        })),
+        ...occurrences.map((messageId, i) => {
+          const stamp = DateTime.add(now, { seconds: i });
+          return {
+            id: EventId.make(`held-event-${i}`),
+            type: "turn-item.updated" as const,
+            threadId: thread.id,
+            occurredAt: stamp,
+            payload: decodeHeldFixtureNotice({
+              ...items[0],
+              id: `held-notice-${i}`,
+              runId: `held-run-${i}`,
+              ordinal: i,
+              type: "system_notice",
+              nativeItemRef: { driver: "claudeAgent", nativeId: `notice-${i}`, strength: "strong" },
+              title: "private title",
+              message: messageId === "near-miss" ? `prefix\n${blocked}` : blocked,
+              ...(messageId === null ? {} : { refusedMessageId: messageId }),
+              startedAt: stamp,
+              completedAt: stamp,
+              updatedAt: stamp,
+            }),
+          };
+        }),
+      ],
+    });
+    yield* sql`INSERT INTO scheduled_tasks (task_id, title, prompt, enabled, schedule_json, project_id,
+      workspace_strategy_json, model_selection_json, runtime_mode, interaction_mode, created_by,
+      creation_source, created_at, updated_at, last_run_status, run_count) VALUES (${scheduleId},
+      'private schedule title', 'private schedule prompt', 1, '{}', ${thread.projectId}, '{}', '{}',
+      'full-access', 'default', 'user', 'web', ${DateTime.formatIso(now)}, ${DateTime.formatIso(now)}, 'failed', 1)`;
+    const before = yield* read(thread.id, permitted.token);
+    expect(before.status).toBe(200);
+    const body = yield* Effect.promise(() => before.text());
+    yield* sql`DELETE FROM scheduled_tasks WHERE task_id = ${scheduleId}`;
+    const after = yield* read(thread.id, permitted.token).pipe(
+      Effect.flatMap((response) => Effect.promise(() => response.text())),
+    );
+    expect(after).toBe(body);
+    expect(after).not.toContain("private");
+    const rows = yield* decodeHeldMessages(after);
+    expect(rows.map((row) => [row.messageId, row.kind, row.state, row.count])).toEqual([
+      ...fixtures.map(([id, kind], i) => [id, kind, "held", i === 0 ? 2 : 1]),
+      [null, "unknown", "unidentified", 1],
+      [null, "unknown", "unidentified", 1],
+    ]);
+    expect(rows[0]).toMatchObject({
+      runId: "held-run-10",
+      refusedAt: DateTime.formatIso(DateTime.add(now, { seconds: 10 })),
+    });
+    expect(
+      rows.filter((row) => row.scheduledTaskId === scheduleId).map((row) => row.messageId),
+    ).toEqual(ids.slice(5));
+  }).pipe(
+    Effect.provide(
+      EnvironmentAuth.layer.pipe(
+        Layer.provide(Layer.mergeAll(ManagedPolicy.layerTest(), SqlitePersistence.layerMemory)),
+        Layer.provide(Layer.mergeAll(ServerSecretStore.layer, ServerEnvironment.layerIdentity)),
+        Layer.provide(ServerConfig.layerTest(process.cwd(), { prefix: "t3-held-auth-" })),
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      ),
+    ),
+  ),
+);
 
 it.effect("exports full history with size, scope, and missing-thread checks", () =>
   Effect.gen(function* () {

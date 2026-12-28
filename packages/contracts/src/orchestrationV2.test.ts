@@ -156,6 +156,11 @@ describe("orchestration V2 contracts", () => {
       ...extra,
     });
     const known = item("item-known", "system_notice", { message: "Hello" });
+    for (const stored of [known, { ...known, refusedMessageId: "refused-message" }]) {
+      expect(encodeOrchestrationV2TurnItemJson(decodeOrchestrationV2TurnItemJson(stored))).toEqual(
+        stored,
+      );
+    }
     const future = item("item-future", "hologram", { beam: "ref-1" });
     const projected = (position: number, turnItem: { readonly id: string }) => ({
       position,

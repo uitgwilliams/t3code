@@ -4770,6 +4770,50 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
     }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect.each(["idle", "one", "two", "answered", "started", "near-miss"] as const)(
+    "attributes a hook-refused notice with %s prompt evidence",
+    (scenario) =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness();
+        const turn = yield* h.startTurn("First prompt");
+        const steerId = MessageId.make("waiting-steer");
+        if (scenario === "started") {
+          yield* h.claude.emitAndWait(F.commandLifecycle(h.claude.promptUuid(0), "started"));
+        }
+        if (scenario === "one" || scenario === "two" || scenario === "answered") {
+          yield* h.claude.emitAndWait(F.assistantText("Working."));
+        }
+        if (scenario === "one" || scenario === "two") {
+          yield* h.steerTurn(turn, "Waiting", { messageId: steerId });
+        }
+        if (scenario === "two") yield* h.steerTurn(turn, "Also waiting");
+        const heading = "UserPromptSubmit operation blocked by hook:";
+        const marker = "[uit-held:v1] This message was not sent.";
+        const content = [
+          heading,
+          ...(scenario === "near-miss" ? ["Extra line"] : []),
+          marker,
+          "First reason line",
+          "Second reason line",
+        ].join("\n");
+        yield* h.claude.emitAndWait(F.informational(content));
+        const { turnItem } = yield* h.harness.awaitEventOf(
+          "turn_item.updated",
+          (event) => event.turnItem.type === "system_notice" && event.turnItem.message === content,
+        );
+        assert.propertyVal(turnItem, "message", content);
+        if (scenario === "idle" || scenario === "one") {
+          assert.propertyVal(
+            turnItem,
+            "refusedMessageId",
+            scenario === "idle" ? turn.message.messageId : steerId,
+          );
+        } else {
+          assert.notProperty(turnItem, "refusedMessageId");
+        }
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   // regression: #23948 steers stay pending until command_lifecycle: started and keep the turn open
   it.effect("keeps a steer pending until Claude starts it", () =>
     Effect.gen(function* () {

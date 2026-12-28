@@ -19,6 +19,7 @@ import {
 } from "@t3tools/shared/toolActivity";
 import { field, text } from "../unknownField.ts";
 import { shouldPrepareBackgroundCompaction } from "../BackgroundCompaction.ts";
+import { isRefusedPromptNotice } from "../refusedPrompt.ts";
 import { mergeWorkflowAgentMetadata, type WorkflowAgentMetadata } from "../workflowAgentAnswers.ts";
 import {
   initialWorkflowAgentTranscriptCursor,
@@ -6395,6 +6396,7 @@ interface ActiveClaudeTurnContext {
   // MCP app notes this turn's prompt carries, recorded as delivered only if the turn completes.
   appContextOffered?: ReadonlyMap<string, string> | undefined;
   promptStarted: boolean;
+  firstPromptAnswered: boolean;
   nativeWakeStarted: boolean;
   gatedFramesBeforeEcho: number;
   readonly heldRootFrames: Array<SDKMessage>;
@@ -13640,6 +13642,14 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }
             return;
           }
+          if (
+            (message.type === "assistant" || message.type === "stream_event") &&
+            message.parent_tool_use_id == null &&
+            !input.replayed &&
+            !bufferedWakeSources.has(message)
+          ) {
+            context.firstPromptAnswered = true;
+          }
           if (message.type === "stream_event") {
             if (
               !message.parent_tool_use_id &&
@@ -14382,6 +14392,32 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             }
             const now = yield* DateTime.now;
             const nativeItemId = message.uuid;
+            let refusedMessageId: MessageId | undefined;
+            if (isRefusedPromptNotice({ type: "system_notice", message: message.content })) {
+              if (context.itemOrdinals.has(nativeItemId)) return;
+              if (
+                !input.replayed &&
+                !bufferedWakeSources.has(message) &&
+                context === (yield* Ref.get(activeTurn))
+              ) {
+                // The CLI can start or answer the first prompt before it echoes its UUID.
+                const hasFirstPrompt = context.promptUuid !== null && !context.input.resume;
+                const working =
+                  context.promptStarted ||
+                  context.firstPromptAnswered ||
+                  (hasFirstPrompt && context.promptEcho === "confirmed");
+                if (working && context.pendingSteers.size === 1) {
+                  refusedMessageId = context.pendingSteers.values().next().value?.messageId;
+                } else if (
+                  !working &&
+                  hasFirstPrompt &&
+                  context.pendingSteers.size === 0 &&
+                  context.heldRootFrames.length === 0
+                ) {
+                  refusedMessageId = context.input.message.messageId;
+                }
+              }
+            }
             yield* emitProviderEvent({
               type: "turn_item.updated",
               driver: CLAUDE_PROVIDER,
@@ -14406,6 +14442,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                 status: "completed",
                 title: message.content,
                 message: message.content,
+                ...(refusedMessageId === undefined ? {} : { refusedMessageId }),
                 startedAt: now,
                 completedAt: now,
                 updatedAt: now,
@@ -17563,6 +17600,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
                   ? "confirmed"
                   : "pending",
               promptStarted: false,
+              firstPromptAnswered: false,
               nativeWakeStarted: false,
               gatedFramesBeforeEcho: 0,
               heldRootFrames: [],
