@@ -3295,20 +3295,18 @@ export const layer: Layer.Layer<
         // Another client is still writing to the native thread, the provider may have resumed it
         // without answering, or it is an import with nothing to carry over. A fresh session would
         // split the conversation.
-        if (
-          resumed._tag === "Failure" &&
-          (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
-            requireExistingSession ||
-            outcomeUnknown(resumed.failure))
-        ) {
+        const keepOriginalOnResumeFailure = (error: ProviderAdapter.ProviderAdapterError) =>
+          error._tag === "ProviderAdapterThreadInUseError" ||
+          requireExistingSession ||
+          outcomeUnknown(error);
+        if (resumed._tag === "Failure" && keepOriginalOnResumeFailure(resumed.failure)) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
         }
 
         const forgetLoadedThread = providerSessions.forgetLoadedProviderThread({
           providerSessionId: session.providerSessionId,
           threadId: projection.thread.id,
-          providerThread:
-            keepResumedOnFailure && resumed._tag === "Success" ? resumed.success : providerThread,
+          providerThread: resumed._tag === "Success" ? resumed.success : providerThread,
           modelSelection: run.modelSelection,
           runtimePolicy: resolvedRuntimePolicy,
         });
@@ -3349,6 +3347,9 @@ export const layer: Layer.Layer<
           const restored = yield* Effect.result(resumeThread);
           if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
           if (restored._tag === "Success") return restored.success;
+          if (keepOriginalOnResumeFailure(restored.failure)) {
+            return yield* loadFromProvider(Effect.fail(restored.failure));
+          }
         }
 
         yield* Effect.logWarning("Recovering provider context in a fresh native session", {
@@ -3764,7 +3765,9 @@ export const layer: Layer.Layer<
       // The write merged in what an older run stored since this run read the thread.
       const pendingBackgroundTasks = runningWrite.storedEvents
         .flatMap(({ event }) =>
-          event.type === "provider-thread.updated" ? [event.payload.pendingBackgroundTasks] : [],
+          event.type === "provider-thread.updated" && event.payload.id === runningProviderThread.id
+            ? [event.payload.pendingBackgroundTasks]
+            : [],
         )
         .at(-1);
       // Delegated (app_owned) children run their own runs; getTurnStartContext selects only routable provider-native routes.

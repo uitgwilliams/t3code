@@ -211,6 +211,8 @@ describe("Spec: Provider Switch & Context Handoff", () => {
     "crash",
     "resume failure",
     "restore failure",
+    "restore in use",
+    "restore outcome unknown",
     "missing kept turns",
     "rejected history",
     "exhausted budget",
@@ -245,8 +247,11 @@ describe("Spec: Provider Switch & Context Handoff", () => {
     const { codex, claude } = scripted.providers;
     const t = Thread.ref("return-replacement");
     const nativeThreadId = `native:codex:${t}`;
-    const otherProviderContext =
-      /^(?![\s\S]*OTHER_PROVIDER_FINDING[\s\S]*OTHER_PROVIDER_FINDING)[\s\S]*OTHER_PROVIDER_FINDING[\s\S]*Verify the finding$/;
+    const findingOnce = (prompt: string) =>
+      new RegExp(
+        `^(?![\\s\\S]*OTHER_PROVIDER_FINDING[\\s\\S]*OTHER_PROVIDER_FINDING)[\\s\\S]*OTHER_PROVIDER_FINDING[\\s\\S]*${prompt}$`,
+      );
+    const otherProviderContext = findingOnce("Verify the finding");
     const resume = Story.call(codex.resumeThread, { threadId: t, nativeThreadId });
     const cannotResume = Story.fail(
       codex.resumeThread,
@@ -270,8 +275,18 @@ describe("Spec: Provider Switch & Context Handoff", () => {
       Story.projection(t, ({ providerThreads, runs }) => {
         const original = providerThreads.find((thread) => thread.id === runs[0]?.providerThreadId);
         assert.equal(original?.nativeThreadRef?.nativeId, nativeThreadId);
-        assert.equal(original?.status === "error", abandoned);
+        assert.equal(original?.status === "error", abandoned, "original session marked as error");
       });
+    const originalWasNeverAbandoned = Story.events(t, (events) => {
+      assert.isFalse(
+        events.some(
+          (event) =>
+            event.type === "provider-thread.updated" &&
+            event.payload.nativeThreadRef?.nativeId === nativeThreadId &&
+            event.payload.status === "error",
+        ),
+      );
+    });
     const startOnOriginal = Story.turnStarts(t, otherProviderContext, {
       provider: codex,
       nativeThreadId,
@@ -312,6 +327,56 @@ describe("Spec: Provider Switch & Context Handoff", () => {
             Story.when(Thread.stop(t)),
             Story.runs(t, ["completed", "completed", "interrupted"]),
           ];
+        case "restore in use":
+        case "restore outcome unknown": {
+          const inUse = scenario === "restore in use";
+          const message = inUse
+            ? "This conversation is open in another Codex client."
+            : "Codex app-server did not answer thread/resume within 2 minutes.";
+          const failResume = Story.fail(codex.resumeThread, ({ driver, providerThreadId }) =>
+            inUse
+              ? new ProviderAdapter.ProviderAdapterThreadInUseError({
+                  driver,
+                  providerThreadId,
+                  detail: message,
+                  cause: new Error("Native conversation already has a writer"),
+                })
+              : new ProviderAdapter.ProviderAdapterProtocolError({
+                  driver,
+                  detail: "Cannot confirm resume",
+                  cause: { _tag: "CodexAppServerUnresponsiveError", message },
+                }),
+          );
+          return [
+            failReplacement,
+            resume,
+            failResume,
+            checkOriginal(false),
+            ...(inUse
+              ? [100, 200, 400, 800].flatMap((delay) => [Story.advance(delay), resume, failResume])
+              : [Story.advance(100)]),
+            Story.runs(t, ["completed", "completed", "failed"]),
+            Story.projection(t, ({ providerTurns, turnItems }) => {
+              assert.lengthOf(providerTurns, 2);
+              assert.equal(
+                turnItems.findLast((item) => item.type === "error")?.failure.message,
+                message,
+              );
+              // Background work pins the original session for the next turn.
+              pending = true;
+            }),
+            Story.when(Thread.send(t, "Try again")),
+            resume,
+            Story.succeed(codex.resumeThread),
+            ...Story.turnStarts(t, findingOnce("Try again"), { provider: codex, nativeThreadId }),
+            Story.emit(Provider.turnCompleted(t)),
+            Story.when(Thread.send(t, "Follow up")),
+            ...Story.turnStarts(t, "Follow up", { provider: codex, nativeThreadId }),
+            Story.emit(Provider.turnCompleted(t)),
+            Story.runs(t, ["completed", "completed", "failed", "completed", "completed"]),
+            originalWasNeverAbandoned,
+          ];
+        }
         case "unknown replacement outcome":
           return [
             Story.fail(
@@ -361,16 +426,7 @@ describe("Spec: Provider Switch & Context Handoff", () => {
               assert.isFalse(turnItems.some((item) => item.title === "Recovered context"));
             }),
             checkOriginal(false),
-            Story.events(t, (events) => {
-              assert.isFalse(
-                events.some(
-                  (event) =>
-                    event.type === "provider-thread.updated" &&
-                    event.payload.nativeThreadRef?.nativeId === nativeThreadId &&
-                    event.payload.status === "error",
-                ),
-              );
-            }),
+            originalWasNeverAbandoned,
             Story.when(Thread.send(t, "Follow up")),
             ...Story.turnStarts(t, "Follow up", { provider: codex, nativeThreadId }),
             Story.emit(Provider.turnCompleted(t)),
