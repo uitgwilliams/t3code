@@ -1206,24 +1206,54 @@ it.effect.each([
     }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("a one-time task is removed once its turn completes", () =>
+const hookHeading = "UserPromptSubmit operation blocked by hook:";
+const heldMarker = "[uit-held:v1] This message was not sent.";
+const refusalNotice = `${hookHeading}\n${heldMarker}\nTry again later.`;
+const refusalError = "A hook blocked this prompt, so it was not sent.";
+
+it.effect.each([
+  { name: "a normal one-time run is removed" },
+  { name: "a refused one-time run is kept and failed", notice: refusalNotice, refused: true },
+  {
+    name: "a refused recurring run fails without a success time",
+    notice: refusalNotice,
+    refused: true,
+    recurring: true,
+  },
+  {
+    name: "a refused run fails after restart",
+    notice: refusalNotice,
+    refused: true,
+    restart: true,
+  },
+  { name: "a heading alone still completes", notice: hookHeading },
+  { name: "swapped lines still complete", notice: `${heldMarker}\n${hookHeading}` },
+  { name: "prefixed text still completes", notice: `Extra text\n${refusalNotice}` },
+  { name: "a marker in an assistant reply still completes", assistant: refusalNotice },
+  {
+    name: "a refusal in a run with another prompt still completes",
+    notice: refusalNotice,
+    mixed: true,
+  },
+])("$name", (outcome) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
     const sql = yield* SqlClient.SqlClient;
     const projectId = ProjectId.make("project:test");
     const threadId = ThreadId.make("thread:once");
+    const id = ScheduledTaskId.make("task:once");
     const layer = makeScheduledTaskServiceLayer({ sql });
-    yield* Effect.gen(function* () {
-      const eventSink = yield* EventSink.EventSinkV2;
-      const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+    const dispatch = Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
       yield* seedThread(threadId, projectId);
-      const { task } = yield* service.upsert({
-        id: ScheduledTaskId.make("task:once"),
+      yield* service.upsert({
+        id,
         title: "Release notes",
         prompt: "Draft the release notes",
         enabled: true,
-        schedule: { type: "once", runAt: "2026-11-01T07:01:00.000Z" },
+        schedule: outcome.recurring
+          ? { type: "interval", everyMs: 60_000 }
+          : { type: "once", runAt: "2026-11-01T07:01:00.000Z" },
         projectId,
         threadId,
         workspaceStrategy: { type: "root" },
@@ -1231,23 +1261,77 @@ it.effect("a one-time task is removed once its turn completes", () =>
         runtimeMode: "full-access",
         interactionMode: "default",
       });
-      const dispatched = service.subscribeList().pipe(
-        Stream.map(({ tasks }) => tasks.find((candidate) => candidate.id === task.id)),
-        Stream.filter((current) => current?.lastRunStatus === "succeeded"),
+      const recorded = yield* service.subscribeList().pipe(
+        Stream.map(({ tasks }) => tasks.find((task) => task.id === id)),
+        Stream.filter((task) => task?.lastRunStatus === "succeeded"),
         Stream.runHead,
+        Effect.forkChild,
       );
-      const removed = service.subscribeList().pipe(
-        Stream.filter(({ tasks }) => tasks.every((candidate) => candidate.id !== task.id)),
-        Stream.runHead,
-      );
-      const recorded = yield* Effect.forkChild(dispatched);
-      const gone = yield* Effect.forkChild(removed);
-      yield* TestClock.adjust("2 minutes");
-      // The dispatch alone keeps it: the turn can still fail.
-      assert.isNull(Option.getOrThrow(yield* Fiber.join(recorded))?.nextRunAt);
-      const { runs } = yield* threadManagement.getThreadRecords(threadId, ["runs"]);
+      yield* TestClock.adjust("61 seconds");
+      const accepted = Option.getOrThrow(yield* Fiber.join(recorded));
+      if (!outcome.recurring) assert.isNull(accepted?.nextRunAt);
+    });
+
+    const settle = Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+      const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const { runs, messages } = yield* threadManagement.getThreadRecords(threadId, [
+        "runs",
+        "messages",
+      ]);
       const run = runs[0]!;
       const completedAt = yield* DateTime.now;
+      const item = {
+        id: TurnItemId.make("item:once:notice"),
+        threadId,
+        runId: run.id,
+        nodeId: run.rootNodeId,
+        providerThreadId: run.providerThreadId,
+        providerTurnId: null,
+        nativeItemRef: null,
+        parentItemId: null,
+        ordinal: 999,
+        status: "completed",
+        title: null,
+        startedAt: completedAt,
+        completedAt,
+        updatedAt: completedAt,
+      } as const;
+      if (outcome.notice || outcome.assistant) {
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make("seed:once:notice"),
+              type: "turn-item.updated",
+              threadId,
+              occurredAt: completedAt,
+              payload: outcome.assistant
+                ? {
+                    ...item,
+                    type: "assistant_message",
+                    messageId: MessageId.make("message:assistant"),
+                    text: outcome.assistant,
+                    streaming: false,
+                  }
+                : { ...item, type: "system_notice", message: outcome.notice! },
+            },
+          ],
+        });
+      }
+      if (outcome.mixed) {
+        const scheduled = messages.find((message) => message.id === run.userMessageId)!;
+        const other = { ...scheduled, id: MessageId.make("message:other") };
+        yield* eventSink.write({
+          events: [run.id, RunId.make("run:follow-up")].map((runId, index) => ({
+            id: EventId.make(`seed:once:other-prompt:${index}`),
+            type: "message.updated" as const,
+            threadId,
+            occurredAt: completedAt,
+            payload: { ...other, runId },
+          })),
+        });
+      }
       yield* eventSink.write({
         events: [
           {
@@ -1259,9 +1343,44 @@ it.effect("a one-time task is removed once its turn completes", () =>
           },
         ],
       });
-      yield* Fiber.join(gone);
-      assert.lengthOf((yield* service.list()).tasks, 0);
-    }).pipe(Effect.provide(layer));
+      const settled = yield* service.subscribeList().pipe(
+        Stream.map(({ tasks }) => tasks.find((task) => task.id === id)),
+        Stream.filter(
+          (task) =>
+            task === undefined ||
+            task.lastRunStatus === "failed" ||
+            (outcome.recurring === true && task.lastSucceededAt !== null),
+        ),
+        Stream.runHead,
+      );
+      const task = Option.getOrThrow(settled);
+      const history = yield* service.listRuns({ id });
+      if (outcome.refused) {
+        assert.equal(task?.lastRunStatus, "failed");
+        assert.equal(task?.lastRunError, refusalError);
+        assert.isNull(task?.lastSucceededAt);
+        assert.isFalse(task?.lastRunQueued ?? false);
+        assert.equal(task?.nextRunAt === null, !outcome.recurring);
+        assert.deepEqual(
+          history.runs.map(({ status, error }) => ({ status, error })),
+          [{ status: "failed", error: refusalError }],
+        );
+        if (!outcome.recurring) {
+          yield* TestClock.adjust("2 minutes");
+          assert.equal((yield* service.find(id))?.runCount, 1);
+        }
+      } else {
+        assert.isUndefined(task);
+        assert.lengthOf(history.runs, 0);
+      }
+    });
+
+    if (outcome.restart) {
+      yield* dispatch.pipe(Effect.provide(layer));
+      yield* settle.pipe(Effect.provide(makeScheduledTaskServiceLayer({ sql })));
+    } else {
+      yield* dispatch.pipe(Effect.andThen(settle), Effect.provide(layer));
+    }
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 

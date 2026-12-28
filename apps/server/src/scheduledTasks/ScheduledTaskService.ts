@@ -79,6 +79,7 @@ import {
   OrchestratorDispatchError,
   OrchestratorThreadMovedError,
 } from "../orchestration-v2/Orchestrator.ts";
+import { isRefusedPromptNotice } from "../orchestration-v2/refusedPrompt.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -1989,7 +1990,45 @@ export const layer = Layer.effectContext(
             undelivered = true;
           }
         }
-        if (run.status === "completed" && !undelivered) {
+        let refused = false;
+        if (
+          run.status === "completed" &&
+          baseRun.userMessageId === messageId &&
+          run.userMessageId === messageId
+        ) {
+          const { turnItems } = yield* threadManagement.getProjectThreadRecords(
+            thread,
+            ["turnItems"],
+            {
+              turnItemRunId: run.id,
+              turnItemTypes: ["system_notice"],
+            },
+          );
+          if (
+            turnItems.some((item) => item.nodeId === run.rootNodeId && isRefusedPromptNotice(item))
+          ) {
+            // A steer can move to its own run after delivery failed. Its original assignment
+            // survives in the event history even though the projected message has moved.
+            const otherPrompt = yield* threadManagement
+              .streamStoredEventsFrom({
+                threadId,
+                throughSequence: yield* threadManagement.getThreadEventSequence(threadId),
+                eventType: "message.updated",
+              })
+              .pipe(
+                Stream.filter(
+                  ({ event }) =>
+                    event.type === "message.updated" &&
+                    event.payload.runId === run.id &&
+                    event.payload.role === "user" &&
+                    event.payload.id !== messageId,
+                ),
+                Stream.runHead,
+              );
+            refused = Option.isNone(otherPrompt);
+          }
+        }
+        if (run.status === "completed" && !undelivered && !refused) {
           // A message steered into another run's turn does not count as its own successful run.
           const succeededAt =
             current.userMessageId === messageId && run.completedAt != null
@@ -2040,11 +2079,12 @@ export const layer = Layer.effectContext(
           { turnItemRunId: run.id, turnItemTypes: ["error"], turnItemStatuses: ["failed"] },
         );
         const failure = latestRootProviderFailure(run, turnItems);
-        const error =
-          failure?.message ??
-          (run.status === "completed"
-            ? "The turn ended without reading this prompt."
-            : UNSUCCESSFUL_RUN_ERRORS[run.status]);
+        const error = refused
+          ? "A hook blocked this prompt, so it was not sent."
+          : (failure?.message ??
+            (run.status === "completed"
+              ? "The turn ended without reading this prompt."
+              : UNSUCCESSFUL_RUN_ERRORS[run.status]));
         // Clears Queued in the same write, so no read sees the run as succeeded meanwhile.
         const updated = yield* sql`
           UPDATE scheduled_tasks
@@ -2056,12 +2096,21 @@ export const layer = Layer.effectContext(
               ${isContinuation || run.id !== messageRunId ? sql`OR (last_run_status = 'failed' AND last_run_error IS NOT ${error})` : sql``})
           RETURNING task_id
         `;
-        if (runRowId !== null) {
+        if (runRowId !== null || refused) {
+          // A resumed watch can identify a refused occurrence by its persisted message id.
           yield* sql`
             UPDATE scheduled_task_runs
             SET status = 'failed', error = ${error}
-            WHERE id = ${runRowId} AND task_id = ${taskId}
-              AND (status = 'succeeded' OR (status = 'failed' AND error = ${HELD_OCCURRENCE_ERROR}))
+            WHERE task_id = ${taskId} AND id = COALESCE(${runRowId}, (
+              SELECT id FROM scheduled_task_runs
+              WHERE task_id = ${taskId} AND started_at = ${startedAtIso}
+                AND 'scheduled-task-message:' || fire_key = ${messageId}
+              ORDER BY id DESC LIMIT 1
+            ))
+              AND (status = 'succeeded' OR (status = 'failed' AND (
+                error = ${HELD_OCCURRENCE_ERROR}
+                ${refused ? sql`OR error IS NOT ${error}` : sql``}
+              )))
           `;
         }
         if (updated.length > 0 || (yield* markQueued(false))) yield* notifyChanged;
