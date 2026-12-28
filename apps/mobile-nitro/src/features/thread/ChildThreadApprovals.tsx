@@ -45,7 +45,7 @@ export function ChildThreadApprovals(props: { readonly threadRef: ScopedThreadRe
     <ScrollView
       contentInsetAdjustmentBehavior="never"
       isNestedScrollingEnabled
-      layout={{ maxHeight: 280 }}
+      layout={{ flex: undefined, maxHeight: 280 }}
     >
       <ScrollViewContent layout={{ gap: 10 }}>
         {approvals.map((entry) => (
