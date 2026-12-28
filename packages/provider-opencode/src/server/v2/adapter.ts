@@ -159,6 +159,7 @@ type Tokens = EventOf<"session.step.ended">["data"]["tokens"];
 type SessionEvent = Exclude<OpenCode2Client.OpenCode2StreamEvent, { type: "unreadable.cost" }>;
 
 const TRIAL_SESSION_TITLE = "T3 Code trial";
+const TRIAL_TEST_STATUS = "opencode-trial-test";
 
 interface TurnOwner {
   readonly appThread: OrchestrationV2AppThread;
@@ -295,7 +296,12 @@ interface OpenBlock {
 }
 
 interface ThreadState {
-  copyingBack?: { readonly turn: ActiveTurn; admitted: boolean; stopBackground?: boolean };
+  copyingBack?: {
+    readonly turn: ActiveTurn;
+    admitted: boolean;
+    endingUnit?: boolean;
+    stopBackground?: boolean;
+  };
   trialCancellation?: {
     readonly turnId: OrchestrationV2ProviderTurn["id"];
     readonly done: Deferred.Deferred<void>;
@@ -959,6 +965,7 @@ export type MakeTrialServer = (
   policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
   model: string,
   level: string | undefined,
+  sessionId: string,
 ) => Effect.Effect<TrialServer, OpenCodeRuntime.OpenCodeRuntimeError, Scope.Scope>;
 
 export const make = Effect.fn("OpenCode2Adapter.make")(function* (
@@ -1019,6 +1026,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         ? yield* Effect.cached(initial.trial.stop ?? Effect.succeed(false))
         : undefined;
     const trialLevel = OpenCodeRuntime.openCodeVariant(input.modelSelection);
+    const tests = initial.trial?.sandbox.tests;
+    const runningTests = tests?.started;
     let trialSealed = false;
     const checkSelection = (selection: ModelSelection, cwd: string | null) => {
       const selected = OpenCodeTrialSandbox.trialSandboxOption(selection);
@@ -1036,7 +1045,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         new ProviderAdapter.ProviderAdapterProtocolError({
           driver,
           detail:
-            "OpenCode cannot change trial isolation, model, level, or worktree within a session.",
+            trialSealed && runningTests !== undefined
+              ? "This OpenCode test trial has ended. Start a new trial thread."
+              : "OpenCode cannot change trial isolation, model, level, or worktree within a session.",
         }),
       );
     };
@@ -1092,6 +1103,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       createdAt: now,
       updatedAt: now,
       lastError: null,
+      ...(runningTests === undefined
+        ? {}
+        : {
+            extensionStatuses: [{ key: TRIAL_TEST_STATUS, text: "Trial test support" }],
+          }),
     };
     const modelDirectories = new Map<string, string>([[directoryKey(session.cwd), session.cwd]]);
     const modelRefreshes = new Map<string, Deferred.Deferred<void>>();
@@ -3029,6 +3045,42 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       state.costEligible = false;
       state.active = undefined;
       delete state.copyingBack;
+      const limited = state.subagent === undefined && runningTests !== undefined;
+      if (limited && !turn.interrupted && stopWriteTrial !== undefined && tests !== undefined) {
+        trialSealed = true;
+        const ending = { turn, admitted: false, endingUnit: true };
+        state.copyingBack = ending;
+        yield* Effect.addFinalizer(() =>
+          Effect.suspend(() => {
+            const cancel = state.trialCancellation;
+            return cancel && state.copyingBack === ending && cancel.turnId === turn.providerTurn.id
+              ? Deferred.succeed(cancel.done, undefined)
+              : Effect.void;
+          }),
+        );
+        const complete = terminal.status === "completed";
+        const receipt = complete
+          ? yield* runningTests
+          : yield* stopWriteTrial.pipe(Effect.andThen(tests.limits.outcome));
+        yield* Effect.logInfo("OpenCode test trial stopped.", receipt);
+        if (!turn.interrupted) delete state.copyingBack;
+        if (receipt.outcome !== "completed" && (complete || receipt.outcome !== "cancelled")) {
+          const code =
+            receipt.outcome === "time-limit" || receipt.outcome === "memory-limit"
+              ? receipt.outcome
+              : "safety-failure";
+          terminal = {
+            status: "failed",
+            failure: makeProviderFailure({
+              code,
+              message: `OpenCode test trial stopped (${code}).`,
+              class: "provider_error",
+              retryable: false,
+            }),
+          };
+          threadDisposition = "broken";
+        }
+      }
       if (
         terminal.status === "completed" &&
         state.subagent === undefined &&
@@ -3073,6 +3125,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         const cancellation = state.trialCancellation;
         if (cancellation !== undefined && cancellation.turnId === turn.providerTurn.id)
           yield* Effect.addFinalizer(() => Deferred.succeed(cancellation.done, undefined));
+        delete state.copyingBack;
         trialSealed = true;
         terminal = (yield* stopWriteTrial)
           ? { status: "interrupted" }
@@ -3122,7 +3175,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       for (const open of turn.texts.values()) {
         yield* emitText(state, turn, open.block, open.kind, (text) => text, true);
       }
-      if (sealedWriteTrial && terminal.status !== "completed") {
+      if (sealedWriteTrial && (limited || terminal.status !== "completed")) {
         for (const [id, shell] of shells) {
           if (shell.state === state) yield* settleShell(id, "interrupted");
         }
@@ -4841,7 +4894,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         for (const call of runningCalls(state)) yield* settleCall(call, "failed");
         yield* endBackgroundJobs(state, "error", message);
       }
-      yield* setSessionStatus("error", message);
+      if (runningTests !== undefined && stopWriteTrial !== undefined) {
+        trialSealed = true;
+        yield* stopWriteTrial;
+      }
+      yield* setSessionStatus(runningTests === undefined ? "error" : "stopped", message);
       yield* Queue.end(events);
     });
     const backfill = Effect.fnUntraced(function* (sessionId: string, state: ThreadState) {
@@ -5304,6 +5361,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         Effect.flatMap(() =>
           Effect.gen(function* () {
             if (stopWriteTrial !== undefined && trialSealed) return;
+            if (runningTests !== undefined) {
+              yield* lock.withPermit(failAll("The OpenCode test trial stopped."));
+              return;
+            }
             streamFailure = "The OpenCode event stream was lost. Reconnecting.";
             yield* lock.withPermit(
               Effect.forEach(
@@ -6126,7 +6187,11 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         mcpAvailable
           ? 'To wait for a background shell you started (tests, a build), call `t3_background_wait` with `taskIds: ["<shellId>"]` before you end your turn. If it ends only after the user acts, such as approving a sign-in link you sent, also pass `needsUserAction: true`. Do not mark work you leave running, or PRs.'
           : undefined,
-        trialMode !== undefined ? OpenCodeTrialSandbox.trialSandboxInstructions : undefined,
+        runningTests !== undefined
+          ? OpenCodeTrialSandbox.trialTestInstructions
+          : trialMode !== undefined
+            ? OpenCodeTrialSandbox.trialSandboxInstructions
+            : undefined,
       ]
         .filter((part) => part !== undefined && part.length > 0)
         .join("\n\n");
@@ -7114,6 +7179,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
                 const done = Deferred.makeUnsafe<void>();
                 state.trialCancellation = { turnId: target.providerTurn.id, done };
                 target.interrupted = true;
+                if (copyingBack?.endingUnit) return yield* restore(Deferred.await(done));
                 const native = client.session.interrupt({ sessionID: Session.ID.make(sessionId) });
                 yield* (
                   turn ? native.pipe(Effect.timeout(INTERRUPT_TIMEOUT), Effect.ignore) : Effect.void
@@ -7571,6 +7637,20 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         const trialOption = OpenCodeTrialSandbox.trialSandboxOption(input.modelSelection);
         const trialMode = OpenCodeTrialSandbox.trialSandboxMode(input.modelSelection);
         if (
+          trialMode === "opencode-trial-rw-sandbox" &&
+          (input.resumeFromSession?.extensionStatuses?.some(
+            ({ key }) => key === TRIAL_TEST_STATUS,
+          ) ||
+            (yield* OpenCodeTrialSandbox.testTrialStarted(
+              host.paths.stateDir,
+              input.resumeFromSession?.id ?? input.providerSessionId,
+            )))
+        )
+          return yield* new ProviderAdapter.ProviderAdapterProtocolError({
+            driver,
+            detail: "OpenCode test trials cannot be resumed. Start a new trial thread.",
+          });
+        if (
           trialOption !== undefined &&
           (trialMode === undefined ||
             makeTrialServer === undefined ||
@@ -7591,6 +7671,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
                 input.runtimePolicy,
                 input.modelSelection.model,
                 OpenCodeRuntime.openCodeVariant(input.modelSelection),
+                input.providerSessionId,
               );
         const sessionServer = trial?.server ?? server;
         const scope = yield* Scope.make();

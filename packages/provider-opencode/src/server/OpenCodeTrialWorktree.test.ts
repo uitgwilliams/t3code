@@ -304,6 +304,38 @@ it.live.skipIf(!mvExchangeAvailable)(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.live.skipIf(!mvExchangeAvailable)(
+  "refuses a trial copy with content under a dependency mount",
+  () =>
+    Effect.gen(function* () {
+      const { fs, cwd } = yield* makeTempGitWorktree();
+      const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: true });
+      const modules = NodePath.join(trial.directory, "node_modules");
+      yield* fs.makeDirectory(modules);
+      yield* fs.writeFileString(NodePath.join(modules, "unexpected"), "fixture");
+      yield* fs.writeFileString(NodePath.join(trial.directory, "change"), "fixture");
+      const result = yield* trial.writeBack(Effect.void, ["node_modules"]).pipe(Effect.flip);
+      assert.include(result.detail, "protected or omitted path");
+      assert.isFalse(yield* fs.exists(NodePath.join(cwd, "node_modules")));
+      assert.isFalse(yield* fs.exists(NodePath.join(cwd, "change")));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(!mvExchangeAvailable)(
+  "still refuses tooling changes alongside an empty dependency mount",
+  () =>
+    Effect.gen(function* () {
+      const { fs, cwd } = yield* makeTempGitWorktree();
+      const trial = yield* prepareWorktree({ cwd, protectedPath: () => false, writable: true });
+      yield* fs.makeDirectory(NodePath.join(trial.directory, "node_modules"));
+      yield* fs.writeFileString(NodePath.join(trial.directory, "package.json"), "{}");
+      const result = yield* trial.writeBack(Effect.void, ["node_modules"]).pipe(Effect.flip);
+      assert.include(result.detail, "package file");
+      assert.isFalse(yield* fs.exists(NodePath.join(cwd, "node_modules")));
+      assert.isFalse(yield* fs.exists(NodePath.join(cwd, "package.json")));
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it("surfaces Node ERR_* and POSIX codes in trialSetupErrorDetail without leaking system messages", () => {
   const fallback = "Could not validate the OpenCode trial worktree";
   const maxBufferError = Object.assign(

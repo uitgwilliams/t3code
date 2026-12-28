@@ -16,6 +16,12 @@ T3 Code detects your installed version automatically. OpenCode 1.x has **Limited
 - **External server**: Set **Server URL** and password in provider settings (does not forward local `OPENCODE_SERVER_PASSWORD`).
 - **Updating a local service**: When **Server URL** points to a local OpenCode background service (using its exact host/port—`127.0.0.1` for `0.0.0.0`, `[::1]` for `[::]`, not `localhost`), T3 Code upgrades the CLI and restarts the service (interrupting active turns; configure service env vars with `opencode service set env <name> <value>`). Other external servers must be restarted manually.
 
+## Offline tests in write trials
+
+Test support is off by default. On Linux, an administrator can enable it with a prepared dependency image that matches the trial's starting lockfile. The service account is trusted to keep the verified Node binary and dependency paths unchanged until they are mounted read-only.
+
+Each test-enabled trial has a two-hour limit, 4 GiB of memory, no swap, two CPUs and 512 tasks. Run one test file with `t3-trial-test <file>`. The helper's ten-minute timeout is a convenience. A blocked operation can look like an ordinary command failure, and a passing test still needs CI verification. Start a new trial thread for another turn.
+
 ## Compaction, approvals, and catalog refresh
 
 - **Compaction**: Send `/compact` manually, or configure `compaction` (`auto`, `buffer`, `keep.tokens`) in `opencode.json` on OpenCode 2.

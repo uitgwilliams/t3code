@@ -10,6 +10,7 @@ import { it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Logger from "effect/Logger";
+import * as References from "effect/References";
 import { describe, expect, vi } from "vite-plus/test";
 
 import { readOpenCodeTestSupport } from "./OpenCodeTestSupport.ts";
@@ -171,6 +172,15 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
         "dependency-unsafe",
         (f) => f.writeSettings({ ...f.settings, dependencyPath: f.input.worktreesRoot }),
       ],
+      ["dependency-unsafe", (f) => f.writeSettings({ ...f.settings, dependencyPath: f.input.cwd })],
+      [
+        "dependency-unsafe",
+        (f) =>
+          f.writeSettings({
+            ...f.settings,
+            dependencyPath: NodePath.dirname(f.input.worktreesRoot),
+          }),
+      ],
       ["dependency-unsafe", (f) => f.writeSettings({ ...f.settings, dependencyPath: f.configDir })],
       ["dependency-unavailable", (f) => NodeFS.chmodSync(f.image, 0o770)],
       [
@@ -227,8 +237,16 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
         Effect.gen(function* () {
           using f = setup();
           change(f);
-          expect(yield* f.read()).toEqual({ status: "off", reason });
+          expect(
+            yield* f.read().pipe(Effect.provideService(References.MinimumLogLevel, "Debug")),
+          ).toEqual({
+            status: "off",
+            reason,
+          });
           expect(f.log).toHaveLength(1);
+          expect(JSON.parse(f.log[0]!).level).toBe(
+            reason === "disabled" || reason === "settings-missing" ? "DEBUG" : "WARN",
+          );
           expect(f.log[0]).toContain(reason);
           expect(f.log[0]).not.toContain("private-marker");
           expect(f.log[0]).not.toContain(f.image);
@@ -275,6 +293,57 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
             reason: "lockfile-unavailable",
           });
         }),
+    );
+
+    it.effect("reads the original lockfile even when Git has a replacement blob", () =>
+      Effect.gen(function* () {
+        using f = setup();
+        const original = f.git("rev-parse", "HEAD:pnpm-lock.yaml");
+        NodeFS.writeFileSync(f.lock, "replacement lockfile");
+        const replacement = f.git("hash-object", "-w", "pnpm-lock.yaml");
+        f.git("replace", original, replacement);
+        expect(f.git("cat-file", "blob", original)).toBe("replacement lockfile");
+        expect((yield* f.read()).status).toBe("verified");
+      }),
+    );
+
+    it.effect("refuses a missing promisor blob without fetching it", () =>
+      Effect.gen(function* () {
+        using f = setup();
+        const blob = f.git("rev-parse", "HEAD:pnpm-lock.yaml");
+        const bare = NodePath.join(NodePath.dirname(f.image), "remote.git");
+        f.git("clone", "--bare", "--no-hardlinks", ".", bare);
+        f.git("remote", "add", "origin", `file://${bare}`);
+        f.git("config", "remote.origin.promisor", "true");
+        f.git("config", "remote.origin.partialclonefilter", "blob:none");
+        const gitDir = NodePath.join(f.input.cwd, ".git");
+        NodeFS.unlinkSync(NodePath.join(gitDir, "objects", blob.slice(0, 2), blob.slice(2)));
+        const packs = () => NodeFS.readdirSync(NodePath.join(gitDir, "objects", "pack"));
+        expect(yield* f.read()).toEqual({ status: "off", reason: "lockfile-unavailable" });
+        expect(packs()).toEqual([]);
+        f.git("cat-file", "-p", blob);
+        expect(packs().some((name) => name.endsWith(".promisor"))).toBe(true);
+      }),
+    );
+
+    it.effect("rejects a Node binary replaced after hashing", () =>
+      Effect.gen(function* () {
+        using f = setup();
+        const { lstat } = NodeFS.promises;
+        try {
+          using _swap = vi.spyOn(NodeFS.promises, "lstat").mockImplementation(async (...args) => {
+            if (String(args[0]) === f.manifestFile) {
+              NodeFS.renameSync(f.node, `${f.node}.original`);
+              NodeFS.writeFileSync(f.node, nodeFixture, { mode: 0o700 });
+            }
+            return lstat(...args);
+          });
+          NodeModule.syncBuiltinESMExports();
+          expect(yield* f.read()).toEqual({ status: "off", reason: "node-unsafe" });
+        } finally {
+          NodeModule.syncBuiltinESMExports();
+        }
+      }),
     );
 
     it.effect("refuses an unsupported platform before reading settings", () =>

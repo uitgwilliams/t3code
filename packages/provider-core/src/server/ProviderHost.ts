@@ -43,6 +43,17 @@ export class ProviderHost extends Context.Service<
     };
     readonly shouldRunBackgroundWork: (scope: BackgroundScope) => Effect.Effect<boolean>;
     readonly readOpenCodeTrialConfig?: Effect.Effect<unknown>;
+    readonly readOpenCodeTestSupport?: (input: {
+      readonly cwd: string;
+      readonly startCommit: string;
+      readonly worktreesRoot: string;
+    }) => Effect.Effect<
+      | {
+          readonly node: string;
+          readonly nodeModules: ReadonlyArray<{ readonly source: string; readonly target: string }>;
+        }
+      | undefined
+    >;
     /** Completes once server startup finishes; first provider checks wait for it. */
     readonly awaitServerReady?: Effect.Effect<void>;
     /** Whether another server is running on this base directory, sharing its tools and caches. */

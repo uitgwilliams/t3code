@@ -11,11 +11,13 @@ import {
 } from "@t3tools/contracts/providerPolicy";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type { ProviderAdapterRuntimePolicy } from "@t3tools/provider-core/server/ProviderAdapter";
+import type { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveCommandPath } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import type * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import { makeTestLimits } from "./OpenCodeTestLimits.ts";
 import type { OpenCodeTrialBinary } from "./OpenCodeTrialConfig.ts";
 import {
   trialGoBaseUrl,
@@ -32,6 +34,7 @@ import {
 
 const BWRAP = "/usr/bin/bwrap";
 const SANDBOX_HOME = "/trial-home";
+const TEST_BIN = "/opt/trial-bin";
 const SANDBOX_BINARY = "/opt/opencode";
 const LAUNCH_FILE = `${SANDBOX_HOME}/.launch`;
 const PINNED_BINARY_COPY_CHUNK_BYTES = 1024 * 1024;
@@ -121,6 +124,35 @@ const protectedTrialGlobs = [
 
 export const trialSandboxInstructions =
   "Dependencies are not installed in this sandbox; do not install packages or run tests, typecheck, or builds, and state what checks should be run instead.";
+export const trialTestInstructions =
+  "Run one test file with t3-trial-test <file>. Treat a passing trial test as provisional. CI must verify the change. Do not install packages.";
+
+export const trialResultsDirectory = (stateDir: string, sessionId: string) =>
+  NodePath.join(
+    stateDir,
+    "opencode-trial-results",
+    NodeCrypto.createHash("sha256").update(sessionId).digest("hex"),
+  );
+
+export const testTrialStarted = (stateDir: string, sessionId: string) =>
+  Effect.promise(async () => {
+    const directory = trialResultsDirectory(stateDir, sessionId);
+    try {
+      for (const job of await NodeFSP.readdir(directory)) {
+        if (!job.startsWith("job-")) continue;
+        if (
+          await NodeFSP.access(NodePath.join(directory, job, "released")).then(
+            () => true,
+            (error: NodeJS.ErrnoException) => error.code !== "ENOENT",
+          )
+        )
+          return true;
+      }
+      return false;
+    } catch (cause) {
+      return (cause as NodeJS.ErrnoException).code !== "ENOENT";
+    }
+  });
 
 const packageManagerDenyResources = [
   "npm",
@@ -219,6 +251,13 @@ export interface TrialSandbox {
   readonly command: string;
   readonly model: string;
   readonly argv: ReadonlyArray<string>;
+  readonly tests?: {
+    readonly args: (base: ReadonlyArray<string>) => ReadonlyArray<string>;
+    readonly limits: ReturnType<typeof makeTestLimits>;
+    readonly mountpoints: ReadonlyArray<string>;
+    disabled?: boolean;
+    started?: ReturnType<ReturnType<typeof makeTestLimits>["finish"]>;
+  };
   readonly checkInputs: (
     text: string,
     attachments: ReadonlyArray<string>,
@@ -230,7 +269,7 @@ export interface TrialSandbox {
 
 export interface TrialLaunch extends Pick<
   TrialSandbox,
-  "mode" | "cwd" | "command" | "argv" | "model"
+  "mode" | "cwd" | "command" | "argv" | "model" | "tests"
 > {
   readonly goCredential: Redacted.Redacted<string>;
 }
@@ -597,6 +636,8 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
   readonly model: string;
   readonly environment: NodeJS.ProcessEnv;
   readonly extraProtectedPathGlobs: ReadonlyArray<string>;
+  readonly readTestSupport?: ProviderHost["Service"]["readOpenCodeTestSupport"];
+  readonly resultsDirectory?: string;
 }) {
   if ((yield* HostProcess.Platform) !== "linux" || input.cwd === null) {
     return yield* new TrialSandboxError({
@@ -662,6 +703,27 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
       }),
   });
   const suppliedWorktreesRoot = NodePath.resolve(input.worktreesRoot);
+  const readTests = input.mode === "opencode-trial-rw-sandbox" ? input.readTestSupport : undefined;
+  const image =
+    readTests === undefined || input.resultsDirectory === undefined
+      ? undefined
+      : yield* Effect.gen(function* () {
+          const commit = yield* Effect.tryPromise({
+            try: () => trialGit(cwd, ["rev-parse", "--verify", "HEAD"]),
+            catch: () => "start-commit-unavailable" as const,
+          });
+          return yield* readTests({
+            cwd,
+            startCommit: commit.stdout.trim(),
+            worktreesRoot: suppliedWorktreesRoot,
+          });
+        }).pipe(
+          Effect.catch((reason) =>
+            Effect.logWarning("OpenCode test support is off.", { reason }).pipe(
+              Effect.as(undefined),
+            ),
+          ),
+        );
   const stagedBinary =
     input.pinnedBinary === undefined
       ? undefined
@@ -703,13 +765,83 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
           ),
     ),
   );
+  const results = input.resultsDirectory;
+  const tests: TrialSandbox["tests"] =
+    image === undefined || results === undefined
+      ? undefined
+      : yield* Effect.tryPromise({
+          try: async () => {
+            await NodeFSP.mkdir(results, { recursive: true, mode: 0o700 });
+            const directory = await NodeFSP.mkdtemp(NodePath.join(results, "job-"));
+            const limits = makeTestLimits(directory);
+            const helper = NodePath.join(NodePath.dirname(workspace.directory), "trial-test");
+            const tmpfsBytes = "67108864";
+            const tmpfs = (target: string) => ["--size", tmpfsBytes, "--tmpfs", target];
+            const args = [
+              "--ro-bind",
+              image.node,
+              `${TEST_BIN}/node`,
+              "--ro-bind",
+              helper,
+              `${TEST_BIN}/t3-trial-test`,
+              "--setenv",
+              "PATH",
+              `${TEST_BIN}:/usr/bin:/bin`,
+              ...tmpfs(`${SANDBOX_HOME}/.local/share/vitest`),
+            ];
+            // The trusted service user publishes immutable images. Node and the trees mount by checked path.
+            for (const { source, target } of image.nodeModules) {
+              const parent = NodePath.join(workspace.directory, NodePath.dirname(target));
+              if (!(await NodeFSP.lstat(parent)).isDirectory()) throw new Error();
+              const destination = NodePath.join(cwd, target);
+              args.push("--ro-bind", source, destination);
+              const caches =
+                target === "node_modules"
+                  ? [".vite", ".vite-temp", ".vitest-cache"]
+                  : ["apps/server/node_modules", "apps/web/node_modules"].includes(target)
+                    ? [".vite-temp"]
+                    : [];
+              for (const name of caches) args.push(...tmpfs(NodePath.join(destination, name)));
+            }
+            await NodeFSP.writeFile(NodePath.join(directory, "test-limits.py"), limits.supervisor, {
+              mode: 0o600,
+            });
+            await NodeFSP.writeFile(
+              helper,
+              '#!/bin/sh\n[ "$#" = 1 ] && [ -f "$1" ] || exit 2\ncase "$1" in -*) exit 2;; esac\nexec timeout -k 5s 10m ./node_modules/.bin/vp test run --cache=false "$(realpath -- "$1")"\n',
+              { mode: 0o500 },
+            );
+            return {
+              args: (base: ReadonlyArray<string>) => [
+                ...base.flatMap((arg, i) =>
+                  arg === "--tmpfs" && base[i + 1] === "/tmp" ? ["--size", tmpfsBytes, arg] : [arg],
+                ),
+                ...args,
+              ],
+              limits,
+              mountpoints: image.nodeModules.map(({ target }) => target),
+            };
+          },
+          catch: () => "mount-preparation" as const,
+        }).pipe(
+          Effect.catch((reason) =>
+            Effect.logWarning("OpenCode test support is off.", { reason }).pipe(
+              Effect.as(undefined),
+            ),
+          ),
+        );
   return {
     mode: input.mode,
     cwd,
     command: BWRAP,
     model: input.model,
     checkInputs: taskInputs(cwd, workspace.isOmitted),
-    writeBack: input.mode === "opencode-trial-rw-sandbox" ? workspace.writeBack : () => Effect.void,
+    ...(tests === undefined ? {} : { tests }),
+    writeBack:
+      input.mode === "opencode-trial-rw-sandbox"
+        ? (check) =>
+            workspace.writeBack(check, tests?.started === undefined ? undefined : tests.mountpoints)
+        : () => Effect.void,
     argv: [
       // Preserve the private network namespace when adopting changes to the bench mounts.
       "--unshare-all",
