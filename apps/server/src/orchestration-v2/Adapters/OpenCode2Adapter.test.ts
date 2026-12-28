@@ -814,16 +814,19 @@ const trialSelection: ModelSelection = {
   options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" }],
 };
 const trialModel = { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "default" };
+type TrialTestOutcome =
+  | {
+      outcome: "completed" | "time-limit" | "memory-limit" | "safety-failure";
+      durationMs: number;
+      peakMemoryBytes: number;
+    }
+  | { outcome: "not-started" };
 const trialServer =
   (o: {
     writeBack: Effect.Effect<void>;
     checkAdmission: Effect.Effect<void, OpenCodeRuntimeError>;
     stop?: Effect.Effect<boolean>;
-    finishTests?: Effect.Effect<{
-      outcome: "completed" | "time-limit" | "memory-limit" | "safety-failure";
-      durationMs: number;
-      peakMemoryBytes: number;
-    }>;
+    finishTests?: Effect.Effect<TrialTestOutcome>;
   }): NonNullable<NonNullable<ReplayOpts>["makeTrialServer"]> =>
   (server) =>
   (mode) =>
@@ -865,84 +868,110 @@ const trialServer =
     });
 
 it.layer(testLayer)("OpenCode2 adapter", (it) => {
-  it.effect.each(["completed", "time-limit", "memory-limit", "safety-failure"] as const)(
-    "settles a test trial with %s before deciding whether to copy it back",
-    (outcome) =>
-      Effect.gen(function* () {
-        const order: string[] = [];
-        const adapter = yield* openCode2ReplayAdapter(
-          [
-            out("event.subscribe"),
-            ...req("model.list", "<any>", {
-              ...modelCatalog,
-              data: [{ ...modelCatalog.data[0], ...trialModel, modelID: trialModel.id }],
+  it.effect.each([
+    "completed",
+    "time-limit",
+    "memory-limit",
+    "safety-failure",
+    "not-started",
+  ] as const)("settles a test trial with %s before deciding whether to copy it back", (outcome) =>
+    Effect.gen(function* () {
+      const order: string[] = [];
+      const adapter = yield* openCode2ReplayAdapter(
+        [
+          out("event.subscribe"),
+          ...req("model.list", "<any>", {
+            ...modelCatalog,
+            data: [{ ...modelCatalog.data[0], ...trialModel, modelID: trialModel.id }],
+          }),
+          ...reqData(
+            "session.create",
+            "<any>",
+            sessionInfo({
+              model: { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "default" },
             }),
-            ...reqData(
-              "session.create",
-              "<any>",
-              sessionInfo({
-                model: { providerID: "opencode-go", id: "deepseek-v4.1-flash", variant: "default" },
+          ),
+          ...req("session.instructions.entry.put", {
+            sessionID: SESSION,
+            key: "t3-code",
+            value: [
+              buildRuntimeInstructions({
+                harness: "OpenCode",
+                model: trialSelection.model,
+                runtimePolicy: policy(),
               }),
-            ),
-            ...req("session.instructions.entry.put", {
-              sessionID: SESSION,
-              key: "t3-code",
-              value: [
-                buildRuntimeInstructions({
-                  harness: "OpenCode",
-                  model: trialSelection.model,
-                  runtimePolicy: policy(),
-                }),
-                "Run one test file with t3-trial-test <file>. Treat a passing trial test as provisional. CI must verify the change. Do not install packages.",
-              ].join("\n\n"),
-            }),
-            ...promptSeq(),
-            ev("session.execution.succeeded", { sessionID: SESSION }),
-          ],
-          {
-            modelSelection: trialSelection,
-            makeTrialServer: trialServer({
-              checkAdmission: Effect.sync(() => {
-                order.push("admission");
-              }),
-              finishTests: Effect.sync(() => {
-                order.push("unit ended");
-                return { outcome, durationMs: 5, peakMemoryBytes: 1_024 };
-              }),
-              writeBack: Effect.sync(() => {
-                order.push("copy-back");
-              }),
-            }),
-          },
-        );
-        const input = {
-          threadId,
-          providerSessionId,
+              "Run one test file with t3-trial-test <file>. Treat a passing trial test as provisional. CI must verify the change. Do not install packages.",
+            ].join("\n\n"),
+          }),
+          ...promptSeq(),
+          ev("session.execution.succeeded", { sessionID: SESSION }),
+        ],
+        {
           modelSelection: trialSelection,
-          runtimePolicy: policy(),
-        };
-        const harness = yield* AdapterHarness.open(adapter, input);
-        const thread = yield* harness.ensureThread(input);
-        const turn = yield* thread.startTurn("hi");
-        const terminal = yield* turn.awaitTerminal();
-        if (outcome === "completed") {
-          assert.strictEqual(terminal.status, "completed");
-          assert.deepStrictEqual(order, ["admission", "unit ended", "admission", "copy-back"]);
-        } else {
-          assert.strictEqual(terminal.status, "failed");
-          assert.strictEqual(terminal.failure?.code, outcome);
-          assert.deepStrictEqual(order, ["admission", "unit ended"]);
+          makeTrialServer: trialServer({
+            checkAdmission: Effect.sync(() => {
+              order.push("admission");
+            }),
+            finishTests: Effect.sync((): TrialTestOutcome => {
+              order.push("unit ended");
+              return outcome === "not-started"
+                ? { outcome }
+                : { outcome, durationMs: 5, peakMemoryBytes: 1_024 };
+            }),
+            writeBack: Effect.sync(() => {
+              order.push("copy-back");
+            }),
+          }),
+        },
+      );
+      const input = {
+        threadId,
+        providerSessionId,
+        modelSelection: trialSelection,
+        runtimePolicy: policy(),
+      };
+      const harness = yield* AdapterHarness.open(adapter, input);
+      const thread = yield* harness.ensureThread(input);
+      const turn = yield* thread.startTurn("hi");
+      const terminal = yield* turn.awaitTerminal();
+      if (outcome === "completed") {
+        assert.strictEqual(terminal.status, "completed");
+        assert.deepStrictEqual(order, ["admission", "unit ended", "admission", "copy-back"]);
+      } else {
+        assert.strictEqual(terminal.status, "failed");
+        assert.strictEqual(
+          terminal.failure?.code,
+          outcome === "not-started" ? "safety-failure" : outcome,
+        );
+        assert.deepStrictEqual(order, ["admission", "unit ended"]);
+      }
+      const later = yield* thread.startTurn("again").pipe(Effect.flip);
+      assert.include(JSON.stringify(later), "Start a new trial thread");
+      const resumed = yield* adapter
+        .openSession({
+          ...input,
+          runtimePolicy: { ...input.runtimePolicy, openCodeTrialPriorStop: false },
+          resumeFromSession: harness.session.providerSession,
+        })
+        .pipe(Effect.flip);
+      assert.include(JSON.stringify(resumed), "cannot be resumed");
+      if (outcome === "completed") {
+        const restarted = yield* openCode2ReplayAdapter([], {
+          modelSelection: trialSelection,
+          makeTrialServer: trialServer({ checkAdmission: Effect.void, writeBack: Effect.void }),
+        });
+        for (const stopped of [false, true]) {
+          const refusal = yield* restarted
+            .openSession({
+              ...input,
+              runtimePolicy: { ...input.runtimePolicy, openCodeTrialPriorStop: stopped },
+              resumeFromSession: harness.session.providerSession,
+            })
+            .pipe(Effect.flip);
+          assert.include(JSON.stringify(refusal), "cannot be resumed");
         }
-        const later = yield* thread.startTurn("again").pipe(Effect.flip);
-        assert.include(JSON.stringify(later), "Start a new trial thread");
-        const resumed = yield* adapter
-          .openSession({
-            ...input,
-            resumeFromSession: harness.session.providerSession,
-          })
-          .pipe(Effect.flip);
-        assert.include(JSON.stringify(resumed), "cannot be resumed");
-      }),
+      }
+    }),
   );
   it.effect("keeps MCP credentials out of trials and rechecks admission during a session", () =>
     Effect.gen(function* () {

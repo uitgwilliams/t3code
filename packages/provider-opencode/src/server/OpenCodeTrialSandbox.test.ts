@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Drives the actual Linux mount profile with a mock OpenCode binary.
+import { MessageId } from "@t3tools/contracts/baseSchemas";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeDgram from "node:dgram";
@@ -15,6 +16,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
 import * as Scope from "effect/Scope";
 import * as Exit from "effect/Exit";
@@ -465,7 +467,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
       yield* fs.makeDirectory(stateInsideCopy);
       yield* fs.symlink(stateInsideCopy, alias);
       const stateFolders = [base, NodePath.join(base, "repo"), alias];
-      for (const state of stateFolders) yield* Sandbox.writeClaimMarker(state, "fixture").record;
+      for (const state of stateFolders) yield* Sandbox.writeClaimMarker(state, "fixture").record();
       const [markerName] = yield* fs.readDirectory(alias);
       assert(markerName !== undefined);
       const hostMarker = NodePath.join(base, markerName);
@@ -480,12 +482,23 @@ it.live.skipIf(skipWithoutRwSandbox)(
       assert(tests !== undefined);
       const resultFile = NodePath.join(tests.limits.directory, "fixture-result");
       yield* fs.writeFileString(resultFile, "host result");
-      const record = Sandbox.writeClaimMarker(alias, "new-thread").record;
+      const marker = Sandbox.writeClaimMarker(alias, "new-thread");
+      const record = (claim: string) =>
+        marker.record({
+          claim,
+          sessionId: "session",
+          messageId: MessageId.make("first-admitted"),
+        });
       yield* trial.checkInputs(leadClaim([`server-state/${markerName}`]), [], {
         continuing: false,
         recordClaim: record,
       });
       yield* trial.checkInputs("Continue", [], { continuing: true, recordClaim: record });
+      assert.isUndefined(
+        yield* marker.recover("session", fixture.cwd, () =>
+          Effect.succeed(leadClaim([`server-state/${markerName}`])),
+        ),
+      );
       const copiedMarker = NodePath.join(stateInsideCopy, markerName);
       const hostPaths = [
         hostMarker,
@@ -541,7 +554,7 @@ it.live.skipIf(skipWithoutRwSandbox)(
 
       const controlDir = NodePath.join(base, "writable-control");
       yield* fs.makeDirectory(controlDir);
-      yield* Sandbox.writeClaimMarker(controlDir, "fixture").record;
+      yield* Sandbox.writeClaimMarker(controlDir, "fixture").record();
       const checkControl = checkHostFile(NodePath.join(controlDir, markerName));
       yield* launch(
         ["delete", `/tmp/writable-control/${markerName}`],
@@ -555,6 +568,92 @@ it.live.skipIf(skipWithoutRwSandbox)(
       assert.include(write.failure.message, "task worktree changed while the trial ran");
       assert.strictEqual(yield* fs.readFileString(copiedMarker), "");
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutRwSandbox)("records the first screened claim after a refused input", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    const marker = Sandbox.writeClaimMarker(NodePath.dirname(fixture.worktreesRoot), "first-claim");
+    const trial = yield* Sandbox.prepare({ ...fixture, mode: "opencode-trial-rw-sandbox" });
+    const refusedId = MessageId.make("refused");
+    const admittedId = MessageId.make("admitted");
+    const laterId = MessageId.make("later");
+    const messages = new Map([
+      [refusedId, `${leadClaim(["edit.txt"])}\nRead .env.`],
+      [admittedId, leadClaim(["trial-output.txt"])],
+      [laterId, leadClaim(["trial-output.txt"])],
+    ]);
+    const screen = (messageId: MessageId) =>
+      trial.checkInputs(messages.get(messageId)!, [], {
+        continuing: false,
+        recordClaim: (claim) => marker.record({ sessionId: "session", messageId, claim }),
+      });
+    assert.include(
+      (yield* screen(refusedId).pipe(Effect.flip)).detail,
+      "protected or omitted path",
+    );
+    assert.strictEqual(yield* marker.status, "absent");
+    yield* screen(admittedId);
+    yield* screen(laterId);
+    const recovered = yield* marker.recover("session", fixture.cwd, (id) => {
+      assert.strictEqual(id, admittedId);
+      return Effect.succeed(messages.get(id));
+    });
+    assert.deepEqual(recovered?.claim, {
+      repo: "owner/project",
+      paths: new Set(["trial-output.txt"]),
+    });
+    messages.delete(admittedId);
+    assert.isUndefined(
+      yield* marker.recover("session", fixture.cwd, (id) => Effect.succeed(messages.get(id))),
+    );
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutRwSandbox)(
+  "uses an ordinary trial if an image cache path is missing",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const image = yield* preparedImage(fixture);
+      const prepared = yield* image.readTestSupport();
+      yield* fs.remove(NodePath.join(prepared.nodeModules[0]!.source, ".vite"));
+      const warnings: Array<unknown> = [];
+      const logger = Logger.make(({ message }) => {
+        if (Array.isArray(message) && message[0] === "OpenCode test support is off.")
+          warnings.push(message[1]);
+      });
+      const trial = yield* Sandbox.prepare({
+        ...fixture,
+        ...image,
+        mode: "opencode-trial-rw-sandbox",
+      }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+      assert.isUndefined(trial.tests);
+      assert.deepStrictEqual(warnings, [
+        { reason: "mount-preparation", missingCache: "node_modules/.vite" },
+      ]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutRwSandbox)("keeps the same claim when preparing a follow-up", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    const priorClaim = {
+      repo: "owner/project",
+      paths: new Set(["source.txt"]),
+    };
+    const trial = yield* Sandbox.prepare({
+      ...fixture,
+      priorClaim,
+      mode: "opencode-trial-rw-sandbox",
+    });
+    yield* trial.checkInputs("Read source.txt.", []);
+    const changed = yield* trial
+      .checkInputs('Lead claim: {"repo":"owner/project","paths":["owner/project:other.txt"]}', [])
+      .pipe(Effect.flip);
+    assert.include(changed.detail, "cannot change the admitted claim");
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.live.skipIf(skipWithoutRwSandbox)("never reads an old result for a fresh job", () =>

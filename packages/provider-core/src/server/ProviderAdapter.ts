@@ -83,6 +83,7 @@ export const ProviderAdapterRuntimePolicy = Schema.Struct({
   maxRuntimeMode: Schema.optional(RuntimeMode),
   workspace: Schema.optional(ProviderAdapterRuntimeWorkspace),
   openCodeTrialWorktree: Schema.optional(Schema.String),
+  openCodeTrialPriorStop: Schema.optional(Schema.Boolean),
   /**
    * Variables the workspace adds to the agent's processes, such as `GH_TOKEN` for the GitHub
    * login Settings chose for its repository. Secret until the adapter hands them to a process.
@@ -91,6 +92,7 @@ export const ProviderAdapterRuntimePolicy = Schema.Struct({
   environment: Schema.optional(Schema.Record(Schema.String, Schema.Redacted(Schema.String))),
 });
 export type ProviderAdapterRuntimePolicy = typeof ProviderAdapterRuntimePolicy.Type;
+export const OPENCODE_TRIAL_TEST_STATUS = "opencode-trial-test";
 
 /** The policy's workspace variables as plain values, for a process's environment. */
 export function runtimePolicyEnvironment(
@@ -602,6 +604,7 @@ export class ProviderAdapterProtocolError extends Schema.TaggedError<ProviderAda
     driver: ProviderDriverKind,
     detail: Schema.String,
     reason: Schema.optional(ProviderAdapterFailureReason),
+    openCodeTrialEnded: Schema.optional(Schema.Boolean),
     cause: Schema.optional(Schema.Defect()),
     payload: Schema.optional(Schema.Unknown),
   },
@@ -657,6 +660,10 @@ export interface ProviderAdapterOpenSessionInput {
   readonly backgroundCompaction?: Effect.Effect<boolean>;
   readonly resumeFromSession?: OrchestrationV2ProviderSession;
   readonly initialNativeThreadId?: string;
+  readonly readOpenCodeTrialMessage?: (
+    messageId: MessageId,
+    requireCleanHistory: boolean,
+  ) => Effect.Effect<string | undefined>;
   /**
    * Fail when `initialNativeThreadId` cannot be loaded instead of opening another session. For a
    * caller with nothing to carry into a replacement: a history read, or an import T3 holds no copy of.

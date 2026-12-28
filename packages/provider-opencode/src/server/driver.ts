@@ -493,7 +493,7 @@ export const OpenCodeDriver: ProviderDriver<
     const makeTrialServer: OpenCode2Adapter.MakeTrialServer = Effect.fn(
       "OpenCodeDriver.makeTrialServer",
     )(
-      function* (mode, policy, model, level, sessionId) {
+      function* (mode, policy, model, level, trialKey, priorClaim) {
         if (effectiveConfig.serverUrl.trim() !== "") {
           return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
             operation: "trialSandbox",
@@ -525,9 +525,10 @@ export const OpenCodeDriver: ProviderDriver<
           environment: processEnv,
           extraProtectedPathGlobs: config.extraProtectedPathGlobs,
           readTestSupport: host.readOpenCodeTestSupport,
+          ...(priorClaim === undefined ? {} : { priorClaim }),
           resultsDirectory: OpenCodeTrialSandbox.trialResultsDirectory(
             host.paths.stateDir,
-            sessionId,
+            trialKey,
           ),
         }).pipe(
           Effect.tapError((cause) =>

@@ -374,6 +374,7 @@ export const openCode2ReplayAdapter = (
     readonly borrowers?: { current: number };
     readonly replayGate?: ProviderReplayGate;
     readonly attachmentsDir?: string;
+    readonly stateDir?: string;
     readonly resolveExtractedTextPath?: (path: string) => Effect.Effect<string | undefined>;
     readonly fileSystem?: FileSystem.FileSystem;
     readonly makeTrialServer?: (
@@ -384,7 +385,7 @@ export const openCode2ReplayAdapter = (
 ) =>
   Effect.gen(function* () {
     const fileSystem = options?.fileSystem ?? (yield* FileSystem.FileSystem);
-    return yield* makeReplayAdapter(
+    const adapter = makeReplayAdapter(
       {
         provider: OPENCODE_PROVIDER,
         protocol: OPENCODE2_HTTP_PROTOCOL,
@@ -394,6 +395,14 @@ export const openCode2ReplayAdapter = (
       },
       options,
     ).pipe(Effect.provideService(FileSystem.FileSystem, fileSystem));
+    if (options?.stateDir === undefined) return yield* adapter;
+    const host = yield* ProviderHost.ProviderHost;
+    return yield* adapter.pipe(
+      Effect.provideService(ProviderHost.ProviderHost, {
+        ...host,
+        paths: { ...host.paths, stateDir: options.stateDir },
+      }),
+    );
   }).pipe(
     Effect.provide(
       Layer.mergeAll(

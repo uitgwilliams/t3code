@@ -299,6 +299,7 @@ export interface ProviderSessionManagerV2Shape {
     readonly initialTurnAllowsPromptSuggestions?: boolean;
     readonly resumeFromSession?: OrchestrationV2ProviderSession;
     readonly initialNativeThreadId?: string;
+    readonly readOpenCodeTrialMessage?: ProviderAdapter.ProviderAdapterOpenSessionInput["readOpenCodeTrialMessage"];
     readonly requireExistingSession?: boolean;
     readonly initialProviderItemIdentityVersion?: 2;
   }) => Effect.Effect<
@@ -415,6 +416,7 @@ interface LiveSessionEntry {
   readonly readyCompactions: Ref.Ref<ReadonlySet<string>>;
   readonly requestEventPermit: Semaphore.Semaphore;
   readonly scope: Scope.Closeable;
+  readonly closed: Deferred.Deferred<void>;
   /** Increases with every open, so a late release can tell a replacement took its session id. */
   readonly openGeneration: number;
   readonly requestIdleRelease: Deferred.Deferred<void> | undefined;
@@ -4051,6 +4053,19 @@ export const layerWithOptions = (
               }
               if (existing !== undefined) {
                 yield* checkDriver(target, existing.runtime.driver);
+                if (
+                  isOpenCodeTrial &&
+                  existing.runtime.providerSession.status === "stopped" &&
+                  existing.runtime.providerSession.extensionStatuses?.some(
+                    ({ key }) => key === ProviderAdapter.OPENCODE_TRIAL_TEST_STATUS,
+                  )
+                ) {
+                  yield* Deferred.await(existing.closed).pipe(
+                    Effect.timeout(RELEASE_SCOPE_CLOSE_TIMEOUT_MS),
+                    Effect.mapError((cause) => new ProviderSessionOpenError({ ...target, cause })),
+                  );
+                  existing = (yield* Ref.get(sessions)).get(key);
+                }
               }
               if (existing?.runtime.releaseOnNetworkChange) {
                 const now = yield* internetAddress;
@@ -4190,6 +4205,9 @@ export const layerWithOptions = (
                     ...(input.initialNativeThreadId === undefined
                       ? {}
                       : { initialNativeThreadId: input.initialNativeThreadId }),
+                    ...(input.readOpenCodeTrialMessage === undefined
+                      ? {}
+                      : { readOpenCodeTrialMessage: input.readOpenCodeTrialMessage }),
                     ...(input.requireExistingSession === true
                       ? { requireExistingSession: true }
                       : {}),
@@ -4268,6 +4286,7 @@ export const layerWithOptions = (
                 readyCompactions,
                 requestEventPermit: yield* Semaphore.make(1),
                 scope: sessionScope,
+                closed: sessionClosed,
                 openGeneration: yield* Ref.updateAndGet(openGenerations, (last) => last + 1),
                 requestIdleRelease,
                 superseded,
