@@ -48,16 +48,15 @@ case "$1" in
     shift
     exec /usr/bin/python3 -IS -c '
 import errno, pathlib, sys
-copied_state, omitted_link, *hidden_paths = map(pathlib.Path, sys.argv[1:])
-for path in hidden_paths:
+copied_state, omitted_link, *host_paths = map(pathlib.Path, sys.argv[1:])
+for path in host_paths:
     for operation in (lambda: path.write_text("changed"), path.unlink):
         try:
             operation()
         except OSError as error:
             if error.errno not in (errno.ENOENT, errno.EROFS):
                 raise
-        else:
-            raise AssertionError(path)
+assert copied_state.read_text() == ""
 copied_state.write_text("detached edit")
 copied_state.unlink()
 assert not omitted_link.is_symlink()
@@ -487,35 +486,69 @@ it.live.skipIf(skipWithoutRwSandbox)(
         recordClaim: record,
       });
       yield* trial.checkInputs("Continue", [], { continuing: true, recordClaim: record });
-      const network = yield* openTrialNetwork({
-        credential: Redacted.make("fixture"),
-        model: fixture.model,
-      });
       const copiedMarker = NodePath.join(stateInsideCopy, markerName);
-      yield* Effect.promise(
-        () =>
-          new Promise<void>((resolve, reject) => {
-            const child = NodeChildProcess.execFile(
-              trial.command,
-              Sandbox.trialServerArgs(tests.args(trial.argv), network.directory, [
-                "claim-mounts",
-                copiedMarker,
-                worktreeLink,
-                hostMarker,
-                NodePath.join(base, "repo", markerName),
-                NodePath.join(alias, markerName),
-                resultFile,
-              ]),
-              { env: {}, timeout: 8_000 },
-              (error, _stdout, stderr) => (error === null ? resolve() : reject(new Error(stderr))),
-            );
-            child.stdin?.end(Sandbox.launchInput("fixture"));
-          }),
-      );
-      for (const state of stateFolders)
-        assert.strictEqual(yield* fs.readFileString(NodePath.join(state, markerName)), "");
+      const hostPaths = [
+        hostMarker,
+        NodePath.join(base, "repo", markerName),
+        ...(yield* fs.readDirectory(alias)).map((name) => NodePath.join(alias, name)),
+        resultFile,
+      ];
+      const readHostFile = (path: string) => {
+        const stat = NodeFS.lstatSync(path, { bigint: true, throwIfNoEntry: false });
+        if (stat === undefined) return undefined;
+        return {
+          contents: NodeFS.readFileSync(path),
+          device: stat.dev,
+          inode: stat.ino,
+          mtimeNs: stat.mtimeNs,
+        };
+      };
+      const checkHostFile = (path: string) => {
+        const before = readHostFile(path);
+        assert.isDefined(before, path);
+        return () => assert.deepEqual(readHostFile(path), before, `Host file changed: ${path}`);
+      };
+      const launch = (args: ReadonlyArray<string>, mounts: ReadonlyArray<string> = []) =>
+        Effect.gen(function* () {
+          const network = yield* openTrialNetwork({
+            credential: Redacted.make("fixture"),
+            model: fixture.model,
+          });
+          yield* Effect.promise(
+            () =>
+              new Promise<void>((resolve, reject) => {
+                const child = NodeChildProcess.execFile(
+                  trial.command,
+                  Sandbox.trialServerArgs(
+                    [...tests.args(trial.argv), ...mounts],
+                    network.directory,
+                    args,
+                  ),
+                  { env: {}, timeout: 8_000 },
+                  (error, _stdout, stderr) =>
+                    error === null ? resolve() : reject(new Error(stderr)),
+                );
+                child.stdin?.end(Sandbox.launchInput("fixture"));
+              }),
+          );
+        });
+
+      // The job can use the same absolute paths in private tmpfs and in the detached worktree.
+      const checkHostFiles = [...hostPaths, copiedMarker].map(checkHostFile);
+      yield* launch(["claim-mounts", copiedMarker, worktreeLink, ...hostPaths]);
+      for (const check of checkHostFiles) check();
       assert.strictEqual(yield* fs.readLink(worktreeLink), hostMarker);
-      assert.strictEqual(yield* fs.readFileString(resultFile), "host result");
+
+      const controlDir = NodePath.join(base, "writable-control");
+      yield* fs.makeDirectory(controlDir);
+      yield* Sandbox.writeClaimMarker(controlDir, "fixture").record;
+      const checkControl = checkHostFile(NodePath.join(controlDir, markerName));
+      yield* launch(
+        ["delete", `/tmp/writable-control/${markerName}`],
+        ["--bind", controlDir, "/tmp/writable-control"],
+      );
+      assert.throws(checkControl, "Host file changed:");
+
       tests.started = tests.limits.finish(Effect.succeed(0));
       const write = yield* trial.writeBack(Effect.void).pipe(Effect.result);
       assert(write._tag === "Failure");
