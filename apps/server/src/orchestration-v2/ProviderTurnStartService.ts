@@ -2666,7 +2666,7 @@ export const layer: Layer.Layer<
           projection.runs.find(
             (source) =>
               source.id === runId &&
-              source.ordinal >= handoff.coveredRunOrdinals.from &&
+              source.ordinal >= Math.max(contextBoundary, handoff.coveredRunOrdinals.from) &&
               source.ordinal < run.ordinal &&
               source.status !== "rolled_back",
           )?.ordinal;
@@ -2704,6 +2704,28 @@ export const layer: Layer.Layer<
           sideChatHandoff ??= settledThreadContext(handoff).findLast(isSideChatHandoff);
         }
       };
+      // A refused recovery prompt leaves its summary unsent and restores merge-backs to
+      // their old delivery records. Carry them with the summary until the new session takes it.
+      const pendingRecovery = handoffs.findLast(
+        (handoff) =>
+          handoff.delivery === undefined &&
+          handoff.strategy === "full_thread_summary" &&
+          handoff.fromProviderThreadIds.length === 1 &&
+          handoff.fromProviderThreadIds[0] === handoff.toProviderThreadId &&
+          handoff.transferId != null &&
+          projection.contextTransfers.some(
+            (transfer) =>
+              transfer.id === handoff.transferId && transfer.type === "provider_handoff",
+          ),
+      );
+      if (pendingRecovery !== undefined && run.freshContext !== true) {
+        effectiveHandoffs = [
+          ...settledThreadContext(pendingRecovery).filter(
+            (candidate) => !isSideChatHandoff(candidate),
+          ),
+          ...effectiveHandoffs,
+        ];
+      }
       let resumedRetryHandoff: Effect.Success<ReturnType<typeof prepareRetryHandoff>> | undefined;
       let resumedHandoffContext: ReturnType<typeof handoffContextForThread> | undefined;
       let portableForkFallback: OrchestrationV2ContextHandoff | undefined;
@@ -3217,7 +3239,7 @@ export const layer: Layer.Layer<
           resumedHandoffContext = context;
           resumedRetryHandoff = yield* prepareRetryHandoff(context);
           const fits = yield* deliverContextHandoffs({
-            handoffs: [...handoffs, ...resumedRetryHandoff.handoffs],
+            handoffs: [...effectiveHandoffs, ...resumedRetryHandoff.handoffs],
             threadHandoffCap: projection.thread.handoffTokenCap,
             capApplies,
             providerThread: { ...resumed.success, id: providerThread.id },
