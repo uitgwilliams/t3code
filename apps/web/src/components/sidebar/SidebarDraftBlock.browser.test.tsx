@@ -3,7 +3,7 @@ import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environ
 import { EnvironmentId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { Profiler, type DragEvent as ReactDragEvent } from "react";
 import { expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { cdp, userEvent } from "vite-plus/test/browser";
 
 import { act, render } from "../../../test/render";
 import { formatAssistantCitationForComposer } from "../../composer-logic";
@@ -139,6 +139,60 @@ it("lays a right-to-left project name out right to left beside the draft preview
   });
 
   await expect.element(screen.getByText(projectName)).toHaveAttribute("dir", "rtl");
+});
+
+it("keeps long project names clear of the discard button on touch screens", async () => {
+  using stack = new DisposableStack();
+  const initial = useComposerDraftStore.getState();
+  stack.defer(() => useComposerDraftStore.setState(initial, true));
+  useComposerDraftStore.setState({
+    draftsByThreadKey: {},
+    draftThreadsByThreadKey: {},
+    logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+  });
+  const style = document.createElement("style");
+  style.textContent = appCss;
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  const session = cdp();
+  await session.send("Emulation.setTouchEmulationEnabled", { enabled: true });
+  try {
+    const environmentId = EnvironmentId.make("draft-touch-environment");
+    const names = [
+      "مشروع الموقع الجديد طويل للغاية للاختبار",
+      "A very long project name for testing truncation",
+    ];
+    const projectNames = new Map<string, string>();
+    for (const [index, name] of names.entries()) {
+      const projectId = ProjectId.make(`draft-touch-project-${index}`);
+      const draftId = DraftId.make(`draft-touch-${index}`);
+      projectNames.set(`${environmentId}:${projectId}`, name);
+      initial.setProjectDraftThreadId(scopeProjectRef(environmentId, projectId), draftId);
+      initial.setPrompt(draftId, `Draft ${index}`);
+    }
+    await using screen = await render(
+      <SharedTooltipProvider>
+        <ul className="w-64">
+          <DraftBlock projectDisplayNameByKey={projectNames} />
+        </ul>
+      </SharedTooltipProvider>,
+    );
+    expect(matchMedia("(pointer: coarse)").matches).toBe(true);
+    for (const [index, name] of names.entries()) {
+      const row = screen.getByRole("button", { name: new RegExp(`^Draft ${index}`) });
+      const label = row.getByText(name).element();
+      const button = row.getByRole("button", { name: "Discard draft" }).element();
+      const range = document.createRange();
+      range.selectNodeContents(label);
+      const textRight = Math.min(
+        range.getBoundingClientRect().right,
+        label.getBoundingClientRect().right,
+      );
+      expect(textRight).toBeLessThanOrEqual(button.getBoundingClientRect().left);
+    }
+  } finally {
+    await session.send("Emulation.setTouchEmulationEnabled", { enabled: false });
+  }
 });
 
 it("does not re-render while typing in the open draft", async () => {
