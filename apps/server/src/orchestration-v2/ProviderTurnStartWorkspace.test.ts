@@ -21,6 +21,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
+import * as Tracer from "effect/Tracer";
 
 import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -331,42 +332,208 @@ it.effect("leaves a managed non-Git directory with user files intact", () =>
   }).pipe(Effect.provide(layerTest)),
 );
 
-it.effect("keeps setup pending for a read-only trial after restoring for a write trial", () =>
+const openCodeInstance = ProviderInstanceId.make("opencode");
+const openCodeDriver = ProviderDriverKind.make("opencode");
+const ordinaryOpenCode = { instanceId: openCodeInstance, model: "test-model" };
+
+function workspaceTurnRuntime(worktreesDir: string, worktreePath: string) {
+  const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+  const adapters = ProviderAdapterRegistry.layerFromAdapters([
+    McpToolkitSupport.makeScriptedProviderAdapter({
+      instanceId: openCodeInstance,
+      driver: openCodeDriver,
+      model: ordinaryOpenCode.model,
+      cwd: worktreePath,
+      capabilities: CodexProviderCapabilities,
+      turns,
+    }),
+  ]);
+  const runtime = ProviderReplayHarness.layerWithRegistry({ name: "restore-worktree" }, adapters, {
+    databaseLayer: SqlitePersistence.layerMemory,
+    runEffectWorker: false,
+    settings: {
+      worktreesDirectory: worktreesDir,
+      providerInstances: { [openCodeInstance]: { driver: openCodeDriver, enabled: true } },
+    },
+  });
+  let setupCalls = 0;
+  const tracer = Tracer.make({
+    span(options) {
+      if (options.name === "ThreadWorktreeRestore.runSetupOnce") setupCalls += 1;
+      return new Tracer.NativeSpan(options);
+    },
+  });
+  return {
+    layer: Layer.merge(runtime, ProviderTurnStartFixtures.layer),
+    tracer,
+    turns,
+    setupCalls: () => setupCalls,
+  };
+}
+
+const sendWorkspaceMessage = (
+  orchestrator: Orchestrator.OrchestratorV2["Service"],
+  threadId: ThreadId,
+  message: string,
+  modelSelection: ModelSelection,
+) =>
+  orchestrator.dispatch({
+    type: "message.dispatch",
+    commandId: CommandId.make(`send:${message}`),
+    threadId,
+    messageId: MessageId.make(message),
+    text: message,
+    attachments: [],
+    modelSelection,
+    preserveThreadModelSelection: true,
+    dispatchMode: { type: "start_immediately" },
+    createdBy: "user",
+    creationSource: "web",
+  });
+
+it.effect.each(["write trial", "read-only trial"] as const)(
+  "keeps setup pending when a %s restores a worktree used by a write trial",
+  (restoredBy) =>
+    Effect.gen(function* () {
+      const { fs, path, git, workspaceRoot, worktreesDir, worktreePath, thread } = yield* fixture;
+      yield* git(workspaceRoot, ["branch", thread.branch]);
+      const recreateOnWrite = restoredBy === "write trial";
+      if (!recreateOnWrite) {
+        yield* git(workspaceRoot, ["worktree", "add", worktreePath, thread.branch]);
+      }
+      const selection = (...modes: ReadonlyArray<string>): ModelSelection => ({
+        ...ordinaryOpenCode,
+        options: modes.map((value) => ({ id: OPENCODE_TRIAL_SANDBOX_OPTION, value })),
+      });
+      const readOnly = selection("opencode-trial-ro");
+      const writeTrial = selection("opencode-trial-rw-sandbox");
+      const { layer, tracer, turns, setupCalls } = workspaceTurnRuntime(worktreesDir, worktreePath);
+      yield* Effect.gen(function* () {
+        const projectService = yield* ProjectService.ProjectService;
+        yield* projectService.create({
+          commandId: CommandId.make("restore-project"),
+          projectId: thread.projectId,
+          title: "Workspace",
+          workspaceRoot,
+        });
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const restore = yield* WorktreeRestore.ThreadWorktreeRestore;
+        const parentId = ThreadId.make("restore-parent");
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("restore-parent"),
+          threadId: parentId,
+          projectId: thread.projectId,
+          title: "Delegate a trial",
+          modelSelection: ordinaryOpenCode,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* sendWorkspaceMessage(orchestrator, parentId, "Delegate", ordinaryOpenCode);
+        yield* worker.drain();
+        const parentRun = (yield* orchestrator.getThreadProjection(parentId)).runs[0]!;
+        const { storedEvents } = yield* orchestrator.dispatch({
+          type: "delegated_task.request",
+          commandId: CommandId.make("delegate-write-trial"),
+          parentThreadId: parentId,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+          task: "Write",
+          modelSelection: writeTrial,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+          completionWake: "settled_only",
+          createdBy: "agent",
+          creationSource: "mcp",
+        });
+        const child = storedEvents.find(({ event }) => event.type === "run.created")?.event;
+        assert.isDefined(child);
+        if (child?.type !== "run.created") return yield* Effect.die("Trial run was not created");
+        const threadId = child.payload.threadId;
+        yield* orchestrator.dispatch({
+          type: "thread.metadata.update",
+          commandId: CommandId.make("bind-trial-worktree"),
+          threadId,
+          branch: thread.branch,
+          worktreePath,
+        });
+        assert.equal(yield* fs.exists(worktreePath), !recreateOnWrite);
+        yield* orchestrator.dispatch({
+          type: "prepared-run.release",
+          commandId: CommandId.make("release-trial"),
+          threadId,
+          runId: child.payload.id,
+        });
+        yield* worker.drain();
+        assert.isTrue(yield* fs.exists(path.join(worktreePath, ".git")));
+        assert.equal(
+          (yield* restore.pendingSetup(thread))?.worktreePath,
+          recreateOnWrite ? worktreePath : undefined,
+        );
+
+        const childTurns = () => turns.filter(({ turn }) => turn.threadId === threadId);
+        assert.lengthOf(childTurns(), 1);
+        const fileName = "trial-output.txt";
+        yield* fs.writeFileString(path.join(worktreePath, fileName), "written by the trial\n");
+        yield* git(worktreePath, ["add", fileName]);
+        yield* git(worktreePath, ["commit", "-m", "Save trial output"]);
+        const { turn, events } = childTurns()[0]!;
+        yield* Queue.offer(events, {
+          type: "turn.terminal",
+          driver: openCodeDriver,
+          providerTurnId: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
+          providerThreadId: turn.providerThread.id,
+          runOrdinal: turn.runOrdinal,
+          status: "completed",
+          failure: null,
+          threadDisposition: "reusable",
+        });
+        yield* orchestrator
+          .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "run.updated" })
+          .pipe(
+            Stream.filter(
+              ({ event }) => event.type === "run.updated" && event.payload.status === "completed",
+            ),
+            Stream.runHead,
+          );
+        yield* worker.drain();
+        if (!recreateOnWrite) {
+          yield* git(workspaceRoot, ["worktree", "remove", worktreePath]);
+          assert.isFalse(yield* fs.exists(worktreePath));
+        }
+        yield* sendWorkspaceMessage(orchestrator, threadId, "Read", readOnly);
+        yield* orchestrator.resumeQueuedRuns;
+        yield* worker.drain();
+        const projection = yield* orchestrator.getThreadProjection(threadId);
+        const followUp = projection.runs.at(-1);
+        const failure = projection.turnItems.findLast((item) => item.type === "error")?.failure;
+        assert.deepEqual(followUp?.modelSelection, readOnly);
+        assert.lengthOf(childTurns(), 2, failure?.message ?? followUp?.status);
+        assert.equal(
+          yield* fs.readFileString(path.join(worktreePath, fileName)),
+          "written by the trial\n",
+        );
+        assert.equal((yield* restore.pendingSetup(thread))?.worktreePath, worktreePath);
+        assert.equal(setupCalls(), 0);
+      }).pipe(Effect.provide(layer), Effect.withTracer(tracer), Effect.withTracerEnabled(true));
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("runs pending setup once for ordinary turns sharing a restored checkout", () =>
   Effect.gen(function* () {
-    const { fs, path, git, workspaceRoot, worktreesDir, worktreePath, thread } = yield* fixture;
-    yield* git(workspaceRoot, ["branch", thread.branch]);
-    const instanceId = ProviderInstanceId.make("opencode");
-    const driver = ProviderDriverKind.make("opencode");
-    const selection = (mode: "opencode-trial-ro" | "opencode-trial-rw-sandbox") => ({
-      instanceId,
-      model: "test-model",
-      options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: mode }],
-    });
-    const readOnly = selection("opencode-trial-ro");
-    const writeTrial = selection("opencode-trial-rw-sandbox");
-    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
-    const adapters = ProviderAdapterRegistry.layerFromAdapters([
-      McpToolkitSupport.makeScriptedProviderAdapter({
-        instanceId,
-        driver,
-        model: readOnly.model,
-        cwd: worktreePath,
-        capabilities: CodexProviderCapabilities,
-        turns,
-      }),
-    ]);
-    const database = SqlitePersistence.layerMemory;
-    const runtime = ProviderReplayHarness.layerWithRegistry({ name: "trial-restore" }, adapters, {
-      databaseLayer: database,
-      runEffectWorker: false,
-      settings: {
-        worktreesDirectory: worktreesDir,
-        providerInstances: { [instanceId]: { driver, enabled: true } },
-      },
-    });
+    const { fs, git, workspaceRoot, worktreesDir, worktreePath, thread } = yield* fixture;
+    yield* git(workspaceRoot, ["worktree", "add", "-b", thread.branch, worktreePath]);
+    yield* git(workspaceRoot, ["worktree", "remove", worktreePath]);
+    const { layer, tracer, turns, setupCalls } = workspaceTurnRuntime(worktreesDir, worktreePath);
     yield* Effect.gen(function* () {
-      const projectService = yield* ProjectService.ProjectService;
-      yield* projectService.create({
+      const projects = yield* ProjectService.ProjectService;
+      yield* projects.create({
         commandId: CommandId.make("restore-project"),
         projectId: thread.projectId,
         title: "Workspace",
@@ -375,108 +542,34 @@ it.effect("keeps setup pending for a read-only trial after restoring for a write
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
       const restore = yield* WorktreeRestore.ThreadWorktreeRestore;
-      const parentId = ThreadId.make("restore-parent");
-      const ordinary = { instanceId, model: readOnly.model };
-      yield* orchestrator.dispatch({
-        type: "thread.create",
-        commandId: CommandId.make("restore-parent"),
-        threadId: parentId,
-        projectId: thread.projectId,
-        title: "Delegate a trial",
-        modelSelection: ordinary,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        branch: null,
-        worktreePath: null,
-        createdBy: "user",
-        creationSource: "web",
-      });
-      const send = (threadId: ThreadId, message: string, modelSelection: ModelSelection) =>
-        orchestrator.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make(`send:${message}`),
+      assert.isFalse(yield* fs.exists(worktreePath));
+      yield* restore.restore(thread);
+      assert.equal((yield* restore.pendingSetup(thread))?.worktreePath, worktreePath);
+
+      for (const turnName of ["first", "second"]) {
+        const threadId = ThreadId.make(turnName);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make(`create:${turnName}`),
           threadId,
-          messageId: MessageId.make(message),
-          text: message,
-          attachments: [],
-          modelSelection,
-          preserveThreadModelSelection: true,
-          dispatchMode: { type: "start_immediately" },
+          projectId: thread.projectId,
+          title: turnName,
+          modelSelection: ordinaryOpenCode,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: thread.branch,
+          worktreePath,
           createdBy: "user",
           creationSource: "web",
         });
-      yield* send(parentId, "Delegate", ordinary);
-      yield* worker.drain();
-      const parentRun = (yield* orchestrator.getThreadProjection(parentId)).runs[0]!;
-      const { storedEvents } = yield* orchestrator.dispatch({
-        type: "delegated_task.request",
-        commandId: CommandId.make("delegate-write-trial"),
-        parentThreadId: parentId,
-        parentRunId: parentRun.id,
-        parentNodeId: parentRun.rootNodeId!,
-        task: "Write",
-        modelSelection: writeTrial,
-        runtimeMode: "full-access",
-        interactionMode: "default",
-        workspaceStrategy: { type: "worktree", baseRef: "main" },
-        completionWake: "settled_only",
-        createdBy: "agent",
-        creationSource: "mcp",
-      });
-      const child = storedEvents.find(({ event }) => event.type === "run.created")?.event;
-      assert.isDefined(child);
-      if (child?.type !== "run.created") return yield* Effect.die("Trial run was not created");
-      const threadId = child.payload.threadId;
-      yield* orchestrator.dispatch({
-        type: "thread.metadata.update",
-        commandId: CommandId.make("bind-trial-worktree"),
-        threadId,
-        branch: thread.branch,
-        worktreePath,
-      });
-      assert.isFalse(yield* fs.exists(worktreePath));
-      yield* orchestrator.dispatch({
-        type: "prepared-run.release",
-        commandId: CommandId.make("release-trial"),
-        threadId,
-        runId: child.payload.id,
-      });
-      yield* worker.drain();
-      assert.isTrue(yield* fs.exists(path.join(worktreePath, ".git")));
-      assert.equal((yield* restore.pendingSetup(thread))?.worktreePath, worktreePath);
-
-      const childTurns = () => turns.filter(({ turn }) => turn.threadId === threadId);
-      assert.lengthOf(childTurns(), 1);
-      const { turn, events } = childTurns()[0]!;
-      yield* Queue.offer(events, {
-        type: "turn.terminal",
-        driver,
-        providerTurnId: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
-        providerThreadId: turn.providerThread.id,
-        runOrdinal: turn.runOrdinal,
-        status: "completed",
-        failure: null,
-        threadDisposition: "reusable",
-      });
-      yield* orchestrator
-        .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "run.updated" })
-        .pipe(
-          Stream.filter(
-            ({ event }) => event.type === "run.updated" && event.payload.status === "completed",
-          ),
-          Stream.runHead,
-        );
-      yield* worker.drain();
-      yield* send(threadId, "Read", readOnly);
-      yield* orchestrator.resumeQueuedRuns;
-      yield* worker.drain();
-      const projection = yield* orchestrator.getThreadProjection(threadId);
-      const followUp = projection.runs.at(-1);
-      const failure = projection.turnItems.findLast((item) => item.type === "error")?.failure;
-      assert.deepEqual(followUp?.modelSelection, readOnly);
-      assert.lengthOf(childTurns(), 2, failure?.message ?? followUp?.status);
-      assert.isUndefined(yield* restore.pendingSetup(thread));
-    }).pipe(Effect.provide(Layer.merge(runtime, ProviderTurnStartFixtures.layer)));
+        yield* sendWorkspaceMessage(orchestrator, threadId, turnName, ordinaryOpenCode);
+        yield* worker.drain();
+        assert.isUndefined(yield* restore.pendingSetup(thread));
+        assert.equal(setupCalls(), 1);
+        assert.equal(turns.at(-1)?.turn.threadId, threadId);
+      }
+      assert.lengthOf(turns, 2);
+    }).pipe(Effect.provide(layer), Effect.withTracer(tracer), Effect.withTracerEnabled(true));
   }).pipe(Effect.provide(layerTest)),
 );
 
