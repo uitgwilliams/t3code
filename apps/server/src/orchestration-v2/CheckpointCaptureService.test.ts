@@ -17,6 +17,7 @@ import type {
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -142,6 +143,7 @@ const seedCaptureContext = (input: {
   readonly rootNodeId: NodeId;
   readonly scopeId: CheckpointScopeId;
   readonly providerThreadId: ProviderThreadId;
+  readonly providerDriver?: ProviderDriverKind;
   readonly now: DateTime.Utc;
   readonly nodeStatus?:
     | "running"
@@ -182,6 +184,8 @@ const seedCaptureContext = (input: {
       providerThreadUpdatedEvent(
         `event:${input.key}:provider-thread`,
         makeProviderThread(input.threadId, input.providerThreadId, input.now, {
+          ...(input.providerDriver === undefined ? {} : { driver: input.providerDriver }),
+          providerInstanceId: input.run.providerInstanceId,
           ownerNodeId: input.rootNodeId,
           lastRunOrdinal: input.run.ordinal,
         }),
@@ -348,41 +352,84 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
       }),
   );
 
-  // Stop can be accepted while the provider's successful terminal is being written: the run is
-  // then `waiting` with a stored request and no result, and capture is what settles it.
-  it.effect("ends a waiting run as interrupted when Stop was accepted before capture", () =>
+  it.effect.each([
+    {
+      name: "legacy waiting ordinary run",
+      status: "waiting",
+      mode: undefined,
+      expected: "interrupted",
+    },
+    {
+      name: "legacy waiting write trial",
+      status: "waiting",
+      mode: "opencode-trial-rw-sandbox",
+      expected: "interrupted",
+    },
+    {
+      name: "completed write trial",
+      status: "completed",
+      mode: "opencode-trial-rw-sandbox",
+      expected: "completed",
+    },
+    {
+      name: "completed read-only trial",
+      status: "completed",
+      mode: "opencode-trial-ro",
+      expected: "interrupted",
+    },
+    {
+      name: "completed ordinary run",
+      status: "completed",
+      mode: undefined,
+      expected: "interrupted",
+    },
+  ] as const)("captures a $name as $expected after Stop", ({ name, status, mode, expected }) =>
     Effect.gen(function* () {
       const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
       const ids = yield* IdAllocator.IdAllocatorV2;
       const now = yield* DateTime.now;
-      const stopThreadId = ThreadId.make("thread:checkpoint-capture-stop-race");
-      const stopRunId = RunId.make("run:checkpoint-capture-stop-race");
-      const stopScopeId = CheckpointScopeId.make("scope:checkpoint-capture-stop-race");
-      const stopRootNodeId = NodeId.make("node:checkpoint-capture-stop-race-root");
-      const stopProviderThreadId = ProviderThreadId.make("provider-thread:stop-race");
+      const key = `stop-race-${name.replaceAll(" ", "-")}`;
+      const stopThreadId = ThreadId.make(`thread:${key}`);
+      const stopRunId = RunId.make(`run:${key}`);
+      const stopScopeId = CheckpointScopeId.make(`scope:${key}`);
+      const stopRootNodeId = NodeId.make(`node:${key}-root`);
+      const stopProviderThreadId = ProviderThreadId.make(`provider-thread:${key}`);
+      const ordinaryLegacy = status === "waiting" && mode === undefined;
+      const instanceId = ordinaryLegacy ? providerInstanceId : ProviderInstanceId.make("opencode");
       const baseline = makeCheckpoint(stopThreadId, stopScopeId, 0, now, {
-        id: CheckpointId.make("checkpoint:stop-race-baseline-0"),
+        id: CheckpointId.make(`checkpoint:${key}-baseline-0`),
         nodeId: stopRootNodeId,
-        ref: CheckpointRef.make("checkpoint-ref:stop-race-baseline-0"),
+        ref: CheckpointRef.make(`checkpoint-ref:${key}-baseline-0`),
       });
 
       yield* seedCaptureContext({
-        key: "stop-race",
+        key,
         threadId: stopThreadId,
         run: makeRun(stopThreadId, stopRunId, now, {
           providerThreadId: stopProviderThreadId,
+          providerInstanceId: instanceId,
+          modelSelection: {
+            instanceId,
+            model: ordinaryLegacy ? modelSelection.model : "opencode-go/test",
+            ...(mode === undefined
+              ? {}
+              : { options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: mode }] }),
+          },
           rootNodeId: stopRootNodeId,
-          status: "waiting",
+          status,
+          completedAt: status === "completed" ? now : null,
         }),
         rootNodeId: stopRootNodeId,
         scopeId: stopScopeId,
         providerThreadId: stopProviderThreadId,
+        providerDriver: ordinaryLegacy ? driver : ProviderDriverKind.make("opencode"),
         now,
-        nodeStatus: "waiting",
+        nodeStatus: status,
+        nodeCompletedAt: status === "completed" ? now : null,
         readyBaseline: baseline,
       });
       yield* projectionStore.apply(
-        turnItemUpdatedEvent("event:stop-race:interrupt-request", {
+        turnItemUpdatedEvent(`event:${key}:interrupt-request`, {
           id: ids.derive.runSignalTurnItem({ runId: stopRunId, signal: "interrupt-request" }),
           threadId: stopThreadId,
           runId: stopRunId,
@@ -413,12 +460,12 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
               capture: () =>
                 Effect.succeed(
                   makeCheckpoint(stopThreadId, stopScopeId, 1, now, {
-                    id: CheckpointId.make("checkpoint:stop-race-captured-1"),
+                    id: CheckpointId.make(`checkpoint:${key}-captured-1`),
                     runId: stopRunId,
                     nodeId: stopRootNodeId,
                     parentCheckpointId: baseline.id,
                     appRunOrdinal: 1,
-                    ref: CheckpointRef.make("checkpoint-ref:stop-race-captured-1"),
+                    ref: CheckpointRef.make(`checkpoint-ref:${key}-captured-1`),
                   }),
                 ),
             }),
@@ -435,14 +482,19 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
       const runUpdated = events.find((event) => event.type === "run.updated");
       assert.equal(
         runUpdated?.type === "run.updated" ? runUpdated.payload.status : undefined,
-        "interrupted",
+        expected,
       );
-      assert.isTrue(
-        events.some(
-          (event) =>
-            event.type === "turn-item.updated" && event.payload.type === "run_interrupt_result",
-        ),
-        "the accepted Stop request must be paired with a result",
+      const { runs, nodes, turnItems } = yield* projectionStore.getThreadRecords(stopThreadId, [
+        "runs",
+        "nodes",
+        "turnItems",
+      ]);
+      assert.equal(runs[0]?.status, expected);
+      assert.equal(nodes[0]?.status, expected);
+      assert.isNotNull(runs[0]?.checkpointId);
+      assert.equal(
+        turnItems.some((item) => item.type === "run_interrupt_result"),
+        expected === "interrupted",
       );
     }).pipe(Effect.provide(IdAllocator.layer)),
   );

@@ -88,6 +88,8 @@ import {
 } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderInstanceId, type ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
+  hasOpenCodeWriteTrialOption,
+  isCompletedOpenCodeWriteTrial,
   ProviderInteractionMode,
   isRuntimeModeAbove,
   RuntimeMode,
@@ -8017,7 +8019,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
       // Disposal emits whole runs. Reuse the cancellations so it cannot put a run back in the queue.
-      const runs = yield* holdRunAwaitingCapture(archive.runs);
+      // Keep a published trial's completed status when writing those rows before capture.
+      const latest = latestStartedRun(archive.runs);
+      const publishedTrial =
+        latest?.status === "completed" &&
+        latest.providerThreadId !== null &&
+        hasOpenCodeWriteTrialOption(latest.modelSelection) &&
+        isCompletedOpenCodeWriteTrial(
+          latest,
+          (yield* loadProjectionForCommand(command, ["providerThreads"], {
+            providerThreadIds: [latest.providerThreadId],
+          })).providerThreads,
+        );
+      const runs = publishedTrial ? archive.runs : yield* holdRunAwaitingCapture(archive.runs);
       yield* disposeAllDelegatedCompletionCohorts({
         command,
         events,
@@ -20174,7 +20188,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               options.task.cancelledRunId === undefined ? childControls.messages : [],
             );
       if (childRun === undefined) return;
-      let outcome = runOutcome(childRun);
+      const publishedTrial = isCompletedOpenCodeWriteTrial(childRun, childControls.providerThreads);
+      let outcome = publishedTrial ? ("completed" as const) : runOutcome(childRun);
       let terminalStatus = delegatedTaskTerminalStatus(outcome);
       if (terminalStatus === null) {
         if (childRun.delegatedTaskId === undefined || childRun.id !== options.syncRunId) return;
@@ -20333,7 +20348,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               item.type === "run_interrupt_request" &&
               item.providerTurnId !== null,
           ));
-      if ((cancelled || stopped) && terminalStatus === "completed")
+      if (!publishedTrial && (cancelled || stopped) && terminalStatus === "completed")
         outcome = terminalStatus = "interrupted";
       // Every result the child sent is among its own transfers, far fewer than the parent's.
       const childTransfers = yield* projectionStore.getThreadRecords(childThreadId, [
@@ -20384,8 +20399,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         result: result.text,
         completedAt: now,
         updatedAt: now,
-        // The cancelling parent gets no wake, and the task records the run it settled from.
-        ...(cancelled
+        // A cancel that ends the task disposes its wake and records the run it settled from.
+        ...(cancelled && !publishedTrial
           ? {
               cancelledRunId: childRun.id,
               completionDelivery: { state: "disposed" as const, observedByRunId: null },
@@ -20684,12 +20699,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       },
     );
     const cancelAwaitsWork = progress.state === "working" && !progress.onlyAwaitsUserRun;
+    const publishedWithHeldQueue =
+      progress.onlyAwaitsUserRun &&
+      isCompletedOpenCodeWriteTrial(progress.resultRun, childControls.providerThreads);
     for (const task of openTasks) {
       // A cancelled task does not wait for the work its cancel is stopping.
       const cancelled = task.cancelledRunId !== undefined;
+      const stoppedAfterPublication =
+        publishedWithHeldQueue && task.completionDelivery?.state === "disposed";
       if (
         task.id === forkedFrom.nodeId &&
-        (cancelled ? cancelAwaitsWork : progress.state !== "result_available")
+        (cancelled
+          ? cancelAwaitsWork
+          : progress.state !== "result_available" && !stoppedAfterPublication)
       )
         continue;
       yield* finalizeAppOwnedSubagentTask(childControls, {

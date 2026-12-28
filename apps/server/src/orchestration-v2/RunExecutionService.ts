@@ -28,6 +28,7 @@ import {
   type OrchestrationV2Subagent,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
+import { hasOpenCodeWriteTrialOption } from "@t3tools/contracts/providerPolicy";
 import * as Context from "effect/Context";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -1532,7 +1533,10 @@ export const layer: Layer.Layer<
         // streaming snapshot must not reopen.
         let idleFlushClosed = false;
         const workspaceHandedOff = Effect.suspend(() =>
-          input.shouldFinalizeRun === undefined || input.hasWorkspaceMoved === undefined
+          input.shouldFinalizeRun === undefined ||
+          input.hasWorkspaceMoved === undefined ||
+          (input.providerThread.driver === "opencode" &&
+            hasOpenCodeWriteTrialOption(input.run.modelSelection))
             ? Effect.succeed(false)
             : input.hasWorkspaceMoved(),
         );
