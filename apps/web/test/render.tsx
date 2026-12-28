@@ -88,8 +88,6 @@ export async function render(
   const router = path === false ? undefined : createTestRouter(path);
   // The router element is created once so a rerender updates the tree instead of remounting it.
   const routerElement = router && <RouterProvider router={router} />;
-  // Loaded first, so GT's provider renders the language at once instead of its fallback.
-  if (locale !== false) await setLocale(locale);
   const wrap = (node: ReactNode) => {
     const routed = routerElement ? <RoutedUi value={node}>{routerElement}</RoutedUi> : node;
     // GT's hooks need its provider, as in the app.
@@ -114,11 +112,14 @@ export async function render(
         await unmount();
       } finally {
         container.remove();
+        if (locale !== false && locale !== DEFAULT_LOCALE) await setLocale(DEFAULT_LOCALE);
       }
     },
   };
 
   try {
+    // Loaded first, so GT's provider renders the language at once instead of its fallback.
+    if (locale !== false) await setLocale(locale);
     await screen.rerender(ui);
   } catch (error) {
     await screen[Symbol.asyncDispose]();
