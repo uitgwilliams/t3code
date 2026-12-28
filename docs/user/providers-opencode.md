@@ -20,7 +20,7 @@ T3 Code detects your installed version automatically. OpenCode 1.x has **Limited
 
 Test support is off by default. On Linux, an administrator can enable it with a prepared dependency image that matches the trial's starting lockfile. The service account is trusted to keep the verified Node binary and dependency paths unchanged until they are mounted read-only.
 
-Each test-enabled trial has a two-hour limit, 4 GiB of memory, no swap, two CPUs and 512 tasks. Run one test file with `t3-trial-test <file>`. The helper's ten-minute timeout is a convenience. A blocked operation can look like an ordinary command failure, and a passing test still needs CI verification. Start a new trial thread for another turn.
+Each test-enabled round has a two-hour limit, 4 GiB of memory, no swap, two CPUs and 512 tasks. Run one test file with `t3-trial-test <file>`. The helper's ten-minute timeout is a convenience. A blocked operation can look like an ordinary command failure, and a passing test still needs CI verification. A fix round can start after the previous round completes and copies its changes back. Start a new thread if you stop the trial, the trial fails, or T3 Code restarts. If T3 Code crashes, the current job can continue until its own limit, for up to two hours, and its changes are never copied back.
 
 ## Compaction, approvals, and catalog refresh
 

@@ -17,6 +17,7 @@ import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/provi
 import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
+import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as OpenCodeRuntime from "@t3tools/provider-opencode/server/OpenCodeRuntime";
 import * as OpenCodeServerLedger from "@t3tools/provider-opencode/server/OpenCodeServerLedger";
 import * as OpenCode2Adapter from "@t3tools/provider-opencode/server/v2/adapter";
@@ -26,6 +27,7 @@ import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -88,10 +90,11 @@ with socket.socket(socket.AF_UNIX) as listener:
     control, _ = listener.accept()
 os.unlink("control.sock")
 with control:
-    write_other = ${freshFollowUp ? 'open("source.txt").read() == "trial"' : "True"}
+    with open("source.txt") as source:
+        previous = source.read()
     with open("source.txt", "w") as source:
-        source.write("trial")
-    if write_other:
+        source.write("trial again" if previous == "trial" else "trial")
+    if not ${freshFollowUp ? "True" : "False"} or previous == "trial":
         with open("other.txt", "w") as source:
             source.write("also trial")
     ready, notify = os.pipe()
@@ -235,8 +238,20 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
       | "background-admitted"
       | "background-stream-loss"
       | "starting"
-      | "missing-namespace",
+      | "missing-namespace"
+      | "copy-back-error",
     testSupport?: "enabled" | "fallback",
+    followUp?:
+      | "next"
+      | "idle-stop"
+      | "startup-stop"
+      | "attached-stop"
+      | "fallback"
+      | "missing-proof"
+      | "partial-proof"
+      | "unreadable-proof"
+      | "restart"
+      | "unknown-result",
   ) {
     const limited = testSupport === "enabled";
     const background =
@@ -284,6 +299,8 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
     const fixtureScope = yield* Effect.scope;
     const ready = yield* Deferred.make<Effect.Success<ReturnType<typeof observeJob>>>();
     const startPid = yield* Deferred.make<number>();
+    const nextPid = yield* Deferred.make<number>();
+    const nextStarting = yield* Deferred.make<ReadonlyArray<number>>();
     const reachedInterrupt = yield* Deferred.make<void>();
     const adapterInterrupted = yield* Deferred.make<void>();
     const confirmingExit = yield* Deferred.make<void>();
@@ -309,12 +326,24 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
     let shellStops = 0;
     let shellEnds = 0;
     let revoked = false;
+    let launches = 0;
+    let settingsReads = 0;
     let copy: string | undefined;
     let trialLaunch: Parameters<
       OpenCodeRuntime.OpenCodeRuntime["Service"]["startOpenCodeServerProcess"]
     >[0]["trialSandbox"];
     let latestPid = 0;
     let terminal: ReadableStreamDefaultController<Uint8Array> | undefined;
+    const nativeSession = () => (launches > 1 ? "ses_follow_up_trial" : session);
+    const pauseFollowUp = Deferred.await(nextPid).pipe(
+      Effect.flatMap((pid) =>
+        Deferred.succeed(
+          nextStarting,
+          namespaceTree(pid).map((entry) => entry.pid),
+        ),
+      ),
+      Effect.andThen(Effect.never),
+    );
     const emit = (type: string, seq: number, data: Record<string, unknown> = {}) => {
       terminal?.enqueue(
         new TextEncoder().encode(
@@ -323,12 +352,12 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
             created: seq,
             type,
             data: {
-              sessionID: session,
+              sessionID: nativeSession(),
               ...(type === "session.execution.interrupted" ? { reason: "user" } : {}),
               ...data,
             },
             durable: {
-              aggregateID: session,
+              aggregateID: nativeSession(),
               seq,
               version: type === "session.tool.success" ? 2 : 1,
             },
@@ -345,7 +374,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
             ? decodeRequest(new TextDecoder().decode(request.body.body))
             : {};
         const info = {
-          id: session,
+          id: nativeSession(),
           title: typeof body.title === "string" ? body.title : "Trial",
           permissions: [],
           projectID: "global",
@@ -358,6 +387,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         let response: Response;
         switch (endpoint) {
           case "/api/info":
+            if (followUp === "startup-stop" && launches === 2) return yield* pauseFollowUp;
             if (scenario === "missing-namespace" && jobPids.length === 0) {
               const pid = yield* Deferred.await(startPid);
               jobPids = namespaceTree(pid).map((entry) => entry.pid);
@@ -383,16 +413,27 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
             response = json({ location: { directory: cwd }, data: [] });
             break;
           case "/api/session":
-          case `/api/session/${session}`:
+          case `/api/session/${nativeSession()}`:
             response =
               request.method === "PATCH"
                 ? new Response(null, { status: 204 })
                 : json({ data: info });
             break;
-          case `/api/experimental/session/${session}/instructions/entries/t3-code`:
+          case `/api/session/${session}`:
+            if (followUp === "attached-stop") return yield* pauseFollowUp;
+            response = Response.json(
+              {
+                _tag: "SessionNotFoundError",
+                sessionID: session,
+                message: "Session not found",
+              },
+              { status: 404 },
+            );
+            break;
+          case `/api/experimental/session/${nativeSession()}/instructions/entries/t3-code`:
             response = new Response(null, { status: 204 });
             break;
-          case `/api/session/${session}/prompt`: {
+          case `/api/session/${nativeSession()}/prompt`: {
             promptCount += 1;
             if (copy === undefined) return yield* Effect.die(new Error("Sandbox missing"));
             assert.isString(body.id);
@@ -419,7 +460,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
             response = json({
               data: {
                 id: body.id,
-                sessionID: session,
+                sessionID: nativeSession(),
                 time: { created: 1 },
                 type: "user",
                 payload: { text: "edit source" },
@@ -428,7 +469,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
             });
             break;
           }
-          case `/api/session/${session}/interrupt`:
+          case `/api/session/${nativeSession()}/interrupt`:
             interruptCount += 1;
             yield* Deferred.await(ready).pipe(Effect.flatMap((job) => job.interrupt));
             yield* Deferred.succeed(reachedInterrupt, undefined);
@@ -482,12 +523,15 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         track: ({ pid }) =>
           Effect.sync(() => {
             latestPid = pid;
-          }).pipe(Effect.andThen(Deferred.succeed(startPid, pid)), Effect.as(Effect.void)),
+          }).pipe(
+            Effect.andThen(Deferred.succeed(launches === 2 ? nextPid : startPid, pid)),
+            Effect.as(Effect.void),
+          ),
       }),
     );
     const random = yield* SecureRandom.SecureRandom;
     const control = OpenCodeRuntime.controlTrialProcess(runtime);
-    const makeServer = (sandbox: typeof trialLaunch) =>
+    const makeServer = (sandbox: typeof trialLaunch, serverRuntime = control.runtime) =>
       OpenCode2Server.make({
         binaryPath: binary,
         directory: cwd,
@@ -497,141 +541,156 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         ...(sandbox === undefined ? {} : { trialSandbox: sandbox }),
       }).pipe(
         Effect.provideService(OpenCode2Client.OpenCode2Client, client),
-        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, control.runtime),
+        Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, serverRuntime),
         Effect.provideService(SecureRandom.SecureRandom, random),
       );
     const adapterServices = yield* Layer.build(
       Layer.mergeAll(AdapterHarness.testLayer(), ProviderContinuationRequests.layer),
     );
+    const host = Context.get(adapterServices, ProviderHost.ProviderHost);
     const ordinaryServer = yield* makeServer(undefined);
-    const replayAdapter = yield* OpenCode2Adapter.make(
-      trial.instanceId,
-      (mode, policy, selectedModel) =>
-        Effect.gen(function* () {
-          const sandbox = yield* Sandbox.prepare({
-            mode,
-            cwd: policy.cwd,
-            ownedWorktree: policy.openCodeTrialWorktree,
-            worktreesRoot: root,
-            binaryPath: binary,
-            model: selectedModel,
-            environment: { PATH: "/usr/bin:/bin" },
-            extraProtectedPathGlobs: [],
-            ...(testSupport
-              ? {
-                  resultsDirectory: Sandbox.trialResultsDirectory(base, session),
-                  readTestSupport: () =>
-                    Effect.succeed({
-                      node: process.execPath,
-                      nodeModules: [{ source: modules, target: "node_modules" }],
-                    }),
-                }
-              : {}),
-          }).pipe(
-            Effect.mapError(
-              (cause) =>
-                new OpenCodeRuntime.OpenCodeRuntimeError({
-                  operation: "trialSandbox",
-                  detail: cause.detail,
-                  cause,
-                }),
-            ),
-          );
-          if (testSupport) {
-            assert.isDefined(sandbox.tests);
-            const tests = sandbox.tests!;
-            const limits = makeTestLimits(tests.limits.directory, { fixture: true, seconds: 30 });
-            Object.assign(tests.limits, limits, {
-              args: (command: string, args: ReadonlyArray<string>) =>
-                limits
-                  .args(command, args)
-                  .map((arg) =>
-                    testSupport === "fallback" && arg === "--property=TasksMax=512"
-                      ? "--property=TasksMax=511"
-                      : arg,
-                  ),
-              empty: scenario === "survivor" ? Effect.succeed(false) : limits.empty,
-              finish: (exit: Effect.Effect<number>) =>
-                scenario === "finishing"
-                  ? Deferred.succeed(atExchange, undefined).pipe(
-                      Effect.andThen(Deferred.await(continueExchange)),
-                      Effect.andThen(limits.finish(exit)),
-                    )
-                  : limits.finish(exit),
-            });
-          }
-          copy = sandbox.argv[sandbox.argv.indexOf(cwd) - 1];
-          trialLaunch = {
-            ...sandbox,
-            command: scenario === "missing-namespace" ? missingInfoLauncher : sandbox.command,
-            goCredential: Redacted.make("fixture"),
-          };
-          const server = yield* makeServer(trialLaunch);
-          return {
-            server,
-            sandbox: {
+    const makeAdapter = () =>
+      OpenCode2Adapter.make(
+        trial.instanceId,
+        (mode, policy, selectedModel, _level, trialKey, priorClaim) =>
+          Effect.gen(function* () {
+            launches++;
+            const processControl =
+              launches === 1 ? control : OpenCodeRuntime.controlTrialProcess(runtime);
+            const sandbox = yield* Sandbox.prepare({
+              mode,
+              cwd: policy.cwd,
+              ownedWorktree: policy.openCodeTrialWorktree,
+              worktreesRoot: root,
+              binaryPath: binary,
+              model: selectedModel,
+              environment: { PATH: "/usr/bin:/bin" },
+              extraProtectedPathGlobs: [],
+              ...(priorClaim === undefined ? {} : { priorClaim }),
+              ...(testSupport
+                ? {
+                    resultsDirectory: Sandbox.trialResultsDirectory(base, trialKey),
+                    readTestSupport: () =>
+                      Effect.sync(() => {
+                        settingsReads++;
+                        return {
+                          node: process.execPath,
+                          nodeModules: [{ source: modules, target: "node_modules" }],
+                        };
+                      }),
+                  }
+                : {}),
+            }).pipe(
+              Effect.mapError(
+                (cause) =>
+                  new OpenCodeRuntime.OpenCodeRuntimeError({
+                    operation: "trialSandbox",
+                    detail: cause.detail,
+                    cause,
+                  }),
+              ),
+            );
+            if (testSupport) {
+              assert.isDefined(sandbox.tests);
+              const tests = sandbox.tests!;
+              const limits = makeTestLimits(tests.limits.directory, { fixture: true, seconds: 30 });
+              Object.assign(tests.limits, limits, {
+                args: (command: string, args: ReadonlyArray<string>) =>
+                  limits
+                    .args(command, args)
+                    .map((arg) =>
+                      (testSupport === "fallback" || (followUp === "fallback" && launches === 2)) &&
+                      arg === "--property=TasksMax=512"
+                        ? "--property=TasksMax=511"
+                        : arg,
+                    ),
+                empty: scenario === "survivor" ? Effect.succeed(false) : limits.empty,
+                finish: (exit: Effect.Effect<number>) =>
+                  scenario === "finishing"
+                    ? Deferred.succeed(atExchange, undefined).pipe(
+                        Effect.andThen(Deferred.await(continueExchange)),
+                        Effect.andThen(limits.finish(exit)),
+                      )
+                    : limits.finish(exit),
+              });
+            }
+            copy = sandbox.argv[sandbox.argv.indexOf(cwd) - 1];
+            trialLaunch = {
               ...sandbox,
-              writeBack: <E>(admit: Effect.Effect<void, E>) =>
-                sandbox
-                  .writeBack(
-                    scenario === "before" || scenario === "revoked"
-                      ? Deferred.succeed(atExchange, undefined).pipe(
-                          Effect.andThen(Deferred.await(continueExchange)),
-                          Effect.andThen(admit),
-                        )
-                      : admitted
-                        ? admit.pipe(
-                            Effect.andThen(Deferred.succeed(atExchange, undefined)),
-                            Effect.andThen(Deferred.await(continueExchange)),
-                          )
-                        : admit,
-                  )
-                  .pipe(
-                    Effect.andThen(
-                      scenario === "after"
+              command: scenario === "missing-namespace" ? missingInfoLauncher : sandbox.command,
+              goCredential: Redacted.make("fixture"),
+            };
+            const server = yield* makeServer(trialLaunch, processControl.runtime);
+            return {
+              server,
+              sandbox: {
+                ...sandbox,
+                writeBack: <E>(admit: Effect.Effect<void, E>) =>
+                  sandbox
+                    .writeBack(
+                      scenario === "before" || scenario === "revoked"
                         ? Deferred.succeed(atExchange, undefined).pipe(
                             Effect.andThen(Deferred.await(continueExchange)),
+                            Effect.andThen(admit),
                           )
-                        : Effect.void,
+                        : admitted
+                          ? admit.pipe(
+                              Effect.andThen(Deferred.succeed(atExchange, undefined)),
+                              Effect.andThen(Deferred.await(continueExchange)),
+                            )
+                          : admit,
+                    )
+                    .pipe(
+                      Effect.andThen(
+                        scenario === "after"
+                          ? Deferred.succeed(atExchange, undefined).pipe(
+                              Effect.andThen(Deferred.await(continueExchange)),
+                            )
+                          : Effect.void,
+                      ),
                     ),
-                  ),
-            },
-            stop:
-              scenario === "survivor" && !limited
-                ? Effect.succeed(false)
-                : Deferred.succeed(confirmingExit, undefined).pipe(
-                    Effect.tap(() =>
-                      Effect.sync(() => {
-                        if (scenario === "background-stream-loss") terminal?.close();
-                      }),
+              },
+              stop:
+                scenario === "survivor" && !limited
+                  ? Effect.succeed(false)
+                  : Deferred.succeed(confirmingExit, undefined).pipe(
+                      Effect.tap(() =>
+                        Effect.sync(() => {
+                          if (scenario === "background-stream-loss") terminal?.close();
+                        }),
+                      ),
+                      Effect.andThen(
+                        limited && scenario === "ack"
+                          ? Deferred.await(continueExchange)
+                          : Effect.void,
+                      ),
+                      Effect.andThen(processControl.stop),
+                      Effect.tap(() => Deferred.succeed(confirmedExit, undefined)),
+                      Effect.provideService(Clock.Clock, liveClock),
                     ),
-                    Effect.andThen(
-                      limited && scenario === "ack"
-                        ? Deferred.await(continueExchange)
-                        : Effect.void,
-                    ),
-                    Effect.andThen(control.stop),
-                    Effect.tap(() => Deferred.succeed(confirmedExit, undefined)),
-                    Effect.provideService(Clock.Clock, liveClock),
-                  ),
-            checkAdmission: Effect.gen(function* () {
-              if (revoked)
-                return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
-                  operation: "trialSandbox",
-                  detail: "The OpenCode trial kill switch is on.",
-                });
-            }),
-            enrolledProjects: [],
-            allowGeneral: true,
-          };
-        }).pipe(
-          Effect.provideService(FileSystem.FileSystem, fs),
-          Effect.provideService(Path.Path, path),
-        ),
-    ).pipe(
-      Effect.provideService(OpenCode2Server.OpenCode2Server, ordinaryServer),
-      Effect.provide(adapterServices),
-    );
+              checkAdmission: Effect.gen(function* () {
+                if (revoked)
+                  return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
+                    operation: "trialSandbox",
+                    detail: "The OpenCode trial kill switch is on.",
+                  });
+              }),
+              enrolledProjects: [],
+              allowGeneral: true,
+            };
+          }).pipe(
+            Effect.provideService(FileSystem.FileSystem, fs),
+            Effect.provideService(Path.Path, path),
+          ),
+      ).pipe(
+        Effect.provideService(OpenCode2Server.OpenCode2Server, ordinaryServer),
+        Effect.provideService(ProviderHost.ProviderHost, {
+          ...host,
+          paths: { ...host.paths, stateDir: base },
+        }),
+        Effect.provide(adapterServices),
+      );
+    let replayAdapter = yield* makeAdapter();
     const trialAdapter = {
       ...replayAdapter,
       openSession: (input: Parameters<typeof replayAdapter.openSession>[0]) =>
@@ -880,9 +939,15 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
           error: { type: "provider", message: "The fixture failed." },
         });
       }
-      if (completed || admitted || ["before", "after", "revoked", "finishing"].includes(scenario)) {
+      if (scenario === "copy-back-error")
+        yield* fs.writeFileString(path.join(cwd, "source.txt"), "host change");
+      if (
+        completed ||
+        admitted ||
+        ["before", "after", "revoked", "finishing", "copy-back-error"].includes(scenario)
+      ) {
         emit("session.execution.succeeded", background ? 13 : 2);
-        if (!completed) {
+        if (!completed && scenario !== "copy-back-error") {
           yield* Deferred.await(atExchange);
           if (limited && scenario !== "finishing")
             assert.deepEqual(yield* survivingProcesses(jobPids, 0), []);
@@ -892,6 +957,12 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
           );
           if (admitted)
             assert.strictEqual(yield* fs.readFileString(path.join(cwd, "source.txt")), "original");
+          if (limited && scenario === "revoked")
+            assert.isFalse(
+              yield* fs.exists(
+                path.join(trialLaunch!.tests!.limits.directory, "copy-back-completed"),
+              ),
+            );
         }
       }
       if (scenario === "revoked") revoked = true;
@@ -924,7 +995,10 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
           yield* worker.drain();
         }
         assert.strictEqual(shellStops, 1);
-      } else if (scenario !== "revoked" && !completed && scenario !== "background-failure") {
+      } else if (
+        !completed &&
+        !["revoked", "background-failure", "copy-back-error"].includes(scenario)
+      ) {
         assert.deepInclude(yield* cancel, { status: "cancel_requested" });
         if (scenario === "repeat")
           assert.deepInclude(yield* cancel, { status: "cancel_requested" });
@@ -958,10 +1032,10 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
       const published = scenario === "after" || admitted || completed;
       const expectedStatus = published
         ? "completed"
-        : scenario === "survivor" || scenario === "revoked" || scenario === "background-failure"
+        : ["survivor", "revoked", "background-failure", "copy-back-error"].includes(scenario)
           ? "failed"
           : "interrupted";
-      if (completed || scenario === "revoked" || scenario === "background-failure") {
+      if (completed || ["revoked", "background-failure", "copy-back-error"].includes(scenario)) {
         yield* eventSink.stream({ threadId: child, afterSequence: beforeCompletion }).pipe(
           Stream.filter(
             ({ event }) =>
@@ -975,7 +1049,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
       }
       assert.strictEqual(
         yield* fs.readFileString(path.join(cwd, "source.txt")),
-        published ? "trial" : "original",
+        published ? "trial" : scenario === "copy-back-error" ? "host change" : "original",
       );
       assert.strictEqual(
         yield* fs.readFileString(path.join(cwd, "other.txt")),
@@ -1074,6 +1148,136 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         assert.strictEqual(yield* fs.readFileString(path.join(cwd, "other.txt")), "also original");
       }
       if (scenario === "background-stream-loss") assert.strictEqual(eventSubscriptions, 1);
+      const send = (n: number) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`fix-round-${n}`),
+          threadId: child,
+          messageId: MessageId.make(`message:fix-round-${n}`),
+          text: "Edit source.txt again.",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          modelSelection: trial,
+          createdBy: "user",
+          creationSource: "web",
+        });
+      const assertClosed = Effect.gen(function* () {
+        for (const n of [1, 2]) {
+          yield* send(n);
+          yield* worker.drain();
+          const state = yield* orchestrator.getThreadProjection(child);
+          assert.strictEqual(state.runs.at(-1)?.status, "failed");
+          assert.include(
+            state.turnItems.findLast((item) => item.type === "error")?.failure.message,
+            "cannot be resumed",
+          );
+        }
+        assert.strictEqual(launches, 1);
+        assert.strictEqual(promptCount, 1);
+      });
+      if (limited && ["ack", "revoked", "copy-back-error"].includes(scenario)) {
+        yield* Deferred.await(sessionReleased);
+        assert.isFalse(
+          yield* fs.exists(path.join(trialLaunch!.tests!.limits.directory, "copy-back-completed")),
+        );
+        yield* assertClosed;
+      }
+      if (followUp === undefined) return;
+      yield* Deferred.await(sessionReleased);
+      const first = trialLaunch!.tests!.limits.directory;
+      const firstResult = yield* fs.readFileString(path.join(first, "result"));
+      if (
+        followUp === "idle-stop" ||
+        followUp === "missing-proof" ||
+        followUp === "partial-proof" ||
+        followUp === "unreadable-proof" ||
+        followUp === "restart" ||
+        followUp === "unknown-result"
+      ) {
+        const proof = path.join(first, "copy-back-completed");
+        assert.strictEqual(yield* fs.readFileString(proof), "completed\n");
+        if (followUp === "idle-stop") {
+          assert.deepInclude(yield* cancel, { status: "completed" });
+          yield* worker.drain();
+        } else if (followUp === "missing-proof") {
+          yield* fs.remove(proof);
+        } else if (followUp === "partial-proof") {
+          yield* fs.writeFileString(proof, "complete");
+        } else if (followUp === "unreadable-proof") {
+          yield* fs.remove(proof);
+          yield* fs.makeDirectory(proof);
+        } else if (followUp === "restart") {
+          replayAdapter = yield* makeAdapter();
+        } else {
+          yield* fs.writeFileString(path.join(first, "result"), "partial");
+        }
+        yield* assertClosed;
+        assert.strictEqual(yield* fs.readFileString(path.join(cwd, "source.txt")), "trial");
+        return;
+      }
+      if (followUp === "startup-stop" || followUp === "attached-stop") {
+        yield* Effect.all([send(1), send(2)], { concurrency: 2 });
+        const pending = yield* worker.drain().pipe(Effect.forkScoped);
+        const pids = yield* Deferred.await(nextStarting);
+        assert.isNotEmpty(pids);
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          commandId: CommandId.make("stop-starting-round"),
+          threadId: child,
+        });
+        yield* Fiber.join(pending);
+        yield* worker.drain();
+        assert.deepEqual(yield* survivingProcesses(pids, 0), []);
+        const state = yield* orchestrator.getThreadProjection(child);
+        assert.isTrue(state.runs.some((round) => round.status === "interrupted"));
+        assert.strictEqual(launches, 2);
+        assert.strictEqual(promptCount, 1);
+        assert.strictEqual(yield* fs.readFileString(path.join(cwd, "source.txt")), "trial");
+        return;
+      }
+      yield* send(1);
+      yield* worker.drain();
+      const state = yield* orchestrator.getThreadProjection(child);
+      assert.strictEqual(
+        state.runs.at(-1)?.status,
+        "running",
+        state.turnItems
+          .flatMap((item) => (item.type === "error" ? [item.failure.message] : []))
+          .join("\n"),
+      );
+      assert.strictEqual(promptCount, 2);
+      assert.strictEqual(settingsReads, 2);
+      assert.strictEqual(
+        yield* fs.readFileString(path.join(first, "copy-back-completed")),
+        "completed\n",
+      );
+      const next = trialLaunch!.tests!.limits.directory;
+      assert.notEqual(next, first);
+      assert.strictEqual(yield* fs.readFileString(path.join(copy!, "source.txt")), "trial again");
+      assert.strictEqual(yield* fs.readFileString(path.join(cwd, "source.txt")), "trial");
+      const beforeNextCompletion = yield* eventSink.latestSequence({ threadId: child });
+      emit("session.execution.succeeded", 2);
+      yield* eventSink.stream({ threadId: child, afterSequence: beforeNextCompletion }).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "run.updated" &&
+            event.payload.id === state.runs.at(-1)?.id &&
+            event.payload.status === "completed",
+        ),
+        Stream.runHead,
+      );
+      yield* worker.drain();
+      if (followUp === "fallback") {
+        assert.isTrue(trialLaunch?.tests?.disabled);
+        assert.isFalse(yield* fs.exists(path.join(next, "copy-back-completed")));
+      } else {
+        assert.strictEqual(
+          yield* fs.readFileString(path.join(next, "copy-back-completed")),
+          "completed\n",
+        );
+      }
+      assert.strictEqual(yield* fs.readFileString(path.join(first, "result")), firstResult);
+      assert.strictEqual(yield* fs.readFileString(path.join(cwd, "source.txt")), "trial again");
     }).pipe(
       Effect.provide(
         OrchestratorMcpService.layer.pipe(
@@ -1141,6 +1345,7 @@ for (const scenario of [
   "survivor",
   "completed",
   "revoked",
+  "copy-back-error",
 ] as const) {
   it.live.skipIf(!supportsTrial || !userManager)(
     `limited trial ${scenario}${userManager ? "" : " (systemd user manager unavailable)"}`,
@@ -1154,3 +1359,21 @@ it.live.skipIf(!supportsTrial || !userManager)(
   () => cancelTrial("ack", "fallback"),
   15_000,
 );
+
+for (const followUp of [
+  "next",
+  "idle-stop",
+  "startup-stop",
+  "attached-stop",
+  "fallback",
+  "missing-proof",
+  "partial-proof",
+  "unreadable-proof",
+  "restart",
+  "unknown-result",
+] as const) {
+  it.live.skipIf(!supportsTrial || !userManager)(
+    `handles ${followUp} after a clean limited trial`,
+    () => cancelTrial("completed", "enabled", followUp),
+  );
+}

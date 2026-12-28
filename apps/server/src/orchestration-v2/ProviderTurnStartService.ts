@@ -28,6 +28,7 @@ import {
   type OrchestrationV2ThreadProjection,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
+import { hasOpenCodeWriteTrialOption } from "@t3tools/contracts/providerPolicy";
 import {
   classifyCodexManagedError,
   isCodexRejectedAudioInput,
@@ -1750,14 +1751,47 @@ export const layer: Layer.Layer<
         });
         return;
       }
+      const openCodeTrialPriorStop = hasOpenCodeWriteTrialOption(run.modelSelection)
+        ? yield* projectionStore.getThreadRecords(threadId, ["runs"]).pipe(
+            Effect.flatMap(({ runs }) =>
+              Effect.findFirst(
+                runs.filter(
+                  (prior) =>
+                    prior.id !== run.id && hasOpenCodeWriteTrialOption(prior.modelSelection),
+                ),
+                (prior) => projectionStore.hasRunInterruptRequest(threadId, prior.id),
+              ),
+            ),
+            Effect.map(Option.isSome),
+            Effect.orElseSucceed(() => true),
+          )
+        : undefined;
       const resolvedRuntimePolicy = {
         ...resolvedPolicy.success,
         ...(openCodeTrialWorktree === undefined ? {} : { openCodeTrialWorktree }),
+        ...(openCodeTrialPriorStop === undefined ? {} : { openCodeTrialPriorStop }),
       };
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
       const existingSessionProjection = projection.providerSessions.find(
         (candidate) => candidate.id === providerSessionId,
       );
+      if (
+        trial &&
+        projection.providerSessions.some(
+          (candidate) =>
+            (candidate.id !== providerSessionId || openCodeTrialPriorStop === undefined) &&
+            candidate.extensionStatuses?.some(
+              ({ key }) => key === ProviderAdapter.OPENCODE_TRIAL_TEST_STATUS,
+            ),
+        )
+      ) {
+        yield* settleStartFailure({
+          signal: "opencode-test-trial-selection",
+          title: "OpenCode test trial selection refused",
+          error: new Error("Start a new trial thread to change the OpenCode test trial selection."),
+        });
+        return;
+      }
       // A run that ended without completing can leave its provider turn projected as
       // running when the agent ignored Stop or an interrupt timed out. Every attempt
       // of such a run owns a possible abandoned turn, including attempts a steering
@@ -1918,21 +1952,59 @@ export const layer: Layer.Layer<
       );
       if (sessionResult._tag === "Failure") {
         const failure = sessionResult.failure;
-        const requiresSignIn =
-          "cause" in failure &&
-          isProviderAdapterOpenSessionError(failure.cause) &&
-          failure.cause.requiresSignIn === true;
+        const openError =
+          "cause" in failure && isProviderAdapterOpenSessionError(failure.cause)
+            ? failure.cause
+            : undefined;
+        const protocol = openError?.cause;
+        const closedTrial = isProviderAdapterProtocolError(protocol) && protocol.openCodeTrialEnded;
         const workspaceMissing = failure._tag === "ProviderWorkspaceMissingError";
-        if (input.willRetry === true && !requiresSignIn && !workspaceMissing) return yield* failure;
+        if (
+          input.willRetry === true &&
+          !(openError?.requiresSignIn || workspaceMissing || closedTrial)
+        )
+          return yield* failure;
         yield* settleStartFailure({
           signal: "provider-session-open-failure",
           title: "Provider session failed to open",
           error: failure,
           ...(workspaceMissing
             ? { code: WORKSPACE_MISSING_ERROR_CODE, message: failure.message }
-            : {}),
+            : closedTrial
+              ? { code: "opencode_trial_ended", message: protocol.detail }
+              : {}),
         });
         return;
+      }
+      let handedOff = false;
+      if (
+        sessionResult.success.providerSession.extensionStatuses?.some(
+          ({ key }) => key === ProviderAdapter.OPENCODE_TRIAL_TEST_STATUS,
+        )
+      ) {
+        yield* Effect.addFinalizer((exit) =>
+          projectionStore.hasRunInterruptRequest(threadId, run.id).pipe(
+            Effect.orElseSucceed(() => true),
+            Effect.flatMap((stopped) =>
+              handedOff && exit._tag === "Success" && !stopped
+                ? Effect.void
+                : providerSessions
+                    .releaseUnlessBusy({
+                      providerSessionId,
+                      ownProviderThreadIds: [],
+                      throughRunOrdinal: 0,
+                      reason: "manual_shutdown",
+                      keepIf: providerSessions
+                        .get(providerSessionId, { touchActivity: false })
+                        .pipe(
+                          Effect.map(Option.exists((current) => current !== sessionResult.success)),
+                          Effect.orElseSucceed(() => true),
+                        ),
+                    })
+                    .pipe(Effect.ignore({ log: true })),
+            ),
+          ),
+        );
       }
       const session = withTurnProjectLead(sessionResult.success, isProjectLead);
       if (!(yield* isCurrentAttemptInStatus("starting"))) return;
@@ -4128,6 +4200,7 @@ export const layer: Layer.Layer<
       const deliverySession = carriesPendingContext
         ? makeDeliverySession(session, startWithHandoffs)
         : session;
+      handedOff = true;
       return runExecution.startRootRun({
         commandId: CommandId.make(`command:effect:provider-turn.start:${run.id}`),
         appThread: projection.thread,

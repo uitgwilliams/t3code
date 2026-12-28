@@ -135,7 +135,8 @@ export function writeClaimMarker(stateDir: string, threadId: string) {
   return {
     status: Effect.promise(() =>
       NodeFSP.lstat(marker).then(
-        () => "present" as const,
+        (entry) =>
+          entry.isFile() && entry.size === 0 ? ("present" as const) : ("unreadable" as const),
         (cause: NodeJS.ErrnoException) => (cause.code === "ENOENT" ? "absent" : "unreadable"),
       ),
     ),
@@ -293,6 +294,7 @@ export interface TrialSandbox {
     attachments: ReadonlyArray<string>,
     context?: TrialInputContext,
   ) => Effect.Effect<void, TrialWorkspaceError>;
+  readonly claim?: () => TrialClaim | undefined;
   readonly writeBack: <E>(
     checkAdmission: Effect.Effect<void, E>,
   ) => Effect.Effect<void, TrialWorkspaceError | E>;
@@ -575,6 +577,10 @@ const leadClaim = Schema.Struct({
   paths: Schema.NonEmptyArray(Schema.String),
 });
 const decodeClaim = Schema.decodeUnknownSync(Schema.fromJsonString(leadClaim));
+export interface TrialClaim {
+  readonly repo: string;
+  readonly paths: ReadonlySet<string>;
+}
 
 async function checkRepository(cwd: string): Promise<void> {
   const env = {
@@ -603,8 +609,13 @@ async function checkRepository(cwd: string): Promise<void> {
   }
 }
 
-function taskInputs(cwd: string, isOmitted: (relative: string) => boolean, writable: boolean) {
-  let admitted: { repo: string; paths: ReadonlySet<string> } | undefined;
+function taskInputs(
+  cwd: string,
+  isOmitted: (relative: string) => boolean,
+  writable: boolean,
+  priorClaim?: TrialClaim,
+) {
+  let admitted = priorClaim;
   const checkInputs = Effect.fn("OpenCodeTrialSandbox.checkInputs")(function* (
     text: string,
     attachments: ReadonlyArray<string>,
@@ -622,7 +633,8 @@ function taskInputs(cwd: string, isOmitted: (relative: string) => boolean, writa
           (writable && Array.from(message.matchAll(/^Lead claim:/gm)).length !== claims.length)
         )
           throw new Error("OpenCode trials require a single protected-work claim.");
-        const claim = claims[0]?.[1] === undefined ? undefined : decodeClaim(claims[0][1]);
+        const rawClaim = claims[0]?.[1];
+        const claim = rawClaim === undefined ? undefined : decodeClaim(rawClaim);
         if (
           claim &&
           (!/^[\w.-]+\/[\w.-]+$/.test(claim.repo) ||
@@ -679,7 +691,7 @@ function taskInputs(cwd: string, isOmitted: (relative: string) => boolean, writa
       admitted = screenedClaim;
     }
   });
-  return { checkInputs, claimedPaths: () => admitted?.paths };
+  return { checkInputs, claim: () => admitted };
 }
 
 export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (input: {
@@ -694,6 +706,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
   readonly extraProtectedPathGlobs: ReadonlyArray<string>;
   readonly readTestSupport?: ProviderHost["Service"]["readOpenCodeTestSupport"];
   readonly resultsDirectory?: string;
+  readonly priorClaim?: TrialClaim;
 }) {
   if ((yield* HostProcess.Platform) !== "linux" || input.cwd === null) {
     return yield* new TrialSandboxError({
@@ -823,6 +836,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
     ),
   );
   const results = input.resultsDirectory;
+  let missingCache: string | undefined;
   const tests: TrialSandbox["tests"] =
     image === undefined || results === undefined
       ? undefined
@@ -858,7 +872,14 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
                   : ["apps/server/node_modules", "apps/web/node_modules"].includes(target)
                     ? [".vite-temp"]
                     : [];
-              for (const name of caches) args.push(...tmpfs(NodePath.join(destination, name)));
+              for (const name of caches) {
+                const cache = NodePath.join(source, name);
+                if (!(await NodeFSP.lstat(cache).catch(() => undefined))?.isDirectory()) {
+                  missingCache = NodePath.join(target, name);
+                  throw new Error("Missing OpenCode test cache directory.");
+                }
+                args.push(...tmpfs(NodePath.join(destination, name)));
+              }
             }
             await NodeFSP.writeFile(NodePath.join(directory, "test-limits.py"), limits.supervisor, {
               mode: 0o600,
@@ -879,21 +900,20 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
               mountpoints: image.nodeModules.map(({ target }) => target),
             };
           },
-          catch: () => "mount-preparation" as const,
+          catch: () => ({ reason: "mount-preparation", missingCache }),
         }).pipe(
-          Effect.catch((reason) =>
-            Effect.logWarning("OpenCode test support is off.", { reason }).pipe(
-              Effect.as(undefined),
-            ),
+          Effect.catch((failure) =>
+            Effect.logWarning("OpenCode test support is off.", failure).pipe(Effect.as(undefined)),
           ),
         );
-  const { checkInputs, claimedPaths } = taskInputs(cwd, workspace.isOmitted, writable);
+  const { checkInputs, claim } = taskInputs(cwd, workspace.isOmitted, writable, input.priorClaim);
   return {
     mode: input.mode,
     cwd,
     command: BWRAP,
     model: input.model,
     checkInputs,
+    claim,
     ...(tests === undefined ? {} : { tests }),
     writeBack: writable
       ? (check) =>
@@ -901,7 +921,7 @@ export const prepare = Effect.fn("OpenCodeTrialSandbox.prepare")(function* (inpu
             workspace.writeBack(
               check,
               tests?.started === undefined ? undefined : tests.mountpoints,
-              claimedPaths(),
+              claim()?.paths,
             ),
           )
       : () => Effect.void,

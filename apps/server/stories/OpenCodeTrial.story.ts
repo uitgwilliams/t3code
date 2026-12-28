@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import type { ProviderSessionId } from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as Effect from "effect/Effect";
@@ -44,7 +45,7 @@ const startParent = [
   Story.turnStarts(parent, "delegate work"),
 ];
 
-function startTrial(thread: typeof child, cwd: string, modelSelection = trial) {
+function startTrial(thread: typeof child, cwd: string, modelSelection: ModelSelection = trial) {
   const delegate = Thread.delegate(parent, "trial task", {
     as: thread,
     completionWake: "settled_only",
@@ -176,6 +177,46 @@ it.effect("starts a marked follow-up after releasing the trial session", () =>
     Story.turnStarts(child, /marked again$/),
     Story.runs(child, ["completed", "running"]),
   ]),
+);
+
+it.effect.each([
+  ordinary,
+  {
+    ...ordinary,
+    options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-rw-sandbox" }],
+  },
+])("starts another ordinary or test-disabled OpenCode turn after idle Stop", (selection) =>
+  Effect.gen(function* () {
+    const cwd = yield* trialWorktree();
+    const setup =
+      selection === ordinary
+        ? [
+            Story.when(Thread.create(child, { modelSelection: ordinary, worktreePath: cwd })),
+            Story.when(Thread.send(child, "first prompt")),
+            ...open(child, story.providers.opencode.openSession, cwd),
+            Story.turnStarts(child, "first prompt"),
+          ]
+        : [...startParent, ...startTrial(child, cwd, selection).flat()];
+    yield* story(
+      ...setup,
+      completedAndReleased.flat(),
+      Story.when({
+        _tag: "CommandBuilder",
+        label: "stop the idle thread",
+        threadId: child,
+        build: (ctx, threadId) =>
+          Effect.succeed({
+            type: "thread.stop",
+            commandId: ctx.nextCommandId("stop-idle-opencode"),
+            threadId,
+          }),
+      } satisfies CommandBuilder),
+      Story.when(Thread.send(child, "continue after stop", { modelSelection: selection })),
+      open(child, story.providers.opencode.openSession, cwd),
+      Story.turnStarts(child, /continue after stop$/),
+      Story.runs(child, ["completed", "running"]),
+    );
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 
 it.effect.each(["trial first", "ordinary first"] as const)(

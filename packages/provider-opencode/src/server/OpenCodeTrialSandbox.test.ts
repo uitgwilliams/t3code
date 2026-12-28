@@ -15,6 +15,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Redacted from "effect/Redacted";
 import * as Scope from "effect/Scope";
 import * as Exit from "effect/Exit";
@@ -555,6 +556,52 @@ it.live.skipIf(skipWithoutRwSandbox)(
       assert.include(write.failure.message, "task worktree changed while the trial ran");
       assert.strictEqual(yield* fs.readFileString(copiedMarker), "");
     }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutRwSandbox)(
+  "uses an ordinary trial if an image cache path is missing",
+  () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const fixture = yield* setup();
+      const image = yield* preparedImage(fixture);
+      const prepared = yield* image.readTestSupport();
+      yield* fs.remove(NodePath.join(prepared.nodeModules[0]!.source, ".vite"));
+      const warnings: Array<unknown> = [];
+      const logger = Logger.make(({ message }) => {
+        if (Array.isArray(message) && message[0] === "OpenCode test support is off.")
+          warnings.push(message[1]);
+      });
+      const trial = yield* Sandbox.prepare({
+        ...fixture,
+        ...image,
+        mode: "opencode-trial-rw-sandbox",
+      }).pipe(Effect.provide(Logger.layer([logger], { mergeWithExisting: false })));
+      assert.isUndefined(trial.tests);
+      assert.deepStrictEqual(warnings, [
+        { reason: "mount-preparation", missingCache: "node_modules/.vite" },
+      ]);
+    }).pipe(Effect.provide(NodeServices.layer)),
+);
+
+it.live.skipIf(skipWithoutRwSandbox)("keeps the same claim when preparing a follow-up", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup();
+    const priorClaim = {
+      repo: "owner/project",
+      paths: new Set(["source.txt"]),
+    };
+    const trial = yield* Sandbox.prepare({
+      ...fixture,
+      priorClaim,
+      mode: "opencode-trial-rw-sandbox",
+    });
+    yield* trial.checkInputs("Read source.txt.", []);
+    const changed = yield* trial
+      .checkInputs('Lead claim: {"repo":"owner/project","paths":["owner/project:other.txt"]}', [])
+      .pipe(Effect.flip);
+    assert.include(changed.detail, "cannot change the admitted claim");
+  }).pipe(Effect.provide(NodeServices.layer)),
 );
 
 it.live.skipIf(skipWithoutRwSandbox)("never reads an old result for a fresh job", () =>

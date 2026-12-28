@@ -160,7 +160,7 @@ type Tokens = EventOf<"session.step.ended">["data"]["tokens"];
 type SessionEvent = Exclude<OpenCode2Client.OpenCode2StreamEvent, { type: "unreadable.cost" }>;
 
 const TRIAL_SESSION_TITLE = "T3 Code trial";
-const TRIAL_TEST_STATUS = "opencode-trial-test";
+const { OPENCODE_TRIAL_TEST_STATUS: TRIAL_TEST_STATUS } = ProviderAdapter;
 
 interface TurnOwner {
   readonly appThread: OrchestrationV2AppThread;
@@ -302,6 +302,7 @@ interface ThreadState {
     admitted: boolean;
     endingUnit?: boolean;
     stopBackground?: boolean;
+    cancelled?: boolean;
   };
   trialCancellation?: {
     readonly turnId: OrchestrationV2ProviderTurn["id"];
@@ -966,8 +967,18 @@ export type MakeTrialServer = (
   policy: ProviderAdapter.ProviderAdapterRuntimePolicy,
   model: string,
   level: string | undefined,
-  sessionId: string,
+  trialKey: string,
+  priorClaim?: OpenCodeTrialSandbox.TrialClaim,
 ) => Effect.Effect<TrialServer, OpenCodeRuntime.OpenCodeRuntimeError, Scope.Scope>;
+
+interface CleanTrialRound {
+  readonly claim: OpenCodeTrialSandbox.TrialClaim;
+  readonly cwd: string | null;
+  readonly threadId: string;
+  readonly model: string;
+  readonly level: string | undefined;
+  readonly verify: Effect.Effect<boolean>;
+}
 
 export const make = Effect.fn("OpenCode2Adapter.make")(function* (
   instanceId: ProviderInstanceId,
@@ -982,6 +993,14 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const crypto = yield* Digest.Digest;
   const driver = OPENCODE_PROVIDER;
+  // Only this T3 process can authorize a follow-up. The caller decides how many rounds to send.
+  const trialRounds = new Map<string, CleanTrialRound | null>();
+  const endedTrial = () =>
+    new ProviderAdapter.ProviderAdapterProtocolError({
+      driver,
+      detail: "This OpenCode test trial cannot be resumed. Start a new trial thread.",
+      openCodeTrialEnded: true,
+    });
   let nativeGoalSupport: boolean | undefined;
   /** Shared by this server's provider sessions: when each stored thread was last loaded. */
   const latestLoads = new Map<string, DateTime.Utc>();
@@ -1019,6 +1038,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       readonly trialMode: OpenCodeTrialSandboxMode | undefined;
       readonly trial: TrialServer | undefined;
       readonly claimMarker: ReturnType<typeof OpenCodeTrialSandbox.writeClaimMarker> | undefined;
+      readonly priorRound: CleanTrialRound | undefined;
     },
   ) {
     let connection = initial.connection;
@@ -1030,6 +1050,8 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
     const trialLevel = OpenCodeRuntime.openCodeVariant(input.modelSelection);
     const tests = initial.trial?.sandbox.tests;
     const runningTests = tests?.started;
+    const testTrial = runningTests !== undefined || initial.priorRound !== undefined;
+    if (testTrial) trialRounds.set(input.providerSessionId, null);
     let trialSealed = false;
     const checkSelection = (selection: ModelSelection, cwd: string | null) => {
       const selected = OpenCodeTrialSandbox.trialSandboxOption(selection);
@@ -1105,7 +1127,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
       createdAt: now,
       updatedAt: now,
       lastError: null,
-      ...(runningTests === undefined
+      ...(!testTrial
         ? {}
         : {
             extensionStatuses: [{ key: TRIAL_TEST_STATUS, text: "Trial test support" }],
@@ -3107,7 +3129,6 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           Effect.result,
         );
         if (state.copyingBack !== copyBack) return;
-        delete state.copyingBack;
         if (Result.isFailure(result)) {
           terminal = {
             status: "failed",
@@ -3117,9 +3138,39 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             }),
           };
           threadDisposition = "broken";
-        } else if (copyBack.stopBackground) {
-          yield* stopFinishedTrialBackground(state);
+        } else {
+          if (copyBack.stopBackground) yield* stopFinishedTrialBackground(state);
+          const claim = initial.trial.sandbox.claim?.();
+          if (testTrial && claim !== undefined && !copyBack.cancelled && !turn.interrupted) {
+            const proof = paths.join(tests?.limits.directory ?? "", "copy-back-completed");
+            const verified =
+              runningTests === undefined ||
+              (yield* fileSystem
+                .writeFileString(proof, "completed\n", { flag: "wx", mode: 0o600 })
+                .pipe(
+                  Effect.as(true),
+                  Effect.orElseSucceed(() => false),
+                ));
+            if (verified && !copyBack.cancelled && !turn.interrupted)
+              trialRounds.set(input.providerSessionId, {
+                claim,
+                cwd: input.runtimePolicy.cwd,
+                threadId: input.threadId,
+                model: input.modelSelection.model,
+                level: trialLevel,
+                verify:
+                  runningTests === undefined
+                    ? Effect.succeed(true)
+                    : Effect.gen(function* () {
+                        return (
+                          (yield* fileSystem.readFileString(proof)) === "completed\n" &&
+                          (yield* tests!.limits.outcome).outcome === "completed"
+                        );
+                      }).pipe(Effect.orElseSucceed(() => false)),
+              });
+          }
         }
+        if (state.copyingBack === copyBack) delete state.copyingBack;
       }
       const cancelled =
         stopWriteTrial !== undefined && state.subagent === undefined && turn.interrupted;
@@ -3316,6 +3367,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             }
           : { ...base, status: terminal.status, failure: null },
       );
+      if (sealedWriteTrial) return;
       // Cold servers list models lazily; refresh unknown windows off-stream for the next turn.
       if (window === undefined && !waitedForModels && threadDisposition === "reusable") {
         yield* startModelRefresh(directory);
@@ -6835,6 +6887,10 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             },
           );
           if (initial.trial !== undefined) {
+            if (initial.priorRound && turnInput.runtimePolicy.openCodeTrialPriorStop === true) {
+              trialRounds.set(input.providerSessionId, null);
+              return yield* endedTrial();
+            }
             yield* initial.trial.checkAdmission;
             if (
               turnInput.threadId !== input.threadId ||
@@ -6873,13 +6929,16 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
                   detail: `OpenCode session ${sessionId} is not registered`,
                 });
               }
-              if (state.active !== undefined) {
+              if (state.active !== undefined || (testTrial && state.copyingBack !== undefined)) {
                 return yield* new ProviderAdapter.ProviderAdapterProtocolError({
                   driver: OPENCODE_PROVIDER,
                   detail: `OpenCode session ${sessionId} already has an active turn`,
                   reason: "previous_turn_active",
                 });
               }
+              if (testTrial)
+                yield* checkSelection(turnInput.modelSelection, turnInput.runtimePolicy.cwd);
+              if (testTrial) trialRounds.set(input.providerSessionId, null);
               if (trialMode === "opencode-trial-rw-sandbox" && checkTrialInputs !== undefined) {
                 yield* checkTrialInputs;
               }
@@ -7002,6 +7061,22 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
         },
         (effect, turnInput) =>
           effect.pipe(
+            Effect.onError(() =>
+              Effect.gen(function* () {
+                if (
+                  !testTrial ||
+                  trialSealed ||
+                  stopWriteTrial === undefined ||
+                  [...threads.values()].some((state) => state.active || state.copyingBack)
+                )
+                  return;
+                trialSealed = true;
+                trialRounds.set(input.providerSessionId, null);
+                yield* stopWriteTrial;
+                yield* setSessionStatus("stopped", null);
+                yield* Queue.end(events);
+              }),
+            ),
             Effect.mapError((cause) =>
               isProviderAdapterError(cause)
                 ? cause
@@ -7197,6 +7272,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
                   );
                 }
                 if (turn === undefined && copyingBack?.admitted) {
+                  copyingBack.cancelled = true;
                   if (interruptInput.requestRuntimeRestart === true)
                     copyingBack.stopBackground = true;
                   return;
@@ -7666,23 +7742,42 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
             ? OpenCodeTrialSandbox.writeClaimMarker(host.paths.stateDir, input.threadId)
             : undefined;
         const claimMarkerStatus = claimMarker === undefined ? "absent" : yield* claimMarker.status;
+        const level = OpenCodeRuntime.openCodeVariant(input.modelSelection);
+        const trialKey = `thread:${input.threadId}`;
+        const previous =
+          trialMode === "opencode-trial-rw-sandbox"
+            ? trialRounds.get(input.providerSessionId)
+            : undefined;
         if (
           trialMode === "opencode-trial-rw-sandbox" &&
           claimMarkerStatus !== "unreadable" &&
-          (input.resumeFromSession?.extensionStatuses?.some(
-            ({ key }) => key === TRIAL_TEST_STATUS,
-          ) ||
+          (previous !== undefined ||
+            input.resumeFromSession?.extensionStatuses?.some(
+              ({ key }) => key === TRIAL_TEST_STATUS,
+            ) ||
             (yield* OpenCodeTrialSandbox.testTrialStarted(
               host.paths.stateDir,
               input.resumeFromSession?.id ?? input.providerSessionId,
-            )))
-        )
-          return yield* new ProviderAdapter.ProviderAdapterProtocolError({
-            driver,
-            detail: "OpenCode test trials cannot be resumed. Start a new trial thread.",
-          });
+            )) ||
+            (yield* OpenCodeTrialSandbox.testTrialStarted(host.paths.stateDir, trialKey)))
+        ) {
+          trialRounds.set(input.providerSessionId, null);
+          if (
+            previous == null ||
+            input.runtimePolicy.openCodeTrialPriorStop !== false ||
+            input.requireExistingSession === true ||
+            claimMarkerStatus !== "present" ||
+            input.runtimePolicy.cwd !== previous.cwd ||
+            input.threadId !== previous.threadId ||
+            input.modelSelection.model !== previous.model ||
+            level !== previous.level ||
+            !(yield* previous.verify)
+          )
+            return yield* endedTrial();
+        }
         if (
           trialMode === "opencode-trial-rw-sandbox" &&
+          previous == null &&
           (input.resumeFromSession !== undefined ||
             input.initialNativeThreadId !== undefined ||
             claimMarkerStatus !== "absent")
@@ -7713,8 +7808,9 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
                 trialMode,
                 input.runtimePolicy,
                 input.modelSelection.model,
-                OpenCodeRuntime.openCodeVariant(input.modelSelection),
-                input.providerSessionId,
+                level,
+                trialKey,
+                previous?.claim,
               );
         const sessionServer = trial?.server ?? server;
         const scope = yield* Scope.make();
@@ -7729,6 +7825,7 @@ export const make = Effect.fn("OpenCode2Adapter.make")(function* (
           trialMode,
           trial,
           claimMarker,
+          priorRound: previous ?? undefined,
         });
       },
       (effect, input) =>
