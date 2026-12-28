@@ -13261,6 +13261,8 @@
   "e5e8ba5c8b18773d": ["Resetuje się za ", ["duration"]],
   "1f5170cd896d32b1": [["provider"], " · ", ["window"], " · ", ["percent"], " spent"],
   "9400a257f2f7e8e5": [["provider"], " · ", ["window"], " · ", ["percent"], " remaining"],
+  "550b361d99ce9c2c": [["percent"], " wykorzystano"],
+  "f71d6d91d10953e3": [["percent"], " pozostało"],
   "7050cdcaffc2e4e1": "Sortuj według pozostałego limitu",
   "cd4270c0ddbfc53f": "Niektóre maszyny najpierw pobiorą aktualizację. Ta aplikacja uruchomi się ponownie jako ostatnia.",
   "ffe227e826a69b4a": "Trwające pobieranie zakończy się przed instalacją.",

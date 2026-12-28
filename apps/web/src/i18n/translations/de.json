@@ -12817,6 +12817,8 @@
   "e5e8ba5c8b18773d": ["Wird in ", ["duration"], " zurückgesetzt"],
   "1f5170cd896d32b1": [["provider"], " · ", ["window"], " · ", ["percent"], " verbraucht"],
   "9400a257f2f7e8e5": [["provider"], " · ", ["window"], " · ", ["percent"], " verfügbar"],
+  "550b361d99ce9c2c": [["percent"], " verbraucht"],
+  "f71d6d91d10953e3": [["percent"], " verfügbar"],
   "7050cdcaffc2e4e1": "Nach verbleibendem Kontingent sortieren",
   "cd4270c0ddbfc53f": "Einige Rechner laden zuerst herunter. Diese App startet zuletzt neu.",
   "ffe227e826a69b4a": "Laufende Downloads werden vor der Installation abgeschlossen.",

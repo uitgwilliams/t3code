@@ -12563,6 +12563,8 @@
   "e5e8ba5c8b18773d": ["Se restablece en ", ["duration"]],
   "1f5170cd896d32b1": [["provider"], " · ", ["window"], " · ", ["percent"], " consumido"],
   "9400a257f2f7e8e5": [["provider"], " · ", ["window"], " · ", ["percent"], " restante"],
+  "550b361d99ce9c2c": [["percent"], " consumido"],
+  "f71d6d91d10953e3": [["percent"], " restante"],
   "7050cdcaffc2e4e1": "Ordenar por cuota restante",
   "cd4270c0ddbfc53f": "Algunos equipos descargarán primero. Esta app se reiniciará al final.",
   "ffe227e826a69b4a": "Las descargas en curso terminarán antes de la instalación.",

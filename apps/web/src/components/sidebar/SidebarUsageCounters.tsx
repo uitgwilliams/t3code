@@ -7,10 +7,9 @@ import {
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
-import { restrictToHorizontalAxis } from "@dnd-kit/modifiers";
 import {
   arrayMove,
-  horizontalListSortingStrategy,
+  rectSortingStrategy,
   sortableKeyboardCoordinates,
   SortableContext,
   useSortable,
@@ -41,8 +40,6 @@ import {
   useSidebarUsagePreferences,
   visibleSidebarUsageCounters,
 } from "../usage/sidebarUsagePreferences";
-
-const DRAG_MODIFIERS = [restrictToHorizontalAxis];
 
 function CounterReset({ window }: { readonly window: LimitPoolWindow }) {
   const gt = useGT();
@@ -80,9 +77,11 @@ function Counter({
     disabled: autoOrder,
   });
   const provider = providerClients.get(counter.driver)?.label ?? counter.driver;
-  const percent = new Intl.NumberFormat(locale, { style: "percent" }).format(
-    (spent ? counter.window.usedPercent : counter.window.remainingPercent) / 100,
+  const value = Math.max(
+    0,
+    Math.min(100, spent ? counter.window.usedPercent : counter.window.remainingPercent),
   );
+  const percent = new Intl.NumberFormat(locale, { style: "percent" }).format(value / 100);
   const label = spent
     ? gt`${{ provider }} · ${{ window: usageWindowLabel(counter.window, m) }} · ${{ percent }} spent`
     : gt`${{ provider }} · ${{ window: usageWindowLabel(counter.window, m) }} · ${{ percent }} remaining`;
@@ -106,20 +105,40 @@ function Counter({
               transition,
               zIndex: isDragging ? 1 : undefined,
             }}
-            className="relative flex h-8 min-w-13 shrink-0 touch-none items-center justify-center gap-1 rounded-md px-1.5 text-xs whitespace-nowrap tabular-nums text-sidebar-foreground hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            className="relative grid size-8 shrink-0 touch-none place-items-center rounded-md text-sidebar-foreground hover:bg-sidebar-row-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
           >
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 30 30"
+              fill="none"
+              strokeWidth="2"
+              className="pointer-events-none absolute size-[30px]"
+            >
+              <circle cx="15" cy="15" r="12.5" className="stroke-border" />
+              {value > 0 && (
+                <circle
+                  cx="15"
+                  cy="15"
+                  r="12.5"
+                  pathLength="100"
+                  transform="rotate(-90 15 15)"
+                  strokeDasharray={`${value} 100`}
+                  strokeLinecap="round"
+                  className="stroke-muted-foreground"
+                />
+              )}
+            </svg>
             <ProviderInstanceIcon
               driverKind={counter.driver}
               displayName={provider}
-              className="pointer-events-none size-3.5 grayscale"
-              iconClassName="size-3.5"
+              className="pointer-events-none size-[13px] grayscale"
+              iconClassName="size-[13px]"
             />
-            {percent}
           </button>
         }
       />
       <TooltipPopup side="top">
-        <div>{label}</div>
+        <div>{spent ? gt`${{ percent }} spent` : gt`${{ percent }} remaining`}</div>
         <CounterReset window={counter.window} />
       </TooltipPopup>
     </Tooltip>
@@ -182,13 +201,12 @@ export function SidebarUsageCounters({
   if (visible.length === 0) return fallback;
   return (
     <SidebarMenuItem
-      className="me-auto min-w-0 flex-initial overflow-x-auto"
+      className="me-auto max-w-full flex-none"
       onContextMenu={(event) => void handleContextMenu(event)}
     >
       <DndContext
         sensors={sensors}
         collisionDetection={closestCenter}
-        modifiers={DRAG_MODIFIERS}
         onDragEnd={({ active, over }) => {
           if (!over || active.id === over.id) return;
           setPreferences((current) => {
@@ -200,11 +218,8 @@ export function SidebarUsageCounters({
           });
         }}
       >
-        <SortableContext
-          items={visible.map(({ id }) => id)}
-          strategy={horizontalListSortingStrategy}
-        >
-          <div className="flex w-max min-w-full items-center gap-0.5">
+        <SortableContext items={visible.map(({ id }) => id)} strategy={rectSortingStrategy}>
+          <div className="flex flex-wrap items-center gap-0.5">
             {visible.map((counter) => (
               <Counter
                 key={counter.id}

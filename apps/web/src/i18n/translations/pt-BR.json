@@ -12525,6 +12525,8 @@
   "e5e8ba5c8b18773d": ["Renova em ", ["duration"]],
   "1f5170cd896d32b1": [["provider"], " · ", ["window"], " · ", ["percent"], " usado"],
   "9400a257f2f7e8e5": [["provider"], " · ", ["window"], " · ", ["percent"], " restante"],
+  "550b361d99ce9c2c": [["percent"], " usado"],
+  "f71d6d91d10953e3": [["percent"], " restante"],
   "7050cdcaffc2e4e1": "Ordenar pela cota restante",
   "cd4270c0ddbfc53f": "Algumas máquinas baixam a atualização primeiro. Este app reinicia por último.",
   "ffe227e826a69b4a": "Os downloads em andamento terminam antes da instalação.",

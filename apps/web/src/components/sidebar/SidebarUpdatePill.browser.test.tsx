@@ -98,10 +98,11 @@ vi.mock("../../state/environments", async (original) => ({
 vi.mock("./SidebarUsageCounters", () => ({
   SidebarUsageCounters: ({ fallback }: { fallback: React.ReactNode }) =>
     mocks.counters ? (
-      <SidebarMenuItem className="me-auto min-w-0 flex-initial overflow-x-auto">
-        <button aria-label="Usage counter" className="h-8 min-w-13 text-xs">
-          68%
-        </button>
+      <SidebarMenuItem className="me-auto max-w-full flex-none">
+        <div className="flex flex-wrap items-center gap-0.5">
+          <button aria-label="Usage counter" className="size-8" />
+          <button aria-label="Another usage counter" className="size-8" />
+        </div>
       </SidebarMenuItem>
     ) : (
       fallback
