@@ -6,6 +6,7 @@ import {
 import * as Schema from "effect/Schema";
 
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
+import type { ModelSelection } from "./modelSelection.ts";
 
 export const ProviderApprovalPolicy = Schema.Literals([
   "untrusted",
@@ -28,6 +29,13 @@ export const OpenCodeTrialSandboxMode = Schema.Literals([
   "opencode-trial-rw-sandbox",
 ]);
 export type OpenCodeTrialSandboxMode = typeof OpenCodeTrialSandboxMode.Type;
+
+export function hasOpenCodeWriteTrialOption(selection: ModelSelection): boolean {
+  const options = selection.options?.filter(
+    (option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION,
+  );
+  return options?.length === 1 && options[0]?.value === "opencode-trial-rw-sandbox";
+}
 
 export const RuntimeMode = Schema.Literals([
   "approval-required",

@@ -1,6 +1,16 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { EventId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import {
+  CommandId,
+  EventId,
+  MessageId,
+  ProjectId,
+  ProviderTurnId,
+  ThreadId,
+} from "@t3tools/contracts/baseSchemas";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
+import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -9,6 +19,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Queue from "effect/Queue";
 import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
@@ -16,6 +27,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
+import * as ProjectService from "../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -28,7 +40,13 @@ import * as WorkspacePaths from "../workspace/WorkspacePaths.ts";
 import { withTurnStartLease } from "../workspace/workspaceLease.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
-import { layerRealGit } from "../../testkit/ProviderTurnStartFixtures.ts";
+import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import * as ProviderTurnStartFixtures from "../../testkit/ProviderTurnStartFixtures.ts";
+import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
+import * as EffectWorker from "./EffectWorker.ts";
+import * as Orchestrator from "./Orchestrator.ts";
+import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as RuntimeLayer from "./runtimeLayer.ts";
 
 const layerProjectMetadata = ProjectEnrichmentService.layer.pipe(
@@ -51,7 +69,7 @@ const layerRestore = WorktreeRestore.layerThreadWorktreeRestore.pipe(
 const layerTest = layerRestore.pipe(
   Layer.provideMerge(TaskFolderStore.layer),
   Layer.provideMerge(ProjectStore.layer),
-  Layer.provideMerge(layerRealGit),
+  Layer.provideMerge(ProviderTurnStartFixtures.layerRealGit),
   Layer.provideMerge(ServerSettings.layerTest()),
   Layer.provideMerge(SqlitePersistence.layerMemory),
   Layer.provideMerge(NodeServices.layer),
@@ -310,6 +328,155 @@ it.effect("leaves a managed non-Git directory with user files intact", () =>
     assert.equal(yield* fs.readFileString(notes), "keep me");
     assert.isFalse(yield* fs.exists(path.join(worktreePath, ".git")));
     assert.isUndefined(yield* restore.pendingSetup(thread));
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("keeps setup pending for a read-only trial after restoring for a write trial", () =>
+  Effect.gen(function* () {
+    const { fs, path, git, workspaceRoot, worktreesDir, worktreePath, thread } = yield* fixture;
+    yield* git(workspaceRoot, ["branch", thread.branch]);
+    const instanceId = ProviderInstanceId.make("opencode");
+    const driver = ProviderDriverKind.make("opencode");
+    const selection = (mode: "opencode-trial-ro" | "opencode-trial-rw-sandbox") => ({
+      instanceId,
+      model: "test-model",
+      options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: mode }],
+    });
+    const readOnly = selection("opencode-trial-ro");
+    const writeTrial = selection("opencode-trial-rw-sandbox");
+    const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
+    const adapters = ProviderAdapterRegistry.layerFromAdapters([
+      McpToolkitSupport.makeScriptedProviderAdapter({
+        instanceId,
+        driver,
+        model: readOnly.model,
+        cwd: worktreePath,
+        capabilities: CodexProviderCapabilities,
+        turns,
+      }),
+    ]);
+    const database = SqlitePersistence.layerMemory;
+    const runtime = ProviderReplayHarness.layerWithRegistry({ name: "trial-restore" }, adapters, {
+      databaseLayer: database,
+      runEffectWorker: false,
+      settings: {
+        worktreesDirectory: worktreesDir,
+        providerInstances: { [instanceId]: { driver, enabled: true } },
+      },
+    });
+    yield* Effect.gen(function* () {
+      const projectService = yield* ProjectService.ProjectService;
+      yield* projectService.create({
+        commandId: CommandId.make("restore-project"),
+        projectId: thread.projectId,
+        title: "Workspace",
+        workspaceRoot,
+      });
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const restore = yield* WorktreeRestore.ThreadWorktreeRestore;
+      const parentId = ThreadId.make("restore-parent");
+      const ordinary = { instanceId, model: readOnly.model };
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make("restore-parent"),
+        threadId: parentId,
+        projectId: thread.projectId,
+        title: "Delegate a trial",
+        modelSelection: ordinary,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: null,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      const send = (threadId: ThreadId, message: string, modelSelection: ModelSelection) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`send:${message}`),
+          threadId,
+          messageId: MessageId.make(message),
+          text: message,
+          attachments: [],
+          modelSelection,
+          preserveThreadModelSelection: true,
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+      yield* send(parentId, "Delegate", ordinary);
+      yield* worker.drain();
+      const parentRun = (yield* orchestrator.getThreadProjection(parentId)).runs[0]!;
+      const { storedEvents } = yield* orchestrator.dispatch({
+        type: "delegated_task.request",
+        commandId: CommandId.make("delegate-write-trial"),
+        parentThreadId: parentId,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId!,
+        task: "Write",
+        modelSelection: writeTrial,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        workspaceStrategy: { type: "worktree", baseRef: "main" },
+        completionWake: "settled_only",
+        createdBy: "agent",
+        creationSource: "mcp",
+      });
+      const child = storedEvents.find(({ event }) => event.type === "run.created")?.event;
+      assert.isDefined(child);
+      if (child?.type !== "run.created") return yield* Effect.die("Trial run was not created");
+      const threadId = child.payload.threadId;
+      yield* orchestrator.dispatch({
+        type: "thread.metadata.update",
+        commandId: CommandId.make("bind-trial-worktree"),
+        threadId,
+        branch: thread.branch,
+        worktreePath,
+      });
+      assert.isFalse(yield* fs.exists(worktreePath));
+      yield* orchestrator.dispatch({
+        type: "prepared-run.release",
+        commandId: CommandId.make("release-trial"),
+        threadId,
+        runId: child.payload.id,
+      });
+      yield* worker.drain();
+      assert.isTrue(yield* fs.exists(path.join(worktreePath, ".git")));
+      assert.equal((yield* restore.pendingSetup(thread))?.worktreePath, worktreePath);
+
+      const childTurns = () => turns.filter(({ turn }) => turn.threadId === threadId);
+      assert.lengthOf(childTurns(), 1);
+      const { turn, events } = childTurns()[0]!;
+      yield* Queue.offer(events, {
+        type: "turn.terminal",
+        driver,
+        providerTurnId: ProviderTurnId.make(`provider-turn:${turn.attemptId}`),
+        providerThreadId: turn.providerThread.id,
+        runOrdinal: turn.runOrdinal,
+        status: "completed",
+        failure: null,
+        threadDisposition: "reusable",
+      });
+      yield* orchestrator
+        .streamStoredEventsFrom({ threadId, afterSequence: 0, eventType: "run.updated" })
+        .pipe(
+          Stream.filter(
+            ({ event }) => event.type === "run.updated" && event.payload.status === "completed",
+          ),
+          Stream.runHead,
+        );
+      yield* worker.drain();
+      yield* send(threadId, "Read", readOnly);
+      yield* orchestrator.resumeQueuedRuns;
+      yield* worker.drain();
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      const followUp = projection.runs.at(-1);
+      const failure = projection.turnItems.findLast((item) => item.type === "error")?.failure;
+      assert.deepEqual(followUp?.modelSelection, readOnly);
+      assert.lengthOf(childTurns(), 2, failure?.message ?? followUp?.status);
+      assert.isUndefined(yield* restore.pendingSetup(thread));
+    }).pipe(Effect.provide(Layer.merge(runtime, ProviderTurnStartFixtures.layer)));
   }).pipe(Effect.provide(layerTest)),
 );
 
