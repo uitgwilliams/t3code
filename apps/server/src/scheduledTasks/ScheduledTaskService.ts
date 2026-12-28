@@ -1993,6 +1993,7 @@ export const layer = Layer.effectContext(
         let refused = false;
         if (
           run.status === "completed" &&
+          run.rootNodeId !== null &&
           baseRun.userMessageId === messageId &&
           run.userMessageId === messageId
         ) {
@@ -2007,25 +2008,44 @@ export const layer = Layer.effectContext(
           if (
             turnItems.some((item) => item.nodeId === run.rootNodeId && isRefusedPromptNotice(item))
           ) {
-            // A steer can move to its own run after delivery failed. Its original assignment
-            // survives in the event history even though the projected message has moved.
-            const otherPrompt = yield* threadManagement
-              .streamStoredEventsFrom({
-                threadId,
-                throughSequence: yield* threadManagement.getThreadEventSequence(threadId),
-                eventType: "message.updated",
-              })
-              .pipe(
-                Stream.filter(
-                  ({ event }) =>
-                    event.type === "message.updated" &&
-                    event.payload.runId === run.id &&
-                    event.payload.role === "user" &&
-                    event.payload.id !== messageId,
-                ),
-                Stream.runHead,
-              );
-            refused = Option.isNone(otherPrompt);
+            const { messages } = yield* threadManagement.getProjectThreadRecords(
+              thread,
+              ["messages"],
+              { messageRunIds: [run.id], messageRoles: ["user"] },
+            );
+            if (!messages.some((message) => message.id !== messageId)) {
+              // The pending watch persists the message id. Both ids share the occurrence fire key.
+              const fireKey = messageId.slice("scheduled-task-message:".length);
+              const dispatch = yield* orchestrationEvents
+                .readByCommandId({ commandId: CommandId.make(`scheduled-task:${fireKey}`) })
+                .pipe(
+                  Stream.filter(({ event }) => event.threadId === threadId),
+                  Stream.runHead,
+                );
+              if (Option.isSome(dispatch)) {
+                // A failed steer can move away, leaving its original assignment only in history.
+                // Require positive evidence of the scheduled prompt because history can be pruned.
+                const lastPrompt = yield* threadManagement
+                  .streamStoredEventsFrom({
+                    threadId,
+                    afterSequence: dispatch.value.sequence - 1,
+                    throughSequence: yield* threadManagement.getThreadEventSequence(threadId),
+                    eventType: "message.updated",
+                  })
+                  .pipe(
+                    Stream.filterMap(({ event }) =>
+                      event.type === "message.updated" &&
+                      event.payload.runId === run.id &&
+                      event.payload.role === "user"
+                        ? Result.succeed(event.payload.id)
+                        : Result.fail(undefined),
+                    ),
+                    Stream.takeUntil((id) => id !== messageId),
+                    Stream.runLast,
+                  );
+                refused = Option.contains(lastPrompt, messageId);
+              }
+            }
           }
         }
         if (run.status === "completed" && !undelivered && !refused) {

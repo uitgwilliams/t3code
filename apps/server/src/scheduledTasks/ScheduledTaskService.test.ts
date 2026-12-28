@@ -7,6 +7,7 @@ import {
   CommandId,
   EventId,
   MessageId,
+  NodeId,
   ProjectId,
   RunId,
   ScheduledTaskId,
@@ -1226,6 +1227,12 @@ it.effect.each([
     refused: true,
     restart: true,
   },
+  {
+    name: "a refused webhook run in a new thread fails",
+    notice: refusalNotice,
+    refused: true,
+    webhook: true,
+  },
   { name: "a heading alone still completes", notice: hookHeading },
   { name: "swapped lines still complete", notice: `${heldMarker}\n${hookHeading}` },
   { name: "prefixed text still completes", notice: `Extra text\n${refusalNotice}` },
@@ -1233,7 +1240,28 @@ it.effect.each([
   {
     name: "a refusal in a run with another prompt still completes",
     notice: refusalNotice,
-    mixed: true,
+    otherPrompt: "moved",
+  },
+  {
+    name: "a projected second prompt still completes after its event is pruned",
+    notice: refusalNotice,
+    otherPrompt: "projected",
+    prune: "other",
+  },
+  {
+    name: "a notice still completes after the scheduled prompt event is pruned",
+    notice: refusalNotice,
+    prune: "scheduled",
+  },
+  {
+    name: "a child-node notice still completes",
+    notice: refusalNotice,
+    noticeNode: "child",
+  },
+  {
+    name: "a nodeless notice on a run without a root still completes",
+    notice: refusalNotice,
+    noticeNode: "none",
   },
 ])("$name", (outcome) =>
   Effect.gen(function* () {
@@ -1242,20 +1270,48 @@ it.effect.each([
     const projectId = ProjectId.make("project:test");
     const threadId = ThreadId.make("thread:once");
     const id = ScheduledTaskId.make("task:once");
-    const layer = makeScheduledTaskServiceLayer({ sql });
+    const messageScans = yield* Ref.make(0);
+    const layer = makeScheduledTaskServiceLayer({
+      sql,
+      decorateThreadManagement: (real) => ({
+        ...real,
+        streamStoredEventsFrom: (input) =>
+          input?.eventType === "message.updated"
+            ? Stream.unwrap(
+                Ref.update(messageScans, (count) => count + 1).pipe(
+                  Effect.as(real.streamStoredEventsFrom(input)),
+                ),
+              )
+            : real.streamStoredEventsFrom(input),
+      }),
+    });
     const dispatch = Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
-      yield* seedThread(threadId, projectId);
-      yield* service.upsert({
+      if (outcome.webhook) {
+        const now = DateTime.formatIso(yield* DateTime.now);
+        yield* sql`INSERT INTO projection_projects ${sql.insert({
+          project_id: projectId,
+          title: "Project",
+          workspace_root: "/repo",
+          scripts_json: "[]",
+          created_at: now,
+          updated_at: now,
+        })}`;
+      } else {
+        yield* seedThread(threadId, projectId);
+      }
+      const { task } = yield* service.upsert({
         id,
         title: "Release notes",
         prompt: "Draft the release notes",
         enabled: true,
-        schedule: outcome.recurring
-          ? { type: "interval", everyMs: 60_000 }
-          : { type: "once", runAt: "2026-11-01T07:01:00.000Z" },
+        schedule: outcome.webhook
+          ? { type: "webhook" }
+          : outcome.recurring
+            ? { type: "interval", everyMs: 60_000 }
+            : { type: "once", runAt: "2026-11-01T07:01:00.000Z" },
         projectId,
-        threadId,
+        threadId: outcome.webhook ? null : threadId,
         workspaceStrategy: { type: "root" },
         modelSelection: { instanceId: ProviderInstanceId.make("codex"), model: "gpt-5.4" },
         runtimeMode: "full-access",
@@ -1267,12 +1323,28 @@ it.effect.each([
         Stream.runHead,
         Effect.forkChild,
       );
-      yield* TestClock.adjust("61 seconds");
+      if (outcome.webhook) {
+        const path = task.webhook!.path;
+        const result = yield* service.triggerWebhook({
+          hookId: id,
+          token: path.split("/").at(-1)!,
+          method: "POST",
+          path,
+          query: "",
+          headers: {},
+          body: new Uint8Array(),
+          bodyText: "",
+        });
+        assert.equal(result._tag, "accepted");
+      } else {
+        yield* TestClock.adjust("61 seconds");
+      }
       const accepted = Option.getOrThrow(yield* Fiber.join(recorded));
       if (!outcome.recurring) assert.isNull(accepted?.nextRunAt);
+      return outcome.webhook ? (yield* service.listRuns({ id })).runs[0]!.threadId! : threadId;
     });
 
-    const settle = Effect.gen(function* () {
+    const settle = Effect.fnUntraced(function* (threadId: ThreadId) {
       const eventSink = yield* EventSink.EventSinkV2;
       const threadManagement = yield* ThreadManagementService.ThreadManagementService;
       const service = yield* ScheduledTaskService.ScheduledTaskService;
@@ -1286,7 +1358,12 @@ it.effect.each([
         id: TurnItemId.make("item:once:notice"),
         threadId,
         runId: run.id,
-        nodeId: run.rootNodeId,
+        nodeId:
+          outcome.noticeNode === "child"
+            ? NodeId.make("node:child")
+            : outcome.noticeNode === "none"
+              ? null
+              : run.rootNodeId,
         providerThreadId: run.providerThreadId,
         providerTurnId: null,
         nativeItemRef: null,
@@ -1319,11 +1396,14 @@ it.effect.each([
           ],
         });
       }
-      if (outcome.mixed) {
+      if (outcome.otherPrompt) {
         const scheduled = messages.find((message) => message.id === run.userMessageId)!;
         const other = { ...scheduled, id: MessageId.make("message:other") };
         yield* eventSink.write({
-          events: [run.id, RunId.make("run:follow-up")].map((runId, index) => ({
+          events: (outcome.otherPrompt === "moved"
+            ? [run.id, RunId.make("run:follow-up")]
+            : [run.id]
+          ).map((runId, index) => ({
             id: EventId.make(`seed:once:other-prompt:${index}`),
             type: "message.updated" as const,
             threadId,
@@ -1332,6 +1412,14 @@ it.effect.each([
           })),
         });
       }
+      if (outcome.prune === "other") {
+        yield* sql`DELETE FROM orchestration_events WHERE event_id = 'seed:once:other-prompt:0'`;
+      } else if (outcome.prune === "scheduled") {
+        yield* sql`
+          DELETE FROM orchestration_events
+          WHERE stream_id = ${threadId} AND event_type = 'message.updated'
+        `;
+      }
       yield* eventSink.write({
         events: [
           {
@@ -1339,7 +1427,12 @@ it.effect.each([
             type: "run.updated",
             threadId,
             occurredAt: completedAt,
-            payload: { ...run, status: "completed", completedAt },
+            payload: {
+              ...run,
+              ...(outcome.noticeNode === "none" ? { rootNodeId: null } : {}),
+              status: "completed",
+              completedAt,
+            },
           },
         ],
       });
@@ -1373,19 +1466,27 @@ it.effect.each([
         assert.isUndefined(task);
         assert.lengthOf(history.runs, 0);
       }
+      if (outcome.otherPrompt === "projected") assert.equal(yield* Ref.get(messageScans), 0);
     });
 
     if (outcome.restart) {
-      yield* dispatch.pipe(Effect.provide(layer));
-      yield* settle.pipe(Effect.provide(makeScheduledTaskServiceLayer({ sql })));
+      const destination = yield* dispatch.pipe(Effect.provide(layer));
+      yield* settle(destination).pipe(Effect.provide(makeScheduledTaskServiceLayer({ sql })));
     } else {
-      yield* dispatch.pipe(Effect.andThen(settle), Effect.provide(layer));
+      yield* dispatch.pipe(Effect.flatMap(settle), Effect.provide(layer));
     }
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
-it.effect("a declined steer reads as queued until its own run starts, however long it waits", () =>
+it.effect.each([
+  {
+    name: "a declined steer reads as queued until its own run starts, however long it waits",
+    refused: false,
+  },
+  { name: "a queued refusal clears Queued and preserves the earlier success", refused: true },
+])("$name", ({ refused }) =>
   Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse("2026-11-01T07:00:00.000Z"));
     const sql = yield* SqlClient.SqlClient;
     const projectId = ProjectId.make("project:test");
     const threadId = ThreadId.make("thread:coordinator");
@@ -1397,6 +1498,7 @@ it.effect("a declined steer reads as queued until its own run starts, however lo
     const queuedWaits = yield* Ref.make(0);
     const watchingActiveRun = yield* Deferred.make<void>();
     const waitingAgain = yield* Deferred.make<void>();
+    const messageScanStarts = yield* Ref.make<Array<number | undefined>>([]);
     const layer = makeScheduledTaskServiceLayer({
       sql,
       adapters: [
@@ -1408,6 +1510,14 @@ it.effect("a declined steer reads as queued until its own run starts, however lo
       ],
       decorateThreadManagement: (real) => ({
         ...real,
+        streamStoredEventsFrom: (input) =>
+          input?.eventType === "message.updated"
+            ? Stream.unwrap(
+                Ref.update(messageScanStarts, (starts) => [...starts, input.afterSequence]).pipe(
+                  Effect.as(real.streamStoredEventsFrom(input)),
+                ),
+              )
+            : real.streamStoredEventsFrom(input),
         waitForThread: (input) =>
           input.untilStarted === true
             ? Ref.getAndUpdate(queuedWaits, (count) => count + 1).pipe(
@@ -1480,6 +1590,11 @@ it.effect("a declined steer reads as queued until its own run starts, however lo
           Stream.filter((current) => (current?.lastRunQueued === true) === expected),
           Stream.runHead,
         );
+      const priorSuccess = "2026-11-01T06:00:00.000Z";
+      if (refused) {
+        yield* sql`UPDATE scheduled_tasks SET last_succeeded_at = ${priorSuccess} WHERE task_id = ${task.id}`;
+      }
+      const beforeDispatch = yield* threadManagement.getThreadEventSequence(threadId);
       yield* service.runNow({ id: task.id });
       assert.notEqual((yield* service.list()).tasks[0]?.lastRunQueued, true);
       yield* Deferred.await(watchingActiveRun);
@@ -1493,6 +1608,7 @@ it.effect("a declined steer reads as queued until its own run starts, however lo
         status: "queued",
         queuePosition: 1,
         userMessageId: taskMessage.id,
+        rootNodeId: NodeId.make("node:requeued"),
       });
 
       yield* eventSink.write({
@@ -1519,16 +1635,59 @@ it.effect("a declined steer reads as queued until its own run starts, however lo
       const startedAt = yield* DateTime.now;
       yield* eventSink.write({
         events: [
+          ...(refused
+            ? [
+                {
+                  id: EventId.make("seed:watchdog:refused"),
+                  type: "turn-item.updated" as const,
+                  threadId,
+                  occurredAt: startedAt,
+                  payload: {
+                    id: TurnItemId.make("item:watchdog:refused"),
+                    threadId,
+                    runId: requeuedRunId,
+                    nodeId: requeuedRun.rootNodeId,
+                    providerThreadId: null,
+                    providerTurnId: null,
+                    nativeItemRef: null,
+                    parentItemId: null,
+                    ordinal: 999,
+                    status: "completed" as const,
+                    title: null,
+                    startedAt,
+                    completedAt: startedAt,
+                    updatedAt: startedAt,
+                    type: "system_notice" as const,
+                    message: refusalNotice,
+                  },
+                },
+              ]
+            : []),
           {
             id: EventId.make("seed:watchdog:requeued-started"),
             type: "run.updated",
             threadId,
             occurredAt: startedAt,
-            payload: { ...requeuedRun, status: "running", startedAt },
+            payload: refused
+              ? { ...requeuedRun, status: "completed", startedAt, completedAt: startedAt }
+              : { ...requeuedRun, status: "running", startedAt },
           },
         ],
       });
-      yield* awaitQueued(false);
+      const settled = Option.getOrThrow(yield* awaitQueued(false));
+      if (refused) {
+        assert.equal(settled?.lastRunStatus, "failed");
+        assert.equal(settled?.lastSucceededAt, priorSuccess);
+        const history = yield* service.listRuns({ id: task.id });
+        assert.equal(history.runs[0]?.status, "failed");
+        const [dispatch] = yield* sql<{ sequence: number }>`
+          SELECT MIN(sequence) AS sequence FROM orchestration_events
+          WHERE command_id = ${`scheduled-task:${history.runs[0]!.fireKey}`}
+        `;
+        assert.isAbove(dispatch!.sequence, beforeDispatch);
+        assert.deepEqual(yield* Ref.get(messageScanStarts), [dispatch!.sequence - 1]);
+        return;
+      }
       assert.equal((yield* service.list()).tasks[0]?.lastRunStatus, "succeeded");
     }).pipe(Effect.provide(layer));
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
