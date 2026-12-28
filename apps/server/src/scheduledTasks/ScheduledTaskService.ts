@@ -79,6 +79,7 @@ import {
   OrchestratorDispatchError,
   OrchestratorThreadMovedError,
 } from "../orchestration-v2/Orchestrator.ts";
+import { isRefusedPromptNotice } from "../orchestration-v2/refusedPrompt.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -1989,7 +1990,65 @@ export const layer = Layer.effectContext(
             undelivered = true;
           }
         }
-        if (run.status === "completed" && !undelivered) {
+        let refused = false;
+        if (
+          run.status === "completed" &&
+          run.rootNodeId !== null &&
+          baseRun.userMessageId === messageId &&
+          run.userMessageId === messageId
+        ) {
+          const { turnItems } = yield* threadManagement.getProjectThreadRecords(
+            thread,
+            ["turnItems"],
+            {
+              turnItemRunId: run.id,
+              turnItemTypes: ["system_notice"],
+            },
+          );
+          if (
+            turnItems.some((item) => item.nodeId === run.rootNodeId && isRefusedPromptNotice(item))
+          ) {
+            const { messages } = yield* threadManagement.getProjectThreadRecords(
+              thread,
+              ["messages"],
+              { messageRunIds: [run.id], messageRoles: ["user"] },
+            );
+            if (!messages.some((message) => message.id !== messageId)) {
+              // The pending watch persists the message id. Both ids share the occurrence fire key.
+              const fireKey = messageId.slice("scheduled-task-message:".length);
+              const dispatch = yield* orchestrationEvents
+                .readByCommandId({ commandId: CommandId.make(`scheduled-task:${fireKey}`) })
+                .pipe(
+                  Stream.filter(({ event }) => event.threadId === threadId),
+                  Stream.runHead,
+                );
+              if (Option.isSome(dispatch)) {
+                // A failed steer can move away, leaving its original assignment only in history.
+                // Require positive evidence of the scheduled prompt because history can be pruned.
+                const lastPrompt = yield* threadManagement
+                  .streamStoredEventsFrom({
+                    threadId,
+                    afterSequence: dispatch.value.sequence - 1,
+                    throughSequence: yield* threadManagement.getThreadEventSequence(threadId),
+                    eventType: "message.updated",
+                  })
+                  .pipe(
+                    Stream.filterMap(({ event }) =>
+                      event.type === "message.updated" &&
+                      event.payload.runId === run.id &&
+                      event.payload.role === "user"
+                        ? Result.succeed(event.payload.id)
+                        : Result.fail(undefined),
+                    ),
+                    Stream.takeUntil((id) => id !== messageId),
+                    Stream.runLast,
+                  );
+                refused = Option.contains(lastPrompt, messageId);
+              }
+            }
+          }
+        }
+        if (run.status === "completed" && !undelivered && !refused) {
           // A message steered into another run's turn does not count as its own successful run.
           const succeededAt =
             current.userMessageId === messageId && run.completedAt != null
@@ -2040,11 +2099,12 @@ export const layer = Layer.effectContext(
           { turnItemRunId: run.id, turnItemTypes: ["error"], turnItemStatuses: ["failed"] },
         );
         const failure = latestRootProviderFailure(run, turnItems);
-        const error =
-          failure?.message ??
-          (run.status === "completed"
-            ? "The turn ended without reading this prompt."
-            : UNSUCCESSFUL_RUN_ERRORS[run.status]);
+        const error = refused
+          ? "A hook blocked this prompt, so it was not sent."
+          : (failure?.message ??
+            (run.status === "completed"
+              ? "The turn ended without reading this prompt."
+              : UNSUCCESSFUL_RUN_ERRORS[run.status]));
         // Clears Queued in the same write, so no read sees the run as succeeded meanwhile.
         const updated = yield* sql`
           UPDATE scheduled_tasks
@@ -2056,12 +2116,21 @@ export const layer = Layer.effectContext(
               ${isContinuation || run.id !== messageRunId ? sql`OR (last_run_status = 'failed' AND last_run_error IS NOT ${error})` : sql``})
           RETURNING task_id
         `;
-        if (runRowId !== null) {
+        if (runRowId !== null || refused) {
+          // A resumed watch can identify a refused occurrence by its persisted message id.
           yield* sql`
             UPDATE scheduled_task_runs
             SET status = 'failed', error = ${error}
-            WHERE id = ${runRowId} AND task_id = ${taskId}
-              AND (status = 'succeeded' OR (status = 'failed' AND error = ${HELD_OCCURRENCE_ERROR}))
+            WHERE task_id = ${taskId} AND id = COALESCE(${runRowId}, (
+              SELECT id FROM scheduled_task_runs
+              WHERE task_id = ${taskId} AND started_at = ${startedAtIso}
+                AND 'scheduled-task-message:' || fire_key = ${messageId}
+              ORDER BY id DESC LIMIT 1
+            ))
+              AND (status = 'succeeded' OR (status = 'failed' AND (
+                error = ${HELD_OCCURRENCE_ERROR}
+                ${refused ? sql`OR error IS NOT ${error}` : sql``}
+              )))
           `;
         }
         if (updated.length > 0 || (yield* markQueued(false))) yield* notifyChanged;
