@@ -3,6 +3,8 @@ import * as Result from "effect/Result";
 
 import { checkTrialConfig } from "./OpenCodeTrialConfig.ts";
 
+const readMode = "opencode-trial-ro";
+const writeMode = "opencode-trial-rw-sandbox";
 const flash = "opencode-go/deepseek-v4.1-flash";
 const arm = {
   model: flash,
@@ -34,11 +36,11 @@ const config = {
 
 it("requires a configured arm whose name and model match the G3 safeguard", () => {
   assert.deepStrictEqual(
-    Result.getOrThrow(checkTrialConfig(config, flash, "low")).extraProtectedPathGlobs,
+    Result.getOrThrow(checkTrialConfig(config, flash, "low", readMode)).extraProtectedPathGlobs,
     config.extraProtectedPathGlobs,
   );
   assert.deepStrictEqual(
-    checkTrialConfig(config, "opencode-go/kimi-k3.1-pro", "low"),
+    checkTrialConfig(config, "opencode-go/kimi-k3.1-pro", "low", readMode),
     Result.fail("model-not-admitted"),
   );
   for (const invalid of [
@@ -66,7 +68,10 @@ it("requires a configured arm whose name and model match the G3 safeguard", () =
       },
     },
   ]) {
-    assert.deepStrictEqual(checkTrialConfig(invalid, flash, "low"), Result.fail("invalid-config"));
+    assert.deepStrictEqual(
+      checkTrialConfig(invalid, flash, "low", readMode),
+      Result.fail("invalid-config"),
+    );
   }
 });
 
@@ -75,7 +80,10 @@ it.each([
   { name: "a known arm with a different model", id: "flash", model: "opencode-go/kimi-k3.1-pro" },
 ])("rejects $name even when the requested model matches the config", ({ id, model }) => {
   const candidate = { ...config, arms: { [id]: { ...arm, model } } };
-  assert.deepStrictEqual(checkTrialConfig(candidate, model, "low"), Result.fail("invalid-config"));
+  assert.deepStrictEqual(
+    checkTrialConfig(candidate, model, "low", readMode),
+    Result.fail("invalid-config"),
+  );
 });
 
 it("reports a fixed reason when configuration is unavailable, disabled, or does not admit the model", () => {
@@ -87,7 +95,7 @@ it("reports a fixed reason when configuration is unavailable, disabled, or does 
     [{ ...config, arms: { flash: { ...arm, enabled: false } } }, "model-not-admitted"],
     [{ ...config, arms: { flash: { ...arm, categories: {} } } }, "model-not-admitted"],
   ] as const) {
-    const result = checkTrialConfig(candidate, flash, "low");
+    const result = checkTrialConfig(candidate, flash, "low", readMode);
     assert(Result.isFailure(result));
     assert.strictEqual(result.failure, reason);
   }
@@ -113,7 +121,7 @@ it.each([
     },
   };
   assert.deepStrictEqual(
-    checkTrialConfig(candidate, flash, level),
+    checkTrialConfig(candidate, flash, level, readMode),
     Result.fail("level-not-admitted"),
   );
 });
@@ -139,7 +147,7 @@ it.each([
     },
   };
   assert.deepStrictEqual(
-    checkTrialConfig(candidate, flash, "high"),
+    checkTrialConfig(candidate, flash, "high", readMode),
     Result.fail("level-not-admitted"),
   );
 });
@@ -161,10 +169,13 @@ it("preserves the invalid-config refusal for an enabled shadow-sequential catego
       },
     },
   };
-  assert.deepStrictEqual(checkTrialConfig(candidate, flash, "high"), Result.fail("invalid-config"));
+  assert.deepStrictEqual(
+    checkTrialConfig(candidate, flash, "high", readMode),
+    Result.fail("invalid-config"),
+  );
 });
 
-it("admits either live category's exact level and refuses a retry-only level", () => {
+it("requires a live write category at the exact level and preserves read admission", () => {
   const candidate = {
     ...config,
     arms: {
@@ -182,11 +193,63 @@ it("admits either live category's exact level and refuses a retry-only level", (
       },
     },
   };
-  assert.isTrue(Result.isSuccess(checkTrialConfig(candidate, flash, "low")));
-  assert.isTrue(Result.isSuccess(checkTrialConfig(candidate, flash, "high")));
+  assert.isTrue(Result.isSuccess(checkTrialConfig(candidate, flash, "low", readMode)));
+  assert.isTrue(Result.isSuccess(checkTrialConfig(candidate, flash, "high", readMode)));
+  assert.isTrue(Result.isSuccess(checkTrialConfig(candidate, flash, "high", writeMode)));
   assert.deepStrictEqual(
-    checkTrialConfig(candidate, flash, "max"),
+    checkTrialConfig(candidate, flash, "low", writeMode),
+    Result.fail("mode-not-admitted"),
+  );
+  assert.deepStrictEqual(
+    checkTrialConfig(candidate, flash, "max", writeMode),
     Result.fail("level-not-admitted"),
+  );
+});
+
+it("refuses a write trial when only a read category is live", () => {
+  assert.deepStrictEqual(
+    checkTrialConfig(config, flash, "low", writeMode),
+    Result.fail("mode-not-admitted"),
+  );
+});
+
+it.each([
+  {
+    name: "its arm is off",
+    armEnabled: false,
+    category: arm.categories.research,
+    reason: "model-not-admitted",
+  },
+  {
+    name: "its category is disabled",
+    armEnabled: true,
+    category: { ...arm.categories.research, enabled: false },
+    reason: "model-not-admitted",
+  },
+  {
+    name: "its category is in shadow",
+    armEnabled: true,
+    category: { ...arm.categories.research, assignmentMode: "shadow" },
+    reason: "invalid-config",
+  },
+])("refuses a write trial when $name", ({ armEnabled, category, reason }) => {
+  const candidate = {
+    ...config,
+    arms: { flash: { ...arm, enabled: armEnabled, categories: { routine: category } } },
+  };
+  const result = checkTrialConfig(candidate, flash, "low", writeMode);
+  assert(Result.isFailure(result));
+  assert.strictEqual(result.failure, reason);
+});
+
+it("refuses unknown modes after validating the configuration", () => {
+  assert.deepStrictEqual(
+    checkTrialConfig(config, flash, "low", "unknown"),
+    Result.fail("mode-not-admitted"),
+  );
+  assert.deepStrictEqual(
+    checkTrialConfig({ ...config, extraProtectedPathGlobs: ["../bad"] }, flash, "low", "unknown"),
+    Result.fail("invalid-config"),
   );
 });
 
@@ -200,17 +263,27 @@ it.each([
     categories: { "complex-research": { ...arm.categories.research, variant: "high" } },
   };
   const configured = { ...config, arms: { flash: arm, [id]: refusedArm } };
-  assert.deepStrictEqual(checkTrialConfig(configured, flash, "low"), Result.fail("invalid-config"));
-  assert.deepStrictEqual(checkTrialConfig(configured, model, "low"), Result.fail("invalid-config"));
+  assert.deepStrictEqual(
+    checkTrialConfig(configured, flash, "low", readMode),
+    Result.fail("invalid-config"),
+  );
+  assert.deepStrictEqual(
+    checkTrialConfig(configured, model, "low", readMode),
+    Result.fail("invalid-config"),
+  );
 });
 
 it("validates optional binary pinning and keeps absent binary behavior unchanged", () => {
   const validSha256 = "0123456789abcdef".repeat(4);
   const validBinary = { path: "/opt/opencode/bin/opencode", sha256: validSha256 };
 
-  assert.strictEqual(Result.getOrThrow(checkTrialConfig(config, flash, "low")).binary, undefined);
+  assert.strictEqual(
+    Result.getOrThrow(checkTrialConfig(config, flash, "low", readMode)).binary,
+    undefined,
+  );
   assert.deepStrictEqual(
-    Result.getOrThrow(checkTrialConfig({ ...config, binary: validBinary }, flash, "low")).binary,
+    Result.getOrThrow(checkTrialConfig({ ...config, binary: validBinary }, flash, "low", readMode))
+      .binary,
     validBinary,
   );
 
@@ -248,7 +321,7 @@ it("validates optional binary pinning and keeps absent binary behavior unchanged
     { path: validBinary.path, sha256: `sha256:${validSha256}` },
   ]) {
     assert.deepStrictEqual(
-      checkTrialConfig({ ...config, binary: invalidBinary }, flash, "low"),
+      checkTrialConfig({ ...config, binary: invalidBinary }, flash, "low", readMode),
       Result.fail("invalid-config"),
       `Expected invalid-config for binary=${JSON.stringify(invalidBinary)}`,
     );
