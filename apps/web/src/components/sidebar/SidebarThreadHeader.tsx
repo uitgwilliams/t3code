@@ -81,7 +81,7 @@ export function SidebarThreadHeader({
 
   return (
     <div className="isolate flex items-center gap-1">
-      <div className="flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-1 focus-within:ring-inset focus-within:ring-ring/70">
+      <div className="group/search flex h-8 min-w-0 flex-1 items-center gap-2 rounded-md px-2 py-1.5 text-sm font-medium text-sidebar-muted-foreground hover:bg-sidebar-row-hover hover:text-sidebar-foreground focus-within:bg-sidebar-row-hover focus-within:text-sidebar-foreground focus-within:ring-1 focus-within:ring-inset focus-within:ring-ring/70">
         <SearchIcon className="size-4 shrink-0 text-(--sidebar-icon-color)" />
         <SidebarSearchInput
           inputRef={searchInputRef}
@@ -93,21 +93,27 @@ export function SidebarThreadHeader({
           resultKeys={searchResultKeys}
           highlight={searchHighlight}
         />
-        {isSearching ? (
-          <Button
-            type="button"
-            size="icon-micro"
-            variant="ghost-muted"
-            className="shrink-0"
-            aria-label={gt`Clear thread search`}
-            onClick={() => {
-              onClearSearch();
-              searchInputRef.current?.focus();
-            }}
-          >
-            <XIcon className="size-3" />
-          </Button>
-        ) : null}
+        <Button
+          type="button"
+          size="icon-micro"
+          variant="ghost-muted"
+          className={cn("shrink-0", !searchQuery && "invisible group-focus-within/search:visible")}
+          aria-label={gt`Clear thread search`}
+          onPointerDown={(event) => {
+            // Safari can blur the input without focusing the button, hiding it before click.
+            const button = event.currentTarget;
+            if (button.parentElement?.contains(button.ownerDocument.activeElement)) {
+              event.preventDefault();
+            }
+          }}
+          onClick={(event) => {
+            onClearSearch();
+            searchInputRef.current?.blur();
+            event.currentTarget.blur();
+          }}
+        >
+          <XIcon className="size-3" />
+        </Button>
       </div>
       <div className="flex shrink-0 items-center">
         {hasProjects ? projectScope : null}
