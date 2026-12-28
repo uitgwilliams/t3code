@@ -3,6 +3,7 @@ import {
   providerProbeEnvironment,
 } from "@t3tools/provider-core/server/snapshotProbe";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import type { OpenCodeTrialSandboxMode } from "@t3tools/contracts/providerPolicy";
 import type { ServerProviderModel, ServerProvider } from "@t3tools/contracts/server";
 import { settingsSecretLiteral } from "@t3tools/contracts/settingsSecretValue";
 import { OpenCodeSettings } from "../settings.ts";
@@ -458,6 +459,7 @@ export const OpenCodeDriver: ProviderDriver<
       ),
     );
     const admitTrial = Effect.fn("OpenCodeDriver.admitTrial")(function* (
+      mode: OpenCodeTrialSandboxMode,
       model: string,
       level: string | undefined,
     ) {
@@ -465,6 +467,7 @@ export const OpenCodeDriver: ProviderDriver<
         yield* host.readOpenCodeTrialConfig ?? Effect.succeed(null),
         model,
         level,
+        mode,
       );
       if (Result.isFailure(admission)) {
         yield* Effect.logWarning("OpenCode trial admission refused.", {
@@ -476,6 +479,7 @@ export const OpenCodeDriver: ProviderDriver<
           "kill-switch": "The OpenCode trial kill switch is on.",
           "trials-disabled": "OpenCode trials are disabled in the Router config.",
           "level-not-admitted": "The Router config does not admit this OpenCode trial level.",
+          "mode-not-admitted": "The Router config does not admit this OpenCode trial mode.",
           "model-not-admitted": "The Router config does not admit this OpenCode trial model.",
           "invalid-config": "The Router config does not admit this OpenCode trial model.",
         };
@@ -502,7 +506,7 @@ export const OpenCodeDriver: ProviderDriver<
             detail: "OpenCode trials require a single worktree.",
           });
         }
-        const config = yield* admitTrial(model, level);
+        const config = yield* admitTrial(mode, model, level);
         if (!trialGoKey) {
           return yield* new OpenCodeRuntime.OpenCodeRuntimeError({
             operation: "trialSandbox",
@@ -558,7 +562,7 @@ export const OpenCodeDriver: ProviderDriver<
           server,
           sandbox,
           stop: process?.stop ?? Effect.succeed(false),
-          checkAdmission: admitTrial(model, level).pipe(
+          checkAdmission: admitTrial(mode, model, level).pipe(
             Effect.flatMap((current) =>
               current.trialEpoch === config.trialEpoch &&
               current.allowGeneral === config.allowGeneral &&

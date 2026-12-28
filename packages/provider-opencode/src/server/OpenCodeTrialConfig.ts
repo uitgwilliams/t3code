@@ -115,7 +115,12 @@ function validGlob(glob: string): boolean {
     );
 }
 
-export function checkTrialConfig(data: unknown, model: string, level: string | undefined) {
+export function checkTrialConfig(
+  data: unknown,
+  model: string,
+  level: string | undefined,
+  mode: string,
+) {
   if (data === null) return Result.fail("config-unavailable" as const);
   const decoded = decode(data, { onExcessProperty: "error" });
   if (Option.isNone(decoded) || decoded.value.arms["v4-pro"] !== undefined)
@@ -136,6 +141,7 @@ export function checkTrialConfig(data: unknown, model: string, level: string | u
   const liveRates = new Map<string, number>();
   let modelAdmitted = false;
   let levelAdmitted = false;
+  let writeLevelAdmitted = false;
   for (const arm of Object.values(config.arms)) {
     if (arm === undefined) continue;
     for (const [name, cell] of Object.entries(arm.categories)) {
@@ -153,12 +159,17 @@ export function checkTrialConfig(data: unknown, model: string, level: string | u
         const rate = (liveRates.get(name) ?? 0) + cell.sampleRate;
         if (rate > 1) return Result.fail("invalid-config" as const);
         liveRates.set(name, rate);
-        levelAdmitted ||= arm.model === model && cell.variant === level;
+        if (arm.model === model && cell.variant === level) {
+          levelAdmitted = true;
+          writeLevelAdmitted ||= !readOnly.has(name);
+        }
       }
       modelAdmitted ||= arm.model === model;
     }
   }
   if (!modelAdmitted) return Result.fail("model-not-admitted" as const);
   if (!levelAdmitted) return Result.fail("level-not-admitted" as const);
+  if (mode !== "opencode-trial-ro" && (mode !== "opencode-trial-rw-sandbox" || !writeLevelAdmitted))
+    return Result.fail("mode-not-admitted" as const);
   return Result.succeed(config);
 }
