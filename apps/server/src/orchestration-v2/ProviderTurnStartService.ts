@@ -2739,6 +2739,7 @@ export const layer: Layer.Layer<
       let resumedHandoffContext: ReturnType<typeof handoffContextForThread> | undefined;
       let portableForkFallback: OrchestrationV2ContextHandoff | undefined;
       let recoveryTurnItem: OrchestrationV2TurnItem | undefined;
+      let pendingReplacementEvents: ReadonlyArray<OrchestrationV2DomainEvent> = [];
       // The summary handoff, its transfer and the item showing it, for a turn moved to a fresh session.
       const recoveryRecords = Effect.fn("ProviderTurnStartService.recoveryRecords")(function* () {
         if (rewoundHandoff !== undefined)
@@ -3195,6 +3196,17 @@ export const layer: Layer.Layer<
             retryRunId: run.id,
           });
         }
+        const resumeThread = session.resumeThread({
+          providerThread,
+          threadId: projection.thread.id,
+          modelSelection: run.modelSelection,
+          runtimePolicy: resolvedRuntimePolicy,
+          importedNativeSession,
+          ...(run.restartContinuationOfRunId === undefined
+            ? {}
+            : { restartContinuationRunId: run.id }),
+        });
+        let keepResumedOnFailure = false;
         const resumed = yield* Effect.result(
           uncertainDelivery ||
             (nativeSessionLacksKeptTurns && !nativeSessionUnprompted) ||
@@ -3212,16 +3224,7 @@ export const layer: Layer.Layer<
                       : "Rejected native history",
                 }),
               )
-            : session.resumeThread({
-                providerThread,
-                threadId: projection.thread.id,
-                modelSelection: run.modelSelection,
-                runtimePolicy: resolvedRuntimePolicy,
-                importedNativeSession,
-                ...(run.restartContinuationOfRunId === undefined
-                  ? {}
-                  : { restartContinuationRunId: run.id }),
-              }),
+            : resumeThread,
         );
         if (resumed._tag === "Success" && nativeSessionLacksKeptTurns) {
           const {
@@ -3282,20 +3285,71 @@ export const layer: Layer.Layer<
             if (fits) return resumed.success;
             return yield* failForPendingWork;
           }
+          keepResumedOnFailure =
+            fits &&
+            returningFromOtherProvider &&
+            rewoundHandoff === undefined &&
+            providerThread.status !== "error";
         }
-        resumedHandoffContext = undefined;
-        resumedRetryHandoff = undefined;
         if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
         // Another client is still writing to the native thread, the provider may have resumed it
         // without answering, or it is an import with nothing to carry over. A fresh session would
         // split the conversation.
-        if (
-          resumed._tag === "Failure" &&
-          (resumed.failure._tag === "ProviderAdapterThreadInUseError" ||
-            requireExistingSession ||
-            outcomeUnknown(resumed.failure))
-        ) {
+        const keepOriginalOnResumeFailure = (error: ProviderAdapter.ProviderAdapterError) =>
+          error._tag === "ProviderAdapterThreadInUseError" ||
+          requireExistingSession ||
+          outcomeUnknown(error);
+        if (resumed._tag === "Failure" && keepOriginalOnResumeFailure(resumed.failure)) {
           return yield* loadFromProvider(Effect.fail(resumed.failure));
+        }
+
+        const forgetLoadedThread = providerSessions.forgetLoadedProviderThread({
+          providerSessionId: session.providerSessionId,
+          threadId: projection.thread.id,
+          providerThread: resumed._tag === "Success" ? resumed.success : providerThread,
+          modelSelection: run.modelSelection,
+          runtimePolicy: resolvedRuntimePolicy,
+        });
+        const openReplacement = forgetLoadedThread.pipe(
+          Effect.andThen(
+            session.ensureThread({
+              threadId: projection.thread.id,
+              title: projection.thread.title,
+              modelSelection: run.modelSelection,
+              runtimePolicy: resolvedRuntimePolicy,
+              providerSessionId,
+              // Clear the native ref to force a fresh session while preserving row identity.
+              existingProviderThread: { ...providerThread, nativeThreadRef: null },
+              // A fresh session that never loaded the broken history needs no replacement.
+              ...(opensFreshSession && resumed._tag === "Failure"
+                ? {}
+                : { forceNewNativeThread: true }),
+            }),
+          ),
+        );
+        const reusedNativeSession = (thread: OrchestrationV2ProviderThread) =>
+          thread.nativeThreadRef?.nativeId != null &&
+          thread.nativeThreadRef.driver === providerThread.nativeThreadRef?.driver &&
+          thread.nativeThreadRef.nativeId === providerThread.nativeThreadRef.nativeId;
+
+        const speculative = keepResumedOnFailure
+          ? yield* Effect.result(openReplacement)
+          : undefined;
+        if (speculative !== undefined && !(yield* isCurrentAttemptInStatus("starting"))) {
+          return undefined;
+        }
+        if (
+          speculative?._tag === "Failure" &&
+          speculative.failure._tag !== "ProviderAdapterThreadInUseError" &&
+          !outcomeUnknown(speculative.failure)
+        ) {
+          // Opening can replace adapter state even on failure. Force a real resume.
+          const restored = yield* Effect.result(resumeThread);
+          if (!(yield* isCurrentAttemptInStatus("starting"))) return undefined;
+          if (restored._tag === "Success") return restored.success;
+          if (keepOriginalOnResumeFailure(restored.failure)) {
+            return yield* loadFromProvider(Effect.fail(restored.failure));
+          }
         }
 
         yield* Effect.logWarning("Recovering provider context in a fresh native session", {
@@ -3320,57 +3374,45 @@ export const layer: Layer.Layer<
                 ? null
                 : "ContextHandoffBudgetError",
         });
-        // Until a replacement starts, a retry must not resume or prompt the abandoned native
-        // session, even when opening the replacement fails (an initialize timeout).
+        resumedHandoffContext = undefined;
+        resumedRetryHandoff = undefined;
+        const replaceOnCommit =
+          speculative?._tag === "Success" && !reusedNativeSession(speculative.success);
+        // A retry must never resume untrusted history, even if opening the replacement fails.
         if (providerThread.status !== "error") {
           const abandonedAt = yield* DateTime.now;
-          const abandoned = yield* eventSink.writeIfRunCurrent({
-            threadId: projection.thread.id,
-            runId: run.id,
-            activeAttemptId: attempt.id,
-            expectedStatus: "starting",
-            events: [
-              {
-                id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
-                type: "provider-thread.updated",
-                threadId: projection.thread.id,
-                driver: session.driver,
-                providerInstanceId: providerThread.providerInstanceId,
-                occurredAt: abandonedAt,
-                payload: { ...providerThread, status: "error", updatedAt: abandonedAt },
-              },
-            ],
-          });
-          if (!abandoned.committed) return undefined;
+          const abandonedEvents = [
+            {
+              id: yield* idAllocator.allocate.event({ threadId: projection.thread.id }),
+              type: "provider-thread.updated" as const,
+              threadId: projection.thread.id,
+              driver: session.driver,
+              providerInstanceId: providerThread.providerInstanceId,
+              occurredAt: abandonedAt,
+              payload: { ...providerThread, status: "error" as const, updatedAt: abandonedAt },
+            },
+          ];
+          if (replaceOnCommit) {
+            pendingReplacementEvents = abandonedEvents;
+          } else {
+            const abandoned = yield* eventSink.writeIfRunCurrent({
+              threadId: projection.thread.id,
+              runId: run.id,
+              activeAttemptId: attempt.id,
+              expectedStatus: "starting",
+              events: abandonedEvents,
+            });
+            if (!abandoned.committed) return undefined;
+          }
         }
-        yield* providerSessions.forgetLoadedProviderThread({
-          providerSessionId: session.providerSessionId,
-          threadId: projection.thread.id,
-          providerThread,
-          modelSelection: run.modelSelection,
-          runtimePolicy: resolvedRuntimePolicy,
-        });
-        const replacement = yield* loadFromProvider(
-          session.ensureThread({
-            threadId: projection.thread.id,
-            title: projection.thread.title,
-            modelSelection: run.modelSelection,
-            runtimePolicy: resolvedRuntimePolicy,
-            providerSessionId,
-            // Clear the native ref to force a fresh session while preserving row identity.
-            existingProviderThread: { ...providerThread, nativeThreadRef: null },
-            // A fresh session that never loaded the broken history needs no replacement.
-            ...(opensFreshSession && resumed._tag === "Failure"
-              ? {}
-              : { forceNewNativeThread: true }),
-          }),
-        );
+        const replacement =
+          speculative?._tag === "Success"
+            ? speculative.success
+            : yield* loadFromProvider(
+                speculative === undefined ? openReplacement : Effect.fail(speculative.failure),
+              );
         if (replacement === undefined) return undefined;
-        if (
-          replacement.nativeThreadRef?.nativeId != null &&
-          replacement.nativeThreadRef.driver === providerThread.nativeThreadRef?.driver &&
-          replacement.nativeThreadRef.nativeId === providerThread.nativeThreadRef.nativeId
-        ) {
+        if (reusedNativeSession(replacement)) {
           // Never retried. Forget the load first, or the next turn would skip resume and start on
           // the reused session without this error or the recovery handoff.
           yield* providerSessions.forgetLoadedProviderThread({
@@ -3396,14 +3438,19 @@ export const layer: Layer.Layer<
           turnItem: handoffTurnItem,
           events: recoveryEventList,
         } = yield* recoveryRecords();
-        const replacementWrite = yield* eventSink.writeIfRunCurrent({
-          threadId: projection.thread.id,
-          runId: run.id,
-          activeAttemptId: attempt.id,
-          expectedStatus: "starting",
-          events: recoveryEventList,
-        });
-        if (!replacementWrite.committed) return undefined;
+        if (replaceOnCommit) {
+          // Commit abandonment, recovery context and the new native ref together.
+          pendingReplacementEvents = [...pendingReplacementEvents, ...recoveryEventList];
+        } else {
+          const replacementWrite = yield* eventSink.writeIfRunCurrent({
+            threadId: projection.thread.id,
+            runId: run.id,
+            activeAttemptId: attempt.id,
+            expectedStatus: "starting",
+            events: recoveryEventList,
+          });
+          if (!replacementWrite.committed) return undefined;
+        }
         moveToRecoveryHandoff(handoff);
         resumeFellBack = true;
         recoveryTurnItem = handoffTurnItem;
@@ -3562,6 +3609,7 @@ export const layer: Layer.Layer<
         startedAt: now,
       };
       const events: Array<OrchestrationV2DomainEvent> = [
+        ...pendingReplacementEvents,
         {
           id: yield* idAllocator.allocate.event({
             threadId: projection.thread.id,
@@ -3715,9 +3763,13 @@ export const layer: Layer.Layer<
         return;
       }
       // The write merged in what an older run stored since this run read the thread.
-      const [pendingBackgroundTasks] = runningWrite.storedEvents.flatMap(({ event }) =>
-        event.type === "provider-thread.updated" ? [event.payload.pendingBackgroundTasks] : [],
-      );
+      const pendingBackgroundTasks = runningWrite.storedEvents
+        .flatMap(({ event }) =>
+          event.type === "provider-thread.updated" && event.payload.id === runningProviderThread.id
+            ? [event.payload.pendingBackgroundTasks]
+            : [],
+        )
+        .at(-1);
       // Delegated (app_owned) children run their own runs; getTurnStartContext selects only routable provider-native routes.
       const { routableSubagents } = projection;
       const persistHandoff = Effect.fn("ProviderTurnStartService.persist")(function* (
