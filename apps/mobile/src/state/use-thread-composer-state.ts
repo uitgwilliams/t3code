@@ -102,12 +102,11 @@ import {
   composerContextImportsAtom,
   getComposerDraftSnapshot,
   isFreshSessionPending,
-  mergeComposerDraftContent,
+  keepUnsentMessage,
   removeComposerDraftAttachment,
   scheduleUnusedComposerAttachmentCleanup,
   setComposerDraftText,
   setFreshSessionPending,
-  updateComposerDraftSettings,
   useComposerDraft,
   useComposerDraftSettings,
 } from "./use-composer-drafts";
@@ -286,19 +285,14 @@ export function useThreadDraftForThread(input: {
 
 async function sendWithDraftRecovery(
   send: () => Promise<MessageId | null>,
-  restore: () => Promise<void>,
-  release: () => void,
+  finish: (restore: boolean) => void,
 ) {
   let sent: MessageId | null = null;
   try {
     sent = await send();
     return sent;
   } finally {
-    try {
-      if (sent === null) await restore();
-    } finally {
-      release();
-    }
+    finish(sent === null);
   }
 }
 
@@ -878,14 +872,16 @@ export function useThreadComposerState(input: {
       return null;
     }
 
-    const restoreSentDraft = async () => {
-      // Merge text and context first. The uncapped restore keeps attachments added mid-send.
-      await mergeComposerDraftContent(threadKey, {
-        text: draft.text,
-        context: draft.context,
-        attachments: [],
-      }).catch(() => undefined);
-      appendComposerDraftAttachments(threadKey, attachments, { restore: true });
+    const holdSentDraft = (runtimeMode?: RuntimeMode, clearRuntimeMode = false) => {
+      const release = keepUnsentMessage(threadKey, { ...draft, runtimeMode }, thread.runtimeMode);
+      clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true, clearRuntimeMode });
+      return (restore = false) => {
+        const active = release(restore);
+        void flushComposerDrafts().catch((error) => {
+          console.warn("[composer-drafts] failed to persist a sent draft", error);
+        });
+        return active;
+      };
     };
 
     // A redirect's text answers its approval, so `/side` there is that text, not the command.
@@ -947,12 +943,12 @@ export function useThreadComposerState(input: {
           );
         });
         // Only now: the side chat has joined the draft's uploads, so none of them starts over.
-        clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
+        const finish = holdSentDraft(draft.runtimeMode);
         const started = await starting;
+        finish(!(AsyncResult.isSuccess(started) && started.value));
         if (AsyncResult.isSuccess(started) && started.value) {
           scheduleUnusedComposerAttachmentCleanup(attachments);
         } else {
-          await restoreSentDraft();
           if (AsyncResult.isFailure(started)) {
             const error = squashAtomCommandFailure(started);
             const m = await getMessages();
@@ -1099,7 +1095,7 @@ export function useThreadComposerState(input: {
       const fileHolds = attachments
         .filter(isFileBackedComposerAttachment)
         .map(retainComposerAttachmentFileForPreview);
-      clearComposerDraftContent(threadKey, { deferAttachmentCleanup: true });
+      const finish = holdSentDraft(draft.runtimeMode);
       return await sendWithDraftRecovery(
         async () => {
           const m = await getMessages();
@@ -1190,13 +1186,13 @@ export function useThreadComposerState(input: {
             return null;
           }
           clearThreadComposerError(threadKey);
-          scheduleUnusedComposerAttachmentCleanup(attachments);
           return messageId;
         },
-        restoreSentDraft,
-        () => {
+        (restore) => {
+          finish(restore);
           sendingCrossEnvLeadRef.current = false;
           for (const release of fileHolds) release();
+          scheduleUnusedComposerAttachmentCleanup(attachments);
         },
       );
     }
@@ -1237,36 +1233,17 @@ export function useThreadComposerState(input: {
       ...(freshContext ? { freshContext: true } : {}),
       createdAt: metadata.createdAt,
     });
-    clearComposerDraftContent(threadKey, {
-      deferAttachmentCleanup: true,
-      clearRuntimeMode: pickedMode !== undefined,
-    });
+    const finish = holdSentDraft(pickedMode, pickedMode !== undefined);
     if (freshContext) setFreshSessionPending(threadKey, false);
     enqueuePromise.then(
       () => {
         // A toggle made while this send was in flight belongs to the next message.
         if (routedLead === null && keptFullHistory) setKeepFullHistory(threadKey, false);
-        // The outbox now holds the message; a kill before the debounced save would bring the draft back.
-        void flushComposerDrafts().catch((error) => {
-          console.warn("[composer-drafts] failed to persist a sent draft", error);
-        });
+        finish();
         scheduleUnusedComposerAttachmentCleanup(attachments);
       },
       (error: unknown) => {
-        // Restore with uncapped append; capped merge could drop attachments added during the failed write.
-        void mergeComposerDraftContent(threadKey, {
-          text,
-          context: draft.context,
-          attachments: [],
-        });
-        if (
-          pickedMode !== undefined &&
-          getComposerDraftSnapshot(threadKey).runtimeMode === undefined
-        ) {
-          updateComposerDraftSettings(threadKey, { runtimeMode: pickedMode });
-        }
-        appendComposerDraftAttachments(threadKey, attachments, { restore: true });
-        if (freshContext) setFreshSessionPending(threadKey, true);
+        if (finish(true) && freshContext) setFreshSessionPending(threadKey, true);
         setThreadComposerError(
           threadKey,
           errorDisplayMessage(error, resolve) ?? resolve(msg("Failed to save the queued message.")),

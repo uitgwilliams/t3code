@@ -32,6 +32,7 @@ import {
   type ModelSelection,
 } from "@t3tools/contracts/modelSelection";
 import {
+  isRuntimeModeAbove,
   ProviderInteractionMode as ProviderInteractionModeSchema,
   RuntimeMode as RuntimeModeSchema,
   type ProviderInteractionMode,
@@ -743,8 +744,173 @@ let loadPromise: Promise<void> | null = null;
 let persistTimer: ReturnType<typeof setTimeout> | null = null;
 let persistRetryNeeded = false;
 const persistenceQueue = new SerializedAsyncQueue();
+interface UnsentMessage {
+  key: string;
+  draft: ComposerDraft;
+  threadModeAtSend: RuntimeMode;
+  liveThreadMode: RuntimeMode;
+  liveText: string;
+  textOffset: number;
+  precedingAttachmentIds: ReadonlySet<string>;
+}
+
+const unsentMessages = new Set<UnsentMessage>();
+const DRAFT_SEPARATOR = "\n\n";
+
+function recoveryOffset(message: UnsentMessage, text: string): number {
+  const { liveText, textOffset } = message;
+  if (textOffset === 0 || text === liveText) return textOffset;
+
+  const offset = editedOffset(liveText, textOffset, text);
+  if (offset === 0 || text.endsWith(DRAFT_SEPARATOR, offset)) return offset;
+  const nextBreak = text.indexOf(DRAFT_SEPARATOR, offset);
+  return nextBreak === -1 ? text.length : nextBreak;
+}
+
+function editedOffset(liveText: string, textOffset: number, text: string): number {
+  // Keep the insertion point within the current text, including edits to an earlier recovered send.
+  let start = 0;
+  while (start < textOffset && liveText[start] === text[start]) start++;
+  if (start === textOffset) return textOffset;
+  const laterText = liveText.slice(textOffset);
+  if (laterText && text.endsWith(laterText)) return text.length - laterText.length;
+
+  let oldEnd = liveText.length;
+  let newEnd = text.length;
+  while (oldEnd > start && newEnd > start && liveText[oldEnd - 1] === text[newEnd - 1]) {
+    oldEnd--;
+    newEnd--;
+  }
+  return oldEnd <= textOffset ? textOffset + newEnd - oldEnd : start;
+}
+
+function recoveredRuntimeMode(
+  live: ComposerDraft,
+  message: UnsentMessage,
+  onlyHeldMessage: boolean,
+): RuntimeMode | undefined {
+  const { draft: sent, threadModeAtSend, liveThreadMode } = message;
+  if (!live.text && !live.attachments.length && live.runtimeMode === undefined) {
+    return onlyHeldMessage || !isRuntimeModeAbove(liveThreadMode, threadModeAtSend)
+      ? sent.runtimeMode
+      : (sent.runtimeMode ?? threadModeAtSend);
+  }
+  const sentMode = sent.runtimeMode ?? threadModeAtSend;
+  const liveMode = live.runtimeMode ?? liveThreadMode;
+  const mode = isRuntimeModeAbove(liveMode, sentMode) ? sentMode : liveMode;
+  const hasLimitedPick =
+    isRuntimeModeAbove("full-access", sent.runtimeMode) ||
+    isRuntimeModeAbove("full-access", live.runtimeMode);
+  return mode === liveThreadMode && !hasLimitedPick ? undefined : mode;
+}
+
+function insertHeldMessage(
+  live: ComposerDraft,
+  message: UnsentMessage,
+  offset: number,
+  onlyHeldMessage: boolean,
+) {
+  const { draft: sent, precedingAttachmentIds } = message;
+  const before = live.text.slice(0, offset);
+  const after = live.text.slice(offset);
+  const leading = before && !before.endsWith(DRAFT_SEPARATOR) ? DRAFT_SEPARATOR : "";
+  const trailing = after && !(before && after.startsWith(DRAFT_SEPARATOR)) ? DRAFT_SEPARATOR : "";
+  const inserted = sent.text ? leading + sent.text + trailing : "";
+  const text = before + inserted + after;
+
+  const attachmentOffset =
+    live.attachments.findLastIndex(({ id }) => precedingAttachmentIds.has(id)) + 1;
+  const leadingAttachments = mergeSavedDraftAttachments(
+    live.attachments.slice(0, attachmentOffset),
+    sent.attachments,
+  );
+  const context = mergeReferencedComposerContext(
+    text,
+    referencedComposerContext(before, live.context),
+    mergeReferencedComposerContext(
+      text,
+      sent.context,
+      referencedComposerContext(after, live.context),
+    ),
+  );
+  return {
+    insertedLength: inserted.length,
+    leadingAttachments,
+    draft: {
+      ...live,
+      text,
+      context,
+      attachments: mergeSavedDraftAttachments(
+        leadingAttachments,
+        live.attachments.slice(attachmentOffset),
+      ),
+      runtimeMode: recoveredRuntimeMode(live, message, onlyHeldMessage),
+    },
+  };
+}
+
+export function keepUnsentMessage(key: string, draft: ComposerDraft, threadMode: RuntimeMode) {
+  for (const pending of unsentMessages) {
+    if (pending.key === key) pending.liveThreadMode = threadMode;
+  }
+  const message: UnsentMessage = {
+    key,
+    draft,
+    threadModeAtSend: threadMode,
+    liveThreadMode: threadMode,
+    liveText: draft.text,
+    textOffset: 0,
+    precedingAttachmentIds: new Set(),
+  };
+  unsentMessages.add(message);
+  schedulePersistComposerState();
+  return (restore = false) => {
+    if (!unsentMessages.has(message)) return false;
+    if (restore) {
+      const current = appAtomRegistry.get(composerDraftsAtom);
+      const live = current[key] ?? EMPTY_DRAFT;
+      const offset = recoveryOffset(message, live.text);
+      const onlyHeldMessage = !Array.from(unsentMessages).some(
+        (pending) => pending !== message && pending.key === key,
+      );
+      const recovered = insertHeldMessage(live, message, offset, onlyHeldMessage);
+      let afterRestored = false;
+      for (const pending of unsentMessages) {
+        if (pending === message) {
+          afterRestored = true;
+        } else if (pending.key === key) {
+          pending.textOffset =
+            recoveryOffset(pending, live.text) + (afterRestored ? recovered.insertedLength : 0);
+          pending.liveText = recovered.draft.text;
+          if (afterRestored) {
+            pending.precedingAttachmentIds = new Set([
+              ...pending.precedingAttachmentIds,
+              ...recovered.leadingAttachments.map(({ id }) => id),
+            ]);
+          }
+        }
+      }
+      unsentMessages.delete(message);
+      appAtomRegistry.set(composerDraftsAtom, { ...current, [key]: recovered.draft });
+    } else {
+      unsentMessages.delete(message);
+    }
+    schedulePersistComposerState();
+    return true;
+  };
+}
+
+function discardUnsentMessages(matches: (key: string) => boolean): void {
+  for (const message of unsentMessages) {
+    if (!matches(message.key)) continue;
+    unsentMessages.delete(message);
+    schedulePersistComposerState();
+    scheduleUnusedComposerAttachmentCleanup(message.draft.attachments);
+  }
+}
 
 export function resetComposerDraftsLoadState(): void {
+  unsentMessages.clear();
   loadPromise = null;
   appAtomRegistry.set(composerDraftsLoadedAtom, false);
   persistRetryNeeded = false;
@@ -1029,15 +1195,29 @@ async function loadPersistedComposerState(): Promise<
   }
 }
 
-async function writePersistedComposerState(
-  drafts: Record<string, ComposerDraft>,
-  stickyModelSelection: ModelSelection | null,
-  cloudDrafts = appAtomRegistry.get(composerCloudDraftsAtom),
-): Promise<void> {
+async function writePersistedComposerState(): Promise<void> {
   let operation: ComposerDraftPersistenceError["operation"] = "open";
   try {
     const file = await getComposerDraftsFile();
     operation = "encode";
+    const liveDrafts = appAtomRegistry.get(composerDraftsAtom);
+    const drafts = { ...liveDrafts };
+    const holdsPerDraft = new Map<string, number>();
+    for (const { key } of unsentMessages) {
+      holdsPerDraft.set(key, (holdsPerDraft.get(key) ?? 0) + 1);
+    }
+    for (const message of [...unsentMessages].reverse()) {
+      const { key } = message;
+      const offset = recoveryOffset(message, (liveDrafts[key] ?? EMPTY_DRAFT).text);
+      drafts[key] = insertHeldMessage(
+        drafts[key] ?? EMPTY_DRAFT,
+        message,
+        offset,
+        holdsPerDraft.get(key) === 1,
+      ).draft;
+    }
+    const stickyModelSelection = appAtomRegistry.get(stickyComposerModelSelectionAtom);
+    const cloudDrafts = appAtomRegistry.get(composerCloudDraftsAtom);
     const nonEmptyDrafts = Object.fromEntries(
       Object.entries(drafts).filter(([, draft]) => !isEmptyDraft(draft)),
     );
@@ -1097,12 +1277,7 @@ export async function flushComposerDrafts(): Promise<void> {
       persistTimer = null;
       persistRetryNeeded = false;
       try {
-        await persistenceQueue.run(() =>
-          writePersistedComposerState(
-            appAtomRegistry.get(composerDraftsAtom),
-            appAtomRegistry.get(stickyComposerModelSelectionAtom),
-          ),
-        );
+        await persistenceQueue.run(writePersistedComposerState);
       } catch (error) {
         persistRetryNeeded = true;
         throw error;
@@ -1118,6 +1293,7 @@ function savedAttachmentOwners(): ReadonlyArray<{
 }> {
   const signedOut = Object.values(appAtomRegistry.get(composerCloudDraftsAtom).signedOut);
   return [
+    ...Array.from(unsentMessages, ({ draft }) => draft),
     ...unreadableDrafts.map(({ draft }) => unreadableOwnership(draft)),
     ...signedOut.flatMap((saved) => [
       ...Object.values(saved.drafts),
@@ -1331,10 +1507,7 @@ export function schedulePersistComposerState(): void {
     void persistenceQueue.run(async () => {
       try {
         await waitForComposerDraftsLoaded();
-        await writePersistedComposerState(
-          appAtomRegistry.get(composerDraftsAtom),
-          appAtomRegistry.get(stickyComposerModelSelectionAtom),
-        );
+        await writePersistedComposerState();
         persistRetryNeeded = false;
       } catch (error) {
         // Failed debounces leave no timer; final flush must retry after reading persisted ownership.
@@ -1422,6 +1595,7 @@ export async function archiveCloudComposerDrafts(
   await flushThreadOutbox();
   const cloud = appAtomRegistry.get(composerCloudDraftsAtom);
   const owner = accountId ?? cloud.accountId;
+  discardUnsentMessages((key) => [...environmentIds].some((id) => key.startsWith(`${id}:`)));
   if (owner === null) return;
   const queued = Object.values(
     appAtomRegistry.get(threadOutboxManager.queuedMessagesByThreadKeyAtom),
@@ -1615,6 +1789,19 @@ function updateComposerDrafts(
   const next = update(current);
   if (next === current) {
     return;
+  }
+  for (const message of unsentMessages) {
+    const live = next[message.key] ?? EMPTY_DRAFT;
+    message.textOffset = recoveryOffset(message, live.text);
+    message.liveText = live.text;
+    if (
+      message.precedingAttachmentIds.size > 0 &&
+      live.attachments !== current[message.key]?.attachments
+    ) {
+      message.precedingAttachmentIds = new Set(
+        live.attachments.flatMap(({ id }) => (message.precedingAttachmentIds.has(id) ? [id] : [])),
+      );
+    }
   }
   appAtomRegistry.set(composerDraftsAtom, next);
   schedulePersistComposerState();
@@ -2191,9 +2378,7 @@ export async function mergeComposerDraftContent(
   if (next !== current) {
     appAtomRegistry.set(composerDraftsAtom, next);
   }
-  await persistenceQueue.run(() =>
-    writePersistedComposerState(next, appAtomRegistry.get(stickyComposerModelSelectionAtom)),
-  );
+  await persistenceQueue.run(writePersistedComposerState);
   return { skippedAttachmentCount };
 }
 
@@ -2283,9 +2468,7 @@ export async function undoComposerDraftMerge(
     merged,
   );
   appAtomRegistry.set(composerDraftsAtom, next);
-  await persistenceQueue.run(() =>
-    writePersistedComposerState(next, appAtomRegistry.get(stickyComposerModelSelectionAtom)),
-  );
+  await persistenceQueue.run(writePersistedComposerState);
 }
 
 export function clearComposerDraftContent(
@@ -2310,6 +2493,7 @@ export function clearComposerDraft(
   draftKey: string,
   options?: { readonly deferAttachmentCleanup?: boolean },
 ): void {
+  discardUnsentMessages((key) => key === draftKey);
   abortComposerDraftOperations(draftKey);
   markComposerDraftReset(draftKey);
   const previousAttachments = getComposerDraftSnapshot(draftKey).attachments;
@@ -2460,6 +2644,7 @@ export async function clearComposerDraftsEnvironment(environmentId: EnvironmentI
   const next = removeComposerDraftsForEnvironment(current, environmentId);
   // Keys with no stored draft yet (an empty thread composer) can still have a pick running.
   const environmentPrefix = `${environmentId}:`;
+  discardUnsentMessages((key) => key.startsWith(environmentPrefix));
   const removedAttachments = [
     ...Object.entries(current)
       .filter(([draftKey]) => next[draftKey] === undefined)
@@ -2482,9 +2667,7 @@ export async function clearComposerDraftsEnvironment(environmentId: EnvironmentI
     persistTimer = null;
   }
   appAtomRegistry.set(composerDraftsAtom, next);
-  await persistenceQueue.run(() =>
-    writePersistedComposerState(next, appAtomRegistry.get(stickyComposerModelSelectionAtom)),
-  );
+  await persistenceQueue.run(writePersistedComposerState);
   await releaseUnusedComposerAttachmentFiles(removedAttachments);
 }
 

@@ -53,7 +53,7 @@ const state = vi.hoisted(() => ({
   serverConfig: null as ServerConfig | null,
   projection: null as OrchestrationV2ThreadProjection | null,
   pendingRequests: { approvals: [], userInputs: [] } as PendingThreadRequests,
-  enqueue: vi.fn(async (_message: QueuedThreadMessage) => undefined),
+  enqueue: vi.fn(async (_message: QueuedThreadMessage): Promise<void> => {}),
   queuedEdit: null as QueuedRunEdit | null,
   editQueuedRun: vi.fn(),
   freshPending: false,
@@ -62,7 +62,10 @@ const state = vi.hoisted(() => ({
   setFreshPending: vi.fn(),
   clearDraft: vi.fn(),
   appendAttachments: vi.fn(),
-  mergeDraft: vi.fn(),
+  mergeDraft: vi.fn(async () => {}),
+  holdDraft: vi.fn(),
+  finishDraft: vi.fn(),
+  flushDrafts: vi.fn(async () => {}),
   fileHolds: [] as string[],
   questionDrafts: {} as Record<
     string,
@@ -312,7 +315,8 @@ vi.mock("./use-composer-drafts", async () => {
     setFreshSessionPending: state.setFreshPending,
     clearComposerDraftContent: state.clearDraft,
     clearComposerDraft: state.clearDraft,
-    flushComposerDrafts: async () => {},
+    flushComposerDrafts: state.flushDrafts,
+    keepUnsentMessage: state.holdDraft,
     setComposerDraftText: (_key: string, text: string) => {
       state.draft.text = text;
     },
@@ -420,6 +424,8 @@ beforeEach(() => {
     userInputs: [],
   };
   vi.clearAllMocks();
+  state.holdDraft.mockImplementation(() => state.finishDraft);
+  state.finishDraft.mockReturnValue(true);
   state.approve.mockResolvedValue(AsyncResult.success(undefined));
   state.answer.mockResolvedValue(AsyncResult.success(undefined));
   state.dismiss.mockResolvedValue(AsyncResult.success(undefined));
@@ -607,9 +613,7 @@ describe("mobile task permissions", () => {
     expect(state.clearDraft).toHaveBeenCalled();
     state.draft = { ...state.draft, context: undefined };
 
-    // A failed start restores the draft: text first, since the merge caps attachments, then
-    // the uncapped attachments. The local file stays on disk meanwhile, and no send runs from
-    // the half-restored draft.
+    // Hold the original command and its file until the side chat reports failure.
     vi.clearAllMocks();
     let heldDuringStart: string[] = [];
     startSideChat.mockImplementationOnce(async () => {
@@ -620,17 +624,13 @@ describe("mobile task permissions", () => {
     const sent = { ...state.draft, attachments: [shot] };
     state.draft = sent;
     const restoring = useThreadComposerState({ startSideChat });
-    const restoreOrder: string[] = [];
-    state.mergeDraft.mockImplementationOnce(async (_key, content) => {
-      state.draft = { ...sent, text: "new text" };
-      await restoring.onSendMessage();
-      restoreOrder.push(`merge ${content.text}`);
-    });
-    state.appendAttachments.mockImplementationOnce((_key, attachments, options) =>
-      restoreOrder.push(`append ${attachments.length} restore=${options.restore}`),
-    );
     expect(await restoring.onSendMessage()).toBeNull();
-    expect(restoreOrder).toEqual(["merge /side what is this?", "append 1 restore=true"]);
+    expect(state.holdDraft).toHaveBeenCalledWith(
+      "secondary:thread",
+      sent,
+      state.thread.runtimeMode,
+    );
+    expect(state.finishDraft).toHaveBeenCalledExactlyOnceWith(true);
     expect(state.enqueue).not.toHaveBeenCalled();
     expect(heldDuringStart).toEqual(["file:///shot.png"]);
     expect(state.fileHolds).toEqual([]);
@@ -667,6 +667,8 @@ describe("mobile task permissions", () => {
   it("snapshots an explicit mode against the thread and consumes the draft pick", async () => {
     state.grantedEnvironments.add("secondary");
     state.draft.runtimeMode = "auto";
+    const queued = Promise.withResolvers<void>();
+    state.enqueue.mockImplementationOnce(() => queued.promise);
     expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
     expect(state.enqueue).toHaveBeenCalledWith(
       expect.objectContaining({
@@ -678,6 +680,39 @@ describe("mobile task permissions", () => {
       "secondary:thread",
       expect.objectContaining({ clearRuntimeMode: true }),
     );
+    try {
+      expect(state.holdDraft).toHaveBeenCalledWith(
+        "secondary:thread",
+        expect.objectContaining({ text: state.draft.text, runtimeMode: "auto" }),
+        state.thread.runtimeMode,
+      );
+      expect(state.finishDraft).not.toHaveBeenCalled();
+    } finally {
+      queued.resolve();
+      await queued.promise;
+    }
+    expect(state.finishDraft).toHaveBeenCalledExactlyOnceWith(false);
+    expect(state.finishDraft).toHaveBeenCalledBefore(state.flushDrafts);
+  });
+
+  it("captures the thread mode for recovery when ordinary enqueue fails during newer typing", async () => {
+    state.grantedEnvironments.add("secondary");
+    state.draft.runtimeMode = "approval-required";
+    const queued = Promise.withResolvers<void>();
+    state.enqueue.mockReturnValueOnce(queued.promise);
+
+    expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
+    state.draft = { ...state.draft, text: "Typed while waiting", runtimeMode: undefined };
+    queued.reject(new Error("Outbox write failed"));
+    await queued.promise.catch(() => {});
+
+    expect(state.holdDraft).toHaveBeenCalledWith(
+      "secondary:thread",
+      expect.objectContaining({ text: "Keep my draft", runtimeMode: "approval-required" }),
+      "full-access",
+    );
+    expect(state.finishDraft).toHaveBeenCalledExactlyOnceWith(true);
+    expect(state.finishDraft).toHaveBeenCalledBefore(state.flushDrafts);
   });
 
   it("captures the last queued permission pick when sending again offline", async () => {
@@ -1628,22 +1663,25 @@ describe("mobile handoff preview and submission", () => {
     state.clearDraft.mockImplementationOnce(() => {
       state.draft = { ...state.draft, text: "", attachments: [], context: undefined };
     });
-    state.mergeDraft.mockImplementationOnce(async (_key, content) => {
-      state.draft = { ...state.draft, text: content.text, context: content.context };
-    });
-    state.appendAttachments.mockImplementationOnce((_key, attachments) => {
-      state.draft = { ...state.draft, attachments };
-    });
     clearThreadComposerError(workerKey);
     expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBeNull();
     expect(state.enqueue).not.toHaveBeenCalled();
     expect(state.clearDraft).toHaveBeenCalledTimes(1);
-    expect(state.draft.text).toBe("Status for remote PM");
-    expect(state.draft.attachments).toEqual([attachment]);
+    expect(state.holdDraft).toHaveBeenCalledWith(
+      workerKey,
+      expect.objectContaining({
+        text: "Status for remote PM",
+        attachments: [attachment],
+        runtimeMode: undefined,
+      }),
+      state.thread.runtimeMode,
+    );
+    expect(state.finishDraft).toHaveBeenCalledExactlyOnceWith(true);
     expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toContain(
       "Lead rejected",
     );
 
+    state.draft = { ...state.draft, text: "Status for remote PM", attachments: [attachment] };
     state.startTurn.mockResolvedValueOnce(AsyncResult.success(undefined));
     expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
     expect(state.startTurn).toHaveBeenLastCalledWith(
@@ -1667,7 +1705,6 @@ describe("mobile handoff preview and submission", () => {
   it("restores the worker draft when its remote PM is reassigned during upload", async () => {
     using scenario = setupCrossEnvironmentWorker();
     const { workerKey, attachment } = scenario;
-    state.mergeDraft.mockResolvedValueOnce(undefined);
     const started = Promise.withResolvers<void>();
     const uploaded = Promise.withResolvers<void>();
     vi.mocked(prepareTurnAttachments).mockReturnValueOnce(
@@ -1693,13 +1730,12 @@ describe("mobile handoff preview and submission", () => {
     expect(await sending).toBeNull();
     expect(state.startTurn).not.toHaveBeenCalled();
     expect(state.enqueue).not.toHaveBeenCalled();
-    expect(state.mergeDraft).toHaveBeenCalledWith(
+    expect(state.holdDraft).toHaveBeenCalledWith(
       workerKey,
-      expect.objectContaining({ text: "Status for remote PM" }),
+      expect.objectContaining({ text: "Status for remote PM", attachments: [attachment] }),
+      state.thread.runtimeMode,
     );
-    expect(state.appendAttachments).toHaveBeenCalledWith(workerKey, [attachment], {
-      restore: true,
-    });
+    expect(state.finishDraft).toHaveBeenCalledExactlyOnceWith(true);
     expect(appAtomRegistry.get(threadComposerErrorsAtom)[workerKey]?.message).toMatch(
       /lead thread is unavailable/i,
     );
@@ -1713,12 +1749,15 @@ describe("mobile handoff preview and submission", () => {
       state.draft = { ...state.draft, text: "", attachments: [], context: undefined };
     });
     state.startTurn.mockImplementationOnce(async () => {
+      expect(state.finishDraft).not.toHaveBeenCalled();
       state.draft = { ...state.draft, text: "Next draft", attachments: [nextAttachment] };
       return AsyncResult.success(undefined);
     });
     expect(await useThreadComposerState(NO_SIDE_CHATS).onSendMessage()).toBe("message");
     expect(state.draft.text).toBe("Next draft");
     expect(state.draft.attachments).toEqual([nextAttachment]);
+    expect(state.finishDraft).toHaveBeenCalledExactlyOnceWith(false);
+    expect(state.finishDraft).toHaveBeenCalledBefore(state.flushDrafts);
     expect(state.startTurn).toHaveBeenCalledTimes(1);
     expect(state.enqueue).not.toHaveBeenCalled();
   });
