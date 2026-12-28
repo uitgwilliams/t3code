@@ -8,8 +8,13 @@ import { ScrollView, ScrollViewContent, Text, View } from "nitro-ui-renderer";
 import { useMessages } from "../../i18n/messages.ts";
 import { useEnvironmentScope } from "../../state/server.ts";
 import { childThreadApprovalsAtom } from "../../state/threads.ts";
+import { useBottomInset } from "../../ui/bottomInsets.ts";
+import { useSafeArea } from "../../ui/safeArea.ts";
 import { useTheme } from "../../ui/theme.ts";
+import { useScreenSize } from "./embedWidth.ts";
 import { PendingApprovalCard } from "./RequestCards.tsx";
+
+const MAX_LIST_HEIGHT = 280;
 
 function ChildApproval(props: { readonly entry: ChildThreadApproval }) {
   const theme = useTheme();
@@ -30,6 +35,25 @@ function ChildApproval(props: { readonly entry: ChildThreadApproval }) {
   );
 }
 
+// Reads insets here so nav-bar minimize animations re-render only this wrapper, not the cards.
+function ChildApprovalsScroll(props: { readonly children: React.ReactNode }) {
+  const { height } = useScreenSize();
+  const insets = useSafeArea("top");
+  const bottomInset = useBottomInset();
+  const visibleHeight = height - insets.top - bottomInset;
+  const maxHeight =
+    visibleHeight > 0 ? Math.min(MAX_LIST_HEIGHT, visibleHeight / 2) : MAX_LIST_HEIGHT;
+  return (
+    <ScrollView
+      contentInsetAdjustmentBehavior="never"
+      isNestedScrollingEnabled
+      layout={{ flex: undefined, flexShrink: 1, maxHeight }}
+    >
+      <ScrollViewContent layout={{ gap: 10 }}>{props.children}</ScrollViewContent>
+    </ScrollView>
+  );
+}
+
 /**
  * apps/mobile's ChildThreadApprovals: bubbles pending approval requests from child/subagent
  * threads into the parent thread above its composer.
@@ -42,19 +66,13 @@ export function ChildThreadApprovals(props: { readonly threadRef: ScopedThreadRe
     return <ChildApproval entry={only} />;
   }
   return (
-    <ScrollView
-      contentInsetAdjustmentBehavior="never"
-      isNestedScrollingEnabled
-      layout={{ flex: undefined, maxHeight: 280 }}
-    >
-      <ScrollViewContent layout={{ gap: 10 }}>
-        {approvals.map((entry) => (
-          <ChildApproval
-            key={`${entry.thread.environmentId}:${entry.thread.threadId}:${entry.approval.requestId}`}
-            entry={entry}
-          />
-        ))}
-      </ScrollViewContent>
-    </ScrollView>
+    <ChildApprovalsScroll>
+      {approvals.map((entry) => (
+        <ChildApproval
+          key={`${entry.thread.environmentId}:${entry.thread.threadId}:${entry.approval.requestId}`}
+          entry={entry}
+        />
+      ))}
+    </ChildApprovalsScroll>
   );
 }
