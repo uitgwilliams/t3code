@@ -722,7 +722,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         parentThreadId: parent,
         parentRunId: parentRun.id,
         parentNodeId: parentRun.rootNodeId!,
-        task: 'Lead claim: {"repo":"owner/project","paths":["owner/project:source.txt"]}\nEdit source.txt.',
+        task: 'Lead claim: {"repo":"owner/project","paths":["owner/project:source.txt","owner/project:other.txt"]}\nEdit source.txt and other.txt.',
         modelSelection: trial,
         runtimeMode: "full-access",
         interactionMode: "default",

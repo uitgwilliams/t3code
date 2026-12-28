@@ -1,3 +1,7 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Check for Linux trial fixture prerequisites before registering the test.
+import * as NodeChildProcess from "node:child_process";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Check for Linux trial fixture prerequisites before registering the test.
+import * as NodeFS from "node:fs";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- Exercise HTTP authentication with the real SDK.
 import * as NodeHttp from "node:http";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -25,6 +29,7 @@ import type {
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import {
   EMPTY_MCP_PROVIDER_SESSION_TOOLS,
@@ -34,6 +39,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import * as AdapterHarness from "@t3tools/provider-testing/adapterHarness";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { toolOutputImages } from "@t3tools/shared/toolOutput";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
@@ -41,8 +47,10 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Queue from "effect/Queue";
@@ -64,6 +72,8 @@ import {
 } from "./adapter.ts";
 import * as OpenCodeRuntime from "./OpenCodeRuntime.ts";
 import * as OpenCodeServerLedger from "./OpenCodeServerLedger.ts";
+import * as OpenCodeTrialSandbox from "./OpenCodeTrialSandbox.ts";
+import { trialGit } from "./OpenCodeTrialWorktree.ts";
 import * as OpenCode2Adapter from "./v2/adapter.ts";
 import * as OpenCode2Server from "./v2/OpenCode2Server.ts";
 
@@ -72,17 +82,29 @@ const decodeSettings = Schema.decodeEffect(OpenCodeSettings);
 const TEST_SETTINGS = Schema.decodeSync(OpenCodeSettings)({ serverUrl: "http://test.invalid" });
 const MODEL = { providerID: "anthropic", modelID: "claude-sonnet" };
 const testLayer = AdapterHarness.testLayer();
+const trialWorktreeAvailable =
+  HostProcess.Platform.defaultValue() === "linux" &&
+  NodeFS.existsSync("/usr/bin/bwrap") &&
+  NodeChildProcess.spawnSync("/usr/bin/mv", ["--help"], { encoding: "utf8" }).stdout?.includes(
+    "--exchange",
+  );
 
 const openLevelHarness = Effect.fn("openLevelHarness")(function* (
-  trial: boolean,
+  trial: boolean | "write",
   switchError?: InvalidRequestError,
+  sandbox?: OpenCodeTrialSandbox.TrialSandbox,
 ) {
   const instanceId = ProviderInstanceId.make("opencode");
   const providerID = "opencode-go";
   const id = "deepseek-v4.1-flash";
-  const cwd = "/work/level-fixture";
+  const cwd = sandbox?.cwd ?? "/work/level-fixture";
   const trialOptions = trial
-    ? [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-trial-ro" }]
+    ? [
+        {
+          id: OPENCODE_TRIAL_SANDBOX_OPTION,
+          value: trial === "write" ? "opencode-trial-rw-sandbox" : "opencode-trial-ro",
+        },
+      ]
     : [];
   const selection = (level?: string) => ({
     instanceId,
@@ -146,7 +168,7 @@ const openLevelHarness = Effect.fn("openLevelHarness")(function* (
       requests.push({ method: "admit", input: level });
       return {
         server,
-        sandbox: {
+        sandbox: sandbox ?? {
           mode,
           cwd,
           model,
@@ -167,7 +189,7 @@ const openLevelHarness = Effect.fn("openLevelHarness")(function* (
     runtimeMode: "full-access",
   });
   const thread = yield* harness.ensureThread();
-  return { harness, thread, requests, selection };
+  return { adapter, harness, thread, requests, selection, cwd };
 });
 
 it.layer(Layer.mergeAll(testLayer, ProviderContinuationRequests.layer))(
@@ -239,6 +261,117 @@ it.layer(Layer.mergeAll(testLayer, ProviderContinuationRequests.layer))(
               { method: "session.prompt", input: "selection-free steer" },
             ]);
           }
+        }),
+    );
+
+    it.effect.each(["idle release", "server restart"] as const)(
+      "refuses a write trial reopened after %s before starting the provider",
+      (reason) =>
+        Effect.gen(function* () {
+          const { adapter, opened, threadId, nativeId, requests, selection, cwd } =
+            yield* Effect.scoped(
+              Effect.gen(function* () {
+                const { adapter, harness, thread, requests, selection, cwd } =
+                  yield* openLevelHarness("write");
+                return {
+                  adapter,
+                  opened: harness.session.providerSession,
+                  threadId: thread.threadId,
+                  nativeId: thread.currentProviderThread().nativeThreadRef?.nativeId,
+                  requests,
+                  selection,
+                  cwd,
+                };
+              }),
+            );
+          assert(nativeId != null);
+          const count = requests.length;
+          const result = yield* adapter
+            .openSession({
+              threadId,
+              providerSessionId: opened.id,
+              modelSelection: selection("low"),
+              runtimePolicy: { cwd, runtimeMode: "full-access", interactionMode: "default" },
+              ...(reason === "idle release"
+                ? { resumeFromSession: opened }
+                : { initialNativeThreadId: nativeId }),
+            })
+            .pipe(Effect.result);
+          assert(result._tag === "Failure", `Unexpectedly reopened a write trial after ${reason}`);
+          assert.strictEqual(
+            knownProviderFailureMessage(result.failure),
+            OpenCodeTrialSandbox.missingClaimOnResume,
+          );
+          assert.lengthOf(requests, count);
+        }),
+    );
+
+    it.effect.skipIf(!trialWorktreeAvailable)(
+      "screens each write-trial steer against the admitted claim before prompting",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const base = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+          const repo = path.join(base, "repo");
+          const worktreesRoot = path.join(base, "worktrees");
+          const cwd = path.join(worktreesRoot, "project", "task");
+          yield* fs.makeDirectory(repo);
+          yield* Effect.promise(async () => {
+            await trialGit(repo, ["init", "--quiet"]);
+            await trialGit(repo, [
+              "-c",
+              "user.name=Trial Test",
+              "-c",
+              "user.email=trial@example.invalid",
+              "commit",
+              "--quiet",
+              "--allow-empty",
+              "-m",
+              "fixture",
+            ]);
+            await trialGit(repo, ["worktree", "add", "--quiet", "--detach", cwd]);
+          });
+          const sandbox = yield* OpenCodeTrialSandbox.prepare({
+            mode: "opencode-trial-rw-sandbox",
+            cwd,
+            ownedWorktree: cwd,
+            worktreesRoot,
+            binaryPath: "/usr/bin/true",
+            model: "opencode-go/deepseek-v4.1-flash",
+            environment: { PATH: "/usr/bin:/bin" },
+            extraProtectedPathGlobs: [],
+          });
+          const { thread, requests } = yield* openLevelHarness("write", undefined, sandbox);
+          const before = requests.length;
+          const resumed = yield* thread
+            .startTurn('Lead claim: {"repo":"owner/project","paths":["other.txt"]}', {
+              nativeThreadHasTurns: true,
+            })
+            .pipe(Effect.result);
+          assert(resumed._tag === "Failure", "Unexpectedly admitted a replacement claim");
+          assert.include(
+            JSON.stringify(resumed.failure),
+            "cannot be resumed without the original claim",
+          );
+          assert.lengthOf(requests, before);
+          const turn = yield* thread.startTurn(
+            'Lead claim: {"repo":"owner/project","paths":["one.txt","two.txt"]}',
+          );
+          const count = requests.length;
+          const changed = yield* turn
+            .steer('Lead claim: {"repo":"owner/project","paths":["other.txt"]}')
+            .pipe(Effect.result);
+          assert(changed._tag === "Failure", "Unexpectedly steered with a different claim");
+          assert.include(JSON.stringify(changed.failure), "cannot change the admitted claim");
+          assert.lengthOf(requests, count);
+          const same = 'Lead claim: {"repo":"owner/project","paths":["two.txt","one.txt"]}';
+          yield* turn.steer(same, { messageId: MessageId.make("message:claim:same") });
+          yield* turn.steer("Continue", { messageId: MessageId.make("message:claim:continue") });
+          assert.deepStrictEqual(requests.slice(count), [
+            { method: "session.prompt", input: same },
+            { method: "session.prompt", input: "Continue" },
+          ]);
         }),
     );
   },
