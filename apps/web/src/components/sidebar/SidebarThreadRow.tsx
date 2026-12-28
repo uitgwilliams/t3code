@@ -144,7 +144,7 @@ import {
   SidebarThreadHostPressureLine,
 } from "./SidebarThreadHostPressure";
 import { MiddleTruncate } from "../ui/middle-truncate";
-import { type SidebarRowLayout, type SidebarRowLine } from "./sidebarRowLayout";
+import type { SidebarRowLayout } from "./sidebarRowLayout";
 import { ActivityShimmerOverlay } from "../chat/TimelineRowParts";
 import { observeVisibleAnimation } from "~/lib/visibleAnimation";
 import { useOwnerWindow } from "~/lib/ownerWindow";
@@ -645,27 +645,10 @@ type SortableThreadRowBag = Pick<
   "listeners" | "setNodeRef" | "transform" | "transition" | "isDragging"
 >;
 
-export const draftSurfaceClassName = "bg-warning/4 hover:bg-warning/8";
+const draftSurfaceClassName = "bg-warning/4 hover:bg-warning/8";
 /** Stronger inside a colored group, whose own tint mutes the amber. */
 const groupedDraftSurfaceClassName = "bg-warning/8 hover:bg-warning/12";
-export const draftPenClassName = "size-3 shrink-0 text-warning-foreground";
-
-/** A card's height in rem, from the lines it shows; summed in px at the 16px default. */
-export function sidebarCardHeightRem(input: {
-  middleFolds: boolean;
-  bottomFolds: boolean;
-  titleLine: Exclude<SidebarRowLine, "hidden">;
-  reservesWrappedTitle: boolean;
-}): number {
-  return (
-    (16 +
-      20 +
-      (input.middleFolds ? 0 : 24) +
-      (input.bottomFolds ? 0 : input.titleLine === "bottom" ? 22 : 18) +
-      (input.reservesWrappedTitle ? 20 : 0)) /
-    16
-  );
-}
+const draftPenClassName = "size-3 shrink-0 text-warning-foreground";
 
 // useSortable memoizes on its `disabled` object, so a fresh one per render
 // re-renders every row and marker on each sidebar update.

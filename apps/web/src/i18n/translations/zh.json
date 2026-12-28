@@ -2902,6 +2902,7 @@
   "cbe7b2d6bc34a814": [["project"], " 中暂无会话"],
   "a91cc6e129cab524": "会话",
   "3b95396860ac55ae": "过渡中",
+  "fabe33b2e2c27b73": "草稿",
   "9d9449dceadb1b2c": [["count", "plural", { "other": ["再显示 ", ["count"], " 个"] }]],
   "a23adc330fb9a3a3": "收起",
   "be739968c6a72e81": "等待检查",

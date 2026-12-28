@@ -25,7 +25,7 @@ import { IssueTrackerKind } from "@t3tools/contracts/issue";
 import { ProviderInstanceId, ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { SourceControlProviderKind } from "@t3tools/contracts/sourceControl";
-import { isMacPlatform } from "@t3tools/shared/keybindings";
+import { compileResolvedKeybindingsConfig, isMacPlatform } from "@t3tools/shared/keybindings";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
@@ -84,6 +84,7 @@ import {
   deriveProviderInstanceEntries,
 } from "../providerInstances";
 import { environmentPresentations, environmentSummaries } from "../state/presentation";
+import { primaryServerKeybindingsAtom } from "../state/server";
 import { environmentSnapshotAtom } from "../state/shell";
 import {
   AVAILABLE_CONNECTION_STATE,
@@ -415,6 +416,113 @@ describe("sidebar numbered jumps", () => {
       expect(screen.router!.state.location.pathname).toBe(`/draft/${draftId}`),
     );
   });
+});
+
+function seedSidebarDraft(
+  store: ReturnType<typeof useComposerDraftStore.getState>,
+  owner: Project,
+  index: number,
+  prompt = `Unsent prompt ${index}`,
+) {
+  const id = DraftId.make(`sidebar-draft-${index}`);
+  store.setProjectDraftThreadId(scopeProjectRef(owner.environmentId, owner.id), id, {
+    threadId: ThreadId.make(`sidebar-draft-thread-${index}`),
+    createdAt: `2026-01-0${index + 1}T00:00:00.000Z`,
+  });
+  store.setPrompt(id, prompt);
+  return id;
+}
+
+it("folds older drafts and updates navigation and jump numbers with the visible rows", async () => {
+  using stack = new DisposableStack();
+  const initial = useComposerDraftStore.getState();
+  const previousSettings = getClientSettings();
+  stack.defer(() => {
+    useComposerDraftStore.setState(initial, true);
+    __setClientSettingsForTests(previousSettings);
+    vi.mocked(useProjects).mockRestore();
+    vi.mocked(useQuietThreadShells).mockRestore();
+    vi.mocked(useThreadRouteTarget).mockRestore();
+  });
+  __setClientSettingsForTests(DEFAULT_CLIENT_SETTINGS);
+  useComposerDraftStore.setState({
+    draftsByThreadKey: {},
+    draftThreadsByThreadKey: {},
+    logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+  });
+  using _platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Linux x86_64");
+  using _keybindings = stubAppAtom(
+    primaryServerKeybindingsAtom,
+    compileResolvedKeybindingsConfig([
+      { key: "mod+3", command: "thread.jump.3" },
+      { key: "mod+4", command: "thread.jump.4" },
+      { key: "mod+5", command: "thread.jump.5" },
+      { key: "mod+shift+[", command: "thread.previous" },
+    ]),
+  );
+  const owner = project("General");
+  const thread = threadShell(owner.id, 0);
+  const threadRef = scopeThreadRef(thread.environmentId, thread.id);
+  vi.mocked(useProjects).mockReturnValue([owner]);
+  vi.mocked(useQuietThreadShells).mockReturnValue([thread]);
+  vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "server", threadRef });
+  const sidebar = () => (
+    <AppAtomRegistryProvider>
+      <SidebarProvider>
+        <Sidebar routeReveal={{ observedKey: null, pendingKey: null }} />
+      </SidebarProvider>
+    </AppAtomRegistryProvider>
+  );
+  await using screen = await render(sidebar());
+  const heading = screen.getByRole("heading", { name: /^Drafts/ });
+  const divider = screen.getByTestId("sidebar-draft-divider");
+  const drafts = screen.getByTestId("sidebar-draft-row");
+  await expect.element(heading).not.toBeInTheDocument();
+  await expect.element(divider).not.toBeInTheDocument();
+
+  const first = await act(() => seedSidebarDraft(initial, owner, 1));
+  await expect.element(heading).toHaveAccessibleName("Drafts");
+  await expect.element(divider).toBeVisible();
+  const ids = [first];
+  await act(() => {
+    for (let i = 2; i <= 5; i++) ids.push(seedSidebarDraft(initial, owner, i));
+  });
+  await expect.element(heading).toHaveAccessibleName("Drafts · 5");
+  const visibleIds = () =>
+    [...screen.container.querySelectorAll('[data-testid="sidebar-draft-row"]')].map((row) =>
+      row.getAttribute("data-sidebar-row"),
+    );
+  const keys = (indices: number[]) => indices.map((index) => `draft:${ids[index - 1]}`);
+  expect(visibleIds()).toEqual(keys([5, 4, 3]));
+
+  await userEvent.keyboard("{Control>}");
+  await expect.element(drafts.nth(2).getByText("Ctrl+3")).toBeVisible();
+  await expect.element(screen.getByText("Ctrl+4")).toBeVisible();
+  await userEvent.keyboard("{/Control}");
+  await userEvent.keyboard("{Control>}{Shift>}{BracketLeft}{/Shift}{/Control}");
+  await vi.waitFor(() => expect(screen.router!.state.location.pathname).toBe(`/draft/${ids[2]}`));
+
+  const showMore = screen.getByRole("button", { name: "Show 2 more" });
+  showMore.element().focus();
+  await userEvent.keyboard("{Enter}");
+  expect(visibleIds()).toEqual(keys([5, 4, 3, 2, 1]));
+  await userEvent.keyboard("{Control>}");
+  await expect.element(drafts.last().getByText("Ctrl+5")).toBeVisible();
+  await userEvent.keyboard("{/Control}");
+  await userEvent.keyboard("{Control>}{Shift>}{BracketLeft}{/Shift}{/Control}");
+  await vi.waitFor(() => expect(screen.router!.state.location.pathname).toBe(`/draft/${first}`));
+
+  const showLess = screen.getByRole("button", { name: "Show less" });
+  showLess.element().focus();
+  await userEvent.keyboard("{Enter}");
+  await expect.element(showMore).toBeVisible();
+  expect(visibleIds()).toEqual(keys([5, 4, 3]));
+
+  vi.mocked(useThreadRouteTarget).mockReturnValue({ kind: "draft", draftId: first });
+  await screen.rerender(sidebar());
+  await expect.element(screen.getByRole("button", { name: "Show 1 more" })).toBeVisible();
+  expect(visibleIds()).toEqual(keys([5, 4, 3, 1]));
+  await expect.element(drafts.last()).toHaveAttribute("aria-current", "page");
 });
 
 function threadShell(projectId: ProjectId, index: number): EnvironmentThreadShell {

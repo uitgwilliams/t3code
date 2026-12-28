@@ -302,7 +302,8 @@ export function SidebarShowMoreButton(props: {
   readonly chevronClassName?: string | undefined;
   readonly className: string;
   readonly "data-sidebar-row": string;
-  readonly "data-sidebar-parent": string;
+  readonly "data-sidebar-parent"?: string;
+  readonly "aria-expanded"?: boolean;
   readonly onClick: () => void;
 }) {
   const gt = useGT();
@@ -332,6 +333,7 @@ export function SidebarShowMoreButton(props: {
       data-aggregate-row
       data-sidebar-row={props["data-sidebar-row"]}
       data-sidebar-parent={props["data-sidebar-parent"]}
+      aria-expanded={props["aria-expanded"]}
       aria-describedby={statusLabel ? descriptionId : undefined}
       onClick={props.onClick}
       className={props.className}
