@@ -1,8 +1,10 @@
 import {
-  appendMonitorHistory,
+  appendMonitorHistoryPoint,
+  appendMonitorRecentPoint,
   type HostMonitorSample,
   type MonitorAlertsState,
   type MonitorHistory,
+  monitorHistoryPoint,
   type MonitorMachine,
   type MonitorsFeedEvent,
 } from "@t3tools/contracts/monitors";
@@ -119,9 +121,9 @@ const make = Effect.gen(function* () {
         if (sample !== null) {
           latest = sample;
           lastSampleAtMs = yield* Clock.currentTimeMillis;
-          history = appendMonitorHistory(history, sample);
-          const sinceFailure = { recent: recentSinceFailure, minute: [] };
-          recentSinceFailure = appendMonitorHistory(sinceFailure, sample).recent;
+          const point = monitorHistoryPoint(sample);
+          history = appendMonitorHistoryPoint(history, point);
+          recentSinceFailure = appendMonitorRecentPoint(recentSinceFailure, point);
         }
         if (failure !== null) recentSinceFailure = [];
         status = failure === null ? "live" : latest === null ? "unavailable" : "stale";
