@@ -50,6 +50,7 @@
     "./monitors": "./src/monitors.ts",
     "./monitorsCi": "./src/monitorsCi.ts",
     "./operations/common": "./src/operations/common.ts",
+    "./operations/feed": "./src/operations/feed.ts",
     "./operations/m1": "./src/operations/m1.ts",
     "./orchestrationDispatch": "./src/orchestrationDispatch.ts",
     "./orchestrationProject": "./src/orchestrationProject.ts",
