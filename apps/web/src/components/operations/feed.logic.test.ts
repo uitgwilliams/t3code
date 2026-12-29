@@ -1,5 +1,13 @@
 import { expect, it } from "vite-plus/test";
-import { feedAge, feedDate, feedLink, feedTime, groupByProject, isOutOfDate } from "./feed.logic";
+import {
+  feedAge,
+  feedDate,
+  feedLink,
+  feedTime,
+  finishedToday,
+  groupByProject,
+  isOutOfDate,
+} from "./feed.logic";
 
 it("formats Eastern times for same day, previous Eastern day on same UTC day, and DST offsets", () => {
   const winterNow = Date.parse("2026-01-15T16:15:00Z"); // Jan 15, 11:15 AM EST
@@ -55,17 +63,17 @@ it("computes rounded-down ages at minute, hour, day, and future boundaries", () 
   expect(feedAge("invalid", now)).toBeNull();
 });
 
-it("parses thread and https links while refusing unsupported link kinds", () => {
+it("parses thread links with an environment id and rejects web or unsupported links", () => {
   expect(feedLink("t3-thread://v2/sample-environment/sample-thread")).toEqual({
-    kind: "thread",
     environmentId: "sample-environment",
     threadId: "sample-thread",
   });
-  expect(feedLink("https://example.com/sample")).toEqual({
-    kind: "web",
-    href: "https://example.com/sample",
+  expect(feedLink("https://app.t3.codes/threads/sample-environment/sample-thread")).toEqual({
+    environmentId: "sample-environment",
+    threadId: "sample-thread",
   });
 
+  expect(feedLink("https://example.com/sample")).toBeNull();
   expect(feedLink(null)).toBeNull();
   expect(feedLink("")).toBeNull();
   expect(feedLink("t3-thread://v1/sample-thread")).toBeNull();
@@ -117,4 +125,74 @@ it("marks checks out of date after 10 minutes or when unreadable", () => {
   expect(isOutOfDate(tenMinutesOneSecond, now)).toBe(true);
   expect(isOutOfDate("not-a-time", now)).toBe(true);
   expect(isOutOfDate(null, now)).toBe(true);
+});
+
+it("filters finished rows to the current Eastern day across midnight and DST changes", () => {
+  const afterMidnightEst = Date.parse("2026-03-04T05:01:00Z"); // Mar 4, 12:01 AM EST
+  const standardDay = finishedToday(
+    [
+      { id: "prev", finishedAt: "2026-03-04T04:59:00Z" }, // Mar 3, 11:59 PM EST
+      { id: "today", finishedAt: "2026-03-04T05:00:00Z" }, // Mar 4, 12:00 AM EST
+      { id: "null", finishedAt: null },
+      { id: "bad", finishedAt: "not-a-time" },
+    ],
+    afterMidnightEst,
+  );
+  expect(standardDay).toEqual({
+    rows: [
+      { id: "today", finishedAt: "2026-03-04T05:00:00Z" },
+      { id: "null", finishedAt: null },
+      { id: "bad", finishedAt: "not-a-time" },
+    ],
+    count: 1,
+    countComplete: false,
+  });
+
+  // Spring forward: Mar 8, 2026 switched from EST (UTC-5) to EDT (UTC-4).
+  const afterSpringForwardMidnight = Date.parse("2026-03-09T04:01:00Z"); // Mar 9, 12:01 AM EDT
+  expect(
+    finishedToday(
+      [
+        { id: "prev-edt", finishedAt: "2026-03-09T03:59:00Z" }, // Mar 8, 11:59 PM EDT
+        { id: "today-edt", finishedAt: "2026-03-09T04:00:00Z" }, // Mar 9, 12:00 AM EDT
+      ],
+      afterSpringForwardMidnight,
+    ),
+  ).toEqual({
+    rows: [{ id: "today-edt", finishedAt: "2026-03-09T04:00:00Z" }],
+    count: 1,
+    countComplete: true,
+  });
+
+  // Fall back: Nov 1, 2026 switched from EDT (UTC-4) to EST (UTC-5).
+  const fallBackMorning = Date.parse("2026-11-01T15:00:00Z"); // Nov 1, 10:00 AM EST
+  expect(
+    finishedToday(
+      [
+        { id: "oct31", finishedAt: "2026-11-01T03:59:00Z" }, // Oct 31, 11:59 PM EDT
+        { id: "nov1-edt", finishedAt: "2026-11-01T04:30:00Z" }, // Nov 1, 12:30 AM EDT
+      ],
+      fallBackMorning,
+    ),
+  ).toEqual({
+    rows: [{ id: "nov1-edt", finishedAt: "2026-11-01T04:30:00Z" }],
+    count: 1,
+    countComplete: true,
+  });
+
+  const afterFallBackMidnight = Date.parse("2026-11-02T05:01:00Z"); // Nov 2, 12:01 AM EST
+  expect(
+    finishedToday(
+      [
+        { id: "nov1-est", finishedAt: "2026-11-02T04:59:00Z" }, // Nov 1, 11:59 PM EST
+        { id: "nov2-est", finishedAt: "2026-11-02T05:00:00Z" }, // Nov 2, 12:00 AM EST
+      ],
+      afterFallBackMidnight,
+      false,
+    ),
+  ).toEqual({
+    rows: [{ id: "nov2-est", finishedAt: "2026-11-02T05:00:00Z" }],
+    count: 1,
+    countComplete: false,
+  });
 });

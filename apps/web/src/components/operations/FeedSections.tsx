@@ -8,9 +8,11 @@ import {
   feedDate,
   feedLink,
   feedTime,
+  finishedToday,
   groupByProject,
   isOutOfDate,
   type FeedAge,
+  type FinishedTodayView,
 } from "./feed.logic";
 
 type GT = ReturnType<typeof useGT>;
@@ -59,21 +61,33 @@ function finishedResultLabel(result: string, m: Messages): string {
     : result;
 }
 
-function buildSummarySentence(feed: OperationsFeed, gt: GT, m: Messages): string {
+function buildSummarySentence(
+  feed: OperationsFeed,
+  finished: FinishedTodayView<OperationsFeed["sections"]["Finished"][number]>,
+  gt: GT,
+  m: Messages,
+): string {
   const needsYouCount = feed.sections["Needs you"].length;
   const needsYouComplete = feed.sectionComplete["Needs you"];
   const waitingCount = feed.sections.Blocked.length;
   const waitingComplete = feed.sectionComplete.Blocked;
   const runningCount = feed.sections.Running.length;
   const runningComplete = feed.sectionComplete.Running;
-  const finishedCount = feed.sections.Finished.length;
-  const finishedComplete = feed.sectionComplete.Finished;
+  const finishedCount = finished.count;
+  const feedComplete =
+    feed.complete &&
+    needsYouComplete &&
+    waitingComplete &&
+    runningComplete &&
+    feed.sectionComplete.Finished;
 
   const needsYou =
     needsYouCount === 0
-      ? needsYouComplete
-        ? m(msg("Nothing needs you."))
-        : m(msg("What needs you could not be fully read."))
+      ? !needsYouComplete
+        ? m(msg("What needs you could not be fully read."))
+        : feedComplete
+          ? m(msg("Nothing needs you."))
+          : null
       : needsYouComplete
         ? gt`${plural(
             { count: needsYouCount },
@@ -128,14 +142,16 @@ function buildSummarySentence(feed: OperationsFeed, gt: GT, m: Messages): string
             },
           )}`;
 
-  const finished =
+  const finishedSummary =
     finishedCount === 0
       ? null
-      : finishedComplete
+      : finished.countComplete
         ? gt`${{ count: finishedCount }} finished today.`
         : gt`At least ${{ count: finishedCount }} finished today.`;
 
-  return [needsYou, waiting, running, finished].filter(Boolean).join(" ");
+  const partial = feedComplete ? null : m(msg("Part of this list could not be read."));
+
+  return [needsYou, waiting, running, finishedSummary, partial].filter(Boolean).join(" ");
 }
 
 function FeedRowTitle({ summary, link }: { summary: string; link: string | null }) {
@@ -145,28 +161,16 @@ function FeedRowTitle({ summary, link }: { summary: string; link: string | null 
       <span className="block min-w-0 font-medium wrap-anywhere text-foreground">{summary}</span>
     );
   }
-  if (parsed.kind === "thread") {
-    return (
-      <span className={linkWrapper}>
-        <InlineButton
-          touchTarget="padded"
-          render={
-            <Link
-              to="/$environmentId/$threadId"
-              params={{ environmentId: parsed.environmentId, threadId: parsed.threadId }}
-            />
-          }
-        >
-          {summary}
-        </InlineButton>
-      </span>
-    );
-  }
   return (
     <span className={linkWrapper}>
       <InlineButton
         touchTarget="padded"
-        render={<a href={parsed.href} target="_blank" rel="noreferrer" />}
+        render={
+          <Link
+            to="/$environmentId/$threadId"
+            params={{ environmentId: parsed.environmentId, threadId: parsed.threadId }}
+          />
+        }
       >
         {summary}
       </InlineButton>
@@ -206,19 +210,25 @@ function FeedSection({
   title,
   count,
   complete,
+  countComplete,
+  hasRows,
   unavailable,
   children,
 }: {
   title: string;
   count: number;
   complete: boolean;
+  countComplete?: boolean;
+  hasRows?: boolean;
   unavailable: ReadonlyArray<string>;
   children: ReactNode;
 }) {
   const gt = useGT();
   const m = useMessages();
   const headingId = useId();
-  const countLabel = complete
+  const isCountComplete = countComplete ?? complete;
+  const showRows = hasRows ?? count > 0;
+  const countLabel = isCountComplete
     ? String(count)
     : count > 0
       ? gt`at least ${{ count }}`
@@ -243,15 +253,13 @@ function FeedSection({
           ))}
         </div>
       )}
-      {count === 0 ? (
-        complete ? (
-          <p className={`${card} text-xs text-muted-foreground`}>
-            {m(msg("Nothing here right now."))}
-          </p>
-        ) : null
-      ) : (
+      {showRows ? (
         children
-      )}
+      ) : complete ? (
+        <p className={`${card} text-xs text-muted-foreground`}>
+          {m(msg("Nothing here right now."))}
+        </p>
+      ) : null}
     </section>
   );
 }
@@ -269,11 +277,11 @@ export function FeedSections({
   const m = useMessages();
   const checkedTime = feedTime(checkedAt, now);
   const outOfDate = isOutOfDate(checkedAt, now);
-  const summarySentence = buildSummarySentence(feed, gt, m);
   const needsYouRows = feed.sections["Needs you"];
   const waitingRows = feed.sections.Blocked;
   const runningRows = feed.sections.Running;
-  const finishedRows = feed.sections.Finished;
+  const finished = finishedToday(feed.sections.Finished, now, feed.sectionComplete.Finished);
+  const summarySentence = buildSummarySentence(feed, finished, gt, m);
   const runningGroups = groupByProject(runningRows);
 
   return (
@@ -300,13 +308,12 @@ export function FeedSections({
         unavailable={feed.sectionUnavailable["Needs you"]}
       >
         <ul className={`${card} divide-y`}>
-          {needsYouRows.map((row, index) => {
+          {needsYouRows.map((row) => {
             const detail = row.historical ? m(msg("older item")) : null;
             const meta = [row.project, detail].filter(Boolean).join(" · ");
             return (
               <FeedRow
-                // oxlint-disable-next-line react/no-array-index-key -- feed row ids can repeat
-                key={`${row.id}:${index}`}
+                key={row.id}
                 summary={row.summary}
                 link={row.link}
                 meta={meta}
@@ -324,17 +331,22 @@ export function FeedSections({
         unavailable={feed.sectionUnavailable.Blocked}
       >
         <ul className={`${card} divide-y`}>
-          {waitingRows.map((row, index) => {
+          {waitingRows.map((row) => {
             const meta = [row.project, row.reason].filter(Boolean).join(" · ");
             const until = feedDate(row.waitingUntil, now);
             return (
               <FeedRow
-                // oxlint-disable-next-line react/no-array-index-key -- feed row ids can repeat
-                key={`${row.id}:${index}`}
+                key={row.id}
                 summary={row.summary}
                 link={row.link}
                 meta={meta}
-                time={until ? gt`until ${{ date: until }}` : null}
+                time={
+                  until
+                    ? gt`until ${{ date: until }}`
+                    : row.reasonKind === "date"
+                      ? m(msg("time unknown"))
+                      : null
+                }
               />
             );
           })}
@@ -354,10 +366,9 @@ export function FeedSections({
                 {group.project}
               </h3>
               <ul className="min-w-0 divide-y">
-                {group.rows.map((row, index) => (
+                {group.rows.map((row) => (
                   <FeedRow
-                    // oxlint-disable-next-line react/no-array-index-key -- feed row ids can repeat
-                    key={`${row.id}:${index}`}
+                    key={row.id}
                     summary={row.summary}
                     link={row.link}
                     time={formatAge(feedAge(row.startedAt, now), gt, m)}
@@ -371,19 +382,20 @@ export function FeedSections({
 
       <FeedSection
         title={m(msg("Finished today"))}
-        count={finishedRows.length}
+        count={finished.count}
         complete={feed.sectionComplete.Finished}
+        countComplete={finished.countComplete}
+        hasRows={finished.rows.length > 0}
         unavailable={feed.sectionUnavailable.Finished}
       >
         <ul className={`${card} divide-y`}>
-          {finishedRows.map((row, index) => {
+          {finished.rows.map((row) => {
             const meta = [row.project, finishedResultLabel(row.result, m)]
               .filter(Boolean)
               .join(" · ");
             return (
               <FeedRow
-                // oxlint-disable-next-line react/no-array-index-key -- feed row ids can repeat
-                key={`${row.id}:${index}`}
+                key={row.id}
                 summary={row.summary}
                 link={row.link}
                 meta={meta}

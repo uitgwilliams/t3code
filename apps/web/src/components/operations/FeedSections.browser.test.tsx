@@ -13,7 +13,7 @@ const baseFeed: OperationsFeed = {
   sections: {
     "Needs you": [
       {
-        id: "row-1",
+        id: "needs-1",
         project: "Sample project",
         kind: "decision",
         summary: "Sample checker",
@@ -25,7 +25,7 @@ const baseFeed: OperationsFeed = {
     ],
     Blocked: [
       {
-        id: "row-1",
+        id: "waiting-1",
         project: "Other sample",
         kind: "waiting",
         summary: "Sample approval",
@@ -35,7 +35,7 @@ const baseFeed: OperationsFeed = {
         waitingUntil: "2026-03-06",
       },
       {
-        id: "row-2",
+        id: "waiting-2",
         project: "Sample project",
         kind: "waiting",
         summary: "Sample follow-up",
@@ -47,7 +47,7 @@ const baseFeed: OperationsFeed = {
     ],
     Running: [
       {
-        id: "row-1",
+        id: "running-1",
         project: "Sample project",
         kind: "worker",
         summary: "Sample build",
@@ -55,7 +55,7 @@ const baseFeed: OperationsFeed = {
         startedAt: "2026-03-04T13:15:00Z",
       },
       {
-        id: "row-1",
+        id: "running-2",
         project: "Other sample",
         kind: "worker",
         summary: "Sample sync",
@@ -65,7 +65,7 @@ const baseFeed: OperationsFeed = {
     ],
     Finished: [
       {
-        id: "row-1",
+        id: "finished-1",
         project: "Sample project",
         kind: "pr",
         summary: "Sample release",
@@ -74,7 +74,7 @@ const baseFeed: OperationsFeed = {
         result: "merged",
       },
       {
-        id: "row-2",
+        id: "finished-2",
         project: "Other sample",
         kind: "task",
         summary: "Sample report",
@@ -279,7 +279,7 @@ it('shows "time unknown" for unknown times and never "0" or "just now"', async (
   expect(finishedText).toContain("result unknown");
 });
 
-it("wires thread and https links without printing addresses and leaves unlinked rows plain", async () => {
+it("wires thread links without printing addresses and leaves web or unlinked rows plain", async () => {
   await using screen = await render(
     <FeedSections feed={baseFeed} checkedAt={FRESH_CHECK} now={NOW} />,
     { router: "/operations" },
@@ -289,11 +289,10 @@ it("wires thread and https links without printing addresses and leaves unlinked 
   await expect.element(threadLink).toBeVisible();
   expect(threadLink.element().getAttribute("href")).toBe("/sample-environment/sample-thread");
 
-  const webLink = screen.getByRole("link", { name: "Sample approval" });
-  await expect.element(webLink).toBeVisible();
-  expect(webLink.element().getAttribute("href")).toBe("https://example.com/sample");
-  expect(webLink.element().getAttribute("target")).toBe("_blank");
-  expect(webLink.element().getAttribute("rel")).toBe("noreferrer");
+  await expect.element(screen.getByText("Sample approval")).toBeVisible();
+  await expect
+    .element(screen.getByRole("link", { name: "Sample approval" }))
+    .not.toBeInTheDocument();
 
   await expect.element(screen.getByText("Sample build")).toBeVisible();
   await expect.element(screen.getByRole("link", { name: "Sample build" })).not.toBeInTheDocument();
@@ -301,6 +300,297 @@ it("wires thread and https links without printing addresses and leaves unlinked 
   const text = cleanText(screen.container);
   expect(text).not.toContain("https://example.com");
   expect(text).not.toContain("t3-thread://");
+});
+
+it("counts only today's Eastern finished rows and leaves unknown completion times uncounted", async () => {
+  const afterMidnightEt = Date.parse("2026-03-04T05:01:00Z"); // Mar 4, 12:01 AM EST
+  const midnightCheck = "2026-03-04T05:00:00Z";
+  const previousDayRow = {
+    id: "finished-prev",
+    project: "Sample project",
+    kind: "pr",
+    summary: "Sample yesterday release",
+    link: null,
+    finishedAt: "2026-03-04T04:59:00Z", // Mar 3, 11:59 PM EST
+    result: "merged",
+  };
+  const todayRow = {
+    id: "finished-today",
+    project: "Sample project",
+    kind: "pr",
+    summary: "Sample midnight release",
+    link: null,
+    finishedAt: "2026-03-04T05:00:00Z", // Mar 4, 12:00 AM EST
+    result: "live",
+  };
+  const unknownRow = {
+    id: "finished-null",
+    project: "Other sample",
+    kind: "task",
+    summary: "Sample undated release",
+    link: null,
+    finishedAt: null,
+    result: "reported",
+  };
+
+  await using screen = await render(
+    <FeedSections
+      feed={{
+        ...baseFeed,
+        sections: {
+          ...baseFeed.sections,
+          Finished: [previousDayRow, todayRow, unknownRow],
+        },
+      }}
+      checkedAt={midnightCheck}
+      now={afterMidnightEt}
+    />,
+    { router: "/operations" },
+  );
+
+  const summaryText = cleanText(screen.container.firstElementChild!.firstElementChild!);
+  expect(summaryText).toContain("At least 1 finished today.");
+  expect(summaryText).not.toContain("3 finished today.");
+  expect(summaryText).not.toContain("Part of this list could not be read.");
+
+  const finishedText = cleanText(screen.getByRole("region", { name: "Finished today" }).element());
+  expect(finishedText).toContain("at least 1");
+  expect(finishedText).toContain("Sample midnight release");
+  expect(finishedText).toContain("Sample undated release");
+  expect(finishedText).toContain("time unknown");
+  expect(finishedText).not.toContain("Sample yesterday release");
+  expect(finishedText).not.toContain("Part of this list could not be read.");
+
+  await screen.rerender(
+    <FeedSections
+      feed={{
+        ...baseFeed,
+        sections: {
+          ...baseFeed.sections,
+          Finished: [previousDayRow, unknownRow],
+        },
+      }}
+      checkedAt={midnightCheck}
+      now={afterMidnightEt}
+    />,
+  );
+
+  const zeroKnownSummary = cleanText(screen.container.firstElementChild!.firstElementChild!);
+  expect(zeroKnownSummary).not.toContain("finished today.");
+
+  const zeroKnownFinished = cleanText(
+    screen.getByRole("region", { name: "Finished today" }).element(),
+  );
+  expect(zeroKnownFinished).toContain("unknown");
+  expect(zeroKnownFinished).toContain("Sample undated release");
+  expect(zeroKnownFinished).toContain("time unknown");
+  expect(zeroKnownFinished).not.toContain("Sample yesterday release");
+  expect(zeroKnownFinished).not.toContain("Part of this list could not be read.");
+  expect(zeroKnownFinished).not.toContain("Nothing here right now.");
+});
+
+it('never says "Nothing needs you." when the feed or another section is incomplete', async () => {
+  const partialFeed: OperationsFeed = {
+    ...baseFeed,
+    complete: false,
+    sections: {
+      ...baseFeed.sections,
+      "Needs you": [],
+    },
+    sectionComplete: {
+      ...baseFeed.sectionComplete,
+      Blocked: false,
+    },
+    sectionUnavailable: {
+      ...baseFeed.sectionUnavailable,
+      Blocked: ["Sample queue could not be read."],
+    },
+  };
+
+  await using screen = await render(
+    <FeedSections feed={partialFeed} checkedAt={FRESH_CHECK} now={NOW} />,
+    { router: "/operations" },
+  );
+
+  const summaryText = cleanText(screen.container.firstElementChild!.firstElementChild!);
+  expect(summaryText).not.toContain("Nothing needs you.");
+  expect(summaryText.split("Part of this list could not be read.").length - 1).toBe(1);
+
+  const needsYouText = cleanText(screen.getByRole("region", { name: "Needs you" }).element());
+  expect(needsYouText).toContain("Nothing here right now.");
+  expect(needsYouText).not.toContain("Part of this list could not be read.");
+
+  const waitingText = cleanText(screen.getByRole("region", { name: "Waiting" }).element());
+  expect(waitingText).toContain("Sample queue could not be read.");
+
+  await screen.rerender(
+    <FeedSections
+      feed={{
+        ...partialFeed,
+        complete: true,
+      }}
+      checkedAt={FRESH_CHECK}
+      now={NOW}
+    />,
+  );
+
+  const mismatchedSummary = cleanText(screen.container.firstElementChild!.firstElementChild!);
+  expect(mismatchedSummary).not.toContain("Nothing needs you.");
+  expect(mismatchedSummary.split("Part of this list could not be read.").length - 1).toBe(1);
+
+  await screen.rerender(
+    <FeedSections
+      feed={{
+        ...baseFeed,
+        complete: false,
+        sections: {
+          ...baseFeed.sections,
+          "Needs you": [],
+        },
+      }}
+      checkedAt={FRESH_CHECK}
+      now={NOW}
+    />,
+  );
+
+  const topLevelPartialSummary = cleanText(screen.container.firstElementChild!.firstElementChild!);
+  expect(topLevelPartialSummary).not.toContain("Nothing needs you.");
+  expect(topLevelPartialSummary.split("Part of this list could not be read.").length - 1).toBe(1);
+});
+
+it("keeps focus on a thread link when earlier rows are added and removed", async () => {
+  const earlierRow = {
+    id: "needs-0",
+    project: "Sample project",
+    kind: "decision",
+    summary: "Earlier sample item",
+    link: null,
+    openedAt: "2026-03-04T16:11:00Z",
+    ageSeconds: 240,
+  };
+  const firstRow = {
+    id: "needs-1",
+    project: "Sample project",
+    kind: "decision",
+    summary: "First sample item",
+    link: null,
+    openedAt: "2026-03-04T16:10:00Z",
+    ageSeconds: 300,
+  };
+  const targetRow = {
+    id: "needs-2",
+    project: "Sample project",
+    kind: "decision",
+    summary: "Focused sample thread",
+    link: "t3-thread://v2/sample-environment/sample-thread",
+    openedAt: "2026-03-04T16:09:00Z",
+    ageSeconds: 360,
+  };
+
+  await using screen = await render(
+    <FeedSections
+      feed={{
+        ...baseFeed,
+        sections: {
+          ...baseFeed.sections,
+          "Needs you": [firstRow, targetRow],
+        },
+      }}
+      checkedAt={FRESH_CHECK}
+      now={NOW}
+    />,
+    { router: "/operations" },
+  );
+
+  const targetLink = screen.getByRole("link", { name: "Focused sample thread" }).element();
+  if (!(targetLink instanceof HTMLElement)) {
+    throw new Error("Expected focused thread link to be an HTMLElement");
+  }
+  targetLink.focus();
+  expect(document.activeElement).toBe(targetLink);
+
+  await screen.rerender(
+    <FeedSections
+      feed={{
+        ...baseFeed,
+        sections: {
+          ...baseFeed.sections,
+          "Needs you": [earlierRow, firstRow, targetRow],
+        },
+      }}
+      checkedAt={FRESH_CHECK}
+      now={NOW}
+    />,
+  );
+  expect(document.activeElement).toBe(targetLink);
+
+  await screen.rerender(
+    <FeedSections
+      feed={{
+        ...baseFeed,
+        sections: {
+          ...baseFeed.sections,
+          "Needs you": [targetRow],
+        },
+      }}
+      checkedAt={FRESH_CHECK}
+      now={NOW}
+    />,
+  );
+  expect(document.activeElement).toBe(targetLink);
+});
+
+it('shows "time unknown" for date-based waiting rows without a readable date', async () => {
+  const feed: OperationsFeed = {
+    ...baseFeed,
+    sections: {
+      ...baseFeed.sections,
+      Blocked: [
+        {
+          id: "waiting-missing-date",
+          project: "Sample project",
+          kind: "waiting",
+          summary: "Sample missing due date",
+          link: null,
+          reasonKind: "date",
+          reason: "Waiting for target date",
+          waitingUntil: null,
+        },
+        {
+          id: "waiting-bad-date",
+          project: "Sample project",
+          kind: "waiting",
+          summary: "Sample unreadable due date",
+          link: null,
+          reasonKind: "date",
+          reason: "Waiting for review window",
+          waitingUntil: "not-a-date",
+        },
+        {
+          id: "waiting-hold",
+          project: "Sample project",
+          kind: "waiting",
+          summary: "Sample manual hold",
+          link: null,
+          reasonKind: "hold",
+          reason: "Held by requester",
+          waitingUntil: null,
+        },
+      ],
+    },
+  };
+
+  await using screen = await render(
+    <FeedSections feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
+    { router: "/operations" },
+  );
+
+  const waitingSection = screen.getByRole("region", { name: "Waiting" }).element();
+  const rows = Array.from(waitingSection.querySelectorAll("li"));
+  expect(rows).toHaveLength(3);
+  expect(cleanText(rows[0]!)).toContain("time unknown");
+  expect(cleanText(rows[1]!)).toContain("time unknown");
+  expect(cleanText(rows[2]!)).not.toContain("time unknown");
 });
 
 it("shows a warning when the check is 11 minutes old", async () => {

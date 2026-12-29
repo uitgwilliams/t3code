@@ -1,7 +1,6 @@
 import { operationsEasternTimeParts } from "@t3tools/client-runtime/operations-dashboard/presentation";
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { parseThreadLinkHref } from "@t3tools/shared/threadLinks";
-import { parseUrl } from "@t3tools/shared/url";
 
 const MONTHS = [
   "Jan",
@@ -22,25 +21,31 @@ const PLAIN_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const MINUTE_MS = 60_000;
 const OUT_OF_DATE_MS = 10 * MINUTE_MS;
 
+type EasternTimeParts = NonNullable<ReturnType<typeof operationsEasternTimeParts>>;
+
 export interface FeedAge {
   readonly unit: "minute" | "hour" | "day";
   readonly count: number;
 }
 
-export type FeedLink =
-  | {
-      readonly kind: "thread";
-      readonly environmentId: EnvironmentId;
-      readonly threadId: ThreadId;
-    }
-  | {
-      readonly kind: "web";
-      readonly href: string;
-    };
+export interface FeedLink {
+  readonly environmentId: EnvironmentId;
+  readonly threadId: ThreadId;
+}
+
+export interface FinishedTodayView<Row> {
+  readonly rows: ReadonlyArray<Row>;
+  readonly count: number;
+  readonly countComplete: boolean;
+}
 
 export interface ProjectRowGroup<Row> {
   readonly project: string;
   readonly rows: ReadonlyArray<Row>;
+}
+
+function isSameEasternDay(a: EasternTimeParts, b: EasternTimeParts): boolean {
+  return a.year === b.year && a.month === b.month && a.day === b.day;
 }
 
 export function feedTime(value: string | null, now: number): string | null {
@@ -50,11 +55,37 @@ export function feedTime(value: string | null, now: number): string | null {
   const period = parts.hour >= 12 ? "PM" : "AM";
   const hour12 = parts.hour % 12 || 12;
   const clock = `${hour12}:${String(parts.minute).padStart(2, "0")} ${period}`;
-  const sameDay =
-    parts.year === nowParts.year && parts.month === nowParts.month && parts.day === nowParts.day;
-  if (sameDay) return clock;
+  if (isSameEasternDay(parts, nowParts)) return clock;
   const month = MONTHS[parts.month - 1];
   return month ? `${month} ${parts.day}, ${clock}` : null;
+}
+
+export function finishedToday<Row extends { readonly finishedAt: string | null }>(
+  rows: ReadonlyArray<Row>,
+  now: number,
+  complete = true,
+): FinishedTodayView<Row> {
+  const nowParts = operationsEasternTimeParts(now);
+  const visibleRows: Row[] = [];
+  let count = 0;
+  let hasUnknownTime = false;
+
+  for (const row of rows) {
+    const parts = operationsEasternTimeParts(row.finishedAt);
+    if (!parts || !nowParts) {
+      visibleRows.push(row);
+      hasUnknownTime = true;
+    } else if (isSameEasternDay(parts, nowParts)) {
+      visibleRows.push(row);
+      count += 1;
+    }
+  }
+
+  return {
+    rows: visibleRows,
+    count,
+    countComplete: complete && !hasUnknownTime,
+  };
 }
 
 export function feedDate(value: string | null, now: number): string | null {
@@ -97,17 +128,11 @@ export function feedLink(link: string | null): FeedLink | null {
   const trimmed = link.trim();
   if (!trimmed) return null;
   const thread = parseThreadLinkHref(trimmed);
-  if (thread !== null) {
-    return thread.environmentId === null
-      ? null
-      : {
-          kind: "thread",
-          environmentId: thread.environmentId,
-          threadId: thread.threadId,
-        };
-  }
-  const url = parseUrl(trimmed);
-  return url?.protocol === "https:" ? { kind: "web", href: url.href } : null;
+  if (thread === null || thread.environmentId === null) return null;
+  return {
+    environmentId: thread.environmentId,
+    threadId: thread.threadId,
+  };
 }
 
 export function groupByProject<Row extends { readonly project: string }>(
