@@ -7,8 +7,10 @@ import * as NodePath from "node:path";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -102,6 +104,7 @@ const expectRefusal = <A>(
   Effect.exit(eff).pipe(
     Effect.map((exit) => {
       if (!Exit.isFailure(exit)) throw new Error(label ?? "expected failure");
+      assert.strictEqual(exit.cause.reasons.length, 1, label);
       const fail = exit.cause.reasons.find((r) => r._tag === "Fail");
       assert.isDefined(fail, label);
       assert.instanceOf(fail.error, OpenCodePrivateRefusalError, label);
@@ -110,6 +113,56 @@ const expectRefusal = <A>(
       return fail.error;
     }),
   );
+
+const replaceDir = async (dir: string, backup: string) => {
+  await NodeFSP.rename(dir, backup);
+  await NodeFSP.mkdir(dir, { mode: 0o700 });
+  await NodeFSP.chmod(dir, 0o700);
+};
+
+const withCloseRejection = <A, E>(
+  probePath: string,
+  error: Error,
+  failOn: number,
+  run: (arm: () => void) => Effect.Effect<A, E>,
+) =>
+  Effect.gen(function* () {
+    const proto = yield* Effect.promise(async () => {
+      const h = await NodeFSP.open(probePath, "r");
+      const p = Object.getPrototypeOf(h) as {
+        [Symbol.asyncDispose]: (this: NodeFSP.FileHandle) => Promise<void>;
+      };
+      await h.close();
+      return p;
+    });
+    const orig = proto[Symbol.asyncDispose];
+    let armed = false;
+    let seen = 0;
+    let injected = false;
+    proto[Symbol.asyncDispose] = async function () {
+      if (armed && ++seen === failOn) {
+        armed = false;
+        injected = true;
+        const origClose = this.close;
+        this.close = async () => {
+          await origClose.call(this);
+          throw error;
+        };
+      }
+      await orig.call(this);
+    };
+    const result = yield* run(() => {
+      armed = true;
+    }).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          proto[Symbol.asyncDispose] = orig;
+        }),
+      ),
+    );
+    assert.isTrue(injected, `expected close rejection on dispose #${failOn}`);
+    return result;
+  });
 
 type Hooks = OpenCodePrivateAdmissionTestHooks;
 const makeFixture = (prefix = "opencode-private-") =>
@@ -167,8 +220,12 @@ const makeFixture = (prefix = "opencode-private-") =>
       stage,
       inHome,
       consume,
-      readSwitch: (opts?: Parameters<typeof readOpenCodePrivateSwitch>[0]) =>
-        inHome(readOpenCodePrivateSwitch(opts)),
+      readSwitch: (opts?: Parameters<typeof readOpenCodePrivateSwitch>[0], hooks?: Hooks) =>
+        hooks
+          ? inHome(readOpenCodePrivateSwitch(opts)).pipe(
+              Effect.provideService(OpenCodePrivateAdmissionTestHooks, hooks),
+            )
+          : inHome(readOpenCodePrivateSwitch(opts)),
     };
   });
 
@@ -506,9 +563,241 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("OpenCodePrivat
           "private-check-failed",
         );
         yield* writeSec(fx.policyFile, " ".repeat(65_537));
-        yield* expectRefusal(fx.readSwitch(), "private-check-failed");
+        yield* expectRefusal(fx.readSwitch(), "private-off");
+        yield* writeSec(fx.policyFile, VECTOR_POLICY);
+
+        const stopWaiting = yield* fx.stage("valid-with-stop");
+        yield* writeSec(fx.stopFile, "");
+        yield* expectRefusal(fx.consume(stopWaiting.facts), "private-stopped", "valid-with-stop");
+        assert.isTrue(yield* exists(fx.waiting(stopWaiting.key)), "stop-keeps-waiting");
+        assert.isFalse(yield* exists(fx.used(stopWaiting.key)), "stop-no-used");
+        yield* Effect.promise(() => NodeFSP.unlink(fx.stopFile));
+
+        const badPolicyWaiting = yield* fx.stage("valid-with-bad-policy");
+        yield* writeSec(fx.policyFile, '{"schema":1,"enabled":true,"extra":1}');
+        yield* expectRefusal(
+          fx.consume(badPolicyWaiting.facts),
+          "private-off",
+          "valid-with-bad-policy",
+        );
+        assert.isTrue(yield* exists(fx.waiting(badPolicyWaiting.key)), "bad-policy-keeps-waiting");
+        assert.isFalse(yield* exists(fx.used(badPolicyWaiting.key)), "bad-policy-no-used");
         yield* writeSec(fx.policyFile, VECTOR_POLICY);
       }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("refuses when the clock passes expiresAt or a policy date during the policy read", () =>
+    Effect.gen(function* () {
+      const fx = yield* makeFixture();
+      const advanceDuringRead = (
+        startMs: number,
+        endMs: number,
+        opts: Parameters<typeof readOpenCodePrivateSwitch>[0],
+        expected: RefusalReason,
+        label: string,
+      ) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(startMs);
+          let onHit!: () => void;
+          const hit = new Promise<void>((r) => {
+            onHit = r;
+          });
+          let release!: () => void;
+          const gate = new Promise<void>((r) => {
+            release = r;
+          });
+          const fiber = yield* Effect.forkChild(
+            fx.readSwitch(opts, {
+              afterRead: async () => {
+                onHit();
+                await gate;
+              },
+            }),
+          );
+          yield* Effect.promise(() => hit);
+          yield* TestClock.setTime(endMs);
+          release();
+          yield* expectRefusal(Fiber.join(fiber), expected, label);
+        });
+
+      const receiptExp = "2027-02-01T18:00:00.000Z";
+      const receiptExpMs = Date.parse(receiptExp);
+      yield* advanceDuringRead(
+        receiptExpMs - 1,
+        receiptExpMs,
+        { expectedPolicySha256: VECTOR_POLICY_SHA, expiresAt: receiptExp },
+        "receipt-expired",
+        "expiresAt-during-read",
+      );
+
+      yield* writeSec(fx.stopFile, "");
+      yield* TestClock.setTime(receiptExpMs);
+      yield* expectRefusal(
+        fx.readSwitch({ expectedPolicySha256: VECTOR_POLICY_SHA, expiresAt: receiptExp }),
+        "private-stopped",
+        "stop-beats-entry-expiry",
+      );
+      yield* Effect.promise(() => NodeFSP.unlink(fx.stopFile));
+
+      const policyExp = "2027-02-15T12:00:00.000Z";
+      const policyExpMs = Date.parse(policyExp);
+      yield* writeSec(
+        fx.policyFile,
+        JSON.stringify({ ...BASE_POLICY, repos: [repoOf({ expiresAt: policyExp })] }),
+      );
+      yield* advanceDuringRead(
+        policyExpMs - 1,
+        policyExpMs,
+        undefined,
+        "private-off",
+        "policy-date-during-read",
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("refuses replaced admissions directories and swapped used receipt files", () =>
+    Effect.gen(function* () {
+      const fx = yield* makeFixture();
+
+      const before = yield* fx.stage("replace-dir-before");
+      const movedBefore = NodePath.join(fx.home, "admissions-before");
+      yield* expectRefusal(
+        fx.consume(before.facts, {
+          beforeLink: () => replaceDir(fx.admissionsDir, movedBefore),
+        }),
+        "private-check-failed",
+        "admissions-replaced-before-link",
+      );
+      assert.isFalse(yield* exists(fx.used(before.key)), "before-link-not-spent");
+      assert.isTrue(
+        yield* exists(NodePath.join(movedBefore, `${before.key}.json`)),
+        "before-link-waiting-intact",
+      );
+
+      const after = yield* fx.stage("replace-dir-after");
+      const movedAfter = NodePath.join(fx.home, "admissions-after");
+      yield* expectRefusal(
+        fx.consume(after.facts, {
+          afterLink: () => replaceDir(fx.admissionsDir, movedAfter),
+        }),
+        "private-check-failed",
+        "admissions-replaced-after-link",
+      );
+      assert.isFalse(
+        yield* exists(NodePath.join(movedAfter, `${after.key}.json`)),
+        "after-link-unlinked-before-refusal",
+      );
+      assert.isTrue(yield* exists(fx.used(after.key)), "after-link-stays-spent");
+      yield* expectRefusal(fx.consume(after.facts), "receipt-reused", "after-link-reused");
+
+      const swapped = yield* fx.stage("swap-used");
+      yield* expectRefusal(
+        fx.consume(swapped.facts, {
+          afterUnlink: async () => {
+            const usedPath = fx.used(swapped.key);
+            const bytes = await NodeFSP.readFile(usedPath);
+            const replacement = NodePath.join(fx.home, "swap-used.tmp");
+            await write600(replacement, bytes);
+            await NodeFSP.rename(replacement, usedPath);
+          },
+        }),
+        "private-check-failed",
+        "used-swapped-same-bytes",
+      );
+      assert.isTrue(yield* exists(fx.used(swapped.key)), "swap-used-stays-spent");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "turns descriptor close rejections into redacted private-check-failed without swallowing interruption",
+    () => {
+      const logs: Array<string> = [];
+      const logger = Logger.make((e) => {
+        logs.push(Logger.formatJson.log(e));
+      });
+      return Effect.gen(function* () {
+        const marker = "close-secret-7c41";
+        const fx = yield* makeFixture(`${marker}-`);
+        const closeErr = () =>
+          Object.assign(new Error(`EIO: close failed ${marker} ${fx.home}`), {
+            code: "EIO",
+            syscall: "close",
+            path: fx.policyFile,
+            cause: new Error(`cause-${marker}`),
+          });
+        const assertRedacted = (err: OpenCodePrivateRefusalError, label: string) => {
+          assert.deepStrictEqual(Object.keys(err).sort(), ["_tag", "reason"], label);
+          const out = `${String(err)} ${JSON.stringify(err)} ${logs.join("\n")}`;
+          assert.isFalse(
+            out.includes(marker) ||
+              out.includes(fx.home) ||
+              out.includes("EIO") ||
+              out.includes("opencode-private"),
+            label,
+          );
+        };
+
+        for (const [label, failOn] of [
+          ["policy-file-close", 1],
+          ["policy-dir-close", 2],
+        ] as const) {
+          const err = yield* withCloseRejection(fx.policyFile, closeErr(), failOn, (arm) =>
+            expectRefusal(
+              fx.readSwitch(undefined, {
+                afterRead: (k) => {
+                  if (k === "policy") arm();
+                },
+              }),
+              "private-check-failed",
+              label,
+            ),
+          );
+          assertRedacted(err, label);
+        }
+
+        const staged = yield* fx.stage("close-spend");
+        const spendErr = yield* withCloseRejection(fx.policyFile, closeErr(), 2, (arm) =>
+          expectRefusal(
+            fx.consume(staged.facts, {
+              afterRead: (k) => {
+                if (k === "receipt") arm();
+              },
+            }),
+            "private-check-failed",
+            "receipt-spend-close",
+          ),
+        );
+        assertRedacted(spendErr, "receipt-spend-close");
+        assert.isFalse(yield* exists(fx.waiting(staged.key)), "close-spend-unlinked");
+        assert.isTrue(yield* exists(fx.used(staged.key)), "close-spend-stays-spent");
+
+        let onHit!: () => void;
+        const hit = new Promise<void>((r) => {
+          onHit = r;
+        });
+        let release!: () => void;
+        const gate = new Promise<void>((r) => {
+          release = r;
+        });
+        const fiber = yield* Effect.forkChild(
+          fx.readSwitch(undefined, {
+            afterRead: async () => {
+              onHit();
+              await gate;
+            },
+          }),
+        );
+        yield* Effect.promise(() => hit);
+        yield* Fiber.interrupt(fiber).pipe(Effect.ensuring(Effect.sync(release)));
+        const interrupted = yield* Effect.exit(Fiber.join(fiber));
+        if (!Exit.isFailure(interrupted)) throw new Error("expected interruption");
+        assert.isTrue(Cause.hasInterruptsOnly(interrupted.cause), "interrupted-only");
+      }).pipe(
+        Effect.provide(
+          Layer.merge(NodeServices.layer, Logger.layer([logger], { mergeWithExisting: false })),
+        ),
+      );
+    },
   );
 
   it.effect(

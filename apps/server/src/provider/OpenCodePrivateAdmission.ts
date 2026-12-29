@@ -305,23 +305,35 @@ async function dirsIntact(pinned: ReadonlyArray<PinnedDir>, uid: bigint) {
   return true;
 }
 
+type ExpectedFileId = {
+  readonly dev: bigint;
+  readonly ino: bigint;
+  readonly isFile: boolean;
+};
+
 async function readSafeFile(
   chain: PinnedChain,
   name: string,
   uid: bigint,
   kind: "policy" | "receipt",
   hooks: TestHooks,
+  expectedId?: ExpectedFileId,
 ) {
   let opened: NodeFSP.FileHandle;
   try {
     opened = await NodeFSP.open(fdChild(chain.handle, name), FILE_FLAGS);
   } catch (e) {
-    return errCode(e) === "ENOENT" ? "missing" : errCode(e) === "ELOOP" ? "unsafe" : "io";
+    const code = errCode(e);
+    if (code === "ENOENT") return "missing";
+    if (code === "ELOOP") return expectedId?.isFile ? "changed" : "unsafe";
+    return "io";
   }
-  await using file = opened;
   try {
+    await using file = opened;
     const uidOf = (s: NodeFS.BigIntStats) => hooks?.fileUidOverride?.(kind) ?? s.uid;
     const before = await file.stat({ bigint: true });
+    if (expectedId && (before.dev !== expectedId.dev || before.ino !== expectedId.ino))
+      return "changed";
     if (!before.isFile()) return "unsafe";
     if (uidOf(before) !== uid) return "bad-owner";
     if ((before.mode & 0o7777n) !== 0o600n || before.nlink !== 1n) return "unsafe";
@@ -362,22 +374,26 @@ async function readSwitchOnDisk(
   hooks: TestHooks,
   expired: boolean,
 ): Promise<Uint8Array | OpenCodePrivateRefusalReason> {
-  await using stack = new AsyncDisposableStack();
-  const state = await pin(stack, home, STATE_PATH, uid);
-  if (state === "unsafe") return "private-check-failed";
-  if (state !== "missing") {
-    const stop = await stopState(state, uid);
-    if (stop !== "clear") return stop;
+  try {
+    await using stack = new AsyncDisposableStack();
+    const state = await pin(stack, home, STATE_PATH, uid);
+    if (state === "unsafe") return "private-check-failed";
+    if (state !== "missing") {
+      const stop = await stopState(state, uid);
+      if (stop !== "clear") return stop;
+    }
+    if (expired) return "receipt-expired";
+    const cfg = await pin(stack, home, [".config", "uit-agent"], uid);
+    if (typeof cfg === "string") return cfg === "missing" ? "private-off" : "private-check-failed";
+    const file = await readSafeFile(cfg, "opencode-private.json", uid, "policy", hooks);
+    return typeof file === "string"
+      ? file === "missing" || file === "oversize"
+        ? "private-off"
+        : "private-check-failed"
+      : file;
+  } catch {
+    return "private-check-failed";
   }
-  if (expired) return "receipt-expired";
-  const cfg = await pin(stack, home, [".config", "uit-agent"], uid);
-  if (typeof cfg === "string") return cfg === "missing" ? "private-off" : "private-check-failed";
-  const file = await readSafeFile(cfg, "opencode-private.json", uid, "policy", hooks);
-  return typeof file === "string"
-    ? file === "missing"
-      ? "private-off"
-      : "private-check-failed"
-    : file;
 }
 
 async function spendAndReadReceipt(
@@ -386,8 +402,8 @@ async function spendAndReadReceipt(
   key: string,
   hooks: TestHooks,
 ): Promise<Uint8Array | OpenCodePrivateRefusalReason> {
-  await using stack = new AsyncDisposableStack();
   try {
+    await using stack = new AsyncDisposableStack();
     const state = await pin(stack, home, STATE_PATH, uid);
     if (typeof state === "string")
       return state === "missing" ? "receipt-missing" : "private-check-failed";
@@ -409,9 +425,19 @@ async function spendAndReadReceipt(
     if (admissions.pinned.at(-1)!.info.dev !== used.pinned.at(-1)!.info.dev)
       return "private-check-failed";
 
+    const allDirs = [...admissions.pinned, used.pinned.at(-1)!];
     const waitingPath = fdChild(admissions.handle, file);
     const usedPath = fdChild(used.handle, file);
     await hooks?.beforeLink?.();
+    if (!(await dirsIntact(allDirs, uid))) return "private-check-failed";
+    let waitingInfo: NodeFS.BigIntStats;
+    try {
+      waitingInfo = await NodeFSP.lstat(waitingPath, { bigint: true });
+    } catch (e) {
+      return errCode(e) === "ENOENT"
+        ? USED_LOOKUP[await entryState(usedPath)]
+        : "private-check-failed";
+    }
     try {
       await NodeFSP.link(waitingPath, usedPath);
     } catch (e) {
@@ -440,13 +466,19 @@ async function spendAndReadReceipt(
     } catch {
       return "private-check-failed";
     }
+    if (!(await dirsIntact(allDirs, uid))) return "private-check-failed";
 
-    const read = await readSafeFile(used, file, uid, "receipt", hooks);
-    return typeof read === "string"
-      ? read === "unsafe" || read === "oversize"
+    const read = await readSafeFile(used, file, uid, "receipt", hooks, {
+      dev: waitingInfo.dev,
+      ino: waitingInfo.ino,
+      isFile: waitingInfo.isFile(),
+    });
+    if (typeof read === "string") {
+      return read === "unsafe" || read === "oversize"
         ? "receipt-malformed"
-        : "private-check-failed"
-      : read;
+        : "private-check-failed";
+    }
+    return (await dirsIntact(admissions.pinned, uid)) ? read : "private-check-failed";
   } catch {
     return "private-check-failed";
   }
@@ -476,20 +508,24 @@ export const readOpenCodePrivateSwitch = Effect.fn("OpenCodePrivateAdmission.rea
     const hooks = yield* OpenCodePrivateAdmissionTestHooks;
     const nowMs = yield* Clock.currentTimeMillis;
 
-    let expired = false;
+    let exp: number | undefined;
     if (options?.expiresAt !== undefined) {
-      const exp =
+      exp =
         typeof options.expiresAt === "number"
           ? Number.isFinite(options.expiresAt)
             ? options.expiresAt
             : undefined
           : parseStrictUtcMs(options.expiresAt);
       if (exp === undefined) return yield* refuse("private-check-failed");
-      expired = nowMs >= exp;
     }
-    const raw = yield* Effect.promise(() => readSwitchOnDisk(home, BigInt(uid), hooks, expired));
+    const raw = yield* Effect.tryPromise({
+      try: () => readSwitchOnDisk(home, BigInt(uid), hooks, exp !== undefined && nowMs >= exp),
+      catch: () => refuse("private-check-failed"),
+    });
     if (typeof raw === "string") return yield* refuse(raw);
-    const policy = parsePolicy(raw, nowMs);
+    const afterMs = yield* Clock.currentTimeMillis;
+    if (exp !== undefined && afterMs >= exp) return yield* refuse("receipt-expired");
+    const policy = parsePolicy(raw, afterMs);
     if (!policy) return yield* refuse("private-off");
     const policySha256 = sha256Hex(raw);
     if (
@@ -522,7 +558,10 @@ export const consumeOpenCodePrivateReceipt = Effect.fn("OpenCodePrivateAdmission
     const home = yield* HostProcess.HomeDirectory;
     const hooks = yield* OpenCodePrivateAdmissionTestHooks;
 
-    const raw = yield* Effect.promise(() => spendAndReadReceipt(home, BigInt(uid), key, hooks));
+    const raw = yield* Effect.tryPromise({
+      try: () => spendAndReadReceipt(home, BigInt(uid), key, hooks),
+      catch: () => refuse("private-check-failed"),
+    });
     if (typeof raw === "string") return yield* refuse(raw);
     const receipt = parseReceipt(raw);
     if (!receipt) return yield* refuse("receipt-malformed");
