@@ -820,6 +820,141 @@ it.effect("waitForThread settles once Stop discards the promoted message's unrea
   }).pipe(Effect.provide(makeLayer())),
 );
 
+it.effect(
+  "waitForThread notices when the run a cancelled message moved into ends during its read",
+  () =>
+    Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const now = yield* DateTime.now;
+      const thread = makeThread(ThreadId.make("thread:moved-run-end"), now);
+      const active = makeRun(thread.id, RunId.make("active"), now, {
+        ordinal: 1,
+        status: "running",
+        completedAt: null,
+      });
+      const original = makeRun(thread.id, RunId.make("original"), now, {
+        ordinal: 2,
+        status: "queued",
+        startedAt: null,
+        completedAt: null,
+      });
+      const message = makeMessage(thread.id, original.userMessageId, now, {
+        role: "user",
+        runId: original.id,
+      });
+      yield* sink.write({
+        events: [
+          threadCreatedEvent("thread", thread),
+          runEvent("active", "run.created", active),
+          runEvent("original", "run.created", original),
+          messageUpdatedEvent("queued", message),
+        ],
+      });
+
+      const subscribed = yield* Deferred.make<void>();
+      const filteredActiveDone = yield* Queue.sliding<void>(1);
+      const readActive = yield* Deferred.make<void>();
+      const releaseRead = yield* Deferred.make<void>();
+      let gated = false;
+
+      const originalStream = orchestrator.streamStoredEventsFrom;
+      const streamSpy = vi
+        .spyOn(orchestrator, "streamStoredEventsFrom")
+        .mockImplementation((input) => {
+          const stream = originalStream(input);
+          if (input?.eventType !== "run.updated") return stream;
+          return Stream.fromEffect(Deferred.succeed(subscribed, undefined)).pipe(
+            Stream.drain,
+            Stream.concat(
+              stream.pipe(
+                Stream.map((stored) =>
+                  stored.event.type === "run.updated" &&
+                  stored.event.payload.id === active.id &&
+                  stored.event.payload.status === "completed"
+                    ? {
+                        ...stored,
+                        get event() {
+                          Queue.offerUnsafe(filteredActiveDone, undefined);
+                          return stored.event;
+                        },
+                      }
+                    : stored,
+                ),
+              ),
+            ),
+          );
+        });
+      const originalGetThreadRecords = orchestrator.getThreadRecords;
+      const recordsSpy = vi
+        .spyOn(orchestrator, "getThreadRecords")
+        .mockImplementation((threadId, fields, filter) => {
+          const result = originalGetThreadRecords(threadId, fields, filter);
+          if (gated || !filter?.runIds?.includes(active.id)) return result;
+          gated = true;
+          return result.pipe(
+            Effect.tap(() => Deferred.succeed(readActive, undefined)),
+            Effect.tap(() => Deferred.await(releaseRead)),
+          );
+        });
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => {
+          recordsSpy.mockRestore();
+          streamSpy.mockRestore();
+        }),
+      );
+
+      const waiter = yield* threads
+        .waitForThread({
+          projectId: thread.projectId,
+          threadId: thread.id,
+          runId: original.id,
+          timeoutMs: 60_000,
+        })
+        .pipe(Effect.forkChild);
+      expect(
+        yield* Effect.raceFirst(Fiber.join(waiter), Deferred.await(subscribed)),
+      ).toBeUndefined();
+
+      yield* sink.write({
+        events: [
+          runEvent("original-cancelled", "run.updated", {
+            ...original,
+            status: "cancelled",
+            completedAt: now,
+          }),
+          messageUpdatedEvent("moved", { ...message, runId: active.id }),
+        ],
+      });
+      expect(
+        yield* Effect.raceFirst(Fiber.join(waiter), Deferred.await(readActive)),
+      ).toBeUndefined();
+
+      yield* sink.write({
+        events: [
+          runEvent("active-done", "run.updated", {
+            ...active,
+            status: "completed",
+            completedAt: now,
+          }),
+        ],
+      });
+      yield* Queue.take(filteredActiveDone);
+      yield* Deferred.succeed(releaseRead, undefined);
+
+      const bounded = yield* Fiber.join(waiter).pipe(
+        Effect.timeoutOption("1 second"),
+        Effect.forkChild,
+      );
+      yield* TestClock.adjust("1 second");
+      expect(Option.getOrUndefined(yield* Fiber.join(bounded))).toMatchObject({
+        timedOut: false,
+        run: { id: active.id, status: "completed" },
+      });
+    }).pipe(Effect.provide(makeLayer())),
+);
+
 // The first run awaits a command that a later message's run leaves open.
 const awaitedCommandBeforeLaterRun = Effect.gen(function* () {
   const threads = yield* ThreadManagementService.ThreadManagementService;

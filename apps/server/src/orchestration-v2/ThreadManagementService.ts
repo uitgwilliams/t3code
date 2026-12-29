@@ -1456,6 +1456,8 @@ const make = Effect.gen(function* () {
         // declines it or ends without reading it, so follow the message on each read.
         const movedTo = yield* messageRunId(found.userMessageId);
         if (movedTo != null && movedTo !== found.id) {
+          // Update the event filter before reading so a finish right after the read is not dropped.
+          targetRunId = movedTo;
           chain = yield* readRunsWith([movedTo]);
           current = chain.find((run) => run.id === movedTo) ?? found;
         }
