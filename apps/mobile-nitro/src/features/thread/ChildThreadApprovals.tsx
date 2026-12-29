@@ -41,8 +41,9 @@ function ChildApprovalsScroll(props: { readonly children: React.ReactNode }) {
   const insets = useSafeArea("top");
   const bottomInset = useBottomInset();
   const visibleHeight = height - insets.top - bottomInset;
+  // Cap at a third of visible height because a taller footer no longer lifts above the Android keyboard.
   const maxHeight =
-    visibleHeight > 0 ? Math.min(MAX_LIST_HEIGHT, visibleHeight / 2) : MAX_LIST_HEIGHT;
+    visibleHeight > 0 ? Math.min(MAX_LIST_HEIGHT, visibleHeight / 3) : MAX_LIST_HEIGHT;
   return (
     <ScrollView
       contentInsetAdjustmentBehavior="never"
