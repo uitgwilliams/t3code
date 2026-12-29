@@ -76,6 +76,7 @@ const feed = {
 
 const decodeFeed = Schema.decodeUnknownSync(OperationsFeed);
 const decodeEvent = Schema.decodeUnknownSync(OperationsFeedEvent);
+const encodeEvent = Schema.encodeSync(OperationsFeedEvent);
 
 it("decodes a complete feed to the same value", () => {
   expect(OPERATIONS_FEED_SCHEMA).toBe("uit.desk.feed.v1");
@@ -147,4 +148,46 @@ it("decodes each feed event and refuses an unknown failure reason", () => {
   expect(() =>
     decodeEvent({ _tag: "failed", reason: "unknown_reason", attemptedAt: checkedAt }),
   ).toThrow();
+});
+
+it("round-trips an incomplete feed event over JSON", () => {
+  const warning = "sample source unavailable";
+  const incompleteEvent = {
+    _tag: "feed" as const,
+    checkedAt,
+    feed: {
+      ...feed,
+      schema: OPERATIONS_FEED_SCHEMA,
+      complete: false,
+      sections: {
+        ...feed.sections,
+        "Needs you": [],
+        Running: [
+          {
+            ...feed.sections.Running[0]!,
+            link: null,
+            startedAt: "2026-03-04T06:30:00.000-05:00",
+          },
+        ],
+      },
+      sectionComplete: {
+        ...feed.sectionComplete,
+        "Needs you": false,
+      },
+      sectionUnavailable: {
+        ...feed.sectionUnavailable,
+        "Needs you": [warning],
+      },
+    },
+  };
+
+  const wire: unknown = JSON.parse(JSON.stringify(encodeEvent(incompleteEvent)));
+  const decoded = decodeEvent(wire);
+
+  expect(decoded).toEqual(incompleteEvent);
+  if (decoded._tag !== "feed") {
+    throw new Error("Expected a feed event");
+  }
+  expect(decoded.feed.sectionComplete["Needs you"]).toBe(false);
+  expect(decoded.feed.sectionUnavailable["Needs you"]).toEqual([warning]);
 });
