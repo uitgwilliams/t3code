@@ -48,12 +48,27 @@ it("keeps the source roster closed and environment advertisements additive", () 
         views: ["overview", "future-view"],
         hostSourcesConfigured: false,
         hostSourcesAvailable: [],
+        feed: true,
       },
     },
   };
   expect(decodeLegacyDescriptor(newWireValue)).toEqual(oldWireValue);
   expect(decodeDescriptor(oldWireValue)).toEqual(oldWireValue);
   expect(decodeDescriptor(newWireValue).capabilities.operations?.views).toEqual(["overview"]);
+  expect(decodeDescriptor(newWireValue).capabilities.operations?.feed).toBe(true);
+  const withoutFeed = {
+    ...oldWireValue,
+    capabilities: {
+      ...oldWireValue.capabilities,
+      operations: {
+        read: true,
+        views: ["overview"],
+        hostSourcesConfigured: false,
+        hostSourcesAvailable: [],
+      },
+    },
+  };
+  expect(decodeDescriptor(withoutFeed).capabilities.operations?.feed).toBeUndefined();
 });
 
 it("keeps subscribe updates additive and update frames minimal", () => {

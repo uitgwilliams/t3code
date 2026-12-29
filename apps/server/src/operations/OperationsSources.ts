@@ -15,6 +15,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 
 import { makeUitLeadSource, type UitLeadConfig } from "./uitLeadSource.ts";
+import { makeUitDeskFeedSource, type OperationsFeedReadResult } from "./uitDeskFeedSource.ts";
 
 type Source = Effect.Success<ReturnType<typeof makeUitLeadSource>>;
 type ReadResult = Effect.Success<ReturnType<Source["read"]>>;
@@ -411,17 +412,25 @@ export class OperationsSources extends Context.Service<
       envId: EnvironmentId,
       keep: ReadonlySet<ProjectId>,
     ) => Effect.Effect<void>;
+    readonly readFeed?: () => Effect.Effect<OperationsFeedReadResult>;
   }
 >()("t3/operations/OperationsSources") {}
 
-export const layer = (config: Omit<UitLeadConfig, "enabled">) =>
+export const layer = (config: Omit<UitLeadConfig, "enabled"> & { readonly feedBinary?: string }) =>
   Layer.effect(
     OperationsSources,
     Effect.gen(function* () {
+      const path = yield* Path.Path;
       const optIn = yield* Config.String("T3CODE_OPERATIONS_HOST_SOURCES").pipe(
         Config.withDefault(""),
       );
-      const source = yield* makeUitLeadSource({ ...config, enabled: optIn === "1" });
+      const enabled = optIn === "1";
+      const source = yield* makeUitLeadSource({ ...config, enabled });
+      const feedSource = yield* makeUitDeskFeedSource({
+        ...config,
+        binary: config.feedBinary ?? path.join(config.home, ".local", "bin", "uit-desk"),
+        enabled,
+      });
       const schedule = yield* makeBoardScheduler(source.read, Math.random);
       const readBoard = Effect.fn("OperationsSources.resolveAndRead")(function* (
         environmentId: EnvironmentId,
@@ -454,6 +463,7 @@ export const layer = (config: Omit<UitLeadConfig, "enabled">) =>
         boardUpdates: schedule.boardUpdates,
         cancelBackgroundRefreshes: schedule.cancelBackgroundRefreshes,
         pruneBoards: schedule.pruneBoards,
+        readFeed: feedSource.read,
       });
     }),
   );
@@ -465,6 +475,9 @@ export const layerDisabled = Layer.succeed(OperationsSources, {
   observeBoard: Effect.fn("OperationsSources.disabledObservation")(() => Effect.succeed(null)),
   readBoard: Effect.fn("OperationsSources.disabledRead")(() =>
     Effect.succeed({ kind: "not_configured" } as const),
+  ),
+  readFeed: Effect.fn("OperationsSources.disabledFeed")(() =>
+    Effect.succeed({ kind: "failed", reason: "not_available" } as const),
   ),
 });
 
@@ -483,6 +496,7 @@ export const layerHost = Layer.unwrap(
       user,
       primaryUserdata: path.join(home, ".t3", "userdata"),
       binary: path.join(home, ".local", "bin", "uit-lead"),
+      feedBinary: path.join(home, ".local", "bin", "uit-desk"),
     });
   }),
 );

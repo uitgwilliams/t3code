@@ -4524,6 +4524,7 @@ export const layerWsRpc = (
           [WS_METHODS.operationsGetSummary]: operations.getSummary,
           [WS_METHODS.operationsGetView]: operations.getView,
           [WS_METHODS.operationsSubscribe]: operations.subscribe,
+          [WS_METHODS.operationsSubscribeFeed]: operations.subscribeFeed,
           [WS_METHODS.deskRelayList]: (input) =>
             deskRelay.list(input).pipe(Effect.mapError(DeskRelay.toRpcError)),
           [WS_METHODS.deskRelayAckDisplayed]: (input) =>

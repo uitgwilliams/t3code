@@ -771,10 +771,16 @@ it.effect("shares one OperationsRefreshHub across two WebSocket connections", ()
       const nextChunk = Effect.gen(function* () {
         const msg = (yield* Queue.take(frames)) as {
           readonly _tag: string;
-          readonly values?: Array<{ readonly _tag: string; readonly revision: number }>;
+          readonly requestId?: string;
+          readonly values?: Array<{
+            readonly _tag: string;
+            readonly revision?: number;
+            readonly attemptedAt?: string;
+            readonly reason?: string;
+          }>;
         };
         assert.strictEqual(msg._tag, "Chunk", JSON.stringify(msg));
-        socket.send(JSON.stringify({ _tag: "Ack", requestId: "1" }));
+        socket.send(JSON.stringify({ _tag: "Ack", requestId: msg.requestId ?? "1" }));
         return msg.values![0]!;
       });
       return { socket, nextChunk };
@@ -787,9 +793,27 @@ it.effect("shares one OperationsRefreshHub across two WebSocket connections", ()
     const second = yield* openSocket;
     const hello2 = yield* second.nextChunk;
     assert.strictEqual(hello2._tag, "hello");
-    assert.isAbove(hello2.revision, hello1.revision);
+    assert.isAbove(hello2.revision!, hello1.revision!);
     assert.strictEqual(eventSubscriptions, 1);
     assert.strictEqual(activeEventSubscriptions, 1);
+
+    // Both sockets share one OperationsFeed over WS RPC.
+    for (const conn of [first, second]) {
+      conn.socket.send(
+        JSON.stringify({
+          _tag: "Request",
+          id: "2",
+          tag: WS_METHODS.operationsSubscribeFeed,
+          headers: [],
+          payload: {},
+        }),
+      );
+    }
+    const feed1 = yield* first.nextChunk;
+    const feed2 = yield* second.nextChunk;
+    assert.deepEqual(feed1, feed2);
+    assert.strictEqual(feed1._tag, "failed");
+    assert.strictEqual(feed1.reason, "not_available");
 
     // One event notifies both sockets with the same new revision.
     yield* Queue.offer(eventQueue, { type: "thread.created", payload: {} });
@@ -798,7 +822,7 @@ it.effect("shares one OperationsRefreshHub across two WebSocket connections", ()
     const up2 = yield* second.nextChunk;
     assert.deepEqual(up1, up2);
     assert.strictEqual(up1._tag, "update");
-    assert.isAbove(up1.revision, hello1.revision);
+    assert.isAbove(up1.revision!, hello1.revision!);
 
     // Closing socket 1 keeps watching for socket 2; closing socket 2 stops watching immediately.
     first.socket.terminate();
@@ -806,7 +830,7 @@ it.effect("shares one OperationsRefreshHub across two WebSocket connections", ()
     yield* TestClock.adjust("2 seconds");
     const up2After = yield* second.nextChunk;
     assert.strictEqual(up2After._tag, "update");
-    assert.isAbove(up2After.revision, up1.revision);
+    assert.isAbove(up2After.revision!, up1.revision!);
     assert.strictEqual(activeEventSubscriptions, 1);
 
     second.socket.terminate();

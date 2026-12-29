@@ -127,6 +127,7 @@
     "./state/resume-thread": "./src/state/resumeThread.ts",
     "./operations": "./src/operations/index.ts",
     "./operations-dashboard/state": "./src/operationsDashboard/operationsState.ts",
+    "./operations-dashboard/feed": "./src/operationsDashboard/operationsFeedState.ts",
     "./operations-dashboard/presentation": "./src/operationsDashboard/operationsPresentation.ts",
     "./operations/projects": "./src/operations/projects.ts",
     "./platform": "./src/platform/index.ts",

@@ -84,6 +84,10 @@ it.effect("serves bounded UTF-8 Overview and summary pages and one hello", () =>
 
     const operations = yield* Operations.OperationsService;
     expect(capabilities.views).toEqual(["overview", "kanban", "workers", "blockers"]);
+    expect(capabilities.feed).toBe(true);
+    expect(yield* operations.subscribeFeed().pipe(Stream.take(1), Stream.runCollect)).toMatchObject(
+      [{ _tag: "failed", reason: "not_available" }],
+    );
     const summary = yield* operations.getSummary({});
     const view = yield* operations.getView({ view: "overview" });
     const hello = yield* operations.subscribe({}).pipe(Stream.runCollect);
