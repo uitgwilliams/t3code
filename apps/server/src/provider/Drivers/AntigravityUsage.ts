@@ -34,7 +34,7 @@ import {
   readAntigravityUsageFromCache,
 } from "./antigravityUsageReader.ts";
 
-const PERSIST_DEBOUNCE_MS = 2_000;
+const PERSIST_INTERVAL = Duration.minutes(15);
 const decodeCacheFile = Schema.decodeUnknownEffect(
   Schema.fromJsonString(Schema.Unknown as unknown as Schema.Codec<unknown>),
 );
@@ -63,7 +63,6 @@ const make = Effect.gen(function* () {
   const cache = makeAntigravityUsageCache();
   const cachePath = path.join(host.paths.stateDir, ANTIGRAVITY_CACHE_FILE_NAME);
   const scanLock = yield* Semaphore.make(1);
-  const persistLock = yield* Semaphore.make(1);
 
   const ensureLoaded = yield* Effect.cached(
     fileSystem.readFileString(cachePath).pipe(
@@ -90,52 +89,32 @@ const make = Effect.gen(function* () {
         }),
       ),
     );
-  }).pipe(persistLock.withPermit, Effect.withSpan("AntigravityUsage.persist"));
+  }).pipe(Effect.withSpan("AntigravityUsage.persist"));
 
-  let debounceFiber: Fiber.Fiber<void> | undefined;
-  const pendingPersists = new Set<Fiber.Fiber<void>>();
-
-  const trackPersist = (effect: Effect.Effect<void>) =>
-    Effect.forkDetach(effect).pipe(
-      Effect.map((fiber) => {
-        pendingPersists.add(fiber);
-        fiber.addObserver(() => pendingPersists.delete(fiber));
-        return fiber;
-      }),
-    );
-
+  let persistFiber: Fiber.Fiber<void> | undefined;
   const schedulePersist = Effect.suspend(() => {
-    if (!cache.dirty || debounceFiber !== undefined) return Effect.void;
+    if (!cache.dirty || persistFiber !== undefined) return Effect.void;
     return Effect.forkDetach(
-      Effect.sleep(Duration.millis(PERSIST_DEBOUNCE_MS)).pipe(
-        Effect.ensuring(
-          Effect.sync(() => {
-            debounceFiber = undefined;
-          }),
-        ),
-        Effect.andThen(trackPersist(persistNow)),
-        Effect.asVoid,
-      ),
+      Effect.gen(function* () {
+        // Closing cancels the wait and lets an active atomic write finish.
+        do {
+          yield* Effect.sleep(PERSIST_INTERVAL).pipe(Effect.interruptible);
+          yield* persistNow;
+        } while (cache.dirty);
+        persistFiber = undefined;
+      }).pipe(Effect.uninterruptible),
     ).pipe(
       Effect.map((fiber) => {
-        debounceFiber = fiber;
+        persistFiber = fiber;
       }),
     );
-  });
+  }).pipe(Effect.uninterruptible);
 
-  const awaitPersisted = Effect.suspend(() => {
-    const waiting = debounceFiber;
-    debounceFiber = undefined;
-    return (waiting !== undefined ? Fiber.interrupt(waiting) : Effect.void).pipe(
-      Effect.andThen(Fiber.awaitAll([...pendingPersists])),
-      Effect.andThen(
-        Effect.suspend(() =>
-          cache.dirty ? trackPersist(persistNow).pipe(Effect.flatMap(Fiber.await)) : Effect.void,
-        ),
-      ),
-      Effect.asVoid,
-    );
-  });
+  const awaitPersisted = Effect.gen(function* () {
+    if (persistFiber !== undefined) yield* Fiber.interrupt(persistFiber);
+    persistFiber = undefined;
+    yield* persistNow;
+  }).pipe(scanLock.withPermit, Effect.uninterruptible);
   yield* Effect.addFinalizer(() => awaitPersisted);
 
   const dataRoots = Effect.fn("AntigravityUsage.dataRoots")(function* (
