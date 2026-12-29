@@ -764,32 +764,48 @@ describe("Monitors docking", () => {
       ),
     );
     const offline = Promise.withResolvers<void>();
-    using _online = {
-      [Symbol.dispose]: () => {
-        fixture.offline = null;
-        offline.resolve();
+    let dropped = false;
+    let reconnected = false;
+    let testFailed = true;
+    // Reconnect and finish the new session fetch before teardown restores real fetch.
+    const reconnect = async () => {
+      fixture.offline = null;
+      offline.resolve();
+      if (!dropped || reconnected) return;
+      reconnected = true;
+      await vi.waitFor(() => {
+        const snapshot = appAtomRegistry.get(
+          environmentSession.sessionSnapshotAtom(ENVIRONMENT_ID),
+        );
+        expect(snapshot._tag).toBe("Success");
+        expect(snapshot.waiting).toBe(false);
+        if (snapshot._tag === "Success") {
+          expect(snapshot.value.transport).not.toBe(previousTransport);
+        }
+      });
+    };
+    await using _online = {
+      [Symbol.asyncDispose]: async () => {
+        try {
+          await reconnect();
+        } catch (error) {
+          if (!testFailed) throw error;
+          console.error("Failed to settle reconnect during cleanup:", error);
+        }
       },
     };
     await act(() => {
       fixture.offline = offline.promise;
+      dropped = fixture.dropConnection.size > 0;
       for (const drop of fixture.dropConnection) drop();
       fixture.dropConnection.clear();
     });
     await vi.waitFor(() =>
       expect(popoutView().document.body.textContent).toContain("Server disconnected"),
     );
-    // Reconnect and finish the new session fetch before teardown restores real fetch.
-    fixture.offline = null;
-    offline.resolve();
-    await vi.waitFor(() => {
-      expect(popoutView().document.body.textContent).toContain("Live");
-      const snapshot = appAtomRegistry.get(environmentSession.sessionSnapshotAtom(ENVIRONMENT_ID));
-      expect(snapshot._tag).toBe("Success");
-      expect(snapshot.waiting).toBe(false);
-      if (snapshot._tag === "Success") {
-        expect(snapshot.value.transport).not.toBe(previousTransport);
-      }
-    });
+    await reconnect();
+    await vi.waitFor(() => expect(popoutView().document.body.textContent).toContain("Live"));
+    testFailed = false;
   });
 
   it("docks Monitors after access drops and returns when no window was left open", async () => {
