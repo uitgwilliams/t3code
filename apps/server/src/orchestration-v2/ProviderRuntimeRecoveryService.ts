@@ -1,6 +1,7 @@
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import {
   CommandId,
+  type EventId,
   ThreadId,
   type ProviderThreadId,
   type RunAttemptId,
@@ -14,6 +15,7 @@ import {
   type OrchestrationV2RestartCancelledBackgroundWork,
   type OrchestrationV2Subagent,
   type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
@@ -276,6 +278,116 @@ export const make = Effect.gen(function* () {
       };
     },
   );
+
+  const restoreJoinedUnsentRuns = Effect.fn(
+    "ProviderRuntimeRecoveryService.restoreJoinedUnsentRuns",
+  )(function* (
+    threadId: ThreadId,
+    hosts: ReadonlyArray<OrchestrationV2ThreadProjection["runs"][number]>,
+    now: DateTime.Utc,
+    allocateEventId: () => Effect.Effect<EventId, ProviderRuntimeRecoveryError>,
+  ) {
+    if (hosts.length === 0) return { runs: [], events: [] };
+    const read = <K extends ProjectionStore.ProjectionRecordField>(
+      fields: ReadonlyArray<K>,
+      filter: ProjectionStore.ProjectionRecordFilter,
+    ) =>
+      projections
+        .getThreadRecords(threadId, fields, filter)
+        .pipe(
+          Effect.mapError(
+            (cause) =>
+              new ProviderRuntimeRecoveryError({ operation: "read-projections", threadId, cause }),
+          ),
+        );
+    const { turnItems } = yield* read(["turnItems"], {
+      turnItemTypes: ["user_message"],
+      turnItemRunIds: hosts.map((r) => r.id),
+    });
+    const joined = hosts.flatMap((host) =>
+      turnItems
+        .filter(
+          (i): i is Extract<OrchestrationV2TurnItem, { readonly type: "user_message" }> =>
+            i.type === "user_message" &&
+            i.runId === host.id &&
+            i.nodeId === host.rootNodeId &&
+            i.inputIntent === "queued_turn" &&
+            i.messageId !== host.userMessageId,
+        )
+        .toSorted((a, b) => a.ordinal - b.ordinal),
+    );
+    if (joined.length === 0) return { runs: [], events: [] };
+    const origins = yield* read(["runs", "messages"], {
+      runStatuses: ["cancelled"],
+      messageIds: joined.map((i) => i.messageId),
+    });
+    const restorable = joined.flatMap((item) => {
+      const run = origins.runs.findLast(
+        (r) =>
+          r.userMessageId === item.messageId &&
+          r.startedAt === null &&
+          r.rootNodeId !== null &&
+          r.activeAttemptId !== null,
+      );
+      const message = origins.messages.find((m) => m.id === item.messageId);
+      return run && message ? [{ item, run, message }] : [];
+    });
+    if (restorable.length === 0) return { runs: [], events: [] };
+    const { nodes, attempts } = yield* read(["nodes", "attempts"], {
+      nodeIds: restorable.map(({ run }) => run.rootNodeId!),
+      attemptIds: restorable.map(({ run }) => run.activeAttemptId!),
+    });
+    const restoredRuns: Array<OrchestrationV2ThreadProjection["runs"][number]> = [];
+    const restoredEvents: Array<OrchestrationV2DomainEvent> = [];
+    const pending = { status: "pending" as const, startedAt: null, completedAt: null };
+    for (const { item, run, message } of restorable) {
+      const node = nodes.find((n) => n.id === run.rootNodeId);
+      const attempt = attempts.find((a) => a.id === run.activeAttemptId);
+      if (!node || !attempt) continue;
+      const base = {
+        threadId,
+        runId: run.id,
+        nodeId: node.id,
+        providerInstanceId: run.providerInstanceId,
+        occurredAt: now,
+      };
+      restoredEvents.push(
+        {
+          ...base,
+          id: yield* allocateEventId(),
+          type: "run-attempt.updated",
+          payload: { ...attempt, ...pending },
+        },
+        {
+          ...base,
+          id: yield* allocateEventId(),
+          type: "node.updated",
+          payload: { ...node, ...pending },
+        },
+        {
+          ...base,
+          id: yield* allocateEventId(),
+          type: "message.updated",
+          payload: { ...message, runId: run.id, nodeId: node.id, updatedAt: now },
+        },
+        {
+          ...base,
+          id: yield* allocateEventId(),
+          type: "turn-item.updated",
+          payload: {
+            ...item,
+            ...pending,
+            runId: run.id,
+            nodeId: node.id,
+            providerThreadId: run.providerThreadId,
+            updatedAt: now,
+          },
+        },
+      );
+      restoredRuns.push(run);
+    }
+    return { runs: restoredRuns, events: restoredEvents };
+  });
 
   const reconcileProjection = Effect.fn("ProviderRuntimeRecoveryService.reconcileProjection")(
     function* (
@@ -744,8 +856,22 @@ export const make = Effect.gen(function* () {
         }
       }
       runs = runs.filter((run) => !keptRuns.some((kept) => kept.id === run.id));
+      // Joined agent messages on a provably unsent host return to the queue when the host is cancelled.
+      const restoredJoined = yield* restoreJoinedUnsentRuns(
+        projection.thread.id,
+        runs.filter(
+          (run) =>
+            run.rootNodeId !== null &&
+            !possiblySentRunIds.has(run.id) &&
+            unstartedRuns.some((candidate) => candidate.id === run.id),
+        ),
+        now,
+        allocateEventId,
+      );
+      events.push(...restoredJoined.events);
+      const requeuedRuns = [...retryableRuns, ...restoredJoined.runs];
       const heldRuns = [
-        ...retryableRuns,
+        ...requeuedRuns,
         ...queuedRunsInDeliveryOrder({ runs: queuedRuns, messages: queuedMessages }),
       ];
       // A person's card answer or an active thread's PR wake stays due to start, unless the
@@ -794,7 +920,7 @@ export const make = Effect.gen(function* () {
         const keepUnheld = dueRunIds.has(run.id);
         if (
           run.status === "queued" &&
-          retryableRuns.length === 0 &&
+          requeuedRuns.length === 0 &&
           (run.queueHeld === true) === !keepUnheld
         )
           continue;
@@ -809,7 +935,8 @@ export const make = Effect.gen(function* () {
             ...run,
             status: "queued",
             queueHeld: !keepUnheld,
-            ...(retryableRuns.length === 0 ? {} : { queuePosition: index + 1 }),
+            ...(run.completedAt === null ? {} : { completedAt: null }),
+            ...(requeuedRuns.length === 0 ? {} : { queuePosition: index + 1 }),
           },
         });
       }

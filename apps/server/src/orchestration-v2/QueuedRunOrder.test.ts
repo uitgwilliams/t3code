@@ -1,7 +1,16 @@
+import {
+  PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
+  PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+} from "@t3tools/contracts/chatAttachment";
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { isFoldableAgentRun, queuedRunsInDeliveryOrder } from "./QueuedRunOrder.ts";
+import {
+  isFoldableAgentRun,
+  MAX_FOLDED_MESSAGES,
+  queuedRunsInDeliveryOrder,
+  selectFoldableQueuedRuns,
+} from "./QueuedRunOrder.ts";
 
 const at = (time: string) => DateTime.makeUnsafe(`2026-01-01T${time}Z`);
 const delegatedCompletion = {
@@ -228,24 +237,24 @@ describe("queued run delivery order", () => {
   });
 });
 
-describe("foldable plain agent run eligibility", () => {
-  const baseRun = {};
+describe("foldable plain agent run eligibility and selection", () => {
+  const modelA = { instanceId: "codex", model: "gpt-5.4" };
+  const modelB = { instanceId: "codex", model: "gpt-5.5" };
   const baseMessage = {
     id: "message:agent",
     role: "user",
     createdBy: "agent",
     creationSource: "mcp",
-    text: "Check the PR status",
+    text: "Check the PR status for $50",
     attachments: [],
   };
 
-  it("accepts plain agent messages including explicitQueue, attachments, and ignoreHeld", () => {
-    expect(isFoldableAgentRun(baseRun as never, baseMessage as never)).toBe(true);
+  it("accepts plain MCP agent messages including explicitQueue, attachments, and money amounts", () => {
+    expect(isFoldableAgentRun({} as never, baseMessage as never)).toBe(true);
     expect(
       isFoldableAgentRun(
-        { explicitQueue: true, queueHeld: true } as never,
-        { ...baseMessage, attachments: [{ id: "att:1" }], text: "/not-slash-with-file" } as never,
-        { ignoreHeld: true },
+        { explicitQueue: true } as never,
+        { ...baseMessage, attachments: [{ id: "att:1" }], text: "Budget is $10k" } as never,
       ),
     ).toBe(true);
   });
@@ -256,6 +265,8 @@ describe("foldable plain agent run eligibility", () => {
     ["user createdBy", {}, { ...baseMessage, createdBy: "user" }],
     ["system createdBy", {}, { ...baseMessage, createdBy: "system" }],
     ["provider source", {}, { ...baseMessage, creationSource: "provider" }],
+    ["server source", {}, { ...baseMessage, creationSource: "server" }],
+    ["web source", {}, { ...baseMessage, creationSource: "web" }],
     ["delegatedCompletion", {}, { ...baseMessage, delegatedCompletion }],
     ["notification", {}, { ...baseMessage, notification }],
     ["scheduledTaskId", {}, { ...baseMessage, scheduledTaskId: "task:1" }],
@@ -263,19 +274,120 @@ describe("foldable plain agent run eligibility", () => {
     ["idleCompaction", {}, { ...baseMessage, idleCompaction: "beforeCacheExpires" }],
     ["askingProviderThreadId", {}, { ...baseMessage, askingProviderThreadId: "pt:1" }],
     ["workflowScript", {}, { ...baseMessage, workflowScript: true }],
-    ["question-card answer id", {}, { ...baseMessage, id: "async-answer:req:1" }],
+    ["preserveThreadModelSelection", {}, { ...baseMessage, preserveThreadModelSelection: true }],
+    ["question-card answer", {}, { ...baseMessage, id: "async-answer:req:1" }],
     ["slash command", {}, { ...baseMessage, text: "/review" }],
+    ["leading path with file", {}, { ...baseMessage, text: "/tmp/a", attachments: [{ id: "a" }] }],
     ["goal command", {}, { ...baseMessage, text: "/goal finish tests" }],
+    ["leading skill mention", {}, { ...baseMessage, text: "$deploy now" }],
+    ["mid-body skill mention", {}, { ...baseMessage, text: "please run $deploy now" }],
     ["held run", { queueHeld: true }, baseMessage],
     ["freshContext", { freshContext: true }, baseMessage],
     ["outputSchema", { outputSchema: { type: "object" } }, baseMessage],
     ["answersRuntimeRequestId", { answersRuntimeRequestId: "req:1" }, baseMessage],
     ["delegatedTaskId", { delegatedTaskId: "node:task:1" }, baseMessage],
+    ["steerWhenReadyRunId", { steerWhenReadyRunId: "run:1" }, baseMessage],
     ["restartContinuationOfRunId", { restartContinuationOfRunId: "run:1" }, baseMessage],
     ["manualContinuationOfRunId", { manualContinuationOfRunId: "run:1" }, baseMessage],
     ["usageLimitContinuationOfRunId", { usageLimitContinuationOfRunId: "run:1" }, baseMessage],
     ["sourcePlanRef", { sourcePlanRef: { threadId: "t:1", planId: "p:1" } }, baseMessage],
   ])("excludes %s", (_, runPatch, message) => {
-    expect(isFoldableAgentRun({ ...baseRun, ...runPatch } as never, message as never)).toBe(false);
+    expect(isFoldableAgentRun(runPatch as never, message as never)).toBe(false);
+  });
+
+  const entry = (
+    id: string,
+    ordinal: number,
+    run: Record<string, unknown> = {},
+    msg: Record<string, unknown> = {},
+  ) => ({
+    run: {
+      id,
+      userMessageId: `msg:${id}`,
+      ordinal,
+      queuePosition: ordinal,
+      status: "queued",
+      requestedAt: at(`10:00:${String(ordinal).padStart(2, "0")}`),
+      modelSelection: modelA,
+      ...run,
+    },
+    message: { ...baseMessage, id: `msg:${id}`, text: `work ${id}`, ...msg },
+  });
+
+  const pick = (entries: ReadonlyArray<ReturnType<typeof entry>>, extra = {}) =>
+    selectFoldableQueuedRuns({
+      projection: {
+        runs: entries.map((e) => e.run),
+        messages: entries.map((e) => e.message),
+      } as never,
+      hostRun: entries[0]!.run as never,
+      hostModelSelection: entries[0]!.run.modelSelection as never,
+      modelSelectionOf: (run) => run.modelSelection,
+      ...extra,
+    }).map((run) => run.id);
+
+  const file = (i: number) => ({
+    type: "file",
+    id: `f:${i}`,
+    name: `f${i}.txt`,
+    mimeType: "text/plain",
+    sizeBytes: 1,
+  });
+  const img = (id: string, sizeBytes: number) => ({
+    type: "image",
+    id,
+    name: `${id}.png`,
+    mimeType: "image/png",
+    sizeBytes,
+  });
+  const [a1, a2, a3] = [entry("a1", 1), entry("a2", 2), entry("a3", 3)];
+
+  it("joins contiguous eligible runs and enforces batch count cap", () => {
+    expect(pick([a1, a2, a3])).toEqual(["a2", "a3"]);
+    const burst = Array.from({ length: MAX_FOLDED_MESSAGES + 2 }, (_, i) => entry(`b${i}`, i + 1));
+    expect(pick(burst)).toHaveLength(MAX_FOLDED_MESSAGES - 1);
+  });
+
+  const manyFiles = Array.from({ length: PROVIDER_SEND_TURN_MAX_ATTACHMENTS - 1 }, (_, i) =>
+    file(i),
+  );
+  const nearMaxImg = img("i1", PROVIDER_SEND_TURN_MAX_IMAGE_BYTES * 8 - 10);
+
+  it.each([
+    ["person", [a1, entry("p", 2, {}, { createdBy: "user", creationSource: "web" }), a3], {}],
+    ["completion", [a1, entry("c", 2, {}, { delegatedCompletion }), a3], {}],
+    ["notification", [a1, entry("n", 2, {}, { notification }), a3], {}],
+    ["different model", [a1, entry("m", 2, { modelSelection: modelB }), a3], {}],
+    ["held run on thread", [a1, a2, entry("h", 3, { queueHeld: true })], {}],
+    ["non-head host without explicitSelection", [a1, a2], { hostRun: a2.run }],
+    [
+      "char cap",
+      [
+        entry("s1", 1, {}, { text: "x".repeat(40) }),
+        entry("big", 2, {}, { text: "y".repeat(200) }),
+        a3,
+      ],
+      { maxInputChars: 220 },
+    ],
+    [
+      "attachment count cap",
+      [
+        entry("f1", 1, {}, { attachments: manyFiles }),
+        entry("f2", 2, {}, { attachments: [file(100), file(101)] }),
+        a3,
+      ],
+      {},
+    ],
+    [
+      "image bytes cap",
+      [
+        entry("i1", 1, {}, { attachments: [nearMaxImg] }),
+        entry("i2", 2, {}, { attachments: [img("i2", 20)] }),
+        a3,
+      ],
+      {},
+    ],
+  ])("stops without skipping at %s", (_, entries, extra) => {
+    expect(pick(entries, extra)).toEqual([]);
   });
 });

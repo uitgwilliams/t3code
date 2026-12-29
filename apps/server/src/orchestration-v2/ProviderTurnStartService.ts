@@ -71,7 +71,6 @@ import {
 import type * as TaskFolders from "../workspace/TaskFolders.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
 import * as EventSink from "./EventSink.ts";
-import { withMessageReferences } from "./NotificationMailbox.ts";
 import {
   backgroundCompactionApplyReason,
   backgroundCompactionMatches,
@@ -245,7 +244,12 @@ export const findBaselineSourceOrdinal = Effect.fn("findBaselineSourceOrdinal")(
       previous.status === "cancelled" && previous.checkpointId === null
         ? yield* readPrompt(previous.userMessageId)
         : null;
-    if (prompt?.type === "user_message" && prompt.inputIntent === "promoted_queued_to_steer") {
+    if (
+      prompt?.type === "user_message" &&
+      prompt.runId !== null &&
+      prompt.runId !== previous.id &&
+      (prompt.inputIntent === "promoted_queued_to_steer" || prompt.inputIntent === "queued_turn")
+    ) {
       owners.push(prompt.runId);
       continue;
     }
@@ -2301,27 +2305,29 @@ export const layer: Layer.Layer<
         !projection.attempts.some(
           (candidate) => candidate.runId === followUp.id && candidate.reason === "steering_restart",
         );
-      const promptMessage = withMessageReferences(providerMessage, session, opensThread);
-      // Keep the item ID in the handoff so the next turn knows the retry delivered it.
+      const { promptText, promptAttachments, carriedSteerMessageIds, referencedTexts } =
+        yield* restartSteerPrompt({
+          run,
+          ...(resumeSource === undefined ? {} : { resumeSource }),
+          currentRunTurnItems: projection.turnItems,
+          attempt,
+          attempts: projection.attempts,
+          providerMessage,
+          manualResume,
+          opensThread,
+          session,
+        }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
+      // Keep each item ID in the handoff so the next turn knows the retry delivered it.
       const historyWithPromptReference = (
         items: ReadonlyArray<ProjectionStore.ProviderSwitchHistoryItem>,
       ) =>
-        promptMessage.text === providerMessage.text
+        referencedTexts.size === 0
           ? items
-          : items.map((item) =>
-              "type" in item &&
-              item.type === "user_message" &&
-              item.messageId === providerMessage.id
-                ? { ...item, text: promptMessage.text }
-                : item,
-            );
-      const { promptText, promptAttachments, carriedSteerMessageIds } = yield* restartSteerPrompt({
-        attempt,
-        attempts: projection.attempts,
-        providerMessage: promptMessage,
-        manualResume,
-        session,
-      }).pipe(Effect.provideService(ProjectionStore.ProjectionStoreV2, projectionStore));
+          : items.map((item) => {
+              if (!("type" in item) || item.type !== "user_message") return item;
+              const referenced = referencedTexts.get(item.messageId);
+              return referenced === undefined ? item : { ...item, text: referenced };
+            });
       // Part of the user text, so every way a turn starts carries it, after the user's own words.
       const userText =
         run.outputSchema === undefined || goalCommand || isProviderCommand(providerMessage)

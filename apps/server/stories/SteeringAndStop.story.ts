@@ -891,9 +891,7 @@ describe("Regressions: Steering & Stop Safety", () => {
       Story.runs(target, ["running", "queued", "queued"]),
 
       Story.emit(Provider.turnCompleted(target)),
-      Story.turnStarts(target, /next task/),
-      Story.call(Provider.steerTurn, { threadId: target, text: /late ping/ }),
-      Story.succeed(Provider.steerTurn),
+      Story.turnStarts(target, /next task[\s\S]*late ping/),
       Story.emit(Provider.turnCompleted(target)),
     );
   });
