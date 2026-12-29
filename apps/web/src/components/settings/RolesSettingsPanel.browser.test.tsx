@@ -1980,3 +1980,50 @@ it("keeps read-only feedback and a running read-only check across a revision-onl
   await expect.element(dialog.getByText("Draft is valid for this scope.")).toBeVisible();
   await expect.element(validateButton).toBeEnabled();
 });
+
+it("keeps Reason focus and enables Apply when a review transition frame fires before typing", async () => {
+  await page.viewport(1280, 720);
+  const onValidateDraft = vi.fn(async () => ({ status: "valid" as const, errors: [] }));
+
+  await using screen = await render(
+    editableRoles({ revision: 6, hashPrefix: "abcdef01", onValidateDraft }),
+  );
+  const dialog = page.getByRole("dialog");
+  await userEvent.selectOptions(
+    dialog.getByRole("combobox", { name: "Draft strategy" }),
+    "neon-then-codex",
+  );
+
+  const pendingFrames: FrameRequestCallback[] = [];
+  using _raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+    pendingFrames.push(callback);
+    return pendingFrames.length;
+  });
+
+  await userEvent.click(dialog.getByRole("button", { name: "Check draft and review plan" }));
+  await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+
+  const reasonInput = dialog.getByRole("textbox", { name: "Reason" });
+  const applyButton = dialog.getByRole("button", { name: "Apply", exact: true });
+  (reasonInput.element() as HTMLInputElement).focus();
+  // Simulate the delayed frame landing after Reason is focused and before the first keystroke.
+  for (const frame of pendingFrames.splice(0)) {
+    frame(0);
+  }
+  expect(document.activeElement).toBe(reasonInput.element());
+
+  await userEvent.keyboard("Require fresh check");
+  await expect.element(reasonInput).toHaveValue("Require fresh check");
+  await expect.element(applyButton).toBeEnabled();
+
+  // Re-check plan unmounts its own button on success; a pending frame must not steal focus either.
+  await screen.rerender(editableRoles({ revision: 6, hashPrefix: "fedcba98", onValidateDraft }));
+  await userEvent.click(dialog.getByRole("button", { name: "Re-check plan" }));
+  await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+  (reasonInput.element() as HTMLInputElement).focus();
+  for (const frame of pendingFrames.splice(0)) {
+    frame(0);
+  }
+  expect(document.activeElement).toBe(reasonInput.element());
+  await expect.element(applyButton).toBeEnabled();
+});

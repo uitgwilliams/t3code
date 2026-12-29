@@ -20,7 +20,7 @@ import {
 } from "@t3tools/client-runtime/state/server";
 import { useGT, useMessages } from "gt-react";
 import { XIcon } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
@@ -123,6 +123,55 @@ function RoleDraftEditor({
   const draft = draftState?.key === draftKey ? draftState.draft : initialDraft.draft;
   const validationState: DraftValidationView = nextValidation.state;
   const reviewOpen = nextValidation.reviewOpen;
+  const activeStep: 1 | 2 | 3 = saveStatus === "saved" ? 3 : onSave && reviewOpen ? 2 : 1;
+  const currentInput = buildValidateDraftInput(scope, roleId, draft);
+  const currentSignature = draftValidationSignature(currentInput);
+  const planStatus = getReviewedPlanStatus({
+    validation: validationState,
+    currentSignature,
+    currentRevision,
+    currentHashPrefix: scope.hashPrefix,
+  });
+  const hasReviewedPlan = planStatus === "current";
+
+  const editorRef = useRef<HTMLDivElement>(null);
+  const checkButtonRef = useRef<HTMLButtonElement>(null);
+  const reasonInputRef = useRef<HTMLInputElement>(null);
+  const applyButtonRef = useRef<HTMLButtonElement>(null);
+  const doneButtonRef = useRef<HTMLButtonElement>(null);
+  const previousFocusContextRef = useRef<{
+    readonly activeStep: 1 | 2 | 3;
+    readonly hasReviewedPlan: boolean;
+  }>({ activeStep, hasReviewedPlan });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs DOM focus synchronously when a step or recheck unmounts its focused trigger, before Base UI's focusout microtask schedules a next-frame popup.focus()
+  useLayoutEffect(() => {
+    const previous = previousFocusContextRef.current;
+    previousFocusContextRef.current = { activeStep, hasReviewedPlan };
+
+    const enteredReview = activeStep === 2 && previous.activeStep !== 2;
+    const recheckedReview =
+      activeStep === 2 && previous.activeStep === 2 && hasReviewedPlan && !previous.hasReviewedPlan;
+    const enteredApplied = activeStep === 3 && previous.activeStep !== 3;
+    const returnedToDraft = activeStep === 1 && previous.activeStep !== 1;
+    if (!enteredReview && !recheckedReview && !enteredApplied && !returnedToDraft) return;
+
+    const editor = editorRef.current;
+    if (!editor) return;
+    const active = editor.ownerDocument.activeElement;
+    if (active && active !== editor.ownerDocument.body) return;
+
+    const nextTarget = enteredApplied
+      ? doneButtonRef.current
+      : returnedToDraft
+        ? checkButtonRef.current && !checkButtonRef.current.disabled
+          ? checkButtonRef.current
+          : editor.querySelector<HTMLElement>("select:not(:disabled), button:not(:disabled)")
+        : recheckedReview && applyButtonRef.current && !applyButtonRef.current.disabled
+          ? applyButtonRef.current
+          : reasonInputRef.current;
+    nextTarget?.focus();
+  }, [activeStep, hasReviewedPlan]);
 
   const optionsStatus = resolveOptionsStatus({
     options: data.options,
@@ -164,15 +213,6 @@ function RoleDraftEditor({
   if (!eligible) return null;
 
   const optionByKey = new Map(roleOptions.targets.map((target) => [roleOptionKey(target), target]));
-  const currentInput = buildValidateDraftInput(scope, roleId, draft);
-  const currentSignature = draftValidationSignature(currentInput);
-  const planStatus = getReviewedPlanStatus({
-    validation: validationState,
-    currentSignature,
-    currentRevision,
-    currentHashPrefix: scope.hashPrefix,
-  });
-  const hasReviewedPlan = planStatus === "current";
 
   const updateDraft = (next: RoleDraftState) => {
     setDraftState({ key: draftKey, draft: next });
@@ -247,7 +287,6 @@ function RoleDraftEditor({
         )
       : undefined;
 
-  const activeStep: 1 | 2 | 3 = saveStatus === "saved" ? 3 : onSave && reviewOpen ? 2 : 1;
   const confirmedRevision =
     saveState.appliedFromRevision !== null &&
     currentRevision !== null &&
@@ -289,7 +328,7 @@ function RoleDraftEditor({
     ) : null;
 
   return (
-    <div className="space-y-4">
+    <div ref={editorRef} className="space-y-4">
       {onSave ? (
         <div className="flex flex-wrap gap-1.5 text-xs">
           <Badge variant={activeStep === 1 ? "info" : "outline"}>{gt`1 Draft`}</Badge>
@@ -309,7 +348,7 @@ function RoleDraftEditor({
               : gt`New rules are live for new work.`}
           </p>
           <div className="flex flex-wrap gap-2">
-            <Button variant="outline" size="sm-touch-md" onClick={onClose}>
+            <Button ref={doneButtonRef} variant="outline" size="sm-touch-md" onClick={onClose}>
               {gt`Done`}
             </Button>
           </div>
@@ -355,10 +394,12 @@ function RoleDraftEditor({
             value={reason}
             onChange={setReason}
             placeholder={gt`Why this change (required)`}
+            inputRef={reasonInputRef}
           />
 
           <div className="flex flex-wrap gap-2">
             <Button
+              ref={applyButtonRef}
               variant="default"
               size="sm-touch-md"
               disabled={!hasReviewedPlan || !reason.trim() || validationState.status === "checking"}
@@ -649,6 +690,7 @@ function RoleDraftEditor({
 
           <div className="flex flex-wrap gap-2">
             <Button
+              ref={checkButtonRef}
               variant={onSave ? "default" : "outline"}
               size="sm-touch-md"
               disabled={!canValidate || validationState.status === "checking"}
