@@ -32,10 +32,10 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The uit-gwltp runner runs max_parallel: 1 throwaway VM at a time (16 vCPU, 10 GiB RAM),
-  # so splitting Lint, Typecheck, Build, Rust, Release Smoke, Test, Test Web, and Test Server
-  # across separate VMs only repeated VM boot, git checkout, apt, and ~35s cache restores.
-  # Keeping them in `ci` pays setup once while running every check sequentially on the same workspace.
+  # The runner executes max_parallel: 1 throwaway VM at a time (16 vCPU, 10 GiB RAM),
+  # so splitting checks across separate jobs would only queue and repeat setup.
+  # Keeping them in `ci` pays setup once while running independent checks side by side
+  # in memory-bounded lanes inside the single VM.
   ci:
     permissions:
       contents: read
@@ -423,115 +423,13 @@ jobs:
         timeout-minutes: 5
         run: vp run --filter @t3tools/desktop ensure:electron
 
-      # Files/dependencies are repo-wide; export checks cover clean workspaces only,
-      # so Lint runs before Build writes dist outputs.
-      - name: Check unused code
-        timeout-minutes: 5
-        env:
-          # Oxc raw transfer fails to allocate its buffer on the bair-h1 VM.
-          KNIP_DISABLE_RAW_TRANSFER: "1"
-          # A knip-schemas worker that checks apps/server and apps/web together needs about 2.8 GiB;
-          # Node's default on the 10 GiB guest is 2 GiB. NODE_OPTIONS reaches the workers.
-          NODE_OPTIONS: "--max-old-space-size=4096"
-        run: bash scripts/ci/run-step.sh knip "Check unused code" vp run knip:check
-
-      - name: Check generated GitHub GraphQL operations
-        timeout-minutes: 2
-        run: bash scripts/ci/run-step.sh graphql-github "Check generated GitHub GraphQL operations" vp run --filter @t3tools/source-control-github generate --check
-
-      - name: Check generated Expo GraphQL operations
-        timeout-minutes: 2
-        run: bash scripts/ci/run-step.sh graphql-expo "Check generated Expo GraphQL operations" vp run --filter t3 generate --check
-
-      - name: Check generated Linear GraphQL operations
-        timeout-minutes: 2
-        run: bash scripts/ci/run-step.sh graphql-linear "Check generated Linear GraphQL operations" vp run --filter @t3tools/issue-tracker-linear generate --check
-
-      - name: Check i18n catalogs
-        if: steps.changes.outputs.i18n != 'false'
-        timeout-minutes: 3
-        run: bash scripts/ci/run-step.sh i18n "Check i18n catalogs" vp run i18n:check
-
       # Oxc's JS plugins reserve multi-GiB virtual arenas on the disposable VM.
       - name: Allow Oxc arena reservations
         timeout-minutes: 1
         run: sudo sysctl -w vm.overcommit_memory=1
 
-      - name: Check
-        timeout-minutes: 8
-        # Keep Check under the 10 GiB guest limit: uncapped tsrs spikes >9 GiB across 16 vCPUs, and
-        # ChatView.tsx's ~6.6 GiB React Compiler pass would overlap tsrs unless isolated into its own pass.
-        env:
-          RAYON_NUM_THREADS: "4"
-          TSRS_MAX_MEMORY: "2G"
-          MIMALLOC_PURGE_DELAY: "0"
-        run: |
-          cpus=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:4])))')
-          bash scripts/ci/run-step.sh lint "Check" bash -ceu '
-            vp fmt --check --threads 2 &&
-            vp run --filter @t3tools/marketing typecheck &&
-            taskset -c "$1" vp exec effect-tsgo vp lint --threads 1 --ignore-pattern apps/web/src/components/ChatView.tsx &&
-            taskset -c "$1" vp exec effect-tsgo vp lint --threads 1 apps/web/src/components/ChatView.tsx
-          ' _ "$cpus"
-
-      # The desktop build includes the server package, which builds and bundles the web client.
-      - name: Build desktop pipeline
-        id: build_desktop
-        if: steps.changes.outputs.build_desktop != 'false'
-        timeout-minutes: 5
-        run: bash scripts/ci/run-step.sh build-desktop "Build desktop pipeline" vp run --filter @t3tools/desktop build
-
-      - name: Build server package
-        if: steps.changes.outputs.build_desktop == 'false' && steps.changes.outputs.build_server != 'false'
-        timeout-minutes: 5
-        run: bash scripts/ci/run-step.sh build-server "Build server package" vp run --filter t3 build
-
-      - name: Verify preload bundle output
-        if: steps.build_desktop.outcome == 'success'
-        timeout-minutes: 2
-        run: bash scripts/ci/run-step.sh verify-preload "Verify preload bundle output" node apps/desktop/scripts/verify-preload-bundle.mjs
-
-      # Release-only otherwise; build-exe rejects imports a single-executable cannot resolve.
-      - name: Build CLI single-executable
-        if: steps.changes.outputs.test_server != 'false'
-        timeout-minutes: 5
-        run: |
-          set -euo pipefail
-          bash scripts/ci/run-step.sh build-cli-exe "Build CLI single-executable" node apps/server/scripts/cli.ts build-exe
-          bash scripts/ci/run-step.sh verify-cli-exe "Verify CLI single-executable" apps/server/dist-exe/t3 --version
-          rm -rf apps/server/dist-exe
-
-      - name: Ensure Electron launch dependencies
-        id: electron_deps
-        if: steps.build_desktop.outcome == 'success' && steps.changes.outputs.desktop_launch != 'false'
-        uses: ./.github/actions/g3-ensure-apt
-        timeout-minutes: 5
-        with:
-          packages: >-
-            xvfb xauth fonts-liberation libgtk-3-0t64 libnss3 libnspr4 libatk1.0-0t64
-            libatk-bridge2.0-0t64 libcups2t64 libdrm2 libgbm1 libasound2t64 libxkbcommon0
-            libxcomposite1 libxdamage1 libxfixes3 libxrandr2
-
-      # The release launch check, run unpackaged against the same old-state fixture, for
-      # startup and sidebar changes. Packaging and signing stay release-only.
-      - name: Open the seeded thread in the built desktop app
-        id: desktop_launch
-        if: steps.electron_deps.outcome == 'success'
-        timeout-minutes: 4
-        run: |
-          electron=$(node -p "require('./apps/desktop/node_modules/electron')")
-          bash scripts/ci/run-step.sh desktop-launch "Desktop launch smoke" \
-            xvfb-run -a node scripts/smoke-desktop-app.ts --executable "$electron" --app apps/desktop \
-            --artifacts-dir "$RUNNER_TEMP/desktop-launch-check"
-
-      - name: Upload desktop launch check
-        if: failure() && steps.desktop_launch.outcome == 'failure'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: desktop-launch-check
-          path: ${{ runner.temp }}/desktop-launch-check
-          if-no-files-found: ignore
-
+      # Playwright/Chromium setup runs before the validation lanes with the same `!cancelled()`
+      # guard as Test Server, so Test Server still runs even if an earlier lane fails.
       - name: Resolve Playwright version
         id: playwright_version
         if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && (steps.changes.outputs.test_web != 'false' || steps.changes.outputs.test_server != 'false') }}
@@ -578,17 +476,6 @@ jobs:
         with:
           cli-path: apps/web/node_modules/playwright/cli.js
 
-      # Browser tests run source modules; this boots the production build.
-      - name: Boot the built web client
-        if: steps.changes.outputs.test_web != 'false'
-        timeout-minutes: 3
-        run: bash scripts/ci/run-step.sh boot-web "Boot built web client" node apps/web/scripts/verify-built-boot.ts
-
-      - name: Exercise release-only workflow steps
-        if: steps.changes.outputs.release_smoke != 'false'
-        timeout-minutes: 5
-        run: bash scripts/ci/run-step.sh release-smoke "Exercise release-only workflow steps" node scripts/release-smoke.ts
-
       - name: Setup Rust
         if: steps.changes.outputs.rust != 'false'
         uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
@@ -612,40 +499,130 @@ jobs:
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/*/Cargo.lock') }}
           restore-keys: cargo-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Check Rust formatting
-        if: steps.changes.outputs.rust != 'false'
-        timeout-minutes: 2
+      # Phase 1A: read-only static checks + Rust run before any build writes dist outputs.
+      # ChatView.tsx (~7.2 GiB) and marketing typecheck (writes .astro/) stay in Phase 1B.
+      - name: Static checks and Rust (parallel lanes)
+        id: phase1a
+        timeout-minutes: 32
+        env:
+          CHANGES_I18N: ${{ steps.changes.outputs.i18n }}
+          CHANGES_TEST: ${{ steps.changes.outputs.test }}
+          CHANGES_RELEASE_SMOKE: ${{ steps.changes.outputs.release_smoke }}
+          CHANGES_RUST: ${{ steps.changes.outputs.rust }}
         run: |
           set -euo pipefail
-          for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
-            bash scripts/ci/run-step.sh "rust-fmt-$crate" "Check Rust formatting ($crate)" \
-              cargo fmt --manifest-path "native/$crate/Cargo.toml" -- --check
-          done
+          LINT_CPUS=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:4])))')
+          export LINT_CPUS
 
-      - name: Test Rust crates
-        if: steps.changes.outputs.rust != 'false'
-        timeout-minutes: 5
+          lint_rest_script=$(cat <<'LANE'
+          set -uo pipefail
+          # Keep lint under the 10 GiB guest limit: uncapped tsrs spikes >9 GiB across 16 vCPUs.
+          export RAYON_NUM_THREADS=4
+          export TSRS_MAX_MEMORY=2G
+          export MIMALLOC_PURGE_DELAY=0
+          bash scripts/ci/run-step.sh lint-rest "Check (lint)" \
+            taskset -c "$LINT_CPUS" vp exec effect-tsgo vp lint --threads 1 \
+            --ignore-pattern apps/web/src/components/ChatView.tsx
+          LANE
+          )
+
+          knip_script=$(cat <<'LANE'
+          set -uo pipefail
+          # Oxc raw transfer fails to allocate its buffer on the bair-h1 VM.
+          export KNIP_DISABLE_RAW_TRANSFER=1
+          # A knip-schemas worker checking apps/server and apps/web needs ~2.8 GiB.
+          export NODE_OPTIONS="--max-old-space-size=4096"
+          bash scripts/ci/run-step.sh knip "Check unused code" vp run knip:check
+          LANE
+          )
+
+          static_misc_script=$(cat <<'LANE'
+          set -uo pipefail
+          status=0
+          run_check() {
+            local rc=0
+            "$@" || rc=$?
+            if (( status == 0 && rc != 0 )); then status=$rc; fi
+          }
+
+          run_check bash scripts/ci/run-step.sh graphql-github "Check generated GitHub GraphQL operations" \
+            vp run --filter @t3tools/source-control-github generate --check
+          run_check bash scripts/ci/run-step.sh graphql-expo "Check generated Expo GraphQL operations" \
+            vp run --filter t3 generate --check
+          run_check bash scripts/ci/run-step.sh graphql-linear "Check generated Linear GraphQL operations" \
+            vp run --filter @t3tools/issue-tracker-linear generate --check
+
+          if [[ "$CHANGES_I18N" != "false" ]]; then
+            run_check bash scripts/ci/run-step.sh i18n "Check i18n catalogs" vp run i18n:check
+          fi
+
+          run_check bash scripts/ci/run-step.sh lint-fmt "Check formatting" vp fmt --check --threads 2
+
+          if [[ "$CHANGES_TEST" != "false" ]]; then
+            run_check bash scripts/ci/run-step.sh test-preview "Test preview artifact validation" \
+              python3 -B .github/scripts/stage-preview-bundle.test.py
+            run_check bash scripts/ci/run-step.sh test-ci-summary "Test CI failure summary" \
+              python3 -B scripts/ci/failure-summary.test.py
+            run_check bash scripts/ci/run-step.sh test-ci-lanes "Test CI parallel lanes" \
+              python3 -B scripts/ci/run-lanes.test.py
+            run_check bash scripts/ci/run-step.sh test-release "Test release checks" \
+              node --test .github/scripts/asc-next-build-number.test.mjs \
+              .github/scripts/check-nightly-release.test.cjs \
+              .github/scripts/thread-transfer-report.test.cjs \
+              .github/scripts/vercel-deployment-output.test.cjs \
+              .github/scripts/workflow-credentials.test.cjs
+          fi
+
+          if [[ "$CHANGES_RELEASE_SMOKE" != "false" ]]; then
+            run_check bash scripts/ci/run-step.sh release-smoke "Exercise release-only workflow steps" \
+              node scripts/release-smoke.ts
+          fi
+
+          # Run Rust last so knip has usually finished; cap Cargo jobs to protect the 8.5 GiB memory budget.
+          if [[ "$CHANGES_RUST" != "false" ]]; then
+            for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
+              run_check bash scripts/ci/run-step.sh "rust-fmt-$crate" "Check Rust formatting ($crate)" \
+                cargo fmt --manifest-path "native/$crate/Cargo.toml" -- --check
+            done
+            for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
+              run_check env CARGO_BUILD_JOBS=2 bash scripts/ci/run-step.sh "rust-test-$crate" "Test Rust crate ($crate)" \
+                cargo test --locked --manifest-path "native/$crate/Cargo.toml"
+            done
+          fi
+
+          exit "$status"
+          LANE
+          )
+
+          python3 -B scripts/ci/run-lanes.py \
+            --reports-dir "$RUNNER_TEMP/ci-reports" \
+            --github-output "$GITHUB_OUTPUT" \
+            --lane lint-rest "Check (lint)" 480 "$lint_rest_script" \
+            --lane knip "Check unused code" 300 "$knip_script" \
+            --lane static-misc "Static checks and Rust" 1800 "$static_misc_script"
+
+      # Phase 1B: marketing typecheck (writes .astro/) and isolated ChatView.tsx lint (~7.2 GiB).
+      - name: Check marketing and ChatView
+        id: phase1b
+        timeout-minutes: 8
+        env:
+          RAYON_NUM_THREADS: "4"
+          TSRS_MAX_MEMORY: "2G"
+          MIMALLOC_PURGE_DELAY: "0"
         run: |
-          set -euo pipefail
-          for crate in resource-monitor kde-snap-shot hyprland-snap-shot; do
-            bash scripts/ci/run-step.sh "rust-test-$crate" "Test Rust crate ($crate)" \
-              cargo test --locked --manifest-path "native/$crate/Cargo.toml"
-          done
-
-      - name: Test preview artifact validation
-        if: steps.changes.outputs.test != 'false'
-        timeout-minutes: 2
-        run: |
-          set -euo pipefail
-          bash scripts/ci/run-step.sh test-preview "Test preview artifact validation" \
-            python3 -B .github/scripts/stage-preview-bundle.test.py
-          bash scripts/ci/run-step.sh test-ci-summary "Test CI failure summary" \
-            python3 -B scripts/ci/failure-summary.test.py
-
-      - name: Test release checks
-        if: steps.changes.outputs.test != 'false'
-        timeout-minutes: 2
-        run: bash scripts/ci/run-step.sh test-release "Test release checks" node --test .github/scripts/asc-next-build-number.test.mjs .github/scripts/check-nightly-release.test.cjs .github/scripts/thread-transfer-report.test.cjs .github/scripts/vercel-deployment-output.test.cjs .github/scripts/workflow-credentials.test.cjs
+          set -uo pipefail
+          cpus=$(python3 -c 'import os; print(",".join(map(str, sorted(os.sched_getaffinity(0))[:4])))')
+          status=0
+          run_check() {
+            local rc=0
+            "$@" || rc=$?
+            if (( status == 0 && rc != 0 )); then status=$rc; fi
+          }
+          run_check bash scripts/ci/run-step.sh lint-marketing "Check marketing typecheck" \
+            vp run --filter @t3tools/marketing typecheck
+          run_check bash scripts/ci/run-step.sh lint-chatview "Check (ChatView lint)" \
+            taskset -c "$cpus" vp exec effect-tsgo vp lint --threads 1 apps/web/src/components/ChatView.tsx
+          exit "$status"
 
       # Only dispatched runs on main save this, so pull requests never evict each other's entries.
       - name: Restore Vitest module cache (check)
@@ -657,72 +634,358 @@ jobs:
           key: vitest-modules-check-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-${{ github.sha }}
           restore-keys: vitest-modules-check-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
 
-      # `changes` lists the affected packages, or nothing when all of them are.
-      - name: Test
-        if: steps.changes.outputs.test != 'false'
-        timeout-minutes: 10
+      # Phase 2A: builds (desktop/server + CLI exe) overlapped with @t3tools/client-runtime tests
+      # (measured ~5.1 GiB combined; client-runtime reads no dist outputs and is the sole Vitest lane).
+      - name: Build and client-runtime tests (parallel lanes)
+        id: phase2a
+        if: >-
+          steps.changes.outputs.build_desktop != 'false' ||
+          steps.changes.outputs.build_server != 'false' ||
+          steps.changes.outputs.test_server != 'false' ||
+          (steps.changes.outputs.test != 'false' && (
+            steps.changes.outputs.test_packages == '' ||
+            contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/client-runtime ')
+          ))
+        timeout-minutes: 14
         env:
+          CHANGES_BUILD_DESKTOP: ${{ steps.changes.outputs.build_desktop }}
+          CHANGES_BUILD_SERVER: ${{ steps.changes.outputs.build_server }}
+          CHANGES_TEST_SERVER: ${{ steps.changes.outputs.test_server }}
+          CHANGES_TEST: ${{ steps.changes.outputs.test }}
           TEST_PACKAGES: ${{ steps.changes.outputs.test_packages }}
-          # Cap workers per package (2 packages × 4 workers = 8) to fit the 10 GiB bair-h1 guest.
           VITEST_MAX_WORKERS: "4"
         run: |
           set -euo pipefail
-          other_filters=()
-          run_opencode=false
-          if [[ -z "${TEST_PACKAGES//[[:space:]]/}" ]]; then
-            other_filters=(--filter '!t3' --filter '!@t3tools/monorepo' --filter '!@t3tools/web' --filter '!@t3tools/provider-opencode')
-            run_opencode=true
-          else
-            read -ra test_packages <<< "$TEST_PACKAGES"
-            for package in "${test_packages[@]}"; do
-              if [[ "$package" == "@t3tools/provider-opencode" ]]; then
-                run_opencode=true
-              else
-                other_filters+=(--filter "$package")
-              fi
-            done
-          fi
+          lanes=()
 
+          if [[ "$CHANGES_BUILD_DESKTOP" != "false" || "$CHANGES_BUILD_SERVER" != "false" || "$CHANGES_TEST_SERVER" != "false" ]]; then
+            build_script=$(cat <<'LANE'
+          set -uo pipefail
           status=0
-          if ((${#other_filters[@]} > 0)); then
-            # The runner's trace writer can crash on surrogate pairs in test output.
-            bash scripts/ci/run-step.sh --safe-output test-packages "Test" \
-              vp run --parallel --concurrency-limit 2 "${other_filters[@]}" test || status=$?
+          # The desktop build includes the server package, which builds and bundles the web client.
+          if [[ "$CHANGES_BUILD_DESKTOP" != "false" ]]; then
+            bash scripts/ci/run-step.sh build-desktop "Build desktop pipeline" \
+              vp run --filter @t3tools/desktop build || status=$?
+            if (( status == 0 )); then
+              bash scripts/ci/run-step.sh verify-preload "Verify preload bundle output" \
+                node apps/desktop/scripts/verify-preload-bundle.mjs || status=$?
+            fi
+          elif [[ "$CHANGES_BUILD_SERVER" != "false" ]]; then
+            bash scripts/ci/run-step.sh build-server "Build server package" \
+              vp run --filter t3 build || status=$?
           fi
 
-          if [[ "$run_opencode" == true ]]; then
-            opencode_status=0
-            bash scripts/ci/run-step.sh --safe-output test-provider-opencode "Test (@t3tools/provider-opencode)" \
-              bash scripts/ci/with-trial-mv.sh vp run --filter '@t3tools/provider-opencode' test || opencode_status=$?
-            if ((status == 0)); then
-              status=$opencode_status
+          # Release-only otherwise; build-exe rejects imports a single-executable cannot resolve.
+          if (( status == 0 )) && [[ "$CHANGES_TEST_SERVER" != "false" ]]; then
+            cli_status=0
+            bash scripts/ci/run-step.sh build-cli-exe "Build CLI single-executable" \
+              node apps/server/scripts/cli.ts build-exe || cli_status=$?
+            if (( cli_status == 0 )); then
+              bash scripts/ci/run-step.sh verify-cli-exe "Verify CLI single-executable" \
+                apps/server/dist-exe/t3 --version || cli_status=$?
+            fi
+            rm -rf apps/server/dist-exe
+            if (( status == 0 && cli_status != 0 )); then status=$cli_status; fi
+          fi
+          exit "$status"
+          LANE
+            )
+            lanes+=(--lane build "Build pipeline" 720 "$build_script")
+          fi
+
+          run_client_runtime=false
+          if [[ "$CHANGES_TEST" != "false" ]]; then
+            if [[ -z "${TEST_PACKAGES//[[:space:]]/}" ]]; then
+              run_client_runtime=true
+            else
+              read -ra test_packages <<< "$TEST_PACKAGES"
+              for package in "${test_packages[@]}"; do
+                if [[ "$package" == "@t3tools/client-runtime" ]]; then
+                  run_client_runtime=true
+                fi
+              done
             fi
           fi
 
-          exit "$status"
+          if [[ "$run_client_runtime" == true ]]; then
+            client_runtime_script=$(cat <<'LANE'
+          set -uo pipefail
+          # The runner's trace writer can crash on surrogate pairs in test output.
+          bash scripts/ci/run-step.sh --safe-output test-client-runtime "Test (@t3tools/client-runtime)" \
+            vp run --filter '@t3tools/client-runtime' test --maxWorkers 4
+          LANE
+            )
+            lanes+=(--lane test-client-runtime "Test (@t3tools/client-runtime)" 600 "$client_runtime_script")
+          fi
 
-      - name: Test Web
-        if: steps.changes.outputs.test_web != 'false'
-        working-directory: apps/web
-        timeout-minutes: 15
+          if ((${#lanes[@]} > 0)); then
+            python3 -B scripts/ci/run-lanes.py \
+              --reports-dir "$RUNNER_TEMP/ci-reports" \
+              --github-output "$GITHUB_OUTPUT" \
+              "${lanes[@]}"
+          fi
+
+      - name: Ensure Electron launch dependencies
+        id: electron_deps
+        if: steps.changes.outputs.build_desktop != 'false' && steps.changes.outputs.desktop_launch != 'false'
+        uses: ./.github/actions/g3-ensure-apt
+        timeout-minutes: 5
+        with:
+          packages: >-
+            xvfb xauth fonts-liberation libgtk-3-0t64 libnss3 libnspr4 libatk1.0-0t64
+            libatk-bridge2.0-0t64 libcups2t64 libdrm2 libgbm1 libasound2t64 libxkbcommon0
+            libxcomposite1 libxdamage1 libxfixes3 libxrandr2
+
+      # Phase 2B: web browser shards (5.8 GiB) overlapped with boot-web, desktop launch smoke,
+      # web unit tests, desktop tests, and OpenCode trial sandbox tests (~7.9 GiB peak).
+      # When both lanes run Vitest, the second lane gets an isolated hardlinked fsModuleCache copy.
+      - name: Web tests, launch smoke, desktop and OpenCode tests (parallel lanes)
+        id: phase2b
+        if: >-
+          steps.changes.outputs.test_web != 'false' ||
+          steps.electron_deps.outcome == 'success' ||
+          (steps.changes.outputs.test != 'false' && (
+            steps.changes.outputs.test_packages == '' ||
+            contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/desktop ') ||
+            contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode ')
+          ))
+        timeout-minutes: 34
+        env:
+          CHANGES_TEST_WEB: ${{ steps.changes.outputs.test_web }}
+          CHANGES_TEST: ${{ steps.changes.outputs.test }}
+          TEST_PACKAGES: ${{ steps.changes.outputs.test_packages }}
+          ELECTRON_DEPS_OUTCOME: ${{ steps.electron_deps.outcome }}
+          VITEST_MAX_WORKERS: "4"
         run: |
           set -euo pipefail
-          # Run each suite in its own process to release the module graph between shards.
+          run_desktop_tests=false
+          run_opencode_tests=false
+          if [[ "$CHANGES_TEST" != "false" ]]; then
+            if [[ -z "${TEST_PACKAGES//[[:space:]]/}" ]]; then
+              run_desktop_tests=true
+              run_opencode_tests=true
+            else
+              read -ra test_packages <<< "$TEST_PACKAGES"
+              for package in "${test_packages[@]}"; do
+                if [[ "$package" == "@t3tools/desktop" ]]; then
+                  run_desktop_tests=true
+                elif [[ "$package" == "@t3tools/provider-opencode" ]]; then
+                  run_opencode_tests=true
+                fi
+              done
+            fi
+          fi
+          export RUN_DESKTOP_TESTS="$run_desktop_tests"
+          export RUN_OPENCODE_TESTS="$run_opencode_tests"
+
+          lanes=()
+          has_browser=false
+          if [[ "$CHANGES_TEST_WEB" != "false" ]]; then
+            has_browser=true
+            web_browser_script=$(cat <<'LANE'
+          set -uo pipefail
+          status=0
+          run_check() {
+            local rc=0
+            "$@" || rc=$?
+            if (( status == 0 && rc != 0 )); then status=$rc; fi
+          }
+          cd apps/web || exit 1
+          # Run each shard in its own process to release the module graph between shards.
           run_step="$GITHUB_WORKSPACE/scripts/ci/run-step.sh"
           reports="$RUNNER_TEMP/ci-reports"
-          # Cap unit workers on the 10 GiB bair-h1 guest without overriding browser --maxWorkers 3.
-          bash "$run_step" --safe-output web-unit "Test Web (unit)" \
-            vp test run --passWithNoTests --project unit --maxWorkers 4 \
-            --reporter=default --reporter=github-actions --reporter=json \
-            --outputFile.json="$reports/vitest-web-unit.json"
-          bash "$run_step" --safe-output web-browser-1 "Test Web (browser 1/2)" \
+          run_check bash "$run_step" --safe-output web-browser-1 "Test Web (browser 1/2)" \
             vp test run --passWithNoTests --project browser --maxWorkers 3 --shard 1/2 \
             --reporter=default --reporter=github-actions --reporter=json \
             --outputFile.json="$reports/vitest-web-browser-1.json"
-          bash "$run_step" --safe-output web-browser-2 "Test Web (browser 2/2)" \
+          run_check bash "$run_step" --safe-output web-browser-2 "Test Web (browser 2/2)" \
             vp test run --passWithNoTests --project browser --maxWorkers 3 --shard 2/2 \
             --reporter=default --reporter=github-actions --reporter=json \
             --outputFile.json="$reports/vitest-web-browser-2.json"
+          exit "$status"
+          LANE
+            )
+            lanes+=(--lane web-browser "Test Web (browser)" 900 "$web_browser_script")
+          fi
+
+          has_lane2=false
+          if [[ "$CHANGES_TEST_WEB" != "false" || "$ELECTRON_DEPS_OUTCOME" == "success" || "$run_desktop_tests" == true || "$run_opencode_tests" == true ]]; then
+            has_lane2=true
+          fi
+
+          export LANE_VITEST_CACHE_DIR=""
+          if [[ "$has_browser" == true && "$has_lane2" == true ]]; then
+            bash scripts/ci/vitest-cache.sh seed node_modules/.vitest-cache node_modules/.vite/vitest-cache-lane2
+            export LANE_VITEST_CACHE_DIR="$GITHUB_WORKSPACE/node_modules/.vite/vitest-cache-lane2"
+          fi
+
+          if [[ "$has_lane2" == true ]]; then
+            web_unit_smoke_script=$(cat <<'LANE'
+          set -uo pipefail
+          status=0
+          run_check() {
+            local rc=0
+            "$@" || rc=$?
+            if (( status == 0 && rc != 0 )); then status=$rc; fi
+          }
+          cache_args=()
+          if [[ -n "${LANE_VITEST_CACHE_DIR:-}" ]]; then
+            cache_args=(--fsModuleCachePath "$LANE_VITEST_CACHE_DIR")
+          fi
+
+          # Browser tests run source modules; this boots the production build.
+          if [[ "$CHANGES_TEST_WEB" != "false" ]]; then
+            run_check bash scripts/ci/run-step.sh boot-web "Boot built web client" \
+              node apps/web/scripts/verify-built-boot.ts
+          fi
+
+          # The release launch check, run unpackaged against the same old-state fixture.
+          if [[ "$ELECTRON_DEPS_OUTCOME" == "success" ]]; then
+            run_check bash scripts/ci/run-step.sh desktop-launch "Desktop launch smoke" \
+              bash -ceu 'electron=$(node -p "require(\"./apps/desktop/node_modules/electron\")"); exec xvfb-run -a node scripts/smoke-desktop-app.ts --executable "$electron" --app apps/desktop --artifacts-dir "$RUNNER_TEMP/desktop-launch-check"'
+          fi
+
+          if [[ "$CHANGES_TEST_WEB" != "false" ]]; then
+            run_check bash -ceu '
+              cd apps/web
+              exec bash "$GITHUB_WORKSPACE/scripts/ci/run-step.sh" --safe-output web-unit "Test Web (unit)" \
+                vp test run --passWithNoTests --project unit --maxWorkers 4 "$@" \
+                --reporter=default --reporter=github-actions --reporter=json \
+                --outputFile.json="$RUNNER_TEMP/ci-reports/vitest-web-unit.json"
+            ' _ "${cache_args[@]+"${cache_args[@]}"}"
+          fi
+
+          if [[ "$RUN_DESKTOP_TESTS" == true ]]; then
+            run_check bash scripts/ci/run-step.sh --safe-output test-desktop "Test (@t3tools/desktop)" \
+              vp run --filter '@t3tools/desktop' test --maxWorkers 4 "${cache_args[@]+"${cache_args[@]}"}"
+          fi
+
+          if [[ "$RUN_OPENCODE_TESTS" == true ]]; then
+            run_check bash scripts/ci/run-step.sh --safe-output test-provider-opencode "Test (@t3tools/provider-opencode)" \
+              bash scripts/ci/with-trial-mv.sh vp run --filter '@t3tools/provider-opencode' test --maxWorkers 4 "${cache_args[@]+"${cache_args[@]}"}"
+          fi
+
+          exit "$status"
+          LANE
+            )
+            lanes+=(--lane web-unit-smoke "Web unit, smoke, desktop and OpenCode tests" 1920 "$web_unit_smoke_script")
+          fi
+
+          if ((${#lanes[@]} > 0)); then
+            python3 -B scripts/ci/run-lanes.py \
+              --reports-dir "$RUNNER_TEMP/ci-reports" \
+              --github-output "$GITHUB_OUTPUT" \
+              "${lanes[@]}"
+          fi
+
+      - name: Upload desktop launch check
+        if: failure() && steps.phase2b.outcome == 'failure' && steps.changes.outputs.build_desktop != 'false' && steps.changes.outputs.desktop_launch != 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-launch-check
+          path: ${{ runner.temp }}/desktop-launch-check
+          if-no-files-found: ignore
+
+      # Phase 3: remaining workspace package tests. Mobile (~5.9 GiB) overlaps the remaining
+      # packages at concurrency 1 (~6.4 GiB peak); without mobile, remaining packages keep concurrency 2.
+      - name: Workspace package tests (parallel lanes)
+        id: phase3
+        if: steps.changes.outputs.test != 'false'
+        timeout-minutes: 12
+        env:
+          TEST_PACKAGES: ${{ steps.changes.outputs.test_packages }}
+          VITEST_MAX_WORKERS: "4"
+        run: |
+          set -euo pipefail
+          run_mobile=false
+          run_rest=false
+          if [[ -z "${TEST_PACKAGES//[[:space:]]/}" ]]; then
+            run_mobile=true
+            run_rest=true
+          else
+            read -ra test_packages <<< "$TEST_PACKAGES"
+            for package in "${test_packages[@]}"; do
+              case "$package" in
+                @t3tools/mobile)
+                  run_mobile=true
+                  ;;
+                @t3tools/client-runtime|@t3tools/desktop|@t3tools/provider-opencode)
+                  ;;
+                *)
+                  run_rest=true
+                  ;;
+              esac
+            done
+          fi
+
+          lanes=()
+          if [[ "$run_mobile" == true ]]; then
+            mobile_script=$(cat <<'LANE'
+          set -uo pipefail
+          bash scripts/ci/run-step.sh --safe-output test-mobile "Test (@t3tools/mobile)" \
+            vp run --filter '@t3tools/mobile' test --maxWorkers 4
+          LANE
+            )
+            lanes+=(--lane test-mobile "Test (@t3tools/mobile)" 600 "$mobile_script")
+          fi
+
+          export LANE_VITEST_CACHE_DIR=""
+          export REST_CONCURRENCY=2
+          if [[ "$run_mobile" == true && "$run_rest" == true ]]; then
+            bash scripts/ci/vitest-cache.sh seed node_modules/.vitest-cache node_modules/.vite/vitest-cache-lane3
+            export LANE_VITEST_CACHE_DIR="$GITHUB_WORKSPACE/node_modules/.vite/vitest-cache-lane3"
+            export REST_CONCURRENCY=1
+          fi
+
+          if [[ "$run_rest" == true ]]; then
+            rest_script=$(cat <<'LANE'
+          set -uo pipefail
+          other_filters=()
+          if [[ -z "${TEST_PACKAGES//[[:space:]]/}" ]]; then
+            other_filters=(
+              --filter '!t3'
+              --filter '!@t3tools/monorepo'
+              --filter '!@t3tools/web'
+              --filter '!@t3tools/provider-opencode'
+              --filter '!@t3tools/client-runtime'
+              --filter '!@t3tools/desktop'
+              --filter '!@t3tools/mobile'
+            )
+          else
+            read -ra test_packages <<< "$TEST_PACKAGES"
+            for package in "${test_packages[@]}"; do
+              case "$package" in
+                @t3tools/mobile|@t3tools/client-runtime|@t3tools/desktop|@t3tools/provider-opencode)
+                  ;;
+                *)
+                  other_filters+=(--filter "$package")
+                  ;;
+              esac
+            done
+          fi
+          cache_args=()
+          if [[ -n "${LANE_VITEST_CACHE_DIR:-}" ]]; then
+            cache_args=(--fsModuleCachePath "$LANE_VITEST_CACHE_DIR")
+          fi
+          bash scripts/ci/run-step.sh --safe-output test-packages "Test" \
+            vp run --parallel --concurrency-limit "$REST_CONCURRENCY" "${other_filters[@]}" test \
+            --maxWorkers 4 "${cache_args[@]+"${cache_args[@]}"}"
+          LANE
+            )
+            lanes+=(--lane test-packages "Test (remaining workspace packages)" 600 "$rest_script")
+          fi
+
+          if ((${#lanes[@]} > 0)); then
+            python3 -B scripts/ci/run-lanes.py \
+              --reports-dir "$RUNNER_TEMP/ci-reports" \
+              --github-output "$GITHUB_OUTPUT" \
+              "${lanes[@]}"
+          fi
+
+      - name: Merge Vitest module cache (check)
+        if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (steps.changes.outputs.test != 'false' || steps.changes.outputs.test_web != 'false')
+        timeout-minutes: 1
+        run: bash scripts/ci/vitest-cache.sh merge node_modules/.vitest-cache node_modules/.vite/vitest-cache-lane2 node_modules/.vite/vitest-cache-lane3
 
       - name: Save Vitest module cache (check)
         if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (steps.changes.outputs.test != 'false' || steps.changes.outputs.test_web != 'false')
@@ -735,7 +998,7 @@ jobs:
       - name: Reset Vitest module cache for server
         if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && steps.changes.outputs.test_server != 'false' && (steps.changes.outputs.test != 'false' || steps.changes.outputs.test_web != 'false') }}
         timeout-minutes: 1
-        run: rm -rf node_modules/.vitest-cache
+        run: rm -rf node_modules/.vitest-cache node_modules/.vite/vitest-cache-lane2 node_modules/.vite/vitest-cache-lane3
 
       # Only dispatched runs on main save this, so pull requests never evict each other's entries.
       - name: Restore Vitest module cache (server)
@@ -748,7 +1011,8 @@ jobs:
           restore-keys: vitest-modules-server-all-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
 
       # Running Vitest directly with `--fileParallelism` keeps workers warm instead of
-      # spawning 576 cold processes.
+      # spawning 576 cold processes. 12 workers stay ~1 GiB below the 8.5 GiB ceiling
+      # on the 16-vCPU, 10 GiB guest while cutting server suite wall time.
       - name: Test Server
         id: test_server
         if: ${{ !cancelled() && steps.pr_assets.outcome == 'success' && steps.linux_deps.outcome == 'success' && steps.setup_deps.outcome == 'success' && steps.changes.outputs.test_server != 'false' && steps.playwright_version.outcome == 'success' && steps.chromium_cache.outcome != 'failure' && steps.chromium_install.outcome != 'failure' && steps.server_chromium.outcome == 'success' && steps.chromium_deps.outcome == 'success' }}
@@ -762,7 +1026,7 @@ jobs:
           set -euo pipefail
           reports="$RUNNER_TEMP/ci-reports"
           bash "$GITHUB_WORKSPACE/scripts/ci/run-step.sh" --safe-output test-server "Test Server" \
-            vp test run --fileParallelism --maxWorkers 8 \
+            vp test run --fileParallelism --maxWorkers 12 \
             --reporter=default --reporter=github-actions --reporter=json \
             --outputFile.json="$reports/vitest-test-server.json"
 
