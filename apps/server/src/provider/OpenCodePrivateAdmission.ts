@@ -284,7 +284,11 @@ async function pin(
     try {
       handle = await NodeFSP.open(isRoot ? path : fdChild(current!, name), DIR_FLAGS);
     } catch (e) {
-      return !isRoot && errCode(e) === "ENOENT" ? "missing" : "unsafe";
+      return !isRoot && errCode(e) === "ENOENT"
+        ? (await dirsIntact(pinned, uid))
+          ? "missing"
+          : "unsafe"
+        : "unsafe";
     }
     stack.use(handle);
     const strict = !isRoot && STRICT_DIRS.has(name);
@@ -368,21 +372,42 @@ async function stopState(chain: PinnedChain, uid: bigint) {
     : ("clear" as const);
 }
 
-async function readSwitchOnDisk(
+async function checkStopOnDisk(
   home: string,
   uid: bigint,
-  hooks: TestHooks,
-  expired: boolean,
-): Promise<Uint8Array | OpenCodePrivateRefusalReason> {
+  expectedState?: PinnedChain,
+): Promise<"clear" | "private-stopped" | "private-check-failed"> {
   try {
     await using stack = new AsyncDisposableStack();
     const state = await pin(stack, home, STATE_PATH, uid);
     if (state === "unsafe") return "private-check-failed";
-    if (state !== "missing") {
-      const stop = await stopState(state, uid);
-      if (stop !== "clear") return stop;
+    if (state === "missing") return expectedState ? "private-check-failed" : "clear";
+    const stop = await stopState(state, uid);
+    if (stop !== "clear") return stop;
+    if (
+      expectedState &&
+      (state.pinned.length !== expectedState.pinned.length ||
+        state.pinned.some(
+          (e, i) =>
+            e.info.dev !== expectedState.pinned[i]!.info.dev ||
+            e.info.ino !== expectedState.pinned[i]!.info.ino,
+        ))
+    ) {
+      return "private-check-failed";
     }
-    if (expired) return "receipt-expired";
+    return "clear";
+  } catch {
+    return "private-check-failed";
+  }
+}
+
+async function readPolicyOnDisk(
+  home: string,
+  uid: bigint,
+  hooks: TestHooks,
+): Promise<Uint8Array | OpenCodePrivateRefusalReason> {
+  try {
+    await using stack = new AsyncDisposableStack();
     const cfg = await pin(stack, home, [".config", "uit-agent"], uid);
     if (typeof cfg === "string") return cfg === "missing" ? "private-off" : "private-check-failed";
     const file = await readSafeFile(cfg, "opencode-private.json", uid, "policy", hooks);
@@ -394,6 +419,21 @@ async function readSwitchOnDisk(
   } catch {
     return "private-check-failed";
   }
+}
+
+async function readSwitchOnDisk(
+  home: string,
+  uid: bigint,
+  hooks: TestHooks,
+  expired: boolean,
+): Promise<Uint8Array | OpenCodePrivateRefusalReason> {
+  const firstStop = await checkStopOnDisk(home, uid);
+  if (firstStop !== "clear") return firstStop;
+  if (expired) return "receipt-expired";
+  const policy = await readPolicyOnDisk(home, uid, hooks);
+  const secondStop = await checkStopOnDisk(home, uid);
+  if (secondStop !== "clear") return secondStop;
+  return policy;
 }
 
 async function spendAndReadReceipt(
@@ -429,6 +469,8 @@ async function spendAndReadReceipt(
     const waitingPath = fdChild(admissions.handle, file);
     const usedPath = fdChild(used.handle, file);
     await hooks?.beforeLink?.();
+    const preLinkStop = await checkStopOnDisk(home, uid, state);
+    if (preLinkStop !== "clear") return preLinkStop;
     if (!(await dirsIntact(allDirs, uid))) return "private-check-failed";
     let waitingInfo: NodeFS.BigIntStats;
     try {
@@ -457,28 +499,34 @@ async function spendAndReadReceipt(
     }
 
     // After link succeeds, every subsequent failure leaves the used entry spent.
+    let result: Uint8Array | OpenCodePrivateRefusalReason;
     try {
       await hooks?.afterLink?.();
       await NodeFSP.unlink(waitingPath);
       await hooks?.afterUnlink?.();
       await admissions.handle.sync();
       await used.handle.sync();
+      if (!(await dirsIntact(allDirs, uid))) {
+        result = "private-check-failed";
+      } else {
+        const read = await readSafeFile(used, file, uid, "receipt", hooks, {
+          dev: waitingInfo.dev,
+          ino: waitingInfo.ino,
+          isFile: waitingInfo.isFile(),
+        });
+        if (typeof read === "string") {
+          result =
+            read === "unsafe" || read === "oversize" ? "receipt-malformed" : "private-check-failed";
+        } else {
+          result = (await dirsIntact(admissions.pinned, uid)) ? read : "private-check-failed";
+        }
+      }
     } catch {
-      return "private-check-failed";
+      result = "private-check-failed";
     }
-    if (!(await dirsIntact(allDirs, uid))) return "private-check-failed";
-
-    const read = await readSafeFile(used, file, uid, "receipt", hooks, {
-      dev: waitingInfo.dev,
-      ino: waitingInfo.ino,
-      isFile: waitingInfo.isFile(),
-    });
-    if (typeof read === "string") {
-      return read === "unsafe" || read === "oversize"
-        ? "receipt-malformed"
-        : "private-check-failed";
-    }
-    return (await dirsIntact(admissions.pinned, uid)) ? read : "private-check-failed";
+    const finalStop = await checkStopOnDisk(home, uid, state);
+    if (finalStop !== "clear") return finalStop;
+    return result;
   } catch {
     return "private-check-failed";
   }

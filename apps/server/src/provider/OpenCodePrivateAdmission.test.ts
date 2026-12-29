@@ -800,6 +800,131 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("OpenCodePrivat
     },
   );
 
+  it.effect("stop during policy read", () =>
+    Effect.gen(function* () {
+      const fx = yield* makeFixture();
+      yield* expectRefusal(
+        fx.readSwitch(undefined, {
+          afterRead: async (k) => {
+            if (k === "policy") await write600(fx.stopFile, "");
+          },
+        }),
+        "private-stopped",
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("stop during policy read from missing state dir", () =>
+    Effect.gen(function* () {
+      const fx = yield* makeFixture();
+      yield* Effect.promise(() => NodeFSP.rm(fx.stateDir, { recursive: true }));
+      yield* expectRefusal(
+        fx.readSwitch(undefined, {
+          afterRead: async (k) => {
+            if (k !== "policy") return;
+            await NodeFSP.mkdir(fx.stateDir, { mode: 0o700 });
+            await NodeFSP.chmod(fx.stateDir, 0o700);
+            await write600(fx.stopFile, "");
+          },
+        }),
+        "private-stopped",
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("stop during bad policy read", () =>
+    Effect.gen(function* () {
+      const fx = yield* makeFixture();
+      const createStop = {
+        afterRead: async (k: "policy" | "receipt") => {
+          if (k === "policy") await write600(fx.stopFile, "");
+        },
+      };
+      yield* writeSec(fx.policyFile, '{"schema":1,"enabled":true,"extra":1}');
+      yield* expectRefusal(fx.readSwitch(undefined, createStop), "private-stopped", "bad-policy");
+      yield* Effect.promise(() => NodeFSP.unlink(fx.stopFile));
+
+      yield* writeSec(
+        fx.policyFile,
+        JSON.stringify({ ...BASE_POLICY, expiresAt: "2027-02-01T15:01:00.000Z" }),
+      );
+      yield* expectRefusal(
+        fx.readSwitch(undefined, createStop),
+        "private-stopped",
+        "expired-policy",
+      );
+      yield* Effect.promise(() => NodeFSP.unlink(fx.stopFile));
+
+      yield* writeSec(fx.policyFile, VECTOR_POLICY);
+      yield* expectRefusal(
+        fx.readSwitch({ expectedPolicySha256: "0".repeat(64) }, createStop),
+        "private-stopped",
+        "changed-policy",
+      );
+      yield* Effect.promise(() => NodeFSP.unlink(fx.stopFile));
+
+      yield* expectRefusal(
+        fx.readSwitch(undefined, {
+          afterRead: async (k) => {
+            if (k !== "policy") return;
+            await NodeFSP.appendFile(fx.policyFile, " ");
+            await write600(fx.stopFile, "");
+          },
+        }),
+        "private-stopped",
+        "failed-policy-read",
+      );
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("unsafe second stop check during policy read", () =>
+    Effect.gen(function* () {
+      const fx = yield* makeFixture();
+      yield* expectRefusal(
+        fx.readSwitch(undefined, {
+          afterRead: async (k) => {
+            if (k === "policy") await NodeFSP.chmod(fx.stateDir, 0o000);
+          },
+        }),
+        "private-check-failed",
+      ).pipe(Effect.ensuring(chmod(fx.stateDir, 0o700)));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("stop before link leaves receipt unspent", () =>
+    Effect.gen(function* () {
+      const fx = yield* makeFixture();
+      const staged = yield* fx.stage("stop-before-link");
+      yield* expectRefusal(
+        fx.consume(staged.facts, {
+          beforeLink: () => write600(fx.stopFile, ""),
+        }),
+        "private-stopped",
+      );
+      assert.isTrue(yield* exists(fx.waiting(staged.key)));
+      assert.isFalse(yield* exists(fx.used(staged.key)));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("stop during receipt read keeps receipt spent", () =>
+    Effect.gen(function* () {
+      const fx = yield* makeFixture();
+      const staged = yield* fx.stage("stop-during-receipt-read");
+      yield* expectRefusal(
+        fx.consume(staged.facts, {
+          afterRead: async (k) => {
+            if (k === "receipt") await write600(fx.stopFile, "");
+          },
+        }),
+        "private-stopped",
+      );
+      assert.isFalse(yield* exists(fx.waiting(staged.key)));
+      assert.isTrue(yield* exists(fx.used(staged.key)));
+      yield* Effect.promise(() => NodeFSP.unlink(fx.stopFile));
+      yield* expectRefusal(fx.consume(staged.facts), "receipt-reused");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect(
     "leaks no paths or values in refusals or logs and leaves the public path untouched",
     () => {
