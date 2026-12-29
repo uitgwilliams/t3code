@@ -1,6 +1,6 @@
 import type { RoleRoutingScope } from "@t3tools/contracts/roleRouting";
 import { useGT } from "gt-react";
-import { useState } from "react";
+import { type Ref, useState } from "react";
 import { Button } from "~/components/ui/button";
 import type { HistoryRow, RoleWrites, WriteStatus } from "./types";
 
@@ -43,16 +43,19 @@ export function ChangeReason({
   value,
   onChange,
   placeholder,
+  inputRef,
 }: {
   readonly value: string;
   readonly onChange: (value: string) => void;
   readonly placeholder?: string | undefined;
+  readonly inputRef?: Ref<HTMLInputElement> | undefined;
 }) {
   const gt = useGT();
   return (
     <label className="block text-xs font-medium text-muted-foreground">
       {gt`Reason`}
       <input
+        ref={inputRef}
         value={value}
         onChange={(event) => onChange(event.target.value)}
         placeholder={placeholder}
