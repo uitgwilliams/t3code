@@ -1,3 +1,4 @@
+import * as NodeUtil from "node:util";
 import {
   CommandId,
   MessageId,
@@ -198,6 +199,8 @@ const isThreadLaunchError = Schema.is(ThreadLaunchService.ThreadLaunchError);
 const isOrchestratorThreadMovedError = Schema.is(OrchestratorThreadMovedError);
 const PROMPT_TOO_LONG = "The filled-in prompt is too long.";
 const GATE_TIMEOUT = "60 seconds";
+const GATE_RETRY_DELAY = "5 minutes";
+const GATE_RETRY_WINDOW_MS = 60 * 60 * 1000;
 const WEBHOOK_DELIVERY_RETENTION = 50;
 const WEBHOOK_DEDUPE_DELIVERY_RETENTION = 20;
 const WEBHOOK_FILTERED_DELIVERY_RETENTION = 20;
@@ -2203,7 +2206,7 @@ export const layer = Layer.effectContext(
         Effect.asVoid,
       );
 
-    // Passed: exit 0. Skipped: any other exit. A string: the command could not finish.
+    // Exit 0 passes, exit 1 skips. Other results return a gate error.
     const checkGate = Effect.fn("ScheduledTaskService.checkGate")(function* (
       task: ScheduledTask,
       script: string,
@@ -2259,7 +2262,15 @@ export const layer = Layer.effectContext(
       );
       if (Result.isFailure(result)) return `Gate script could not run: ${result.failure.message}`;
       if (result.success.timedOut) return `Gate script timed out after ${GATE_TIMEOUT}.`;
-      return result.success.code === 0 ? "passed" : "skipped";
+      const { code, stderr } = result.success;
+      if (code === 0) return "passed";
+      if (code === 1) return "skipped";
+      const reason =
+        code === null
+          ? "Gate script was ended by a signal"
+          : `Gate script exited with code ${code}`;
+      const detail = NodeUtil.stripVTControlCharacters(stderr).trim().slice(0, 300).trimEnd();
+      return detail === "" ? `${reason}.` : `${reason}: ${detail}`;
     });
 
     const finishOccurrence = Effect.fn("ScheduledTaskService.finishOccurrence")(function* (
@@ -3210,14 +3221,33 @@ export const layer = Layer.effectContext(
         const checksGate =
           trigger === "scheduled" && timerRetry === undefined && active.gateScript !== undefined;
         if (checksGate && active.gateScript !== undefined) {
-          const gate = yield* checkGate(active, active.gateScript);
+          const once = active.schedule.type === "once" ? active.schedule : null;
+          const retryDeadline =
+            once === null ? null : Date.parse(once.runAt) + GATE_RETRY_WINDOW_MS;
+          // The original slot may run on reconnect. Only a saved gate retry can expire.
+          const expiredGateError =
+            retryDeadline !== null &&
+            active.nextRunAt !== once?.runAt &&
+            active.lastRunStatus === "failed" &&
+            DateTime.toEpochMillis(startedAt) > retryDeadline
+              ? active.lastRunError
+              : null;
+          const gate = expiredGateError ?? (yield* checkGate(active, active.gateScript));
           if (gate !== "passed") {
+            // A clock step back during the gate must not offer the skipped slot again.
+            const checkedAt = DateTime.max(startedAt, yield* localNow);
+            const retryAt = DateTime.addDuration(checkedAt, GATE_RETRY_DELAY);
+            const gateError = gate === "skipped" ? undefined : gate;
             yield* rescheduleMissedRun(
               active,
-              // A clock step back during the gate must not offer the skipped slot again.
-              DateTime.max(startedAt, yield* localNow),
-              "gate script did not pass",
-              gate === "skipped" ? undefined : gate,
+              checkedAt,
+              gateError === undefined ? "gate script did not pass" : "gate script failed",
+              gateError,
+              gateError !== undefined &&
+                retryDeadline !== null &&
+                DateTime.toEpochMillis(retryAt) <= retryDeadline
+                ? iso(retryAt)
+                : undefined,
             );
             return {
               task: active,
@@ -4191,8 +4221,9 @@ export const layer = Layer.effectContext(
       now: DateTime.DateTime,
       reason = "missed",
       runError?: string,
+      gateRetryAt?: string,
     ) {
-      const next = nextRunAt(task, now, task.nextRunAt);
+      const next = gateRetryAt ?? nextRunAt(task, now, task.nextRunAt);
       yield* Effect.logInfo("Skipping schedule task run", {
         taskId: task.id,
         reason,

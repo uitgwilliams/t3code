@@ -1,4 +1,6 @@
-import { expect, it, vi } from "@effect/vitest";
+import { describe, expect, it, vi } from "@effect/vitest";
+import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   CommandId,
   EventId,
@@ -19,6 +21,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -47,6 +50,7 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as ProcessRunner from "../processRunner.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as Scheduler from "../scheduling/Scheduler.ts";
@@ -54,6 +58,69 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as ServerSettings from "../serverSettings.ts";
 
 const decodeUpsertInput = Schema.decodeUnknownEffect(ScheduledTaskUpsertInput);
+
+describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("shell gates", () => {
+  it.effect.each([
+    { script: "exit 0", error: null, launches: 2 },
+    { script: "exit 1", error: null, launches: 1 },
+    { script: "exit 2", error: /^Gate script exited with code 2\b/, launches: 1 },
+    { script: "exit 126", error: /^Gate script exited with code 126\b/, launches: 1 },
+    { script: "exit 127", error: /^Gate script exited with code 127\b/, launches: 1 },
+    { script: "kill -TERM $$", error: /^Gate script could not run:/, launches: 1 },
+    {
+      script: "echo stdout; printf '  details %05000d\\n' 0 >&2; exit 2",
+      error: /^Gate script exited with code 2: details 0{292}$/,
+      launches: 1,
+    },
+  ])("records a repeating gate's result for $script", ({ script, error, launches }) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00Z"));
+      const count = yield* Ref.make(0);
+      const processRunner = yield* ProcessRunner.ProcessRunner;
+      const serviceLayer = makeScheduledTaskServiceLayer({
+        processRunner,
+        decorateLaunch: (real) => ({
+          ...real,
+          isNonGitProject: () => Effect.succeed(false),
+          launch: (input) =>
+            Ref.updateAndGet(count, (n) => n + 1).pipe(
+              Effect.map((n) => makeStubLaunchResult(ThreadId.make(`thread-gate-${n}`), input)),
+            ),
+        }),
+      });
+      yield* Effect.gen(function* () {
+        const service = yield* ScheduledTaskService.ScheduledTaskService;
+        const { task } = yield* service.upsert(
+          yield* decodeUpsertInput({
+            title: "Gated task",
+            prompt: "Check progress",
+            enabled: true,
+            gateScript: script,
+            schedule: { type: "interval", everyMs: 60_000 },
+            projectId: "project-gated",
+            workspaceStrategy: { type: "existing_worktree", worktreePath: "/" },
+            modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+            runtimeMode: "full-access",
+            interactionMode: "default",
+          }),
+        );
+        expect((yield* service.runNow({ id: task.id })).task.lastRunStatus).toBe("succeeded");
+        yield* TestClock.adjust("66 seconds");
+        const updated = yield* service.subscribeList().pipe(
+          Stream.flatMap(({ tasks }) => Stream.fromIterable(tasks)),
+          Stream.filter((current) => current.nextRunAt !== task.nextRunAt),
+          Stream.runHead,
+          Effect.map(Option.getOrThrow),
+        );
+        expect(updated.nextRunAt).toBe("2026-07-01T09:02:00.000Z");
+        expect(updated.lastRunStatus).toBe(error === null ? "succeeded" : "failed");
+        if (error === null) expect(updated.lastRunError).toBeNull();
+        else expect(updated.lastRunError).toMatch(error);
+        expect(yield* Ref.get(count)).toBe(launches);
+      }).pipe(Effect.provide(serviceLayer));
+    }).pipe(Effect.provide(ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer)))),
+  );
+});
 const modelRouteDeps = Layer.mergeAll(
   ServerSettings.layerTest(),
   Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
@@ -879,12 +946,17 @@ const withClockPolls = <A, E, R>(
   use: (
     pollAt: (time: string) => Effect.Effect<number, ScheduledTaskError>,
     task: Effect.Effect<ScheduledTask | undefined, ScheduledTaskError>,
+    edit: (
+      changes: Partial<ScheduledTaskUpsertInput>,
+    ) => Effect.Effect<unknown, ScheduledTaskError>,
   ) => Effect.Effect<A, E, R>,
+  processRunner?: ProcessRunner.ProcessRunner["Service"],
 ) =>
   Effect.gen(function* () {
     const launches = yield* Ref.make(0);
     const runDueWork = yield* Ref.make<Effect.Effect<void>>(Effect.void);
     const serviceLayer = makeScheduledTaskServiceLayer({
+      ...(processRunner === undefined ? {} : { processRunner }),
       // Capture the poll pass: a jump of the test clock would poll at every tick in between.
       scheduler: {
         register: (name, work) =>
@@ -907,19 +979,22 @@ const withClockPolls = <A, E, R>(
     });
     return yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
-      yield* service.upsert(
-        yield* decodeUpsertInput({
-          title: "Recurring",
-          prompt: "Check progress",
-          enabled: true,
-          schedule,
-          projectId: "project-clock",
-          workspaceStrategy: { type: "root" },
-          modelSelection: { instanceId: "codex", model: "gpt-5.4" },
-          runtimeMode: "full-access",
-          interactionMode: "default",
-        }),
-      );
+      const input = yield* decodeUpsertInput({
+        title: "Recurring",
+        prompt: "Check progress",
+        enabled: true,
+        schedule,
+        projectId: "project-clock",
+        workspaceStrategy:
+          processRunner === undefined
+            ? { type: "root" }
+            : { type: "existing_worktree", worktreePath: "/" },
+        ...(processRunner === undefined ? {} : { gateScript: "test -f ready" }),
+        modelSelection: { instanceId: "codex", model: "gpt-5.4" },
+        runtimeMode: "full-access",
+        interactionMode: "default",
+      });
+      const { task } = yield* service.upsert(input);
       return yield* use(
         (time) =>
           TestClock.setTime(Date.parse(time)).pipe(
@@ -928,9 +1003,107 @@ const withClockPolls = <A, E, R>(
             Effect.andThen(Ref.get(launches)),
           ),
         service.list().pipe(Effect.map(({ tasks }) => tasks[0])),
+        (changes) => service.upsert({ ...input, id: task.id, ...changes }),
       );
     }).pipe(Effect.provide(serviceLayer));
   });
+
+it.effect.each([
+  "retry",
+  "expired",
+  "late error",
+  "skip",
+  "edit",
+  "timeout",
+  "spawn failure",
+] as const)("handles a one-time gate outcome: %s", (scenario) =>
+  Effect.gen(function* () {
+    const runAt = "2026-07-01T09:01:00.000Z";
+    const retryAt = "2026-07-01T09:06:00.000Z";
+    const afterHour = "2026-07-01T10:01:01.000Z";
+    yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00Z"));
+    const attempts = yield* Ref.make(0);
+    const entered = yield* Deferred.make<void>();
+    const release = yield* Deferred.make<void>();
+    yield* withClockPolls(
+      { type: "once", runAt },
+      (pollAt, readTask, edit) =>
+        Effect.gen(function* () {
+          expect(yield* pollAt(scenario === "late error" ? afterHour : runAt)).toBe(0);
+          if (scenario === "edit") {
+            yield* Deferred.await(entered);
+            yield* TestClock.adjust("1 second");
+            yield* edit({ gateScript: null, prompt: "Edited" });
+            yield* Deferred.succeed(release, undefined);
+            expect(yield* pollAt("2026-07-01T09:01:02.000Z")).toBe(1);
+            expect(yield* readTask).toMatchObject({
+              prompt: "Edited",
+              lastRunStatus: "succeeded",
+              nextRunAt: null,
+            });
+            return;
+          }
+          const afterGate = yield* readTask;
+          if (scenario === "skip") {
+            expect(afterGate).toMatchObject({ lastRunStatus: "never", nextRunAt: null });
+            expect(yield* pollAt(retryAt)).toBe(0);
+            expect(yield* Ref.get(attempts)).toBe(1);
+            return;
+          }
+          expect(afterGate).toMatchObject({
+            lastRunStatus: "failed",
+            nextRunAt: scenario === "late error" ? null : retryAt,
+          });
+          if (scenario === "late error" || scenario === "expired") {
+            expect(yield* pollAt(afterHour)).toBe(0);
+            expect(yield* readTask).toMatchObject({
+              lastRunStatus: "failed",
+              lastRunError: afterGate?.lastRunError,
+              nextRunAt: null,
+            });
+            expect(yield* Ref.get(attempts)).toBe(1);
+          } else {
+            expect(yield* pollAt("2026-07-01T09:05:59.000Z")).toBe(0);
+            expect(yield* pollAt(retryAt)).toBe(1);
+            expect(yield* readTask).toMatchObject({
+              lastRunStatus: "succeeded",
+              lastRunError: null,
+              nextRunAt: null,
+            });
+            expect(yield* pollAt(afterHour)).toBe(1);
+            expect(yield* Ref.get(attempts)).toBe(2);
+          }
+        }),
+      {
+        run: () =>
+          Effect.gen(function* () {
+            const attempt = yield* Ref.updateAndGet(attempts, (n) => n + 1);
+            if (scenario === "edit") {
+              yield* Deferred.succeed(entered, undefined);
+              yield* Deferred.await(release);
+            }
+            if (scenario === "spawn failure" && attempt === 1) {
+              return yield* new ProcessRunner.ProcessSpawnError({
+                command: "shell",
+                argumentCount: 1,
+                cause: "unavailable",
+              });
+            }
+            return {
+              stdout: "",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(attempt > 1 ? 0 : scenario === "skip" ? 1 : 2),
+              timedOut: scenario === "timeout" && attempt === 1,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            };
+          }),
+      },
+    );
+  }),
+);
 
 it.effect("a recurring task keeps running after the clock was briefly ahead", () =>
   Effect.gen(function* () {
