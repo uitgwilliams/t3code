@@ -1980,3 +1980,187 @@ it("keeps read-only feedback and a running read-only check across a revision-onl
   await expect.element(dialog.getByText("Draft is valid for this scope.")).toBeVisible();
   await expect.element(validateButton).toBeEnabled();
 });
+
+it("keeps Reason focus and enables Apply when a review transition frame fires before typing", async () => {
+  await page.viewport(1280, 720);
+  const onValidateDraft = vi.fn(async () => ({ status: "valid" as const, errors: [] }));
+
+  await using screen = await render(
+    editableRoles({ revision: 6, hashPrefix: "abcdef01", onValidateDraft }),
+  );
+  const dialog = page.getByRole("dialog");
+  await userEvent.selectOptions(
+    dialog.getByRole("combobox", { name: "Draft strategy" }),
+    "neon-then-codex",
+  );
+
+  const pendingFrames: FrameRequestCallback[] = [];
+  using _raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => {
+    pendingFrames.push(callback);
+    return pendingFrames.length;
+  });
+
+  await userEvent.click(dialog.getByRole("button", { name: "Check draft and review plan" }));
+  await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+
+  const reasonInput = dialog.getByRole("textbox", { name: "Reason" });
+  const applyButton = dialog.getByRole("button", { name: "Apply", exact: true });
+  (reasonInput.element() as HTMLInputElement).focus();
+  // Simulate the delayed frame landing after Reason is focused and before the first keystroke.
+  for (const frame of pendingFrames.splice(0)) {
+    frame(0);
+  }
+  expect(document.activeElement).toBe(reasonInput.element());
+
+  await userEvent.keyboard("Require fresh check");
+  await expect.element(reasonInput).toHaveValue("Require fresh check");
+  await expect.element(applyButton).toBeEnabled();
+
+  // Re-check plan unmounts its own button on success; a pending frame must not steal focus either.
+  await screen.rerender(editableRoles({ revision: 6, hashPrefix: "fedcba98", onValidateDraft }));
+  await userEvent.click(dialog.getByRole("button", { name: "Re-check plan" }));
+  await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+  (reasonInput.element() as HTMLInputElement).focus();
+  for (const frame of pendingFrames.splice(0)) {
+    frame(0);
+  }
+  expect(document.activeElement).toBe(reasonInput.element());
+  await expect.element(applyButton).toBeEnabled();
+});
+
+it.each([
+  ["double Enter", "{Enter}", "{Enter}"],
+  ["double Space", " ", " "],
+  ["held Enter", "{Enter>3/}", null],
+] as const)(
+  "never focuses Apply or saves on %s from Re-check plan with a reason present",
+  async (_label, firstKey, secondKey) => {
+    await page.viewport(1280, 720);
+    const setRole = vi.fn(async () => "saved" as const);
+    const onValidateDraft = vi.fn(async () => ({ status: "valid" as const, errors: [] }));
+
+    await using screen = await render(
+      editableRoles({ revision: 6, hashPrefix: "abcdef01", onValidateDraft, setRole }),
+    );
+    const dialog = page.getByRole("dialog");
+    await userEvent.selectOptions(
+      dialog.getByRole("combobox", { name: "Draft strategy" }),
+      "neon-then-codex",
+    );
+    await userEvent.click(dialog.getByRole("button", { name: "Check draft and review plan" }));
+    await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+
+    const reasonInput = dialog.getByRole("textbox", { name: "Reason" });
+    const applyButton = dialog.getByRole("button", { name: "Apply", exact: true });
+    await userEvent.type(reasonInput, "Keep live rules safe");
+    await expect.element(applyButton).toBeEnabled();
+
+    await screen.rerender(
+      editableRoles({ revision: 6, hashPrefix: "fedcba98", onValidateDraft, setRole }),
+    );
+    const recheckButton = dialog.getByRole("button", { name: "Re-check plan" });
+    await expect.element(recheckButton).toBeEnabled();
+    await userEvent.keyboard("{Tab}");
+    expect(document.activeElement).toBe(recheckButton.element());
+
+    await userEvent.keyboard(firstKey);
+    expect(setRole).toHaveBeenCalledTimes(0);
+    await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+    if (secondKey !== null) {
+      await userEvent.keyboard(secondKey);
+    }
+
+    expect(setRole).toHaveBeenCalledTimes(0);
+    const liveNow = dialog.getByRole("region", { name: "Live now" }).element();
+    expect(document.activeElement).toBe(liveNow);
+    await expect.element(reasonInput).toHaveValue("Keep live rules safe");
+
+    await userEvent.keyboard("{Tab}");
+    expect(document.activeElement).toBe(reasonInput.element());
+    await userEvent.keyboard("{Tab}");
+    expect(document.activeElement).toBe(applyButton.element());
+    await userEvent.keyboard("{Enter}");
+    await expect.element(dialog.getByText("Roles updated", { exact: true })).toBeVisible();
+    expect(setRole).toHaveBeenCalledTimes(1);
+  },
+);
+
+it("keeps kept Reason safe and requires deliberate Tab to Apply on draft-to-review", async () => {
+  await page.viewport(1280, 720);
+  const setRole = vi.fn(async () => "saved" as const);
+  let nextValidation: RoleRoutingValidateDraftResult | null = { status: "valid", errors: [] };
+  const onValidateDraft = vi.fn(async () => nextValidation);
+
+  await using screen = await render(
+    editableRoles({ revision: 6, hashPrefix: "abcdef01", onValidateDraft, setRole }),
+  );
+  const dialog = page.getByRole("dialog");
+  await userEvent.selectOptions(
+    dialog.getByRole("combobox", { name: "Draft strategy" }),
+    "neon-then-codex",
+  );
+  await userEvent.click(dialog.getByRole("button", { name: "Check draft and review plan" }));
+  await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+
+  await userEvent.type(dialog.getByRole("textbox", { name: "Reason" }), "Keep review reason");
+
+  for (const [firstKey, secondKey] of [
+    ["{Enter}", "{Enter}"],
+    [" ", " "],
+    ["{Enter>3/}", null],
+  ] as const) {
+    await userEvent.click(dialog.getByRole("button", { name: "Back" }));
+    const checkButton = dialog.getByRole("button", { name: "Check draft and review plan" });
+    await expect.element(checkButton).toBeEnabled();
+    (checkButton.element() as HTMLButtonElement).focus();
+
+    await userEvent.keyboard(firstKey);
+    expect(setRole).toHaveBeenCalledTimes(0);
+    await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+    if (secondKey !== null) {
+      await userEvent.keyboard(secondKey);
+    }
+
+    expect(setRole).toHaveBeenCalledTimes(0);
+    expect(document.activeElement).toBe(dialog.getByRole("region", { name: "Live now" }).element());
+    await expect
+      .element(dialog.getByRole("textbox", { name: "Reason" }))
+      .toHaveValue("Keep review reason");
+  }
+
+  // A failed re-check with a reason present keeps Apply disabled and never saves.
+  await screen.rerender(
+    editableRoles({ revision: 6, hashPrefix: "fedcba98", onValidateDraft, setRole }),
+  );
+  nextValidation = null;
+  const recheckButton = dialog.getByRole("button", { name: "Re-check plan" });
+  (recheckButton.element() as HTMLButtonElement).focus();
+  await userEvent.keyboard("{Enter}");
+  await expect
+    .element(dialog.getByText("Could not validate draft on this environment."))
+    .toBeVisible();
+  await userEvent.keyboard("{Enter}");
+  expect(setRole).toHaveBeenCalledTimes(0);
+  await expect.element(dialog.getByRole("button", { name: "Apply", exact: true })).toBeDisabled();
+  await expect
+    .element(dialog.getByRole("textbox", { name: "Reason" }))
+    .toHaveValue("Keep review reason");
+
+  // Mouse re-check focuses Live now without drawing a focus ring.
+  nextValidation = { status: "valid", errors: [] };
+  await userEvent.click(recheckButton);
+  await expect.element(dialog.getByText("Draft is valid for this scope")).toBeVisible();
+  const liveNow = dialog.getByRole("region", { name: "Live now" }).element();
+  expect(document.activeElement).toBe(liveNow);
+  expect(getComputedStyle(liveNow).outlineStyle).toBe("none");
+
+  await userEvent.keyboard("{Tab}");
+  expect(document.activeElement).toBe(dialog.getByRole("textbox", { name: "Reason" }).element());
+  await userEvent.keyboard("{Tab}");
+  expect(document.activeElement).toBe(
+    dialog.getByRole("button", { name: "Apply", exact: true }).element(),
+  );
+  await userEvent.keyboard("{Enter}");
+  await expect.element(dialog.getByText("Roles updated", { exact: true })).toBeVisible();
+  expect(setRole).toHaveBeenCalledTimes(1);
+});

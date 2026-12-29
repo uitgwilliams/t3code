@@ -111,15 +111,13 @@ function totalDiskRate(sample: HostMonitorSample, key: "readBytesPerSec" | "writ
   return Number.isFinite(total) ? total : null;
 }
 
-export function appendMonitorHistory(
-  history: MonitorHistory,
-  sample: HostMonitorSample,
-): MonitorHistory {
-  const time = sample.sampledAtMs;
-  const lastRecent = history.recent.at(-1);
-  if (lastRecent?.sampledAtMs === time) return history;
-  const point = {
-    sampledAtMs: time,
+export type MonitorHistoryPoint = MonitorHistory["recent"][number];
+
+const minuteMs = 60_000;
+
+export function monitorHistoryPoint(sample: HostMonitorSample): MonitorHistoryPoint {
+  return {
+    sampledAtMs: sample.sampledAtMs,
     cpuUtilization: sample.cpu.utilization,
     cpuTempC: sample.cpu.packageTempC,
     cpuClockMhz: sample.cpu.clockMhz,
@@ -131,15 +129,31 @@ export function appendMonitorHistory(
     diskReadBytesPerSec: totalDiskRate(sample, "readBytesPerSec"),
     diskWriteBytesPerSec: totalDiskRate(sample, "writeBytesPerSec"),
   };
-  const minuteMs = 60_000;
+}
+
+export function appendMonitorRecentPoint(
+  recent: MonitorHistory["recent"],
+  point: MonitorHistoryPoint,
+): MonitorHistory["recent"] {
+  const time = point.sampledAtMs;
+  if (recent.at(-1)?.sampledAtMs === time) return recent;
+  return [
+    ...recent
+      .filter(({ sampledAtMs }) => sampledAtMs > time - 15 * minuteMs && sampledAtMs < time)
+      .slice(-449),
+    point,
+  ];
+}
+
+export function appendMonitorHistoryPoint(
+  history: MonitorHistory,
+  point: MonitorHistoryPoint,
+): MonitorHistory {
+  const time = point.sampledAtMs;
+  if (history.recent.at(-1)?.sampledAtMs === time) return history;
   const bucket = Math.floor(time / minuteMs);
   return {
-    recent: [
-      ...history.recent
-        .filter(({ sampledAtMs }) => sampledAtMs > time - 15 * minuteMs && sampledAtMs < time)
-        .slice(-449),
-      point,
-    ],
+    recent: appendMonitorRecentPoint(history.recent, point),
     minute: [
       ...history.minute.filter(({ sampledAtMs }) => {
         const previousBucket = Math.floor(sampledAtMs / minuteMs);
@@ -148,6 +162,14 @@ export function appendMonitorHistory(
       point,
     ],
   };
+}
+
+export function appendMonitorHistory(
+  history: MonitorHistory,
+  sample: HostMonitorSample,
+): MonitorHistory {
+  if (history.recent.at(-1)?.sampledAtMs === sample.sampledAtMs) return history;
+  return appendMonitorHistoryPoint(history, monitorHistoryPoint(sample));
 }
 
 const monitorMachine = Schema.Struct({
