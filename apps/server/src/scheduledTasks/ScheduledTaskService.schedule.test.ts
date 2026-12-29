@@ -66,10 +66,24 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")("shell gates", 
     { script: "exit 2", error: /^Gate script exited with code 2\b/, launches: 1 },
     { script: "exit 126", error: /^Gate script exited with code 126\b/, launches: 1 },
     { script: "exit 127", error: /^Gate script exited with code 127\b/, launches: 1 },
-    { script: "kill -TERM $$", error: /^Gate script could not run:/, launches: 1 },
     {
-      script: "echo stdout; printf '  details %05000d\\n' 0 >&2; exit 2",
-      error: /^Gate script exited with code 2: details 0{292}$/,
+      script: "kill -TERM $$",
+      error: /^Gate script was ended by a signal or its exit status could not be read\.$/,
+      launches: 1,
+    },
+    {
+      script: "echo stdout; printf '  details %05000d\\nreal error\\n' 0 >&2; exit 2",
+      error: /^Gate script exited with code 2: 0{289} real error$/,
+      launches: 1,
+    },
+    {
+      script: "printf '  \\033[31mprogress\\033[0m\\r\\tbroken\\007\\n  pipe\\n' >&2; exit 2",
+      error: /^Gate script exited with code 2: progress broken pipe$/,
+      launches: 1,
+    },
+    {
+      script: "printf '%0201d😀%0299d' 0 0 >&2; exit 2",
+      error: /^Gate script exited with code 2: 0{299}$/,
       launches: 1,
     },
   ])("records a repeating gate's result for $script", ({ script, error, launches }) =>
@@ -949,6 +963,7 @@ const withClockPolls = <A, E, R>(
     edit: (
       changes: Partial<ScheduledTaskUpsertInput>,
     ) => Effect.Effect<unknown, ScheduledTaskError>,
+    sql: SqlClient.SqlClient,
   ) => Effect.Effect<A, E, R>,
   processRunner?: ProcessRunner.ProcessRunner["Service"],
 ) =>
@@ -979,6 +994,7 @@ const withClockPolls = <A, E, R>(
     });
     return yield* Effect.gen(function* () {
       const service = yield* ScheduledTaskService.ScheduledTaskService;
+      const sql = yield* SqlClient.SqlClient;
       const input = yield* decodeUpsertInput({
         title: "Recurring",
         prompt: "Check progress",
@@ -1004,13 +1020,16 @@ const withClockPolls = <A, E, R>(
           ),
         service.list().pipe(Effect.map(({ tasks }) => tasks[0])),
         (changes) => service.upsert({ ...input, id: task.id, ...changes }),
+        sql,
       );
     }).pipe(Effect.provide(serviceLayer));
   });
 
 it.effect.each([
   "retry",
-  "expired",
+  "late retry passes",
+  "late retry errors",
+  "late coordinator hold",
   "late error",
   "skip",
   "edit",
@@ -1021,14 +1040,29 @@ it.effect.each([
     const runAt = "2026-07-01T09:01:00.000Z";
     const retryAt = "2026-07-01T09:06:00.000Z";
     const afterHour = "2026-07-01T10:01:01.000Z";
+    const afterLateRetry = "2026-07-01T10:06:01.000Z";
     yield* TestClock.setTime(Date.parse("2026-07-01T09:00:00Z"));
     const attempts = yield* Ref.make(0);
     const entered = yield* Deferred.make<void>();
     const release = yield* Deferred.make<void>();
     yield* withClockPolls(
       { type: "once", runAt },
-      (pollAt, readTask, edit) =>
+      (pollAt, readTask, edit, sql) =>
         Effect.gen(function* () {
+          if (scenario === "late coordinator hold") {
+            // Seed the slot restored after a failed manual dispatch of a held occurrence.
+            const task = Option.getOrThrow(Option.fromUndefinedOr(yield* readTask));
+            yield* sql`UPDATE scheduled_tasks SET next_run_at = ${retryAt},
+              last_run_at = ${runAt}, last_run_status = 'failed', last_run_error = 'Dispatch failed'
+              WHERE task_id = ${task.id}`;
+            expect(yield* pollAt(afterHour)).toBe(1);
+            expect(yield* readTask).toMatchObject({
+              lastRunStatus: "succeeded",
+              nextRunAt: null,
+            });
+            expect(yield* Ref.get(attempts)).toBe(1);
+            return;
+          }
           expect(yield* pollAt(scenario === "late error" ? afterHour : runAt)).toBe(0);
           if (scenario === "edit") {
             yield* Deferred.await(entered);
@@ -1054,23 +1088,31 @@ it.effect.each([
             lastRunStatus: "failed",
             nextRunAt: scenario === "late error" ? null : retryAt,
           });
-          if (scenario === "late error" || scenario === "expired") {
+          if (scenario === "late error" || scenario === "late retry errors") {
             expect(yield* pollAt(afterHour)).toBe(0);
             expect(yield* readTask).toMatchObject({
               lastRunStatus: "failed",
-              lastRunError: afterGate?.lastRunError,
+              lastRunError:
+                scenario === "late retry errors"
+                  ? "Gate script exited with code 3."
+                  : afterGate?.lastRunError,
               nextRunAt: null,
             });
-            expect(yield* Ref.get(attempts)).toBe(1);
+            if (scenario === "late retry errors") {
+              expect(yield* pollAt(afterLateRetry)).toBe(0);
+            }
+            expect(yield* Ref.get(attempts)).toBe(scenario === "late retry errors" ? 2 : 1);
           } else {
             expect(yield* pollAt("2026-07-01T09:05:59.000Z")).toBe(0);
-            expect(yield* pollAt(retryAt)).toBe(1);
+            expect(yield* pollAt(scenario === "late retry passes" ? afterHour : retryAt)).toBe(1);
             expect(yield* readTask).toMatchObject({
               lastRunStatus: "succeeded",
               lastRunError: null,
               nextRunAt: null,
             });
-            expect(yield* pollAt(afterHour)).toBe(1);
+            expect(
+              yield* pollAt(scenario === "late retry passes" ? afterLateRetry : afterHour),
+            ).toBe(1);
             expect(yield* Ref.get(attempts)).toBe(2);
           }
         }),
@@ -1089,10 +1131,19 @@ it.effect.each([
                 cause: "unavailable",
               });
             }
+            const code =
+              scenario === "late coordinator hold" ||
+              (attempt > 1 && scenario !== "late retry errors")
+                ? 0
+                : scenario === "skip"
+                  ? 1
+                  : attempt > 1
+                    ? 3
+                    : 2;
             return {
               stdout: "",
               stderr: "",
-              code: ChildProcessSpawner.ExitCode(attempt > 1 ? 0 : scenario === "skip" ? 1 : 2),
+              code: ChildProcessSpawner.ExitCode(code),
               timedOut: scenario === "timeout" && attempt === 1,
               stdoutTruncated: false,
               stderrTruncated: false,

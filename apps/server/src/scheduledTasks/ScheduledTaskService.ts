@@ -2247,7 +2247,7 @@ export const layer = Layer.effectContext(
           cwd: folder,
           timeout: GATE_TIMEOUT,
           timeoutBehavior: "timedOutResult",
-          maxOutputBytes: 4096,
+          maxOutputBytes: 64 * 1024,
           outputMode: "truncate",
         });
       const result = yield* runIn(cwd).pipe(
@@ -2260,16 +2260,26 @@ export const layer = Layer.effectContext(
         }),
         Effect.result,
       );
-      if (Result.isFailure(result)) return `Gate script could not run: ${result.failure.message}`;
+      if (Result.isFailure(result)) {
+        const { failure } = result;
+        if (failure._tag === "ProcessReadError" && failure.stream === "exitCode") {
+          return "Gate script was ended by a signal or its exit status could not be read.";
+        }
+        return `Gate script could not run: ${failure.message}`;
+      }
       if (result.success.timedOut) return `Gate script timed out after ${GATE_TIMEOUT}.`;
-      const { code, stderr } = result.success;
+      const { code, stderr, stderrTruncated } = result.success;
       if (code === 0) return "passed";
       if (code === 1) return "skipped";
-      const reason =
-        code === null
-          ? "Gate script was ended by a signal"
-          : `Gate script exited with code ${code}`;
-      const detail = NodeUtil.stripVTControlCharacters(stderr).trim().slice(0, 300).trimEnd();
+      const reason = `Gate script exited with code ${code}`;
+      if (stderrTruncated) return `${reason} (standard error truncated).`;
+      const normalized = NodeUtil.stripVTControlCharacters(stderr)
+        .replace(/[\p{Cc}\s]+/gu, " ")
+        .trim();
+      const start = Math.max(0, normalized.length - 300);
+      const detail = normalized
+        .slice(splitsSurrogatePair(normalized, start) ? start + 1 : start)
+        .trimStart();
       return detail === "" ? `${reason}.` : `${reason}: ${detail}`;
     });
 
@@ -3224,15 +3234,7 @@ export const layer = Layer.effectContext(
           const once = active.schedule.type === "once" ? active.schedule : null;
           const retryDeadline =
             once === null ? null : Date.parse(once.runAt) + GATE_RETRY_WINDOW_MS;
-          // The original slot may run on reconnect. Only a saved gate retry can expire.
-          const expiredGateError =
-            retryDeadline !== null &&
-            active.nextRunAt !== once?.runAt &&
-            active.lastRunStatus === "failed" &&
-            DateTime.toEpochMillis(startedAt) > retryDeadline
-              ? active.lastRunError
-              : null;
-          const gate = expiredGateError ?? (yield* checkGate(active, active.gateScript));
+          const gate = yield* checkGate(active, active.gateScript);
           if (gate !== "passed") {
             // A clock step back during the gate must not offer the skipped slot again.
             const checkedAt = DateTime.max(startedAt, yield* localNow);
