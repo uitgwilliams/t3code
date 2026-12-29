@@ -8,10 +8,7 @@ import {
   ScheduledTaskId,
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2DomainEvent,
-  OrchestrationV2InternalCommand,
-} from "@t3tools/contracts/orchestrationV2";
+import type { OrchestrationV2InternalCommand } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -775,13 +772,6 @@ describe("Spec: Queue and Holds", () => {
           failure: null,
           threadDisposition: "reusable",
         });
-      const awaitEvent = (pred: (event: OrchestrationV2DomainEvent) => boolean) =>
-        orchestrator.streamDomainEvents.pipe(
-          Stream.filter(pred),
-          Stream.take(1),
-          Stream.runDrain,
-          Effect.forkScoped,
-        );
       const send = (key: string, text: string, agent: boolean) =>
         threads.sendToThread({
           projectId,
@@ -795,11 +785,22 @@ describe("Spec: Queue and Holds", () => {
           createdBy: agent ? "agent" : "user",
           creationSource: agent ? "mcp" : "web",
         });
-      const firstRun = yield* awaitEvent(
-        (event) => event.type === "provider-turn.updated" && event.payload.status === "running",
-      );
+      const beforeFirstSend = yield* orchestrator.getThreadEventSequence(threadId);
       yield* send("active", "active", false);
-      yield* Fiber.join(firstRun);
+      yield* orchestrator
+        .streamStoredEventsFrom({
+          threadId,
+          afterSequence: beforeFirstSend,
+          eventType: "provider-turn.updated",
+        })
+        .pipe(
+          Stream.filter(
+            ({ event }) =>
+              event.type === "provider-turn.updated" && event.payload.status === "running",
+          ),
+          Stream.take(1),
+          Stream.runDrain,
+        );
       const [a1, a2] = [yield* send("a1", "agent one", true), yield* send("a2", "agent two", true)];
       const waiter = yield* threads
         .waitForThread({ projectId, threadId, runId: a2.run.id, timeoutMs: 60_000 })
