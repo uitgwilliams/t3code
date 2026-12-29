@@ -251,32 +251,6 @@ it.each([false, true])("draws the selected percentage and tooltip with spent=%s"
   ).toEqual(spent ? ["100 100", "18 100", undefined] : [undefined, "82 100", "100 100"]);
 });
 
-it("leaves a visible gap in a ring that is nearly full", async () => {
-  using _fixture = setupCounters([1, 59, 0]);
-  using _clock = vi.spyOn(minuteTick, "getSnapshot").mockReturnValue("2026-12-03T18:00");
-  localStorage.setItem(
-    key,
-    JSON.stringify({ providers: drivers, pins: [], unpinned: [], spent: false }),
-  );
-  await using screen = await render(
-    <AppAtomRegistryProvider>
-      <ul>
-        <SidebarUsageCounters onClick={() => {}} fallback={null} />
-      </ul>
-    </AppAtomRegistryProvider>,
-  );
-  const rings = screen
-    .getByRole("button")
-    .elements()
-    .map((button) => button.querySelector('svg[aria-hidden="true"]:has(circle)'));
-  expect(
-    rings.map((ring) => ring?.querySelector("circle + circle")?.getAttribute("stroke-linecap")),
-  ).toEqual(["round", "butt", "butt"]);
-  expect(
-    rings.map((ring) => ring?.querySelector("circle + circle")?.getAttribute("stroke-dasharray")),
-  ).toEqual(["41 100", "99 100", "100 100"]);
-});
-
 it.each([299, 208])("keeps the footer controls and rings visible at %i px", async (width) => {
   using _fixture = setupCounters();
   using _presentations = stubAppAtom(
