@@ -158,7 +158,11 @@ import {
   useQueuedRunEditSaving,
 } from "../../state/threadRun.ts";
 import { pendingReviewCommentsAtom, takeReviewComments } from "../../state/reviewComments.ts";
-import { environmentThreadDetails, sendMessage } from "../../state/threads.ts";
+import {
+  childThreadApprovalsAtom,
+  environmentThreadDetails,
+  sendMessage,
+} from "../../state/threads.ts";
 import {
   ComposerEditor,
   type ComposerEditorHandle,
@@ -188,6 +192,7 @@ import {
 } from "./AssistantCitationSheet.tsx";
 import { CompactBeforeSendControl, useCompactBeforeSend } from "./CompactBeforeSend.tsx";
 import { composerChips } from "./composerChips.ts";
+import { computeComposerFooterCap } from "./composerFooterCap.logic.ts";
 import { nextComposerTextSize } from "./composerTextSize.logic.ts";
 import {
   ComposerCommandMenu,
@@ -212,7 +217,7 @@ import {
 } from "./sendPresentation.ts";
 import { resolveComposerSendPresentation } from "./sendPresentation.ts";
 import { useFormattingLocale, useMessages } from "../../i18n/messages.ts";
-import { useThreadContentInsets } from "./embedWidth.ts";
+import { useScreenSize, useThreadContentInsets } from "./embedWidth.ts";
 import { PendingUserInputCard, StopOverlay } from "./RequestCards.tsx";
 import { useBarLineBeside } from "../../ui/bottomInsets.ts";
 
@@ -1861,6 +1866,13 @@ export const Composer = memo(function Composer(props: {
       )}
     </>
   );
+  const { height: screenHeight } = useScreenSize();
+  const isAndroid = Platform.OS === "android";
+  const childApprovalCount = useAtomValue(
+    childThreadApprovalsAtom(isAndroid && props.run ? props.threadRef : null),
+    (approvals) => approvals.length,
+  );
+  const footerCap = computeComposerFooterCap({ isAndroid, screenHeight, childApprovalCount });
   const outerLayout = useMemo(
     () => ({
       position: "absolute" as const,
@@ -1868,8 +1880,11 @@ export const Composer = memo(function Composer(props: {
       right: sides.right + 12,
       bottom: composerBottom,
       gap: 6,
+      ...(footerCap === undefined
+        ? {}
+        : { maxHeight: footerCap, justifyContent: "flex-end" as const }),
     }),
-    [sides.left, sides.right, composerBottom],
+    [sides.left, sides.right, composerBottom, footerCap],
   );
   const pillContainerLayout = useMemo(
     () => ({
