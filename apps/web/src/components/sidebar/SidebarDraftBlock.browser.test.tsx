@@ -190,6 +190,47 @@ it("keeps long project names clear of the discard button on touch screens", asyn
   }
 });
 
+it("keeps the project name visible on touch screens while the row or discard button has keyboard focus", async () => {
+  using stack = new DisposableStack();
+  const initial = useComposerDraftStore.getState();
+  stack.defer(() => useComposerDraftStore.setState(initial, true));
+  useComposerDraftStore.setState({
+    draftsByThreadKey: {},
+    draftThreadsByThreadKey: {},
+    logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+  });
+  const style = document.createElement("style");
+  // Exercise coarse-pointer styles without changing the shared browser page.
+  style.textContent = appCss
+    .replaceAll(/@media\s+not\s+(?:all\s+and\s+)?\(pointer:\s*coarse\)/g, "@media not all")
+    .replaceAll(/@media\s*\(pointer:\s*coarse\)/g, "@media all");
+  expect(style.textContent).not.toBe(appCss);
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  const environmentId = EnvironmentId.make("draft-touch-focus-environment");
+  const projectId = ProjectId.make("draft-touch-focus-project");
+  const projectName = "General";
+  const draftId = DraftId.make("draft-touch-focus");
+  initial.setProjectDraftThreadId(scopeProjectRef(environmentId, projectId), draftId);
+  initial.setPrompt(draftId, "Focus me");
+  await using screen = await render(
+    <SharedTooltipProvider>
+      <ul className="w-64">
+        <DraftBlock
+          projectDisplayNameByKey={new Map([[`${environmentId}:${projectId}`, projectName]])}
+        />
+      </ul>
+    </SharedTooltipProvider>,
+  );
+  const row = screen.getByRole("button", { name: /^Focus me/ });
+  const projectLabel = row.getByText(projectName);
+  (row.element() as HTMLElement).focus();
+  await userEvent.tab();
+  const discard = row.getByRole("button", { name: "Discard draft" });
+  await expect.element(discard).toHaveFocus();
+  await expect.element(projectLabel).toBeVisible();
+});
+
 it("does not re-render while typing in the open draft", async () => {
   const initial = useComposerDraftStore.getState();
   using _store = {

@@ -119,22 +119,43 @@ export function createPmMovePlanner(input: {
         .filter((key) => pms.some((pm) => pm.id === key && pm.pinnedAt == null)),
     ]),
   ];
+  let last: {
+    readonly activeId: string;
+    readonly target: PmDropTarget | "up" | "down";
+    readonly plan: PmDropPlan | null;
+  } | null = null;
+  const sameTarget = (
+    previous: PmDropTarget | "up" | "down",
+    next: PmDropTarget | "up" | "down",
+  ) => {
+    if (typeof next === "string" || typeof previous === "string") {
+      return next === previous;
+    }
+    return next.targetId === previous.targetId && next.placement === previous.placement;
+  };
   return (activeId: string, target: PmDropTarget | "up" | "down") => {
+    if (last !== null && last.activeId === activeId && sameTarget(last.target, target)) {
+      return last.plan;
+    }
     const index = pms.findIndex(({ id }) => id === activeId);
     const overId =
       typeof target === "string" ? pms[index + (target === "up" ? -1 : 1)]?.id : target.targetId;
-    if (index < 0 || overId === undefined) return null;
-    return planSidebarPmDrop({
-      pms,
-      deskKeys: input.deskKeys,
-      writableKeys,
-      keysById,
-      activeId,
-      overId,
-      ...(typeof target === "string" ? {} : { placement: target.placement }),
-      inactiveKeys: input.inactivePmKeys,
-      preferences: input.preferences,
-      manualOrder,
-    });
+    const plan =
+      index < 0 || overId === undefined
+        ? null
+        : planSidebarPmDrop({
+            pms,
+            deskKeys: input.deskKeys,
+            writableKeys,
+            keysById,
+            activeId,
+            overId,
+            ...(typeof target === "string" ? {} : { placement: target.placement }),
+            inactiveKeys: input.inactivePmKeys,
+            preferences: input.preferences,
+            manualOrder,
+          });
+    last = { activeId, target, plan };
+    return plan;
   };
 }
