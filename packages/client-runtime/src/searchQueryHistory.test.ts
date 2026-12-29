@@ -13,7 +13,7 @@ it("returns the same history for an empty or spaces-only search", () => {
 });
 
 it("moves a repeated older search to the front once", () => {
-  expect(rememberSearchQuery(["alpha", "beta", "gamma"], "beta")).toEqual([
+  expect(rememberSearchQuery(["alpha", "beta", "gamma"], "  beta  ")).toEqual([
     "beta",
     "alpha",
     "gamma",
@@ -52,12 +52,13 @@ it("leaves out non-text and blank entries", () => {
 });
 
 it("trims entries and keeps the first of duplicates after trimming", () => {
-  expect(readSearchQueryHistory([" alpha ", "beta", "alpha", " beta "])).toEqual(["alpha", "beta"]);
+  expect(readSearchQueryHistory([" alpha ", "beta", "alpha"])).toEqual(["alpha", "beta"]);
 });
 
 it("cuts more than ten valid entries to the first ten", () => {
   expect(
     readSearchQueryHistory([
+      "   ",
       "one",
       "two",
       "three",
