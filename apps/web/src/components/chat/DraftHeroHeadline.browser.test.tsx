@@ -1,4 +1,5 @@
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import type * as Context from "effect/Context";
@@ -40,9 +41,11 @@ import { act, render } from "../../../test/render";
 import { createMemoryHistory } from "@tanstack/react-router";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { AppRoot } from "~/AppRoot";
+import { environmentCatalog } from "~/connection/catalog";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { serverEnvironment } from "~/state/server";
 import { environmentSession } from "~/state/session";
 
 const fixture = vi.hoisted(() => ({
@@ -294,6 +297,16 @@ describe("Monitors docking", () => {
       }),
     );
     await expect.element(toggleMonitors()).toBeVisible();
+    await vi.waitFor(() =>
+      expect(
+        AsyncResult.getOrElse(
+          appAtomRegistry.get(
+            serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+          ),
+          () => null,
+        )?.source,
+      ).toBe("live"),
+    );
     return resources.move();
   }
 
@@ -755,6 +768,12 @@ describe("Monitors docking", () => {
   });
 
   it("stays open through a dropped connection", async () => {
+    let resetRegistry = false;
+    using _reset = {
+      [Symbol.dispose]: () => {
+        if (resetRegistry) appAtomRegistry.reset();
+      },
+    };
     await using _app = await setupDesktop();
     await popOutDocked();
     const previousTransport = Option.getOrNull(
@@ -765,32 +784,49 @@ describe("Monitors docking", () => {
     );
     const offline = Promise.withResolvers<void>();
     let dropped = false;
-    let reconnected = false;
-    let testFailed = true;
-    // Reconnect and finish the new session fetch before teardown restores real fetch.
-    const reconnect = async () => {
-      fixture.offline = null;
-      offline.resolve();
-      if (!dropped || reconnected) return;
-      reconnected = true;
-      await vi.waitFor(() => {
-        const snapshot = appAtomRegistry.get(
-          environmentSession.sessionSnapshotAtom(ENVIRONMENT_ID),
-        );
-        expect(snapshot._tag).toBe("Success");
-        expect(snapshot.waiting).toBe(false);
-        if (snapshot._tag === "Success") {
-          expect(snapshot.value.transport).not.toBe(previousTransport);
-        }
-      });
-    };
+    let settled = false;
     await using _online = {
       [Symbol.asyncDispose]: async () => {
         try {
-          await reconnect();
+          if (dropped && !settled) {
+            // Stop an unfinished reconnect and its session fetch before teardown restores real
+            // fetch, then reset the registry after unmount so the next test starts fresh.
+            resetRegistry = true;
+            await runAtomCommand(
+              appAtomRegistry,
+              environmentCatalog.setEnabled,
+              { environmentId: ENVIRONMENT_ID, enabled: false },
+              { reportFailure: false },
+            );
+            await vi.waitFor(() => {
+              expect(
+                Option.isNone(
+                  AsyncResult.getOrElse(
+                    appAtomRegistry.get(environmentSession.transportSessionAtom(ENVIRONMENT_ID)),
+                    () => Option.none(),
+                  ),
+                ),
+              ).toBe(true);
+              expect(
+                Option.isNone(
+                  appAtomRegistry.get(
+                    environmentSession.preparedConnectionValueAtom(ENVIRONMENT_ID),
+                  ),
+                ),
+              ).toBe(true);
+              expect(
+                AsyncResult.getOrElse(
+                  appAtomRegistry.get(environmentCatalog.stateAtom(ENVIRONMENT_ID)),
+                  () => null,
+                )?.phase,
+              ).toBe("available");
+            });
+          }
         } catch (error) {
-          if (!testFailed) throw error;
-          console.error("Failed to settle reconnect during cleanup:", error);
+          console.error("Failed to cancel reconnect during cleanup:", error);
+        } finally {
+          fixture.offline = null;
+          offline.resolve();
         }
       },
     };
@@ -803,9 +839,18 @@ describe("Monitors docking", () => {
     await vi.waitFor(() =>
       expect(popoutView().document.body.textContent).toContain("Server disconnected"),
     );
-    await reconnect();
+    fixture.offline = null;
+    offline.resolve();
+    await vi.waitFor(() => {
+      const snapshot = appAtomRegistry.get(environmentSession.sessionSnapshotAtom(ENVIRONMENT_ID));
+      expect(snapshot._tag).toBe("Success");
+      expect(snapshot.waiting).toBe(false);
+      if (snapshot._tag === "Success") {
+        expect(snapshot.value.transport).not.toBe(previousTransport);
+      }
+    });
+    settled = true;
     await vi.waitFor(() => expect(popoutView().document.body.textContent).toContain("Live"));
-    testFailed = false;
   });
 
   it("docks Monitors after access drops and returns when no window was left open", async () => {
