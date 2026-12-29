@@ -141,6 +141,55 @@ it("lays a right-to-left project name out right to left beside the draft preview
   await expect.element(screen.getByText(projectName)).toHaveAttribute("dir", "rtl");
 });
 
+it("keeps long project names clear of the discard button on touch screens", async () => {
+  using stack = new DisposableStack();
+  const initial = useComposerDraftStore.getState();
+  stack.defer(() => useComposerDraftStore.setState(initial, true));
+  useComposerDraftStore.setState({
+    draftsByThreadKey: {},
+    draftThreadsByThreadKey: {},
+    logicalProjectDraftThreadKeyByLogicalProjectKey: {},
+  });
+  const style = document.createElement("style");
+  // Exercise coarse-pointer styles without changing the shared browser page.
+  style.textContent = appCss.replaceAll(/@media\s*\(pointer:\s*coarse\)/g, "@media all");
+  expect(style.textContent).not.toBe(appCss);
+  document.head.append(style);
+  stack.defer(() => style.remove());
+  const environmentId = EnvironmentId.make("draft-touch-environment");
+  const names = [
+    "مشروع الموقع الجديد طويل للغاية للاختبار",
+    "A very long project name for testing truncation",
+  ];
+  const projectNames = new Map<string, string>();
+  for (const [index, name] of names.entries()) {
+    const projectId = ProjectId.make(`draft-touch-project-${index}`);
+    const draftId = DraftId.make(`draft-touch-${index}`);
+    projectNames.set(`${environmentId}:${projectId}`, name);
+    initial.setProjectDraftThreadId(scopeProjectRef(environmentId, projectId), draftId);
+    initial.setPrompt(draftId, `Draft ${index}`);
+  }
+  await using screen = await render(
+    <SharedTooltipProvider>
+      <ul className="w-64">
+        <DraftBlock projectDisplayNameByKey={projectNames} />
+      </ul>
+    </SharedTooltipProvider>,
+  );
+  for (const [index, name] of names.entries()) {
+    const row = screen.getByRole("button", { name: new RegExp(`^Draft ${index}`) });
+    const label = row.getByText(name).element();
+    const button = row.getByRole("button", { name: "Discard draft" }).element();
+    const range = document.createRange();
+    range.selectNodeContents(label);
+    const textRight = Math.min(
+      range.getBoundingClientRect().right,
+      label.getBoundingClientRect().right,
+    );
+    expect(textRight).toBeLessThanOrEqual(button.getBoundingClientRect().left);
+  }
+});
+
 it("does not re-render while typing in the open draft", async () => {
   const initial = useComposerDraftStore.getState();
   using _store = {

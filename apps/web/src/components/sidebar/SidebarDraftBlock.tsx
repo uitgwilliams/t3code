@@ -209,11 +209,13 @@ const SidebarDraftRow = memo(function SidebarDraftRow(props: {
             props.jumpLabel && JUMP_HINT_SLOT_CLASS_NAME,
           )}
         >
-          <span
-            className="max-w-full truncate text-xs text-secondary-label group-hover/sidebar-row:invisible group-focus-visible/sidebar-row:invisible group-has-[:focus-visible]/sidebar-row:invisible pointer-coarse:visible pointer-coarse:pe-5"
-            dir={props.projectDisplayName ? textDirection(props.projectDisplayName) : undefined}
-          >
-            {props.projectDisplayName}
+          <span className="max-w-full text-xs text-secondary-label group-hover/sidebar-row:invisible group-focus-visible/sidebar-row:invisible group-has-[:focus-visible]/sidebar-row:invisible pointer-coarse:visible pointer-coarse:pe-5">
+            <span
+              className="block truncate"
+              dir={props.projectDisplayName ? textDirection(props.projectDisplayName) : undefined}
+            >
+              {props.projectDisplayName}
+            </span>
           </span>
           <SharedTooltipTrigger
             render={
