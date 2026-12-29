@@ -116,13 +116,14 @@ function Counter({
             >
               <circle cx="15" cy="15" r="12.5" className="stroke-border" />
               {value > 0 && (
+                // Shorten the dash above 84% so round ends keep a visible gap that fills at each step.
                 <circle
                   cx="15"
                   cy="15"
                   r="12.5"
                   pathLength="100"
                   transform="rotate(-90 15 15)"
-                  strokeDasharray={`${value} 100`}
+                  strokeDasharray={`${value > 84 && value < 100 ? 84 + (value - 84) * 0.85 : value} 100`}
                   strokeLinecap="round"
                   className="stroke-muted-foreground"
                 />
