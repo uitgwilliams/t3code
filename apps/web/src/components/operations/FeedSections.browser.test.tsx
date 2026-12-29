@@ -1,0 +1,317 @@
+import { OPERATIONS_FEED_SCHEMA, type OperationsFeed } from "@t3tools/contracts/operations/feed";
+import { expect, it } from "vite-plus/test";
+import { render } from "../../../test/render";
+import { FeedSections } from "./FeedSections";
+
+const NOW = Date.parse("2026-03-04T16:15:00Z"); // Mar 4, 11:15 AM EST
+const FRESH_CHECK = "2026-03-04T16:12:00Z"; // Mar 4, 11:12 AM EST
+
+const baseFeed: OperationsFeed = {
+  schema: OPERATIONS_FEED_SCHEMA,
+  complete: true,
+  contentHash: "sample-hash",
+  sections: {
+    "Needs you": [
+      {
+        id: "row-1",
+        project: "Sample project",
+        kind: "decision",
+        summary: "Sample checker",
+        link: "t3-thread://v2/sample-environment/sample-thread",
+        openedAt: "2026-03-04T16:09:00Z",
+        ageSeconds: 360,
+        historical: true,
+      },
+    ],
+    Blocked: [
+      {
+        id: "row-1",
+        project: "Other sample",
+        kind: "waiting",
+        summary: "Sample approval",
+        link: "https://example.com/sample",
+        reasonKind: "external",
+        reason: "Waiting on review",
+        waitingUntil: "2026-03-06",
+      },
+      {
+        id: "row-2",
+        project: "Sample project",
+        kind: "waiting",
+        summary: "Sample follow-up",
+        link: null,
+        reasonKind: "manual",
+        reason: "Needs sign-off",
+        waitingUntil: null,
+      },
+    ],
+    Running: [
+      {
+        id: "row-1",
+        project: "Sample project",
+        kind: "worker",
+        summary: "Sample build",
+        link: null,
+        startedAt: "2026-03-04T13:15:00Z",
+      },
+      {
+        id: "row-1",
+        project: "Other sample",
+        kind: "worker",
+        summary: "Sample sync",
+        link: "https://example.com/sample-sync",
+        startedAt: "2026-03-02T16:15:00Z",
+      },
+    ],
+    Finished: [
+      {
+        id: "row-1",
+        project: "Sample project",
+        kind: "pr",
+        summary: "Sample release",
+        link: "https://example.com/sample-release",
+        finishedAt: "2026-03-04T15:30:00Z",
+        result: "merged",
+      },
+      {
+        id: "row-2",
+        project: "Other sample",
+        kind: "task",
+        summary: "Sample report",
+        link: null,
+        finishedAt: "2026-03-04T14:45:00Z",
+        result: "reported",
+      },
+    ],
+  },
+  sectionComplete: {
+    "Needs you": true,
+    Running: true,
+    Blocked: true,
+    Finished: true,
+  },
+  sectionUnavailable: {
+    "Needs you": [],
+    Running: [],
+    Blocked: [],
+    Finished: [],
+  },
+};
+
+function cleanText(element: Element): string {
+  return (element.textContent ?? "").replaceAll(/\p{Cf}/gu, "");
+}
+
+it("shows the four sections, the summary sentence, and the rows of a complete feed", async () => {
+  await using screen = await render(
+    <FeedSections feed={baseFeed} checkedAt={FRESH_CHECK} now={NOW} />,
+    { router: "/operations" },
+  );
+
+  for (const heading of ["Needs you", "Waiting", "Running", "Finished today"]) {
+    await expect.element(screen.getByRole("heading", { level: 2, name: heading })).toBeVisible();
+  }
+
+  const text = cleanText(screen.container);
+  expect(text).toContain("Updated 11:12 AM ET");
+  expect(text).toContain("1 thing needs you. 2 are waiting. 2 are running. 2 finished today.");
+  expect(text).toContain("Sample project · older item");
+  expect(text).toContain("6 min");
+  expect(text).toContain("Other sample · Waiting on review");
+  expect(text).toContain("until Mar 6");
+  expect(text).toContain("Sample build");
+  expect(text).toContain("3 hours");
+  expect(text).toContain("2 days");
+  expect(text).toContain("Sample project · merged");
+  expect(text).toContain("10:30 AM");
+  expect(text).toContain("Other sample · reported done");
+  expect(text).toContain("9:45 AM");
+  expect(text).toContain("Stuck work and missed dates are not tracked here yet.");
+
+  await expect
+    .element(screen.getByRole("heading", { level: 3, name: "Sample project" }))
+    .toBeVisible();
+  await expect
+    .element(screen.getByRole("heading", { level: 3, name: "Other sample" }))
+    .toBeVisible();
+});
+
+it('says "Nothing needs you." when an empty "Needs you" list is complete', async () => {
+  const feed: OperationsFeed = {
+    ...baseFeed,
+    sections: {
+      ...baseFeed.sections,
+      "Needs you": [],
+    },
+  };
+
+  await using screen = await render(
+    <FeedSections feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
+    { router: "/operations" },
+  );
+
+  const text = cleanText(screen.container);
+  expect(text).toContain("Nothing needs you.");
+  const needsYouSection = screen.getByRole("region", { name: "Needs you" });
+  expect(cleanText(needsYouSection.element())).toContain("Nothing here right now.");
+});
+
+it('never says "Nothing needs you." or "Nothing here right now." for an incomplete empty "Needs you" list', async () => {
+  const feed: OperationsFeed = {
+    ...baseFeed,
+    complete: false,
+    sections: {
+      ...baseFeed.sections,
+      "Needs you": [],
+    },
+    sectionComplete: {
+      ...baseFeed.sectionComplete,
+      "Needs you": false,
+    },
+    sectionUnavailable: {
+      ...baseFeed.sectionUnavailable,
+      "Needs you": ["The sample inbox could not be read."],
+    },
+  };
+
+  await using screen = await render(
+    <FeedSections feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
+    { router: "/operations" },
+  );
+
+  const allText = cleanText(screen.container);
+  expect(allText).toContain("What needs you could not be fully read.");
+  expect(allText).not.toContain("Nothing needs you.");
+
+  const needsYouSection = screen.getByRole("region", { name: "Needs you" });
+  const sectionText = cleanText(needsYouSection.element());
+  expect(sectionText).toContain("unknown");
+  expect(sectionText).toContain("Part of this list could not be read.");
+  expect(sectionText).toContain("The sample inbox could not be read.");
+  expect(sectionText).not.toContain("Nothing here right now.");
+});
+
+it("keeps rows for an incomplete list, prefixes with At least, and deduplicates unavailable lines", async () => {
+  const unavailableLine = "Sample queue could not be read.";
+  const feed: OperationsFeed = {
+    ...baseFeed,
+    complete: false,
+    sectionComplete: {
+      ...baseFeed.sectionComplete,
+      Blocked: false,
+    },
+    sectionUnavailable: {
+      ...baseFeed.sectionUnavailable,
+      Blocked: [unavailableLine, unavailableLine, "Second sample source timed out."],
+    },
+  };
+
+  await using screen = await render(
+    <FeedSections feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
+    { router: "/operations" },
+  );
+
+  const allText = cleanText(screen.container);
+  expect(allText).toContain("At least 2 are waiting.");
+
+  const waitingSection = screen.getByRole("region", { name: "Waiting" });
+  const sectionText = cleanText(waitingSection.element());
+  expect(sectionText).toContain("at least 2");
+  expect(sectionText).toContain("Sample approval");
+  expect(sectionText).toContain("Sample follow-up");
+  expect(sectionText).toContain("Part of this list could not be read.");
+  expect(sectionText).toContain("Second sample source timed out.");
+  expect(sectionText.split(unavailableLine).length - 1).toBe(1);
+});
+
+it('shows "time unknown" for unknown times and never "0" or "just now"', async () => {
+  const feed: OperationsFeed = {
+    ...baseFeed,
+    sections: {
+      "Needs you": [
+        {
+          id: "unknown-1",
+          project: "Sample project",
+          kind: "decision",
+          summary: "Sample checker",
+          link: null,
+          openedAt: null,
+          ageSeconds: null,
+        },
+      ],
+      Blocked: [],
+      Running: [
+        {
+          id: "unknown-2",
+          project: "Sample project",
+          kind: "worker",
+          summary: "Sample runner",
+          link: null,
+          startedAt: null,
+        },
+      ],
+      Finished: [
+        {
+          id: "unknown-3",
+          project: "Sample project",
+          kind: "task",
+          summary: "Sample outcome",
+          link: null,
+          finishedAt: null,
+          result: "unknown",
+        },
+      ],
+    },
+  };
+
+  await using screen = await render(
+    <FeedSections feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
+    { router: "/operations" },
+  );
+
+  for (const name of ["Needs you", "Running", "Finished today"]) {
+    const sectionText = cleanText(screen.getByRole("region", { name }).element());
+    expect(sectionText).toContain("time unknown");
+    expect(sectionText).not.toContain("just now");
+    expect(sectionText).not.toMatch(/\b0\b/);
+  }
+  const finishedText = cleanText(screen.getByRole("region", { name: "Finished today" }).element());
+  expect(finishedText).toContain("result unknown");
+});
+
+it("wires thread and https links without printing addresses and leaves unlinked rows plain", async () => {
+  await using screen = await render(
+    <FeedSections feed={baseFeed} checkedAt={FRESH_CHECK} now={NOW} />,
+    { router: "/operations" },
+  );
+
+  const threadLink = screen.getByRole("link", { name: "Sample checker" });
+  await expect.element(threadLink).toBeVisible();
+  expect(threadLink.element().getAttribute("href")).toBe("/sample-environment/sample-thread");
+
+  const webLink = screen.getByRole("link", { name: "Sample approval" });
+  await expect.element(webLink).toBeVisible();
+  expect(webLink.element().getAttribute("href")).toBe("https://example.com/sample");
+  expect(webLink.element().getAttribute("target")).toBe("_blank");
+  expect(webLink.element().getAttribute("rel")).toBe("noreferrer");
+
+  await expect.element(screen.getByText("Sample build")).toBeVisible();
+  await expect.element(screen.getByRole("link", { name: "Sample build" })).not.toBeInTheDocument();
+
+  const text = cleanText(screen.container);
+  expect(text).not.toContain("https://example.com");
+  expect(text).not.toContain("t3-thread://");
+});
+
+it("shows a warning when the check is 11 minutes old", async () => {
+  const staleCheck = "2026-03-04T16:04:00Z"; // 11 minutes before NOW (11:04 AM EST)
+
+  await using screen = await render(
+    <FeedSections feed={baseFeed} checkedAt={staleCheck} now={NOW} />,
+    { router: "/operations" },
+  );
+
+  const notice = screen.getByRole("status").filter({ hasText: "Out of date." });
+  await expect.element(notice).toBeVisible();
+  expect(cleanText(notice.element())).toBe("Out of date. Last read 11:04 AM ET.");
+});
