@@ -31,6 +31,7 @@ import type {
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   hasOpenCodeWriteTrialOption,
+  OPENCODE_TRIAL_SANDBOX_OPTION,
   type ProviderInteractionMode,
   type RuntimeMode,
 } from "@t3tools/contracts/providerPolicy";
@@ -71,6 +72,7 @@ import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import { OPENCODE_PRIVATE_SANDBOX_MODE } from "../provider/OpenCodePrivateAdmission.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -87,6 +89,13 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+
+const hasOpenCodePrivateSandboxOption = (selection: ModelSelection): boolean => {
+  const options = selection.options?.filter(
+    (option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION,
+  );
+  return options?.length === 1 && options[0]?.value === OPENCODE_PRIVATE_SANDBOX_MODE;
+};
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
 const BRANCH_NAME_TIMEOUT = "20 seconds";
@@ -829,6 +838,7 @@ const make = Effect.gen(function* () {
         },
       );
 
+      const isOpenCodePrivate = hasOpenCodePrivateSandboxOption(input.modelSelection);
       const requestedBranch = input.workspaceStrategy.branch;
       const generatedTemporaryBranch =
         input.workspaceStrategy.type === "worktree" && requestedBranch === undefined;
@@ -836,10 +846,12 @@ const make = Effect.gen(function* () {
       if (generatedTemporaryBranch) {
         const uuid = yield* randomUuidV4;
         branch = buildTemporaryWorktreeBranchName(() => uuid.replaceAll("-", ""));
-        const settings = yield* serverSettings.getSettings.pipe(
-          Effect.map((settings) => resolveProjectSettings(settings, input.projectId).settings),
-          Effect.orElseSucceed(() => null),
-        );
+        const settings = isOpenCodePrivate
+          ? null
+          : yield* serverSettings.getSettings.pipe(
+              Effect.map((settings) => resolveProjectSettings(settings, input.projectId).settings),
+              Effect.orElseSucceed(() => null),
+            );
         if (settings?.branchNamingMode === "static" || settings?.branchNamingMode === "custom") {
           branch = formatGeneratedBranchName(branch.slice(-8), {
             mode: settings.branchNamingMode,
@@ -856,6 +868,7 @@ const make = Effect.gen(function* () {
           : null;
       // The agent waits for this LLM call; start it now so it overlaps fetch, checkout and setup.
       const branchName =
+        !isOpenCodePrivate &&
         reused === undefined &&
         initialMessage !== undefined &&
         (input.workspaceStrategy.type === "worktree" || worktreePath !== null) &&
@@ -868,15 +881,17 @@ const make = Effect.gen(function* () {
           : null;
       if (branchName !== null) stopBranchName = Fiber.interrupt(branchName);
       if (input.workspaceStrategy.type === "worktree") {
-        const taskPlan = yield* taskFolders
-          .plan({
-            projectId: project.id,
-            repositories: input.workspaceStrategy.repositories,
-            // Nobody is there to choose repositories for a scheduled run.
-            uncapped: input.initialMessage?.scheduledTaskId !== undefined,
-            discoveredOptional: input.workspaceStrategy.discoveredOptional,
-          })
-          .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+        const taskPlan = yield* (
+          isOpenCodePrivate
+            ? Effect.succeed(null)
+            : taskFolders.plan({
+                projectId: project.id,
+                repositories: input.workspaceStrategy.repositories,
+                // Nobody is there to choose repositories for a scheduled run.
+                uncapped: input.initialMessage?.scheduledTaskId !== undefined,
+                discoveredOptional: input.workspaceStrategy.discoveredOptional,
+              })
+        ).pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
         // A plain project folder has no branch of its own to fetch or start from.
         const projectIsRepository = taskPlan === null || taskPlan.projectIsRepository;
         if (runId !== null) {
@@ -1160,6 +1175,7 @@ const make = Effect.gen(function* () {
       }
 
       if (
+        !isOpenCodePrivate &&
         reused === undefined &&
         worktreePath !== null &&
         branch !== null &&
@@ -1279,11 +1295,12 @@ const make = Effect.gen(function* () {
 
       const skipTrialSetup =
         worktreePath !== null &&
-        hasOpenCodeWriteTrialOption(input.modelSelection) &&
-        (yield* providerAdapters.get(input.modelSelection.instanceId).pipe(
-          Effect.map((adapter) => adapter.driver === "opencode"),
-          Effect.orElseSucceed(() => false),
-        ));
+        (isOpenCodePrivate ||
+          (hasOpenCodeWriteTrialOption(input.modelSelection) &&
+            (yield* providerAdapters.get(input.modelSelection.instanceId).pipe(
+              Effect.map((adapter) => adapter.driver === "opencode"),
+              Effect.orElseSucceed(() => false),
+            ))));
       if (!skipTrialSetup && runId !== null && worktreePath !== null) {
         yield* threads
           .dispatch({

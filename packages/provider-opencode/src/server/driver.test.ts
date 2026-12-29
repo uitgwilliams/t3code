@@ -31,12 +31,14 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as References from "effect/References";
+import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as HttpClient from "effect/http/HttpClient";
 import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as UrlParams from "effect/http/UrlParams";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
@@ -357,6 +359,56 @@ it.effect.each([
       assert.deepStrictEqual(refusalLogs, loggedReason === null ? [] : [{ reason: loggedReason }]);
       assert.lengthOf(serverStarts, startsBefore);
     }).pipe(Effect.provide(layer)),
+);
+
+const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
+
+it.effect("refuses opencode-private-rw-v1 before starting any OpenCode process", () =>
+  Effect.gen(function* () {
+    const { home } = yield* withIsolatedTrialHostEnv();
+    const host = yield* ProviderHost.ProviderHost;
+    let runtimeCalls = 0;
+    const fail = () =>
+      Effect.sync(() => (runtimeCalls += 1)).pipe(Effect.andThen(Effect.die("no opencode")));
+    const runtime = {
+      runOpenCodeCommand: fail,
+      startOpenCodeServerProcess: fail,
+      connectToOpenCodeServer: fail,
+    } as unknown as OpenCodeRuntime.OpenCodeRuntime["Service"];
+    const instance = yield* create({ serverUrl: "" }, noHttp, false, [
+      {
+        name: ProviderInstanceEnvironmentVariableName.make(OPENCODE_TRIAL_GO_API_KEY),
+        value: "trial-credential-fixture",
+        sensitive: true,
+      },
+    ]).pipe(
+      Effect.provideService(HostProcess.HomeDirectory, home),
+      Effect.provideService(OpenCodeRuntime.OpenCodeRuntime, runtime),
+      Effect.provideService(ProviderHost.ProviderHost, {
+        ...host,
+        readOpenCodeTrialConfig: Effect.succeed(admittedTrialConfig),
+      }),
+    );
+    const error = yield* instance.orchestrationAdapter
+      .openSession({
+        threadId: ThreadId.make("private-thread"),
+        providerSessionId: ProviderSessionId.make("private-session"),
+        modelSelection: {
+          instanceId: instance.instanceId,
+          model: "opencode-go/deepseek-v4.1-flash",
+          options: [
+            { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-private-rw-v1" },
+            { id: "variant", value: "high" },
+          ],
+        },
+        runtimePolicy: { runtimeMode: "full-access", interactionMode: "default", cwd: null },
+      })
+      .pipe(Effect.provideService(HostProcess.HomeDirectory, home), Effect.flip);
+    assert.strictEqual(error._tag, "ProviderAdapterOpenSessionError");
+    assert(isProviderAdapterProtocolError(error.cause));
+    assert.include(error.cause.detail, "supported mode");
+    assert.strictEqual(runtimeCalls, 0);
+  }).pipe(Effect.provide(layer)),
 );
 
 const bwrapAvailableForDriverTests = (() => {

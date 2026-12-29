@@ -723,6 +723,102 @@ it.effect.each([
 );
 
 it.live(
+  "skips branch naming, rename, setup scripts, and extra repositories for opencode-private-rw-v1",
+  () =>
+    withGitRepo("launch-private-opencode-", ({ tmp, repo, git }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const extra = (yield* Path.Path).join(tmp, "extra-repo");
+        yield* fs.makeDirectory(extra);
+        for (const args of [
+          ["init", "-b", "main"],
+          ["config", "user.email", "launch@example.test"],
+          ["config", "user.name", "Launch"],
+          ["commit", "--allow-empty", "-m", "extra"],
+        ])
+          yield* git.execute({ operation: "launch-test", cwd: extra, args });
+        const { commitSha: baseRef } = yield* git.resolveCommit({ cwd: repo, revision: "HEAD" });
+        let branchCalls = 0;
+        const layerTaskFolders = layerTaskFoldersWithGit({
+          workspaceRoot: repo,
+          trackedFolders: [{ path: extra, name: "extra-repo" }],
+          thread: null,
+        }).pipe(
+          Layer.provide(
+            GitVcsDriver.layer.pipe(
+              Layer.provideMerge(ServerConfig.layerTest(repo, { prefix: "t3-launch-priv-" })),
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            ),
+          ),
+          Layer.orDie,
+        );
+        yield* Effect.gen(function* () {
+          const fixture = makeLaunchFixture({
+            workspaceRoot: repo,
+            serverSettings: {
+              branchNamingMode: "static",
+              branchNamePrefix: "custom/",
+              providerInstances: {
+                [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
+              },
+            },
+            generateBranchName: () => Effect.sync(() => ({ branch: `named-${++branchCalls}` })),
+            taskFolders: Layer.succeed(TaskFolders.TaskFolders, yield* TaskFolders.TaskFolders),
+            runSetup: () =>
+              Effect.succeed({
+                status: "started",
+                scriptId: "install",
+                terminalId: "setup",
+                scriptName: "Install",
+                scriptCommand: "install",
+                cwd: repo,
+                async: false,
+              }),
+          });
+          yield* Effect.gen(function* () {
+            const input = launchInput({
+              command: "launch:private-opencode",
+              message: "Private task text",
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+                repositories: [{ path: extra }],
+              },
+            });
+            const { threadId } = yield* (yield* ThreadLaunch.ThreadLaunchService).launch({
+              ...input,
+              initialMessage: {
+                ...input.initialMessage!,
+                modelSelection: {
+                  instanceId: openCodeAdapter.instanceId,
+                  model: "opencode-go/deepseek-v4.1-flash",
+                  options: [
+                    { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-private-rw-v1" },
+                    { id: "variant", value: "high" },
+                  ],
+                },
+              },
+            });
+            const { thread, runs } = yield* preparationSettled(threadId);
+            assert.equal(runs[0]?.status, "starting");
+            assert.match(thread.branch ?? "", /^t3\/[0-9a-f]{8}$/);
+            assert.isNull(yield* (yield* TaskFolders.TaskFolders).find(thread.worktreePath!));
+            assert.deepStrictEqual([branchCalls, fixture.setupCalls.length], [0, 0]);
+            assert.equal(
+              (yield* (yield* WorktreeSetupTracker.WorktreeSetupTracker).get(
+                threadId,
+              ))?.stages.find(({ id }) => id === "setup-script")?.status,
+              "skipped",
+            );
+          }).pipe(Effect.provide(fixture.layer));
+        }).pipe(Effect.provide(layerTaskFolders));
+      }),
+    ),
+);
+
+it.live(
   "cancels tracked worktree setup before provider work is released and cleans up the worktree",
   () =>
     withGitRepo("launch-cancel-setup-", ({ repo, git }) =>
