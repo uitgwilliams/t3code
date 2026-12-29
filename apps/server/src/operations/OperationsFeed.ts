@@ -5,6 +5,7 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Queue from "effect/Queue";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -55,10 +56,10 @@ export const makeOperationsFeed = Effect.fn("OperationsFeed.make")(function* (
 
   // Untraced internal runner step; read() owns the host-command span.
   const runOnce = Effect.fnUntraced(function* () {
-    const exit = yield* Effect.exit(read());
+    const fiber = yield* Effect.forkChild(Effect.suspend(read), { startImmediately: true });
+    const exit = yield* Fiber.await(fiber);
     let result: OperationsFeedReadResult;
     if (Exit.isFailure(exit)) {
-      if (Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.interrupt;
       yield* Effect.logWarning("OperationsFeed read failed").pipe(
         Effect.annotateLogs({ reason: "read_failed" }),
       );

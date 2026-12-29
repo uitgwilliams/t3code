@@ -77,8 +77,7 @@ export const makeUitDeskFeedSource = Effect.fn("OperationsSources.makeUitDeskFee
         return failed("read_failed");
       }
       if (run.exitCode !== 0 && run.exitCode !== 2) return failed("read_failed");
-      if (run.exitCode === 2 && !run.stdout.invalidUtf8 && run.stdout.text.trim() === "")
-        return failed("not_available");
+      if (run.exitCode === 2 && run.stdoutBytes === 0) return failed("not_available");
       if (run.stdout.invalidUtf8) return failed("read_failed");
 
       const parsed = decodeJson(run.stdout.text);

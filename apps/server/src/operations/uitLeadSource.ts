@@ -349,9 +349,7 @@ export const runBoundedHostCommand = Effect.fn("OperationsSources.runBoundedHost
       Effect.ensuring(
         Effect.suspend(() =>
           stderrBytes > 0 || (exitCode !== null && exitCode !== 0)
-            ? Effect.logDebug(options.logName).pipe(
-                Effect.annotateLogs({ exitCode, stdoutBytes, stderrBytes }),
-              )
+            ? Effect.logDebug(options.logName).pipe(Effect.annotateLogs({ exitCode, stderrBytes }))
             : Effect.void,
         ),
       ),

@@ -116,8 +116,48 @@ it.effect(
       expect(yield* Queue.take(started)).toBe(2);
       yield* Scope.close(serverScope, Exit.void);
       expect(interrupted).toBe(true);
+      yield* TestClock.adjust("5 minutes");
+      expect(runs).toBe(2);
+      expect(Exit.isFailure(yield* Effect.exit(v2.take))).toBe(true);
       yield* v2.close;
     }),
+);
+
+it.effect.each([
+  [
+    "synchronous throw",
+    (): Effect.Effect<OperationsFeedReadResult> => {
+      throw new Error("SENTINEL_THROW");
+    },
+  ],
+  ["self-interruption", () => Effect.interrupt],
+] as const)("recovers and keeps refreshing after $0", ([_label, failRead]) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(Date.parse(ts("12:00:00")));
+    const [f1, f2] = [sampleFeed("h1"), sampleFeed("h2")];
+    const script: Array<() => Effect.Effect<OperationsFeedReadResult>> = [
+      () => Effect.succeed({ kind: "feed", feed: f1 }),
+      failRead,
+      () => Effect.succeed({ kind: "feed", feed: f2 }),
+    ];
+    let runs = 0;
+    const logs: unknown[] = [];
+    const feed = yield* makeOperationsFeed(() => script[runs++]!()).pipe(
+      Effect.provide(Logger.layer([Logger.map(Logger.formatJson, (line) => logs.push(line))])),
+    );
+
+    const viewer = yield* openViewer(feed.subscribe);
+    expect(yield* viewer.take).toEqual({ _tag: "feed", feed: f1, checkedAt: ts("12:00:00") });
+    yield* TestClock.adjust("2 minutes");
+    yield* TestClock.adjust("2 minutes");
+    expect(runs).toBe(3);
+    expect([yield* viewer.take, yield* viewer.take]).toEqual([
+      { _tag: "failed", reason: "read_failed", attemptedAt: ts("12:02:00") },
+      { _tag: "feed", feed: f2, checkedAt: ts("12:04:00") },
+    ]);
+    expect(JSON.stringify(logs)).not.toContain("SENTINEL");
+    yield* viewer.close;
+  }).pipe(Effect.scoped),
 );
 
 it.effect(

@@ -95,6 +95,7 @@ it.live(
         () => Effect.sync(() => vi.unstubAllEnvs()),
       );
       const [complete, partial] = [makeFeed(true), makeFeed(false)];
+      // Node forwards parent NODE_V8_COVERAGE unless env owns it; Effect's spawner drops undefined keys.
       yield* cfg.write(`
 env = dict(os.environ); env.pop("NODE_V8_COVERAGE", None)
 assert env == {"HOME": ${JSON.stringify(cfg.home)}, "USER": "fixture", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8", "TZ": "UTC", "PATH": "/usr/bin:/bin"}, env
@@ -110,6 +111,7 @@ print(${JSON.stringify(JSON.stringify({ ...complete, extraTopLevel: "SENTINEL_EX
 
 it.live.each([
   ["exit 2 empty", 'sys.stderr.write("SENTINEL_USAGE\\n"); raise SystemExit(2)', "not_available"],
+  ["exit 2 whitespace", 'sys.stdout.write("  \\n"); raise SystemExit(2)', "read_failed"],
   [
     "other exit",
     `print(${JSON.stringify(JSON.stringify(makeFeed()))}); raise SystemExit(1)`,
