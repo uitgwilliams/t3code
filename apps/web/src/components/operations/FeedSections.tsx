@@ -255,7 +255,7 @@ function FeedSection({
       )}
       {showRows ? (
         children
-      ) : complete ? (
+      ) : complete && isCountComplete ? (
         <p className={`${card} text-xs text-muted-foreground`}>
           {m(msg("Nothing here right now."))}
         </p>

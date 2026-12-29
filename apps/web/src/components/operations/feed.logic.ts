@@ -68,7 +68,7 @@ export function finishedToday<Row extends { readonly finishedAt: string | null }
   const nowParts = operationsEasternTimeParts(now);
   const visibleRows: Row[] = [];
   let count = 0;
-  let hasUnknownTime = false;
+  let hasUnknownTime = nowParts === null;
 
   for (const row of rows) {
     const parts = operationsEasternTimeParts(row.finishedAt);

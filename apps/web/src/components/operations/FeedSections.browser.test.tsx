@@ -605,3 +605,39 @@ it("shows a warning when the check is 11 minutes old", async () => {
   await expect.element(notice).toBeVisible();
   expect(cleanText(notice.element())).toBe("Out of date. Last read 11:04 AM ET.");
 });
+
+it("shows an unknown Finished count without an empty message when the clock is unreadable", async () => {
+  const emptyFinishedFeed: OperationsFeed = {
+    ...baseFeed,
+    sections: {
+      ...baseFeed.sections,
+      Finished: [],
+    },
+  };
+
+  await using screen = await render(
+    <FeedSections feed={emptyFinishedFeed} checkedAt={FRESH_CHECK} now={Number.NaN} />,
+    { router: "/operations" },
+  );
+
+  const summaryText = cleanText(screen.container.firstElementChild!.firstElementChild!);
+  expect(summaryText).toContain("Last read time unknown.");
+  expect(summaryText).not.toContain("finished today.");
+  expect(summaryText).not.toContain("Part of this list could not be read.");
+
+  const finishedSection = screen.getByRole("region", { name: "Finished today" });
+  const finishedHeadingCount = finishedSection.element().querySelector("h2 + span");
+  expect(cleanText(finishedHeadingCount!)).toBe("unknown");
+  const unknownFinishedText = cleanText(finishedSection.element());
+  expect(unknownFinishedText).not.toContain("Nothing here right now.");
+  expect(unknownFinishedText).not.toContain("Part of this list could not be read.");
+
+  await screen.rerender(
+    <FeedSections feed={emptyFinishedFeed} checkedAt={FRESH_CHECK} now={NOW} />,
+  );
+
+  expect(cleanText(finishedSection.element().querySelector("h2 + span")!)).toBe("0");
+  const knownFinishedText = cleanText(finishedSection.element());
+  expect(knownFinishedText).not.toContain("unknown");
+  expect(knownFinishedText).toContain("Nothing here right now.");
+});

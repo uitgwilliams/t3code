@@ -196,3 +196,23 @@ it("filters finished rows to the current Eastern day across midnight and DST cha
     countComplete: false,
   });
 });
+
+it("marks finishedToday count incomplete when the current Eastern day is unreadable, even with no rows", () => {
+  expect(finishedToday([], Number.NaN, true)).toEqual({
+    rows: [],
+    count: 0,
+    countComplete: false,
+  });
+  expect(
+    finishedToday([{ id: "finished-1", finishedAt: "2026-03-04T15:30:00Z" }], Number.NaN, true),
+  ).toEqual({
+    rows: [{ id: "finished-1", finishedAt: "2026-03-04T15:30:00Z" }],
+    count: 0,
+    countComplete: false,
+  });
+  expect(finishedToday([], Date.parse("2026-03-04T16:15:00Z"), true)).toEqual({
+    rows: [],
+    count: 0,
+    countComplete: true,
+  });
+});
