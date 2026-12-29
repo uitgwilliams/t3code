@@ -116,6 +116,7 @@ function Counter({
             >
               <circle cx="15" cy="15" r="12.5" className="stroke-border" />
               {value > 0 && (
+                // Round ends would close the last gap when the ring is nearly full.
                 <circle
                   cx="15"
                   cy="15"
@@ -123,7 +124,7 @@ function Counter({
                   pathLength="100"
                   transform="rotate(-90 15 15)"
                   strokeDasharray={`${value} 100`}
-                  strokeLinecap="round"
+                  strokeLinecap={value > 95 ? "butt" : "round"}
                   className="stroke-muted-foreground"
                 />
               )}
