@@ -1,8 +1,12 @@
 import { scopeProjectRef, scopeThreadRef } from "@t3tools/client-runtime/environment";
+import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import { WS_METHODS } from "@t3tools/contracts/rpc";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { expect, it, vi, describe } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import "~/components/ChatView";
@@ -37,15 +41,19 @@ import { act, render } from "../../../test/render";
 import { createMemoryHistory } from "@tanstack/react-router";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
 import { AppRoot } from "~/AppRoot";
+import { environmentCatalog } from "~/connection/catalog";
 import { __setClientSettingsForTests } from "~/hooks/useSettings";
 import { getRouter } from "~/router";
+import { appAtomRegistry } from "~/rpc/atomRegistry";
+import { serverEnvironment } from "~/state/server";
+import { environmentSession } from "~/state/session";
 
 const fixture = vi.hoisted(() => ({
   monitors: false,
   // Live connections wait on these; a test calls them to change what the server does.
-  revokeMonitors: new Set<() => void>(),
+  setMonitors: new Set<(monitors: boolean) => void>(),
   dropConnection: new Set<() => void>(),
-  offline: false,
+  offline: null as Promise<void> | null,
 }));
 
 // The socket is the only fake layer.
@@ -62,7 +70,10 @@ vi.mock(
       layer: Layer.succeed(actual.ConnectionDriver, {
         ...fakeDriver,
         connect: (entry) =>
-          (fixture.offline ? Effect.never : fakeDriver.connect(entry)).pipe(
+          (fixture.offline
+            ? Effect.promise(() => fixture.offline!).pipe(Effect.andThen(fakeDriver.connect(entry)))
+            : fakeDriver.connect(entry)
+          ).pipe(
             Effect.map((lease) => ({
               ...lease,
               session: {
@@ -75,7 +86,7 @@ vi.mock(
                         ? { ...event, config: withMonitorsCapabilities(event.config) }
                         : event,
                     ),
-                    Stream.merge(Stream.fromEffect(revokedSnapshot(lease.session.initialConfig))),
+                    Stream.merge(monitorsSnapshots(lease.session.initialConfig)),
                   ),
                 closed: Effect.promise(
                   () => new Promise<void>((resolve) => fixture.dropConnection.add(resolve)),
@@ -111,17 +122,27 @@ function withMonitorsCapabilities(config: ServerConfig, monitors = true): Server
   };
 }
 
-// The config again, without the capability, once a test takes Monitors away.
-function revokedSnapshot<E, R>(initialConfig: Effect.Effect<ServerConfig, E, R>) {
-  return Effect.promise(
-    () => new Promise<void>((resolve) => fixture.revokeMonitors.add(resolve)),
+// The config again with a changed Monitors capability, once a test toggles it.
+function monitorsSnapshots<E, R>(initialConfig: Effect.Effect<ServerConfig, E, R>) {
+  return Stream.callback<boolean>((queue) =>
+    Effect.acquireRelease(
+      Effect.sync(() => {
+        const push = (monitors: boolean) => void Queue.offerUnsafe(queue, monitors);
+        fixture.setMonitors.add(push);
+        return push;
+      }),
+      (push) => Effect.sync(() => void fixture.setMonitors.delete(push)),
+    ).pipe(Effect.asVoid),
   ).pipe(
-    Effect.andThen(Effect.orDie(initialConfig)),
-    Effect.map((config) => ({
-      version: 1 as const,
-      type: "snapshot" as const,
-      config: withMonitorsCapabilities(config, false),
-    })),
+    Stream.mapEffect((monitors) =>
+      Effect.orDie(initialConfig).pipe(
+        Effect.map((config) => ({
+          version: 1 as const,
+          type: "snapshot" as const,
+          config: withMonitorsCapabilities(config, monitors),
+        })),
+      ),
+    ),
   );
 }
 
@@ -276,6 +297,16 @@ describe("Monitors docking", () => {
       }),
     );
     await expect.element(toggleMonitors()).toBeVisible();
+    await vi.waitFor(() =>
+      expect(
+        AsyncResult.getOrElse(
+          appAtomRegistry.get(
+            serverEnvironment.configProjection({ environmentId: ENVIRONMENT_ID, input: {} }),
+          ),
+          () => null,
+        )?.source,
+      ).toBe("live"),
+    );
     return resources.move();
   }
 
@@ -452,9 +483,9 @@ describe("Monitors docking", () => {
     );
   });
 
-  const fakeDesktopBridge = () => ({
+  const fakeDesktopBridge = (restoreMonitors = false) => ({
     allowThreadPopout: vi.fn(async () => {}),
-    allowMonitorsPopoutRestore: vi.fn(async () => true),
+    allowMonitorsPopoutRestore: vi.fn(async () => restoreMonitors),
     forgetMonitorsPopout: vi.fn(async () => {}),
     revealThreadPopout: vi.fn(async () => {}),
     revealWindow: vi.fn(async () => {}),
@@ -737,17 +768,106 @@ describe("Monitors docking", () => {
   });
 
   it("stays open through a dropped connection", async () => {
+    let resetRegistry = false;
+    using _reset = {
+      [Symbol.dispose]: () => {
+        if (resetRegistry) appAtomRegistry.reset();
+      },
+    };
     await using _app = await setupDesktop();
     await popOutDocked();
-    using _online = { [Symbol.dispose]: () => void (fixture.offline = false) };
+    const previousTransport = Option.getOrNull(
+      AsyncResult.getOrElse(
+        appAtomRegistry.get(environmentSession.transportSessionAtom(ENVIRONMENT_ID)),
+        () => Option.none(),
+      ),
+    );
+    const offline = Promise.withResolvers<void>();
+    let dropped = false;
+    let settled = false;
+    await using _online = {
+      [Symbol.asyncDispose]: async () => {
+        try {
+          if (dropped && !settled) {
+            // Stop an unfinished reconnect and its session fetch before teardown restores real
+            // fetch, then reset the registry after unmount so the next test starts fresh.
+            resetRegistry = true;
+            await runAtomCommand(
+              appAtomRegistry,
+              environmentCatalog.setEnabled,
+              { environmentId: ENVIRONMENT_ID, enabled: false },
+              { reportFailure: false },
+            );
+            await vi.waitFor(() => {
+              expect(
+                Option.isNone(
+                  AsyncResult.getOrElse(
+                    appAtomRegistry.get(environmentSession.transportSessionAtom(ENVIRONMENT_ID)),
+                    () => Option.none(),
+                  ),
+                ),
+              ).toBe(true);
+              expect(
+                Option.isNone(
+                  appAtomRegistry.get(
+                    environmentSession.preparedConnectionValueAtom(ENVIRONMENT_ID),
+                  ),
+                ),
+              ).toBe(true);
+              expect(
+                AsyncResult.getOrElse(
+                  appAtomRegistry.get(environmentCatalog.stateAtom(ENVIRONMENT_ID)),
+                  () => null,
+                )?.phase,
+              ).toBe("available");
+            });
+          }
+        } catch (error) {
+          console.error("Failed to cancel reconnect during cleanup:", error);
+        } finally {
+          fixture.offline = null;
+          offline.resolve();
+        }
+      },
+    };
     await act(() => {
-      fixture.offline = true;
+      fixture.offline = offline.promise;
+      dropped = fixture.dropConnection.size > 0;
       for (const drop of fixture.dropConnection) drop();
       fixture.dropConnection.clear();
     });
     await vi.waitFor(() =>
       expect(popoutView().document.body.textContent).toContain("Server disconnected"),
     );
+    fixture.offline = null;
+    offline.resolve();
+    await vi.waitFor(() => {
+      const snapshot = appAtomRegistry.get(environmentSession.sessionSnapshotAtom(ENVIRONMENT_ID));
+      expect(snapshot._tag).toBe("Success");
+      expect(snapshot.waiting).toBe(false);
+      if (snapshot._tag === "Success") {
+        expect(snapshot.value.transport).not.toBe(previousTransport);
+      }
+    });
+    settled = true;
+    await vi.waitFor(() => expect(popoutView().document.body.textContent).toContain("Live"));
+  });
+
+  it("docks Monitors after access drops and returns when no window was left open", async () => {
+    await using app = await setupDesktop();
+    await act(() => {
+      for (const set of fixture.setMonitors) set(false);
+    });
+    await expect.element(toggleMonitors()).not.toBeInTheDocument();
+    await act(() => {
+      for (const set of fixture.setMonitors) set(true);
+    });
+    await expect.element(toggleMonitors()).toBeVisible();
+    await vi.waitFor(() => expect(app.bridge.allowMonitorsPopoutRestore).toHaveBeenCalled());
+
+    await toggleMonitors().click();
+    expect(useMonitorsPopoutStore.getState().popout === null).toBe(true);
+    await expect.element(monitors()).toBeVisible();
   });
 
   /** Stands in for Windows and Linux, where the window's own buttons cover its top right. */
@@ -830,7 +950,7 @@ describe("Monitors docking", () => {
   });
 
   it("brings the window back once Monitors is available after a restart", async () => {
-    const bridge = fakeDesktopBridge();
+    const bridge = fakeDesktopBridge(true);
     vi.stubGlobal("desktopBridge", bridge);
     using _bridge = { [Symbol.dispose]: () => void vi.unstubAllGlobals() };
     await using _app = await setup();
@@ -900,7 +1020,7 @@ describe("Monitors docking", () => {
     await popOutDocked();
     const view = popoutView();
     await act(() => {
-      for (const revoke of fixture.revokeMonitors) revoke();
+      for (const set of fixture.setMonitors) set(false);
     });
     await vi.waitFor(() => expect(useMonitorsPopoutStore.getState().popout).toBeNull());
     expect(view.closed).toBe(true);
