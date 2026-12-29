@@ -487,12 +487,14 @@ const readDatabase = Effect.fn("readDatabase")(function* (
               rememberModel(models, entry.modelId, entry.model);
           }
           return {
-            candidates: usageCandidates(
-              sessionId,
-              generations,
-              steps,
-              trajectoryTimestamp,
-              fallbackTimestamp,
+            candidates: mergeDatabaseCandidates(
+              usageCandidates(
+                sessionId,
+                generations,
+                steps,
+                trajectoryTimestamp,
+                fallbackTimestamp,
+              ),
             ),
             models,
           };
@@ -606,7 +608,7 @@ export const makeAntigravityUsageCache = (): AntigravityUsageCache => ({
 });
 
 export const ANTIGRAVITY_CACHE_FILE_NAME = "usage-antigravity-cache-v1.json";
-const ANTIGRAVITY_CACHE_VERSION = 3 as const;
+const ANTIGRAVITY_CACHE_VERSION = 4 as const;
 
 type SerializedCandidate = readonly [
   timestampMs: number,
@@ -665,7 +667,7 @@ export function encodeAntigravityUsageCache(cache: AntigravityUsageCache): strin
         candidate.record.totals.cacheCreationTokens,
         candidate.record.totals.outputTokens,
         candidate.record.totals.reasoningTokens,
-        candidate.record.dedupeKey,
+        candidate.record.dedupeKey === candidate.keys[0] ? null : candidate.record.dedupeKey,
         candidate.modelId,
         candidate.modelQuality,
         candidate.timestampQuality,
@@ -688,8 +690,9 @@ export function decodeAntigravityUsageCache(document: unknown): Map<string, Cach
     readonly databases?: unknown;
   };
   const strings = root.strings;
+  const version = root.version;
   if (
-    root.version !== ANTIGRAVITY_CACHE_VERSION ||
+    (version !== ANTIGRAVITY_CACHE_VERSION && version !== 3) ||
     !Array.isArray(strings) ||
     !strings.every((value): value is string => typeof value === "string") ||
     typeof root.databases !== "object" ||
@@ -783,7 +786,7 @@ export function decodeAntigravityUsageCache(document: unknown): Map<string, Cach
           },
           reportedCostUsd: null,
           speed: "standard",
-          dedupeKey,
+          dedupeKey: dedupeKey ?? keys[0] ?? null,
         },
         modelId,
         modelQuality,
@@ -792,7 +795,13 @@ export function decodeAntigravityUsageCache(document: unknown): Map<string, Cach
       });
     }
     if (!valid) continue;
-    databases.set(canonical, { fingerprint: entry.f, data: { candidates, models } });
+    databases.set(canonical, {
+      fingerprint: entry.f,
+      data: {
+        candidates: version === 3 ? mergeDatabaseCandidates(candidates) : candidates,
+        models,
+      },
+    });
   }
   return databases;
 }
@@ -837,6 +846,80 @@ function makeUsageGroups<A>(combine: (left: A, right: A) => A) {
       }
     },
   };
+}
+
+function mergeDatabaseCandidates(candidates: readonly UsageCandidate[]): UsageCandidate[] {
+  const groups = makeUsageGroups<Array<{ candidate: UsageCandidate; index: number }>>(
+    (left, right) => left.concat(right),
+  );
+  for (const [index, candidate] of candidates.entries()) {
+    groups.append(candidate.keys, [{ candidate, index }]);
+  }
+  const merged: UsageCandidate[] = [];
+  for (const group of groups) {
+    if (group.length === 1) {
+      merged.push(group[0]!.candidate);
+      continue;
+    }
+    const members = [...group]
+      .sort((left, right) => left.index - right.index)
+      .map(({ candidate }) => candidate);
+    const concreteModels = members.filter((candidate) => candidate.modelQuality === 4);
+    const safe =
+      concreteModels.length > 0
+        ? concreteModels.every(
+            (candidate) => candidate.record.model === concreteModels[0]!.record.model,
+          )
+        : members.every(
+            (candidate) =>
+              candidate.modelId === members[0]!.modelId &&
+              candidate.record.model === members[0]!.record.model &&
+              candidate.modelQuality === members[0]!.modelQuality,
+          );
+    if (!safe) {
+      // Their model can change with models learned from other databases, so resolveCandidates
+      // must still see each member separately.
+      merged.push(...members);
+      continue;
+    }
+    const modelSource = concreteModels[0] ?? members[0]!;
+    const timeSource = members.reduce((best, candidate) =>
+      candidate.timestampQuality > best.timestampQuality ||
+      (candidate.timestampQuality === best.timestampQuality &&
+        candidate.record.timestampMs < best.record.timestampMs)
+        ? candidate
+        : best,
+    );
+    const totals = members
+      .slice(1)
+      .reduce(
+        (combined, candidate) => mergeUsageTokens(combined, candidate.record.totals),
+        members[0]!.record.totals,
+      );
+    const keys: string[] = [];
+    const seenKeys = new Set<string>();
+    for (const candidate of members) {
+      for (const key of candidate.keys) {
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          keys.push(key);
+        }
+      }
+    }
+    merged.push({
+      record: {
+        ...members[0]!.record,
+        model: modelSource.record.model,
+        totals,
+        timestampMs: timeSource.record.timestampMs,
+      },
+      modelId: modelSource.modelId,
+      modelQuality: modelSource.modelQuality,
+      keys,
+      timestampQuality: timeSource.timestampQuality,
+    });
+  }
+  return merged;
 }
 
 const resolveCandidates = Effect.fn("readAntigravityUsage.resolveCandidates")(function* (
