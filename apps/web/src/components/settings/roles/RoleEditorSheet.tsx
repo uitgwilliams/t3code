@@ -20,7 +20,7 @@ import {
 } from "@t3tools/client-runtime/state/server";
 import { useGT, useMessages } from "gt-react";
 import { XIcon } from "lucide-react";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
@@ -133,12 +133,14 @@ function RoleDraftEditor({
     currentHashPrefix: scope.hashPrefix,
   });
   const hasReviewedPlan = planStatus === "current";
+  const hasReason = reason.trim().length > 0;
+  const liveNowLabelId = useId();
+  const appliedHeadingId = useId();
 
-  const editorRef = useRef<HTMLDivElement>(null);
-  const checkButtonRef = useRef<HTMLButtonElement>(null);
+  const draftFieldsetRef = useRef<HTMLFieldSetElement>(null);
+  const reviewSummaryRef = useRef<HTMLElement>(null);
   const reasonInputRef = useRef<HTMLInputElement>(null);
-  const applyButtonRef = useRef<HTMLButtonElement>(null);
-  const doneButtonRef = useRef<HTMLButtonElement>(null);
+  const appliedStatusRef = useRef<HTMLElement>(null);
   const previousFocusContextRef = useRef<{
     readonly activeStep: 1 | 2 | 3;
     readonly hasReviewedPlan: boolean;
@@ -156,22 +158,18 @@ function RoleDraftEditor({
     const returnedToDraft = activeStep === 1 && previous.activeStep !== 1;
     if (!enteredReview && !recheckedReview && !enteredApplied && !returnedToDraft) return;
 
-    const editor = editorRef.current;
-    if (!editor) return;
-    const active = editor.ownerDocument.activeElement;
-    if (active && active !== editor.ownerDocument.body) return;
-
     const nextTarget = enteredApplied
-      ? doneButtonRef.current
+      ? appliedStatusRef.current
       : returnedToDraft
-        ? checkButtonRef.current && !checkButtonRef.current.disabled
-          ? checkButtonRef.current
-          : editor.querySelector<HTMLElement>("select:not(:disabled), button:not(:disabled)")
-        : recheckedReview && applyButtonRef.current && !applyButtonRef.current.disabled
-          ? applyButtonRef.current
-          : reasonInputRef.current;
-    nextTarget?.focus();
-  }, [activeStep, hasReviewedPlan]);
+        ? draftFieldsetRef.current
+        : enteredReview && !hasReason
+          ? reasonInputRef.current
+          : reviewSummaryRef.current;
+    if (!nextTarget) return;
+    const active = nextTarget.ownerDocument.activeElement;
+    if (active && active !== nextTarget.ownerDocument.body) return;
+    nextTarget.focus();
+  }, [activeStep, hasReviewedPlan, hasReason]);
 
   const optionsStatus = resolveOptionsStatus({
     options: data.options,
@@ -328,7 +326,7 @@ function RoleDraftEditor({
     ) : null;
 
   return (
-    <div ref={editorRef} className="space-y-4">
+    <div className="space-y-4">
       {onSave ? (
         <div className="flex flex-wrap gap-1.5 text-xs">
           <Badge variant={activeStep === 1 ? "info" : "outline"}>{gt`1 Draft`}</Badge>
@@ -340,19 +338,24 @@ function RoleDraftEditor({
       <SaveStatus status={saveStatus} onRefresh={onRefresh} />
 
       {activeStep === 3 ? (
-        <div className="space-y-3">
-          <Badge variant="success">{gt`Roles updated`}</Badge>
+        <section
+          ref={appliedStatusRef}
+          tabIndex={-1}
+          aria-labelledby={appliedHeadingId}
+          className="space-y-3 outline-none"
+        >
+          <Badge id={appliedHeadingId} variant="success">{gt`Roles updated`}</Badge>
           <p className="text-sm text-foreground">
             {confirmedRevision !== null
               ? gt`Revision ${{ revision: confirmedRevision }} is live for new work.`
               : gt`New rules are live for new work.`}
           </p>
           <div className="flex flex-wrap gap-2">
-            <Button ref={doneButtonRef} variant="outline" size="sm-touch-md" onClick={onClose}>
+            <Button variant="outline" size="sm-touch-md" onClick={onClose}>
               {gt`Done`}
             </Button>
           </div>
-        </div>
+        </section>
       ) : activeStep === 2 && onSave ? (
         <fieldset disabled={saveStatus === "saving"} className="min-w-0 space-y-3">
           <legend className="sr-only">{gt`Review plan`}</legend>
@@ -365,12 +368,20 @@ function RoleDraftEditor({
           ) : null}
 
           <div className="grid gap-2 sm:grid-cols-2">
-            <div className="rounded-md border border-border bg-background p-2.5 text-xs">
-              <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
+            <section
+              ref={reviewSummaryRef}
+              tabIndex={-1}
+              aria-labelledby={liveNowLabelId}
+              className="rounded-md border border-border bg-background p-2.5 text-xs outline-none"
+            >
+              <p
+                id={liveNowLabelId}
+                className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground"
+              >
                 {gt`Live now`}
               </p>
               <p className="break-words text-foreground">{liveNowSummary}</p>
-            </div>
+            </section>
             <div className="rounded-md border border-border bg-background p-2.5 text-xs">
               <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
                 {gt`After apply`}
@@ -399,10 +410,9 @@ function RoleDraftEditor({
 
           <div className="flex flex-wrap gap-2">
             <Button
-              ref={applyButtonRef}
               variant="default"
               size="sm-touch-md"
-              disabled={!hasReviewedPlan || !reason.trim() || validationState.status === "checking"}
+              disabled={!hasReviewedPlan || !hasReason || validationState.status === "checking"}
               onClick={() => void runApply()}
             >
               {saveStatus === "saving" ? gt`Applying…` : gt`Apply`}
@@ -428,7 +438,12 @@ function RoleDraftEditor({
           {validationFeedback}
         </fieldset>
       ) : (
-        <fieldset disabled={saveStatus === "saving"} className="min-w-0 space-y-3">
+        <fieldset
+          ref={draftFieldsetRef}
+          tabIndex={-1}
+          disabled={saveStatus === "saving"}
+          className="min-w-0 space-y-3 outline-none"
+        >
           <legend className="sr-only">
             {onSave ? gt`Edit role` : gt`Draft validation (read-only)`}
           </legend>
@@ -690,7 +705,6 @@ function RoleDraftEditor({
 
           <div className="flex flex-wrap gap-2">
             <Button
-              ref={checkButtonRef}
               variant={onSave ? "default" : "outline"}
               size="sm-touch-md"
               disabled={!canValidate || validationState.status === "checking"}
