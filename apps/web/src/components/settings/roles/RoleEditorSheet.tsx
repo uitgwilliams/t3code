@@ -20,7 +20,7 @@ import {
 } from "@t3tools/client-runtime/state/server";
 import { useGT, useMessages } from "gt-react";
 import { XIcon } from "lucide-react";
-import { useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 import { Badge } from "~/components/ui/badge";
 import { Button } from "~/components/ui/button";
 import { cn } from "~/lib/utils";
@@ -123,6 +123,53 @@ function RoleDraftEditor({
   const draft = draftState?.key === draftKey ? draftState.draft : initialDraft.draft;
   const validationState: DraftValidationView = nextValidation.state;
   const reviewOpen = nextValidation.reviewOpen;
+  const activeStep: 1 | 2 | 3 = saveStatus === "saved" ? 3 : onSave && reviewOpen ? 2 : 1;
+  const currentInput = buildValidateDraftInput(scope, roleId, draft);
+  const currentSignature = draftValidationSignature(currentInput);
+  const planStatus = getReviewedPlanStatus({
+    validation: validationState,
+    currentSignature,
+    currentRevision,
+    currentHashPrefix: scope.hashPrefix,
+  });
+  const hasReviewedPlan = planStatus === "current";
+  const hasReason = reason.trim().length > 0;
+  const liveNowLabelId = useId();
+  const appliedHeadingId = useId();
+
+  const draftFieldsetRef = useRef<HTMLFieldSetElement>(null);
+  const reviewSummaryRef = useRef<HTMLElement>(null);
+  const reasonInputRef = useRef<HTMLInputElement>(null);
+  const appliedStatusRef = useRef<HTMLElement>(null);
+  const previousFocusContextRef = useRef<{
+    readonly activeStep: 1 | 2 | 3;
+    readonly hasReviewedPlan: boolean;
+  }>({ activeStep, hasReviewedPlan });
+
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- syncs DOM focus synchronously when a step or recheck unmounts its focused trigger, before Base UI's focusout microtask schedules a next-frame popup.focus()
+  useLayoutEffect(() => {
+    const previous = previousFocusContextRef.current;
+    previousFocusContextRef.current = { activeStep, hasReviewedPlan };
+
+    const enteredReview = activeStep === 2 && previous.activeStep !== 2;
+    const recheckedReview =
+      activeStep === 2 && previous.activeStep === 2 && hasReviewedPlan && !previous.hasReviewedPlan;
+    const enteredApplied = activeStep === 3 && previous.activeStep !== 3;
+    const returnedToDraft = activeStep === 1 && previous.activeStep !== 1;
+    if (!enteredReview && !recheckedReview && !enteredApplied && !returnedToDraft) return;
+
+    const nextTarget = enteredApplied
+      ? appliedStatusRef.current
+      : returnedToDraft
+        ? draftFieldsetRef.current
+        : enteredReview && !hasReason
+          ? reasonInputRef.current
+          : reviewSummaryRef.current;
+    if (!nextTarget) return;
+    const active = nextTarget.ownerDocument.activeElement;
+    if (active && active !== nextTarget.ownerDocument.body) return;
+    nextTarget.focus();
+  }, [activeStep, hasReviewedPlan, hasReason]);
 
   const optionsStatus = resolveOptionsStatus({
     options: data.options,
@@ -164,15 +211,6 @@ function RoleDraftEditor({
   if (!eligible) return null;
 
   const optionByKey = new Map(roleOptions.targets.map((target) => [roleOptionKey(target), target]));
-  const currentInput = buildValidateDraftInput(scope, roleId, draft);
-  const currentSignature = draftValidationSignature(currentInput);
-  const planStatus = getReviewedPlanStatus({
-    validation: validationState,
-    currentSignature,
-    currentRevision,
-    currentHashPrefix: scope.hashPrefix,
-  });
-  const hasReviewedPlan = planStatus === "current";
 
   const updateDraft = (next: RoleDraftState) => {
     setDraftState({ key: draftKey, draft: next });
@@ -247,7 +285,6 @@ function RoleDraftEditor({
         )
       : undefined;
 
-  const activeStep: 1 | 2 | 3 = saveStatus === "saved" ? 3 : onSave && reviewOpen ? 2 : 1;
   const confirmedRevision =
     saveState.appliedFromRevision !== null &&
     currentRevision !== null &&
@@ -301,8 +338,13 @@ function RoleDraftEditor({
       <SaveStatus status={saveStatus} onRefresh={onRefresh} />
 
       {activeStep === 3 ? (
-        <div className="space-y-3">
-          <Badge variant="success">{gt`Roles updated`}</Badge>
+        <section
+          ref={appliedStatusRef}
+          tabIndex={-1}
+          aria-labelledby={appliedHeadingId}
+          className="space-y-3 outline-none"
+        >
+          <Badge id={appliedHeadingId} variant="success">{gt`Roles updated`}</Badge>
           <p className="text-sm text-foreground">
             {confirmedRevision !== null
               ? gt`Revision ${{ revision: confirmedRevision }} is live for new work.`
@@ -313,7 +355,7 @@ function RoleDraftEditor({
               {gt`Done`}
             </Button>
           </div>
-        </div>
+        </section>
       ) : activeStep === 2 && onSave ? (
         <fieldset disabled={saveStatus === "saving"} className="min-w-0 space-y-3">
           <legend className="sr-only">{gt`Review plan`}</legend>
@@ -326,12 +368,20 @@ function RoleDraftEditor({
           ) : null}
 
           <div className="grid gap-2 sm:grid-cols-2">
-            <div className="rounded-md border border-border bg-background p-2.5 text-xs">
-              <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
+            <section
+              ref={reviewSummaryRef}
+              tabIndex={-1}
+              aria-labelledby={liveNowLabelId}
+              className="rounded-md border border-border bg-background p-2.5 text-xs outline-none"
+            >
+              <p
+                id={liveNowLabelId}
+                className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground"
+              >
                 {gt`Live now`}
               </p>
               <p className="break-words text-foreground">{liveNowSummary}</p>
-            </div>
+            </section>
             <div className="rounded-md border border-border bg-background p-2.5 text-xs">
               <p className="mb-0.5 text-2xs font-semibold uppercase tracking-wider text-muted-foreground">
                 {gt`After apply`}
@@ -355,13 +405,14 @@ function RoleDraftEditor({
             value={reason}
             onChange={setReason}
             placeholder={gt`Why this change (required)`}
+            inputRef={reasonInputRef}
           />
 
           <div className="flex flex-wrap gap-2">
             <Button
               variant="default"
               size="sm-touch-md"
-              disabled={!hasReviewedPlan || !reason.trim() || validationState.status === "checking"}
+              disabled={!hasReviewedPlan || !hasReason || validationState.status === "checking"}
               onClick={() => void runApply()}
             >
               {saveStatus === "saving" ? gt`Applying…` : gt`Apply`}
@@ -387,7 +438,12 @@ function RoleDraftEditor({
           {validationFeedback}
         </fieldset>
       ) : (
-        <fieldset disabled={saveStatus === "saving"} className="min-w-0 space-y-3">
+        <fieldset
+          ref={draftFieldsetRef}
+          tabIndex={-1}
+          disabled={saveStatus === "saving"}
+          className="min-w-0 space-y-3 outline-none"
+        >
           <legend className="sr-only">
             {onSave ? gt`Edit role` : gt`Draft validation (read-only)`}
           </legend>
