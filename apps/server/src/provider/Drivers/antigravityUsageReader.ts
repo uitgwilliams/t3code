@@ -510,6 +510,17 @@ const readDatabase = Effect.fn("readDatabase")(function* (
   );
 });
 
+function sharePreviousKeys(
+  previous: readonly string[] | undefined,
+  keys: readonly string[],
+): readonly string[] {
+  if (previous === undefined || keys.length === 0 || previous.length !== keys.length) return keys;
+  for (let index = 0; index < keys.length; index += 1) {
+    if (previous[index] !== keys[index]) return keys;
+  }
+  return previous;
+}
+
 function usageCandidates(
   sessionId: string,
   generations: ReadonlyArray<{ idx: number; entry: Metadata }>,
@@ -519,6 +530,7 @@ function usageCandidates(
 ): UsageCandidate[] {
   const records: UsageCandidate[] = [];
   const generationModels = new Map(generations.map(({ idx, entry }) => [idx, entry]));
+  let previousKeys: readonly string[] | undefined;
   for (const [source, entries] of [
     ["step", steps],
     ["generation", generations],
@@ -537,7 +549,8 @@ function usageCandidates(
               : "";
         const totals = usageTokens(usage);
         if (!hasUsageTokens(totals)) continue;
-        const keys = usageKeys(usage);
+        const keys = sharePreviousKeys(previousKeys, usageKeys(usage));
+        previousKeys = keys;
         const record: UsageRecord = {
           provider: "antigravity",
           sessionId,
@@ -558,7 +571,7 @@ function usageCandidates(
       }
     }
   }
-  return dedupeDatabaseCandidates(records);
+  return records;
 }
 
 export type AntigravityDatabaseData = Effect.Success<ReturnType<typeof readDatabase>>;
@@ -725,6 +738,7 @@ export function decodeAntigravityUsageCache(document: unknown): Map<string, Cach
     }
     if (!valid) continue;
     const candidates: UsageCandidate[] = [];
+    let previousKeys: readonly string[] | undefined;
     for (const row of entry.c) {
       if (!Array.isArray(row) || row.length !== 13) {
         valid = false;
@@ -768,6 +782,8 @@ export function decodeAntigravityUsageCache(document: unknown): Map<string, Cach
         valid = false;
         break;
       }
+      const shared = sharePreviousKeys(previousKeys, keys);
+      previousKeys = shared;
       candidates.push({
         record: {
           provider: "antigravity",
@@ -783,64 +799,18 @@ export function decodeAntigravityUsageCache(document: unknown): Map<string, Cach
           },
           reportedCostUsd: null,
           speed: "standard",
-          dedupeKey,
+          dedupeKey: dedupeKey !== null && dedupeKey === shared[0] ? shared[0] : dedupeKey,
         },
         modelId,
         modelQuality,
-        keys,
+        keys: shared,
         timestampQuality,
       });
     }
     if (!valid) continue;
-    databases.set(canonical, {
-      fingerprint: entry.f,
-      data: { candidates: dedupeDatabaseCandidates(candidates), models },
-    });
+    databases.set(canonical, { fingerprint: entry.f, data: { candidates, models } });
   }
   return databases;
-}
-
-const candidateKeysId = (keys: readonly string[]) =>
-  keys.length === 1 ? `1:${keys[0]!}` : JSON.stringify(keys);
-
-function dedupeDatabaseCandidates(candidates: readonly UsageCandidate[]): UsageCandidate[] {
-  const dedupeKeys = new Map<string, string>();
-  for (const { record, keys } of candidates) {
-    if (record.dedupeKey === null) continue;
-    const scope = keys.includes(record.dedupeKey) ? "" : candidateKeysId(keys);
-    const prev = dedupeKeys.get(record.dedupeKey);
-    if (prev === undefined) dedupeKeys.set(record.dedupeKey, scope);
-    else if (prev !== scope || scope === "[]") return candidates.slice();
-  }
-  const byKeys = new Map<string, { first: UsageCandidate; seen?: Set<string> }>();
-  const kept: UsageCandidate[] = [];
-  const signature = ({ record: r, modelId, modelQuality, timestampQuality }: UsageCandidate) => {
-    const t = r.totals;
-    return `${r.timestampMs}\0${modelId}\0${modelQuality}\0${timestampQuality}\0${t.uncachedInputTokens}\0${t.cachedInputTokens}\0${t.cacheCreationTokens}\0${t.outputTokens}\0${t.reasoningTokens}\0${JSON.stringify([r.model, r.sessionId, r.dedupeKey])}`;
-  };
-  for (const candidate of candidates) {
-    if (candidate.keys.length === 0) {
-      kept.push(candidate);
-      continue;
-    }
-    const keysId = candidateKeysId(candidate.keys);
-    const bucket = byKeys.get(keysId);
-    if (bucket !== undefined) {
-      const seen = (bucket.seen ??= new Set([signature(bucket.first)]));
-      const key = signature(candidate);
-      if (seen.has(key)) continue;
-      seen.add(key);
-    }
-    const keys = bucket?.first.keys ?? candidate.keys;
-    const record =
-      candidate.record.dedupeKey === keys[0]
-        ? { ...candidate.record, dedupeKey: keys[0]! }
-        : candidate.record;
-    const entry = { ...candidate, keys, record };
-    if (bucket === undefined) byKeys.set(keysId, { first: entry });
-    kept.push(entry);
-  }
-  return kept;
 }
 
 function makeUsageGroups<A>(combine: (left: A, right: A) => A) {
