@@ -354,6 +354,7 @@ import {
   isHumanTurn,
   isQuestionCardAnswerMessage,
   type MessageDispatch,
+  PrivateWorkspacePreparation,
   storedUserInputResponder,
   UserInputBeforeAttachments,
   validateUserInputAnswerSources,
@@ -403,7 +404,8 @@ export class OrchestratorCommandRejectedError extends Schema.TaggedError<Orchest
   { commandId: CommandId, commandType: Schema.String, cause: Schema.optional(Schema.Defect()) },
 ) {
   override get message(): string {
-    if (this.cause === OPENCODE_PROJECT_REFUSAL) return OPENCODE_PROJECT_REFUSAL;
+    if (this.cause === OPENCODE_PROJECT_REFUSAL || this.cause === OPENCODE_PRIVATE_ONE_TURN_ONLY)
+      return this.cause;
     return `Orchestration command ${this.commandType} (${this.commandId}) was rejected before commit.`;
   }
 }
@@ -1179,11 +1181,35 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
   }
 }
 
+const isOpenCodePrivateRefusalError = Schema.is(OpenCodePrivateRefusalError);
+
 const privateOneTurnOnly = () =>
   new OpenCodePrivateRefusalError({ reason: OPENCODE_PRIVATE_ONE_TURN_ONLY });
 
 const privateCheckFailed = () =>
   new OpenCodePrivateRefusalError({ reason: "private-check-failed" });
+
+const ordinaryPrivateSelection = (
+  threadId: ThreadId,
+  ...selections: ReadonlyArray<ModelSelection | undefined>
+) =>
+  !isOpenCodePrivateChildThread(threadId) &&
+  selections.some((selection) => hasOpenCodePrivateModeOption(selection?.options));
+
+const rejectOrdinaryPrivateSelection = (
+  command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
+  threadId: ThreadId,
+  ...selections: ReadonlyArray<ModelSelection | undefined>
+) =>
+  ordinaryPrivateSelection(threadId, ...selections)
+    ? Effect.fail(
+        new OrchestratorCommandRejectedError({
+          commandId: command.commandId,
+          commandType: command.type,
+          cause: OPENCODE_PRIVATE_ONE_TURN_ONLY,
+        }),
+      )
+    : Effect.void;
 
 function privateCommandSource(command: OrchestrationV2ServerCommand): boolean {
   if (
@@ -1222,8 +1248,9 @@ function privatePreparationStep(command: OrchestrationV2ServerCommand) {
         ...(clearsWorkspace ? ["expectedWorktreePath"] : []),
       ];
       if (
-        command.branch === undefined ||
-        command.worktreePath === undefined ||
+        (clearsWorkspace
+          ? command.expectedWorktreePath === undefined
+          : !command.branch?.trim() || !command.worktreePath?.trim()) ||
         Object.keys(command).some((key) => !allowedKeys.includes(key))
       )
         return undefined;
@@ -2548,18 +2575,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const checkPrivateCommand = Effect.fnUntraced(function* (command: DispatchCommand) {
     if (privateCommandSource(command)) return yield* privateOneTurnOnly();
     const threadId = commandThreadId(command);
+    const reserved = command.commandId.startsWith(OPENCODE_PRIVATE_COMMAND_PREFIX);
     if (!isOpenCodePrivateChildThread(threadId)) {
-      if (
-        command.type !== "delegated_task.request" ||
-        (!command.commandId.startsWith(OPENCODE_PRIVATE_COMMAND_PREFIX) &&
-          !hasOpenCodePrivateModeOption(command.modelSelection.options))
-      )
+      if (command.type !== "delegated_task.request") {
+        if (reserved) return yield* privateOneTurnOnly();
+        yield* rejectOrdinaryPrivateSelection(
+          command,
+          threadId,
+          "modelSelection" in command ? command.modelSelection : undefined,
+          command.type === "thread.create" ? command.initialMessage?.modelSelection : undefined,
+        );
         return;
+      }
+      if (!reserved && !hasOpenCodePrivateModeOption(command.modelSelection.options)) return;
       const workspace = command.workspaceStrategy;
       if (
         command.createdBy !== "agent" ||
         command.creationSource !== "mcp" ||
-        !command.commandId.startsWith(OPENCODE_PRIVATE_COMMAND_PREFIX) ||
+        !reserved ||
         !hasOpenCodePrivateModeOption(command.modelSelection.options) ||
         workspace?.type !== "worktree" ||
         workspace.exactBase !== true ||
@@ -2579,12 +2612,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         return yield* privateOneTurnOnly();
       return;
     }
-    if (privatePassiveCommand(command)) return;
+    if (!reserved && privatePassiveCommand(command)) return;
     const suffix = privatePreparationStep(command);
     if (
       suffix === undefined ||
       !command.commandId.endsWith(suffix) ||
-      (yield* HumanMessageEnvironment) !== undefined
+      !(yield* PrivateWorkspacePreparation)
     )
       return yield* privateOneTurnOnly();
     const commandId = CommandId.make(command.commandId.slice(0, -suffix.length));
@@ -2604,11 +2637,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ).pipe(Effect.mapError(privateCheckFailed));
     if (
       run?.ordinal !== 1 ||
-      run.userMessageId !== idAllocator.derive.delegatedTaskMessage({ commandId }) ||
-      (suffix === ":workspace" && run.status !== "preparing") ||
-      (suffix === ":cancel-workspace" && run.startedAt !== null)
+      run.userMessageId !== idAllocator.derive.delegatedTaskMessage({ commandId })
     )
       return yield* privateOneTurnOnly();
+    return { suffix, run };
   });
   const nextTurnItemOrdinal = (
     projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
@@ -2639,11 +2671,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const { allowsProject: allowsOpenCodeProject } = yield* makeOpenCodeProjectPolicy();
   const checkOpenCodeSelection = Effect.fn("Orchestrator.checkOpenCodeSelection")(function* (
     command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
-    thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath" | "branch">,
+    thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath" | "branch"> &
+      ({ readonly id: ThreadId } | { readonly threadId: ThreadId }),
     selection: ModelSelection,
     resolvedDriver?: ProviderDriverKind,
     cwd = thread.worktreePath,
   ) {
+    yield* rejectOrdinaryPrivateSelection(
+      command,
+      "id" in thread ? thread.id : thread.threadId,
+      selection,
+    );
     const driver =
       resolvedDriver ??
       (yield* providerAdapters.get(selection.instanceId).pipe(
@@ -3572,10 +3610,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       "cause" in cause
         ? cause.cause
         : cause;
+    const privateRefusal = isOpenCodePrivateRefusalError(cause);
     const failure = makeProviderFailure({
-      cause: failureCause,
+      ...(privateRefusal ? { message: cause.message } : { cause: failureCause }),
       code: handoffUnsupported ? "context_handoff_unsupported" : "queued_start_failed",
-      class: handoffUnsupported ? "validation_error" : "unknown",
+      class: handoffUnsupported || privateRefusal ? "validation_error" : "unknown",
     });
     yield* writeSystemEvents([
       ...retainedUserItems.map((item) => {
@@ -3931,6 +3970,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (candidate) => candidate.id === storedQueuedRun.userMessageId,
       );
       const modelSelection = queuedRunModelSelection(projection, storedQueuedRun);
+      if (ordinaryPrivateSelection(threadId, modelSelection)) return yield* privateOneTurnOnly();
       const queuedRun = {
         ...storedQueuedRun,
         modelSelection,
@@ -4934,6 +4974,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const retry = yield* readContinuationStartRetry(threadId, runId);
     if (retry === undefined) return false;
     const { run, delayMs } = retry;
+    if (ordinaryPrivateSelection(threadId, run.modelSelection)) return false;
     const commandId = CommandId.make(`command:restart-continuation-retry:${run.id}`);
     // A start retry is not a crash: carry the crash budget forward unchanged.
     const previous =
@@ -8701,6 +8742,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         createdAt: now,
       })
       .pipe(mapDispatchError(command));
+    yield* rejectOrdinaryPrivateSelection(command, targetThread.id, targetThread.modelSelection);
 
     yield* emitEvent({
       type: "thread.created",
@@ -16261,6 +16303,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // A scheduled delivery steers on the thread's current pick, so /goal must suit that provider.
     const modelSelection = queuedRunModelSelection(projection, queuedRun);
+    yield* rejectOrdinaryPrivateSelection(command, command.threadId, modelSelection);
     const parsedGoalCommand = parseGoalCommand(queuedMessage);
     const goalCommand =
       parsedGoalCommand === null ||
@@ -16827,8 +16870,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const modelSelection = command.modelSelection ?? queuedRunModelSelection(projection, queuedRun);
+    yield* rejectOrdinaryPrivateSelection(command, command.threadId, modelSelection);
     if (command.modelSelection !== undefined) {
-      yield* checkOpenCodeSelection(command, projection.thread, command.modelSelection);
+      yield* checkOpenCodeSelection(command, projection.thread, modelSelection);
     }
     yield* ensureGoalCommandSupported(
       command,
@@ -17129,6 +17173,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const now = yield* DateTime.now;
+      yield* rejectOrdinaryPrivateSelection(command, command.threadId, state.run.modelSelection);
       const checkpointCwd = yield* resolveCheckpointCwd(
         projection.thread,
         state.run.modelSelection,
@@ -17217,6 +17262,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Run ${command.runId} is not awaiting workspace preparation.`,
       });
     }
+    const failure = isOpenCodePrivateChildThread(command.threadId)
+      ? makeProviderFailure({
+          message: "private-check-failed",
+          class: "validation_error",
+          retryable: false,
+        })
+      : command.failure;
     const now = yield* DateTime.now;
     const emitEvent = emit(events, command);
     yield* emitEvent({
@@ -17248,7 +17300,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ...state.preparationItem,
         status: "failed",
         title: "Workspace preparation failed",
-        output: command.failure.message,
+        output: failure.message,
         exitCode: 1,
         completedAt: now,
         updatedAt: now,
@@ -17281,7 +17333,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         updatedAt: now,
         type: "error",
         failure: {
-          ...command.failure,
+          ...failure,
           code: ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
         },
       },
@@ -17332,6 +17384,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const state = preparedRunState(command, projection);
+    yield* rejectOrdinaryPrivateSelection(command, command.threadId, state?.run.modelSelection);
     const failureItem = projection.turnItems.find(
       (candidate): candidate is Extract<OrchestrationV2TurnItem, { readonly type: "error" }> =>
         candidate.type === "error" &&
@@ -19760,6 +19813,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
 
       const modelSelection = projection.thread.modelSelection;
+      yield* rejectOrdinaryPrivateSelection(command, command.threadId, modelSelection);
       if (
         !hasOpenCodeTrialOption(modelSelection) &&
         (yield* projectionStore.hasTrialHistory(command.threadId).pipe(mapDispatchError(command)))
@@ -22446,7 +22500,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const decide = Effect.gen(function* () {
         const previous = yield* switchFence.matchReceipt(request);
         if (previous !== null) return previous;
-        if (isOpenCodePrivateChildThread(request.threadId)) {
+        if (
+          isOpenCodePrivateChildThread(request.threadId) ||
+          ordinaryPrivateSelection(request.threadId, request.target)
+        ) {
           return yield* commit({
             rejection: { reason: "target_unavailable", detail: OPENCODE_PRIVATE_ONE_TURN_ONLY },
           });
@@ -22606,7 +22663,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     forward?: { readonly message: MessageDispatch; readonly leadTitle: string },
     pendingRestartStop?: PendingRestartStop,
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
-    yield* checkPrivateCommand(forward?.message ?? command);
+    const preparation = yield* checkPrivateCommand(forward?.message ?? command);
     // Invalidate before planning: a turn may start while this command holds the lock.
     if (
       command.type === "message.dispatch" ||
@@ -22705,6 +22762,25 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       const replay = replayCommandReceipt(command, existingReceipt.value);
       return yield* guarded === undefined ? replay : replay.pipe(Effect.mapError(deskRefusal));
+    }
+
+    if (preparation !== undefined) {
+      const { suffix, run } = preparation;
+      const thread =
+        suffix === ":cancel-workspace" || suffix === ":release"
+          ? yield* projectionStore
+              .getThreadShell(run.threadId)
+              .pipe(Effect.mapError(privateCheckFailed))
+          : null;
+      const allowed =
+        suffix === ":cancel-workspace" && command.type === "thread.metadata.update"
+          ? run.startedAt === null &&
+            ["preparing", "interrupted", "cancelled"].includes(run.status) &&
+            command.expectedWorktreePath === thread?.worktreePath
+          : run.status === "preparing" &&
+            (suffix !== ":release" ||
+              Boolean(thread?.branch?.trim() && thread.worktreePath?.trim()));
+      if (!allowed) return yield* privateOneTurnOnly();
     }
 
     const humanTurn =
@@ -22829,7 +22905,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           if (
             cause._tag === "OrchestratorThreadAboveModeLimitError" ||
             cause._tag === "OrchestratorRuntimeModeAboveCeilingError" ||
-            cause._tag === "OrchestratorSteerBlockedByQuestionError"
+            cause._tag === "OrchestratorSteerBlockedByQuestionError" ||
+            cause._tag === "OpenCodePrivateRefusalError" ||
+            (cause._tag === "OrchestratorCommandRejectedError" &&
+              cause.cause === OPENCODE_PRIVATE_ONE_TURN_ONLY)
           ) {
             return yield* cause;
           }

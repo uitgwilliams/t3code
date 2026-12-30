@@ -3,6 +3,7 @@ import {
   CheckpointId,
   CheckpointScopeId,
   CommandId,
+  EnvironmentId,
   EventId,
   GuestMessageId,
   GuestShareId,
@@ -12,6 +13,7 @@ import {
   ProjectId,
   ProviderSessionId,
   RunId,
+  RuntimeRequestId,
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
@@ -45,6 +47,9 @@ import {
   publicOpenCodeOrigin,
 } from "../../testkit/OpenCodeProjectFixtures.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
+import * as CommandReceiptStore from "./CommandReceiptStore.ts";
+import { CommandReceiptStoreV2 } from "./CommandReceiptStore.ts";
+import { EffectOutboxV2 } from "./EffectOutbox.ts";
 import { EventSinkV2 } from "./EventSink.ts";
 import { OrchestratorV2 } from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -56,6 +61,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as PrivateAdmissions from "../provider/OpenCodePrivateAdmissionStore.ts";
 import { VcsProcess } from "../vcs/VcsProcess.ts";
 import * as ProjectStore from "./ProjectStore.ts";
+import { PrivateWorkspacePreparation } from "./UserInputProvenance.ts";
 
 const enrolled = ProjectId.make("enrolled");
 const outside = ProjectId.make("outside");
@@ -142,6 +148,7 @@ function fixture(initialProjects: ReadonlyArray<ProjectId> = [enrolled], hostCon
         Layer.provide(NodeCrypto.layerDigest),
         Layer.provide(SqlitePersistence.layerMemory),
       ),
+      CommandReceiptStore.layer.pipe(Layer.provide(SqlitePersistence.layerMemory)),
       layerProjects,
     ),
     clearEnrollment: () => {
@@ -434,6 +441,233 @@ const privateRequest = {
   },
 } as const;
 
+const privateSelection = privateRequest.modelSelection;
+const selectionCommand = {
+  commandId: CommandId.make("select:private-on-ordinary"),
+  threadId: regularThread,
+  modelSelection: privateSelection,
+};
+const ordinarySelectionRoutes = [
+  { ...create(ThreadId.make("thread:private-on-create"), enrolled, privateSelection) },
+  {
+    ...create(ThreadId.make("thread:private-on-first-message"), enrolled, ordinary),
+    initialMessage: {
+      messageId: MessageId.make("message:first-private"),
+      text: "Start",
+      attachments: [],
+      modelSelection: privateSelection,
+    },
+  },
+  { ...message(regularThread), ...selectionCommand },
+  { ...selectionCommand, type: "queued-run.edit", runId: privateRun, text: "Edit queued message" },
+  { ...selectionCommand, type: "thread.model-selection.set" },
+  { ...selectionCommand, type: "provider.switch" },
+  {
+    ...selectionCommand,
+    type: "runtime-request.respond",
+    requestId: RuntimeRequestId.make("request:private-selection"),
+    answers: { q1: "Yes" },
+  },
+  { ...privateRequest, commandId: selectionCommand.commandId },
+  {
+    type: "delegated_task.remote.request",
+    commandId: selectionCommand.commandId,
+    parentThreadId: regularThread,
+    parentRunId: RunId.make("run:parent"),
+    parentNodeId: NodeId.make("node:parent"),
+    task: "Do remote work",
+    driver: ProviderDriverKind.make("opencode"),
+    modelSelection: privateSelection,
+    remoteChild: {
+      environmentId: EnvironmentId.make("env:remote"),
+      label: "Remote",
+      threadId: ThreadId.make("thread:remote-child"),
+    },
+  },
+] satisfies ReadonlyArray<OrchestrationV2ServerCommand>;
+
+it.effect.each(ordinarySelectionRoutes)(
+  "refuses a private selection on an ordinary $type",
+  (command) => {
+    const { layer, openSession } = fixture();
+    return Effect.gen(function* () {
+      const orchestrator = yield* OrchestratorV2;
+      const sink = yield* EventSinkV2;
+      const outbox = yield* EffectOutboxV2;
+      const receipts = yield* CommandReceiptStoreV2;
+      yield* orchestrator.dispatch(create(regularThread, enrolled, ordinary));
+      const before = yield* sink.latestSequence({ threadId: regularThread });
+      expect((yield* orchestrator.dispatch(command).pipe(Effect.flip)).message).toBe(
+        "private-one-turn-only",
+      );
+      expect(yield* sink.latestSequence({ threadId: regularThread })).toBe(before);
+      expect(yield* outbox.listByCommandId(command.commandId)).toEqual([]);
+      expect((yield* receipts.getByCommandId(command.commandId))._tag).toBe("None");
+      expect(openSession).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect("refuses the private option through the ordinary fenced switch receipt", () => {
+  const { layer } = fixture();
+  return Effect.gen(function* () {
+    const orchestrator = yield* OrchestratorV2;
+    const fence = yield* SwitchFence.SwitchFence;
+    yield* orchestrator.dispatch(create(regularThread, enrolled, ordinary));
+    for (const writerId of SwitchWriterId.literals) {
+      yield* fence.recordAck({ writerId, generation: 0 });
+    }
+    const receipt = yield* orchestrator.applySwitch({
+      requestId: "ordinary-private-switch",
+      threadId: regularThread,
+      expected: ordinary,
+      target: privateSelection,
+      generation: 0,
+    });
+    expect(receipt).toMatchObject({
+      state: "rejected",
+      reason: "target_unavailable",
+      detail: "private-one-turn-only",
+    });
+    expect((yield* orchestrator.getThreadProjection(regularThread)).thread.modelSelection).toEqual(
+      ordinary,
+    );
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect.each([
+  "new message",
+  "ready queue",
+  "continued run",
+  "retry preparation",
+  "release preparation",
+  "fork",
+] as const)("refuses %s with a private selection already stored on an ordinary thread", (route) => {
+  const { layer, openSession } = fixture();
+  return Effect.gen(function* () {
+    const orchestrator = yield* OrchestratorV2;
+    const sink = yield* EventSinkV2;
+    const projections = yield* ProjectionStoreV2;
+    const outbox = yield* EffectOutboxV2;
+    yield* orchestrator.dispatch(create(regularThread, enrolled, ordinary));
+    const threadId = regularThread;
+    const first = message(threadId);
+    if (route === "retry preparation" || route === "release preparation") {
+      yield* orchestrator.dispatch({
+        ...first,
+        dispatchMode: {
+          type: "defer_start",
+          workspaceStrategy: { type: "worktree", baseRef: "main" },
+        },
+      });
+      if (route === "retry preparation") {
+        yield* orchestrator.dispatch({
+          type: "thread.stop",
+          threadId,
+          commandId: CommandId.make("stop:before-private-selection"),
+        });
+      }
+    } else if (route === "ready queue" || route === "continued run") {
+      yield* orchestrator.dispatch(first);
+      yield* orchestrator.dispatch({
+        ...first,
+        commandId: CommandId.make("queue:before-private-selection"),
+        messageId: MessageId.make("message:queued-before-private"),
+        dispatchMode: { type: "queue_after_active" },
+      });
+    }
+    const { thread, runs } = yield* orchestrator.getThreadProjection(threadId);
+    const now = yield* DateTime.now;
+    const firstRun = runs[0];
+    yield* sink.write({
+      events: [
+        {
+          id: EventId.make("event:stored-private-selection"),
+          type: "thread.model-selection-updated",
+          threadId,
+          occurredAt: now,
+          payload: {
+            ...thread,
+            modelSelection: privateSelection,
+            providerInstanceId: privateSelection.instanceId,
+          },
+        },
+        ...runs.map((run) =>
+          runEvent(
+            "event:stored-private:" + run.id,
+            "run.updated",
+            (route === "ready queue" || route === "continued run") && run.status !== "queued"
+              ? { ...run, status: "completed", completedAt: now }
+              : {
+                  ...run,
+                  modelSelection: privateSelection,
+                  providerInstanceId: privateSelection.instanceId,
+                  ...(route === "continued run" && firstRun !== undefined
+                    ? { restartContinuationOfRunId: firstRun.id }
+                    : {}),
+                },
+            now,
+          ),
+        ),
+      ],
+    });
+    if (route === "ready queue" || route === "continued run") {
+      const queued = runs.find((run) => run.status === "queued")!;
+      expect(queued).toBeDefined();
+      expect(yield* projections.canStartQueuedRun(threadId)).toBe(true);
+      yield* orchestrator.resumeQueuedRuns;
+      const projection = yield* orchestrator.getThreadProjection(threadId);
+      expect(projection.runs.find(({ id }) => id === queued.id)?.status).toBe("failed");
+      expect(
+        yield* outbox.listByCommandId(CommandId.make(`command:system:start-queued:${queued.id}`)),
+      ).toEqual([]);
+      expect(
+        projection.turnItems.find((item) => item.runId === queued.id && item.type === "error"),
+      ).toMatchObject({
+        failure: { message: "private-one-turn-only" },
+      });
+    } else {
+      const forkTarget = ThreadId.make("thread:fork-from-stored-private");
+      const command: OrchestrationV2ServerCommand =
+        route === "new message"
+          ? first
+          : route === "retry preparation"
+            ? {
+                type: "prepared-run.retry",
+                commandId: CommandId.make("retry:stored-private"),
+                threadId,
+                runId: runs[0]!.id,
+              }
+            : route === "release preparation"
+              ? {
+                  type: "prepared-run.release",
+                  commandId: CommandId.make("release:stored-private"),
+                  threadId,
+                  runId: runs[0]!.id,
+                }
+              : {
+                  type: "thread.fork",
+                  commandId: CommandId.make("fork:stored-private"),
+                  sourceThreadId: threadId,
+                  targetThreadId: forkTarget,
+                  sourcePoint: { type: "latest_stable" },
+                  sideChat: true,
+                  ...user,
+                };
+      const before = yield* sink.latestSequence({ threadId });
+      expect((yield* orchestrator.dispatch(command).pipe(Effect.flip)).message).toBe(
+        "private-one-turn-only",
+      );
+      expect(yield* sink.latestSequence({ threadId })).toBe(before);
+      expect(yield* outbox.listByCommandId(command.commandId)).toEqual([]);
+      if (route === "fork") {
+        expect(yield* projections.findThread(forkTarget)).toBeNull();
+      }
+    }
+    expect(openSession).not.toHaveBeenCalled();
+  }).pipe(Effect.provide(layer));
+});
+
 it.effect(
   "refuses private delegation without an admission and fails closed on a missing table",
   () => {
@@ -530,29 +764,83 @@ it.effect(
       yield* orchestrator.dispatch(request);
       const run = (yield* orchestrator.getThreadProjection(privateChild)).runs[0]!;
       expect(run.status).toBe("preparing");
-      yield* orchestrator.dispatch({
+      const prepare = (command: OrchestrationV2ServerCommand) =>
+        orchestrator
+          .dispatch(command)
+          .pipe(Effect.provideService(PrivateWorkspacePreparation, true));
+      const progress = {
         threadId: privateChild,
         runId: run.id,
         commandId: CommandId.make(`${admissionCommandId}:progress:worktree`),
         type: "prepared-run.progress",
         phase: "worktree",
-      });
-      yield* orchestrator.dispatch({
+      } as const;
+      const workspace = {
         threadId: privateChild,
         commandId: CommandId.make(`${admissionCommandId}:workspace`),
         type: "thread.metadata.update",
         branch: "example",
         worktreePath: "/workspace/enrolled",
-      });
-      yield* orchestrator.dispatch({
+      } as const;
+      const release = {
         threadId: privateChild,
         runId: run.id,
         commandId: CommandId.make(`${admissionCommandId}:release`),
         type: "prepared-run.release",
-      });
-      expect(
-        (yield* orchestrator.getThreadProjection(privateChild)).runs.map(({ status }) => status),
-      ).toEqual(["starting"]);
+      } as const;
+      const clear = {
+        threadId: privateChild,
+        commandId: CommandId.make(`${admissionCommandId}:cancel-workspace`),
+        type: "thread.metadata.update",
+        branch: null,
+        worktreePath: null,
+        expectedWorktreePath: workspace.worktreePath,
+      } as const;
+      const fail = {
+        threadId: privateChild,
+        runId: run.id,
+        commandId: CommandId.make(`${admissionCommandId}:fail`),
+        type: "prepared-run.fail",
+        failure: {
+          class: "validation_error",
+          message: "late-unaccepted-failure",
+          code: null,
+          retryable: false,
+        },
+      } as const;
+      // Without PrivateWorkspacePreparation, preparation commands are refused and store no receipt.
+      const receipts = yield* CommandReceiptStoreV2;
+      for (const forged of [progress, workspace, release, clear, fail]) {
+        expect((yield* orchestrator.dispatch(forged).pipe(Effect.flip)).message).toBe(
+          "private-one-turn-only",
+        );
+        expect((yield* receipts.getByCommandId(forged.commandId))._tag).toBe("None");
+      }
+      for (const invalid of [
+        { ...workspace, branch: null },
+        { ...workspace, worktreePath: null },
+        { ...workspace, branch: "  " },
+        { ...workspace, worktreePath: "" },
+        release,
+      ]) {
+        expect((yield* prepare(invalid).pipe(Effect.flip)).message).toBe("private-one-turn-only");
+      }
+      yield* prepare(progress);
+      yield* prepare(workspace);
+      const { expectedWorktreePath: _expected, ...unguardedClear } = clear;
+      for (const invalid of [
+        unguardedClear,
+        { ...clear, expectedWorktreePath: "/workspace/another" },
+      ]) {
+        expect((yield* prepare(invalid).pipe(Effect.flip)).message).toBe("private-one-turn-only");
+      }
+      yield* prepare(release);
+      expect((yield* prepare(progress)).replayed).toBe(true);
+      expect((yield* prepare(fail).pipe(Effect.flip)).message).toBe("private-one-turn-only");
+      expect((yield* prepare(clear).pipe(Effect.flip)).message).toBe("private-one-turn-only");
+      const afterRelease = yield* orchestrator.getThreadProjection(privateChild);
+      expect(afterRelease.runs.map(({ status }) => status)).toEqual(["starting"]);
+      expect(afterRelease.thread.worktreePath).toBe(workspace.worktreePath);
       yield* orchestrator.dispatch({
         ...privateCommand,
         commandId: CommandId.make("interrupt"),

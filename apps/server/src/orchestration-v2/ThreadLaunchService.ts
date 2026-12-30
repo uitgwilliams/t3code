@@ -24,6 +24,7 @@ import type {
   OrchestrationV2LinkedSender,
   OrchestrationV2ThreadReference,
   OrchestrationV2ProviderThreadNativeMetadata,
+  OrchestrationV2ServerCommand,
   OrchestrationV2ThreadProjection,
   OrchestrationV2ThreadLaunchInput,
   ThreadGroup,
@@ -31,7 +32,6 @@ import type {
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   hasOpenCodeWriteTrialOption,
-  OPENCODE_TRIAL_SANDBOX_OPTION,
   type ProviderInteractionMode,
   type RuntimeMode,
 } from "@t3tools/contracts/providerPolicy";
@@ -74,8 +74,10 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import {
+  hasOpenCodePrivateModeOption,
   isOpenCodePrivateChildThread,
-  OPENCODE_PRIVATE_SANDBOX_MODE,
+  OpenCodePrivateRefusalError,
+  OPENCODE_PRIVATE_ONE_TURN_ONLY,
 } from "../provider/OpenCodePrivateAdmission.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -89,26 +91,21 @@ import * as Orchestrator from "./Orchestrator.ts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
+import { PrivateWorkspacePreparation } from "./UserInputProvenance.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 
-const hasOpenCodePrivateSandboxOption = (selection: ModelSelection): boolean => {
-  const options = selection.options?.filter(
-    (option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION,
-  );
-  return options?.length === 1 && options[0]?.value === OPENCODE_PRIVATE_SANDBOX_MODE;
-};
+const isOpenCodePrivateRefusalError = Schema.is(OpenCodePrivateRefusalError);
 
 const isPrivatePreparation = (
   input: Pick<PreparationInput, "modelSelection" | "initialMessage">,
   threadId: ThreadId | undefined,
 ): boolean =>
   (threadId !== undefined && isOpenCodePrivateChildThread(threadId)) ||
-  hasOpenCodePrivateSandboxOption(input.modelSelection) ||
-  (input.initialMessage?.modelSelection !== undefined &&
-    hasOpenCodePrivateSandboxOption(input.initialMessage.modelSelection));
+  hasOpenCodePrivateModeOption(input.modelSelection.options) ||
+  hasOpenCodePrivateModeOption(input.initialMessage?.modelSelection?.options);
 
 const silencePrivateLogs =
   (isPrivate: boolean) =>
@@ -242,6 +239,7 @@ export class ThreadLaunchError extends Schema.TaggedError<ThreadLaunchError>()(
   },
 ) {
   override get message(): string {
+    if (isOpenCodePrivateRefusalError(this.cause)) return this.cause.message;
     return `Thread launch ${this.commandId} failed during ${this.operation}.`;
   }
 }
@@ -407,6 +405,26 @@ const make = Effect.gen(function* () {
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const ids = yield* IdAllocator.IdAllocatorV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const dispatchPreparation = (
+    command: Extract<
+      OrchestrationV2ServerCommand,
+      {
+        type:
+          | "prepared-run.progress"
+          | "prepared-run.release"
+          | "prepared-run.fail"
+          | "thread.metadata.update";
+      }
+    >,
+  ) =>
+    threads
+      .dispatch(command)
+      .pipe(
+        Effect.provideService(
+          PrivateWorkspacePreparation,
+          isOpenCodePrivateChildThread(command.threadId),
+        ),
+      );
   const eventSink = yield* EventSink.EventSinkV2;
   const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
   const taskFolders = yield* TaskFolders.TaskFolders;
@@ -914,15 +932,13 @@ const make = Effect.gen(function* () {
         // A plain project folder has no branch of its own to fetch or start from.
         const projectIsRepository = taskPlan === null || taskPlan.projectIsRepository;
         if (runId !== null) {
-          yield* threads
-            .dispatch({
-              type: "prepared-run.progress",
-              commandId: CommandId.make(`${input.commandId}:progress:worktree`),
-              threadId,
-              runId,
-              phase: "worktree",
-            })
-            .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+          yield* dispatchPreparation({
+            type: "prepared-run.progress",
+            commandId: CommandId.make(`${input.commandId}:progress:worktree`),
+            threadId,
+            runId,
+            phase: "worktree",
+          }).pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
         }
         const requestedBaseRef = input.workspaceStrategy.baseRef;
         // The Git driver qualifies bare names that also name a local branch.
@@ -1267,23 +1283,21 @@ const make = Effect.gen(function* () {
           (worktreePath === null
             ? null
             : yield* git.currentBranch(worktreePath).pipe(Effect.orElseSucceed(() => null)));
-        yield* threads
-          .dispatch({
-            type: "thread.metadata.update",
-            commandId: CommandId.make(`${input.commandId}:workspace`),
-            threadId,
-            branch: recordedBranch,
-            worktreePath,
-          })
-          .pipe(
-            Effect.mapError(mapError(input, "update-thread", threadId)),
-            Effect.tap(() =>
-              Effect.sync(() => {
-                workspaceRecorded = true;
-              }),
-            ),
-            Effect.uninterruptible,
-          );
+        yield* dispatchPreparation({
+          type: "thread.metadata.update",
+          commandId: CommandId.make(`${input.commandId}:workspace`),
+          threadId,
+          branch: recordedBranch,
+          worktreePath,
+        }).pipe(
+          Effect.mapError(mapError(input, "update-thread", threadId)),
+          Effect.tap(() =>
+            Effect.sync(() => {
+              workspaceRecorded = true;
+            }),
+          ),
+          Effect.uninterruptible,
+        );
       } else {
         workspaceRecorded = true;
       }
@@ -1416,15 +1430,13 @@ const make = Effect.gen(function* () {
               Effect.orElseSucceed(() => false),
             ))));
       if (!skipTrialSetup && runId !== null && worktreePath !== null) {
-        yield* threads
-          .dispatch({
-            type: "prepared-run.progress",
-            commandId: CommandId.make(`${input.commandId}:progress:setup`),
-            threadId,
-            runId,
-            phase: "setup",
-          })
-          .pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
+        yield* dispatchPreparation({
+          type: "prepared-run.progress",
+          commandId: CommandId.make(`${input.commandId}:progress:setup`),
+          threadId,
+          runId,
+          phase: "setup",
+        }).pipe(Effect.mapError(mapError(input, "update-thread", threadId)));
       }
       if (!skipTrialSetup) yield* setupTracker.stageStatus(threadId, "setup-script", "running");
       const setup =
@@ -1517,14 +1529,12 @@ const make = Effect.gen(function* () {
       yield* setupTracker.stageStatus(threadId, "agent", "running");
       yield* Effect.gen(function* () {
         if (runId !== null) {
-          yield* threads
-            .dispatch({
-              type: "prepared-run.release",
-              commandId: CommandId.make(`${input.commandId}:release`),
-              threadId,
-              runId,
-            })
-            .pipe(Effect.mapError(mapError(input, "release-run", threadId)));
+          yield* dispatchPreparation({
+            type: "prepared-run.release",
+            commandId: CommandId.make(`${input.commandId}:release`),
+            threadId,
+            runId,
+          }).pipe(Effect.mapError(mapError(input, "release-run", threadId)));
         }
         workspaceReleased = true;
         yield* releaseWorkspace;
@@ -1618,16 +1628,14 @@ const make = Effect.gen(function* () {
               if (yield* worktreeIsShared(removedTaskFolder ?? removedPath, threadId)) return;
               // Keep the binding if removal fails so a retry can find the checkout.
               yield* remove;
-              yield* threads
-                .dispatch({
-                  type: "thread.metadata.update",
-                  commandId: CommandId.make(`${input.commandId}:cancel-workspace`),
-                  threadId,
-                  expectedWorktreePath: workspaceRecorded ? removedPath : null,
-                  worktreePath: null,
-                  branch: null,
-                })
-                .pipe(Effect.ignore);
+              yield* dispatchPreparation({
+                type: "thread.metadata.update",
+                commandId: CommandId.make(`${input.commandId}:cancel-workspace`),
+                threadId,
+                expectedWorktreePath: workspaceRecorded ? removedPath : null,
+                worktreePath: null,
+                branch: null,
+              }).pipe(Effect.ignore);
             }).pipe(
               // An in-flight repository add must record its checkout before removal reads the folder.
               (cleanup) =>
@@ -1668,7 +1676,7 @@ const make = Effect.gen(function* () {
             cause,
           });
     }
-    const persistFailure = threads.dispatch({
+    const persistFailure = dispatchPreparation({
       type: "prepared-run.fail",
       commandId: CommandId.make(`${input.commandId}:fail`),
       threadId,
@@ -1823,6 +1831,12 @@ const make = Effect.gen(function* () {
 
   const launch: ThreadLaunchService["Service"]["launch"] = Effect.fn("ThreadLaunchService.launch")(
     function* (request) {
+      if (isPrivatePreparation(request, request.threadId))
+        return yield* mapError(
+          request,
+          "resolve-project",
+          request.threadId,
+        )(new OpenCodePrivateRefusalError({ reason: OPENCODE_PRIVATE_ONE_TURN_ONLY }));
       // Scratch has no Git repository. Normalize before folder allocation so
       // durable preparation and retries use the thread's own Scratch folder.
       const input: ThreadLaunchInput =
@@ -1835,12 +1849,7 @@ const make = Effect.gen(function* () {
         projectId: input.projectId,
       }).pipe(Effect.mapError(mapError(input, "resolve-project")));
       const launchReceipt = yield* readReceipt(input, input.commandId);
-      const isOpenCodePrivate = isPrivatePreparation(
-        input,
-        input.threadId ?? Option.getOrUndefined(launchReceipt)?.threadId ?? undefined,
-      );
-      const readOptions = isOpenCodePrivate ? { hydrate: false as const } : undefined;
-      const project = yield* projects.getById(input.projectId, readOptions).pipe(
+      const project = yield* projects.getById(input.projectId).pipe(
         Effect.mapError(mapError(input, "resolve-project")),
         Effect.flatMap(
           Option.match({
@@ -1957,9 +1966,7 @@ const make = Effect.gen(function* () {
               ...(input.initialMessage.outputSchema === undefined
                 ? {}
                 : { outputSchema: input.initialMessage.outputSchema }),
-              ...(input.generateTitle === true && !isOpenCodePrivate
-                ? { titleSeed: input.title }
-                : {}),
+              ...(input.generateTitle === true ? { titleSeed: input.title } : {}),
             };
       const claimDispatch =
         input.reuseExistingThread === true
@@ -2201,14 +2208,18 @@ const make = Effect.gen(function* () {
   const prepareRun: ThreadLaunchService["Service"]["prepareRun"] = Effect.fn(
     "ThreadLaunchService.prepareRun",
   )(function* (input) {
-    let isPrivate = isOpenCodePrivateChildThread(input.threadId);
+    const isPrivate = isOpenCodePrivateChildThread(input.threadId);
     const scheduled = yield* Effect.gen(function* () {
       const { thread, runs } = yield* threads.getThreadRecords(input.threadId, ["runs"], {
         runIds: [input.runId],
       });
       const run = runs.find((candidate) => candidate.id === input.runId);
-      isPrivate =
-        isPrivate || hasOpenCodePrivateSandboxOption(run?.modelSelection ?? thread.modelSelection);
+      if (
+        !isPrivate &&
+        hasOpenCodePrivateModeOption((run?.modelSelection ?? thread.modelSelection).options)
+      ) {
+        return yield* new OpenCodePrivateRefusalError({ reason: OPENCODE_PRIVATE_ONE_TURN_ONLY });
+      }
       const workspacePreparation = run?.workspacePreparation;
       if (run?.status !== "preparing" || workspacePreparation === undefined) return;
       if (!(yield* reservePreparation(input.commandId))) return;

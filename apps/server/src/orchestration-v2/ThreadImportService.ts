@@ -25,6 +25,11 @@ import * as Hex from "effect/encoding/Hex";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 
+import {
+  hasOpenCodePrivateModeOption,
+  OpenCodePrivateRefusalError,
+  OPENCODE_PRIVATE_ONE_TURN_ONLY,
+} from "../provider/OpenCodePrivateAdmission.ts";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as EventSink from "./EventSink.ts";
 import * as ImportedHistory from "./importedHistory.ts";
@@ -63,6 +68,7 @@ export class ThreadImportOtherLinkError extends Schema.TaggedError<ThreadImportO
 }
 
 export type ThreadImportError =
+  | OpenCodePrivateRefusalError
   | ThreadImportWriteError
   | ThreadImportOtherLinkError
   | ThreadImportProjectMismatchError;
@@ -134,6 +140,9 @@ const make = Effect.gen(function* () {
   const importThread: ThreadImportService["Service"]["importThread"] = Effect.fn(
     "ThreadImportService.importThread",
   )(function* (input) {
+    if (hasOpenCodePrivateModeOption(input.modelSelection.options)) {
+      return yield* new OpenCodePrivateRefusalError({ reason: OPENCODE_PRIVATE_ONE_TURN_ONLY });
+    }
     const threadId = yield* importedThreadId(crypto, input.source);
     const created = yield* imports.withLock(
       threadId,
