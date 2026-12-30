@@ -45,7 +45,7 @@ function temp() {
   return { root, [Symbol.dispose]: () => NodeFS.rmSync(root, { force: true, recursive: true }) };
 }
 
-function scenario(root: string) {
+function scenario(root: string, filePaths: ReadonlyArray<string> = paths) {
   const checkout = NodePath.join(root, "checkout");
   const work = NodePath.join(root, "work");
   NodeFS.mkdirSync(checkout);
@@ -56,7 +56,7 @@ function scenario(root: string) {
     NodeFS.mkdirSync(NodePath.dirname(target), { recursive: true });
     NodeFS.writeFileSync(target, content, { mode: 0o600 });
   };
-  const exported = paths.map((path, index) => {
+  const exported = filePaths.map((path, index) => {
     write(checkout, path, `base ${index}`);
     const claimed = index < 2;
     write(work, path, claimed ? `job ${index}` : `base ${index}`);
@@ -83,8 +83,8 @@ function scenario(root: string) {
     checkout,
     work,
     stage: NodePath.join(checkout, ".git", `t3-priv-${jobId}`),
-    file: (index: number) => NodePath.join(checkout, paths[index]!),
-    output: (index: number) => NodePath.join(work, paths[index]!),
+    file: (index: number) => NodePath.join(checkout, filePaths[index]!),
+    output: (index: number) => NodePath.join(work, filePaths[index]!),
   };
 }
 
@@ -97,6 +97,7 @@ const write = (s: Scenario, stillAllowed = () => Effect.succeed(true)) =>
   writeBackPrivateOpenCode({ ...s.input, stillAllowed });
 const recover = (s: Scenario) => recoverPrivateWriteBack(s.input);
 const status = (s: Scenario) => privateCheckoutStatus(s.checkout);
+const fdCount = () => NodeFS.readdirSync("/proc/self/fd").length;
 
 const expectRefusal = (effect: ReturnType<typeof write>) =>
   Effect.map(Effect.result(effect), (result) => {
@@ -105,21 +106,31 @@ const expectRefusal = (effect: ReturnType<typeof write>) =>
     );
   });
 
+const statusProbe = `
+const { runPromise } = await import(process.argv[2]);
+const { privateCheckoutStatus } = await import(process.argv[1]);
+console.log(await runPromise(privateCheckoutStatus(process.argv[3])));
+`;
+
 const childCode = `
 import fs from "node:fs";
 import cp from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
 const { input, stage, action, stop, time } = JSON.parse(fs.readFileSync(0, "utf8"));
 const { runPromise, succeed } = await import(process.argv[2]);
-const { recoverPrivateWriteBack, writeBackPrivateOpenCode } = await import(process.argv[1]);
+const { privateCheckoutStatus, recoverPrivateWriteBack, writeBackPrivateOpenCode } = await import(process.argv[1]);
 const host = input.checkout;
 const first = host + "/first.ts";
 const parent = host + "/src/nested";
-const { spawnSync } = cp;
-const { fstatSync, readFileSync, renameSync } = fs;
+const { execFileSync, spawnSync } = cp;
+const { fstatSync, lstatSync, readFileSync, renameSync } = fs;
 let steps = 0;
 let exchanges = 0;
 let flushedPending = false;
+let displacedInode;
+let peerStatus;
+let skipSynced = false;
+const synced = new Set();
 const after = () => {
   if (++steps === stop) process.kill(process.pid, "SIGKILL");
 };
@@ -128,6 +139,9 @@ for (const name of ["mkdirSync", "fsyncSync", "renameSync", "unlinkSync", "rmdir
   const run = fs[name];
   fs[name] = (...args) => {
     const result = run(...args);
+    if (name === "fsyncSync" && action === "recover-sync-skip") {
+      synced.add(fs.readlinkSync("/proc/self/fd/" + args[0]));
+    }
     if (name === "fsyncSync" && fs.readlinkSync("/proc/self/fd/" + args[0]) === stage &&
         fs.existsSync(stage + "/journal") && JSON.parse(readFileSync(stage + "/journal", "utf8")).state === "pending") {
       flushedPending = true;
@@ -156,9 +170,68 @@ fs.fstatSync = (fd, options) => {
   }
   return stat;
 };
+fs.lstatSync = (path, options) => {
+  const stat = lstatSync(path, options);
+  if (action.startsWith("read-race-") && options?.bigint && typeof path === "string" &&
+      path.endsWith("/first.ts") && fs.realpathSync(path) === input.work + "/first.ts") {
+    stat[action.slice("read-race-".length)] += 1n;
+  }
+  return stat;
+};
+cp.execFileSync = (exe, args, options) => {
+  if (action === "git-config" && exe === "/usr/bin/git" && !args.includes("core.commitGraph=false"))
+    throw new Error("commit graph enabled");
+  return execFileSync(exe, args, options);
+};
 cp.spawnSync = (exe, args, options) => {
+  if (exe === "/usr/bin/flock") {
+    if (action === "write-shared" || action === "recover-shared" || action === "write-lock-timeout") {
+      const held = fs.openSync(stage, "r");
+      try {
+        const stdio = ["ignore", "ignore", "ignore", held];
+        if (spawnSync(exe, ["-s", "-n", "3"], { stdio }).status !== 0)
+          throw new Error("test did not acquire the shared lock");
+        if (action === "write-lock-timeout" || args.includes("-n")) return spawnSync(exe, args, options);
+        // Hold the competing lock for part of the real flock timeout.
+        const release = cp.spawn(process.execPath, ["-e",
+          "setTimeout(() => process.exitCode = require('node:child_process').spawnSync('/usr/bin/flock', ['-u', '3'], {stdio: ['ignore', 'ignore', 'ignore', 3]}).status, 200)"
+        ], { stdio });
+        release.unref();
+        return spawnSync(exe, args, options);
+      } finally {
+        fs.closeSync(held);
+      }
+    }
+    const result = spawnSync(exe, args, options);
+    if (result.status === 0 && action === "status-overlap") {
+      const other = spawnSync(process.execPath, ["--input-type=module", "-e",
+        ${JSON.stringify(statusProbe)}, ...process.argv.slice(1, 3), host
+      ], { encoding: "utf8", timeout: 5000 });
+      if (other.status !== 0) throw new Error("second status process failed");
+      peerStatus = other.stdout.trim();
+    }
+    if (result.status === 0 && action.endsWith("-stage-disappears")) fs.rmdirSync(stage);
+    if (result.status === 0 && action === "write-stage-replaced") {
+      fs.renameSync(stage, stage + "-aside");
+      fs.mkdirSync(stage, { mode: 0o700 });
+    }
+    return result;
+  }
   if (exe !== "/usr/bin/mv") return spawnSync(exe, args, options);
   exchanges++;
+  if (action === "recover-sync-skip" && exchanges === 1)
+    skipSynced = synced.has(stage) && synced.has(parent);
+  if (action.startsWith("rollback-") && exchanges === 2) {
+    fs.writeFileSync(parent + "/second.ts", "new edit");
+  }
+  if (action.startsWith("rollback-") && exchanges === 4) {
+    fs.unlinkSync(first);
+    if (action === "rollback-oversize") fs.writeFileSync(first, Buffer.alloc(300 * 1024));
+    if (action === "rollback-symlink") fs.symlinkSync(host + "/src/unclaimed.ts", first);
+    if (action === "rollback-directory") fs.mkdirSync(first);
+    if (action === "rollback-hardlink") fs.linkSync(host + "/src/unclaimed.ts", first);
+    displacedInode = lstatSync(first, { bigint: true }).ino.toString();
+  }
   if (action === "journal-order" && !flushedPending) throw new Error("exchange before journal flush");
   if (exchanges === 1 && action === "name") {
     fs.writeFileSync(host + "/incoming", "other edit");
@@ -185,11 +258,13 @@ cp.spawnSync = (exe, args, options) => {
 };
 syncBuiltinESMExports();
 try {
-  const outcome = action === "recover" ? await runPromise(recoverPrivateWriteBack(input)) :
+  if (action === "write-restrictive-umask") process.umask(0o777);
+  const outcome = action.startsWith("status-") ? await runPromise(privateCheckoutStatus(host)) :
+    action.startsWith("recover") ? await runPromise(recoverPrivateWriteBack(input)) :
     await runPromise(writeBackPrivateOpenCode({ ...input, stillAllowed: () => succeed(true) }));
-  console.log(JSON.stringify({ steps, exchanges, outcome }));
+  console.log(JSON.stringify({ steps, exchanges, outcome, peerStatus, skipSynced }));
 } catch (error) {
-  console.log(JSON.stringify({ steps, exchanges, error: error.message }));
+  console.log(JSON.stringify({ steps, exchanges, error: error.message, displacedInode }));
 }
 `;
 
@@ -217,6 +292,7 @@ function child(s: Scenario, action: string, stop = 0, time = epoch) {
     exchanges: number;
     outcome?: string;
     error?: string;
+    displacedInode?: string;
   };
 }
 
@@ -391,25 +467,241 @@ describe.skipIf(!enabled)("private OpenCode copy-back", () => {
       }),
   );
 
-  it.effect.each(["false", "truthy", "throw", "die"])(
+  it.effect.each(["false", "truthy", "throw", "die", "interrupt"])(
     "cleans a staged transaction on last-moment policy result %s",
     (kind) =>
       Effect.gen(function* () {
         using fixture = temp();
         const s = scenario(fixture.root);
+        const before = fdCount();
         yield* expectRefusal(
           write(s, () => {
             expect(JSON.parse(read(NodePath.join(s.stage, "journal"))).state).toBe("pending");
             expect(hostBytes(s)).toEqual(base);
             if (kind === "throw") throw new Error(s.checkout);
             if (kind === "die") return Effect.die(s.checkout);
+            if (kind === "interrupt") return Effect.interrupt;
             return Effect.succeed(kind === "truthy" ? JSON.parse("1") : false);
           }),
         );
         expect(hostBytes(s)).toEqual(base);
         expect(NodeFS.existsSync(s.stage)).toBe(false);
+        expect(yield* status(s)).toBe("clear");
+        expect(yield* recover(s)).toBe("clear");
+        expect(fdCount()).toBe(before);
       }),
   );
+
+  it.effect("closes descriptors on a malformed export", () =>
+    Effect.gen(function* () {
+      using fixture = temp();
+      const s = scenario(fixture.root);
+      NodeFS.unlinkSync(s.output(0));
+      const before = fdCount();
+      yield* expectRefusal(write(s));
+      expect(yield* status(s)).toBe("clear");
+      expect(yield* recover(s)).toBe("clear");
+      expect(fdCount()).toBe(before);
+    }),
+  );
+
+  it.effect("closes descriptors and unlocks the stage after undoing a concurrent edit", () =>
+    Effect.gen(function* () {
+      using fixture = temp();
+      const s = scenario(fixture.root);
+      yield* TestClock.setTime(epoch);
+      const before = fdCount();
+      yield* expectRefusal(
+        write(s, () =>
+          Effect.sync(() => {
+            NodeFS.writeFileSync(s.file(1), "editor");
+            return true;
+          }),
+        ),
+      );
+      expect(hostBytes(s)).toEqual(["base 0", "editor", "base 2"]);
+      const afterUndo = yield* status(s);
+      yield* TestClock.setTime(epoch + 24 * hour);
+      const afterRecovery = yield* recover(s);
+      expect({ afterUndo, afterRecovery, fds: fdCount() }).toEqual({
+        afterUndo: "clear",
+        afterRecovery: "clear",
+        fds: before,
+      });
+    }),
+  );
+
+  it.effect("lock: two separate status processes can read the same stage", () =>
+    Effect.gen(function* () {
+      using fixture = temp();
+      const s = scenario(fixture.root);
+      yield* write(s);
+      expect(child(s, "status-overlap")).toMatchObject({ outcome: "clear", peerStatus: "clear" });
+    }),
+  );
+
+  it("lock: copy-back and recovery wait for a shared reader", () => {
+    using fixture = temp();
+    const s = scenario(fixture.root);
+    expect(child(s, "write-shared")).toMatchObject({ exchanges: 2 });
+    expect(hostBytes(s)).toEqual(updated);
+    expect(child(s, "recover-shared", 0, epoch + 24 * hour)).toMatchObject({ outcome: "clear" });
+    expect(NodeFS.existsSync(s.stage)).toBe(false);
+  });
+
+  it.effect("lock: an exclusive holder blocks status and keeps recovery from pruning", () =>
+    Effect.gen(function* () {
+      using fixture = temp();
+      const s = scenario(fixture.root);
+      yield* TestClock.setTime(epoch);
+      yield* write(s);
+      using handles = new DisposableStack();
+      const fd = NodeFS.openSync(s.stage, "r");
+      handles.defer(() => NodeFS.closeSync(fd));
+      expect(
+        NodeChildProcess.spawnSync("/usr/bin/flock", ["-x", "-n", "3"], {
+          stdio: ["ignore", "ignore", "ignore", fd],
+        }).status,
+      ).toBe(0);
+      yield* TestClock.setTime(epoch + 24 * hour);
+      expect(yield* status(s)).toBe("blocked");
+      expect(yield* recover(s)).toBe("keep");
+      handles.dispose();
+      expect(yield* recover(s)).toBe("clear");
+    }),
+  );
+
+  it("lock: timing out removes the new empty stage", () => {
+    using fixture = temp();
+    const s = scenario(fixture.root);
+    expect(child(s, "write-lock-timeout")).toMatchObject({
+      error: "private-check-failed",
+      exchanges: 0,
+    });
+    expect(NodeFS.existsSync(s.stage)).toBe(false);
+    expect(hostBytes(s)).toEqual(base);
+  });
+
+  it.each(["status", "recover"])(
+    "lock: %s handles a stage removed as it acquires the lock",
+    (action) => {
+      using fixture = temp();
+      const s = scenario(fixture.root);
+      NodeFS.mkdirSync(s.stage, { mode: 0o700 });
+      expect(child(s, action + "-stage-disappears")).toMatchObject({ outcome: "clear" });
+    },
+  );
+
+  it("lock: keeps a replacement directory when stage creation fails", () => {
+    using fixture = temp();
+    const s = scenario(fixture.root);
+    expect(child(s, "write-stage-replaced")).toMatchObject({
+      error: "private-check-failed",
+      exchanges: 0,
+    });
+    expect(NodeFS.readdirSync(s.stage)).toEqual([]);
+    expect(NodeFS.readdirSync(s.stage + "-aside")).toEqual([]);
+    expect(hostBytes(s)).toEqual(base);
+  });
+
+  it.effect.each(["oversize", "symlink", "directory", "hardlink"])(
+    "puts a concurrent %s back at its original inode during undo",
+    (kind) =>
+      Effect.gen(function* () {
+        using fixture = temp();
+        const s = scenario(fixture.root);
+        const result = child(s, "rollback-" + kind);
+        expect(result).toMatchObject({ error: "private-check-failed", exchanges: 5 });
+        expect(NodeFS.lstatSync(s.file(0), { bigint: true }).ino.toString()).toBe(
+          typeof result === "object" ? result.displacedInode : undefined,
+        );
+        expect(read(s.file(1))).toBe("new edit");
+        expect(yield* status(s)).toBe("blocked");
+        expect(yield* recover(s)).toBe("keep");
+      }),
+  );
+
+  it("flushes both directories when recovery skips an entry already undone", () => {
+    using fixture = temp();
+    const s = scenario(fixture.root);
+    expect(child(s, "stop-first-exchange")).toBe("killed");
+    expect(child(s, "recover-sync-skip")).toMatchObject({ exchanges: 1, skipSynced: true });
+    expect(hostBytes(s)).toEqual(base);
+  });
+
+  it.effect.each(["setgid", "restrictive umask"])("creates a 0700 stage with %s", (kind) =>
+    Effect.gen(function* () {
+      using fixture = temp();
+      const s = scenario(fixture.root);
+      if (kind === "setgid") {
+        NodeFS.chmodSync(NodePath.join(s.checkout, ".git"), 0o2755);
+        yield* write(s);
+      } else {
+        expect(child(s, "write-restrictive-umask")).toMatchObject({ exchanges: 2 });
+      }
+      expect(NodeFS.statSync(s.stage).mode & 0o7777).toBe(0o700);
+      expect(hostBytes(s)).toEqual(updated);
+      expect(yield* status(s)).toBe("clear");
+    }),
+  );
+
+  it.effect.each([
+    ["Src/a.ts", "src/b.ts"],
+    ["Src", "src/a.ts"],
+    ["ß.ts", "ss.ts"],
+    ["σ.ts", "ς.ts"],
+    ["µ.ts", "μ.ts"],
+    ["a\u009bb.ts", "other.ts"],
+  ] as const)("refuses folded or control-character paths %j and %j", ([first, second]) =>
+    Effect.gen(function* () {
+      using fixture = temp();
+      const s = scenario(fixture.root, [first, second, "src/nested/unclaimed.ts"]);
+      yield* expectRefusal(write(s));
+      expect(read(s.file(0))).toBe("base 0");
+      expect(read(s.file(1))).toBe("base 1");
+      expect(NodeFS.existsSync(s.stage)).toBe(false);
+    }),
+  );
+
+  it.effect("accepts distinct nested names with a shared directory prefix", () =>
+    Effect.gen(function* () {
+      using fixture = temp();
+      const s = scenario(fixture.root, ["Src/a.ts", "Src/nested/b.ts", "Src/nested/c.ts"]);
+      yield* write(s);
+      expect(hostBytes(s)).toEqual(updated);
+      expect(yield* status(s)).toBe("clear");
+    }),
+  );
+
+  it.effect("blocks a stage with a numbered slot outside its journal", () =>
+    Effect.gen(function* () {
+      using fixture = temp();
+      const s = scenario(fixture.root);
+      yield* write(s);
+      NodeFS.writeFileSync(NodePath.join(s.stage, "2"), "unexpected");
+      expect(yield* status(s)).toBe("blocked");
+    }),
+  );
+
+  it.each(["size", "mode", "nlink", "mtimeNs"])(
+    "refuses when %s changes during a read",
+    (field) => {
+      using fixture = temp();
+      const s = scenario(fixture.root);
+      expect(child(s, "read-race-" + field)).toMatchObject({
+        error: "private-check-failed",
+        exchanges: 0,
+      });
+      expect(hostBytes(s)).toEqual(base);
+    },
+  );
+
+  it("disables the repository commit graph in every Git query", () => {
+    using fixture = temp();
+    const s = scenario(fixture.root);
+    expect(child(s, "git-config")).toMatchObject({ exchanges: 2 });
+    expect(hostBytes(s)).toEqual(updated);
+  });
 
   it.each(["name", "symlink", "parent", "early-edit", "file-mount", "wrong-owner"])(
     "preserves user bytes for %s at exchange time",

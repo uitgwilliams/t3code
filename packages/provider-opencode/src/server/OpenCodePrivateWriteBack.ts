@@ -51,7 +51,7 @@ function relative(path: string) {
   return (
     path === path.normalize("NFC") &&
     Buffer.byteLength(path) <= 512 &&
-    !/[\x00-\x1f\x7f\\\p{Cs}]/u.test(path) &&
+    !/[\\\p{Cc}\p{Cs}]/u.test(path) &&
     path.split("/").every((part) => part.length > 0 && !part.startsWith("."))
   );
 }
@@ -125,7 +125,14 @@ function readFile(
       offset += count;
     }
     const after = NodeFS.lstatSync(path, { bigint: true });
-    ensure(identity(before) === identity(after) && before.ctimeNs === after.ctimeNs);
+    ensure(
+      identity(before) === identity(after) &&
+        before.ctimeNs === after.ctimeNs &&
+        before.size === after.size &&
+        before.mode === after.mode &&
+        before.nlink === after.nlink &&
+        before.mtimeNs === after.mtimeNs,
+    );
     return { bytes, stamp: { id: identity(before), hash: digest(bytes), mode: mode(before) } };
   } finally {
     if (!keepOpen) NodeFS.closeSync(fd);
@@ -135,7 +142,7 @@ function readFile(
 function git(root: number, ...args: string[]) {
   return NodeChildProcess.execFileSync(
     "/usr/bin/git",
-    ["--no-replace-objects", "-c", "core.fsmonitor=false", ...args],
+    ["--no-replace-objects", "-c", "core.fsmonitor=false", "-c", "core.commitGraph=false", ...args],
     {
       cwd: handlePath(root),
       env: gitEnv,
@@ -266,47 +273,78 @@ function load(stage: number) {
   return journal;
 }
 
-function stageDirectory(stack: DisposableStack, gitDir: number, jobId: string, create: boolean) {
+function stageDirectory(
+  stack: DisposableStack,
+  gitDir: number,
+  jobId: string,
+  access: "create" | "recover" | "status",
+) {
   ensure(idPattern.test(jobId));
   const path = at(gitDir, `t3-priv-${jobId}`);
-  if (create) {
-    NodeFS.mkdirSync(path, { mode: 0o700 });
-    NodeFS.fsyncSync(gitDir);
+  const create = access === "create";
+  if (create) NodeFS.mkdirSync(path, { mode: 0o700 });
+  let created: string | undefined;
+  try {
+    if (create) created = statId(path);
+    let fd = locate(() =>
+      openDir(stack, path, create ? 0o10000000 | NodeFS.constants.O_NOFOLLOW : readFlags),
+    );
+    if (fd === undefined) return undefined;
+    const stat = NodeFS.fstatSync(fd, { bigint: true });
+    const id = identity(stat);
+    ensure(stat.uid === uid && mount(fd) === mount(gitDir));
+    if (create) {
+      ensure(id === created);
+      // O_PATH pins the directory even when the umask removed owner access.
+      if ((mode(stat) & 0o700) !== 0o700) NodeFS.chmodSync(handlePath(fd), 0o700);
+      fd = openDir(stack, handlePath(fd), NodeFS.constants.O_RDONLY);
+      NodeFS.fchmodSync(fd, 0o700);
+    }
+    ensure(mode(NodeFS.fstatSync(fd, { bigint: true })) === 0o700);
+    const lock = access === "status" ? ["-s", "-n", "3"] : ["-x", "-w", "3", "3"];
+    ensure(
+      NodeChildProcess.spawnSync("/usr/bin/flock", lock, {
+        stdio: ["ignore", "ignore", "ignore", fd],
+        env: gitEnv,
+        timeout: 5000,
+      }).status === 0,
+    );
+    const current = locate(() => statId(path));
+    if (current === undefined) return undefined;
+    ensure(current === id);
+    if (create) NodeFS.fsyncSync(gitDir);
+    return { fd, path, id };
+  } catch (error) {
+    if (created !== undefined && locate(() => statId(path)) === created) {
+      NodeFS.rmdirSync(path);
+      NodeFS.fsyncSync(gitDir);
+    }
+    throw error;
   }
-  const fd = locate(() => openDir(stack, path));
-  if (fd === undefined) return undefined;
-  const stat = NodeFS.fstatSync(fd, { bigint: true });
-  ensure(stat.uid === uid && mode(stat) === 0o700 && mount(fd) === mount(gitDir));
-  ensure(
-    NodeChildProcess.spawnSync("/usr/bin/flock", ["-n", "3"], {
-      stdio: ["ignore", "ignore", "ignore", fd],
-      env: gitEnv,
-      timeout: 5000,
-    }).status === 0,
-  );
-  return { fd, path, id: identity(stat) };
 }
 
 function readOutput(root: number, exported: ReadonlyArray<Export>) {
   ensure(exported.length <= maxFiles);
   const expected = new Map<string, Export>();
   const folders = new Set<string>();
-  const folded = new Set<string>();
+  const spellings = new Map<string, string>();
   for (const file of exported) {
     ensure(
       relative(file.path) && oidPattern.test(file.objectId) && sha256Pattern.test(file.sha256),
     );
     ensure(file.claimed === true || file.claimed === false);
-    ensure(!folded.has(file.path.toLowerCase()));
-    folded.add(file.path.toLowerCase());
-    expected.set(file.path, file);
-    for (
-      let parent = NodePath.dirname(file.path);
-      parent !== ".";
-      parent = NodePath.dirname(parent)
-    ) {
-      folders.add(parent);
+    ensure(!expected.has(file.path) && !folders.has(file.path));
+    for (let prefix = file.path; prefix !== "."; prefix = NodePath.dirname(prefix)) {
+      const key = prefix.normalize("NFC").toUpperCase().toLowerCase().normalize("NFC");
+      const prior = spellings.get(key);
+      ensure(prior === undefined || prior === prefix);
+      spellings.set(key, prefix);
+      if (prefix !== file.path) {
+        ensure(!expected.has(prefix));
+        folders.add(prefix);
+      }
     }
+    expected.set(file.path, file);
   }
   const output = new Map<Export, Buffer>();
   let total = 0;
@@ -314,7 +352,6 @@ function readOutput(root: number, exported: ReadonlyArray<Export>) {
     for (const name of NodeFS.readdirSync(handlePath(fd)).sort()) {
       const file = prefix + name;
       if (folders.has(file)) {
-        ensure(!expected.has(file));
         using stack = new DisposableStack();
         visit(openDir(stack, at(fd, name)), file + "/");
         folders.delete(file);
@@ -367,6 +404,14 @@ function statId(path: string) {
   return identity(NodeFS.lstatSync(path, { bigint: true }));
 }
 
+function matchesFile(path: string, stamp: Stamp) {
+  try {
+    return same(readFile(path).stamp, stamp);
+  } catch {
+    return false;
+  }
+}
+
 function rollback(
   root: number,
   stage: number,
@@ -381,12 +426,14 @@ function rollback(
     ensure(statId(handlePath(host.fd) + "/.") === entry.parent);
     if (statId(slot.path) === entry.staged.id) {
       ensure(statId(host.path) !== entry.staged.id);
+      NodeFS.fsyncSync(host.fd);
+      NodeFS.fsyncSync(stage);
       continue;
     }
     ensure(same(readFile(host.path).stamp, entry.staged));
     const original = statId(slot.path);
     exchange(slot, host);
-    if (statId(host.path) !== original || !same(readFile(slot.path).stamp, entry.staged)) {
+    if (statId(host.path) !== original || !matchesFile(slot.path, entry.staged)) {
       if (statId(host.path) === original) exchange(slot, host);
       throw refusal();
     }
@@ -415,10 +462,13 @@ function slotChanged(stage: number, journal: Journal, index: number) {
   }
 }
 
-function stageNames(stage: number) {
+function stageNames(stage: number, journal?: Journal) {
   const names = NodeFS.readdirSync(handlePath(stage));
   for (const name of names) {
     ensure(/^(?:[0-9]|1[0-9]|journal|journal-next)$/.test(name));
+    ensure(
+      journal === undefined || name.startsWith("journal") || Number(name) < journal.files.length,
+    );
     const stat = NodeFS.lstatSync(at(stage, name), { bigint: true });
     ensure(stat.isFile() && stat.uid === uid && stat.nlink === 1n);
   }
@@ -431,11 +481,7 @@ function removeStage(
   journal?: Journal,
 ) {
   ensure(stage.id === statId(stage.path));
-  const names = stageNames(stage.fd);
-  if (journal)
-    ensure(
-      names.every((name) => name.startsWith("journal") || Number(name) < journal.files.length),
-    );
+  const names = stageNames(stage.fd, journal);
   for (const name of names) {
     if (name === "journal") continue;
     if (journal && name !== "journal-next") ensure(!slotChanged(stage.fd, journal, Number(name)));
@@ -468,7 +514,7 @@ export const recoverPrivateWriteBack = Effect.fn("OpenCodePrivateWriteBack.recov
         const checkout = gitDirectory(stack, job.checkout);
         if (!checkout) return "clear";
         const { root, gitDir } = checkout;
-        const stage = stageDirectory(stack, gitDir, job.jobId, false);
+        const stage = stageDirectory(stack, gitDir, job.jobId, "recover");
         if (!stage) return "clear";
         let journal = load(stage.fd);
         if (journal?.state === "pending") {
@@ -513,10 +559,10 @@ export const privateCheckoutStatus = Effect.fn("OpenCodePrivateWriteBack.checkou
           const jobId = name.slice("t3-priv-".length);
           if (!name.startsWith("t3-priv-") || !idPattern.test(jobId)) continue;
           using jobStack = new DisposableStack();
-          const stage = stageDirectory(jobStack, gitDir, jobId, false);
+          const stage = stageDirectory(jobStack, gitDir, jobId, "status");
           if (!stage) continue;
-          stageNames(stage.fd);
           const journal = load(stage.fd);
+          stageNames(stage.fd, journal);
           if (!journal || journal.state === "preparing") continue;
           if (journal.state === "pending") return "blocked";
           if (journal.files.some((_, index) => slotChanged(stage.fd, journal, index)))
@@ -536,104 +582,110 @@ function discard(gitDir: number, stage: NonNullable<ReturnType<typeof stageDirec
   removeStage(gitDir, stage);
 }
 
-export const writeBackPrivateOpenCode = Effect.fn("OpenCodePrivateWriteBack.writeBack")(function* (
-  input: Job & {
-    readonly work: string;
-    readonly baseCommit: string;
-    readonly exported: ReadonlyArray<Export>;
-    readonly stillAllowed: () => Effect.Effect<boolean>;
-  },
-) {
-  using stack = new DisposableStack();
-  const ready = yield* Effect.try({
-    try: () => {
-      ensure(idPattern.test(input.jobId) && oidPattern.test(input.baseCommit));
-      const output = readOutput(absoluteDir(stack, input.work), input.exported);
-      const checkout = gitDirectory(stack, input.checkout);
-      ensure(checkout);
-      const { root, gitDir } = checkout;
-      ensure(git(root, "rev-parse", "--verify", "HEAD") === input.baseCommit);
-      const stage = stageDirectory(stack, gitDir, input.jobId, true);
-      ensure(stage);
-      try {
-        save(stage.fd, preparing);
-        const stageMount = mount(stage.fd);
-        const targets = Array.from(output, ([file, bytes], index) => {
-          const host = target(stack, root, file.path);
-          const base = validateBase(stack, root, input.baseCommit, file, host, stageMount);
-          const slot = endpoint(stage.fd, String(index));
-          const id = syncFile(slot.path, bytes, base.mode);
-          const entry = {
-            path: file.path,
-            parent: statId(at(host.fd, ".")),
-            base,
-            staged: { id, hash: digest(bytes), mode: base.mode },
-          };
-          return { host, slot, entry };
-        });
-        const journal = {
-          state: "pending",
-          time: 0,
-          files: targets.map(({ entry }) => entry),
-        } as const;
-        save(stage.fd, journal);
-        ensure(git(root, "rev-parse", "--verify", "HEAD") === input.baseCommit);
-        return { root, gitDir, stage, targets, journal };
-      } catch {
-        discard(gitDir, stage);
-        throw refusal();
-      }
+export const writeBackPrivateOpenCode = Effect.fn("OpenCodePrivateWriteBack.writeBack")(
+  function* (
+    input: Job & {
+      readonly work: string;
+      readonly baseCommit: string;
+      readonly exported: ReadonlyArray<Export>;
+      readonly stillAllowed: () => Effect.Effect<boolean>;
     },
-    catch: refusal,
-  });
-  const clock = yield* Clock.Clock;
-  const allowed = yield* Effect.exit(Effect.suspend(input.stillAllowed));
-  yield* Effect.try({
-    try: () => {
-      const { root, gitDir, stage, targets, journal } = ready;
-      if (allowed._tag !== "Success" || allowed.value !== true) {
-        discard(gitDir, stage);
-        throw refusal();
-      }
-      const undo = () =>
-        rollback(
-          root,
-          stage.fd,
-          journal,
-          clock.currentTimeMillisUnsafe(),
-          targets.map(({ host }) => host),
-        );
-      const checkParent = (entry: typeof Entry.Type) => {
-        using check = new DisposableStack();
-        const current = target(check, absoluteDir(check, input.checkout), entry.path);
-        ensure(statId(at(current.fd, ".")) === entry.parent);
-      };
-      try {
-        for (const { slot, host, entry } of targets) {
-          checkParent(entry);
-          exchange(slot, host);
-          ensure(same(readFile(slot.path).stamp, entry.base));
-        }
+  ) {
+    const stack = yield* Effect.acquireRelease(
+      Effect.sync(() => new DisposableStack()),
+      (stack) => Effect.orDie(Effect.try({ try: () => stack.dispose(), catch: refusal })),
+    );
+    const ready = yield* Effect.try({
+      try: () => {
+        ensure(idPattern.test(input.jobId) && oidPattern.test(input.baseCommit));
+        const output = readOutput(absoluteDir(stack, input.work), input.exported);
+        const checkout = gitDirectory(stack, input.checkout);
+        ensure(checkout);
+        const { root, gitDir } = checkout;
         ensure(git(root, "rev-parse", "--verify", "HEAD") === input.baseCommit);
-        for (const { slot, host, entry } of targets) {
-          checkParent(entry);
-          ensure(
-            same(readFile(slot.path).stamp, entry.base) &&
-              same(readFile(host.path).stamp, entry.staged),
+        const stage = stageDirectory(stack, gitDir, input.jobId, "create");
+        ensure(stage);
+        try {
+          save(stage.fd, preparing);
+          const stageMount = mount(stage.fd);
+          const targets = Array.from(output, ([file, bytes], index) => {
+            const host = target(stack, root, file.path);
+            const base = validateBase(stack, root, input.baseCommit, file, host, stageMount);
+            const slot = endpoint(stage.fd, String(index));
+            const id = syncFile(slot.path, bytes, base.mode);
+            const entry = {
+              path: file.path,
+              parent: statId(at(host.fd, ".")),
+              base,
+              staged: { id, hash: digest(bytes), mode: base.mode },
+            };
+            return { host, slot, entry };
+          });
+          const journal = {
+            state: "pending",
+            time: 0,
+            files: targets.map(({ entry }) => entry),
+          } as const;
+          save(stage.fd, journal);
+          ensure(git(root, "rev-parse", "--verify", "HEAD") === input.baseCommit);
+          return { root, gitDir, stage, targets, journal };
+        } catch {
+          discard(gitDir, stage);
+          throw refusal();
+        }
+      },
+      catch: refusal,
+    });
+    const clock = yield* Clock.Clock;
+    const allowed = yield* Effect.exit(Effect.suspend(input.stillAllowed));
+    yield* Effect.try({
+      try: () => {
+        const { root, gitDir, stage, targets, journal } = ready;
+        if (allowed._tag !== "Success" || allowed.value !== true) {
+          discard(gitDir, stage);
+          throw refusal();
+        }
+        const undo = () =>
+          rollback(
+            root,
+            stage.fd,
+            journal,
+            clock.currentTimeMillisUnsafe(),
+            targets.map(({ host }) => host),
           );
+        const checkParent = (entry: typeof Entry.Type) => {
+          using check = new DisposableStack();
+          const current = target(check, absoluteDir(check, input.checkout), entry.path);
+          ensure(statId(at(current.fd, ".")) === entry.parent);
+        };
+        try {
+          for (const { slot, host, entry } of targets) {
+            checkParent(entry);
+            exchange(slot, host);
+            ensure(same(readFile(slot.path).stamp, entry.base));
+          }
+          ensure(git(root, "rev-parse", "--verify", "HEAD") === input.baseCommit);
+          for (const { slot, host, entry } of targets) {
+            checkParent(entry);
+            ensure(
+              same(readFile(slot.path).stamp, entry.base) &&
+                same(readFile(host.path).stamp, entry.staged),
+            );
+          }
+        } catch {
+          undo();
+          throw refusal();
         }
-      } catch {
-        undo();
-        throw refusal();
-      }
-      try {
-        save(stage.fd, { ...journal, state: "retained", time: clock.currentTimeMillisUnsafe() });
-      } catch {
-        // Rename may have published the commit even when the subsequent sync failed.
-        if (load(stage.fd)?.state === "pending") undo();
-        throw refusal();
-      }
-    },
-    catch: refusal,
-  });
-}, Effect.uninterruptible);
+        try {
+          save(stage.fd, { ...journal, state: "retained", time: clock.currentTimeMillisUnsafe() });
+        } catch {
+          // Rename may have published the commit even when the subsequent sync failed.
+          if (load(stage.fd)?.state === "pending") undo();
+          throw refusal();
+        }
+      },
+      catch: refusal,
+    });
+  },
+  (effect) => Effect.uninterruptible(Effect.scoped(effect)),
+);
