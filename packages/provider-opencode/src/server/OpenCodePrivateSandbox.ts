@@ -15,6 +15,7 @@ import type { OpenCodeTrialBinary } from "./OpenCodeTrialConfig.ts";
 const BWRAP = "/usr/bin/bwrap";
 const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 const CHECK_FAILED = "private-check-failed";
+const REAPED_FAILURE = 3;
 const JOB_NAME = /^t3-priv-[0-9a-f]{32}$/;
 const PRIVATE_DIRECTORIES = ["home", "config", "data", "cache", "state", "temp"] as const;
 const LOOPBACK = "127.0.0.1";
@@ -244,25 +245,64 @@ export function sandboxOptions(input: {
 // The monitor can return the payload's status before the namespace init exits.
 // Keep the monitor's parent alive and reap any adopted children before reporting exit.
 const supervisor = String.raw`
+import contextlib
 import ctypes
+import json
 import os
+import select
 import signal
 import sys
+
+def namespace_init(report, monitor):
+    if not report:
+        return None
+    pid = json.loads(report)["child-pid"]
+    try:
+        pidfd = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return None
+    with contextlib.suppress(FileNotFoundError, ProcessLookupError):
+        with open(f"/proc/{pid}/stat") as stat:
+            parent = int(stat.read().rsplit(") ", 1)[1].split()[1])
+        # Neither the unreaped monitor nor this subreaper can be a reused parent.
+        if parent in (monitor, os.getpid()):
+            return pidfd
+    os.close(pidfd)
+    return None
 
 PR_SET_CHILD_SUBREAPER = 36
 if ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
     sys.exit(1)
+read_info, write_info = os.pipe()
 pid = os.fork()
 if pid == 0:
-    os.execv(sys.argv[1], sys.argv[1:])
-os.closerange(0, os.sysconf("SC_OPEN_MAX"))
-_, status = os.waitpid(pid, 0)
-signal.alarm(8)
+    os.set_inheritable(write_info, True)
+    os.execv(sys.argv[1], [sys.argv[1], "--info-fd", str(write_info), *sys.argv[2:]])
+os.closerange(1, read_info)
+os.closerange(read_info + 1, os.sysconf("SC_OPEN_MAX"))
 try:
-    while True:
-        os.wait()
-except ChildProcessError:
-    sys.exit(0 if status == 0 else 1)
+    with os.fdopen(read_info, "rb") as info:
+        init = namespace_init(info.read(4096), pid)
+    if init is not None:
+        poller = select.poll()
+        poller.register(0, select.POLLIN)
+        poller.register(os.pidfd_open(pid), select.POLLIN)
+        poller.poll()
+        # Allow stdin EOF to stop a responsive bootstrap, then kill PID 1 even if it is stalled.
+        grace = select.poll()
+        grace.register(init, select.POLLIN)
+        if not grace.poll(250):
+            with contextlib.suppress(ProcessLookupError):
+                signal.pidfd_send_signal(init, signal.SIGKILL)
+    signal.alarm(7)
+    _, status = os.waitpid(pid, 0)
+    try:
+        while True:
+            os.wait()
+    except ChildProcessError:
+        sys.exit(0 if status == 0 else ${REAPED_FAILURE})
+except (OSError, ValueError, KeyError):
+    sys.exit(2)
 `;
 
 // The host's abstract listener has no filesystem entry, even inside the sandbox.
@@ -570,7 +610,7 @@ async function spawnSandbox(
     },
   );
   const completion = new Promise<number | null>((resolve) => {
-    child.once("error", () => resolve(1));
+    child.once("error", () => resolve(REAPED_FAILURE));
     child.once("exit", resolve);
   });
   const exited = completion.then((code) => code === 0);
@@ -593,7 +633,8 @@ async function spawnSandbox(
       const timeout = AbortSignal.timeout(8_000);
       const deadline = Promise.withResolvers<null>();
       timeout.addEventListener("abort", () => deadline.resolve(null), { once: true });
-      check((await Promise.race([completion, deadline.promise])) !== null);
+      const code = await Promise.race([completion, deadline.promise]);
+      check(code === 0 || code === REAPED_FAILURE);
     })());
   try {
     await resources.disposeAsync();

@@ -608,12 +608,14 @@ async function assertReleased(path: string) {
   await listen(NodeNet.createServer(), { path }, cleanup);
 }
 
-// Feed the checked binary through a socket so the test can hold bwrap in --file
-// after it consumed the chosen prefix. --info-fd identifies the namespace init.
-const copyLauncher = String.raw`
+// Hold the binary copy at a known point, or inject a fault into the trusted bootstrap.
+const sandboxLauncher = String.raw`
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { closeSync, readFileSync } from "node:fs";
-const [moduleUrl, effectPath, inputJson, bytes] = process.argv.slice(1);
+import { createInterface } from "node:readline";
+const [moduleUrl, effectPath, inputJson, stage] = process.argv.slice(1);
+const copying = stage !== "frozen" && stage !== "killed";
+const bytes = Number(stage);
 const Effect = await import(effectPath);
 const { start } = await import(moduleUrl);
 const input = JSON.parse(inputJson);
@@ -622,30 +624,42 @@ const spawn = cp.spawn;
 let feed, payload;
 cp.spawn = (command, args, options) => {
     const stdio = [...options.stdio];
-    payload = readFileSync(stdio[6]);
-    stdio[6] = "pipe";
+    let bootstrap;
+    if (copying) {
+        payload = readFileSync(stdio[6]);
+        stdio[6] = "pipe";
+    } else {
+        const fault = stage === "frozen"
+            ? 'import signal\n            signal.raise_signal(signal.SIGSTOP)'
+            : 'import signal\n            os.read(0, 1)\n            signal.raise_signal(signal.SIGKILL)';
+        bootstrap = readFileSync(stdio[7], "utf8").replace(
+            'print("ready", flush=True)', 'print("ready", flush=True)\n            ' + fault,
+        );
+        stdio[7] = "pipe";
+    }
     const flags = [...args];
-    flags.splice(flags.indexOf("--args"), 0, "--info-fd", String(stdio.push("pipe") - 1));
+    flags.splice(flags.indexOf("--args"), 0, "--json-status-fd", String(stdio.push("pipe") - 1));
     const child = spawn(command, flags, { ...options, stdio });
-    feed = child.stdio[6];
-    if (child.stdin) child.stdin.once("close", finishCopy);
-    else child.once("exit", finishCopy);
-    feed.on("error", () => {});
-    const info = child.stdio.at(-1).toArray().then((chunks) => JSON.parse(Buffer.concat(chunks)));
-    feed.write(payload.subarray(0, Number(bytes)), async () => {
-        process.send((await info)["child-pid"]);
-    });
+    const status = createInterface({ input: child.stdio.at(-1) });
+    info = new Promise((resolve) => status.once("line", (line) => resolve(JSON.parse(line)["child-pid"])));
+    if (copying) {
+        feed = child.stdio[6];
+        child.stdin.once("close", () => feed.end(payload.subarray(bytes)));
+        feed.on("error", () => {});
+        copied = new Promise((resolve) => feed.write(payload.subarray(0, bytes), resolve));
+    } else child.stdio[7].end(bootstrap);
     return child;
 };
 syncBuiltinESMExports();
 const quit = Promise.withResolvers();
-function finishCopy() {
-    feed.end(payload.subarray(Number(bytes)));
-}
+let info, copied;
 process.once("message", quit.resolve);
 await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    yield* start({ ...input, controlListenerFd: 3 });
+    const sandbox = yield* start({ ...input, controlListenerFd: 3 });
     closeSync(3);
+    if (copying) yield* Effect.promise(() => copied);
+    else yield* sandbox.ready;
+    process.send(yield* Effect.promise(() => info));
     yield* Effect.promise(() => quit.promise);
 })));
 process.send("stopped");
@@ -662,7 +676,7 @@ if sys.argv[2] == "stop":
     # Check the pidfd as soon as the parent sees the stop acknowledgement.
     ack = select.poll()
     ack.register(0, select.POLLIN)
-    ack.poll(8000)
+    ack.poll(10000)
     timeout = 0
 else:
     timeout = 3000
@@ -672,19 +686,27 @@ if not poller.poll(timeout):
     sys.exit(1)
 `;
 
-for (const [name, bytes, kill] of [
+for (const [name, stage, kill] of [
   ["at the start of setup", 0, false],
   ["partway through the copy", 1024 * 1024, false],
   ["at the end of the copy", 32 * 1024 * 1024, false],
   ["when the launcher dies during the copy", 32 * 1024 * 1024, true],
+  ["on stop with a frozen bootstrap", "frozen", false],
+  ["on launcher death with a frozen bootstrap", "frozen", true],
+  ["on stop with a killed bootstrap", "killed", false],
 ] as const) {
   it.live.skipIf(!canRunSandbox)(`ends the private sandbox ${name}`, () =>
     Effect.gen(function* () {
       const job = yield* useFixture;
-      const source = Buffer.alloc(32 * 1024 * 1024);
-      source.write(
-        "#!/bin/sh\nprintf ran > /private/state/ran\nexec /usr/bin/python3 -IS -c 'import signal; signal.pause()'\n",
-      );
+      const source =
+        typeof stage === "number"
+          ? Buffer.alloc(32 * 1024 * 1024)
+          : serverProbe + readyLine + "import signal\nsignal.pause()\n";
+      if (Buffer.isBuffer(source)) {
+        source.write(
+          "#!/bin/sh\nprintf ran > /private/state/ran\nexec /usr/bin/python3 -IS -c 'import signal; signal.pause()'\n",
+        );
+      }
       const pinnedBinary = yield* Effect.promise(() => probePin(job.input.jobDirectory, source));
       yield* Effect.promise(async () => {
         const moduleUrl = new URL("./OpenCodePrivateSandbox.ts", import.meta.url).href;
@@ -693,11 +715,11 @@ for (const [name, bytes, kill] of [
           [
             "--input-type=module",
             "-e",
-            copyLauncher,
+            sandboxLauncher,
             moduleUrl,
             NodeModule.createRequire(import.meta.url).resolve("effect/Effect"),
             JSON.stringify({ ...job.input, claims: [], pinnedBinary }),
-            String(bytes),
+            String(stage),
           ],
           { stdio: ["ignore", "ignore", "inherit", job.input.controlListenerFd, "ipc"] },
         );
