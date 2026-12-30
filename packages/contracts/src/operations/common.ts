@@ -47,6 +47,7 @@ export const OperationsCapabilities = Schema.Struct({
   hostSourcesConfigured: Schema.Boolean,
   hostSourcesAvailable: ForwardCompatibleArray(OperationsSourceId),
   interactiveActions: Schema.optionalKey(Schema.Boolean),
+  feed: Schema.optionalKey(Schema.Boolean),
 });
 export type OperationsCapabilities = typeof OperationsCapabilities.Type;
 

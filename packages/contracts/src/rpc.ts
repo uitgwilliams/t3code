@@ -536,6 +536,7 @@ import {
   DeskRelayUpdatedEvent,
 } from "./desk.ts";
 import {
+  OperationsFeedEvent,
   OperationsStreamEvent,
   OperationsSubscribeInput,
   OperationsSummary,
@@ -787,6 +788,7 @@ export const WS_METHODS = {
   operationsGetSummary: "operations.getSummary",
   operationsGetView: "operations.getView",
   operationsSubscribe: "operations.subscribe",
+  operationsSubscribeFeed: "operations.subscribeFeed",
   deskRelayList: "deskRelay.list",
   deskRelayAckDisplayed: "deskRelay.ackDisplayed",
   deskRelayAnswer: "deskRelay.answer",
@@ -2926,6 +2928,13 @@ const WsOperationsSubscribeRpc = Rpc.make(WS_METHODS.operationsSubscribe, {
   stream: true,
 });
 
+const WsOperationsSubscribeFeedRpc = Rpc.make(WS_METHODS.operationsSubscribeFeed, {
+  payload: Schema.Struct({}),
+  success: OperationsFeedEvent,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
 const WsDeskRelayListRpc = Rpc.make(WS_METHODS.deskRelayList, {
   payload: DeskRelayListInput,
   success: DeskRelayListResult,
@@ -3147,6 +3156,7 @@ export const WsRpcGroup = RpcGroup.make(
   WsOperationsGetSummaryRpc,
   WsOperationsGetViewRpc,
   WsOperationsSubscribeRpc,
+  WsOperationsSubscribeFeedRpc,
   WsDeskRelayListRpc,
   WsDeskRelayAckDisplayedRpc,
   WsDeskRelayAnswerRpc,
