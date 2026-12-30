@@ -29,6 +29,7 @@ import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as SqlError from "effect/sql/SqlError";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
@@ -429,6 +430,240 @@ it.effect("a settled private refusal reports a lost lease as an error", () =>
     assert.isUndefined(result._tag === "Failure" ? result.failure.effectId : undefined);
   }).pipe(Effect.provide(Layer.fresh(layerPersistence))),
 );
+
+const settlementCases = [
+  "success lock",
+  "replay-safe success write",
+  "process-bound success write",
+  "lost lease",
+  "cancel read",
+  "fail write",
+  "retry write",
+  "settlement interrupt",
+  "execution diagnostics",
+  "cancellation finalizer defect",
+] as const;
+
+it.effect.each(
+  settlementCases.flatMap((scenario) =>
+    [false, true].map((privateThread) => ({
+      scenario,
+      privateThread,
+      visibility: privateThread ? "private" : "ordinary",
+    })),
+  ),
+)("$visibility claim handles $scenario", ({ scenario, privateThread }) => {
+  const logs: Array<ReturnType<typeof Logger.formatStructured.log>> = [];
+  const spans: Array<Tracer.NativeSpan> = [];
+  const tracer = Tracer.make({
+    span: (options) => {
+      const span = new Tracer.NativeSpan(options);
+      spans.push(span);
+      return span;
+    },
+  });
+  return Effect.gen(function* () {
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const effectId = `effect:settlement-id-marker:${scenario}`;
+    const marker = `settlement-cause-marker:${scenario}`;
+    const executionFails = scenario === "fail write" || scenario === "retry write";
+    const request: EffectOutbox.OrchestrationEffectRequestV2 =
+      scenario === "process-bound success write"
+        ? { type: "provider-turn.start", runId }
+        : { type: "checkpoint.capture", runId, scopeId: rollbackScopeId };
+    yield* outbox.enqueue([
+      {
+        id: effectId,
+        commandId: CommandId.make("example-settlement"),
+        threadId: privateThread ? examplePrivateThread : threadId,
+        request,
+      },
+    ]);
+    const startedSettlement = yield* Deferred.make<void>();
+    let executions = 0;
+    let writes = 0;
+    const writeError = (operation: string, cause: unknown = new Error(marker)) =>
+      Effect.fail(new EffectOutbox.EffectOutboxError({ operation, effectId, cause }));
+    const layerOutbox = Layer.succeed(EffectOutbox.EffectOutboxV2, {
+      ...outbox,
+      get: (id) => (scenario === "cancel read" ? writeError("get") : outbox.get(id)),
+      clearCancellation: (id) =>
+        scenario === "cancellation finalizer defect"
+          ? Effect.die(new Error(`${marker} ${id}`))
+          : outbox.clearCancellation(id),
+      succeed: (input) =>
+        Effect.gen(function* () {
+          switch (scenario) {
+            case "success lock":
+            case "settlement interrupt":
+              if (++writes > 1) {
+                return yield* scenario === "settlement interrupt"
+                  ? Effect.interrupt
+                  : outbox.succeed(input);
+              }
+              yield* Deferred.succeed(startedSettlement, undefined);
+              return yield* writeError(
+                "succeed",
+                new SqlError.SqlError({ reason: new SqlError.LockTimeoutError({ cause: marker }) }),
+              );
+            case "replay-safe success write":
+            case "process-bound success write":
+              return yield* writeError("succeed");
+            case "lost lease":
+              return false;
+            default:
+              return yield* outbox.succeed(input);
+          }
+        }),
+      fail: (input) =>
+        scenario === "fail write" && ++writes === 1 ? writeError("fail") : outbox.fail(input),
+      retry: (input) =>
+        scenario === "retry write" && ++writes === 1 ? writeError("retry") : outbox.retry(input),
+    });
+    const layerExecutor = Layer.succeed(EffectWorker.OrchestrationEffectExecutorV2, {
+      execute: () =>
+        Effect.gen(function* () {
+          executions++;
+          if (scenario === "execution diagnostics") {
+            yield* Effect.annotateCurrentSpan({ effectId });
+            yield* Effect.logWarning(marker, Cause.die(marker)).pipe(
+              Effect.annotateLogs({ effectId }),
+            );
+          }
+          if (executionFails) {
+            return yield* new EffectWorker.OrchestrationEffectExecutionError({
+              effectId,
+              effectType: request.type,
+              cause: marker,
+            });
+          }
+        }),
+    });
+    logs.length = 0;
+    const workerFiber = yield* EffectWorker.OrchestrationEffectWorkerV2.use((worker) =>
+      worker.runOnce(),
+    ).pipe(
+      Effect.provide(
+        EffectWorker.layerWithOptions({ maxAttempts: scenario === "fail write" ? 1 : 2 }).pipe(
+          Layer.provide([layerOutbox, layerExecutor]),
+        ),
+      ),
+      Effect.withSpan("settlement test caller"),
+      Effect.withTracer(tracer),
+      Effect.forkChild,
+    );
+    if (scenario === "success lock" || scenario === "settlement interrupt") {
+      yield* Deferred.await(startedSettlement);
+      yield* TestClock.adjust(100);
+    }
+    const exit = yield* Fiber.await(workerFiber);
+    const stored = Option.getOrThrow(yield* outbox.get(effectId));
+
+    assert.equal(executions, scenario === "cancel read" ? 0 : 1);
+    if (scenario === "settlement interrupt" && privateThread) {
+      assert.isTrue(Exit.isFailure(exit) && Cause.hasInterruptsOnly(exit.cause));
+      assert.equal(stored.status, "running");
+      assert.isNull(stored.lastError);
+      assert.isEmpty(logs);
+      assert.equal(writes, 2);
+      return;
+    }
+    if (
+      scenario === "execution diagnostics" ||
+      (privateThread &&
+        (scenario === "success lock" || scenario === "cancellation finalizer defect"))
+    ) {
+      assert.deepEqual(exit, Exit.succeed(true));
+      assert.equal(stored.status, "succeeded");
+      assert.isNull(stored.lastError);
+      if (scenario === "success lock") assert.equal(writes, 2);
+    } else {
+      assert.isTrue(Exit.isFailure(exit));
+      const terminal = scenario === "process-bound success write" || scenario === "fail write";
+      assert.equal(
+        stored.status,
+        scenario === "cancellation finalizer defect" ? "running" : terminal ? "failed" : "pending",
+      );
+      if (scenario !== "cancellation finalizer defect") {
+        if (privateThread) {
+          assert.equal(stored.lastError, "private-check-failed");
+        } else {
+          assert.include(
+            stored.lastError ?? "",
+            scenario === "lost lease" ? "The worker no longer owns the effect lease." : effectId,
+          );
+          if (
+            scenario !== "lost lease" &&
+            scenario !== "success lock" &&
+            scenario !== "settlement interrupt"
+          ) {
+            assert.include(stored.lastError ?? "", marker);
+          }
+          assert.deepInclude(logs.at(-1), {
+            message: [
+              terminal
+                ? "Terminalized process-bound effect after settlement failure"
+                : "Requeued effect after unexpected worker failure",
+              { effectId, effectType: request.type },
+            ],
+            annotations: {},
+          });
+          assert.isUndefined(logs.at(-1)?.cause);
+        }
+      }
+      if (Exit.isFailure(exit) && scenario !== "cancellation finalizer defect") {
+        const error = Option.getOrThrow(Cause.findErrorOption(exit.cause));
+        assert.equal(
+          error.operation,
+          scenario === "lost lease"
+            ? "complete"
+            : privateThread && executionFails
+              ? "reschedule"
+              : "run",
+        );
+        if (privateThread) {
+          assert.equal(error.cause, "private-check-failed");
+          assert.isUndefined(error.effectId);
+        } else if (scenario === "lost lease") {
+          assert.equal(error.cause, "The worker no longer owns the effect lease.");
+          assert.equal(error.effectId, effectId);
+        } else {
+          assert.instanceOf(error.cause, EffectOutbox.EffectOutboxError);
+          assert.include(Cause.pretty(exit.cause), effectId);
+        }
+      }
+    }
+    const diagnostics = JSON.stringify({
+      lastError: stored.lastError,
+      logs,
+      failure: Exit.isFailure(exit) ? Cause.pretty(exit.cause) : undefined,
+      spans: spans.map((span) => ({
+        attributes: Object.fromEntries(span.attributes),
+        failure:
+          span.status._tag === "Ended" && Exit.isFailure(span.status.exit)
+            ? Cause.pretty(span.status.exit.cause)
+            : undefined,
+      })),
+    });
+    if (privateThread) {
+      for (const detail of [marker, effectId]) assert.notInclude(diagnostics, detail);
+      for (const log of logs) {
+        assert.deepInclude(log, { message: "private-check-failed", annotations: {} });
+        assert.isUndefined(log.cause);
+      }
+    } else if (scenario !== "success lock" && scenario !== "settlement interrupt") {
+      assert.include(diagnostics, effectId);
+      if (scenario !== "lost lease") assert.include(diagnostics, marker);
+    }
+  }).pipe(
+    Effect.provide([
+      Layer.fresh(layerPersistence),
+      Logger.layer([Logger.make((entry) => logs.push(Logger.formatStructured.log(entry)))], {
+        mergeWithExisting: false,
+      }),
+    ]),
+  );
+});
 
 it.effect("private children refuse new effect types by default", () =>
   Effect.gen(function* () {

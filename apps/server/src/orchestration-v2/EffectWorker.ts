@@ -13,13 +13,16 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
+import * as References from "effect/References";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlError from "effect/sql/SqlError";
+import * as Tracer from "effect/Tracer";
 import {
   increment,
   metricAttributes,
@@ -29,6 +32,7 @@ import {
 import {
   isOpenCodePrivateChildThread,
   OpenCodePrivateRefusalError,
+  OpenCodePrivateRefusalReason,
 } from "../provider/OpenCodePrivateAdmission.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
@@ -341,7 +345,7 @@ export const layerExecutor: Layer.Layer<
     ) => ReturnType<OrchestrationEffectExecutorV2Shape["execute"]> = (effect, launchSlot) =>
       executePrivateEffect(effect, launchSlot).pipe(
         Effect.catchCause((cause) => {
-          if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+          if (Cause.hasInterrupts(cause)) return Effect.interrupt;
           const failure = Option.getOrUndefined(Cause.findErrorOption(cause));
           return isOpenCodePrivateRefusalError(failure) || isPrivateEffectCheckError(failure)
             ? Effect.fail(failure)
@@ -1021,6 +1025,8 @@ export class OrchestrationEffectWorkerError extends Schema.TaggedError<Orchestra
 ) {}
 
 const isOrchestrationEffectWorkerError = Schema.is(OrchestrationEffectWorkerError);
+const privateWorkerError = (operation: string) =>
+  new OrchestrationEffectWorkerError({ operation, cause: privateCheckFailed });
 
 // Only the claiming worker settles its row, and a running row blocks every later effect on its
 // thread until the server restarts. onError masks interruption, so retries must restore it.
@@ -1032,6 +1038,37 @@ const retryWhileLocked = <A>(settlement: Effect.Effect<A, EffectOutbox.EffectOut
     // oxlint-disable-next-line t3code/no-unbounded-retry -- an unsettled row blocks its thread until restart, so this waits out the lock
     Effect.retry(settlement, { schedule: lockRetrySchedule, while: isLockTimeout }),
   );
+
+const warnPrivateFailure = Effect.logWarning(privateCheckFailed);
+const reportPrivateFailure = <E>(effect: Effect.Effect<void, E>) =>
+  effect.pipe(
+    Effect.catchCause((cause) =>
+      Cause.hasInterrupts(cause) ? Effect.interrupt : warnPrivateFailure,
+    ),
+  );
+const retryPrivateSettlement = <A>(settlement: Effect.Effect<A, EffectOutbox.EffectOutboxError>) =>
+  retryWhileLocked(Effect.catchCauseIf(settlement, Cause.hasInterrupts, () => Effect.interrupt));
+
+const isPrivateRefusalReason = Schema.is(OpenCodePrivateRefusalReason);
+const filterPrivateLogs = Effect.updateService(
+  Logger.CurrentLoggers,
+  (loggers) =>
+    new Set([
+      Logger.make((entry) => {
+        const { message, cause, fiber } = entry;
+        if (
+          Array.isArray(message) &&
+          message.length === 1 &&
+          isPrivateRefusalReason(message[0]) &&
+          cause.reasons.length === 0 &&
+          fiber.getRef(References.CurrentLogSpans).length === 0 &&
+          Object.keys(fiber.getRef(References.CurrentLogAnnotations)).length === 0
+        ) {
+          for (const logger of loggers) logger.log(entry);
+        }
+      }),
+    ]),
+);
 
 type ClaimFilter = Omit<
   Parameters<EffectOutbox.EffectOutboxV2Shape["claimNext"]>[0],
@@ -1085,11 +1122,24 @@ export const layerWithOptions = (
             }),
           ),
         );
+      const recoverPrivateClaim = (
+        effect: EffectOutbox.OrchestrationEffectV2,
+        cause: Cause.Cause<unknown>,
+        terminal: boolean,
+      ) => {
+        if (Cause.hasInterrupts(cause)) return Effect.void;
+        const claim = { effectId: effect.id, workerId, error: privateCheckFailed };
+        return retryPrivateSettlement(
+          terminal ? outbox.fail(claim) : outbox.retry({ ...claim, delayMs: 0 }),
+        ).pipe(Effect.andThen(warnPrivateFailure), reportPrivateFailure);
+      };
       const requeueClaim = (
         effect: EffectOutbox.OrchestrationEffectV2,
         cause: Cause.Cause<unknown>,
-      ) =>
-        Cause.hasInterruptsOnly(cause)
+      ) => {
+        if (isOpenCodePrivateChildThread(effect.threadId))
+          return recoverPrivateClaim(effect, cause, false);
+        return Cause.hasInterruptsOnly(cause)
           ? Effect.void
           : outbox
               .retry({
@@ -1119,10 +1169,13 @@ export const layerWithOptions = (
                   }),
                 ),
               );
+      };
       const terminalizeClaim = (
         effect: EffectOutbox.OrchestrationEffectV2,
         cause: Cause.Cause<unknown>,
       ) => {
+        if (isOpenCodePrivateChildThread(effect.threadId))
+          return recoverPrivateClaim(effect, cause, true);
         if (Cause.hasInterruptsOnly(cause)) return Effect.void;
         return outbox
           .fail({
@@ -1168,23 +1221,10 @@ export const layerWithOptions = (
           ? requeueClaim(effect, cause)
           : terminalizeClaim(effect, cause);
 
-      // The worker probes for work repeatedly, including when the outbox is empty.
-      const runOnce = Effect.fnUntraced(
-        function* ({ launchSlot, ...filter }: ClaimFilter = {}) {
-          const claimExit = yield* Effect.exit(outbox.claimNext({ workerId, ...filter }));
-          yield* increment(orchestrationEffectClaimsTotal, {
-            result: Exit.isFailure(claimExit)
-              ? "error"
-              : Option.isNone(claimExit.value)
-                ? "empty"
-                : "claimed",
-          });
-          if (Exit.isFailure(claimExit)) return yield* Effect.failCause(claimExit.cause);
-          const claimed = claimExit.value;
-          if (Option.isNone(claimed)) {
-            return false;
-          }
-          const effect = claimed.value;
+      // The claim can invoke services that log or trace identifiers before returning an error.
+      const runClaim = Effect.fnUntraced(
+        function* (effect: EffectOutbox.OrchestrationEffectV2, launchSlot: LaunchSlot | undefined) {
+          const privateThread = isOpenCodePrivateChildThread(effect.threadId);
           // Arm cancellation before rereading durable state to close the read-to-registration race.
           const cancellation = outbox
             .awaitCancellation(effect.id)
@@ -1231,15 +1271,19 @@ export const layerWithOptions = (
               updateSendAttempt: (update) => outbox.updateSendAttempt(effect, update),
             })
             .pipe(boundExecution(effect), Effect.as("executed" as const));
+          const clearCancellation = outbox.clearCancellation(effect.id);
           const exit = yield* Effect.exit(Effect.raceFirst(execution, cancellation)).pipe(
-            Effect.ensuring(outbox.clearCancellation(effect.id)),
+            Effect.ensuring(
+              privateThread ? clearCancellation.pipe(reportPrivateFailure) : clearCancellation,
+            ),
           );
           if (Exit.isSuccess(exit) && exit.value === "cancelled") {
             return true;
           }
           if (Exit.isSuccess(exit)) {
             return yield* Effect.gen(function* () {
-              const completed = yield* outbox.succeed({ effectId: effect.id, workerId });
+              const settle = outbox.succeed({ effectId: effect.id, workerId });
+              const completed = yield* privateThread ? retryPrivateSettlement(settle) : settle;
               if (!completed) {
                 if (yield* wasCancelled(effect.id)) return true;
                 return yield* new OrchestrationEffectWorkerError({
@@ -1254,8 +1298,8 @@ export const layerWithOptions = (
 
           const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
           const delayMs = Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1));
-          if (isOpenCodePrivateChildThread(effect.threadId)) {
-            if (Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.interrupt;
+          if (privateThread) {
+            if (Cause.hasInterrupts(exit.cause)) return yield* Effect.interrupt;
             const refusal = isOpenCodePrivateRefusalError(failure) ? failure : undefined;
             const error = refusal?.reason ?? privateCheckFailed;
             const claim = { effectId: effect.id, workerId, error };
@@ -1264,29 +1308,20 @@ export const layerWithOptions = (
               effect.attemptCount >= maxAttempts ||
               cannotSettleRun(exit.cause);
             yield* Effect.logWarning(error);
-            const updated = yield* retryWhileLocked(
+            const updated = yield* retryPrivateSettlement(
               terminal ? outbox.fail(claim) : outbox.retry({ ...claim, delayMs }),
             ).pipe(
+              Effect.onError((cause) => recoverPrivateClaim(effect, cause, terminal)),
               Effect.flatMap((updated) =>
                 updated ? Effect.succeed(true) : wasCancelled(effect.id),
               ),
               Effect.catchCause((cause) =>
-                Cause.hasInterruptsOnly(cause)
+                Cause.hasInterrupts(cause)
                   ? Effect.interrupt
-                  : Effect.fail(
-                      new OrchestrationEffectWorkerError({
-                        operation: "reschedule",
-                        cause: privateCheckFailed,
-                      }),
-                    ),
+                  : Effect.fail(privateWorkerError("reschedule")),
               ),
             );
-            if (!updated) {
-              return yield* new OrchestrationEffectWorkerError({
-                operation: "reschedule",
-                cause: privateCheckFailed,
-              });
-            }
+            if (!updated) return yield* privateWorkerError("reschedule");
             return true;
           }
           const error = Cause.pretty(exit.cause);
@@ -1336,6 +1371,43 @@ export const layerWithOptions = (
             });
           }
           return true;
+        },
+        (claim, effect) =>
+          isOpenCodePrivateChildThread(effect.threadId)
+            ? claim.pipe(
+                Effect.withTracerEnabled(false),
+                Effect.updateContext(Context.omit(Tracer.ParentSpan)<never>),
+                Effect.provideService(References.CurrentLogAnnotations, {}),
+                filterPrivateLogs,
+                Effect.catchCause((cause) => {
+                  if (Cause.hasInterrupts(cause)) return Effect.interrupt;
+                  const error = Option.getOrUndefined(Cause.findErrorOption(cause));
+                  const operation = isOrchestrationEffectWorkerError(error)
+                    ? error.operation
+                    : "run";
+                  return Effect.fail(privateWorkerError(operation));
+                }),
+              )
+            : claim,
+      );
+
+      // The worker probes for work repeatedly, including when the outbox is empty.
+      const runOnce = Effect.fnUntraced(
+        function* ({ launchSlot, ...filter }: ClaimFilter = {}) {
+          const claimExit = yield* Effect.exit(outbox.claimNext({ workerId, ...filter }));
+          yield* increment(orchestrationEffectClaimsTotal, {
+            result: Exit.isFailure(claimExit)
+              ? "error"
+              : Option.isNone(claimExit.value)
+                ? "empty"
+                : "claimed",
+          });
+          if (Exit.isFailure(claimExit)) return yield* Effect.failCause(claimExit.cause);
+          const claimed = claimExit.value;
+          if (Option.isNone(claimed)) {
+            return false;
+          }
+          return yield* runClaim(claimed.value, launchSlot);
         },
         (effect, _filter?: ClaimFilter) =>
           effect.pipe(
