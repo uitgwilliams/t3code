@@ -9,6 +9,7 @@ import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 
 import * as Sandbox from "./OpenCodePrivateSandbox.ts";
 
@@ -18,6 +19,11 @@ const canRunSandbox =
   (NodeFS.existsSync("/usr/bin/bwrap") ||
     ["true", "1"].includes(HostProcess.Environment.defaultValue().CI ?? ""));
 const realPin = HostProcess.Environment.defaultValue().T3_OPENCODE_REAL_BINARY?.trim();
+
+class ProbeFailure extends Schema.TaggedError<ProbeFailure>()("ProbeFailure", {
+  message: Schema.String,
+  cause: Schema.Unknown,
+}) {}
 
 function verdict(program: Buffer, arch: number, syscall: number, family: number) {
   let accumulator = 0;
@@ -226,6 +232,13 @@ import os
 import pathlib
 import socket
 import sys
+import traceback
+
+def report_error(error_type, error, frames):
+    with (pathlib.Path(os.environ["XDG_STATE_HOME"]) / "probe-error").open("w") as report:
+        traceback.print_exception(error_type, error, frames, file=report)
+
+sys.excepthook = report_error
 
 def denied(call, expected):
     try:
@@ -345,12 +358,28 @@ it.live.skipIf(!canRunSandbox)(
 
       const sandbox = yield* Sandbox.start({ ...job.input, pinnedBinary });
       job.closeAcceptLoop();
-      yield* sandbox.ready.pipe(Effect.timeout("8 seconds"));
-      assert.equal(
-        yield* Effect.promise(() => readSocket(job.controlPath, "probe")),
-        "control-fixture",
+      yield* Effect.gen(function* () {
+        yield* sandbox.ready.pipe(Effect.timeout("8 seconds"));
+        assert.equal(
+          yield* Effect.tryPromise({
+            try: () => readSocket(job.controlPath, "probe"),
+            catch: (cause) =>
+              new ProbeFailure({ message: "Synthetic control socket failed", cause }),
+          }),
+          "control-fixture",
+        );
+        yield* sandbox.exited;
+      }).pipe(
+        Effect.catch((error) =>
+          Effect.promise(() => job.read("private/state/probe-error").catch(() => "")).pipe(
+            Effect.flatMap((trace) =>
+              trace
+                ? new ProbeFailure({ message: trace.trimEnd(), cause: error })
+                : Effect.fail(error),
+            ),
+          ),
+        ),
       );
-      yield* sandbox.exited;
 
       assert.deepEqual(job.counts(), [1, 0]);
       const forbidden = [
