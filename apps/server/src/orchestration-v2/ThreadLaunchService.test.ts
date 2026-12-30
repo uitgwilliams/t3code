@@ -1,7 +1,7 @@
 import { assert, it } from "@effect/vitest";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { CommandId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -46,6 +46,7 @@ import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as PrivateAdmissions from "../provider/OpenCodePrivateAdmissionStore.ts";
 
 const projectId = ProjectId.make("project:launch-test");
 const modelSelection = {
@@ -311,6 +312,73 @@ const preparationSettled = (threadId: ThreadId) =>
     );
     return yield* threads.getThreadProjection(threadId);
   });
+
+const admitPrivatePreparation = Effect.fnUntraced(function* (
+  commandId: CommandId,
+  baseRef: string,
+  selection: ThreadLaunch.ThreadLaunchInput["modelSelection"],
+) {
+  const orchestrator = yield* Orchestrator.OrchestratorV2;
+  const parentThreadId = ThreadId.make("thread:private-test-parent");
+  yield* orchestrator.dispatch({
+    type: "thread.create",
+    commandId: CommandId.make("create:private-test-parent"),
+    threadId: parentThreadId,
+    projectId,
+    title: "Parent",
+    modelSelection,
+    branch: null,
+    worktreePath: null,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    createdBy: "user",
+    creationSource: "web",
+    initialMessage: {
+      messageId: MessageId.make("message:private-test-parent"),
+      text: "Delegate a task",
+      attachments: [],
+    },
+  });
+  const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
+  const threadId = IdAllocator.derive.delegatedTaskThread({ commandId });
+  const receiptKey = commandId.slice(-64);
+  const store = yield* PrivateAdmissions.OpenCodePrivateAdmissionStore;
+  yield* store.insert({
+    admissionId: receiptKey.slice(0, 32),
+    receiptKey,
+    threadId,
+    commandId,
+    projectId,
+    callerThreadId: parentThreadId,
+    taskSha256: "0".repeat(64),
+    baseCommit: baseRef,
+    selectionJson: JSON.stringify(selection),
+    requestedTargetSha256: "0".repeat(64),
+    policySha256: "0".repeat(64),
+    claims: ["example.txt"],
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    createdAt: 0,
+  });
+  const created = yield* orchestrator.dispatch({
+    type: "delegated_task.request",
+    commandId,
+    parentThreadId,
+    parentRunId: parentRun.id,
+    parentNodeId: parentRun.rootNodeId!,
+    task: "Private task",
+    title: "OpenCode private task",
+    modelSelection: selection,
+    runtimeMode: "full-access",
+    interactionMode: "default",
+    createdBy: "agent",
+    creationSource: "mcp",
+    workspaceStrategy: { type: "worktree", baseRef, exactBase: true, startFromOrigin: false },
+  });
+  const runId = created.storedEvents.find((stored) => stored.event.type === "run.created")?.event
+    .runId;
+  assert.exists(runId);
+  return { commandId, threadId, runId };
+}, Effect.provide(PrivateAdmissions.layer));
 
 it.live("bounds concurrent first launches to one thread per command and replays idempotently", () =>
   withGitRepo("launch-concurrent-", ({ repo }) =>
@@ -1924,13 +1992,18 @@ it.live(
         const privChildThreadId = IdAllocator.derive.delegatedTaskThread({
           commandId: privCommandId,
         });
-        const privRunId = RunId.make("run:r4-first-read");
+        const wtCommandId = CommandId.make(
+          `command:opencode-private:delegate-task:${"e".repeat(64)}`,
+        );
+        const wtThreadId = IdAllocator.derive.delegatedTaskThread({ commandId: wtCommandId });
         const dispatchedFailures: Array<{
           readonly message: string;
           readonly serialized: string;
         }> = [];
         const logs: Array<string> = [];
         let failFirstReadPersist = false;
+        let failWorktreePersist = true;
+        let gitWarningEmitted = false;
 
         const fixture = makeLaunchFixture({
           workspaceRoot: repo,
@@ -1971,6 +2044,19 @@ it.live(
                   storedEvents: [],
                 });
               }
+              if (cmd.type === "prepared-run.fail" && cmd.threadId === wtThreadId) {
+                // A failed failure-write emits the outer warning for a prepared run.
+                return Effect.suspend(() => {
+                  if (!failWorktreePersist) return real.dispatch(cmd);
+                  failWorktreePersist = false;
+                  return Effect.fail(
+                    new Orchestrator.OrchestratorProjectionError({
+                      threadId: cmd.threadId,
+                      cause: new Error(secretForkedGit),
+                    }),
+                  );
+                });
+              }
               return real.dispatch(cmd);
             },
           }),
@@ -1988,6 +2074,7 @@ it.live(
                         }),
                       );
                       yield* Fiber.join(forked);
+                      gitWarningEmitted = true;
                       return yield* Effect.die(new Error(secretForkedGit));
                     }),
                   ),
@@ -1997,14 +2084,10 @@ it.live(
 
         yield* Effect.gen(function* () {
           const launches = yield* ThreadLaunch.ThreadLaunchService;
-          const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
 
           // 1. Failed first read in prepareRun on a derived private child saves and logs only private-check-failed.
-          yield* launches.prepareRun({
-            commandId: privCommandId,
-            threadId: privChildThreadId,
-            runId: privRunId,
-          });
+          const first = yield* admitPrivatePreparation(privCommandId, baseRef, privSelection);
+          yield* launches.prepareRun(first);
           assert.lengthOf(dispatchedFailures, 1);
           assert.strictEqual(dispatchedFailures[0]?.message, "private-check-failed");
           assert.isFalse(dispatchedFailures[0]!.serialized.includes(secretFirstRead));
@@ -2012,9 +2095,8 @@ it.live(
 
           failFirstReadPersist = true;
           yield* launches.prepareRun({
+            ...first,
             commandId: CommandId.make(`${privCommandId}:retry`),
-            threadId: privChildThreadId,
-            runId: privRunId,
           });
           const firstReadLogs = logs.join("\n");
           assert.include(firstReadLogs, "private-check-failed");
@@ -2023,26 +2105,16 @@ it.live(
           }
 
           // 2. Private worktree creation silences lower Git warnings (including forked work) while outer failure still logs fixed word.
+          const worktree = yield* admitPrivatePreparation(wtCommandId, baseRef, privSelection);
           const beforeGitLogs = logs.length;
-          const wtCommandId = CommandId.make(
-            `command:opencode-private:delegate-task:${"e".repeat(64)}`,
+          yield* launches.prepareRun(worktree);
+          const failed = yield* preparationSettled(wtThreadId);
+          assert.isTrue(gitWarningEmitted);
+          assert.strictEqual(failed.runs[0]?.status, "failed");
+          assert.strictEqual(
+            failed.turnItems.find((item) => item.type === "error")?.failure.message,
+            "private-check-failed",
           );
-          const wtThreadId = IdAllocator.derive.delegatedTaskThread({ commandId: wtCommandId });
-          yield* launches.launch({
-            ...launchInput({
-              command: wtCommandId,
-              thread: wtThreadId,
-              workspace: {
-                type: "worktree",
-                baseRef,
-                exactBase: true,
-                startFromOrigin: false,
-              },
-            }),
-            modelSelection: privSelection,
-          });
-          yield* tracker.awaitWorkspaceRelease(wtThreadId);
-          assert.strictEqual(yield* tracker.workspaceFailure(wtThreadId), "private-check-failed");
           const gitLogs = logs.slice(beforeGitLogs).join("\n");
           assert.include(gitLogs, "private-check-failed");
           for (const leaked of [
@@ -2405,47 +2477,12 @@ it.live(
         });
 
         yield* Effect.gen(function* () {
-          const orchestrator = yield* Orchestrator.OrchestratorV2;
           const launches = yield* ThreadLaunch.ThreadLaunchService;
           const threads = yield* ThreadManagement.ThreadManagementService;
 
-          // Seed a real private child thread with a preparing run via Orchestrator (bypassing importer).
-          const created1 = yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: privCommandId1,
-            threadId: privThreadId1,
-            projectId,
-            title: "OpenCode private task",
-            modelSelection: privSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: null,
-            createdBy: "agent",
-            creationSource: "mcp",
-            initialMessage: {
-              messageId: MessageId.make(`${privCommandId1}:msg`),
-              text: "Private task",
-              attachments: [],
-              modelSelection: privSelection,
-              workspaceStrategy: {
-                type: "worktree",
-                baseRef,
-                exactBase: true,
-                startFromOrigin: false,
-              },
-            },
-          });
-          const runId1 = created1.storedEvents.find((s) => s.event.type === "run.created")?.event
-            .runId;
-          assert.isDefined(runId1);
-
           // 1. Transient first-read failure: logs fixed word only and saves redacted failure to SQLite.
-          yield* launches.prepareRun({
-            commandId: privCommandId1,
-            threadId: privThreadId1,
-            runId: runId1!,
-          });
+          const first = yield* admitPrivatePreparation(privCommandId1, baseRef, privSelection);
+          yield* launches.prepareRun(first);
           const proj1 = yield* threads.getThreadProjection(privThreadId1);
           assert.strictEqual(proj1.runs[0]?.status, "failed");
           assert.strictEqual(
@@ -2459,68 +2496,17 @@ it.live(
           assert.isFalse(JSON.stringify(proj1.turnItems).includes(secretCause));
 
           // 2. Persistent failure on both first read and failure-write dispatch: logs fixed word only.
-          const created2 = yield* orchestrator.dispatch({
-            type: "thread.create",
-            commandId: privCommandId2,
-            threadId: privThreadId2,
-            projectId,
-            title: "OpenCode private task",
-            modelSelection: privSelection,
-            runtimeMode: "full-access",
-            interactionMode: "default",
-            branch: null,
-            worktreePath: null,
-            createdBy: "agent",
-            creationSource: "mcp",
-            initialMessage: {
-              messageId: MessageId.make(`${privCommandId2}:msg`),
-              text: "Private task 2",
-              attachments: [],
-              modelSelection: privSelection,
-              workspaceStrategy: {
-                type: "worktree",
-                baseRef,
-                exactBase: true,
-                startFromOrigin: false,
-              },
-            },
-          });
-          const runId2 = created2.storedEvents.find((s) => s.event.type === "run.created")?.event
-            .runId;
-          assert.isDefined(runId2);
-          yield* launches.prepareRun({
-            commandId: privCommandId2,
-            threadId: privThreadId2,
-            runId: runId2!,
-          });
+          const second = yield* admitPrivatePreparation(privCommandId2, baseRef, privSelection);
+          yield* launches.prepareRun(second);
           failAllForSecond = false;
 
-          // 3. Full private worktree launch in a repo with invalid .t3code/vcs.json logs no repo path.
+          // 3. Preparing a private worktree with invalid .t3code/vcs.json logs no repo path.
           const vcsCommandId = CommandId.make(
             `command:opencode-private:delegate-task:${"f".repeat(64)}`,
           );
-          const vcsThreadId = IdAllocator.derive.delegatedTaskThread({ commandId: vcsCommandId });
-          yield* launches.launch({
-            ...launchInput({
-              command: vcsCommandId,
-              thread: vcsThreadId,
-              message: "Private vcs config",
-              workspace: {
-                type: "worktree",
-                baseRef,
-                exactBase: true,
-                startFromOrigin: false,
-              },
-            }),
-            modelSelection: privSelection,
-            initialMessage: {
-              messageId: MessageId.make(`${vcsCommandId}:msg`),
-              text: "Private vcs config",
-              attachments: [],
-              modelSelection: privSelection,
-            },
-          });
-          const vcsSettled = yield* preparationSettled(vcsThreadId);
+          const vcs = yield* admitPrivatePreparation(vcsCommandId, baseRef, privSelection);
+          yield* launches.prepareRun(vcs);
+          const vcsSettled = yield* preparationSettled(vcs.threadId);
           assert.strictEqual(vcsSettled.runs[0]?.status, "starting");
 
           const allLogs = logs.join("\n");
