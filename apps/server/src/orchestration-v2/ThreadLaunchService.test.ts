@@ -16,6 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PubSub from "effect/PubSub";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 
@@ -25,7 +26,10 @@ import * as ScheduledTasks from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import type * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -86,6 +90,7 @@ interface LaunchFixtureOptions {
     real: GitVcsDriver.GitVcsDriver["Service"],
   ) => GitVcsDriver.GitVcsDriver["Service"];
   readonly wrapFileSystem?: (real: FileSystem.FileSystem) => FileSystem.FileSystem;
+  readonly projectEnrichment?: Layer.Layer<ProjectEnrichmentService.ProjectEnrichmentService>;
 }
 
 const makeLaunchFixture = (options: LaunchFixtureOptions) => {
@@ -132,16 +137,19 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
           Layer.provideMerge(base),
         );
   const overrides = Layer.mergeAll(
-    Layer.effect(
-      ProjectService.ProjectService,
-      Effect.map(ProjectService.ProjectService, (service) =>
-        ProjectService.ProjectService.of({
-          ...service,
-          getById: (id) => Effect.succeed(id === projectId ? Option.some(project) : Option.none()),
-          getByWorkspaceRoot: () => Effect.succeedSome(project),
-        }),
-      ),
-    ),
+    options.projectEnrichment
+      ? Layer.fresh(ProjectService.layer).pipe(Layer.provide(options.projectEnrichment))
+      : Layer.effect(
+          ProjectService.ProjectService,
+          Effect.map(ProjectService.ProjectService, (service) =>
+            ProjectService.ProjectService.of({
+              ...service,
+              getById: (id) =>
+                Effect.succeed(id === projectId ? Option.some(project) : Option.none()),
+              getByWorkspaceRoot: () => Effect.succeedSome(project),
+            }),
+          ),
+        ),
     Layer.succeed(
       ProjectSetupScriptRunner.ProjectSetupScriptRunner,
       ProjectSetupScriptRunner.ProjectSetupScriptRunner.of({
@@ -1957,6 +1965,100 @@ it.effect(
         );
       }),
     ),
+);
+
+it.live("private child preparation skips project enrichment and automatic titles", () =>
+  withGitRepo("launch-metadata-", ({ repo, git }) =>
+    Effect.gen(function* () {
+      const privateCommand = CommandId.make(
+        `command:opencode-private:delegate-task:${"a".repeat(64)}`,
+      );
+      const privateThread = IdAllocator.derive.delegatedTaskThread({ commandId: privateCommand });
+      const markers = [repo, "example/repository", projectId, privateThread, "enrichment failed"];
+      const logs: Array<string> = [];
+      const titles: Array<string | undefined> = [];
+      const { commitSha: baseRef } = yield* git.resolveCommit({ cwd: repo, revision: "HEAD" });
+      const projectEnrichment = Layer.effect(
+        ProjectEnrichmentService.ProjectEnrichmentService,
+        Effect.gen(function* () {
+          const enrichment = yield* ProjectEnrichmentService.make({ concurrency: 1 });
+          let firstRead = true;
+          return {
+            ...enrichment,
+            getAvailable: (cwd: string) =>
+              Effect.gen(function* () {
+                if (!firstRead) return yield* enrichment.getAvailable(cwd);
+                firstRead = false;
+                const changes = yield* enrichment.subscribeChanges;
+                const available = yield* enrichment.getAvailable(cwd);
+                yield* PubSub.take(changes);
+                return available;
+              }).pipe(Effect.scoped),
+          };
+        }),
+      ).pipe(
+        Layer.provide(
+          Layer.merge(
+            Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+              resolve: (cwd) =>
+                Effect.fail(
+                  new RepositoryIdentityResolver.RepositoryIdentityUnavailableError({
+                    cwd,
+                    cause: new Error(markers.join(" ")),
+                  }),
+                ),
+            }),
+            Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
+              resolvePath: () => Effect.succeed(null),
+              invalidate: () => Effect.void,
+            }),
+          ),
+        ),
+      );
+      const fixture = makeLaunchFixture({
+        workspaceRoot: repo,
+        enrollOpenCodeProject: true,
+        projectEnrichment,
+        wrapThreads: (real) => ({
+          ...real,
+          dispatch: (command) => {
+            if (command.type === "thread.create") titles.push(command.initialMessage?.titleSeed);
+            return real.dispatch(command);
+          },
+        }),
+      });
+      yield* Effect.gen(function* () {
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+        const workspace = { type: "worktree", baseRef, exactBase: true } as const;
+        const launch = (command: CommandId, thread: ThreadId) => ({
+          ...launchInput({ command, thread, workspace }),
+          generateTitle: true,
+          initialMessage: { text: "Make a test change", attachments: [] },
+        });
+        yield* launches.launch({ ...launch(privateCommand, privateThread) });
+        yield* tracker.awaitWorkspaceRelease(privateThread);
+        for (const value of markers) assert.notInclude(logs.join("\n"), value);
+        assert.deepEqual(titles, [undefined]);
+
+        const ordinaryThread = ThreadId.make("thread:ordinary");
+        yield* launches.launch(launch(CommandId.make("launch:ordinary"), ordinaryThread));
+        yield* tracker.awaitWorkspaceRelease(ordinaryThread);
+        const output = logs.join("\n");
+        assert.include(output, "Failed to enrich optional project metadata");
+        for (const value of markers) assert.include(output, value);
+        assert.isString(titles[1]);
+      }).pipe(
+        Effect.provide(
+          fixture.layer.pipe(
+            Layer.provideMerge(
+              Logger.layer([Logger.make((entry) => logs.push(Logger.formatJson.log(entry)))]),
+            ),
+          ),
+        ),
+      );
+    }),
+  ),
 );
 
 it.live(

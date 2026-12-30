@@ -174,7 +174,7 @@ export class ProjectService extends Context.Service<
     readonly delete: (input: ProjectDeleteInput) => Effect.Effect<Project, ProjectServiceError>;
     readonly getById: (
       projectId: ProjectId,
-      options?: { readonly includeDeleted?: boolean },
+      options?: { readonly includeDeleted?: boolean; readonly hydrate?: false },
     ) => Effect.Effect<Option.Option<Project>, ProjectOperationError>;
     readonly getWorkspaceRoot: (
       projectId: ProjectId,
@@ -556,7 +556,10 @@ export const make = Effect.gen(function* () {
   const getById: ProjectService["Service"]["getById"] = Effect.fn("ProjectService.getById")(
     function* (projectId, options) {
       const row = yield* readRow(projectId, options);
-      return Option.isNone(row) ? Option.none() : Option.some(yield* hydrate(row.value));
+      if (Option.isNone(row)) return Option.none();
+      return Option.some(
+        options?.hydrate === false ? toProject(row.value, null) : yield* hydrate(row.value),
+      );
     },
   );
 

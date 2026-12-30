@@ -1,5 +1,6 @@
 import type { BackgroundScope } from "@t3tools/contracts/background";
 import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
+import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import type { ServerSettings, ServerSettingsError } from "@t3tools/contracts/settings";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
@@ -42,6 +43,10 @@ export class ProviderHost extends Context.Service<
       readonly subscribe: Effect.Effect<Stream.Stream<ServerSettings>, never, Scope.Scope>;
     };
     readonly shouldRunBackgroundWork: (scope: BackgroundScope) => Effect.Effect<boolean>;
+    readonly allowsWorkspaceRead?: (
+      driver: ProviderDriverKind,
+      cwd: string,
+    ) => Effect.Effect<boolean, Error>;
     readonly readOpenCodeTrialConfig?: Effect.Effect<unknown>;
     readonly readOpenCodeTestSupport?: (input: {
       readonly cwd: string;
