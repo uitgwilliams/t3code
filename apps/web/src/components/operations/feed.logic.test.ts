@@ -120,9 +120,13 @@ it("marks checks out of date after 10 minutes or when unreadable", () => {
   const now = Date.parse("2026-03-04T16:15:00Z");
   const tenMinutesExact = new Date(now - 10 * 60_000).toISOString();
   const tenMinutesOneSecond = new Date(now - (10 * 60_000 + 1_000)).toISOString();
+  const fiveMinutesAhead = new Date(now + 5 * 60_000).toISOString();
+  const fiveMinutesOneSecondAhead = new Date(now + (5 * 60_000 + 1_000)).toISOString();
 
   expect(isOutOfDate(tenMinutesExact, now)).toBe(false);
   expect(isOutOfDate(tenMinutesOneSecond, now)).toBe(true);
+  expect(isOutOfDate(fiveMinutesAhead, now)).toBe(false);
+  expect(isOutOfDate(fiveMinutesOneSecondAhead, now)).toBe(true);
   expect(isOutOfDate("not-a-time", now)).toBe(true);
   expect(isOutOfDate(null, now)).toBe(true);
 });

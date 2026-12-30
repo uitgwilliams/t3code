@@ -20,6 +20,7 @@ const MONTHS = [
 const PLAIN_DATE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const MINUTE_MS = 60_000;
 const OUT_OF_DATE_MS = 10 * MINUTE_MS;
+const FUTURE_TOLERANCE_MS = 5 * MINUTE_MS;
 
 type EasternTimeParts = NonNullable<ReturnType<typeof operationsEasternTimeParts>>;
 
@@ -157,5 +158,6 @@ export function isOutOfDate(checkedAt: string | null, now: number): boolean {
   if (checkedAt === null || !Number.isFinite(now)) return true;
   const timestamp = Date.parse(checkedAt);
   if (!Number.isFinite(timestamp)) return true;
-  return now - timestamp > OUT_OF_DATE_MS;
+  const age = now - timestamp;
+  return age > OUT_OF_DATE_MS || age < -FUTURE_TOLERANCE_MS;
 }
