@@ -62,6 +62,7 @@ import * as SecretRequests from "../secrets/SecretRequests.ts";
 import * as SecretResolver from "../secrets/SecretResolver.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as McpHttpServer from "./McpHttpServer.ts";
 import * as McpInvocationContext from "./McpInvocationContext.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
@@ -116,6 +117,7 @@ function makeLayer() {
     ServerSettings.layerTest(),
     ManagedPolicy.layerTest(),
     GitVcsDriver.layer,
+    VcsProcess.layer,
     ServerSecretStore.layer,
   ).pipe(Layer.provideMerge(identityLayer));
   const envLayer = Layer.mergeAll(ServerEnvironment.layer, SecretResolver.layer).pipe(

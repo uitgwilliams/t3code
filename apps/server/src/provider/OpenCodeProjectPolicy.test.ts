@@ -193,6 +193,16 @@ it.effect("requires a single unchanged origin and accepts public linked worktree
     expect(yield* inspect()).toEqual(accepted);
     expect(yield* allowed()).toBe(true);
 
+    for (const lookalike of [
+      "https://github.com/UITgwilliams/t3code.git",
+      "https://github.com/uitgwilliams/T3Code.git",
+      "https://github.com/uitgwilliams-fork/t3code.git",
+    ]) {
+      yield* write(["remote", "set-url", "origin", lookalike]);
+      expect(yield* allowed()).toBe(false);
+    }
+    yield* write(["remote", "set-url", "origin", publicOpenCodeOrigin]);
+
     yield* write(["config", "remote.origin.pushurl", other]);
     expect(yield* inspect()).toEqual(refused);
     expect(yield* allowed()).toBe(false);

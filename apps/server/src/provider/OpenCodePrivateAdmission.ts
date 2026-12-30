@@ -5,6 +5,8 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
+import type { ProviderOptionSelection } from "@t3tools/contracts/model";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
@@ -16,6 +18,12 @@ import * as Schema from "effect/Schema";
 import { parseDeskJson } from "../desk/DeskJson.ts";
 
 export const OPENCODE_PRIVATE_SANDBOX_MODE = "opencode-private-rw-v1" as const;
+export const hasOpenCodePrivateModeOption = (
+  options: ReadonlyArray<ProviderOptionSelection> | undefined,
+) =>
+  options?.some(
+    (o) => o.id === OPENCODE_TRIAL_SANDBOX_OPTION && o.value === OPENCODE_PRIVATE_SANDBOX_MODE,
+  ) === true;
 export const OPENCODE_PRIVATE_INSTANCE_ID = "opencode" as const;
 export const OPENCODE_PRIVATE_MODEL = "opencode-go/deepseek-v4.1-flash" as const;
 export const OPENCODE_PRIVATE_EFFORT_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;

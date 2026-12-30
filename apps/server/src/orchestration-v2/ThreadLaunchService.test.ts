@@ -817,6 +817,7 @@ it.live(
         yield* Effect.gen(function* () {
           const fixture = makeLaunchFixture({
             workspaceRoot: repo,
+            enrollOpenCodeProject: true,
             serverSettings: {
               branchNamingMode: "static",
               branchNamePrefix: "custom/",
@@ -1621,6 +1622,7 @@ it.live(
 
         const fixture = makeLaunchFixture({
           workspaceRoot: repo,
+          enrollOpenCodeProject: true,
           serverSettings: {
             providerInstances: {
               [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
@@ -1736,6 +1738,7 @@ it.effect(
         const failedRunRecorded = yield* Deferred.make<void>();
         const fixture = makeLaunchFixture({
           workspaceRoot: repo,
+          enrollOpenCodeProject: true,
           serverSettings: {
             providerInstances: {
               [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
@@ -1931,6 +1934,7 @@ it.live(
 
         const fixture = makeLaunchFixture({
           workspaceRoot: repo,
+          enrollOpenCodeProject: true,
           serverSettings: {
             providerInstances: {
               [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
@@ -2139,6 +2143,7 @@ it.live(
 
         const fixture = makeLaunchFixture({
           workspaceRoot: repo,
+          enrollOpenCodeProject: true,
           serverSettings: {
             providerInstances: {
               [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
@@ -2390,6 +2395,7 @@ it.live(
 
         const fixture = makeLaunchFixture({
           workspaceRoot: repo,
+          enrollOpenCodeProject: true,
           serverSettings: {
             providerInstances: {
               [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
@@ -2662,6 +2668,7 @@ it.live(
 
         const fixture = makeLaunchFixture({
           workspaceRoot: repo,
+          enrollOpenCodeProject: true,
           serverSettings: {
             providerInstances: {
               [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
