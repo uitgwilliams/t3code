@@ -348,7 +348,7 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
                 add_item(("oxfmt", candidate), f"{md_code(candidate)} — formatting")
             oxfmt_candidates = []
             continue
-        if key == "lint" and re.match(r"^(?:apps|packages|scripts|native|infra|\.github)/\S+\.[A-Za-z0-9]+$", stripped):
+        if key in ("lint", "lint-fmt") and re.match(r"^(?:apps|packages|scripts|native|infra|\.github)/\S+\.[A-Za-z0-9]+$", stripped):
             oxfmt_candidates.append(stripped)
             continue
 
@@ -380,7 +380,7 @@ def parse_log_failures(key: str, log_text: str, workspace: Path | None) -> tuple
             continue
 
         # Node --test and Python unittest.
-        if key in ("test-release", "test-preview"):
+        if key in ("test-release", "test-preview", "test-ci-summary", "test-ci-lanes"):
             node_fail = NODE_TEST_FAIL_RE.match(line)
             if node_fail and not node_fail.group(1).startswith("failing tests"):
                 msg = node_fail.group(1)

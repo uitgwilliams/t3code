@@ -58,7 +58,13 @@ else
 fi
 
 if (( status != 0 )); then
-  printf '%s\t%s\t%d\n' "$key" "$label" "$status" >> "$reports_dir/failed-steps.tsv"
+  failed_steps_file="$reports_dir/failed-steps.tsv"
+  if [[ -n "${CI_FAILED_STEPS_FILE:-}" ]] &&
+    [[ -z "${CI_FAILED_STEPS_REPORTS_DIR:-}" || "$reports_dir" == "$CI_FAILED_STEPS_REPORTS_DIR" ]]; then
+    failed_steps_file="$CI_FAILED_STEPS_FILE"
+  fi
+  mkdir -p "$(dirname "$failed_steps_file")" || exit "$status"
+  printf '%s\t%s\t%d\n' "$key" "$label" "$status" >> "$failed_steps_file"
 fi
 
 exit "$status"

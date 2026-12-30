@@ -103,6 +103,26 @@ class FailureSummaryTests(unittest.TestCase):
             self.assertIn("`apps/web/src/Bar.tsx:42:7` — eslint\\(no-unused-vars\\):", md)
             self.assertNotIn("WarnOnly.tsx", md)
 
+    def test_lint_fmt_and_python_unittest_keys_parse_failures(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            reports = Path(tmp)
+            (reports / "failed-steps.tsv").write_text(
+                "lint-fmt\tCheck formatting\t1\ntest-ci-lanes\tTest CI parallel lanes\t1\n",
+                encoding="utf-8",
+            )
+            (reports / "lint-fmt.log").write_text(
+                "apps/web/src/Unformatted.tsx\nFormat issues found in above 1 files.\n",
+                encoding="utf-8",
+            )
+            (reports / "test-ci-lanes.log").write_text(
+                "FAIL: test_timeout (run-lanes.RunLanesTests)\n",
+                encoding="utf-8",
+            )
+
+            md = summary.render_summary("Check", reports, Path("/work/t3code"))
+            self.assertIn("`apps/web/src/Unformatted.tsx` — formatting", md)
+            self.assertIn("test\\_timeout \\(run-lanes.RunLanesTests\\)", md)
+
     def test_parallel_vitest_log_resolves_workspace_owner_despite_interleaving(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
