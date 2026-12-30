@@ -1977,6 +1977,7 @@ it.live("private child preparation skips project enrichment and automatic titles
       const markers = [repo, "example/repository", projectId, privateThread, "enrichment failed"];
       const logs: Array<string> = [];
       const titles: Array<string | undefined> = [];
+      let enrichmentReads = 0;
       const { commitSha: baseRef } = yield* git.resolveCommit({ cwd: repo, revision: "HEAD" });
       const projectEnrichment = Layer.effect(
         ProjectEnrichmentService.ProjectEnrichmentService,
@@ -1987,6 +1988,7 @@ it.live("private child preparation skips project enrichment and automatic titles
             ...enrichment,
             getAvailable: (cwd: string) =>
               Effect.gen(function* () {
+                enrichmentReads += 1;
                 if (!firstRead) return yield* enrichment.getAvailable(cwd);
                 firstRead = false;
                 const changes = yield* enrichment.subscribeChanges;
@@ -2019,6 +2021,11 @@ it.live("private child preparation skips project enrichment and automatic titles
         workspaceRoot: repo,
         enrollOpenCodeProject: true,
         projectEnrichment,
+        serverSettings: {
+          providerInstances: {
+            [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
+          },
+        },
         wrapThreads: (real) => ({
           ...real,
           dispatch: (command) => {
@@ -2036,10 +2043,22 @@ it.live("private child preparation skips project enrichment and automatic titles
           generateTitle: true,
           initialMessage: { text: "Make a test change", attachments: [] },
         });
-        yield* launches.launch({ ...launch(privateCommand, privateThread) });
-        yield* tracker.awaitWorkspaceRelease(privateThread);
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const admitted = yield* admitPrivatePreparation(privateCommand, baseRef, {
+          instanceId: openCodeAdapter.instanceId,
+          model: "opencode-go/deepseek-v4.1-flash",
+          options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-private-rw-v1" }],
+        });
+        yield* launches.prepareRun(admitted);
+        const prepared = yield* preparationSettled(privateThread);
+        assert.strictEqual(prepared.runs[0]?.status, "starting");
+        assert.strictEqual(enrichmentReads, 0, "private preparation read project enrichment");
         for (const value of markers) assert.notInclude(logs.join("\n"), value);
-        assert.deepEqual(titles, [undefined]);
+        const effects = yield* outbox.listByCommandId(privateCommand);
+        assert.isFalse(
+          effects.some(({ request }) => request.type === "thread-title.generate"),
+          "private delegation enqueued automatic title generation",
+        );
 
         const ordinaryThread = ThreadId.make("thread:ordinary");
         yield* launches.launch(launch(CommandId.make("launch:ordinary"), ordinaryThread));
@@ -2047,7 +2066,7 @@ it.live("private child preparation skips project enrichment and automatic titles
         const output = logs.join("\n");
         assert.include(output, "Failed to enrich optional project metadata");
         for (const value of markers) assert.include(output, value);
-        assert.isString(titles[1]);
+        assert.isString(titles[0]);
       }).pipe(
         Effect.provide(
           fixture.layer.pipe(
