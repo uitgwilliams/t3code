@@ -18,6 +18,7 @@ const rec: Store.OpenCodePrivateAdmissionRecord = {
   taskSha256: "0f9dad047a311c01f25ee74ce3f3ab5fb72b1b872fc2ab423d7660d72a86e012",
   baseCommit: "c".repeat(40),
   selectionJson: '{"instanceId":"opencode","model":"opencode-go/deepseek-v4.1-flash","options":[]}',
+  requestedTargetSha256: "e".repeat(64),
   policySha256: "7d80d28d344b235ce01409f308aac464c8b2640d4f1b345585aff4381edc43b2",
   claims: ["src/Label.tsx", "src/label.ts"],
   expiresAt: "2027-02-01T18:00:00.000Z",

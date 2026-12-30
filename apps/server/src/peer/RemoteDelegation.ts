@@ -53,6 +53,10 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import {
+  readOpenCodePrivateSwitch,
+  type OpenCodePrivateRefusalReason,
+} from "../provider/OpenCodePrivateAdmission.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -252,28 +256,37 @@ const make = Effect.gen(function* () {
     });
   });
 
-  /** The instance there of the driver the caller named, preferring the one this thread runs on, as a task here does. */
+  /** Resolves the chosen instance and its authoritative driver from the peer's own provider list. */
   const resolveRemoteInstance = Effect.fn("RemoteDelegation.resolveRemoteInstance")(function* (
     scope: ThreadScope,
     environmentId: EnvironmentId,
     requested: {
-      readonly driverKind: ProviderDriverKind;
+      readonly driverKind: ProviderDriverKind | undefined;
       readonly providerInstanceId: ProviderInstanceId | undefined;
       readonly inheritedInstanceId: ProviderInstanceId;
     },
   ) {
     const { providers } = yield* forwarding.call(scope, RemoteCapabilitiesTool, environmentId, {});
-    if (requested.providerInstanceId !== undefined) {
-      const named = providers.find(
-        (provider) => provider.providerInstanceId === requested.providerInstanceId,
-      );
-      if (named !== undefined && named.driverKind !== requested.driverKind) {
+    if (requested.driverKind === undefined || requested.providerInstanceId !== undefined) {
+      const instanceId = requested.providerInstanceId ?? requested.inheritedInstanceId;
+      const named = providers.find((provider) => provider.providerInstanceId === instanceId);
+      if (named === undefined) {
+        return yield* new OrchestratorMcpFailure({
+          code: "provider_unavailable",
+          message: `No instance named ${instanceId} there can run a child task. orchestrator_capabilities with this environmentId lists its providers.`,
+        });
+      }
+      if (
+        requested.driverKind !== undefined &&
+        named.driverKind !== "opencode" &&
+        named.driverKind !== requested.driverKind
+      ) {
         return yield* new OrchestratorMcpFailure({
           code: "invalid_request",
           message: `Provider instance ${named.providerInstanceId} there uses driver ${named.driverKind}, not ${requested.driverKind}.`,
         });
       }
-      return requested.providerInstanceId;
+      return { instanceId: named.providerInstanceId, driverKind: named.driverKind };
     }
     const candidates = providers.filter(
       (provider) => provider.driverKind === requested.driverKind && provider.canRunChildTask,
@@ -288,7 +301,7 @@ const make = Effect.gen(function* () {
         message: `No instance of driver ${requested.driverKind} there can run a child task. orchestrator_capabilities with this environmentId lists its providers.`,
       });
     }
-    return chosen.providerInstanceId;
+    return { instanceId: chosen.providerInstanceId, driverKind: chosen.driverKind };
   });
 
   const delegate: RemoteDelegation["Service"]["delegate"] = Effect.fn("RemoteDelegation.delegate")(
@@ -325,14 +338,22 @@ const make = Effect.gen(function* () {
       // The provider and model inherit as they do for a task here. Another
       // provider there has no model to inherit, so the caller names one.
       const inherited = parent.thread.modelSelection;
-      const instanceId =
-        target.driverKind === undefined
-          ? (target.providerInstanceId ?? inherited.instanceId)
-          : yield* resolveRemoteInstance(scope, target.environmentId, {
-              driverKind: target.driverKind,
-              providerInstanceId: target.providerInstanceId,
-              inheritedInstanceId: inherited.instanceId,
-            });
+      const { instanceId, driverKind } = yield* resolveRemoteInstance(scope, target.environmentId, {
+        driverKind: target.driverKind,
+        providerInstanceId: target.providerInstanceId,
+        inheritedInstanceId: inherited.instanceId,
+      });
+      if (driverKind === "opencode") {
+        const reason = yield* readOpenCodePrivateSwitch().pipe(
+          Effect.as<OpenCodePrivateRefusalReason>("receipt-mismatch"),
+          Effect.catch((error) => Effect.succeed(error.reason)),
+          Effect.catchDefect(() =>
+            Effect.succeed<OpenCodePrivateRefusalReason>("private-check-failed"),
+          ),
+        );
+        yield* Effect.logWarning(reason);
+        return yield* new OrchestratorMcpFailure({ code: "invalid_request", message: reason });
+      }
       const model =
         target.model ?? (instanceId === inherited.instanceId ? inherited.model : undefined);
       if (model === undefined) {

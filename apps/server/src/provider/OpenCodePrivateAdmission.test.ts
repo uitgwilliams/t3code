@@ -19,6 +19,8 @@ import * as TestClock from "effect/testing/TestClock";
 import {
   consumeOpenCodePrivateReceipt,
   deriveOpenCodePrivateReceiptKey,
+  OPENCODE_PRIVATE_INSTANCE_ID,
+  OPENCODE_PRIVATE_MODEL,
   OPENCODE_PRIVATE_SANDBOX_MODE,
   OpenCodePrivateAdmissionTestHooks,
   OpenCodePrivateRefusalError,
@@ -268,6 +270,8 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("OpenCodePrivat
       assert.isFalse(yield* exists(fx.waiting()));
       assert.isTrue(yield* exists(fx.used()));
       yield* expectRefusal(fx.consume(factsFor()), "receipt-reused");
+      assert.strictEqual(OPENCODE_PRIVATE_INSTANCE_ID, "opencode");
+      assert.strictEqual(OPENCODE_PRIVATE_MODEL, "opencode-go/deepseek-v4.1-flash");
       assert.strictEqual(OpenCodePrivateRefusalReason.literals.length, 10);
       assert.include(OpenCodePrivateRefusalReason.literals, "private-one-turn-only");
     }).pipe(Effect.provide(NodeServices.layer)),

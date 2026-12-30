@@ -1362,3 +1362,79 @@ it.effect("validates, persists and clears the project's lead and schedule holder
     Effect.provide(Layer.provideMerge(ProjectService.layer, layerProjectServiceDependencies)),
   ),
 );
+
+it.effect("getWorkspaceRoot returns the stored root without folder discovery or enrichment", () =>
+  Effect.gen(function* () {
+    const inspected = yield* Ref.make<ReadonlyArray<string>>([]);
+    const note = (workspaceRoot: string) =>
+      Ref.update(inspected, (roots) => [...roots, workspaceRoot]);
+    const metadata = Layer.merge(
+      Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        resolve: (workspaceRoot) => note(workspaceRoot).pipe(Effect.as(null)),
+      }),
+      Layer.succeed(ProjectFaviconResolver.ProjectFaviconResolver, {
+        invalidate: () => Effect.void,
+        resolvePath: (workspaceRoot) => note(workspaceRoot).pipe(Effect.as(null)),
+      }),
+    );
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const service = yield* ProjectService.ProjectService;
+      const activeId = ProjectId.make("project:root-only-active");
+      const deletedId = ProjectId.make("project:root-only-deleted");
+      yield* sql`INSERT INTO projection_projects ${sql.insert([
+        {
+          project_id: activeId,
+          title: "Active",
+          workspace_root: "/work/root-only-active",
+          scripts_json: "[]",
+          created_at: "2026-10-01T00:00:00.000Z",
+          updated_at: "2026-10-01T00:00:00.000Z",
+          deleted_at: null,
+          auto_pull: 0,
+        },
+        {
+          project_id: deletedId,
+          title: "Deleted",
+          workspace_root: "/work/root-only-deleted",
+          scripts_json: "[]",
+          created_at: "2026-10-01T00:00:00.000Z",
+          updated_at: "2026-10-01T00:00:00.000Z",
+          deleted_at: "2026-10-02T00:00:00.000Z",
+          auto_pull: 0,
+        },
+      ])}`;
+      const spans: Array<string> = [];
+      const tracer = Tracer.make({
+        span(options) {
+          spans.push(options.name);
+          return new Tracer.NativeSpan(options);
+        },
+      });
+      const active = yield* service.getWorkspaceRoot(activeId).pipe(Effect.withTracer(tracer));
+      const deleted = yield* service.getWorkspaceRoot(deletedId).pipe(Effect.withTracer(tracer));
+      const deletedIncluded = yield* service
+        .getWorkspaceRoot(deletedId, { includeDeleted: true })
+        .pipe(Effect.withTracer(tracer));
+      const missing = yield* service
+        .getWorkspaceRoot(ProjectId.make("project:missing"))
+        .pipe(Effect.withTracer(tracer));
+      yield* Effect.yieldNow;
+      assert.deepStrictEqual(active, Option.some("/work/root-only-active"));
+      assert.isTrue(Option.isNone(deleted));
+      assert.deepStrictEqual(deletedIncluded, Option.some("/work/root-only-deleted"));
+      assert.isTrue(Option.isNone(missing));
+      assert.deepStrictEqual(yield* Ref.get(inspected), []);
+      assert.isFalse(
+        spans.some(
+          (name) =>
+            name === "ProjectService.hydrate" ||
+            name === "ProjectService.syncFolders" ||
+            name === "WorkspaceFolders.discover" ||
+            name.startsWith("ProjectEnrichmentService."),
+        ),
+        spans.join(", "),
+      );
+    }).pipe(Effect.scoped, Effect.provide(layerTestFor(metadata)));
+  }),
+);

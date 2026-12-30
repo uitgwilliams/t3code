@@ -16,6 +16,7 @@ export interface OpenCodePrivateAdmissionRecord {
   readonly taskSha256: string;
   readonly baseCommit: string;
   readonly selectionJson: string;
+  readonly requestedTargetSha256: string;
   readonly policySha256: string;
   readonly claims: ReadonlyArray<string>;
   readonly expiresAt: string;
@@ -69,6 +70,7 @@ const make = Effect.gen(function* () {
       SELECT admission_id AS admissionId, receipt_key AS receiptKey, thread_id AS threadId,
         command_id AS commandId, project_id AS projectId, caller_thread_id AS callerThreadId,
         task_sha256 AS taskSha256, base_commit AS baseCommit, selection_json AS selectionJson,
+        requested_target_sha256 AS requestedTargetSha256,
         policy_sha256 AS policySha256, claims_json AS claimsJson, expires_at AS expiresAt, created_at AS createdAt
       FROM g3_opencode_private_admissions WHERE ${sql(col)} = ${val}
     `.pipe(
@@ -97,10 +99,11 @@ const make = Effect.gen(function* () {
       const rows = yield* sql<{ readonly admission_id: string }>`
         INSERT INTO g3_opencode_private_admissions (
           admission_id, receipt_key, thread_id, command_id, project_id, caller_thread_id,
-          task_sha256, base_commit, selection_json, policy_sha256, claims_json, expires_at, created_at
+          task_sha256, base_commit, selection_json, requested_target_sha256,
+          policy_sha256, claims_json, expires_at, created_at
         ) VALUES (${r.admissionId}, ${r.receiptKey}, ${r.threadId}, ${r.commandId}, ${r.projectId},
           ${r.callerThreadId}, ${r.taskSha256}, ${r.baseCommit}, ${r.selectionJson},
-          ${r.policySha256}, ${claimsJson}, ${r.expiresAt}, ${r.createdAt})
+          ${r.requestedTargetSha256}, ${r.policySha256}, ${claimsJson}, ${r.expiresAt}, ${r.createdAt})
         ON CONFLICT DO NOTHING RETURNING admission_id
       `.pipe(Effect.mapError(storeError("insert")));
       if (rows.length === 0) return yield* new OpenCodePrivateAdmissionDuplicateError();

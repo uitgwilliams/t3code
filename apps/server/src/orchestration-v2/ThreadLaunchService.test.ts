@@ -3,6 +3,7 @@ import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAda
 import { CommandId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -10,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Result from "effect/Result";
@@ -25,6 +27,7 @@ import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.t
 import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import type * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
+import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
@@ -34,6 +37,7 @@ import {
 } from "../workspace/TaskFolders.testkit.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
@@ -66,6 +70,15 @@ interface LaunchFixtureOptions {
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
+  readonly wrapThreads?: (
+    real: ThreadManagement.ThreadManagementService["Service"],
+  ) => ThreadManagement.ThreadManagementService["Service"];
+  readonly wrapGitWorkflow?: (
+    real: GitWorkflow.GitWorkflowService["Service"],
+  ) => GitWorkflow.GitWorkflowService["Service"];
+  readonly wrapGitDriver?: (
+    real: GitVcsDriver.GitVcsDriver["Service"],
+  ) => GitVcsDriver.GitVcsDriver["Service"];
 }
 
 const makeLaunchFixture = (options: LaunchFixtureOptions) => {
@@ -151,6 +164,30 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
         }),
       ),
     ),
+    ...(options.wrapThreads === undefined
+      ? []
+      : [
+          Layer.effect(
+            ThreadManagement.ThreadManagementService,
+            Effect.map(ThreadManagement.ThreadManagementService, options.wrapThreads),
+          ),
+        ]),
+    ...(options.wrapGitWorkflow === undefined
+      ? []
+      : [
+          Layer.effect(
+            GitWorkflow.GitWorkflowService,
+            Effect.map(GitWorkflow.GitWorkflowService, options.wrapGitWorkflow),
+          ),
+        ]),
+    ...(options.wrapGitDriver === undefined
+      ? []
+      : [
+          Layer.effect(
+            GitVcsDriver.GitVcsDriver,
+            Effect.map(GitVcsDriver.GitVcsDriver, options.wrapGitDriver),
+          ),
+        ]),
   ).pipe(Layer.provideMerge(base));
   const layerLaunch = Layer.fresh(ThreadLaunch.layer).pipe(Layer.provideMerge(overrides));
   return {
@@ -1494,4 +1531,334 @@ it.effect(
       assert.equal(result.task.threadId, threadId);
     }).pipe(Effect.provide(fixture.layer));
   },
+);
+
+it.live(
+  "disables submodules on opencode-private-rw-v1 worktrees including prepared checkouts without fetching",
+  () =>
+    withGitRepo("launch-private-submodules-", ({ tmp, repo, git }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const subRepo = path.join(tmp, "sub-repo");
+        yield* fs.makeDirectory(subRepo);
+        yield* fs.writeFileString(path.join(subRepo, "secret.txt"), "submodule-secret\n");
+        for (const args of [
+          ["init", "-b", "main"],
+          ["config", "user.email", "launch@example.test"],
+          ["config", "user.name", "Launch"],
+          ["add", "."],
+          ["commit", "-m", "sub"],
+        ]) {
+          yield* git.execute({ operation: "launch-test", cwd: subRepo, args });
+        }
+        yield* fs.writeFileString(
+          path.join(repo, "t3.json"),
+          JSON.stringify({ worktreeSubmodules: "recursive" }),
+        );
+        for (const args of [
+          ["config", "protocol.file.allow", "always"],
+          ["-c", "protocol.file.allow=always", "submodule", "add", subRepo, "vendor/sub"],
+          ["add", "t3.json"],
+          ["commit", "-m", "add submodule"],
+        ]) {
+          yield* git.execute({ operation: "launch-test", cwd: repo, args });
+        }
+        const { commitSha: baseRef } = yield* git.resolveCommit({ cwd: repo, revision: "HEAD" });
+        const originBare = path.join(tmp, "origin.git");
+        yield* git.execute({
+          operation: "launch-test",
+          cwd: tmp,
+          args: ["clone", "--bare", repo, originBare],
+        });
+        yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["remote", "add", "origin", originBare],
+        });
+        yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["fetch", "origin"],
+        });
+
+        const privateSelection = {
+          instanceId: openCodeAdapter.instanceId,
+          model: "opencode-go/deepseek-v4.1-flash",
+          options: [
+            { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-private-rw-v1" },
+            { id: "variant", value: "high" },
+          ],
+        } as const;
+        const submoduleOps: Array<ReadonlyArray<string>> = [];
+        const createWorktreeOpts: Array<GitVcsDriver.CreateWorktreeOptions | undefined> = [];
+        let preparedCalls = 0;
+
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          serverSettings: {
+            providerInstances: {
+              [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
+            },
+          },
+          wrapGitWorkflow: (real) =>
+            GitWorkflow.GitWorkflowService.of({
+              ...real,
+              prepareWorktreeCheckout: (cwd, refName) =>
+                Effect.sync(() => {
+                  preparedCalls += 1;
+                }).pipe(Effect.andThen(real.prepareWorktreeCheckout(cwd, refName))),
+              createWorktree: (input, options) =>
+                Effect.sync(() => {
+                  createWorktreeOpts.push(options);
+                }).pipe(Effect.andThen(real.createWorktree(input, options))),
+            }),
+          wrapGitDriver: (real) =>
+            GitVcsDriver.GitVcsDriver.of({
+              ...real,
+              execute: (req) => {
+                if (req.args.includes("submodule")) submoduleOps.push(req.args);
+                return real.execute(req);
+              },
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          // 1. Direct exact-base private worktree launch
+          const exact = yield* launches.launch({
+            ...launchInput({
+              command: "launch:private-sub-exact",
+              message: "Private exact base",
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            }),
+            modelSelection: privateSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:private-sub-exact:message"),
+              text: "Private exact base",
+              attachments: [],
+              modelSelection: privateSelection,
+            },
+          });
+          const exactSettled = yield* preparationSettled(exact.threadId);
+          assert.equal(exactSettled.runs[0]?.status, "starting");
+          assert.isFalse(
+            yield* fs.exists(path.join(exactSettled.thread.worktreePath!, "vendor/sub/secret.txt")),
+          );
+
+          // 2. Prepared-checkout worktree path (startFromOrigin: true)
+          const prepared = yield* launches.launch({
+            ...launchInput({
+              command: "launch:private-sub-prepared",
+              message: "Private prepared checkout",
+              workspace: {
+                type: "worktree",
+                baseRef: "main",
+                startFromOrigin: true,
+              },
+            }),
+            modelSelection: privateSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:private-sub-prepared:message"),
+              text: "Private prepared checkout",
+              attachments: [],
+              modelSelection: privateSelection,
+            },
+          });
+          const preparedSettled = yield* preparationSettled(prepared.threadId);
+          assert.equal(preparedSettled.runs[0]?.status, "starting");
+          assert.isFalse(
+            yield* fs.exists(
+              path.join(preparedSettled.thread.worktreePath!, "vendor/sub/secret.txt"),
+            ),
+          );
+          assert.isAbove(preparedCalls, 0);
+          assert.lengthOf(createWorktreeOpts, 2);
+          assert.isDefined(createWorktreeOpts[1]?.preparedCheckout);
+          for (const opts of createWorktreeOpts) {
+            assert.strictEqual(opts?.submodules, "none");
+          }
+          assert.deepStrictEqual(submoduleOps, []);
+        }).pipe(Effect.provide(fixture.layer), (eff) =>
+          Effect.flatMap(HostProcess.Environment, (env) =>
+            eff.pipe(
+              Effect.provideService(HostProcess.Environment, {
+                ...env,
+                GIT_ALLOW_PROTOCOL: "file",
+              }),
+            ),
+          ),
+        );
+      }),
+    ),
+);
+
+it.effect(
+  "redacts private worktree preparation failures across persisted run, retry logs, and setup tracker while keeping other launches intact",
+  () =>
+    withGitRepo("launch-private-fail-", ({ repo }) =>
+      Effect.gen(function* () {
+        const secretPrep = "secret-prep-detail-91";
+        const secretPersist = "secret-persist-retry-92";
+        const logs: Array<string> = [];
+        let failPersistOnce = true;
+        const persistRetried = yield* Deferred.make<void>();
+        const failedRunRecorded = yield* Deferred.make<void>();
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          serverSettings: {
+            providerInstances: {
+              [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
+            },
+          },
+          wrapGitWorkflow: (real) =>
+            GitWorkflow.GitWorkflowService.of({
+              ...real,
+              createWorktree: () => Effect.die(new Error(secretPrep)),
+            }),
+          wrapThreads: (real) => ({
+            ...real,
+            dispatch: (cmd) =>
+              cmd.type === "prepared-run.fail" && cmd.commandId.startsWith("launch:priv-fail:")
+                ? Effect.suspend(() => {
+                    if (failPersistOnce) {
+                      failPersistOnce = false;
+                      return Deferred.succeed(persistRetried, undefined).pipe(
+                        Effect.andThen(
+                          Effect.fail(
+                            new Orchestrator.OrchestratorProjectionError({
+                              threadId: cmd.threadId,
+                              cause: new Error(secretPersist),
+                            }),
+                          ),
+                        ),
+                      );
+                    }
+                    return real
+                      .dispatch(cmd)
+                      .pipe(Effect.tap(() => Deferred.succeed(failedRunRecorded, undefined)));
+                  })
+                : real.dispatch(cmd),
+          }),
+        });
+        const privSelection = {
+          instanceId: openCodeAdapter.instanceId,
+          model: "opencode-go/deepseek-v4.1-flash",
+          options: [
+            { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-private-rw-v1" },
+            { id: "variant", value: "high" },
+          ],
+        } as const;
+
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+          const threads = yield* ThreadManagement.ThreadManagementService;
+
+          // 1. Private launch with initial run fails preparation and retries failing persistence
+          const privThreadId = ThreadId.make("thread:priv-fail-run");
+          const privCommandId = CommandId.make("launch:priv-fail:run");
+          yield* launches.launch({
+            ...launchInput({
+              command: privCommandId,
+              thread: privThreadId,
+              message: "Private task",
+              workspace: { type: "worktree", baseRef: "main" },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:priv-fail:msg"),
+              text: "Private task",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          yield* Deferred.await(persistRetried);
+          yield* Deferred.await(failedRunRecorded);
+          const privProj = yield* threads.getThreadProjection(privThreadId);
+          assert.strictEqual(privProj.runs[0]?.status, "failed");
+          const privErrorItem = privProj.turnItems.find((item) => item.type === "error");
+          const privPrepItem = privProj.turnItems.find((item) => item.type === "command_execution");
+          assert.strictEqual(privErrorItem?.failure.message, "private-check-failed");
+          assert.strictEqual(privPrepItem?.output, "private-check-failed");
+          const privSetup = yield* tracker.get(privThreadId);
+          assert.strictEqual(privSetup?.phase, "failed");
+          assert.strictEqual(privSetup?.error, "private-check-failed");
+
+          // 2. Private launch without an initial run (runId === null) also redacts tracker + log
+          const emptyThreadId = ThreadId.make("thread:priv-fail-empty");
+          const emptyCommandId = CommandId.make("launch:priv-fail:empty");
+          yield* launches.launch({
+            ...launchInput({
+              command: emptyCommandId,
+              thread: emptyThreadId,
+              workspace: { type: "worktree", baseRef: "main" },
+            }),
+            modelSelection: privSelection,
+          });
+          yield* tracker.awaitWorkspaceRelease(emptyThreadId);
+          const emptySetup = yield* tracker.get(emptyThreadId);
+          assert.strictEqual(emptySetup?.phase, "failed");
+          assert.strictEqual(emptySetup?.error, "private-check-failed");
+          assert.strictEqual(
+            yield* tracker.workspaceFailure(emptyThreadId),
+            "private-check-failed",
+          );
+
+          const privLogs = logs.join("\n");
+          const privSetupDetails = JSON.stringify({
+            error: privSetup?.error,
+            stages: privSetup?.stages,
+          });
+          const emptySetupDetails = JSON.stringify({
+            error: emptySetup?.error,
+            stages: emptySetup?.stages,
+          });
+          assert.include(privLogs, "private-check-failed");
+          for (const leaked of [
+            secretPrep,
+            secretPersist,
+            privThreadId,
+            privCommandId,
+            emptyThreadId,
+            emptyCommandId,
+            "Workspace preparation failed",
+          ]) {
+            assert.isFalse(privLogs.includes(leaked), `leaked ${leaked} in ${privLogs}`);
+            assert.isFalse(privSetupDetails.includes(leaked), `leaked ${leaked} in setup`);
+            assert.isFalse(emptySetupDetails.includes(leaked), `leaked ${leaked} in empty`);
+          }
+
+          // 3. Ordinary (non-private) launch keeps its diagnostic failure text
+          const pubThreadId = ThreadId.make("thread:pub-fail-run");
+          yield* launches.launch(
+            launchInput({
+              command: "launch:pub-fail:run",
+              thread: pubThreadId,
+              message: "Public task",
+              workspace: { type: "worktree", baseRef: "main" },
+            }),
+          );
+          const pubProj = yield* preparationSettled(pubThreadId);
+          assert.strictEqual(pubProj.runs[0]?.status, "failed");
+          const pubErrorItem = pubProj.turnItems.find((item) => item.type === "error");
+          assert.include(pubErrorItem?.failure.message ?? "", "Workspace preparation failed");
+          assert.include(pubErrorItem?.failure.message ?? "", secretPrep);
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              fixture.layer,
+              Logger.layer([Logger.make((e) => logs.push(Logger.formatJson.log(e)))], {
+                mergeWithExisting: false,
+              }),
+            ),
+          ),
+        );
+      }),
+    ),
 );

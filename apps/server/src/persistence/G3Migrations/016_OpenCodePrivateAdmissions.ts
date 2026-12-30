@@ -14,6 +14,7 @@ export default Effect.gen(function* () {
       task_sha256 TEXT NOT NULL,
       base_commit TEXT NOT NULL,
       selection_json TEXT NOT NULL,
+      requested_target_sha256 TEXT NOT NULL,
       policy_sha256 TEXT NOT NULL,
       claims_json TEXT NOT NULL,
       expires_at TEXT NOT NULL,

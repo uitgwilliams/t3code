@@ -14,6 +14,8 @@ import * as Schema from "effect/Schema";
 import { parseDeskJson } from "../desk/DeskJson.ts";
 
 export const OPENCODE_PRIVATE_SANDBOX_MODE = "opencode-private-rw-v1" as const;
+export const OPENCODE_PRIVATE_INSTANCE_ID = "opencode" as const;
+export const OPENCODE_PRIVATE_MODEL = "opencode-go/deepseek-v4.1-flash" as const;
 
 export const OpenCodePrivateRefusalReason = Schema.Literals([
   "private-off",
@@ -171,8 +173,8 @@ const decodeReceipt = Schema.decodeUnknownOption(
     repo: Repo,
     baseCommit: Schema.String.check(Schema.isPattern(/^[0-9a-f]{40}$/)),
     category: Schema.Literals(["routine", "documentation", "test-gen"]),
-    instanceId: Schema.Literal("opencode"),
-    model: Schema.Literal("opencode-go/deepseek-v4.1-flash"),
+    instanceId: Schema.Literal(OPENCODE_PRIVATE_INSTANCE_ID),
+    model: Schema.Literal(OPENCODE_PRIVATE_MODEL),
     effort: Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9_-]*$/)),
     sandboxMode: Schema.Literal(OPENCODE_PRIVATE_SANDBOX_MODE),
     claims: Schema.Array(PlainPath).check(Schema.isMinLength(1), Schema.isMaxLength(20)),

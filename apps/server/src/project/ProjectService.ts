@@ -176,6 +176,10 @@ export class ProjectService extends Context.Service<
       projectId: ProjectId,
       options?: { readonly includeDeleted?: boolean },
     ) => Effect.Effect<Option.Option<Project>, ProjectOperationError>;
+    readonly getWorkspaceRoot: (
+      projectId: ProjectId,
+      options?: { readonly includeDeleted?: boolean },
+    ) => Effect.Effect<Option.Option<string>, ProjectOperationError>;
     readonly getByWorkspaceRoot: (
       workspaceRoot: string,
       options?: { readonly includeDeleted?: boolean },
@@ -555,6 +559,13 @@ export const make = Effect.gen(function* () {
       return Option.isNone(row) ? Option.none() : Option.some(yield* hydrate(row.value));
     },
   );
+
+  const getWorkspaceRoot: ProjectService["Service"]["getWorkspaceRoot"] = Effect.fn(
+    "ProjectService.getWorkspaceRoot",
+  )(function* (projectId, options) {
+    const row = yield* readRow(projectId, options);
+    return Option.map(row, (project) => project.workspaceRoot);
+  });
 
   const workspaceScanDirectory = Effect.fn("ProjectService.workspaceScanDirectory")(
     function* (cwd: string) {
@@ -1177,6 +1188,7 @@ export const make = Effect.gen(function* () {
     finishClone,
     delete: deleteProject,
     getById,
+    getWorkspaceRoot,
     getByWorkspaceRoot,
     workspaceScanDirectory,
     snapshot,
