@@ -419,9 +419,15 @@ jobs:
           trap 'rm -rf -- "$tmp_dir"' EXIT
           printf 'read-only fixture\n' > "$tmp_dir/readonly"
           printf 'writable fixture\n' > "$tmp_dir/writable"
+          cat > "$tmp_dir/probe" <<'PY'
+          #!/usr/bin/python3 -IS
+          from pathlib import Path
+          assert Path("/readonly").read_text() == "read-only fixture\n"
+          assert Path("/writable").read_text() == "writable fixture\n"
+          PY
           printf '%s\0' \
             --ro-bind-fd 4 /readonly --bind-fd 5 /writable \
-            --ro-bind-data 6 /data --file 7 /file > "$tmp_dir/args"
+            --perms 0555 --file 6 /probe > "$tmp_dir/args"
 
           if [[ ! -x /usr/bin/bwrap ]]; then
             echo "::error::OpenCode trial sandbox tests require executable /usr/bin/bwrap (install bubblewrap)." >&2
@@ -441,10 +447,11 @@ jobs:
             --symlink usr/lib /lib \
             --symlink usr/lib64 /lib64 \
             --args 3 \
-            -- /bin/sh -ec 'cmp /readonly /data && cmp /writable /file' \
+            --remount-ro / \
+            -- /usr/bin/python3 -IS -c 'import subprocess; subprocess.run(["/probe"], check=True)' \
             3< "$tmp_dir/args" 4< "$tmp_dir/readonly" 5< "$tmp_dir/writable" \
-            6< "$tmp_dir/readonly" 7< "$tmp_dir/writable"; then
-            echo "::error::/usr/bin/bwrap failed the user-namespace and descriptor mount check inside the /usr/bin/mv mount namespace." >&2
+            6< "$tmp_dir/probe"; then
+            echo "::error::/usr/bin/bwrap failed the user-namespace, descriptor mount, or copied script execution check inside the /usr/bin/mv mount namespace." >&2
             failed=1
           else
             /usr/bin/bwrap --version

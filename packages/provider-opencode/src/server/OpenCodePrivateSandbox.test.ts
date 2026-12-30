@@ -130,6 +130,10 @@ it("binds only the claims writable over the workspace and pins the model socket 
   ]);
   const model = options.indexOf("/model.sock");
   assert.deepEqual(options.slice(model - 2, model + 1), ["--ro-bind-fd", "9", "/model.sock"]);
+  const binary = options.indexOf("/opencode");
+  assert.deepEqual(options.slice(binary - 4, binary), ["--perms", "0555", "--file", "6"]);
+  assert.isBelow(binary, options.length - 4);
+  assert.deepEqual(options.slice(-4, -2), ["--remount-ro", "/"]);
   assert.isFalse(options.includes("--share-net"));
   assert.isFalse(options.includes("--unshare-user-try"));
   assert.equal(options.filter((option) => option === "--unshare-all").length, 1);
@@ -269,6 +273,12 @@ state = pathlib.Path(os.environ["XDG_STATE_HOME"])
 
 assert "CapEff:\t0000000000000000" in pathlib.Path("/proc/self/status").read_text()
 assert "Seccomp:\t2" in pathlib.Path("/proc/self/status").read_text()
+binary = pathlib.Path("/opencode")
+denied(lambda: binary.write_text("denied"), [errno.EROFS])
+denied(binary.unlink, [errno.EROFS])
+denied(lambda: binary.rename("/renamed"), [errno.EROFS])
+denied(lambda: binary.chmod(0o777), [errno.EROFS])
+denied(lambda: os.replace("/bootstrap.py", binary), [errno.EROFS])
 for variable in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR"]:
     (pathlib.Path(os.environ[variable]) / "marker").write_text(variable)
 for claimed in ["one.ts", "nested/two.ts"]:
@@ -336,15 +346,15 @@ async function probePin(folder: string, source: string) {
 async function readDiagnostic(path: string) {
   try {
     await using file = await NodeFSP.open(path, "r");
-    const buffer = Buffer.alloc(2048);
+    const limit = 2048;
     const { size } = await file.stat();
-    const { bytesRead } = await file.read(
-      buffer,
-      0,
-      buffer.length,
-      Math.max(0, size - buffer.length),
-    );
-    return buffer.toString("utf8", 0, bytesRead).trimEnd();
+    const read = async (offset: number, length: number) => {
+      const { buffer, bytesRead } = await file.read(Buffer.alloc(length), 0, length, offset);
+      return buffer.toString("utf8", 0, bytesRead);
+    };
+    if (size <= 2 * limit) return (await read(0, size)).trimEnd();
+    const [first, last] = await Promise.all([read(0, limit), read(size - limit, limit)]);
+    return `${first}\n… (${size - 2 * limit} bytes omitted) …\n${last}`.trimEnd();
   } catch {
     return "";
   }
@@ -382,26 +392,32 @@ it.live.skipIf(!canRunSandbox)(
           "node:child_process",
         );
         const { spawn } = childProcess;
-        using _sync = { [Symbol.dispose]: NodeModule.syncBuiltinESMExports };
-        using _spawn = vi
-          .spyOn(childProcess, "spawn")
-          .mockImplementation((command, args, options) => {
-            if (
-              command !== "/usr/bin/bwrap" ||
-              !Array.isArray(options?.stdio) ||
-              options.stdio[2] !== "ignore"
-            ) {
-              return spawn(command, args, options);
-            }
-            const stderr = NodeFS.openSync(stderrPath, "wx", 0o600);
-            try {
-              const stdio = [...options.stdio];
-              stdio[2] = stderr;
-              return spawn(command, args, { ...options, stdio });
-            } finally {
-              NodeFS.closeSync(stderr);
-            }
-          });
+        yield* Effect.acquireRelease(
+          Effect.sync(() =>
+            vi.spyOn(childProcess, "spawn").mockImplementation((command, args, options) => {
+              if (
+                command !== "/usr/bin/bwrap" ||
+                !Array.isArray(options?.stdio) ||
+                options.stdio[2] !== "ignore"
+              ) {
+                return spawn(command, args, options);
+              }
+              const stderr = NodeFS.openSync(stderrPath, "wx", 0o600);
+              try {
+                const stdio = [...options.stdio];
+                stdio[2] = stderr;
+                return spawn(command, args, { ...options, stdio });
+              } finally {
+                NodeFS.closeSync(stderr);
+              }
+            }),
+          ),
+          (spy) =>
+            Effect.sync(() => {
+              spy.mockRestore();
+              NodeModule.syncBuiltinESMExports();
+            }),
+        );
         NodeModule.syncBuiltinESMExports();
         const sandbox = yield* Sandbox.start({ ...job.input, pinnedBinary });
         job.closeAcceptLoop();
@@ -416,6 +432,7 @@ it.live.skipIf(!canRunSandbox)(
         );
         yield* sandbox.exited;
       }).pipe(
+        Effect.scoped,
         Effect.catch((error) =>
           Effect.promise(async () => {
             const [stderr, trace] = await Promise.all([

@@ -214,9 +214,11 @@ export function sandboxOptions(input: {
     "--ro-bind-fd",
     String(input.modelSocket),
     MODEL_SOCKET,
+    // AppArmor can reject execution from the unlinked inode created by --ro-bind-data.
+    // The root remount below makes this copy read-only before it can execute.
     "--perms",
     "0555",
-    "--ro-bind-data",
+    "--file",
     String(BINARY_FD),
     "/opencode",
     "--perms",
