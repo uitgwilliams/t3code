@@ -17,6 +17,7 @@ const checkIntervalMs = 250;
 const checkTimeoutMs = 1_000;
 const maxTimerMs = 2 ** 31 - 1;
 const refusal = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 type EndCause =
   | "limit"
@@ -55,6 +56,7 @@ type ProxyInput = {
 type Exchange = {
   readonly cancel: AbortController;
   readonly deadline: number;
+  readonly sandbox: NodeNet.Socket;
   provider?: NodeNet.Socket;
   readonly poll: ReturnType<typeof setInterval>;
   readonly timer: ReturnType<typeof setTimeout>;
@@ -87,21 +89,74 @@ async function connected(socket: NodeNet.Socket, event: string, signal: AbortSig
 }
 
 async function providerAddress() {
+  const answers = await NodeDnsPromises.lookup(providerHost, { all: true });
   const local = new Set(
     Object.values(NodeOS.networkInterfaces()).flatMap(
       (entries) => entries?.map(({ address }) => address) ?? [],
     ),
   );
-  const records = (await NodeDnsPromises.lookup(providerHost, { all: true })).filter(
+  const records = answers.filter(
     ({ address, family }) =>
       (family === 4 || family === 6) &&
       NodeNet.isIP(address) === family &&
       isPublicFaviconHost(address) &&
+      (family !== 6 ||
+        !new NodeNet.SocketAddress({ address, family: "ipv6" }).address.startsWith("::ffff:")) &&
       !local.has(address),
   );
   const address = records.find((record) => record.family === 4) ?? records[0];
   if (!address) throw new Error("provider-failed");
   return address;
+}
+
+function everyJsonString(
+  value: unknown,
+  check: (text: string, path?: string) => boolean,
+  path = "",
+): boolean {
+  if (typeof value === "string") return check(value, path);
+  if (Array.isArray(value)) {
+    return value.every((entry: unknown, position) => {
+      const index: unknown =
+        entry && typeof entry === "object"
+          ? Object.getOwnPropertyDescriptor(entry, "index")?.value
+          : undefined;
+      return everyJsonString(
+        entry,
+        check,
+        `${path}/${typeof index === "number" ? index : position}`,
+      );
+    });
+  }
+  if (!value || typeof value !== "object") return true;
+  return Object.entries(value).every(
+    ([key, entry]) => check(key) && everyJsonString(entry, check, `${path}/${JSON.stringify(key)}`),
+  );
+}
+
+function safeReply(payload: Buffer, credential: string) {
+  if (payload.includes(credential)) return false;
+  const events = utf8.decode(payload).split("\n\n");
+  if (events.pop() !== "" || events.length === 0) return false;
+  const fields = new Map<string, string[]>();
+  for (const event of events) {
+    if (event === "data: [DONE]") continue;
+    if (!event.startsWith("data: ")) return false;
+    if (
+      !everyJsonString(JSON.parse(event.slice(6)), (text, path) => {
+        if (text.includes(credential)) return false;
+        if (path !== undefined) {
+          const fragments = fields.get(path);
+          if (fragments) fragments.push(text);
+          else fields.set(path, [text]);
+        }
+        return true;
+      })
+    )
+      return false;
+  }
+  // Deliberate recoding such as base64 is outside this check.
+  return fields.values().every((fragments) => !fragments.join("").includes(credential));
 }
 
 function requestLength(request: NodeHttp.IncomingMessage) {
@@ -156,7 +211,8 @@ function replyLength(reply: NodeHttp.IncomingMessage) {
 }
 
 // A host stop and the socket writes share a synchronous turn. A STOP file created after the
-// final synchronous file check can miss that write. Once observed, it stops future writes.
+// final synchronous file check can miss that write. Once observed, it stops future writes,
+// but bytes already in the kernel's socket buffers cannot be recalled.
 export async function startOpenCodePrivateProxy(input: ProxyInput) {
   const limits = { ...input.limits };
   let credential: string;
@@ -211,6 +267,7 @@ export async function startOpenCodePrivateProxy(input: ProxyInput) {
   }
 
   function finish(exchange: Exchange) {
+    if (active !== exchange) return;
     active = undefined;
     clearInterval(exchange.poll);
     clearTimeout(exchange.timer);
@@ -222,14 +279,17 @@ export async function startOpenCodePrivateProxy(input: ProxyInput) {
     if (cause !== undefined) return;
     cause = reason;
     clearTimeout(deadlineTimer);
-    if (active !== undefined) finish(active);
+    if (active !== undefined) {
+      if (answered.has(active.sandbox)) active.sandbox.destroy();
+      finish(active);
+    }
     for (const socket of sockets.keys()) refuse(socket);
   }
 
   function open() {
     if (cause !== undefined) return false;
     const now = performance.now();
-    if (now >= deadline) stop("expired");
+    if (now >= deadline || Date.now() >= input.expiresAt) stop("expired");
     else if (active && now >= active.deadline) stop("limit");
     return cause === undefined;
   }
@@ -244,10 +304,18 @@ export async function startOpenCodePrivateProxy(input: ProxyInput) {
     return false;
   }
 
+  function canProceed() {
+    return open() && checkStopFile() && open();
+  }
+
+  function stopOnTimeout() {
+    if (open()) stop("limit");
+  }
+
   function checkPolicy(exchange: Exchange) {
     const signal = exchange.cancel.signal;
-    const timer = setTimeout(() => stop("stopped"), checkTimeoutMs);
     const started = performance.now();
+    const timer = setTimeout(() => stop("stopped"), checkTimeoutMs);
     const check = (async () => {
       try {
         const allowed = await abortable(
@@ -277,15 +345,22 @@ export async function startOpenCodePrivateProxy(input: ProxyInput) {
   }
 
   function poll() {
-    const exchange = active;
-    if (!exchange || !open() || !checkStopFile() || exchange.check) return;
-    void checkPolicy(exchange);
+    try {
+      const exchange = active;
+      if (exchange && canProceed() && !exchange.check) void checkPolicy(exchange);
+    } catch {
+      stop("stopped");
+    }
   }
 
   function armDeadline() {
-    if (!open()) return;
-    const delay = Math.min(maxTimerMs, Math.ceil(deadline - performance.now()));
-    deadlineTimer = setTimeout(armDeadline, delay);
+    try {
+      if (!open()) return;
+      const remaining = Math.min(deadline - performance.now(), input.expiresAt - Date.now());
+      deadlineTimer = setTimeout(armDeadline, Math.min(1_000, Math.ceil(remaining)));
+    } catch {
+      stop("stopped");
+    }
   }
 
   function trackProvider(exchange: Exchange, socket: NodeNet.Socket) {
@@ -295,12 +370,13 @@ export async function startOpenCodePrivateProxy(input: ProxyInput) {
 
   async function requestProvider(exchange: Exchange, body: Buffer) {
     const signal = exchange.cancel.signal;
+    if (!canProceed()) return undefined;
     const address = await abortable(providerAddress(), signal);
-    if (!open()) return undefined;
+    if (!canProceed()) return undefined;
     const tcp = NodeNet.connect({ host: address.address, family: address.family, port: 443 });
     trackProvider(exchange, tcp);
     await connected(tcp, "connect", signal);
-    if (!open()) return undefined;
+    if (!canProceed()) return undefined;
     const secure = NodeTls.connect({
       socket: tcp,
       host: address.address,
@@ -354,7 +430,7 @@ export async function startOpenCodePrivateProxy(input: ProxyInput) {
     }
     // Node hands end(body) to the attached, verified socket in this turn. TLS and the kernel
     // may have already buffered handed-off bytes when a later stop destroys the connection.
-    if (!open() || !checkStopFile() || !open()) return undefined;
+    if (!canProceed()) return undefined;
     sent = true;
     request.end(body);
     return abortable(result.promise, signal);
@@ -368,7 +444,7 @@ export async function startOpenCodePrivateProxy(input: ProxyInput) {
   ) {
     let stage: EndCause = "request-refused";
     const bodyDeadline = performance.now() + limits.requestBodyMs;
-    const bodyTimer = setTimeout(() => stop("limit"), limits.requestBodyMs);
+    const bodyTimer = setTimeout(stopOnTimeout, limits.requestBodyMs);
     try {
       const chunks: Buffer[] = [];
       let size = 0;
@@ -385,13 +461,16 @@ export async function startOpenCodePrivateProxy(input: ProxyInput) {
       if (performance.now() >= bodyDeadline) return stop("limit");
       if (!request.complete || size !== length) return stop("request-refused");
       const bytes = Buffer.concat(chunks, size);
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      const text = utf8.decode(bytes);
+      const scan = (text: string) => !text.includes(credential) && input.scanText(text) === true;
       const checked = input.checkRequest(bytes);
-      if (!checked.ok || input.scanText(text) !== true) {
-        return stop("request-refused");
-      }
+      if (!checked.ok || !scan(text)) return stop("request-refused");
       if (checked.body.byteLength > limits.requestBytes) return stop("limit");
       const body = Buffer.from(checked.body);
+      const rebuiltText = utf8.decode(body);
+      if (!scan(rebuiltText) || !everyJsonString(JSON.parse(rebuiltText), scan)) {
+        return stop("request-refused");
+      }
       if (!(await freshPolicyCheck(exchange))) return;
       stage = "provider-failed";
       const reply = await requestProvider(exchange, body);
@@ -412,22 +491,24 @@ export async function startOpenCodePrivateProxy(input: ProxyInput) {
       if (!reply.complete || (expected !== null && received !== expected)) {
         return stop("provider-failed");
       }
+      exchange.provider?.destroy();
+      delete exchange.provider;
       stage = "reply-refused";
       if (reply.rawTrailers.length > 0) return stop("reply-refused");
       const rebuilt = input.checkReply(Buffer.concat(parts, received));
       if (!rebuilt.ok) return stop("reply-refused");
       if (rebuilt.body.byteLength > limits.replyBytes) return stop("limit");
       const payload = Buffer.from(rebuilt.body);
-      if (payload.includes(credential)) return stop("reply-refused");
+      if (!safeReply(payload, credential)) return stop("reply-refused");
       if (!(await freshPolicyCheck(exchange))) return;
       response.sendDate = false;
       response.setHeader("content-type", "text/event-stream");
       response.setHeader("content-length", payload.byteLength);
       response.setHeader("connection", "close");
-      if (!open() || !checkStopFile() || !open()) return;
-      response.end(payload);
+      if (!canProceed()) return;
       answered.add(request.socket);
-      finish(exchange);
+      response.once("finish", () => finish(exchange));
+      response.end(payload);
     } catch {
       stop(stage);
     } finally {
@@ -451,11 +532,9 @@ export async function startOpenCodePrivateProxy(input: ProxyInput) {
       const exchange: Exchange = {
         cancel: new AbortController(),
         deadline: performance.now() + limits.requestMs,
+        sandbox: request.socket,
         poll: setInterval(poll, checkIntervalMs),
-        timer: setTimeout(() => {
-          if (performance.now() >= deadline) stop("expired");
-          else stop("limit");
-        }, limits.requestMs),
+        timer: setTimeout(stopOnTimeout, limits.requestMs),
       };
       active = exchange;
       response.on("close", () => {
@@ -472,7 +551,7 @@ export async function startOpenCodePrivateProxy(input: ProxyInput) {
       stop("limit");
       return refuse(socket);
     }
-    const timer = setTimeout(() => stop("limit"), limits.requestBodyMs);
+    const timer = setTimeout(stopOnTimeout, limits.requestBodyMs);
     sockets.set(socket, timer);
     socket.on("close", () => {
       clearTimeout(timer);
@@ -480,7 +559,9 @@ export async function startOpenCodePrivateProxy(input: ProxyInput) {
     });
   });
   server.on("clientError", (error, socket) => {
-    stop("code" in error && error.code === "HPE_HEADER_OVERFLOW" ? "limit" : "request-refused");
+    const code = "code" in error ? error.code : undefined;
+    if (active?.sandbox === socket && (code === "EPIPE" || code === "ECONNRESET")) stop("closed");
+    else stop(code === "HPE_HEADER_OVERFLOW" ? "limit" : "request-refused");
     if (socket instanceof NodeNet.Socket) refuse(socket);
     else socket.destroy();
   });

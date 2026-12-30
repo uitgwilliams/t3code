@@ -24,14 +24,12 @@ const key = NodeFS.readFileSync(
 );
 const context = NodeTls.createSecureContext({ cert, key });
 const credential = "synthetic-credential";
-const rawRequest = "original request";
+const rawRequest = '"original input"';
 const rawReply = "original reply";
-const cleanRequest = "rebuilt request";
-const cleanReply = "rebuilt reply";
+const cleanRequest = '{"text":"ok"}';
+const cleanReply = "data: [DONE]\n\n";
 const refusal = "HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-const success =
-  "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: 13\r\nconnection: close\r\n\r\n" +
-  cleanReply;
+const success = successFrame(cleanReply);
 const expiry = Date.UTC(2027, 0, 2);
 const addresses = [
   { family: 4, address: "127.0.0.1" },
@@ -50,6 +48,17 @@ const limits = {
 };
 
 type Input = Parameters<typeof startOpenCodePrivateProxy>[0];
+
+function successFrame(body: string) {
+  return (
+    `HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n` +
+    body
+  );
+}
+
+function events(...chunks: unknown[]) {
+  return chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("") + cleanReply;
+}
 
 function requestFrame(body = rawRequest, extra = "") {
   return (
@@ -221,18 +230,27 @@ async function fixture(
   const server: NodeHttp.Server | undefined = createServer.mock.results[0]?.value;
   if (!server) throw new Error("missing proxy listener");
 
-  async function client() {
+  async function client(bytesToRead = Infinity) {
     const socket = NodeNet.createConnection(socketPath);
     scope.defer(() => {
       socket.destroy();
     });
     const chunks: Buffer[] = [];
+    let bytes = 0;
+    const received = Promise.withResolvers<number>();
     const done = Promise.withResolvers<string>();
-    socket.on("data", (chunk: Buffer) => chunks.push(chunk));
+    socket.on("data", (chunk: Buffer) => {
+      chunks.push(chunk);
+      bytes += chunk.byteLength;
+      if (bytes >= bytesToRead) received.resolve(bytes);
+    });
     socket.on("error", () => socket.destroy());
-    socket.on("close", () => done.resolve(Buffer.concat(chunks).toString()));
+    socket.on("close", () => {
+      received.resolve(bytes);
+      done.resolve(Buffer.concat(chunks).toString());
+    });
     await NodeEvents.EventEmitter.once(socket, "connect");
-    return { socket, done: done.promise };
+    return { socket, received: received.promise, done: done.promise };
   }
 
   async function send(frame = requestFrame()) {
@@ -282,12 +300,13 @@ it("passes only rebuilt payloads on two sequential requests over separately pinn
         credential +
         "\r\n" +
         "accept: text/event-stream\r\ncontent-type: application/json\r\n" +
-        "content-length: 15\r\nconnection: close\r\n\r\n" +
+        `content-length: ${cleanRequest.length}\r\nconnection: close\r\n\r\n` +
         cleanRequest,
     );
     expect(await request).toBe(success);
   }
-  expect(f.scan.mock.calls).toEqual([[rawRequest], [rawRequest]]);
+  const scanOrder = [[rawRequest], [cleanRequest], ["text"], ["ok"]];
+  expect(f.scan.mock.calls).toEqual([...scanOrder, ...scanOrder]);
   expect(f.checkReply.mock.calls.map(([body]) => Buffer.from(body).toString())).toEqual([
     rawReply,
     rawReply,
@@ -309,6 +328,89 @@ it("passes only rebuilt payloads on two sequential requests over separately pinn
     requestBytes: rawRequest.length * 2,
     replyBytes: rawReply.length * 2,
   });
+});
+
+it.each([
+  [
+    "escaped name",
+    String.raw`{"text":"\u0073ynthetic-name"}`,
+    '{"text":"synthetic-name"}',
+    "synthetic-name",
+  ],
+  [
+    "escaped slash",
+    String.raw`{"text":"\/workspace\/marker"}`,
+    '{"text":"/workspace/marker"}',
+    "/workspace/marker",
+  ],
+  [
+    "Windows path",
+    rawRequest,
+    JSON.stringify({ text: String.raw`C:\Workspace\marker` }),
+    String.raw`C:\Workspace\marker`,
+  ],
+  ["decoded key", rawRequest, String.raw`{"\u006darked":0}`, "marked"],
+  ["rebuilt text", rawRequest, cleanRequest, cleanRequest],
+] as const)("refuses a blocked %s in a request", async (_kind, raw, rebuilt, blocked) => {
+  await using scope = new AsyncDisposableStack();
+  const f = await fixture(scope);
+  f.checkRequest.mockReturnValue({ ok: true, body: Buffer.from(rebuilt) });
+  f.scan.mockImplementation((text) => !text.includes(blocked));
+  expect(await f.send(requestFrame(raw))).toBe(refusal);
+  expect(f.proxy.report().cause).toBe("request-refused");
+  expect(f.egress.lookup).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["raw text", JSON.stringify(credential), cleanRequest, credential],
+  ["rebuilt text", rawRequest, JSON.stringify(credential), credential],
+  ["escaped name", rawRequest, String.raw`{"text":"\u0073ynthetic-credential"}`, credential],
+  [
+    "escaped slash",
+    rawRequest,
+    String.raw`{"text":"synthetic\/credential"}`,
+    "synthetic/credential",
+  ],
+  [
+    "Windows path",
+    rawRequest,
+    JSON.stringify(String.raw`C:\Workspace\marker`),
+    String.raw`C:\Workspace\marker`,
+  ],
+  ["decoded key", rawRequest, String.raw`{"\u0073ynthetic-credential":true}`, credential],
+] as const)("refuses a credential in request %s", async (_kind, raw, rebuilt, secret) => {
+  await using scope = new AsyncDisposableStack();
+  const f = await fixture(scope, { credential: Redacted.make(secret) });
+  f.checkRequest.mockReturnValue({ ok: true, body: Buffer.from(rebuilt) });
+  expect(await f.send(requestFrame(raw))).toBe(refusal);
+  expect(f.proxy.report().cause).toBe("request-refused");
+  expect(f.egress.lookup).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["UTF-8", Buffer.from([0xff])],
+  ["JSON", Buffer.from("{")],
+] as const)("refuses invalid rebuilt request %s", async (_kind, body) => {
+  await using scope = new AsyncDisposableStack();
+  const f = await fixture(scope);
+  f.checkRequest.mockReturnValue({ ok: true, body });
+  expect(await f.send()).toBe(refusal);
+  expect(f.proxy.report().cause).toBe("request-refused");
+  expect(f.egress.lookup).not.toHaveBeenCalled();
+});
+
+it("sends the scanned copy even if the checker buffer changes", async () => {
+  await using scope = new AsyncDisposableStack();
+  const f = await fixture(scope);
+  const body = Buffer.from(cleanRequest);
+  f.checkRequest.mockReturnValue({ ok: true, body });
+  f.scan.mockImplementation((text) => {
+    if (text === cleanRequest) body.fill(0);
+    return true;
+  });
+  expect(await f.send()).toBe(success);
+  expect(body).toEqual(Buffer.alloc(cleanRequest.length));
+  expect(await f.arrived()).toContain(cleanRequest);
 });
 
 it("hands bytes to the attached TLS socket inside end()", async () => {
@@ -421,11 +523,17 @@ it.each(["checked", "lookup", "connect", "handshake", "before-write"] as const)(
     f.publishStop();
     release();
     expect(await request).toBe(refusal);
-    await f.providerClosed;
+    if (phase !== "checked" && phase !== "lookup") await f.providerClosed;
     expect(f.providerBytes()).toBe(0);
     expect(f.proxy.report().cause).toBe("stopped");
     expect(await f.send()).toBe(refusal);
-    expect(f.egress.connect).toHaveBeenCalledTimes(1);
+    expect(f.egress.lookup).toHaveBeenCalledTimes(phase === "checked" ? 0 : 1);
+    expect(f.egress.connect).toHaveBeenCalledTimes(
+      phase === "checked" || phase === "lookup" ? 0 : 1,
+    );
+    expect(f.egress.tls).toHaveBeenCalledTimes(
+      phase === "handshake" || phase === "before-write" ? 1 : 0,
+    );
   },
 );
 
@@ -466,7 +574,8 @@ it("checks the host latch again if the synchronous file lookup reenters stop", a
     });
     return request;
   });
-  f.gate.mockImplementationOnce(() => {
+  f.gate.mockImplementation(() => {
+    if (f.egress.request.mock.calls.length === 0) return true;
     f.proxy.stop();
     return true;
   });
@@ -489,7 +598,8 @@ it("checks the host latch again just before releasing the reply", async () => {
       }),
     );
   });
-  f.gate.mockReturnValueOnce(true).mockImplementationOnce(() => {
+  f.gate.mockImplementation(() => {
+    if (f.checkReply.mock.calls.length === 0) return true;
     f.proxy.stop();
     return true;
   });
@@ -525,7 +635,8 @@ it.each(["host stop", "file stop"] as const)(
 it("treats publication just after the send check as a later stop", async () => {
   await using scope = new AsyncDisposableStack();
   const f = await fixture(scope);
-  f.gate.mockImplementationOnce(() => {
+  f.gate.mockImplementation(() => {
+    if (f.egress.request.mock.calls.length === 0) return true;
     const allowed = f.fileAllows();
     f.publishStop();
     return allowed;
@@ -540,7 +651,8 @@ it("treats publication just after the send check as a later stop", async () => {
 it("treats publication just after the release check as a later stop", async () => {
   await using scope = new AsyncDisposableStack();
   const f = await fixture(scope);
-  f.gate.mockReturnValueOnce(true).mockImplementationOnce(() => {
+  f.gate.mockImplementation(() => {
+    if (f.checkReply.mock.calls.length === 0) return true;
     const allowed = f.fileAllows();
     f.publishStop();
     return allowed;
@@ -591,8 +703,7 @@ it.each(["false", "throw"] as const)(
       return false;
     });
     expect(await f.send()).toBe(refusal);
-    await f.providerClosed;
-    expect(f.providerBytes()).toBe(0);
+    expect(f.egress.lookup).not.toHaveBeenCalled();
     expect(f.proxy.report().cause).toBe("stopped");
   },
 );
@@ -676,6 +787,161 @@ it("expires during a reply and destroys the provider socket", async () => {
   expect(f.proxy.report().cause).toBe("expired");
   await f.providerClosed;
   expect(await request).toBe(refusal);
+});
+
+it("notices a forward wall-clock jump before an incoming request", async () => {
+  await using scope = new AsyncDisposableStack();
+  const f = await fixture(scope);
+  vi.setSystemTime(expiry);
+  expect(await f.send()).toBe(refusal);
+  expect(f.proxy.report().cause).toBe("expired");
+  expect(f.egress.lookup).not.toHaveBeenCalled();
+});
+
+it("notices a forward wall-clock jump while idle", async () => {
+  await using scope = new AsyncDisposableStack();
+  const f = await fixture(scope);
+  vi.setSystemTime(expiry);
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(f.proxy.report().cause).toBe("expired");
+});
+
+it.each(["poll", "request timer"] as const)(
+  "the %s honors forward expiry while awaiting a reply",
+  async (timer) => {
+    await using scope = new AsyncDisposableStack();
+    const requestMs = timer === "poll" ? 500 : 200;
+    const f = await fixture(scope, { limits: { requestMs } });
+    f.setAnswer(() => {});
+    const request = f.send();
+    await f.arrived();
+    vi.setSystemTime(expiry);
+    await vi.advanceTimersByTimeAsync(timer === "poll" ? 250 : requestMs);
+    expect(f.proxy.report().cause).toBe("expired");
+    await f.providerClosed;
+    expect(await request).toBe(refusal);
+  },
+);
+
+it.each(["file check", "policy check"] as const)(
+  "stops when the poll's %s throws",
+  async (check) => {
+    await using scope = new AsyncDisposableStack();
+    const f = await fixture(scope);
+    f.setAnswer(() => {});
+    const request = f.send();
+    await f.arrived();
+    (check === "file check" ? f.gate : f.allowed).mockImplementationOnce(() => {
+      throw new Error("synthetic poll marker");
+    });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(f.proxy.report().cause).toBe("stopped");
+    expect(await request).toBe(refusal);
+    await f.providerClosed;
+  },
+);
+
+it.each(["poll", "deadline timer"] as const)(
+  "stops after an unexpected %s failure",
+  async (timer) => {
+    await using scope = new AsyncDisposableStack();
+    const f = await fixture(scope);
+    f.setAnswer(() => {});
+    const request = timer === "poll" ? f.send() : undefined;
+    if (request) await f.arrived();
+    using _clock = vi.spyOn(Date, "now").mockImplementationOnce(() => {
+      throw new Error("synthetic clock failure");
+    });
+    await vi.advanceTimersByTimeAsync(timer === "poll" ? 250 : 1_000);
+    expect(f.proxy.report().cause).toBe("stopped");
+    if (request) expect(await request).toBe(refusal);
+  },
+);
+
+it.each([
+  "host stop",
+  "expiry",
+  "requestMs",
+  "STOP file",
+  "second request",
+  "sandbox close",
+] as const)("%s interrupts a paused sandbox reply before finish", async (condition) => {
+  await using scope = new AsyncDisposableStack();
+  const payload = events({ content: "x".repeat(4 * 1024 * 1024) });
+  const f = await fixture(scope, {
+    expiresAt: condition === "expiry" ? expiry - 9_500 : expiry,
+    limits: { replyBytes: payload.length, requestMs: 500 },
+  });
+  f.checkReply.mockReturnValue({ ok: true, body: Buffer.from(payload) });
+  const writing = Promise.withResolvers<NodeHttp.ServerResponse>();
+  f.server.once("request", (_request, response) => {
+    const end = response.end.bind(response);
+    scope.use(
+      vi.spyOn(response, "end").mockImplementationOnce((body) => {
+        const result = end(body);
+        writing.resolve(response);
+        return result;
+      }),
+    );
+  });
+  const peer = await f.client();
+  peer.socket.pause();
+  peer.socket.write(requestFrame());
+  const response = await writing.promise;
+  expect(response.writableFinished).toBe(false);
+  if (condition === "sandbox close") {
+    const closed = NodeEvents.EventEmitter.once(response, "close");
+    peer.socket.destroy();
+    await closed;
+    expect(f.proxy.report().cause).toBe("closed");
+    expect(await f.send()).toBe(refusal);
+    return;
+  }
+  if (condition === "host stop") f.proxy.stop();
+  else if (condition === "STOP file") {
+    f.publishStop();
+    await vi.advanceTimersByTimeAsync(250);
+  } else if (condition === "second request") {
+    const second = await f.send();
+    expect(second.slice(0, refusal.length)).toBe(refusal);
+    expect(f.egress.request).toHaveBeenCalledOnce();
+  } else await vi.advanceTimersByTimeAsync(500);
+
+  const cause =
+    condition === "expiry"
+      ? "expired"
+      : condition === "requestMs" || condition === "second request"
+        ? "limit"
+        : "stopped";
+  expect(f.proxy.report().cause).toBe(cause);
+  peer.socket.resume();
+  const partial = await peer.done;
+  expect(partial.startsWith("HTTP/1.1 200 OK\r\n")).toBe(true);
+  expect(partial).not.toContain(refusal);
+  expect(partial.length).toBeLessThan(payload.length / 2);
+  expect(await f.send()).toBe(refusal);
+});
+
+it("accepts back-to-back sandbox requests as soon as the last byte is read", async () => {
+  await using scope = new AsyncDisposableStack();
+  const bodies = [
+    Buffer.from(cleanReply),
+    Buffer.from(events({ content: "x".repeat(2 * 1024 * 1024) })),
+  ];
+  const wireLengths = bodies.map((body) => successFrame(body.toString()).length);
+  const exchanges = 40;
+  const f = await fixture(scope, {
+    limits: { requests: exchanges, replyBytes: bodies[1]!.length },
+  });
+  for (let index = 0; index < exchanges; index++) {
+    const variant = index % bodies.length;
+    f.checkReply.mockReturnValueOnce({ ok: true, body: bodies[variant]! });
+    const peer = await f.client(wireLengths[variant]);
+    peer.socket.write(requestFrame());
+    expect(await peer.received).toBe(wireLengths[variant]);
+  }
+  expect(f.proxy.report()).toMatchObject({ cause: undefined, requests: exchanges });
+  expect(f.egress.request).toHaveBeenCalledTimes(exchanges);
 });
 
 it.each([
@@ -903,6 +1169,18 @@ it("rejects an address list without a public destination before connecting", asy
   expect(f.egress.connect).not.toHaveBeenCalled();
 });
 
+it.each(["::ffff:8.8.8.8", "0000:0:0:0:0:FFFF:0808:0808"])(
+  "rejects the IPv4-mapped IPv6 DNS answer %s before connecting",
+  async (address) => {
+    await using scope = new AsyncDisposableStack();
+    const f = await fixture(scope);
+    f.egress.lookup.mockResolvedValueOnce([{ family: 6, address }]);
+    expect(await f.send()).toBe(refusal);
+    expect(f.proxy.report().cause).toBe("provider-failed");
+    expect(f.egress.connect).not.toHaveBeenCalled();
+  },
+);
+
 it("refuses a wrong-name TLS certificate before handing over any request", async () => {
   await using scope = new AsyncDisposableStack();
   const f = await fixture(scope);
@@ -932,7 +1210,9 @@ it.each(["request", "scan", "reply"] as const)(
       f.setAnswer((socket) => socket.end(replyFrame(message)));
       f.checkReply.mockReturnValue({ ok: false, reason: "reply-refused" });
     }
-    const output = await f.send(requestFrame(message));
+    const output = await f.send(
+      requestFrame(side === "reply" ? rawRequest : JSON.stringify(marker)),
+    );
     expect(output).toBe(refusal);
     expect(f.proxy.report().cause).toBe(side === "reply" ? "reply-refused" : "request-refused");
     expect(f.egress.connect).toHaveBeenCalledTimes(side === "reply" ? 1 : 0);
@@ -964,4 +1244,78 @@ it("refuses a provider reply that reflects the credential in its rebuilt body", 
   f.checkReply.mockImplementation((body) => ({ ok: true, body }));
   expect(await f.send()).toBe(refusal);
   expect(f.proxy.report().cause).toBe("reply-refused");
+});
+
+function delta(value: unknown) {
+  return { choices: [{ delta: value }] };
+}
+
+function toolCall(index: number, args: string) {
+  return { index, function: { arguments: args } };
+}
+
+it.each([
+  [
+    "two content events",
+    events(delta({ content: "synthetic-" }), delta({ content: "credential" })),
+  ],
+  ["many content events", events(...Array.from(credential, (content) => delta({ content })))],
+  [
+    "reasoning text",
+    events(delta({ reasoning_content: "synthetic" }), delta({ reasoning_content: "-credential" })),
+  ],
+  [
+    "tool arguments",
+    events(
+      delta({ tool_calls: [toolCall(0, "synthetic-")] }),
+      delta({ tool_calls: [toolCall(0, "credential")] }),
+    ),
+  ],
+  [
+    "interleaved tool calls",
+    events(
+      delta({ tool_calls: [toolCall(0, "synthetic-"), toolCall(1, "other")] }),
+      delta({ tool_calls: [toolCall(1, " text"), toolCall(0, "credential")] }),
+    ),
+  ],
+  [
+    "interleaved choices",
+    events(
+      { choices: [{ index: 1, delta: { content: "synthetic-" } }] },
+      {
+        choices: [
+          { index: 0, delta: { content: "other" } },
+          { index: 1, delta: { content: "credential" } },
+        ],
+      },
+    ),
+  ],
+  [
+    "an escaped string",
+    events(delta({ content: credential })).replace("synthetic", String.raw`\u0073ynthetic`),
+  ],
+  [
+    "an escaped key",
+    events({ [credential]: true }).replace("synthetic", String.raw`\u0073ynthetic`),
+  ],
+  ["a broken event", 'data: {"delta":\n\n' + cleanReply],
+] as const)("refuses a rebuilt reply with %s", async (_kind, body) => {
+  await using scope = new AsyncDisposableStack();
+  const f = await fixture(scope, { limits: { replyBytes: body.length } });
+  f.checkReply.mockReturnValue({ ok: true, body: Buffer.from(body) });
+  expect(await f.send()).toBe(refusal);
+  expect(f.proxy.report().cause).toBe("reply-refused");
+});
+
+it("passes a long reply and keeps separate fields and parallel calls distinct", async () => {
+  await using scope = new AsyncDisposableStack();
+  const body = events(
+    delta({ content: "synthetic-", tool_calls: [toolCall(0, "synthetic-")] }),
+    delta({ reasoning_content: "credential", tool_calls: [toolCall(1, "credential")] }),
+    ...Array.from({ length: 2_000 }, () => delta({ content: "normal text " })),
+  );
+  const f = await fixture(scope, { limits: { replyBytes: body.length } });
+  f.checkReply.mockReturnValue({ ok: true, body: Buffer.from(body) });
+  expect(await f.send()).toBe(successFrame(body));
+  expect(f.proxy.report().cause).toBeUndefined();
 });
