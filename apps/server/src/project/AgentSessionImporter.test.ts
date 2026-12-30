@@ -53,6 +53,8 @@ import * as ProjectEnrichmentService from "./ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "./ProjectFaviconResolver.ts";
 import * as ProjectService from "./ProjectService.ts";
 import * as RepositoryIdentityResolver from "./RepositoryIdentityResolver.ts";
+import { VcsProcess } from "../vcs/VcsProcess.ts";
+import { gitWithOrigin } from "../../testkit/OpenCodeProjectFixtures.ts";
 import * as T3ProjectFileLoader from "./T3ProjectFileLoader.ts";
 
 const projectId = ProjectId.make("agent-session-import-project");
@@ -841,20 +843,12 @@ it.effect(
           }),
         })),
       ).pipe(Layer.provide(TestProviderHost.layer()), Layer.provide(NodeServices.layer));
-      const identity = Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
-        resolve: (cwd) =>
-          Effect.succeed({
-            canonicalKey: "github.com/example/private",
-            locator: {
-              source: "git-remote",
-              remoteName: "origin",
-              remoteUrl: "https://github.com/example/private",
-            },
-            rootPath: cwd,
-          }),
-      });
+      const git = Layer.succeed(
+        VcsProcess,
+        gitWithOrigin(() => "https://github.com/example/private"),
+      );
       const importer = yield* makeImporter([], Effect.void, () => Effect.succeed(adapter)).pipe(
-        Effect.provide(Layer.merge(host, identity)),
+        Effect.provide(Layer.merge(host, git)),
       );
       const failure = yield* importer
         .importNativeHistory({ threadId, workspaceRoot: "/workspace/project" })

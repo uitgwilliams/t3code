@@ -4063,7 +4063,7 @@ export const layerWithOptions = (
               }
               const checkProject = Effect.fn("ProviderSessionManagerV2.checkOpenCodeProject")(
                 function* (driver: ProviderDriverKind, sessionCwd?: string | null) {
-                  if (driver !== "opencode" || hasOpenCodeTrialOption(input.modelSelection)) return;
+                  if (driver !== "opencode") return;
                   const thread = yield* projectionStore
                     .getThreadShell(input.threadId)
                     .pipe(Effect.orElseSucceed(() => null));
@@ -4075,7 +4075,6 @@ export const layerWithOptions = (
                       driver,
                       thread?.projectId,
                       actualCwd,
-                      false,
                       sessionCwd == null ? workspaceRoots : [sessionCwd, ...workspaceRoots],
                     ))
                   ) {
@@ -4186,8 +4185,7 @@ export const layerWithOptions = (
               }
 
               const adapter = yield* lookupAdapter(target);
-              const requiresProjectCheck =
-                adapter.driver === "opencode" && !hasOpenCodeTrialOption(input.modelSelection);
+              const requiresProjectCheck = adapter.driver === "opencode";
               if (!requiresProjectCheck) {
                 yield* checkWorkspace;
                 yield* checkDriver(target, adapter.driver);

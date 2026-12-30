@@ -96,7 +96,6 @@ export const make = Effect.gen(function* () {
         instance?.orchestrationAdapter.driver,
         projectId,
         cwd,
-        false,
         projectCwd === undefined ? [] : [projectCwd],
       ).pipe(
         Effect.filterOrFail(

@@ -81,8 +81,12 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
-import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
-import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
+import {
+  gitWithOrigin,
+  layerOpenCodeConfig,
+  publicOpenCodeOrigin,
+} from "../../testkit/OpenCodeProjectFixtures.ts";
+import { VcsProcess } from "../vcs/VcsProcess.ts";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const layerTestDatabase = SqlitePersistence.layerMemory;
@@ -1677,40 +1681,17 @@ it.effect.each(["enrollment", "repository"] as const)(
       const projectId = ProjectId.make("enrolled");
       const enrolled = yield* Ref.make(true);
       const publicRepo = yield* Ref.make(true);
-      const host = Layer.effect(
-        ProviderHost,
-        Effect.map(ProviderHost, (host) => ({
-          ...host,
-          readOpenCodeTrialConfig: Ref.get(enrolled).pipe(
-            Effect.map((enabled) => ({
-              schema: 1,
-              enabled: true,
-              killSwitch: false,
-              trialEpoch: "epoch",
-              enrolledProjects: enabled ? [projectId] : [],
-              allowGeneral: false,
-              monthlyHeadroomStopPct: 10,
-              peakWindowsEt: [],
-              extraProtectedPathGlobs: [],
-              arms: {},
-            })),
-          ),
-        })),
-      ).pipe(Layer.provide(TestProviderHost.layer()), Layer.provide(NodeServices.layer));
-      const resolver = Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
-        resolve: (cwd) =>
+      const host = layerOpenCodeConfig(
+        Ref.get(enrolled).pipe(Effect.map((enabled) => (enabled ? [projectId] : []))),
+      );
+      const git = Layer.succeed(VcsProcess, {
+        run: (input) =>
           Ref.get(publicRepo).pipe(
-            Effect.map((allowed) => ({
-              canonicalKey: allowed
-                ? "github.com/uitgwilliams/t3code"
-                : "github.com/example/private",
-              locator: {
-                source: "git-remote" as const,
-                remoteName: "origin",
-                remoteUrl: "https://github.com/uitgwilliams/t3code",
-              },
-              rootPath: cwd,
-            })),
+            Effect.flatMap((allowed) =>
+              gitWithOrigin(() =>
+                allowed ? publicOpenCodeOrigin : "https://github.com/example/private",
+              ).run(input),
+            ),
           ),
       });
 
@@ -1741,7 +1722,7 @@ it.effect.each(["enrollment", "repository"] as const)(
             state,
             driver: ProviderDriverKind.make("opencode"),
             idleTimeoutMs: 60_000,
-          }).pipe(Layer.provide(Layer.merge(host, resolver))),
+          }).pipe(Layer.provide(Layer.merge(host, git))),
         ),
       );
     }),

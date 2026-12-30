@@ -184,6 +184,8 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
+import * as ServerConfig from "../config.ts";
+import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import { remoteQuestionMessagePrefix } from "../peer/remoteQuestion.ts";
 import {
   isCheckpointRestoreIsolated,
@@ -2466,11 +2468,18 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const isManagedWorktree = Option.isSome(serverConfig)
+    ? yield* makeIsManagedWorktreePath.pipe(
+        Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+      )
+    : undefined;
   const providerAdapters = yield* ProviderAdapterRegistryV2;
   const { allowsProject: allowsOpenCodeProject } = yield* makeOpenCodeProjectPolicy();
   const checkOpenCodeSelection = Effect.fn("Orchestrator.checkOpenCodeSelection")(function* (
     command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
-    thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath">,
+    thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath" | "branch">,
     selection: ModelSelection,
     resolvedDriver?: ProviderDriverKind,
     cwd = thread.worktreePath,
@@ -2481,20 +2490,46 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         Effect.map((adapter) => adapter.driver),
         Effect.orElseSucceed(() => undefined),
       ));
+    if (yield* allowsOpenCodeProject(driver, thread.projectId, cwd)) return;
+    // Turn start restores a removed managed checkout and checks the actual folders before opening.
     if (
-      !(yield* allowsOpenCodeProject(
-        driver,
-        thread.projectId,
-        cwd,
-        hasOpenCodeTrialOption(selection),
-      ))
+      resolvedDriver === undefined &&
+      (command.type === "message.dispatch" || command.type === "queued-run.start") &&
+      cwd !== null &&
+      cwd === thread.worktreePath &&
+      thread.branch !== null &&
+      isManagedWorktree !== undefined &&
+      (yield* fileSystem.lstat(cwd).pipe(
+        Effect.match({
+          onSuccess: () => false,
+          onFailure: (error) => error.reason._tag === "NotFound",
+        }),
+      )) &&
+      (yield* isManagedWorktree(cwd))
     ) {
-      return yield* new OrchestratorCommandRejectedError({
-        commandId: command.commandId,
-        commandType: command.type,
-        cause: OPENCODE_PROJECT_REFUSAL,
-      });
+      const folder = yield* taskFolderStore.findContaining(cwd).pipe(Effect.result);
+      if (Result.isSuccess(folder)) {
+        const task = folder.success;
+        if (task === null && (yield* allowsOpenCodeProject(driver, thread.projectId, null))) return;
+        if (
+          task?.projectId === thread.projectId &&
+          task.projectIsWorktree &&
+          task.projectPath === cwd &&
+          (yield* allowsOpenCodeProject(
+            driver,
+            thread.projectId,
+            task.projectRoot,
+            task.repositories.map(({ repositoryPath }) => repositoryPath),
+          ))
+        )
+          return;
+      }
     }
+    return yield* new OrchestratorCommandRejectedError({
+      commandId: command.commandId,
+      commandType: command.type,
+      cause: OPENCODE_PROJECT_REFUSAL,
+    });
   });
 
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
@@ -2502,7 +2537,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const backgroundCompactions = yield* BackgroundCompactions;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const switchFence = yield* SwitchFence.SwitchFence;
-  const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
   // Dispatch records the checkpoint root. ProviderTurnStartService discovers the live folders after commit.
   const resolveCheckpointCwd = (thread: OrchestrationV2AppThread, modelSelection: ModelSelection) =>

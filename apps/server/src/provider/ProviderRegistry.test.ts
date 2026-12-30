@@ -91,7 +91,8 @@ import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretReso
 import * as ProviderHostPathWatcher from "./ProviderHostPathWatcher.ts";
 import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
-import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
+import { VcsProcess } from "../vcs/VcsProcess.ts";
+import { gitWithOrigin, publicOpenCodeOrigin } from "../../testkit/OpenCodeProjectFixtures.ts";
 import { runUnlessUpdating } from "./providerMaintenanceCommandCoordinator.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 import { providerHostEnvironment } from "../policy/managedProviders.ts";
@@ -2732,7 +2733,7 @@ it.layer(
       { driver: "claudeCode", folder: "/private", scans: true },
     ] as const)("scopes $driver workspace scans to $folder", ({ driver, folder, scans }) =>
       Effect.gen(function* () {
-        const identityChecks: Array<{ cwd: string; refresh: boolean | undefined }> = [];
+        const checkedFolders: Array<string> = [];
         let configReads = 0;
         const host = Layer.effect(
           ProviderHost,
@@ -2755,25 +2756,17 @@ it.layer(
             }),
           })),
         ).pipe(Layer.provide(TestProviderHost.layer()), Layer.provide(NodeServices.layer));
-        const resolver = Layer.succeed(RepositoryIdentityResolver, {
-          resolve: (cwd, options) =>
+        const git = gitWithOrigin((cwd) =>
+          cwd === "/public" ? publicOpenCodeOrigin : "https://github.com/example/private",
+        );
+        const gitLayer = Layer.succeed(VcsProcess, {
+          run: (input) =>
             Effect.sync(() => {
-              identityChecks.push({ cwd, refresh: options?.refresh });
-              const canonicalKey =
-                cwd === "/public" ? "github.com/uitgwilliams/t3code" : "github.com/example/private";
-              return {
-                canonicalKey,
-                locator: {
-                  source: "git-remote" as const,
-                  remoteName: "origin",
-                  remoteUrl: `https://${canonicalKey}`,
-                },
-                rootPath: cwd,
-              };
-            }),
+              if (input.args.includes("rev-parse")) checkedFolders.push(input.cwd);
+            }).pipe(Effect.andThen(git.run(input))),
         });
         const h = yield* workspaceRescanHarness(ProviderDriverKind.make(driver), true).pipe(
-          Effect.provide(Layer.merge(host, resolver)),
+          Effect.provide(Layer.merge(host, gitLayer)),
         );
         const providers = yield* h.registry.refreshWorkspaceSnapshot({
           instanceId: h.first.instance.instanceId,
@@ -2782,10 +2775,7 @@ it.layer(
           fresh: true,
         });
         assert.deepEqual(h.scannedDirectories, scans ? [folder] : []);
-        assert.deepEqual(
-          identityChecks,
-          driver === "opencode" ? [{ cwd: folder, refresh: true }] : [],
-        );
+        assert.deepEqual(checkedFolders, driver === "opencode" ? [folder] : []);
         assert.equal(configReads, driver === "opencode" ? 1 : 0);
         assert.equal(providers[0]?.workspaceSnapshots?.[0]?.cwd, scans ? "/workspace" : undefined);
       }),

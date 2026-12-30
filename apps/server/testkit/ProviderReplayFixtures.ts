@@ -98,6 +98,7 @@ export interface ReplayFixtureCase {
   readonly buildInput: () => OrchestratorFixtureInput;
   readonly driver: ProviderOrchestratorReplayVariant;
   readonly transformTranscript?: (transcript: ProviderReplayTranscript) => ProviderReplayTranscript;
+  readonly enrollOpenCodeProject?: boolean;
   /** The instances the ingestor reads snapshots from, such as an endpoint behind a hub. */
   readonly providerInstances?: Partial<ProviderInstanceRegistry["Service"]>;
 }
@@ -151,8 +152,17 @@ const runFixtureProvider = Effect.fn("runOrchestratorReplayFixture")(function* <
     },
   };
 
+  const project = materialized.commands.find((command) => command.type === "thread.create");
+  if (input.enrollOpenCodeProject && project === undefined) {
+    return yield* Effect.die(
+      "OpenCode replay fixture must create a thread in the enrolled project",
+    );
+  }
   const result = yield* runOrchestratorV2ProviderReplayScenario(scenario, input.harness, {
     settings: enabledInstanceSettings(input.driver),
+    ...(input.enrollOpenCodeProject && project
+      ? { openCodeProject: { id: project.projectId, workspaceRoot: workspace } }
+      : {}),
     ...(input.providerInstances === undefined
       ? {}
       : { providerInstances: input.providerInstances }),

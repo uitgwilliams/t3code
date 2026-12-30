@@ -10,12 +10,11 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { SwitchWriterId } from "@t3tools/contracts/switchFence";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -24,6 +23,11 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { expect, vi } from "vite-plus/test";
 
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import {
+  gitWithOrigin,
+  layerOpenCodeConfig,
+  publicOpenCodeOrigin,
+} from "../../testkit/OpenCodeProjectFixtures.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import { OrchestratorV2 } from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
@@ -32,7 +36,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
 import * as SwitchFence from "./SwitchFence.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
+import { VcsProcess } from "../vcs/VcsProcess.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 
 const enrolled = ProjectId.make("enrolled");
@@ -48,19 +52,11 @@ const refusal = "OpenCode is unavailable for this project.";
 function fixture(initialProjects: ReadonlyArray<ProjectId> = [enrolled], hostConfig = true) {
   let projects = initialProjects;
   let driver: "opencode" | "codex" = "opencode";
-  const publicRepository = "github.com/uitgwilliams/t3code";
   const privateFolders = new Set<string>();
-  const resolve = vi.fn<RepositoryIdentityResolver["Service"]["resolve"]>((cwd) =>
-    Effect.succeed({
-      canonicalKey: privateFolders.has(cwd) ? "github.com/example/private" : publicRepository,
-      rootPath: cwd,
-      locator: {
-        source: "git-remote",
-        remoteName: "origin",
-        remoteUrl: `https://${publicRepository}`,
-      },
-    }),
+  const git = gitWithOrigin((cwd) =>
+    privateFolders.has(cwd) ? "https://github.com/example/private" : publicOpenCodeOrigin,
   );
+  const run = vi.fn(git.run);
   const openSession = vi.fn<ProviderAdapter.ProviderAdapter["Service"]["openSession"]>(() =>
     Effect.die("Refused work must never open a provider session"),
   );
@@ -79,24 +75,7 @@ function fixture(initialProjects: ReadonlyArray<ProjectId> = [enrolled], hostCon
       })),
     list: () => Effect.succeed([selection.instanceId, ordinary.instanceId]),
   });
-  const host = Layer.effect(
-    ProviderHost,
-    Effect.map(ProviderHost, (host) => ({
-      ...host,
-      readOpenCodeTrialConfig: Effect.sync(() => ({
-        schema: 1,
-        enabled: true,
-        killSwitch: false,
-        trialEpoch: "epoch",
-        enrolledProjects: projects,
-        allowGeneral: false,
-        monthlyHeadroomStopPct: 10,
-        peakWindowsEt: [],
-        extraProtectedPathGlobs: [],
-        arms: {},
-      })),
-    })),
-  ).pipe(Layer.provide(TestProviderHost.layer()), Layer.provide(NodeServices.layer));
+  const host = layerOpenCodeConfig(Effect.sync(() => projects));
   const layerProjects = Layer.effectDiscard(
     ProjectStore.ProjectStoreV2.use((store) =>
       Effect.forEach([enrolled, outside], (projectId) =>
@@ -137,7 +116,7 @@ function fixture(initialProjects: ReadonlyArray<ProjectId> = [enrolled], hostCon
       }).pipe(
         Layer.provide(ProjectStore.layer),
         Layer.provide(SqlitePersistence.layerMemory),
-        Layer.provide(Layer.succeed(RepositoryIdentityResolver, { resolve })),
+        Layer.provide(Layer.succeed(VcsProcess, { run })),
         Layer.provide(hostConfig ? host : Layer.empty),
       ),
       SwitchFence.layer.pipe(
@@ -154,7 +133,7 @@ function fixture(initialProjects: ReadonlyArray<ProjectId> = [enrolled], hostCon
       driver = next;
     },
     openSession,
-    resolve,
+    run,
     setPrivate: (cwd: string) => privateFolders.add(cwd),
   };
 }
@@ -191,6 +170,59 @@ const expectRefusal = (command: OrchestrationV2ServerCommand) =>
     const error = yield* orchestrator.dispatch(command).pipe(Effect.flip);
     expect(error.message).toBe(refusal);
   });
+
+const refusedTrials = [
+  { mode: "opencode-trial-ro", projectId: outside },
+  { mode: "opencode-trial-rw-sandbox", projectId: outside },
+  { mode: "unrecognized", projectId: outside },
+  { mode: "opencode-trial-rw-sandbox", projectId: enrolled },
+] as const;
+const trialSelection = (mode: string) => ({
+  ...selection,
+  options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: mode }],
+});
+
+it.effect.each(refusedTrials)("refuses $mode at commit in $projectId", ({ mode, projectId }) => {
+  const { layer, openSession, run, setPrivate } = fixture();
+  setPrivate(`/workspace/${projectId}`);
+  return Effect.gen(function* () {
+    yield* expectRefusal(create(ThreadId.make("refused-trial"), projectId, trialSelection(mode)));
+    expect(openSession).not.toHaveBeenCalled();
+    if (projectId === outside) expect(run).not.toHaveBeenCalled();
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect.each(refusedTrials)(
+  "refuses $mode at session open in $projectId",
+  ({ mode, projectId }) => {
+    const { layer, openSession, repoint, run, setPrivate } = fixture();
+    setPrivate(`/workspace/${projectId}`);
+    return Effect.gen(function* () {
+      const threadId = ThreadId.make("refused-trial");
+      const orchestrator = yield* OrchestratorV2;
+      const trial = trialSelection(mode);
+      repoint("codex");
+      yield* orchestrator.dispatch(create(threadId, projectId, trial));
+      repoint("opencode");
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const directory = yield* fs.makeTempDirectoryScoped();
+      const cwd = path.join(directory, "missing");
+      const manager = yield* ProviderSessionManagerV2;
+      const error = yield* manager
+        .open({
+          threadId,
+          providerSessionId: ProviderSessionId.make("refused-trial"),
+          modelSelection: trial,
+          runtimePolicy: { ...modes, cwd },
+        })
+        .pipe(Effect.flip);
+      expect(error.message).toBe(refusal);
+      expect(openSession).not.toHaveBeenCalled();
+      if (projectId === outside) expect(run).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(layer.pipe(Layer.provideMerge(NodeServices.layer))));
+  },
+);
 
 it.effect.each([
   "app draft",
@@ -399,7 +431,7 @@ it.effect("checks the actual checkout again after an enrolled OpenCode run is co
 it.effect.each(["opencode/free", "opencode-go/model"] as const)(
   "refuses %s in an enrolled project whose existing worktree is private",
   (model) => {
-    const { layer, openSession, resolve, setPrivate } = fixture();
+    const { layer, openSession, run, setPrivate } = fixture();
     const worktreePath = "/workspace/private-worktree";
     setPrivate(worktreePath);
     return Effect.gen(function* () {
@@ -407,10 +439,9 @@ it.effect.each(["opencode/free", "opencode-go/model"] as const)(
         ...create(ThreadId.make("private-worktree"), enrolled, { ...selection, model }),
         worktreePath,
       });
-      expect(resolve.mock.calls).toEqual([
-        ["/workspace/enrolled", { refresh: true }],
-        [worktreePath, { refresh: true }],
-      ]);
+      expect(
+        run.mock.calls.flatMap(([input]) => (input.args.includes("rev-parse") ? [input.cwd] : [])),
+      ).toEqual(["/workspace/enrolled", worktreePath]);
       expect(openSession).not.toHaveBeenCalled();
     }).pipe(Effect.provide(layer));
   },

@@ -30,7 +30,7 @@ import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.
 import * as ServerConfig from "../config.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
-import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
+import { gitWithOrigin, publicOpenCodeOrigin } from "../../testkit/OpenCodeProjectFixtures.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -465,21 +465,14 @@ it.effect.each([
           listModels: () => Effect.die("Text generation does not list text generator models"),
         }),
         layerProject,
-        Layer.succeed(RepositoryIdentityResolver, {
-          resolve: (cwd) =>
-            Effect.succeed({
-              canonicalKey:
-                cwd === "/workspace/public"
-                  ? "github.com/uitgwilliams/t3code"
-                  : "github.com/example/private",
-              locator: {
-                source: "git-remote",
-                remoteName: "origin",
-                remoteUrl: "https://github.com/uitgwilliams/t3code",
-              },
-              rootPath: cwd,
-            }),
-        }),
+        Layer.succeed(
+          VcsProcess.VcsProcess,
+          gitWithOrigin((cwd) =>
+            cwd === "/workspace/public"
+              ? publicOpenCodeOrigin
+              : "https://github.com/example/private",
+          ),
+        ),
         layerEmptySourceControlRegistry,
         ProviderInstallationGate.layer,
       ).pipe(

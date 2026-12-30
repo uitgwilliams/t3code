@@ -2,6 +2,7 @@ import * as OtelEnvironment from "@t3tools/shared/otelEnvironment";
 import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import type { ManagedPolicyDocument } from "@t3tools/contracts/managedPolicy";
 import type { ProviderReplayTranscript } from "@t3tools/contracts/orchestrationV2";
 import type { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
@@ -45,6 +46,7 @@ import * as EffectWorker from "../src/orchestration-v2/EffectWorker.ts";
 import type * as EventSink from "../src/orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../src/orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../src/orchestration-v2/ProjectionStore.ts";
+import * as ProjectStore from "../src/orchestration-v2/ProjectStore.ts";
 import type * as ProviderAdapterRegistry from "../src/orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderRuntimeRecoveryService from "../src/orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import type * as ProviderSessionManager from "../src/orchestration-v2/ProviderSessionManager.ts";
@@ -53,6 +55,7 @@ import * as RuntimeLayer from "../src/orchestration-v2/runtimeLayer.ts";
 import * as RuntimePolicy from "../src/orchestration-v2/RuntimePolicy.ts";
 import * as ThreadCommandExecutor from "../src/orchestration-v2/ThreadCommandExecutor.ts";
 import * as CommandOutputRecorder from "./CommandOutputRecorder.ts";
+import { layerOpenCodeEnrollment, seedOpenCodeProject } from "./OpenCodeProjectFixtures.ts";
 import {
   runOrchestratorV2Scenario,
   type OrchestratorV2ScenarioStepError,
@@ -190,6 +193,7 @@ export const enabledInstanceSettings = (variant: {
 });
 
 export interface ProviderReplayLayerOptions {
+  readonly openCodeProject?: { readonly id: ProjectId; readonly workspaceRoot?: string };
   readonly databaseLayer?: Layer.Layer<
     SqlClient.SqlClient,
     Migrator.MigrationError | PlatformError.PlatformError | SqlError.SqlError
@@ -350,6 +354,22 @@ export function layerWithRegistry<Error>(
   ).pipe(Layer.provide(McpProviderSessions.layer));
   const layerContinuationRequests =
     options.continuationRequests ?? ProviderContinuationRequests.layer;
+  const openCodeProject = options.openCodeProject;
+  const layerOpenCode =
+    openCodeProject === undefined
+      ? Layer.empty
+      : Layer.merge(
+          layerOpenCodeEnrollment(Effect.succeed([openCodeProject.id])),
+          Layer.effectDiscard(
+            Effect.gen(function* () {
+              const config = yield* ServerConfig.ServerConfig;
+              yield* seedOpenCodeProject(
+                openCodeProject.id,
+                openCodeProject.workspaceRoot ?? config.baseDir,
+              );
+            }).pipe(Effect.orDie),
+          ).pipe(Layer.provide(ProjectStore.layer), Layer.provide(layerServerConfig)),
+        );
   const layerLeaves = Layer.mergeAll(
     registryLayer.pipe(
       Layer.provide(Layer.merge(layerContinuationRequests, layerMcpProviderSessions)),
@@ -365,6 +385,7 @@ export function layerWithRegistry<Error>(
       ),
     ),
     layerProjectionStore,
+    ProjectStore.layer,
     CommandOutputRecorder.layer.pipe(
       Layer.provide(Layer.merge(RuntimeLayer.layerEventSink, ProjectionStore.layer)),
     ),
@@ -454,6 +475,7 @@ export function layerWithRegistry<Error>(
         layerServerConfig,
       ),
     ),
+    Layer.provide(layerOpenCode),
     Layer.provide(options.databaseLayer ?? SqlitePersistence.layerMemory),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
