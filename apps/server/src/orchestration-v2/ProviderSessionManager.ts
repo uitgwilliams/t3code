@@ -4068,7 +4068,11 @@ export const layerWithOptions = (
                     .getThreadShell(input.threadId)
                     .pipe(Effect.orElseSucceed(() => null));
                   const actualCwd = cwd ?? sessionCwd;
-                  const workspaceRoots = input.runtimePolicy.workspace?.extraRoots ?? [];
+                  const workspace = input.runtimePolicy.workspace;
+                  const workspaceRoots = [
+                    ...(workspace?.extraRoots ?? []),
+                    ...(workspace?.folders.map(({ path }) => path) ?? []),
+                  ];
                   if (
                     actualCwd == null ||
                     !(yield* allowsOpenCodeProject(

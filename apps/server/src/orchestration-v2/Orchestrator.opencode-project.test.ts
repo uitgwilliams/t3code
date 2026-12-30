@@ -405,6 +405,60 @@ it.effect.each(["codex", undefined] as const)(
   },
 );
 
+it.effect.each(["refused project", "enrolled project", "text only"] as const)(
+  "checks queued edits in a %s case",
+  (scenario) => {
+    const { layer, clearEnrollment, openSession } = fixture();
+    return Effect.gen(function* () {
+      const orchestrator = yield* OrchestratorV2;
+      const store = yield* ProjectionStoreV2;
+      const threadId = ThreadId.make("queued-edit");
+      const projectId = scenario === "refused project" ? outside : enrolled;
+      const textOnly = scenario === "text only";
+      yield* orchestrator.dispatch(create(threadId, projectId, textOnly ? selection : ordinary));
+      const first = message(threadId);
+      yield* orchestrator.dispatch(first);
+      const queuedMessageId = MessageId.make("queued-message");
+      yield* orchestrator.dispatch({
+        ...first,
+        commandId: CommandId.make("queue-message"),
+        messageId: queuedMessageId,
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const before = yield* store.getThreadProjection(threadId);
+      const queued = before.runs.find((run) => run.userMessageId === queuedMessageId)!;
+      expect(queued.status).toBe("queued");
+      if (textOnly) clearEnrollment();
+      const edit = {
+        type: "queued-run.edit",
+        commandId: CommandId.make("edit-queued-message"),
+        threadId,
+        runId: queued.id,
+        text: "Edited message",
+        ...(textOnly ? {} : { modelSelection: selection }),
+      } as const;
+      if (scenario === "refused project") {
+        yield* expectRefusal(edit);
+        const after = yield* store.getThreadProjection(threadId);
+        expect(after.runs).toEqual(before.runs);
+        expect(after.messages).toEqual(before.messages);
+      } else {
+        yield* orchestrator.dispatch(edit);
+        const after = yield* store.getThreadProjection(threadId);
+        expect(after.runs.find((run) => run.id === queued.id)).toEqual(
+          textOnly
+            ? queued
+            : { ...queued, modelSelection: selection, providerInstanceId: selection.instanceId },
+        );
+        expect(after.messages.find((message) => message.id === queuedMessageId)?.text).toBe(
+          edit.text,
+        );
+      }
+      expect(openSession).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(layer));
+  },
+);
+
 it.effect("checks the actual checkout again after an enrolled OpenCode run is committed", () => {
   const { layer, openSession, setPrivate } = fixture();
   return Effect.gen(function* () {
