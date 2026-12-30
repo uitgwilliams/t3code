@@ -487,14 +487,12 @@ const readDatabase = Effect.fn("readDatabase")(function* (
               rememberModel(models, entry.modelId, entry.model);
           }
           return {
-            candidates: mergeDatabaseCandidates(
-              usageCandidates(
-                sessionId,
-                generations,
-                steps,
-                trajectoryTimestamp,
-                fallbackTimestamp,
-              ),
+            candidates: usageCandidates(
+              sessionId,
+              generations,
+              steps,
+              trajectoryTimestamp,
+              fallbackTimestamp,
             ),
             models,
           };
@@ -560,7 +558,7 @@ function usageCandidates(
       }
     }
   }
-  return records;
+  return dedupeDatabaseCandidates(records);
 }
 
 export type AntigravityDatabaseData = Effect.Success<ReturnType<typeof readDatabase>>;
@@ -608,7 +606,7 @@ export const makeAntigravityUsageCache = (): AntigravityUsageCache => ({
 });
 
 export const ANTIGRAVITY_CACHE_FILE_NAME = "usage-antigravity-cache-v1.json";
-const ANTIGRAVITY_CACHE_VERSION = 4 as const;
+const ANTIGRAVITY_CACHE_VERSION = 3 as const;
 
 type SerializedCandidate = readonly [
   timestampMs: number,
@@ -667,7 +665,7 @@ export function encodeAntigravityUsageCache(cache: AntigravityUsageCache): strin
         candidate.record.totals.cacheCreationTokens,
         candidate.record.totals.outputTokens,
         candidate.record.totals.reasoningTokens,
-        candidate.record.dedupeKey === candidate.keys[0] ? null : candidate.record.dedupeKey,
+        candidate.record.dedupeKey,
         candidate.modelId,
         candidate.modelQuality,
         candidate.timestampQuality,
@@ -690,9 +688,8 @@ export function decodeAntigravityUsageCache(document: unknown): Map<string, Cach
     readonly databases?: unknown;
   };
   const strings = root.strings;
-  const version = root.version;
   if (
-    (version !== ANTIGRAVITY_CACHE_VERSION && version !== 3) ||
+    root.version !== ANTIGRAVITY_CACHE_VERSION ||
     !Array.isArray(strings) ||
     !strings.every((value): value is string => typeof value === "string") ||
     typeof root.databases !== "object" ||
@@ -786,7 +783,7 @@ export function decodeAntigravityUsageCache(document: unknown): Map<string, Cach
           },
           reportedCostUsd: null,
           speed: "standard",
-          dedupeKey: dedupeKey ?? keys[0] ?? null,
+          dedupeKey,
         },
         modelId,
         modelQuality,
@@ -797,13 +794,53 @@ export function decodeAntigravityUsageCache(document: unknown): Map<string, Cach
     if (!valid) continue;
     databases.set(canonical, {
       fingerprint: entry.f,
-      data: {
-        candidates: version === 3 ? mergeDatabaseCandidates(candidates) : candidates,
-        models,
-      },
+      data: { candidates: dedupeDatabaseCandidates(candidates), models },
     });
   }
   return databases;
+}
+
+const candidateKeysId = (keys: readonly string[]) =>
+  keys.length === 1 ? `1:${keys[0]!}` : JSON.stringify(keys);
+
+function dedupeDatabaseCandidates(candidates: readonly UsageCandidate[]): UsageCandidate[] {
+  const dedupeKeys = new Map<string, string>();
+  for (const { record, keys } of candidates) {
+    if (record.dedupeKey === null) continue;
+    const scope = keys.includes(record.dedupeKey) ? "" : candidateKeysId(keys);
+    const prev = dedupeKeys.get(record.dedupeKey);
+    if (prev === undefined) dedupeKeys.set(record.dedupeKey, scope);
+    else if (prev !== scope || scope === "[]") return candidates.slice();
+  }
+  const byKeys = new Map<string, { first: UsageCandidate; seen?: Set<string> }>();
+  const kept: UsageCandidate[] = [];
+  const signature = ({ record: r, modelId, modelQuality, timestampQuality }: UsageCandidate) => {
+    const t = r.totals;
+    return `${r.timestampMs}\0${modelId}\0${modelQuality}\0${timestampQuality}\0${t.uncachedInputTokens}\0${t.cachedInputTokens}\0${t.cacheCreationTokens}\0${t.outputTokens}\0${t.reasoningTokens}\0${JSON.stringify([r.model, r.sessionId, r.dedupeKey])}`;
+  };
+  for (const candidate of candidates) {
+    if (candidate.keys.length === 0) {
+      kept.push(candidate);
+      continue;
+    }
+    const keysId = candidateKeysId(candidate.keys);
+    const bucket = byKeys.get(keysId);
+    if (bucket !== undefined) {
+      const seen = (bucket.seen ??= new Set([signature(bucket.first)]));
+      const key = signature(candidate);
+      if (seen.has(key)) continue;
+      seen.add(key);
+    }
+    const keys = bucket?.first.keys ?? candidate.keys;
+    const record =
+      candidate.record.dedupeKey === keys[0]
+        ? { ...candidate.record, dedupeKey: keys[0]! }
+        : candidate.record;
+    const entry = { ...candidate, keys, record };
+    if (bucket === undefined) byKeys.set(keysId, { first: entry });
+    kept.push(entry);
+  }
+  return kept;
 }
 
 function makeUsageGroups<A>(combine: (left: A, right: A) => A) {
@@ -846,80 +883,6 @@ function makeUsageGroups<A>(combine: (left: A, right: A) => A) {
       }
     },
   };
-}
-
-function mergeDatabaseCandidates(candidates: readonly UsageCandidate[]): UsageCandidate[] {
-  const groups = makeUsageGroups<Array<{ candidate: UsageCandidate; index: number }>>(
-    (left, right) => left.concat(right),
-  );
-  for (const [index, candidate] of candidates.entries()) {
-    groups.append(candidate.keys, [{ candidate, index }]);
-  }
-  const merged: UsageCandidate[] = [];
-  for (const group of groups) {
-    if (group.length === 1) {
-      merged.push(group[0]!.candidate);
-      continue;
-    }
-    const members = [...group]
-      .sort((left, right) => left.index - right.index)
-      .map(({ candidate }) => candidate);
-    const concreteModels = members.filter((candidate) => candidate.modelQuality === 4);
-    const safe =
-      concreteModels.length > 0
-        ? concreteModels.every(
-            (candidate) => candidate.record.model === concreteModels[0]!.record.model,
-          )
-        : members.every(
-            (candidate) =>
-              candidate.modelId === members[0]!.modelId &&
-              candidate.record.model === members[0]!.record.model &&
-              candidate.modelQuality === members[0]!.modelQuality,
-          );
-    if (!safe) {
-      // Their model can change with models learned from other databases, so resolveCandidates
-      // must still see each member separately.
-      merged.push(...members);
-      continue;
-    }
-    const modelSource = concreteModels[0] ?? members[0]!;
-    const timeSource = members.reduce((best, candidate) =>
-      candidate.timestampQuality > best.timestampQuality ||
-      (candidate.timestampQuality === best.timestampQuality &&
-        candidate.record.timestampMs < best.record.timestampMs)
-        ? candidate
-        : best,
-    );
-    const totals = members
-      .slice(1)
-      .reduce(
-        (combined, candidate) => mergeUsageTokens(combined, candidate.record.totals),
-        members[0]!.record.totals,
-      );
-    const keys: string[] = [];
-    const seenKeys = new Set<string>();
-    for (const candidate of members) {
-      for (const key of candidate.keys) {
-        if (!seenKeys.has(key)) {
-          seenKeys.add(key);
-          keys.push(key);
-        }
-      }
-    }
-    merged.push({
-      record: {
-        ...members[0]!.record,
-        model: modelSource.record.model,
-        totals,
-        timestampMs: timeSource.record.timestampMs,
-      },
-      modelId: modelSource.modelId,
-      modelQuality: modelSource.modelQuality,
-      keys,
-      timestampQuality: timeSource.timestampQuality,
-    });
-  }
-  return merged;
 }
 
 const resolveCandidates = Effect.fn("readAntigravityUsage.resolveCandidates")(function* (

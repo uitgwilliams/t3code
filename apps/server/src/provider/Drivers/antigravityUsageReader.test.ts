@@ -713,295 +713,267 @@ describe("readAntigravityUsage", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("keeps one cached candidate per response across generation and step rows", () =>
-    Effect.gen(function* () {
-      const path = yield* Path.Path;
-      const dir = yield* tempDir;
-      const sharedGenerationUsage = [
-        ...protoNumber(2, 100),
-        ...protoNumber(3, 40),
-        ...protoNumber(4, 5),
-        ...protoNumber(5, 20),
-        ...protoNumber(9, 10),
-        ...protoText(11, "shared"),
-      ];
-      const sharedStepUsage = [
-        ...protoNumber(2, 120),
-        ...protoNumber(3, 55),
-        ...protoNumber(4, 3),
-        ...protoNumber(5, 25),
-        ...protoNumber(9, 15),
-        ...protoText(11, "shared"),
-      ];
-      const onlyGenerationUsage = [
-        ...protoNumber(2, 7),
-        ...protoNumber(3, 3),
-        ...protoText(11, "gen-only"),
-      ];
-      const generation = (usage: number[], name: string, seconds: number) =>
-        protoBytes(1, [
-          ...protoBytes(4, usage),
-          ...protoText(19, name),
-          ...protoBytes(9, protoBytes(4, protoNumber(1, seconds))),
-        ]);
-      const step = (usage: number[], seconds: number) => [
-        ...protoBytes(9, usage),
-        ...protoBytes(8, protoNumber(1, seconds)),
-      ];
-      yield* seedDatabase(path.join(dir, "dedupe.db"), (db) =>
-        Effect.gen(function* () {
-          yield* createTables(db);
-          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
-            0,
-            new Uint8Array(generation(sharedGenerationUsage, "Gemini 3 Pro", 1780000000)),
-          ]);
-          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
-            1,
-            new Uint8Array(generation(onlyGenerationUsage, "Claude Opus 4.6", 1780000300)),
-          ]);
-          yield* db.run("INSERT INTO steps VALUES (?, ?)", [
-            0,
-            new Uint8Array(step(sharedStepUsage, 1780000200)),
-          ]);
-        }),
-      );
-      const cache = makeAntigravityUsageCache();
-      const result = yield* readAntigravityUsage(dir, 0, cache);
-      assert.deepStrictEqual(result.errors, []);
-      const cached = [...cache.databases.values()][0]?.data;
-      assert.strictEqual(cached?.candidates.length, 2);
-      const read = records(result);
-      assert.strictEqual(read.length, 2);
-      const shared = read.find((record) => record.dedupeKey === "antigravity:11:shared");
-      assert.isDefined(shared);
-      assert.strictEqual(shared?.model, "gemini-3-pro");
-      assert.strictEqual(shared?.timestampMs, 1780000000000);
-      assert.deepStrictEqual(shared?.totals, {
-        uncachedInputTokens: 120,
-        cachedInputTokens: 25,
-        cacheCreationTokens: 5,
-        outputTokens: 55,
-        reasoningTokens: 15,
-      });
-      const onlyGeneration = read.find((record) => record.dedupeKey === "antigravity:11:gen-only");
-      assert.isDefined(onlyGeneration);
-      assert.strictEqual(onlyGeneration?.model, "claude-opus-4-6");
-      assert.strictEqual(onlyGeneration?.timestampMs, 1780000300000);
-      assert.deepStrictEqual(onlyGeneration?.totals, {
-        uncachedInputTokens: 7,
-        cachedInputTokens: 0,
-        cacheCreationTokens: 0,
-        outputTokens: 3,
-        reasoningTokens: 0,
-      });
-    }).pipe(Effect.provide(NodeServices.layer)),
-  );
-
   it.effect(
-    "keeps candidates with different concrete models for the same response in the cache",
+    "deduplicates exact repeats in one database while keeping near repeats and keyless duplicates",
     () =>
       Effect.gen(function* () {
         const path = yield* Path.Path;
         const dir = yield* tempDir;
-        const generation = (name: string, tokens: number) =>
-          protoBytes(1, [
-            ...protoBytes(4, [
-              ...protoNumber(2, tokens),
-              ...protoNumber(3, 10),
-              ...protoText(11, "conflict"),
-            ]),
-            ...protoText(19, name),
-            ...protoBytes(9, protoBytes(4, protoNumber(1, 1780000000))),
-          ]);
-        yield* seedDatabase(path.join(dir, "conflict.db"), (db) =>
+        const stamp = protoBytes(9, protoBytes(4, protoNumber(1, 1780000000)));
+        const generation = (usage: number[], name = "Gemini 3 Pro") =>
+          new Uint8Array(
+            protoBytes(1, [...protoBytes(4, usage), ...protoText(19, name), ...stamp]),
+          );
+        const exactUsage = [
+          ...protoNumber(2, 100),
+          ...protoNumber(3, 40),
+          ...protoNumber(4, 5),
+          ...protoNumber(5, 20),
+          ...protoNumber(9, 10),
+          ...protoText(11, "exact"),
+        ];
+        const nearA = [...protoNumber(2, 50), ...protoNumber(3, 10), ...protoText(11, "near")];
+        const nearB = [...protoNumber(2, 65), ...protoNumber(3, 10), ...protoText(11, "near")];
+        const keyless = [...protoNumber(2, 12), ...protoNumber(3, 4)];
+        yield* seedDatabase(path.join(dir, "repeats.db"), (db) =>
           Effect.gen(function* () {
             yield* createTables(db);
-            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
-              0,
-              new Uint8Array(generation("Gemini 3 Pro", 10)),
-            ]);
-            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
-              1,
-              new Uint8Array(generation("Claude Opus 4.6", 20)),
-            ]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [0, generation(exactUsage)]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [1, generation(exactUsage)]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [2, generation(nearA)]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [3, generation(nearB)]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [4, generation(keyless)]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [5, generation(keyless)]);
           }),
         );
         const cache = makeAntigravityUsageCache();
         const result = yield* readAntigravityUsage(dir, 0, cache);
         assert.deepStrictEqual(result.errors, []);
-        const cached = [...cache.databases.values()][0]?.data;
-        assert.strictEqual(cached?.candidates.length, 2);
-        assert.deepStrictEqual(
-          cached?.candidates.map((candidate) => candidate.record.model).sort(),
-          ["claude-opus-4-6", "gemini-3-pro"],
-        );
+        const candidates = [...cache.databases.values()][0]?.data?.candidates ?? [];
+        assert.strictEqual(candidates.length, 5);
+        const near = candidates.filter((candidate) => candidate.keys[0] === "antigravity:11:near");
+        assert.strictEqual(near.length, 2);
+        assert.strictEqual(near[0]!.keys, near[1]!.keys);
         const read = records(result);
-        assert.strictEqual(read.length, 1);
-        assert.strictEqual(read[0]?.dedupeKey, "antigravity:11:conflict");
-        assert.strictEqual(read[0]?.model, "gemini-3-pro");
+        assert.strictEqual(read.length, 4);
+        assert.deepStrictEqual(
+          read.find((record) => record.dedupeKey === "antigravity:11:exact")?.totals,
+          {
+            uncachedInputTokens: 100,
+            cachedInputTokens: 20,
+            cacheCreationTokens: 5,
+            outputTokens: 40,
+            reasoningTokens: 10,
+          },
+        );
+        assert.strictEqual(
+          read.find((record) => record.dedupeKey === "antigravity:11:near")?.totals
+            .uncachedInputTokens,
+          65,
+        );
+        assert.strictEqual(
+          read.filter((record) => record.totals.uncachedInputTokens === 12).length,
+          2,
+        );
       }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("resolves unnamed candidates using models learned from another database", () =>
+  it.effect("preserves cross-database key-bridge winner when an earlier key repeats", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const dir = yield* fs.realPath(yield* tempDir);
-      const unnamedUsage = (tokens: number) => [
-        ...protoNumber(1, 9999),
-        ...protoNumber(2, tokens),
-        ...protoText(11, "first-response"),
-      ];
-      yield* seedDatabase(path.join(dir, "first.db"), (db) =>
+      const stamp = protoBytes(9, protoBytes(4, protoNumber(1, 1780000000)));
+      const generation = (name: string, usage: number[]) =>
+        new Uint8Array(protoBytes(1, [...protoBytes(4, usage), ...protoText(19, name), ...stamp]));
+      const keyX = [...protoNumber(2, 30), ...protoText(12, "x")];
+      const keyY = [...protoNumber(2, 30), ...protoText(7, "y")];
+      const both = [...protoNumber(2, 30), ...protoText(12, "x"), ...protoText(7, "y")];
+      yield* seedDatabase(path.join(dir, "a.db"), (db) =>
         Effect.gen(function* () {
           yield* createTables(db);
           yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
             0,
-            new Uint8Array(
-              protoBytes(1, [
-                ...protoBytes(4, unnamedUsage(10)),
-                ...protoBytes(9, protoBytes(4, protoNumber(1, 1780000000))),
-              ]),
-            ),
+            generation("Claude Opus 4.6", keyX),
           ]);
-          yield* db.run("INSERT INTO steps VALUES (?, ?)", [
-            0,
-            new Uint8Array([
-              ...protoBytes(9, unnamedUsage(20)),
-              ...protoBytes(8, protoNumber(1, 1780000100)),
-            ]),
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+            1,
+            generation("Gemini 3 Pro", keyY),
+          ]);
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+            2,
+            generation("Claude Opus 4.6", keyX),
           ]);
         }),
       );
-      yield* seedDatabase(path.join(dir, "second.db"), (db) =>
+      yield* seedDatabase(path.join(dir, "b.db"), (db) =>
         Effect.gen(function* () {
           yield* createTables(db);
           yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
             0,
-            new Uint8Array(
-              protoBytes(1, [
-                ...protoText(19, "Gemini 4 Neon"),
-                ...protoNumber(3, 9999),
-                ...protoBytes(4, [
-                  ...protoNumber(1, 9999),
-                  ...protoNumber(2, 30),
-                  ...protoText(11, "second-response"),
-                ]),
-                ...protoBytes(9, protoBytes(4, protoNumber(1, 1780000200))),
-              ]),
-            ),
+            generation("Claude Opus 4.6", both),
           ]);
         }),
       );
       const cache = makeAntigravityUsageCache();
       const result = yield* readAntigravityUsage(dir, 0, cache);
       assert.deepStrictEqual(result.errors, []);
-      const firstData = cache.databases.get(path.join(dir, "first.db"))?.data;
-      assert.strictEqual(firstData?.candidates.length, 1);
-      const firstCandidate = firstData?.candidates[0];
-      assert.strictEqual(firstCandidate?.record.model, "");
-      assert.deepStrictEqual(firstCandidate?.keys, ["antigravity:11:first-response"]);
-      const firstRecord = records(result).find(
-        (record) => record.dedupeKey === "antigravity:11:first-response",
+      assert.strictEqual(cache.databases.get(path.join(dir, "a.db"))?.data?.candidates.length, 2);
+      const read = records(result);
+      assert.strictEqual(read.length, 1);
+      assert.strictEqual(read[0]?.model, "claude-opus-4-6");
+      assert.strictEqual(read[0]?.dedupeKey, "antigravity:12:x");
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("retains a deleted database whose later copy is inside the retention cutoff", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const dir = yield* fs.realPath(yield* tempDir);
+      const fileA = path.join(dir, "a.db");
+      const fileB = path.join(dir, "b.db");
+      const usage = [...protoNumber(2, 15), ...protoText(11, "shared-cutoff")];
+      const generation = (seconds: number) =>
+        new Uint8Array(
+          protoBytes(1, [
+            ...protoBytes(4, usage),
+            ...protoText(19, "Gemini 3 Pro"),
+            ...protoBytes(9, protoBytes(4, protoNumber(1, seconds))),
+          ]),
+        );
+      yield* seedDatabase(fileA, (db) =>
+        Effect.gen(function* () {
+          yield* createTables(db);
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [0, generation(1780000000)]);
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [1, generation(1780500000)]);
+        }),
       );
-      assert.isDefined(firstRecord);
-      assert.strictEqual(firstRecord?.model, "gemini-4-neon");
-      assert.strictEqual(firstRecord?.totals.uncachedInputTokens, 20);
+      yield* seedDatabase(fileB, (db) =>
+        Effect.gen(function* () {
+          yield* createTables(db);
+          yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [0, generation(1780500000)]);
+        }),
+      );
+      const cutoffMs = 1780400000000;
+      const cache = makeAntigravityUsageCache();
+      assert.deepStrictEqual(
+        records(yield* readAntigravityUsage(dir, cutoffMs, cache, cutoffMs)),
+        [],
+      );
+      yield* fs.remove(fileA);
+      const afterDelete = yield* readAntigravityUsage(dir, cutoffMs, cache, cutoffMs);
+      assert.deepStrictEqual(afterDelete.errors, []);
+      assert.isTrue(cache.databases.has(fileA));
+      assert.deepStrictEqual(records(afterDelete), []);
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect(
-    "encodes dedupe keys as null when they match the first key and decodes the same cache",
+    "shrinks exact repeats in version 3 caches while preserving null keys, rank 5 models, keyless rows and v3 format",
     () =>
       Effect.gen(function* () {
-        const path = yield* Path.Path;
-        const dir = yield* tempDir;
-        const generation = (name: string, response: string) =>
-          protoBytes(1, [
-            ...protoBytes(4, [
-              ...protoNumber(2, 10),
-              ...protoNumber(3, 5),
-              ...protoText(11, response),
-            ]),
-            ...protoText(19, name),
-            ...protoBytes(9, protoBytes(4, protoNumber(1, 1780000000))),
-          ]);
-        yield* seedDatabase(path.join(dir, "roundtrip.db"), (db) =>
-          Effect.gen(function* () {
-            yield* createTables(db);
-            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
-              0,
-              new Uint8Array(generation("Gemini 3 Pro", "response-a")),
-            ]);
-            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
-              1,
-              new Uint8Array(generation("Claude Opus 4.6", "response-b")),
-            ]);
-          }),
-        );
+        const root = "/tmp/v3-cache-root";
+        const dbPath = `${root}/legacy.db`;
+        const sharedKey = "antigravity:11:shared";
+        const makeDoc = (rows: readonly (readonly unknown[])[]) => ({
+          version: 3,
+          strings: ["gemini-3-pro", "claude-opus-4-6", "session-v3"],
+          databases: { [dbPath]: { f: "fp", m: [], c: rows } },
+        });
+        const cases = [
+          {
+            name: "null dedupe key with keys",
+            rows: [[1780000000000, 0, 2, 10, 0, 0, 0, 0, null, 0, 4, 2, ["antigravity:11:x"]]],
+            expectedCached: 1,
+            expectedRecords: [{ model: "gemini-3-pro", dedupeKey: null as string | null }],
+          },
+          {
+            name: "rank 5 model next to rank 4",
+            rows: [
+              [
+                1780000000000,
+                0,
+                2,
+                10,
+                0,
+                0,
+                0,
+                0,
+                "antigravity:11:r",
+                0,
+                4,
+                2,
+                ["antigravity:11:r"],
+              ],
+              [
+                1780000000000,
+                1,
+                2,
+                10,
+                0,
+                0,
+                0,
+                0,
+                "antigravity:11:r",
+                0,
+                5,
+                2,
+                ["antigravity:11:r"],
+              ],
+            ],
+            expectedCached: 2,
+            expectedRecords: [{ model: "claude-opus-4-6", dedupeKey: "antigravity:11:r" }],
+          },
+          {
+            name: "identical keyless candidates both count",
+            rows: [
+              [1780000000000, 0, 2, 10, 0, 0, 0, 0, null, 0, 4, 2, []],
+              [1780000000000, 0, 2, 10, 0, 0, 0, 0, null, 0, 4, 2, []],
+            ],
+            expectedCached: 2,
+            expectedRecords: [
+              { model: "gemini-3-pro", dedupeKey: null as string | null },
+              { model: "gemini-3-pro", dedupeKey: null as string | null },
+            ],
+          },
+        ];
+        for (const testCase of cases) {
+          const decoded = decodeAntigravityUsageCache(makeDoc(testCase.rows));
+          const cache = makeAntigravityUsageCache();
+          for (const [canonical, entry] of decoded) cache.databases.set(canonical, entry);
+          assert.strictEqual(
+            cache.databases.get(dbPath)?.data?.candidates.length,
+            testCase.expectedCached,
+            testCase.name,
+          );
+          const resolved = records(yield* readAntigravityUsageFromCache([root], 0, cache));
+          assert.deepStrictEqual(
+            resolved.map((record) => ({ model: record.model, dedupeKey: record.dedupeKey })),
+            testCase.expectedRecords,
+            testCase.name,
+          );
+        }
+
+        const repeatDoc = makeDoc([
+          [1780000000000, 0, 2, 100, 20, 5, 40, 10, sharedKey, 1016, 4, 2, [sharedKey]],
+          [1780000000000, 0, 2, 100, 20, 5, 40, 10, sharedKey, 1016, 4, 2, [sharedKey]],
+          [1780000001000, 0, 2, 120, 20, 5, 40, 10, sharedKey, 1016, 4, 2, [sharedKey]],
+        ]);
+        const shrunk = decodeAntigravityUsageCache(repeatDoc);
+        const shrunkCandidates = shrunk.get(dbPath)?.data?.candidates ?? [];
+        assert.strictEqual(shrunkCandidates.length, 2);
+        assert.strictEqual(shrunkCandidates[0]!.keys, shrunkCandidates[1]!.keys);
         const cache = makeAntigravityUsageCache();
-        yield* readAntigravityUsage(dir, 0, cache);
-        const encoded = JSON.parse(encodeAntigravityUsageCache(cache)) as {
+        for (const [canonical, entry] of shrunk) cache.databases.set(canonical, entry);
+        const reencoded = JSON.parse(encodeAntigravityUsageCache(cache)) as {
+          readonly version: number;
           readonly databases: Record<string, { readonly c?: readonly (readonly unknown[])[] }>;
         };
-        for (const entry of Object.values(encoded.databases)) {
-          assert.isAtLeast(entry.c?.length ?? 0, 1);
-          for (const row of entry.c ?? []) {
-            assert.strictEqual(row.length, 13);
-            assert.isNull(row[8]);
-          }
-        }
-        const decoded = decodeAntigravityUsageCache(encoded);
-        assert.strictEqual(decoded.size, cache.databases.size);
-        for (const [canonical, entry] of cache.databases) {
-          assert.deepStrictEqual(decoded.get(canonical), entry);
-        }
+        assert.strictEqual(reencoded.version, 3);
+        assert.strictEqual(reencoded.databases[dbPath]?.c?.length, 2);
+        assert.strictEqual(reencoded.databases[dbPath]?.c?.[0]?.[8], sharedKey);
+        assert.strictEqual(decodeAntigravityUsageCache({ ...repeatDoc, version: 2 }).size, 0);
       }).pipe(Effect.provide(NodeServices.layer)),
   );
-
-  it("merges duplicate rows when decoding a version 3 cache and rejects version 2", () => {
-    const response = "antigravity:11:response-shared";
-    const document = {
-      version: 3,
-      strings: ["gemini-3-pro", "session-v3"],
-      databases: {
-        "/tmp/legacy.db": {
-          f: "legacy-fingerprint",
-          m: [[1016, 0]],
-          c: [
-            [1780000000000, 0, 1, 100, 20, 5, 40, 10, response, 1016, 4, 2, [response]],
-            [1779999999000, 0, 1, 120, 25, 3, 55, 15, response, 1016, 4, 2, [response]],
-          ],
-        },
-      },
-    };
-    const decoded = decodeAntigravityUsageCache(document);
-    assert.strictEqual(decoded.size, 1);
-    const entry = decoded.get("/tmp/legacy.db");
-    assert.deepStrictEqual([...(entry?.data?.models ?? [])], [[1016, "gemini-3-pro"]]);
-    assert.strictEqual(entry?.data?.candidates.length, 1);
-    assert.deepStrictEqual(entry?.data?.candidates[0], {
-      record: {
-        provider: "antigravity",
-        sessionId: "session-v3",
-        timestampMs: 1779999999000,
-        model: "gemini-3-pro",
-        totals: {
-          uncachedInputTokens: 120,
-          cachedInputTokens: 25,
-          cacheCreationTokens: 5,
-          outputTokens: 55,
-          reasoningTokens: 15,
-        },
-        reportedCostUsd: null,
-        speed: "standard",
-        dedupeKey: response,
-      },
-      modelId: 1016,
-      modelQuality: 4,
-      keys: [response],
-      timestampQuality: 2,
-    });
-    assert.strictEqual(decodeAntigravityUsageCache({ ...document, version: 2 }).size, 0);
-  });
 });
