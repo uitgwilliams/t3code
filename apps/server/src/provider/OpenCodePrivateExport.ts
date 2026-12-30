@@ -6,13 +6,13 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeUtil from "node:util";
-import { isAllowedPrivatePath } from "./OpenCodePrivatePaths.ts";
+import { isAllowedPrivatePath, passesPrivateNameBlock } from "./OpenCodePrivatePaths.ts";
 
 const MAX_FILES = 512;
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
 const MAX_PATH_BYTES = 512;
-const MAX_GIT_OUTPUT = 16 * 1024 * 1024;
+const MAX_TREE_BYTES = 16 * 1024 * 1024;
 
 const oid = /^[a-f0-9]{40}(?![\s\S])/;
 const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -91,6 +91,7 @@ async function objectDirectory(cwd: string) {
     : gitDir;
   const objects = NodePath.join(common, "objects");
   if (
+    !(await NodeFSP.lstat(common)).isDirectory() ||
     !(await NodeFSP.lstat(objects)).isDirectory() ||
     (await exists(NodePath.join(objects, "info", "alternates")))
   )
@@ -98,11 +99,17 @@ async function objectDirectory(cwd: string) {
   return objects;
 }
 
+async function checkObjectFolder(path: string) {
+  if (!(await NodeFSP.lstat(path)).isDirectory()) throw refuse();
+  const entries = await NodeFSP.readdir(path, { withFileTypes: true });
+  if (entries.some((entry) => entry.isSymbolicLink())) throw refuse();
+}
+
 function readBatch(
   batch: Buffer,
   ids: ReadonlyArray<string>,
-  kind: "blob" | "commit",
-  maxBytes: number,
+  kind: "blob" | "commit" | "tree",
+  maxTotalBytes: number,
 ) {
   let offset = 0;
   let totalBytes = 0;
@@ -122,75 +129,92 @@ function readBatch(
     const length = Number(size);
     const next = end + 1 + length;
     totalBytes += length;
-    if (length > maxBytes || totalBytes > MAX_TOTAL_BYTES || batch[next] !== 0x0a) throw refuse();
+    if (
+      (kind !== "tree" && length > MAX_FILE_BYTES) ||
+      totalBytes > maxTotalBytes ||
+      batch[next] !== 0x0a
+    )
+      throw refuse();
     const bytes = batch.subarray(end + 1, next);
     if (objectHash(kind, bytes) !== id) throw refuse();
     objects.set(id, bytes);
     offset = next + 1;
   }
   if (offset !== batch.length) throw refuse();
-  return objects;
+  return { objects, totalBytes };
 }
 
-function selectExport(tree: Buffer, rootId: string, input: ExportInput) {
-  const trees = new Map<string, { id: string; records: Buffer[] }>([
-    ["", { id: rootId, records: [] }],
-  ]);
-  const allPaths = new Set<string>();
-  const selected = new Map<string, string>();
-  const spellings = new Map<string, { path: string; directory: boolean }>();
+function* treeEntries(tree: Buffer) {
+  const names = new Set<string>();
   let offset = 0;
-
-  // Verify the commit's tree by reconstructing its raw records in Git's order.
   while (offset < tree.length) {
-    const end = tree.indexOf(0, offset);
-    const tab = tree.indexOf(0x09, offset);
-    if (end < 0 || tab < 0 || tab > end || tab - offset > 64) throw refuse();
-    const header = /^(100644|100755|120000|040000|160000) (blob|tree|commit) ([a-f0-9]{40})$/.exec(
-      tree.toString("latin1", offset, tab),
-    );
-    if (!header) throw refuse();
-    const mode = header[1]!;
-    const kind = header[2]!;
-    const id = header[3]!;
-    const directory = mode === "040000";
-    if (kind !== (directory ? "tree" : mode === "160000" ? "commit" : "blob")) throw refuse();
-    const path = utf8.decode(tree.subarray(tab + 1, end));
-    offset = end + 1;
-    const slash = path.lastIndexOf("/");
-    const parent = trees.get(slash < 0 ? "" : path.slice(0, slash));
-    const name = path.slice(slash + 1);
-    if (!parent || !name || allPaths.has(path)) throw refuse();
-    allPaths.add(path);
-    parent.records.push(
-      Buffer.concat([
-        Buffer.from((directory ? "40000" : mode) + " " + name + "\0"),
-        Buffer.from(id, "hex"),
-      ]),
-    );
-    if (directory) trees.set(path, { id, records: [] });
-
-    if (
-      (mode !== "100644" && mode !== "100755") ||
-      !isAllowedPrivatePath(path, input.roots, input.endings)
-    )
-      continue;
-    if (Buffer.byteLength(path) > MAX_PATH_BYTES || selected.size === MAX_FILES) throw refuse();
-    let prefix = "";
-    const parts = path.split("/");
-    for (const [index, part] of parts.entries()) {
-      prefix = prefix ? prefix + "/" + part : part;
-      const key = prefix.normalize("NFC").toUpperCase().toLowerCase().normalize("NFC");
-      const isDirectory = index < parts.length - 1;
-      const prior = spellings.get(key);
-      if (prior && (prior.path !== prefix || prior.directory !== isDirectory)) throw refuse();
-      spellings.set(key, { path: prefix, directory: isDirectory });
-    }
-    selected.set(path, id);
+    const space = tree.indexOf(0x20, offset);
+    if (space < 0 || space - offset > 6) throw refuse();
+    const mode = tree.toString("latin1", offset, space);
+    if (!/^(100644|100755|120000|40000|160000)$/.test(mode)) throw refuse();
+    const end = tree.indexOf(0, space + 1);
+    if (end < 0 || end + 21 > tree.length) throw refuse();
+    const name = tree.toString("latin1", space + 1, end);
+    if (!name || name.includes("/") || names.has(name)) throw refuse();
+    names.add(name);
+    offset = end + 21;
+    yield { mode, name, id: tree.toString("hex", end + 1, offset) };
   }
+}
 
-  for (const { id, records } of trees.values()) {
-    if (objectHash("tree", Buffer.concat(records)) !== id) throw refuse();
+async function selectExport(
+  rootId: string,
+  input: ExportInput,
+  readTrees: (
+    ids: ReadonlyArray<string>,
+    maxBytes: number,
+  ) => Promise<ReturnType<typeof readBatch>>,
+) {
+  const selected = new Map<string, string>();
+  const spellings = new Map<string, string>();
+  let level = [{ path: "", id: rootId }];
+  let remainingBytes = MAX_TREE_BYTES;
+
+  while (level.length > 0) {
+    const { objects, totalBytes } = await readTrees(
+      level.map(({ id }) => id),
+      remainingBytes,
+    );
+    remainingBytes -= totalBytes;
+    const next: typeof level = [];
+    for (const parent of level) {
+      for (const { mode, name, id } of treeEntries(objects.get(parent.id)!)) {
+        const path = parent.path ? parent.path + "/" + name : name;
+        if (mode === "40000") {
+          if (
+            input.roots.some(
+              (root) =>
+                root.length > 0 &&
+                (path === root || root.startsWith(path + "/") || path.startsWith(root + "/")),
+            ) &&
+            passesPrivateNameBlock(path)
+          ) {
+            if (path.length > MAX_PATH_BYTES) throw refuse();
+            next.push({ path, id });
+          }
+        } else if (
+          (mode === "100644" || mode === "100755") &&
+          isAllowedPrivatePath(path, input.roots, input.endings)
+        ) {
+          if (path.length > MAX_PATH_BYTES || selected.size === MAX_FILES) throw refuse();
+          let prefix = "";
+          for (const part of path.split("/")) {
+            prefix = prefix ? prefix + "/" + part : part;
+            const key = prefix.toLowerCase();
+            const prior = spellings.get(key);
+            if (prior !== undefined && prior !== prefix) throw refuse();
+            spellings.set(key, prefix);
+          }
+          selected.set(path, id);
+        }
+      }
+    }
+    level = next;
   }
   if (!input.claims.every((path) => selected.has(path))) throw refuse();
   return selected;
@@ -210,8 +234,10 @@ async function readBase(input: ExportInput) {
     GIT_OPTIONAL_LOCKS: "0",
     GIT_DIR: git.path,
   };
+  const deadline = performance.now() + 5_000;
   const signal = AbortSignal.timeout(5_000);
-  const run = async (args: ReadonlyArray<string>, stdin = "") => {
+  const run = async (args: ReadonlyArray<string>, maxBuffer: number, stdin = "") => {
+    if (performance.now() >= deadline) throw refuse();
     const pending = exec(
       "/usr/bin/git",
       [
@@ -229,28 +255,42 @@ async function readBase(input: ExportInput) {
         encoding: "buffer",
         signal,
         killSignal: "SIGKILL",
-        maxBuffer: MAX_GIT_OUTPUT,
+        maxBuffer,
       },
     );
     pending.child.stdin?.on("error", () => undefined).end(stdin);
     return (await pending).stdout;
   };
 
-  await run(["init", "--bare", "--quiet", "--template=", "--object-format=sha1"]);
-  // Expose only object storage. The temporary repository owns objects/info.
+  const readObjects = async (
+    ids: ReadonlyArray<string>,
+    kind: "blob" | "commit" | "tree",
+    maxBytes: number,
+  ) => {
+    const batch = await run(
+      ["cat-file", "--batch"],
+      maxBytes + 66 * ids.length,
+      ids.join("\n") + "\n",
+    );
+    const result = readBatch(batch, ids, kind, maxBytes);
+    if (performance.now() >= deadline) throw refuse();
+    return result;
+  };
+
+  await run(["init", "--bare", "--quiet", "--template=", "--object-format=sha1"], 4096);
+  // A same-user process can swap folders after inspection, so verify object IDs against the bytes read.
   const localObjects = NodePath.join(git.path, "objects");
-  await NodeFSP.rmdir(NodePath.join(localObjects, "pack"));
-  for (const name of [
-    "pack",
-    ...(await NodeFSP.readdir(objects)).filter((name) => /^[a-f0-9]{2}$/.test(name)),
-  ]) {
-    await NodeFSP.symlink(NodePath.join(objects, name), NodePath.join(localObjects, name), "dir");
+  for (const name of await NodeFSP.readdir(objects)) {
+    if (name !== "pack" && !/^[a-f0-9]{2}$/.test(name)) continue;
+    const path = NodePath.join(objects, name);
+    const local = NodePath.join(localObjects, name);
+    await checkObjectFolder(path);
+    if (name === "pack") await NodeFSP.rmdir(local);
+    await NodeFSP.symlink(path, local, "dir");
   }
 
-  const commitBatch = await run(["cat-file", "--batch"], input.baseCommit + "\n");
-  const commit = readBatch(commitBatch, [input.baseCommit], "commit", MAX_FILE_BYTES).get(
-    input.baseCommit,
-  );
+  const { objects: commits } = await readObjects([input.baseCommit], "commit", MAX_FILE_BYTES);
+  const commit = commits.get(input.baseCommit);
   const treeHeader = commit?.toString("latin1", 0, 46);
   if (
     !treeHeader?.startsWith("tree ") ||
@@ -259,30 +299,31 @@ async function readBase(input: ExportInput) {
   )
     throw refuse();
   const rootId = treeHeader.slice(5, 45);
-  const tree = await run(["ls-tree", "-rtz", rootId]);
-  const selected = selectExport(tree, rootId, input);
-  const ids = [...selected.values()];
-  const batch = await run(["cat-file", "--batch"], ids.join("\n") + "\n");
-  const blobs = readBatch(batch, ids, "blob", MAX_FILE_BYTES);
+  const selected = await selectExport(rootId, input, (ids, maxBytes) =>
+    readObjects(ids, "tree", maxBytes),
+  );
+  const { objects: blobs } = await readObjects([...selected.values()], "blob", MAX_TOTAL_BYTES);
 
-  return [...selected].map(([path, objectId]) => {
-    const bytes = blobs.get(objectId)!;
-    const text = utf8.decode(bytes);
-    if (
-      bytes.includes(0) ||
-      /^\uFEFF?version https:\/\/(?:git-lfs\.github\.com|hawser\.github\.com)\/spec\/v1(?:\r?\n|$)/.test(
-        text,
+  return [...selected]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([path, objectId]) => {
+      const bytes = blobs.get(objectId)!;
+      const text = utf8.decode(bytes);
+      if (
+        bytes.includes(0) ||
+        /^\uFEFF?version https:\/\/(?:git-lfs\.github\.com|hawser\.github\.com)\/spec\/v1(?:\r?\n|$)/.test(
+          text,
+        )
       )
-    )
-      throw refuse();
-    const entry: ExportEntry = {
-      path,
-      objectId,
-      sha256: NodeCrypto.createHash("sha256").update(bytes).digest("hex"),
-      claimed: input.claims.includes(path),
-    };
-    return { entry, bytes };
-  });
+        throw refuse();
+      const entry: ExportEntry = {
+        path,
+        objectId,
+        sha256: NodeCrypto.createHash("sha256").update(bytes).digest("hex"),
+        claimed: input.claims.includes(path),
+      };
+      return { entry, bytes };
+    });
 }
 
 async function writeExport(destination: string, files: Awaited<ReturnType<typeof readBase>>) {
@@ -344,6 +385,7 @@ export async function exportOpenCodePrivateFiles(
 ): Promise<ReadonlyArray<ExportEntry>> {
   try {
     if (
+      !NodePath.isAbsolute(input.destination) ||
       !oid.test(input.baseCommit) ||
       input.claims.length < 1 ||
       input.claims.length > 20 ||

@@ -135,7 +135,124 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private base e
     const linked = NodePath.join(f.path, "linked");
     f.git("worktree", "add", "--quiet", "--detach", linked, f.initial);
     f.git("repack", "-ad");
+    expect(NodeFS.readdirSync(NodePath.join(f.cwd, ".git/objects")).sort()).toEqual([
+      "info",
+      "pack",
+    ]);
     expect(await f.run(f.initial, { cwd: linked })).toHaveLength(1);
+  });
+
+  it("reads only loose objects with no pack directory", async () => {
+    using f = fixture();
+    NodeFS.rmdirSync(NodePath.join(f.cwd, ".git/objects/pack"));
+    expect(await f.run(f.initial)).toHaveLength(1);
+  });
+
+  it.each(["commondir", "pack directory", "loose directory", "pack files", "loose file"])(
+    "refuses a symlink at the %s",
+    async (kind) => {
+      using f = fixture();
+      const gitDir = NodePath.join(f.cwd, ".git");
+      const objects = NodePath.join(gitDir, "objects");
+      const moveAndLink = (path: string) => {
+        const target = NodePath.join(f.path, NodePath.basename(path));
+        NodeFS.renameSync(path, target);
+        NodeFS.symlinkSync(target, path);
+      };
+      if (kind === "commondir") {
+        const link = NodePath.join(f.path, "common");
+        NodeFS.symlinkSync(gitDir, link);
+        NodeFS.writeFileSync(NodePath.join(gitDir, "commondir"), link + "\n");
+      } else if (kind === "pack directory" || kind === "pack files") {
+        f.git("repack", "-ad");
+        const pack = NodePath.join(objects, "pack");
+        if (kind === "pack directory") moveAndLink(pack);
+        else for (const name of NodeFS.readdirSync(pack)) moveAndLink(NodePath.join(pack, name));
+      } else {
+        const fanout = NodePath.join(objects, f.initial.slice(0, 2));
+        moveAndLink(
+          kind === "loose directory" ? fanout : NodePath.join(fanout, f.initial.slice(2)),
+        );
+      }
+      await f.rejects();
+    },
+  );
+
+  it.each([
+    [
+      "capitalized words",
+      ["src/DOCs.ts", "src/APILOGs.ts", "src/XMLSPEC.ts", "src/DOcs.ts", "src/DOCs/Guide.ts"],
+    ],
+    [
+      "non-ASCII names",
+      [
+        "src/F\u0130XTURE.ts",
+        "src/te\u017Ft.ts",
+        "src/\uFB01xture.ts",
+        "src/t\u200Best.ts",
+        "src/te\u0301st.ts",
+        "src/t\u0435st.ts",
+        "src/node\u200B_modules/Pkg.ts",
+        "src/Caf\u00e9.ts",
+        "src/Cafe\u0301.ts",
+      ],
+    ],
+  ] as const)("omits %s and refuses claims on them", async (_kind, paths) => {
+    using f = fixture();
+    for (const path of paths) f.write(path, "blocked");
+    const base = f.commit();
+    for (const path of paths) await f.rejects(base, { claims: [path] });
+    expect((await f.run(base)).map((entry) => entry.path)).toEqual([label]);
+  });
+
+  it("skips a 200,000-file tree outside the roots and enforces the tree budget inside them", async () => {
+    using f = fixture();
+    const blob = f.git("rev-parse", f.initial + ":" + label);
+    const record = "100644 blob " + blob + "\t" + "a".repeat(60);
+    const unrelated = f.gitInput(
+      Array.from({ length: 200_000 }, (_, index) => record + index + ".txt\n").join(""),
+      "mktree",
+    );
+    const src = f.git("rev-parse", f.initial + ":src");
+    const root = f.gitInput(
+      "040000 tree " + src + "\tsrc\n040000 tree " + unrelated + "\tunrelated\n",
+      "mktree",
+    );
+    const base = f.git("commit-tree", root, "-m", "Example");
+    await f.rejects(base, { roots: ["src", "unrelated"] });
+    expect((await f.run(base)).map((entry) => entry.path)).toEqual([label]);
+  });
+
+  it.each(["inside", "outside"])("omits non-UTF-8 names %s the allowed root", async (scope) => {
+    using f = fixture();
+    const blob = f.git("rev-parse", f.initial + ":" + label);
+    const record = "100644 blob " + blob + "\t";
+    const child = f.gitInput(
+      Buffer.concat([
+        Buffer.from(`${record}Label.ts\0${record}`),
+        Buffer.from([0xff, 0xfe]),
+        Buffer.from(".ts\0"),
+      ]),
+      "mktree",
+      "-z",
+    );
+    const src = scope === "inside" ? child : f.git("rev-parse", f.initial + ":src");
+    const root = f.gitInput(
+      "040000 tree " + src + "\tsrc\n040000 tree " + child + "\tother\n",
+      "mktree",
+    );
+    expect(
+      (await f.run(f.git("commit-tree", root, "-m", "Example"))).map((entry) => entry.path),
+    ).toEqual([label]);
+  });
+
+  it("walks ancestors of a nested root and selects only files below it", async () => {
+    using f = fixture();
+    const path = "src/ui/View.ts";
+    f.write(path, "view");
+    expect(
+      (await f.run(f.commit(), { roots: ["src/ui"], claims: [path] })).map((entry) => entry.path),
+    ).toEqual([path]);
   });
 
   it.each([
@@ -173,7 +290,6 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private base e
 
   it.each([
     ["case", "src/Title.ts", "src/title.ts"],
-    ["Unicode normalization", "src/Caf\u00e9.ts", "src/Cafe\u0301.ts"],
     ["parent directory case", "src/Panel/Left.ts", "src/panel/Right.ts"],
     ["file and directory", "src/box.ts", "src/BOX.ts/Inside.ts"],
   ] as const)("refuses a %s collision", async (_kind, first, second) => {
@@ -255,6 +371,12 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private base e
     expect(NodeFS.statSync(NodePath.join(f.destination, label)).size).toBe(256 * 1024);
   });
 
+  it("refuses a blob over the Git output budget", async () => {
+    using f = fixture();
+    f.write(label, Buffer.alloc(15 * 1024 * 1024, 0x61));
+    await f.rejects(f.commit());
+  });
+
   it("accepts 8 MiB of exported content and counts repeated blobs toward the cap", async () => {
     using f = fixture();
     const bytes = "a".repeat(256 * 1024);
@@ -268,7 +390,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private base e
 
   it("accepts a 512-byte path and refuses a 513-byte path", async () => {
     using f = fixture();
-    const stem = "src/" + "é".repeat(120) + "/" + "a".repeat(240) + "/";
+    const stem = "src/" + "a".repeat(240) + "/" + "a".repeat(240) + "/";
     const path = stem + "b".repeat(23) + ".ts";
     expect(Buffer.byteLength(path)).toBe(512);
     f.write(path, "panel");
@@ -334,6 +456,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private base e
   it("refuses nonempty, symlink, missing and wrong-mode destinations", async () => {
     using f = fixture();
     const link = NodePath.join(f.path, "link");
+    await f.rejects(f.initial, { destination: NodePath.relative(process.cwd(), f.destination) });
     NodeFS.symlinkSync(f.destination, link);
     await f.rejects(f.initial, { destination: link + "/" });
     await f.rejects(f.initial, { destination: NodePath.join(f.path, "missing") });
