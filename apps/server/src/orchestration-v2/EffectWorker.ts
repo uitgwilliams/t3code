@@ -4,6 +4,7 @@ import type {
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
 import { causeErrorTag, errorTag } from "@t3tools/shared/observability";
+import { derive as deriveIds } from "@t3tools/provider-core/server/IdAllocator";
 import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
@@ -25,6 +26,10 @@ import {
   orchestrationEffectClaimsTotal,
   orchestrationEffectQueueWait,
 } from "../observability/Metrics.ts";
+import {
+  isOpenCodePrivateChildThread,
+  OpenCodePrivateRefusalError,
+} from "../provider/OpenCodePrivateAdmission.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as ResourceCleanupService from "./ResourceCleanupService.ts";
 import { DelegateLaunches, type LaunchSlot } from "./DelegateLaunches.ts";
@@ -54,6 +59,7 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
 ) {}
 
 const isOrchestrationEffectExecutionError = Schema.is(OrchestrationEffectExecutionError);
+const isOpenCodePrivateRefusalError = Schema.is(OpenCodePrivateRefusalError);
 
 /**
  * Do not apply this to `provider-turn.restart`: that compound effect also runs
@@ -98,7 +104,7 @@ export interface OrchestrationEffectExecutorV2Shape {
         update: Parameters<EffectOutbox.EffectOutboxV2Shape["updateSendAttempt"]>[1],
       ) => Effect.Effect<void>;
     },
-  ) => Effect.Effect<void, OrchestrationEffectExecutionError>;
+  ) => Effect.Effect<void, OrchestrationEffectExecutionError | OpenCodePrivateRefusalError>;
 }
 
 export class OrchestrationEffectExecutorV2 extends Context.Service<
@@ -246,8 +252,105 @@ export const layerExecutor: Layer.Layer<
         });
       },
     );
+    const executePrivate: (
+      effect: EffectOutbox.OrchestrationEffectV2,
+      launchSlot: LaunchSlot | undefined,
+    ) => ReturnType<OrchestrationEffectExecutorV2Shape["execute"]> = Effect.fn(
+      "OrchestrationEffectExecutorV2.executePrivate",
+    )(function* (effect, launchSlot) {
+      const { threadId, commandId, request } = effect;
+      const refusal = new OpenCodePrivateRefusalError({ reason: "private-one-turn-only" });
+      const checkFailed = new OpenCodePrivateRefusalError({ reason: "private-check-failed" });
+      const runId =
+        request.type === "provider-turn.start" || request.type === "provider-turn.restart"
+          ? request.runId
+          : request.type === "provider-runtime.continue"
+            ? request.sourceRunId
+            : request.type === "provider-session.detach"
+              ? request.handoffRunId
+              : undefined;
+      const run =
+        runId === undefined
+          ? undefined
+          : yield* projectionStore.getRun(threadId, runId).pipe(Effect.mapError(() => checkFailed));
+      const settle = (error: OpenCodePrivateRefusalError) =>
+        run?.status === "starting" && run.activeAttemptId !== null && run.rootNodeId !== null
+          ? providerTurnStart
+              .failStartingRun({
+                threadId,
+                runId: run.id,
+                attemptId: run.activeAttemptId,
+                rootNodeId: run.rootNodeId,
+                message: error.reason,
+              })
+              .pipe(Effect.mapError(() => checkFailed))
+          : Effect.void;
+      // Private delegations always prepare a worktree. Only their original release can send.
+      const releaseSuffix = ":release";
+      const admissionCommandId =
+        commandId.length > releaseSuffix.length && commandId.endsWith(releaseSuffix)
+          ? CommandId.make(commandId.slice(0, -releaseSuffix.length))
+          : undefined;
+      if (
+        request.type === "provider-turn.start" &&
+        effect.attemptCount === 1 &&
+        admissionCommandId !== undefined &&
+        deriveIds.delegatedTaskThread({ commandId: admissionCommandId }) === threadId &&
+        effect.id === `effect:${commandId}:provider-turn.start:${request.runId}` &&
+        run?.status === "starting" &&
+        run.ordinal === 1 &&
+        run.activeAttemptId === deriveIds.runAttempt({ runId: run.id, attemptOrdinal: 1 }) &&
+        run.startedAt === null &&
+        run.userMessageId === deriveIds.delegatedTaskMessage({ commandId: admissionCommandId })
+      ) {
+        return yield* providerTurnStart
+          .start({ threadId, runId: run.id, willRetry: false, launchSlot })
+          .pipe(
+            Effect.catchCauseIf(
+              (cause) => !Cause.hasInterruptsOnly(cause),
+              () => settle(checkFailed).pipe(Effect.andThen(Effect.fail(checkFailed))),
+            ),
+            Effect.mapError(() => checkFailed),
+          );
+      }
+      yield* settle(refusal);
+      if (
+        request.type === "provider-runtime.continue" &&
+        run?.ordinal === 1 &&
+        run.restartContinuationOfRunId === undefined
+      ) {
+        yield* threads
+          .recoverDelegatedTask(threadId, { sourceRunId: run.id })
+          .pipe(Effect.mapError(() => checkFailed));
+      }
+      return yield* refusal;
+    });
     return OrchestrationEffectExecutorV2.of({
       execute: Effect.fn("OrchestrationEffectExecutorV2.execute")(function (effect, options) {
+        if (isOpenCodePrivateChildThread(effect.threadId)) {
+          const request = effect.request;
+          switch (request.type) {
+            case "provider-session.detach":
+              if (
+                request.handoffRunId !== undefined ||
+                request.handoffProviderThread !== undefined
+              ) {
+                return executePrivate(effect, options?.launchSlot);
+              }
+              break;
+            case "provider-turn.interrupt":
+            case "checkpoint.capture":
+            case "scheduled-tasks.cleanup":
+            case "terminal.cleanup":
+            case "preview.cleanup":
+            case "attachment.cleanup":
+            case "thread-content.purge":
+            case "delegated-tasks.stop":
+              break;
+            default:
+              return executePrivate(effect, options?.launchSlot);
+          }
+        }
         const willRetry = options?.willRetry ?? false;
         const beforeNativeRetry = options?.updateSendAttempt?.("native-retry");
         switch (effect.request.type) {
@@ -868,7 +971,7 @@ const DELEGATED_TASKS_STOP_TIMEOUT = Duration.seconds(30);
 
 const boundExecution =
   (effect: EffectOutbox.OrchestrationEffectV2) =>
-  (execution: Effect.Effect<void, OrchestrationEffectExecutionError>) =>
+  (execution: ReturnType<OrchestrationEffectExecutorV2Shape["execute"]>) =>
     effect.request.type === "delegated-tasks.stop"
       ? execution.pipe(
           Effect.timeoutOrElse({
@@ -1126,6 +1229,14 @@ export const layerWithOptions = (
             }).pipe(Effect.onError((cause) => recoverPostSuccessSettlement(effect, cause)));
           }
 
+          const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
+          if (isOpenCodePrivateRefusalError(failure)) {
+            yield* Effect.logWarning(failure.reason);
+            const failed = yield* retryWhileLocked(
+              outbox.fail({ effectId: effect.id, workerId, error: failure.reason }),
+            );
+            return failed || (yield* wasCancelled(effect.id));
+          }
           const error = Cause.pretty(exit.cause);
           const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
           if (effect.request.type !== "provider-runtime.continue") {
@@ -1137,7 +1248,6 @@ export const layerWithOptions = (
               error,
             });
           } else if (!Cause.hasInterruptsOnly(exit.cause)) {
-            const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
             yield* Effect.logWarning("orchestration-v2.restart-continuation.failed", {
               effectId: effect.id,
               threadId: effect.threadId,

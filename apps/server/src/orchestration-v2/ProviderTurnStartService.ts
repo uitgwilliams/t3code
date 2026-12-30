@@ -62,6 +62,10 @@ import type * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import {
+  isOpenCodePrivateChildThread,
+  OpenCodePrivateRefusalError,
+} from "../provider/OpenCodePrivateAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   makeFindRemovedWorktree,
@@ -4172,6 +4176,9 @@ export const layer: Layer.Layer<
             (yield* hasPendingWork(runningProviderThread))
           )
             return undefined;
+          if (isOpenCodePrivateChildThread(run.threadId)) {
+            return yield* new OpenCodePrivateRefusalError({ reason: "private-one-turn-only" });
+          }
           yield* Effect.logWarning("Recovering provider context in a fresh native session", {
             driver: session.driver,
             providerThreadId: providerThread.id,
@@ -4258,7 +4265,8 @@ export const layer: Layer.Layer<
           return recoveredThread;
         },
         Effect.mapError((cause) =>
-          cause._tag === "ProviderAdapterTurnStartError"
+          cause._tag === "ProviderAdapterTurnStartError" ||
+          cause._tag === "OpenCodePrivateRefusalError"
             ? cause
             : new ProviderAdapter.ProviderAdapterTurnStartError({
                 driver: session.driver,

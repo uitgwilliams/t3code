@@ -49,6 +49,7 @@ import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import type { OpenCodePrivateRefusalError } from "../provider/OpenCodePrivateAdmission.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import { ThreadViewers } from "./ThreadViewers.ts";
 import { isEndedProviderTurn, withTerminalTurnUsage } from "./turnTokenUsage.ts";
@@ -778,7 +779,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
     error: ProviderAdapter.ProviderAdapterError,
   ) => Effect.Effect<
     OrchestrationV2ProviderThread | undefined,
-    ProviderAdapter.ProviderAdapterError
+    ProviderAdapter.ProviderAdapterError | OpenCodePrivateRefusalError
   >;
   readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
   readonly modelSelection: ModelSelection;
@@ -2887,11 +2888,17 @@ export const layer: Layer.Layer<
               Effect.forkDetach,
             ),
           ),
-          Effect.catchCause((cause) =>
-            Effect.logError("orchestration V2 provider turn start failed", {
-              runId: input.run.id,
-              cause,
-            }).pipe(
+          Effect.catchCause((cause) => {
+            const failure = Option.getOrUndefined(Cause.findErrorOption(cause));
+            const refusal = failure?._tag === "OpenCodePrivateRefusalError" ? failure : undefined;
+            return (
+              refusal === undefined
+                ? Effect.logError("orchestration V2 provider turn start failed", {
+                    runId: input.run.id,
+                    cause,
+                  })
+                : Effect.logError(refusal.reason)
+            ).pipe(
               Effect.andThen(launches.finish(input.attempt.id, false)),
               Effect.andThen(Fiber.interrupt(providerEventFiber)),
               Effect.andThen(Ref.get(latestProviderThread)),
@@ -2912,10 +2919,12 @@ export const layer: Layer.Layer<
                           },
                           openRunOwnedSubagents: openSubagents,
                           terminal: makeFailedTerminalEvent(
-                            makeProviderFailure({
-                              cause: Cause.squash(cause),
-                              class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
-                            }),
+                            refusal === undefined
+                              ? makeProviderFailure({
+                                  cause: Cause.squash(cause),
+                                  class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
+                                })
+                              : makeProviderFailure({ message: refusal.reason, retryable: false }),
                             latestItemOrdinal + 1,
                           ),
                           failureItemPersisted: false,
@@ -2934,8 +2943,8 @@ export const layer: Layer.Layer<
                     cause: { start: cause, write: writeCause },
                   }),
               ),
-            ),
-          ),
+            );
+          }),
         );
       }),
     } satisfies RunExecutionServiceV2Shape);

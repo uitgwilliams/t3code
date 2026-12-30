@@ -20,12 +20,14 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type {
   OrchestrationV2AppThread,
+  OrchestrationV2Command,
   OrchestrationV2DomainEvent,
   OrchestrationV2Run,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as DateTime from "effect/DateTime";
+import * as Ref from "effect/Ref";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { ServerActivation } from "../serverActivation.ts";
@@ -33,16 +35,18 @@ import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import * as Option from "effect/Option";
 import * as Deferred from "effect/Deferred";
-import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Statement from "effect/sql/Statement";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { OPENCODE_PRIVATE_COMMAND_PREFIX } from "../provider/OpenCodePrivateAdmission.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -52,6 +56,10 @@ import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as ProviderRuntimeRecovery from "./ProviderRuntimeRecoveryService.ts";
 import { restartContinuationRun } from "./RestartContinuation.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
+import {
+  makeCapturingCodexAdapter,
+  type CapturedTurn,
+} from "../../testkit/CapturingCodexAdapter.ts";
 import type { TurnTokenUsage } from "@t3tools/contracts/providerRuntime";
 
 const layerTest = Layer.mergeAll(
@@ -2187,12 +2195,19 @@ const startThread = Effect.fnUntraced(function* (threadId: ThreadId) {
   });
 });
 
-const delegate = Effect.fnUntraced(function* (parentThreadId: ThreadId) {
+const delegate = Effect.fnUntraced(function* (
+  parentThreadId: ThreadId,
+  commandId = CommandId.make("delegate"),
+  workspaceStrategy?: Extract<
+    OrchestrationV2Command,
+    { type: "delegated_task.request" }
+  >["workspaceStrategy"],
+) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const parentRun = (yield* orchestrator.getThreadProjection(parentThreadId)).runs[0]!;
   yield* orchestrator.dispatch({
     type: "delegated_task.request",
-    commandId: CommandId.make("delegate"),
+    commandId,
     parentThreadId,
     parentRunId: parentRun.id,
     parentNodeId: parentRun.rootNodeId!,
@@ -2203,9 +2218,295 @@ const delegate = Effect.fnUntraced(function* (parentThreadId: ThreadId) {
     completionWake: "always",
     createdBy: "agent",
     creationSource: "mcp",
+    ...(workspaceStrategy === undefined ? {} : { workspaceStrategy }),
   });
   return (yield* orchestrator.getThreadProjection(parentThreadId)).subagents[0]!.childThreadId!;
 });
+
+const privateDelegationId = CommandId.make(
+  `${OPENCODE_PRIVATE_COMMAND_PREFIX}delegate-task:example`,
+);
+
+it.effect.each(["unaccepted", "in progress", "stored resend", "stored continuation"] as const)(
+  "startup terminalizes a private child with %s and delivers its result",
+  (scenario) =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+      const sink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const parent = ThreadId.make("example-parent");
+      yield* startThread(parent);
+      const child = yield* delegate(parent, privateDelegationId);
+      const { runs } = yield* orchestrator.getThreadProjection(child);
+      const run = runs[0]!;
+      const now = yield* DateTime.now;
+      const eventBase = { threadId: child, runId: run.id, occurredAt: now };
+      if (scenario === "in progress") {
+        yield* sink.write({
+          events: [
+            {
+              ...eventBase,
+              id: EventId.make("running-run"),
+              type: "run.updated",
+              payload: { ...run, status: "running", startedAt: now },
+            },
+            {
+              ...eventBase,
+              id: EventId.make("running-turn"),
+              type: "provider-turn.updated",
+              payload: {
+                id: ProviderTurnId.make("example-turn"),
+                providerThreadId: run.providerThreadId!,
+                nodeId: run.rootNodeId!,
+                runAttemptId: run.activeAttemptId,
+                nativeTurnRef: null,
+                ordinal: 1,
+                status: "running",
+                startedAt: now,
+                completedAt: null,
+              },
+            },
+          ],
+        });
+      }
+      if (scenario === "stored resend" || scenario === "stored continuation") {
+        const resend = scenario === "stored resend";
+        const commandId = CommandId.make(
+          resend ? `command:restart-resend:${run.id}` : "example-continuation",
+        );
+        yield* sink.writeWithEffects({
+          events: [],
+          effects: [
+            {
+              id: resend ? "example-resend" : `effect:restart-continuation:${run.id}`,
+              commandId,
+              threadId: child,
+              request: resend
+                ? { type: "provider-turn.start", runId: run.id }
+                : { type: "provider-runtime.continue", sourceRunId: run.id },
+            },
+          ],
+        });
+      }
+      yield* recovery.prepareForShutdown;
+      yield* recovery.recover;
+      yield* orchestrator.recoverDelegatedTasks;
+      const recovered = yield* orchestrator.getThreadProjection(child);
+      assert.deepEqual(
+        recovered.runs.map(({ status }) => status),
+        ["failed"],
+      );
+      assert.equal(
+        recovered.turnItems.find((item) => item.type === "error")?.failure.message,
+        "private-one-turn-only",
+      );
+      const original = yield* outbox.get(
+        `effect:${privateDelegationId}:provider-turn.start:${run.id}`,
+      );
+      const resends = yield* outbox.listByCommandId(
+        CommandId.make(`command:restart-resend:${run.id}`),
+      );
+      const continued = yield* outbox.get(`effect:restart-continuation:${run.id}`);
+      assert.lengthOf(resends, scenario === "stored resend" ? 1 : 0);
+      assert.equal(Option.isSome(continued), scenario === "stored continuation");
+      for (const row of [Option.getOrThrow(original), ...resends, ...Option.toArray(continued)]) {
+        assert.equal(row.status, "cancelled");
+        assert.equal(row.lastError, "private-one-turn-only");
+      }
+      const task = (yield* orchestrator.getThreadProjection(parent)).subagents[0]!;
+      assert.equal(task.status, "failed");
+      assert.isNotNull(task.result);
+    }).pipe(
+      Effect.provide(
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "private-startup" },
+          ProviderAdapterRegistry.layerFromAdapters([adapter]),
+          { runEffectWorker: false, continueThreadsAfterServerUpdate: true },
+        ),
+      ),
+    ),
+);
+
+it.effect.each([
+  "success",
+  "session open fails",
+  "native loss",
+  "second claim",
+  "second run",
+  "live continuation",
+] as const)("private prepared release handles %s with at most one provider attempt", (scenario) =>
+  Effect.gen(function* () {
+    const captured = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+    const logs: string[] = [];
+    const provider = makeCapturingCodexAdapter(captured, { response: "Done", modelSelection });
+    const providerStarts: ThreadId[] = [];
+    const observedProvider: ProviderAdapter.ProviderAdapter["Service"] = {
+      ...provider,
+      openSession: (input) =>
+        scenario === "session open fails"
+          ? Effect.fail(
+              new ProviderAdapter.ProviderAdapterOpenSessionError({
+                driver,
+                providerSessionId: input.providerSessionId,
+              }),
+            )
+          : provider.openSession(input).pipe(
+              Effect.map((session) => ({
+                ...session,
+                ensureThread: (request) =>
+                  session.ensureThread(request).pipe(
+                    Effect.map((thread) =>
+                      request.forceNewNativeThread && thread.nativeThreadRef !== null
+                        ? {
+                            ...thread,
+                            nativeThreadRef: { ...thread.nativeThreadRef, nativeId: "replacement" },
+                          }
+                        : thread,
+                    ),
+                  ),
+                startTurn: (request) =>
+                  Effect.suspend(() => {
+                    providerStarts.push(request.threadId);
+                    return scenario === "native loss" && providerStarts.length === 1
+                      ? Effect.fail(
+                          new ProviderAdapter.ProviderAdapterTurnStartError({
+                            driver,
+                            threadId: request.threadId,
+                            providerThreadId: request.providerThread.id,
+                            runId: request.runId,
+                            cause: {
+                              _tag: "AcpTransportError",
+                              detail: "example transport diagnostics",
+                            },
+                            refusedBeforePrompt: true,
+                          }),
+                        )
+                      : session.startTurn(request);
+                  }),
+              })),
+            ),
+    };
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const parent = ThreadId.make("example-parent");
+      yield* startThread(parent);
+      const child = yield* delegate(parent, privateDelegationId, {
+        type: "worktree",
+        baseRef: GitRefName.make("main"),
+      });
+      const { runs } = yield* orchestrator.getThreadProjection(child);
+      const run = runs[0]!;
+      const commandId = CommandId.make(`${privateDelegationId}:release`);
+      yield* orchestrator.dispatch({
+        type: "prepared-run.release",
+        commandId,
+        threadId: child,
+        runId: run.id,
+      });
+      yield* outbox.cancelUnsettled({
+        threadId: parent,
+        effectTypes: ["provider-turn.start"],
+        reason: "fixture",
+      });
+      const id =
+        scenario === "live continuation"
+          ? `effect:restart-continuation:${run.id}`
+          : `effect:${commandId}:provider-turn.start:${run.id}`;
+      if (scenario === "live continuation") {
+        yield* outbox.cancelUnsettled({
+          threadId: child,
+          effectTypes: ["provider-turn.start"],
+          reason: "fixture",
+        });
+        yield* outbox.enqueue([
+          {
+            id,
+            commandId: CommandId.make(`command:provider-exit-continuation:${run.id}`),
+            threadId: child,
+            request: {
+              type: "provider-runtime.continue",
+              sourceRunId: run.id,
+              cause: "provider_exit",
+            },
+          },
+        ]);
+      }
+      if (scenario === "second claim") {
+        const claim = Option.getOrThrow(
+          yield* outbox.claimNext({ workerId: "lost-worker", lane: "turns" }),
+        );
+        assert.equal(claim.id, id);
+        yield* outbox.retry({
+          effectId: id,
+          workerId: "lost-worker",
+          error: "fixture",
+          delayMs: 0,
+        });
+      }
+      if (scenario === "second run") {
+        const now = yield* DateTime.now;
+        yield* projections.apply({
+          id: EventId.make("second-run"),
+          type: "run.updated",
+          threadId: child,
+          runId: run.id,
+          occurredAt: now,
+          payload: { ...run, status: "starting", ordinal: 2 },
+        });
+      }
+      assert.isTrue(yield* worker.runOnce({ lane: "turns" }));
+      const effect = Option.getOrThrow(yield* outbox.get(id));
+      if (
+        scenario === "second claim" ||
+        scenario === "second run" ||
+        scenario === "live continuation"
+      ) {
+        assert.deepEqual(providerStarts, []);
+        assert.equal(effect.status, "failed");
+        assert.equal(effect.lastError, "private-one-turn-only");
+        assert.equal((yield* orchestrator.getThreadProjection(child)).runs[0]?.status, "failed");
+        if (scenario !== "second run") {
+          if (scenario === "second claim") yield* orchestrator.recoverDelegatedTasks;
+          assert.isNotNull((yield* orchestrator.getThreadProjection(parent)).subagents[0]?.result);
+        }
+        return;
+      }
+      assert.deepEqual(providerStarts, scenario === "session open fails" ? [] : [child]);
+      assert.equal(effect.status, "succeeded");
+      if (scenario === "native loss" || scenario === "session open fails") {
+        const projection = yield* orchestrator.getThreadProjection(child);
+        assert.equal(projection.runs[0]?.status, "failed");
+        if (scenario === "native loss") {
+          assert.equal(
+            projection.turnItems.find((item) => item.type === "error")?.failure.message,
+            "private-one-turn-only",
+          );
+          assert.include(logs.join("\n"), '"message":"private-one-turn-only"');
+          assert.notInclude(logs.join("\n"), "example transport diagnostics");
+        }
+        yield* orchestrator.recoverDelegatedTasks;
+        assert.isNotNull((yield* orchestrator.getThreadProjection(parent)).subagents[0]?.result);
+      } else {
+        const delivered = yield* Ref.get(captured);
+        assert.lengthOf(delivered, 1);
+        assert.isTrue(delivered[0]!.text.endsWith("\n\nreview"));
+      }
+    }).pipe(
+      Effect.provide([
+        Logger.layer([Logger.make((entry) => logs.push(Logger.formatJson.log(entry)))]),
+        ProviderReplayHarness.layerWithRegistry(
+          { name: "private-release" },
+          ProviderAdapterRegistry.layerFromAdapters([observedProvider]),
+          { runEffectWorker: false },
+        ),
+      ]),
+    );
+  }),
+);
 
 // What the lost process leaves: a finished parent, and a finished child whose helper still runs.
 const seedLostProcess = Effect.fnUntraced(function* (parentThreadId: ThreadId) {

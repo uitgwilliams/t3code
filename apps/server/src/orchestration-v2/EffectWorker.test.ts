@@ -9,10 +9,12 @@ import {
   ProviderTurnId,
   RunAttemptId,
   RunId,
+  RuntimeRequestId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts/baseSchemas";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { derive as deriveIds } from "@t3tools/provider-core/server/IdAllocator";
 import { VcsProcessExitError } from "@t3tools/contracts/vcs";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -22,6 +24,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as SqlError from "effect/sql/SqlError";
@@ -30,18 +33,21 @@ import * as TestClock from "effect/testing/TestClock";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import { OPENCODE_PRIVATE_COMMAND_PREFIX } from "../provider/OpenCodePrivateAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
+import { ProjectionStoreReadError } from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
 import * as RunFinalizationService from "./RunFinalizationService.ts";
 import * as RuntimeRequestService from "./RuntimeRequestService.ts";
 import * as ThreadManagementService from "./ThreadManagementService.ts";
+import * as ThreadTitleRegenerationService from "./ThreadTitleRegenerationService.ts";
 import { makePersistenceLayers } from "../../testkit/PersistenceLayers.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 
@@ -54,6 +60,10 @@ function makeExecutorLayer(input: {
   readonly continueAfterRestart?: boolean;
   readonly rollback?: CheckpointRollbackService.CheckpointRollbackServiceV2Shape["execute"];
   readonly steer?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["steer"];
+  readonly interrupt?: ProviderTurnControlService.ProviderTurnControlServiceV2Shape["interrupt"];
+  readonly wrapProjectionStore?: NonNullable<
+    ProviderReplayHarness.ProviderReplayLayerOptions["wrapProjectionStore"]
+  >;
   readonly decorateThreads: (
     threads: ThreadManagementService.ThreadManagementService["Service"],
   ) => ThreadManagementService.ThreadManagementService["Service"];
@@ -65,6 +75,9 @@ function makeExecutorLayer(input: {
     {
       databaseLayer: layerDatabase,
       runEffectWorker: false,
+      ...(input.wrapProjectionStore === undefined
+        ? {}
+        : { wrapProjectionStore: input.wrapProjectionStore }),
       settings:
         input.continueAfterRestart === true ? { continueThreadsAfterServerUpdate: true } : {},
     },
@@ -86,6 +99,7 @@ function makeExecutorLayer(input: {
       Effect.map(ProviderTurnControlService.ProviderTurnControlServiceV2, (control) => ({
         ...control,
         ...(input.steer === undefined ? {} : { steer: input.steer }),
+        ...(input.interrupt === undefined ? {} : { interrupt: input.interrupt }),
       })),
     ).pipe(
       Layer.provide(ProviderTurnControlService.layer),
@@ -113,9 +127,12 @@ function makeExecutorLayer(input: {
         execute: input.rollback ?? (() => Effect.void),
       }),
     ),
+    Layer.succeed(ThreadTitleRegenerationService.ThreadTitleRegenerationService, {
+      execute: () => Effect.void,
+    }),
   );
   return Layer.fresh(EffectWorker.layerExecutor).pipe(
-    Layer.provide(Layer.merge(baseRuntime, overrides)),
+    Layer.provideMerge(Layer.merge(baseRuntime, overrides)),
   );
 }
 
@@ -201,6 +218,185 @@ const lockedIndexMessage =
   "Git's index is locked. Wait for other Git operations to finish, then try again.";
 const rollbackCheckpointId = CheckpointId.make("checkpoint:effect-worker-rollback");
 const rollbackScopeId = CheckpointScopeId.make("checkpoint-scope:effect-worker-rollback");
+
+const examplePrivateThread = deriveIds.delegatedTaskThread({
+  commandId: CommandId.make(`${OPENCODE_PRIVATE_COMMAND_PREFIX}delegate-task:example`),
+});
+const controlTarget = {
+  providerSessionId: ProviderSessionId.make("example-session"),
+  providerThreadId,
+  providerTurnId: ProviderTurnId.make("example-turn"),
+};
+const privateRefusalEffects = [
+  { type: "provider-runtime.continue", sourceRunId: runId },
+  { type: "provider-turn.start", runId },
+  { type: "provider-turn.steer", ...controlTarget, messageId: MessageId.make("example-message") },
+  {
+    type: "provider-turn.restart",
+    ...controlTarget,
+    interruptedAttemptId: RunAttemptId.make("example-attempt"),
+    runId,
+  },
+  {
+    type: "provider-session.detach",
+    providerSessionId: controlTarget.providerSessionId,
+    handoffRunId: runId,
+  },
+  {
+    type: "provider-session.apply-model-selection",
+    ...controlTarget,
+    modelSelection: { instanceId: ProviderInstanceId.make("opencode"), model: "example-model" },
+  },
+  { type: "provider-session.apply-thread-title", title: "example confidential task" },
+  {
+    type: "runtime-request.respond",
+    providerSessionId: controlTarget.providerSessionId,
+    requestId: RuntimeRequestId.make("example-request"),
+    decision: "cancel",
+  },
+  {
+    type: "provider-thread.rollback",
+    providerThreadId,
+    checkpointId: rollbackCheckpointId,
+    scopeId: rollbackScopeId,
+  },
+  {
+    type: "thread-title.generate",
+    kind: { type: "initial", messageId: MessageId.make("example-message") },
+  },
+  { type: "thread-title.generate", kind: { type: "regenerate" } },
+] satisfies ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2>;
+
+it.effect.each([
+  ...privateRefusalEffects.map((request) => ({
+    request,
+    name: request.type,
+    reason: "private-one-turn-only",
+  })),
+  {
+    request: { type: "provider-turn.start", runId } as const,
+    name: "an unreadable run",
+    reason: "private-check-failed",
+  },
+])("private children fail $name once with fixed text", ({ request, reason }) => {
+  const logs: Array<ReturnType<typeof Logger.formatStructured.log>> = [];
+  const runtime = makeExecutorLayer({
+    decorateThreads: (threads) => threads,
+    wrapProjectionStore: (store) => ({
+      ...store,
+      getRun: () =>
+        reason === "private-check-failed"
+          ? Effect.fail(
+              new ProjectionStoreReadError({
+                threadId: examplePrivateThread,
+                cause: new Error("example workspace cause"),
+              }),
+            )
+          : Effect.undefined,
+    }),
+  });
+  return Effect.gen(function* () {
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const id = "effect:example-sensitive";
+    logs.length = 0;
+    yield* outbox.enqueue([
+      {
+        id,
+        commandId: CommandId.make("example-command"),
+        threadId: examplePrivateThread,
+        request,
+      },
+    ]);
+    assert.isTrue(yield* worker.runOnce());
+    const stored = Option.getOrThrow(yield* outbox.get(id));
+    assert.equal(stored.status, "failed");
+    assert.equal(stored.attemptCount, 1);
+    assert.equal(stored.lastError, reason);
+    assert.isFalse(yield* worker.runOnce());
+    assert.lengthOf(logs, 1);
+    assert.deepInclude(logs[0]!, { message: reason, annotations: {} });
+    assert.isUndefined(logs[0]!.cause);
+  }).pipe(
+    Effect.provide([
+      EffectWorker.layerWithOptions().pipe(Layer.provideMerge(runtime)),
+      Logger.layer([Logger.make((entry) => logs.push(Logger.formatStructured.log(entry)))], {
+        mergeWithExisting: false,
+      }),
+    ]),
+  );
+});
+
+it.effect("private children refuse new effect types by default", () =>
+  Effect.gen(function* () {
+    const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
+    const timestamp = DateTime.formatIso(yield* DateTime.now);
+    const result = yield* Effect.result(
+      Effect.suspend(() =>
+        executor.execute({
+          id: "effect:unknown",
+          commandId: CommandId.make("example-command"),
+          threadId: examplePrivateThread,
+          request: {
+            type: "example.future-effect",
+          } as unknown as EffectOutbox.OrchestrationEffectRequestV2,
+          status: "running",
+          attemptCount: 1,
+          availableAt: timestamp,
+          leaseOwner: "worker",
+          createdAt: timestamp,
+          updatedAt: timestamp,
+          completedAt: null,
+          lastError: null,
+        }),
+      ),
+    );
+    assert.equal(result._tag === "Failure" && result.failure.message, "private-one-turn-only");
+  }).pipe(Effect.provide(makeExecutorLayer({ decorateThreads: (threads) => threads }))),
+);
+
+it.effect("private children can interrupt a live turn and detach its session", () => {
+  const stopped: string[] = [];
+  const runtime = makeExecutorLayer({
+    interrupt: ({ providerTurnId }) =>
+      Effect.sync(() => {
+        stopped.push(providerTurnId);
+      }),
+    decorateThreads: (threads) => ({
+      ...threads,
+      dispatch: ({ type }) =>
+        Effect.sync(() => {
+          stopped.push(type);
+          return { sequence: 1, storedEvents: [] };
+        }),
+    }),
+  });
+  return Effect.gen(function* () {
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+    const effects = [
+      { id: "effect:stop", request: { type: "provider-turn.interrupt", ...controlTarget } },
+      {
+        id: "effect:detach",
+        request: {
+          type: "provider-session.detach",
+          providerSessionId: controlTarget.providerSessionId,
+        },
+      },
+    ] as const;
+    yield* outbox.enqueue(
+      effects.map((effect) => ({
+        ...effect,
+        commandId: CommandId.make("command:stop"),
+        threadId: examplePrivateThread,
+      })),
+    );
+    assert.equal(yield* worker.drain(), effects.length);
+    for (const { id } of effects)
+      assert.equal(Option.getOrThrow(yield* outbox.get(id)).status, "succeeded");
+    assert.deepEqual(stopped, [controlTarget.providerTurnId, "thread.background-work.settle"]);
+  }).pipe(Effect.provide(EffectWorker.layerWithOptions().pipe(Layer.provideMerge(runtime))));
+});
 
 it.effect("reports a rollback blocked by a held Git index lock only after the last attempt", () =>
   Effect.gen(function* () {
