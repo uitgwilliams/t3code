@@ -5,6 +5,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import { isOpenCodePrivateChildThread } from "./OpenCodePrivateAdmission.ts";
 
 export interface OpenCodePrivateAdmissionRecord {
   readonly admissionId: string;
@@ -95,6 +96,8 @@ const make = Effect.gen(function* () {
     insert: Effect.fn("OpenCodePrivateAdmissionStore.insert")(function* (
       r: OpenCodePrivateAdmissionRecord,
     ) {
+      if (!isOpenCodePrivateChildThread(r.threadId))
+        return yield* storeError("insert")("private-check-failed");
       const claimsJson = yield* encodeClaims(r.claims).pipe(Effect.mapError(storeError("insert")));
       const rows = yield* sql<{ readonly admission_id: string }>`
         INSERT INTO g3_opencode_private_admissions (

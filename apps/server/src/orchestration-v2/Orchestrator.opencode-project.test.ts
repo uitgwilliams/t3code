@@ -1,34 +1,51 @@
 import { it } from "@effect/vitest";
 import {
+  CheckpointId,
+  CheckpointScopeId,
   CommandId,
   EventId,
+  GuestMessageId,
+  GuestShareId,
   MessageId,
+  NodeId,
+  PlanId,
   ProjectId,
   ProviderSessionId,
+  RunId,
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2ServerCommand } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { SwitchWriterId } from "@t3tools/contracts/switchFence";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Effect from "effect/Effect";
+import * as DateTime from "effect/DateTime";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { expect, vi } from "vite-plus/test";
 
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import {
+  makeRun,
+  makeThread,
+  runEvent,
+  threadCreatedEvent,
+} from "../../testkit/PersistenceFixtures.ts";
 import {
   gitWithOrigin,
   layerOpenCodeConfig,
   publicOpenCodeOrigin,
 } from "../../testkit/OpenCodeProjectFixtures.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
+import { EventSinkV2 } from "./EventSink.ts";
 import { OrchestratorV2 } from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import { ProviderSessionManagerV2 } from "./ProviderSessionManager.ts";
@@ -36,6 +53,7 @@ import * as ProjectionStore from "./ProjectionStore.ts";
 import { ProjectionStoreV2 } from "./ProjectionStore.ts";
 import * as SwitchFence from "./SwitchFence.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import * as PrivateAdmissions from "../provider/OpenCodePrivateAdmissionStore.ts";
 import { VcsProcess } from "../vcs/VcsProcess.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 
@@ -181,6 +199,388 @@ const trialSelection = (mode: string) => ({
   ...selection,
   options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: mode }],
 });
+
+const admissionCommandId = CommandId.make("command:opencode-private:delegate-task:example");
+const privateChild = IdAllocator.derive.delegatedTaskThread({ commandId: admissionCommandId });
+const regularThread = ThreadId.make("thread:regular");
+const privateRun = RunId.make("run:first");
+const privateCommand = { commandId: CommandId.make("command:test"), threadId: privateChild };
+const forkSource = {
+  ...privateCommand,
+  ...user,
+  sourceThreadId: privateChild,
+  targetThreadId: regularThread,
+  sourcePoint: { type: "latest_stable" },
+} as const;
+
+const seedPrivateChild = (status: "completed" | "queued" = "completed") =>
+  Effect.gen(function* () {
+    const sink = yield* EventSinkV2;
+    const now = yield* DateTime.now;
+    yield* sink.write({
+      events: [
+        threadCreatedEvent(
+          "event:private:thread",
+          makeThread(privateChild, now, {
+            projectId: enrolled,
+            providerInstanceId: ordinary.instanceId,
+            modelSelection: ordinary,
+          }),
+          now,
+        ),
+        runEvent(
+          "event:private:run",
+          "run.created",
+          makeRun(privateChild, privateRun, now, {
+            status,
+            modelSelection: ordinary,
+            providerInstanceId: ordinary.instanceId,
+            userMessageId: IdAllocator.derive.delegatedTaskMessage({
+              commandId: admissionCommandId,
+            }),
+          }),
+          now,
+        ),
+      ],
+    });
+  });
+
+const privateRefusals = [
+  ["follow-up", { ...message(privateChild), ...privateCommand }],
+  [
+    "steer",
+    {
+      ...message(privateChild),
+      ...privateCommand,
+      dispatchMode: { type: "steer_active", targetRunId: privateRun },
+    },
+  ],
+  [
+    "queue",
+    { ...message(privateChild), ...privateCommand, dispatchMode: { type: "queue_after_active" } },
+  ],
+  ["retry preparation", { ...privateCommand, type: "prepared-run.retry", runId: privateRun }],
+  [
+    "release without admission command",
+    { ...privateCommand, type: "prepared-run.release", runId: privateRun },
+  ],
+  [
+    "release another run",
+    {
+      ...privateCommand,
+      type: "prepared-run.release",
+      commandId: CommandId.make(`${admissionCommandId}:release`),
+      runId: RunId.make("another-run"),
+    },
+  ],
+  [
+    "first run release without an admission",
+    {
+      ...privateCommand,
+      type: "prepared-run.release",
+      commandId: CommandId.make(`${admissionCommandId}:release`),
+      runId: privateRun,
+    },
+  ],
+  ["queue resume", { ...privateCommand, type: "queue.resume" }],
+  ["queue start", { ...privateCommand, type: "queued-run.start", runId: privateRun }],
+  [
+    "restart continuation",
+    { ...message(privateChild), ...privateCommand, restartContinuationOfRunId: privateRun },
+  ],
+  [
+    "usage limit continuation",
+    { ...message(privateChild), ...privateCommand, usageLimitContinuationOfRunId: privateRun },
+  ],
+  ["fork from child", { ...forkSource, type: "thread.fork" }],
+  [
+    "fork into child",
+    {
+      ...forkSource,
+      type: "thread.fork",
+      sourceThreadId: regularThread,
+      targetThreadId: privateChild,
+    },
+  ],
+  ["merge back from child", { ...forkSource, type: "thread.merge_back" }],
+  ["message from child", { ...message(regularThread), ...agent, senderThreadId: privateChild }],
+  [
+    "plan from child",
+    {
+      ...message(regularThread),
+      sourcePlanRef: { threadId: privateChild, planId: PlanId.make("example-plan") },
+    },
+  ],
+  [
+    "initial message from child",
+    {
+      ...create(regularThread, enrolled, ordinary),
+      ...agent,
+      initialMessage: { ...message(regularThread), senderThreadId: privateChild },
+    },
+  ],
+  [
+    "model change",
+    { ...privateCommand, type: "thread.model-selection.set", modelSelection: ordinary },
+  ],
+  ["provider switch", { ...privateCommand, type: "provider.switch", modelSelection: ordinary }],
+  [
+    "title regeneration",
+    { ...privateCommand, type: "thread.metadata.update", regenerateTitle: true },
+  ],
+  ["handoff", { ...privateCommand, type: "thread.handoff.update", expected: null, handoff: null }],
+  [
+    "rollback",
+    {
+      ...privateCommand,
+      type: "checkpoint.rollback",
+      scopeId: CheckpointScopeId.make("scope"),
+      checkpointId: CheckpointId.make("checkpoint"),
+    },
+  ],
+  [
+    "attachment",
+    {
+      ...message(privateChild),
+      ...privateCommand,
+      text: "Attach a file",
+      attachments: [
+        { type: "image", id: "test-image", name: "test.png", mimeType: "image/png", sizeBytes: 1 },
+      ],
+    },
+  ],
+  [
+    "guest message",
+    {
+      ...privateCommand,
+      type: "thread.guest-message.submit",
+      shareId: GuestShareId.make("share"),
+      guestMessageId: GuestMessageId.make("guest-message"),
+      text: "Hello",
+    },
+  ],
+  ["compact", { ...message(privateChild), ...privateCommand, text: "/compact" }],
+  [
+    "delegation from child",
+    {
+      ...agent,
+      ...modes,
+      type: "delegated_task.request",
+      commandId: privateCommand.commandId,
+      parentThreadId: privateChild,
+      parentRunId: privateRun,
+      parentNodeId: NodeId.make("node"),
+      task: "Do work",
+      modelSelection: ordinary,
+    },
+  ],
+  ["unlisted command", { ...privateCommand, type: "thread.active.reorder", orderKey: "a" }],
+] as const satisfies ReadonlyArray<readonly [string, OrchestrationV2ServerCommand]>;
+
+it.effect.each(privateRefusals.map(([route, command]) => ({ route, command })))(
+  "refuses private $route",
+  ({ command }) => {
+    const { layer, openSession } = fixture();
+    return Effect.gen(function* () {
+      yield* seedPrivateChild();
+      const orchestrator = yield* OrchestratorV2;
+      const error = yield* orchestrator.dispatch(command).pipe(Effect.flip);
+      expect(error.message).toBe("private-one-turn-only");
+      expect(openSession).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(layer));
+  },
+);
+
+it.effect.each(["missing", "off", "unreadable"] as const)(
+  "refuses a prefix-only child when the policy is %s",
+  (policy) => {
+    const { layer } = fixture();
+    return Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const file = path.join(home, ".config", "uit-agent", "opencode-private.json");
+      if (policy === "unreadable") yield* fs.makeDirectory(file, { recursive: true });
+      if (policy === "off") {
+        yield* fs.makeDirectory(path.dirname(file), { recursive: true });
+        yield* fs.writeFileString(file, '{"schema":1,"enabled":false}', { mode: 0o600 });
+      }
+      yield* seedPrivateChild();
+      const orchestrator = yield* OrchestratorV2;
+      const error = yield* orchestrator
+        .dispatch(message(privateChild))
+        .pipe(Effect.provideService(HostProcess.HomeDirectory, home), Effect.flip);
+      expect(error.message).toBe("private-one-turn-only");
+    }).pipe(Effect.provide(Layer.merge(layer, NodeServices.layer)));
+  },
+);
+
+const privateRequest = {
+  ...agent,
+  ...modes,
+  type: "delegated_task.request",
+  commandId: admissionCommandId,
+  parentThreadId: regularThread,
+  parentRunId: RunId.make("run:parent"),
+  parentNodeId: NodeId.make("node:parent"),
+  task: "Do work",
+  title: "OpenCode private task",
+  modelSelection: trialSelection("opencode-private-rw-v1"),
+  workspaceStrategy: {
+    type: "worktree",
+    baseRef: "c".repeat(40),
+    exactBase: true,
+    startFromOrigin: false,
+  },
+} as const;
+
+it.effect(
+  "refuses private delegation without an admission and fails closed on a missing table",
+  () => {
+    const { layer } = fixture();
+    return Effect.gen(function* () {
+      const orchestrator = yield* OrchestratorV2;
+      const sql = yield* SqlClient.SqlClient;
+      const missing = yield* orchestrator.dispatch(privateRequest).pipe(Effect.flip);
+      expect(missing.message).toBe("private-one-turn-only");
+      yield* sql`DROP TABLE g3_opencode_private_admissions`;
+      const unreadable = yield* orchestrator.dispatch(privateRequest).pipe(Effect.flip);
+      expect(unreadable.message).toBe("private-check-failed");
+      yield* orchestrator.dispatch(create(regularThread, enrolled, ordinary));
+      yield* orchestrator.dispatch(message(regularThread));
+    }).pipe(Effect.provide(Layer.merge(layer, SqlitePersistence.layerMemory)));
+  },
+);
+
+it.effect("refuses private queue promotion at restart", () => {
+  const { layer } = fixture();
+  return Effect.gen(function* () {
+    yield* seedPrivateChild("queued");
+    const store = yield* ProjectionStoreV2;
+    const orchestrator = yield* OrchestratorV2;
+    expect(yield* store.canStartQueuedRun(privateChild)).toBe(true);
+    expect(yield* orchestrator.resumeQueuedRuns).toBe(0);
+    expect((yield* store.getRun(privateChild, privateRun))?.status).toBe("queued");
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect("refuses private fenced switches and skips direct usage-limit arming", () => {
+  const { layer } = fixture();
+  return Effect.gen(function* () {
+    yield* seedPrivateChild();
+    const orchestrator = yield* OrchestratorV2;
+    const fence = yield* SwitchFence.SwitchFence;
+    for (const writerId of SwitchWriterId.literals) {
+      yield* fence.recordAck({ writerId, generation: 0 });
+    }
+    const receipt = yield* orchestrator.applySwitch({
+      requestId: "private-switch",
+      threadId: privateChild,
+      expected: ordinary,
+      target: selection,
+      generation: 0,
+    });
+    expect(receipt).toMatchObject({
+      state: "rejected",
+      reason: "target_unavailable",
+      detail: "private-one-turn-only",
+    });
+    yield* orchestrator.autoArmLimitRecovery({
+      commandId: CommandId.make("private-arm"),
+      threadId: privateChild,
+      limitRecovery: { runId: privateRun, resetAt: "2027-01-01T00:00:00.000Z", autoResume: true },
+    });
+    const { thread } = yield* orchestrator.getThreadProjection(privateChild);
+    expect(thread.limitRecovery ?? null).toBeNull();
+  }).pipe(Effect.provide(layer));
+});
+
+it.effect(
+  "admits only the original delegated first run, workspace preparation and passive cleanup",
+  () => {
+    const { layer, openSession } = fixture();
+    const admissions = PrivateAdmissions.layer.pipe(Layer.provide(SqlitePersistence.layerMemory));
+    return Effect.gen(function* () {
+      const orchestrator = yield* OrchestratorV2;
+      yield* orchestrator.dispatch(create(regularThread, enrolled, ordinary));
+      yield* orchestrator.dispatch(message(regularThread));
+      const parentRun = (yield* orchestrator.getThreadProjection(regularThread)).runs[0]!;
+      const request = {
+        ...privateRequest,
+        parentRunId: parentRun.id,
+        parentNodeId: parentRun.rootNodeId!,
+      };
+      const store = yield* PrivateAdmissions.OpenCodePrivateAdmissionStore;
+      yield* store.insert({
+        admissionId: "a".repeat(32),
+        receiptKey: "b".repeat(64),
+        threadId: privateChild,
+        commandId: admissionCommandId,
+        projectId: enrolled,
+        callerThreadId: regularThread,
+        taskSha256: "d".repeat(64),
+        baseCommit: privateRequest.workspaceStrategy.baseRef,
+        selectionJson: JSON.stringify(request.modelSelection),
+        requestedTargetSha256: "e".repeat(64),
+        policySha256: "f".repeat(64),
+        claims: [],
+        expiresAt: "2027-01-01T00:00:00.000Z",
+        createdAt: 0,
+      });
+      yield* orchestrator.dispatch(request);
+      const run = (yield* orchestrator.getThreadProjection(privateChild)).runs[0]!;
+      expect(run.status).toBe("preparing");
+      yield* orchestrator.dispatch({
+        threadId: privateChild,
+        runId: run.id,
+        commandId: CommandId.make(`${admissionCommandId}:progress:worktree`),
+        type: "prepared-run.progress",
+        phase: "worktree",
+      });
+      yield* orchestrator.dispatch({
+        threadId: privateChild,
+        commandId: CommandId.make(`${admissionCommandId}:workspace`),
+        type: "thread.metadata.update",
+        branch: "example",
+        worktreePath: "/workspace/enrolled",
+      });
+      yield* orchestrator.dispatch({
+        threadId: privateChild,
+        runId: run.id,
+        commandId: CommandId.make(`${admissionCommandId}:release`),
+        type: "prepared-run.release",
+      });
+      expect(
+        (yield* orchestrator.getThreadProjection(privateChild)).runs.map(({ status }) => status),
+      ).toEqual(["starting"]);
+      yield* orchestrator.dispatch({
+        ...privateCommand,
+        commandId: CommandId.make("interrupt"),
+        type: "run.interrupt",
+        runId: run.id,
+      });
+      yield* orchestrator.dispatch({
+        ...privateCommand,
+        commandId: CommandId.make("stop"),
+        type: "thread.stop",
+      });
+      yield* orchestrator.dispatch({
+        ...privateCommand,
+        commandId: CommandId.make("settle"),
+        type: "thread.settle",
+      });
+      yield* orchestrator.dispatch({
+        ...privateCommand,
+        commandId: CommandId.make("archive"),
+        type: "thread.archive",
+      });
+      const thread = (yield* orchestrator.getThreadProjection(privateChild)).thread;
+      expect(thread.settledOverride).toBe("settled");
+      expect(thread.archivedAt).not.toBeNull();
+      expect(openSession).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(Layer.merge(layer, admissions)));
+  },
+);
 
 it.effect.each(refusedTrials)("refuses $mode at commit in $projectId", ({ mode, projectId }) => {
   const { layer, openSession, run, setPrivate } = fixture();

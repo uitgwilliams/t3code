@@ -73,7 +73,13 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Tracer from "effect/Tracer";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
-import { makeProviderThread } from "../../testkit/PersistenceFixtures.ts";
+import {
+  makeProviderThread,
+  makeRun as makePersistedRun,
+  makeThread,
+  runEvent,
+  threadCreatedEvent,
+} from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
 import {
   layerOpenCodeConfig,
@@ -7141,31 +7147,62 @@ describe("OpenCode private admission in delegate_task", () => {
           workspaceRoot: repoDir,
         });
         const callerId = o.callerThreadId ?? CALLER;
-        yield* orch.dispatch({
-          type: "thread.create",
-          commandId: CommandId.make("c-par"),
-          threadId: callerId,
-          projectId: PROJ,
-          title: "Parent",
-          modelSelection: o.callerModelSelection ?? { instanceId: CX, model: "gpt-5.4" },
-          runtimeMode: "full-access",
-          interactionMode: "default",
-          branch: null,
-          worktreePath: repoDir,
-          createdBy: "user",
-          creationSource: "web",
-        });
-        yield* orch.dispatch({
-          type: "message.dispatch",
-          commandId: CommandId.make("s-par"),
-          threadId: callerId,
-          messageId: MessageId.make("m-par"),
-          text: "Start",
-          attachments: [],
-          dispatchMode: { type: "start_immediately" },
-          createdBy: "user",
-          creationSource: "web",
-        });
+        const modelSelection = o.callerModelSelection ?? { instanceId: CX, model: "gpt-5.4" };
+        if (o.callerThreadId !== undefined) {
+          const sink = yield* EventSink.EventSinkV2;
+          const now = yield* DateTime.now;
+          yield* sink.write({
+            events: [
+              threadCreatedEvent(
+                "event:private-caller",
+                makeThread(callerId, now, {
+                  projectId: PROJ,
+                  worktreePath: repoDir,
+                  modelSelection,
+                  providerInstanceId: modelSelection.instanceId,
+                }),
+                now,
+              ),
+              runEvent(
+                "event:private-caller-run",
+                "run.created",
+                makePersistedRun(callerId, RunId.make("run:private-caller"), now, {
+                  status: "running",
+                  modelSelection,
+                  providerInstanceId: modelSelection.instanceId,
+                  rootNodeId: NodeId.make("node:private-caller"),
+                }),
+                now,
+              ),
+            ],
+          });
+        } else {
+          yield* orch.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make("c-par"),
+            threadId: callerId,
+            projectId: PROJ,
+            title: "Parent",
+            modelSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: repoDir,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orch.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("s-par"),
+            threadId: callerId,
+            messageId: MessageId.make("m-par"),
+            text: "Start",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "user",
+            creationSource: "web",
+          });
+        }
         const stage = (clientRequestId: string, patch: Record<string, unknown> = {}) =>
           Effect.gen(function* () {
             const key = yield* deriveOpenCodePrivateReceiptKey({

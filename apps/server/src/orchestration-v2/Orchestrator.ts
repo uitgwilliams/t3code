@@ -287,6 +287,14 @@ import {
   makeOpenCodeProjectPolicy,
   OPENCODE_PROJECT_REFUSAL,
 } from "../provider/OpenCodeProjectPolicy.ts";
+import {
+  hasOpenCodePrivateModeOption,
+  isOpenCodePrivateChildThread,
+  OPENCODE_PRIVATE_COMMAND_PREFIX,
+  OPENCODE_PRIVATE_ONE_TURN_ONLY,
+  OpenCodePrivateRefusalError,
+} from "../provider/OpenCodePrivateAdmission.ts";
+import * as OpenCodePrivateAdmissionStore from "../provider/OpenCodePrivateAdmissionStore.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -553,6 +561,7 @@ export class OrchestratorCommandIdConflictError extends Schema.TaggedError<Orche
 
 export const OrchestratorV2Error = Schema.Union([
   DeskError,
+  OpenCodePrivateRefusalError,
   OrchestratorDispatchError,
   OrchestratorThreadAlreadyExistsError,
   OrchestratorCommandRejectedError,
@@ -1167,6 +1176,91 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "thread.fork":
     case "thread.merge_back":
       return command.targetThreadId;
+  }
+}
+
+const privateOneTurnOnly = () =>
+  new OpenCodePrivateRefusalError({ reason: OPENCODE_PRIVATE_ONE_TURN_ONLY });
+
+const privateCheckFailed = () =>
+  new OpenCodePrivateRefusalError({ reason: "private-check-failed" });
+
+function privateCommandSource(command: OrchestrationV2ServerCommand): boolean {
+  if (
+    command.type === "message.dispatch" &&
+    command.sourcePlanRef !== undefined &&
+    isOpenCodePrivateChildThread(command.sourcePlanRef.threadId)
+  )
+    return true;
+  const source =
+    command.type === "thread.fork" || command.type === "thread.merge_back"
+      ? command.sourceThreadId
+      : command.type === "message.dispatch"
+        ? command.senderThreadId
+        : command.type === "thread.create"
+          ? command.initialMessage?.senderThreadId
+          : undefined;
+  return source !== undefined && isOpenCodePrivateChildThread(source);
+}
+
+function privatePreparationStep(command: OrchestrationV2ServerCommand) {
+  switch (command.type) {
+    case "prepared-run.progress":
+      return `:progress:${command.phase}`;
+    case "prepared-run.release":
+      return ":release";
+    case "prepared-run.fail":
+      return ":fail";
+    case "thread.metadata.update": {
+      const clearsWorkspace = command.worktreePath === null && command.branch === null;
+      const allowedKeys = [
+        "type",
+        "commandId",
+        "threadId",
+        "branch",
+        "worktreePath",
+        ...(clearsWorkspace ? ["expectedWorktreePath"] : []),
+      ];
+      if (
+        command.branch === undefined ||
+        command.worktreePath === undefined ||
+        Object.keys(command).some((key) => !allowedKeys.includes(key))
+      )
+        return undefined;
+      return clearsWorkspace ? ":cancel-workspace" : ":workspace";
+    }
+    default:
+      return undefined;
+  }
+}
+
+function privatePassiveCommand(command: OrchestrationV2ServerCommand): boolean {
+  switch (command.type) {
+    case "thread.stop":
+    case "run.interrupt":
+    case "thread.linked-task.stop":
+    case "queued-run.cancel":
+    case "thread.interrupt.unresponsive":
+    case "thread.background-work.settle":
+    case "thread.settle":
+    case "thread.auto-settle":
+    case "thread.archive":
+    case "thread.delete":
+    case "thread.visit":
+    case "thread.mark-unread":
+    case "thread.pin":
+    case "thread.unpin":
+    case "thread.pin.reorder":
+      return true;
+    case "thread.handoff.update":
+      return (
+        command.acceptRequestId === undefined &&
+        (command.expected === "pending" || command.expected === "departing") &&
+        command.handoff?.state === "failed" &&
+        command.handoff.lastError === OPENCODE_PRIVATE_ONE_TURN_ONLY
+      );
+    default:
+      return false;
   }
 }
 
@@ -2439,6 +2533,7 @@ function canRouteProjectLeadMessage(thread: OrchestrationV2AppThread): boolean {
 
 const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(function* () {
   const sql = yield* SqlClient.SqlClient;
+  const privateAdmissions = yield* OpenCodePrivateAdmissionStore.OpenCodePrivateAdmissionStore;
   const checkpointService = yield* CheckpointServiceV2;
   const commandPolicy = yield* CommandPolicyV2;
   const contextHandoffService = yield* ContextHandoffServiceV2;
@@ -2450,6 +2545,71 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
   const worktreeSetupTracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
   const projectionStore = yield* ProjectionStoreV2;
   const effectOutbox = yield* EffectOutbox.EffectOutboxV2;
+  const checkPrivateCommand = Effect.fnUntraced(function* (command: DispatchCommand) {
+    if (privateCommandSource(command)) return yield* privateOneTurnOnly();
+    const threadId = commandThreadId(command);
+    if (!isOpenCodePrivateChildThread(threadId)) {
+      if (
+        command.type !== "delegated_task.request" ||
+        (!command.commandId.startsWith(OPENCODE_PRIVATE_COMMAND_PREFIX) &&
+          !hasOpenCodePrivateModeOption(command.modelSelection.options))
+      )
+        return;
+      const workspace = command.workspaceStrategy;
+      if (
+        command.createdBy !== "agent" ||
+        command.creationSource !== "mcp" ||
+        !command.commandId.startsWith(OPENCODE_PRIVATE_COMMAND_PREFIX) ||
+        !hasOpenCodePrivateModeOption(command.modelSelection.options) ||
+        workspace?.type !== "worktree" ||
+        workspace.exactBase !== true ||
+        workspace.startFromOrigin !== false
+      )
+        return yield* privateOneTurnOnly();
+      const childId = idAllocator.derive.delegatedTaskThread({ commandId: command.commandId });
+      const admission = yield* privateAdmissions
+        .findByThreadId(childId)
+        .pipe(Effect.mapError(privateCheckFailed));
+      if (
+        Option.isNone(admission) ||
+        admission.value.commandId !== command.commandId ||
+        admission.value.callerThreadId !== threadId ||
+        admission.value.baseCommit !== workspace.baseRef
+      )
+        return yield* privateOneTurnOnly();
+      return;
+    }
+    if (privatePassiveCommand(command)) return;
+    const suffix = privatePreparationStep(command);
+    if (
+      suffix === undefined ||
+      !command.commandId.endsWith(suffix) ||
+      (yield* HumanMessageEnvironment) !== undefined
+    )
+      return yield* privateOneTurnOnly();
+    const commandId = CommandId.make(command.commandId.slice(0, -suffix.length));
+    if (idAllocator.derive.delegatedTaskThread({ commandId }) !== threadId)
+      return yield* privateOneTurnOnly();
+    const admission = yield* privateAdmissions
+      .findByThreadId(threadId)
+      .pipe(Effect.mapError(privateCheckFailed));
+    if (Option.isNone(admission) || admission.value.commandId !== commandId)
+      return yield* privateOneTurnOnly();
+    const run = yield* (
+      "runId" in command && command.runId !== undefined
+        ? projectionStore.getRun(threadId, command.runId)
+        : projectionStore
+            .getThreadRecords(threadId, ["runs"], { includeLatestRun: true })
+            .pipe(Effect.map(({ runs }) => runs.at(-1)))
+    ).pipe(Effect.mapError(privateCheckFailed));
+    if (
+      run?.ordinal !== 1 ||
+      run.userMessageId !== idAllocator.derive.delegatedTaskMessage({ commandId }) ||
+      (suffix === ":workspace" && run.status !== "preparing") ||
+      (suffix === ":cancel-workspace" && run.startedAt !== null)
+    )
+      return yield* privateOneTurnOnly();
+  });
   const nextTurnItemOrdinal = (
     projection: Pick<OrchestrationV2ThreadProjection, "thread"> &
       Partial<Pick<OrchestrationV2ThreadProjection, "turnItems">>,
@@ -3638,6 +3798,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         readonly afterFailureHold?: boolean;
       },
     ) {
+      if (isOpenCodePrivateChildThread(threadId)) return;
       if (!(yield* projectionStore.canStartQueuedRun(threadId))) return;
       const recentRuns: ProjectionRecordFilter["recentCommandRuns"] = {
         omitOlderCompletedRuns: true,
@@ -4768,6 +4929,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadId: ThreadId,
     runId: RunId,
   ) {
+    if (isOpenCodePrivateChildThread(threadId)) return false;
     if (yield* projectionStore.hasRunInterruptRequest(threadId, runId)) return false;
     const retry = yield* readContinuationStartRetry(threadId, runId);
     if (retry === undefined) return false;
@@ -4911,7 +5073,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     threadId: ThreadId,
     run: OrchestrationV2Run,
   ) {
-    if (run.status !== "completed" || run.ordinal !== 1) return;
+    if (isOpenCodePrivateChildThread(threadId) || run.status !== "completed" || run.ordinal !== 1)
+      return;
     const commandId = CommandId.make(`command:voice-thread-title:${run.id}`);
     const effect = pendingThreadTitleGenerationEffect(commandId, threadId, { type: "regenerate" });
     if (Option.isSome(yield* effectOutbox.get(effect.id))) return;
@@ -5065,6 +5228,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     runIds?: ReadonlyArray<RunId>,
     settledContinuationOf?: RunId,
   ) {
+    if (isOpenCodePrivateChildThread(threadId)) return;
     const { turnItems } = yield* projectionStore.getThreadRecords(threadId, ["turnItems"], {
       turnItemTypes:
         settledContinuationOf === undefined ? ["user_message", "notification"] : ["notification"],
@@ -5255,6 +5419,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const threadIds = yield* projectionStore.getRecoveryThreadIds("queued-runs");
     let resumed = 0;
     for (const threadId of threadIds) {
+      if (isOpenCodePrivateChildThread(threadId)) continue;
       const resumedThread = yield* Effect.gen(function* () {
         if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
         yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
@@ -10336,6 +10501,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     // A thread named before its first message (for example by an MCP launch that tracks an issue)
     // keeps that name instead of a title generated from a terse prompt such as "work on this".
     const seedsUntitledThread =
+      !isOpenCodePrivateChildThread(command.threadId) &&
       command.titleSeed !== undefined &&
       (yield* projectionStore.getMessageCount(command.threadId).pipe(mapDispatchError(command))) ===
         0 &&
@@ -21149,6 +21315,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
    */
   const reopenUnreadDelegatedSteers = Effect.fn("Orchestrator.reopenUnreadDelegatedSteers")(
     function* (threadId: ThreadId, runId: RunId) {
+      if (isOpenCodePrivateChildThread(threadId)) return;
       const { messages } = yield* projectionStore.getThreadRecords(threadId, ["messages"], {
         messageRunIds: [runId],
       });
@@ -21462,6 +21629,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
         if (
+          !isOpenCodePrivateChildThread(thread.id) &&
           isDelegatedAppThread(thread) &&
           latest?.status === "failed" &&
           latest.providerInstanceId === thread.providerInstanceId
@@ -22278,6 +22446,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const decide = Effect.gen(function* () {
         const previous = yield* switchFence.matchReceipt(request);
         if (previous !== null) return previous;
+        if (isOpenCodePrivateChildThread(request.threadId)) {
+          return yield* commit({
+            rejection: { reason: "target_unavailable", detail: OPENCODE_PRIVATE_ONE_TURN_ONLY },
+          });
+        }
         const guard = yield* switchFence.check(request, probeSwitchBackgroundWork);
         if ("reason" in guard) return yield* commit({ rejection: guard });
         const limit = yield* DispatchModeLimit;
@@ -22433,6 +22606,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     forward?: { readonly message: MessageDispatch; readonly leadTitle: string },
     pendingRestartStop?: PendingRestartStop,
   ): Effect.fn.Return<OrchestratorV2DispatchResult, OrchestratorV2Error> {
+    yield* checkPrivateCommand(forward?.message ?? command);
     // Invalidate before planning: a turn may start while this command holds the lock.
     if (
       command.type === "message.dispatch" ||
@@ -23144,6 +23318,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   // dispatchCommandWithReceipt owns the dispatch span; this wrapper selects the thread locks.
   const dispatchWithReceipt = Effect.fnUntraced(function* (command: DispatchCommand) {
+    if (
+      ((command.type === "thread.fork" || command.type === "thread.merge_back") &&
+        (isOpenCodePrivateChildThread(command.sourceThreadId) ||
+          isOpenCodePrivateChildThread(command.targetThreadId))) ||
+      (command.type === "message.dispatch" &&
+        (isOpenCodePrivateChildThread(command.threadId) || privateCommandSource(command)))
+    ) {
+      return yield* privateOneTurnOnly();
+    }
     const deskGuard = yield* DeskDispatchCommitGuard;
     if (deskGuard?.commandId === command.commandId) {
       if (command.type === "thread.stop") command = { ...command, stopDelegatedTasks: false };
@@ -23419,19 +23602,24 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     };
     yield* syncDelegatedParentTask(childThreadId, { syncRunId, retry: false }).pipe(
       Effect.catchCause((cause) =>
-        Effect.logWarning("Retrying a delegated task update for its parent", {
-          ...context,
-          cause,
-        }).pipe(
+        (isOpenCodePrivateChildThread(childThreadId)
+          ? Effect.logWarning("private-check-failed")
+          : Effect.logWarning("Retrying a delegated task update for its parent", {
+              ...context,
+              cause,
+            })
+        ).pipe(
           Effect.andThen(
             syncDelegatedParentTask(childThreadId, { syncRunId, retry: true }).pipe(
               Effect.retry({ schedule: parentTaskSyncRetry }),
               Effect.delay("1 second"),
               Effect.catchCause((cause) =>
-                Effect.logWarning("Failed to update a delegated task for its parent", {
-                  ...context,
-                  cause,
-                }),
+                isOpenCodePrivateChildThread(childThreadId)
+                  ? Effect.logWarning("private-check-failed")
+                  : Effect.logWarning("Failed to update a delegated task for its parent", {
+                      ...context,
+                      cause,
+                    }),
               ),
               FiberSet.run(parentTaskSyncRetries),
             ),
@@ -23453,7 +23641,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (terminal) checkedSteers.delete(threadId);
       const awaitingCapture = terminal && (yield* awaitsCheckpointCapture(run));
       if (awaitingCapture) yield* reactAfterFailedCapture(stored);
-      if (terminal && !awaitingCapture) {
+      if (terminal && !awaitingCapture && !isOpenCodePrivateChildThread(threadId)) {
         // Startup recovery ends by cancelling every unsettled provider start, so a queued run
         // promoted before that would never start.
         yield* activated;
@@ -23552,11 +23740,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     (effect, stored, _afterCaptureFailure?: boolean) =>
       effect.pipe(
         Effect.catchCause((cause) =>
-          Effect.logWarning("Failed to react to V2 run update", {
-            threadId: stored.event.threadId,
-            sequence: stored.sequence,
-            cause,
-          }),
+          isOpenCodePrivateChildThread(stored.event.threadId)
+            ? Effect.logWarning("private-check-failed")
+            : Effect.logWarning("Failed to react to V2 run update", {
+                threadId: stored.event.threadId,
+                sequence: stored.sequence,
+                cause,
+              }),
         ),
       ),
   );
@@ -23635,6 +23825,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           function* (stored) {
             if (stored.event.type !== "provider-turn.updated") return;
             const threadId = stored.event.threadId;
+            if (isOpenCodePrivateChildThread(threadId)) return;
             const turn = stored.event.payload;
             // An earlier check may have finished while this update waited for the lock.
             if (checkedSteers.get(threadId) === turn.runAttemptId) return;
@@ -24238,6 +24429,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readSwitchSelectionSequence: switchFence.readSelectionSequence,
     applySwitch,
     autoArmLimitRecovery: Effect.fn("OrchestratorV2.autoArmLimitRecovery")(function (input) {
+      if (isOpenCodePrivateChildThread(input.threadId)) return Effect.void;
       return threadDispatch.withLock(
         input.threadId,
         Effect.gen(function* () {
@@ -24635,6 +24827,11 @@ export const layer: Layer.Layer<
 > = Layer.effect(OrchestratorV2, makeOrchestrator()).pipe(
   // Layers memoize by reference, so this is the tracker ThreadLaunchService holds workspaces in.
   Layer.provide(
-    Layer.mergeAll(ThreadCommandExecutor.layer, WorktreeSetupTracker.layer, SwitchFence.layer),
+    Layer.mergeAll(
+      ThreadCommandExecutor.layer,
+      WorktreeSetupTracker.layer,
+      SwitchFence.layer,
+      OpenCodePrivateAdmissionStore.layer,
+    ),
   ),
 );
