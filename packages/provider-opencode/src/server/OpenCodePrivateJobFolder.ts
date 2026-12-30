@@ -23,33 +23,21 @@ const processIdentity = Schema.Struct({
   startTime: numberText,
   bootId: Schema.String.check(Schema.isPattern(bootPattern)),
 });
-const jobFields = {
+const recordSchema = Schema.Struct({
   version: Schema.Literal(1),
   jobId: Schema.String.check(Schema.isPattern(idPattern)),
-};
-const recordSchema = Schema.Union([
-  Schema.Struct({
-    ...jobFields,
-    state: Schema.Literal("creating"),
-    checkout: Schema.String,
-    supervisor: processIdentity,
+  state: Schema.Literals(["running", "copying", "failed", "done"]),
+  checkout: Schema.String,
+  supervisor: processIdentity,
+  folder: Schema.Struct({
+    path: Schema.String,
+    device: numberText,
+    inode: numberText,
+    birth: numberText,
   }),
-  Schema.Struct({
-    ...jobFields,
-    state: Schema.Literals(["running", "copying", "failed", "done"]),
-    checkout: Schema.String,
-    supervisor: processIdentity,
-    folder: Schema.Struct({
-      path: Schema.String,
-      device: numberText,
-      inode: numberText,
-      birth: numberText,
-    }),
-    sandbox: Schema.optionalKey(processIdentity),
-  }),
-]);
+  sandbox: Schema.optionalKey(processIdentity),
+});
 type Job = typeof recordSchema.Type;
-type ActiveJob = Exclude<Job, { state: "creating" }>;
 type Identity = typeof processIdentity.Type;
 const decodeJob = Schema.decodeUnknownSync(Schema.fromJsonString(recordSchema));
 class PrivateJobRefused extends Schema.TaggedError<PrivateJobRefused>()("PrivateJobRefused", {
@@ -118,26 +106,8 @@ async function wipe(runtime: NodeFSP.FileHandle, job: Job) {
   if (!root) return;
   await using owned = root;
   const mount = await mountId(runtime.fd);
-  const rootPath = fdPath(owned.fd);
   const rootStat = await owned.stat({ bigint: true });
   if (!rootStat.isDirectory() || (await mountId(owned.fd)) !== mount) throw refused();
-  if (job.state === "creating") {
-    const entries = await NodeFSP.readdir(rootPath);
-    for (const name of entries) {
-      if (!subfolders.includes(name)) throw refused();
-      await using child = await openEntry(`${rootPath}/${name}`);
-      if (
-        !(await child.stat()).isDirectory() ||
-        (await mountId(child.fd)) !== mount ||
-        (await NodeFSP.readdir(fdPath(child.fd))).length !== 0
-      )
-        throw refused();
-    }
-    for (const name of entries) await NodeFSP.rmdir(`${rootPath}/${name}`);
-    await assertSameEntry(path, rootStat);
-    await NodeFSP.rmdir(path);
-    return;
-  }
   const { folder } = job;
   const identity = await folderIdentity(owned, folder.path);
   if (
@@ -180,7 +150,8 @@ const bootId = async () => {
 };
 const observe = async (pid: number, bootId: string) => {
   const stat = await NodeFSP.readFile(`/proc/${pid}/stat`, "utf8").catch((error: unknown) => {
-    if (!absent(error)) throw error;
+    if (!absent(error) && !(error instanceof Error && "code" in error && error.code === "ESRCH"))
+      throw error;
   });
   if (stat === undefined) return;
   const fields = stat.slice(stat.lastIndexOf(")") + 2).split(" ");
@@ -286,12 +257,11 @@ async function readJob(state: NodeFSP.FileHandle, runtime: string, id: string) {
     JSON.stringify(job) !== text ||
     job.jobId !== id ||
     !absolute(job.checkout) ||
-    (job.state !== "creating" &&
-      (job.folder.path !== NodePath.join(runtime, jobName(id)) ||
-        (job.sandbox &&
-          (job.sandbox.pid < 2 ||
-            job.sandbox.pid === job.supervisor.pid ||
-            job.sandbox.bootId !== job.supervisor.bootId))))
+    job.folder.path !== NodePath.join(runtime, jobName(id)) ||
+    (job.sandbox &&
+      (job.sandbox.pid < 2 ||
+        job.sandbox.pid === job.supervisor.pid ||
+        job.sandbox.bootId !== job.supervisor.bootId))
   )
     throw refused();
   return job;
@@ -323,6 +293,15 @@ const openScoped = (path: string) =>
     (handle) => io(() => handle.close()).pipe(Effect.ignore),
   );
 
+const cleaning = new Set<string>();
+
+async function locked<A>(store: Store, operation: () => Promise<A>) {
+  // Use a separate open file description so closing it releases just this lock.
+  await using lock = await NodeFSP.open(fdPath(store.state.fd), NodeFS.constants.O_DIRECTORY);
+  if ((await run("/usr/bin/flock", ["-w", "10", "3"], lock.fd)) !== 0) throw refused();
+  return await operation();
+}
+
 export function privateJobStore(statePath: string) {
   const withStore = <A, E>(operation: (store: Store) => Effect.Effect<A, E>) =>
     Effect.scoped(
@@ -339,64 +318,85 @@ export function privateJobStore(statePath: string) {
           return yield* refused();
         const state = yield* openScoped(statePath);
         const runtime = yield* openScoped(path);
-        yield* Effect.uninterruptible(
-          io(async () => {
-            const fs = await NodeFSP.statfs(fdPath(state.fd));
-            if (![0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1].includes(fs.type)) throw refused();
-            // flock locks the inherited open file description, which the parent keeps until scope exit.
-            if ((await run("/usr/bin/flock", ["-w", "10", "3"], state.fd)) !== 0) throw refused();
-          }),
-        );
+        yield* io(async () => {
+          const fs = await NodeFSP.statfs(fdPath(state.fd));
+          if (![0xef53, 0x58465342, 0x9123683e, 0x2fc12fc1].includes(fs.type)) throw refused();
+        });
         const boot = yield* io(bootId);
         return yield* operation({ state, runtime, path, boot });
       }),
     );
 
-  const update = (id: string, change: (job: ActiveJob, boot: string) => Promise<ActiveJob>) =>
+  const update = (id: string, change: (job: Job, boot: string) => Promise<Job>) =>
     withStore((store) =>
-      io(async () => {
-        const job = await readJob(store.state, store.path, id);
-        if (
-          job.state === "creating" ||
-          job.supervisor.pid !== process.pid ||
-          !matches(job.supervisor, await observe(process.pid, store.boot))
-        )
-          throw refused();
-        await persist(store.state, await change(job, store.boot));
-      }),
+      io(() =>
+        locked(store, async () => {
+          const job = await readJob(store.state, store.path, id);
+          if (
+            job.supervisor.pid !== process.pid ||
+            !matches(job.supervisor, await observe(process.pid, store.boot))
+          )
+            throw refused();
+          await persist(store.state, await change(job, store.boot));
+        }),
+      ),
     ).pipe(Effect.uninterruptible);
 
-  async function removeRecord(store: Store, job: Job) {
-    await store.runtime.sync();
-    await removePending(pendingFile(store.state, job.jobId));
-    await NodeFSP.unlink(stateFile(store.state, job.jobId));
-    await store.state.sync();
+  async function claim(store: Store, id: string, recover: boolean) {
+    return locked(store, async () => {
+      const job = await readJob(store.state, store.path, id).catch((error: unknown) => {
+        if (!recover) throw error;
+        return absent(error) ? undefined : ("invalid" as const);
+      });
+      if (!job || job === "invalid") return job;
+      const live =
+        job.supervisor.bootId === store.boot &&
+        matches(job.supervisor, await observe(job.supervisor.pid, store.boot));
+      if (recover ? live : !live || job.supervisor.pid !== process.pid) {
+        if (recover) return;
+        throw refused();
+      }
+      const supervisor = recover ? await observe(process.pid, store.boot) : job.supervisor;
+      if (!supervisor) throw refused();
+      const { sandbox, ...record } = job;
+      const claimed: Job = {
+        ...record,
+        state: job.state === "done" ? "done" : "failed",
+        supervisor,
+        ...(sandbox?.bootId === supervisor.bootId && sandbox.pid !== supervisor.pid
+          ? { sandbox }
+          : {}),
+      };
+      if (recover || claimed.state !== job.state) await persist(store.state, claimed);
+      return claimed;
+    });
   }
 
-  function clean(store: Store, job: Job, reconcile: PrivateJobReconcile) {
+  function clean(store: Store, id: string, reconcile: PrivateJobReconcile, recover: boolean) {
     return Effect.uninterruptibleMask((restore) =>
-      Effect.gen(function* () {
-        if (job.state === "creating")
-          return yield* io(async () => {
-            await wipe(store.runtime, job);
-            await removeRecord(store, job);
-          });
-        if (job.state === "running" || job.state === "copying")
-          yield* io(() => persist(store.state, { ...job, state: "failed" }));
-        yield* io(() => stop(job.sandbox, store.boot));
-        const result = yield* Effect.exit(
-          restore(
-            Effect.suspend(() =>
-              reconcile({
-                jobId: job.jobId,
-                checkout: job.checkout,
-              }),
-            ),
-          ),
-        );
-        yield* io(() => wipe(store.runtime, job));
-        if (Exit.isSuccess(result) && result.value === "clear")
-          yield* io(() => removeRecord(store, job));
+      Effect.suspend(() => {
+        if (cleaning.has(id)) return recover ? Effect.void : refused();
+        cleaning.add(id);
+        return Effect.gen(function* () {
+          // Kept or deferred records are revisited by recovery after their supervisor exits.
+          const job = yield* io(() => claim(store, id, recover));
+          if (job === "invalid") return yield* Effect.logWarning("invalid");
+          if (!job) return;
+          yield* io(() => stop(job.sandbox, store.boot));
+          const result = yield* Effect.exit(
+            restore(Effect.suspend(() => reconcile({ jobId: id, checkout: job.checkout }))),
+          );
+          yield* io(() => wipe(store.runtime, job));
+          if (Exit.isSuccess(result) && result.value === "clear")
+            yield* io(async () => {
+              await store.runtime.sync();
+              await locked(store, async () => {
+                await removePending(pendingFile(store.state, id));
+                await NodeFSP.unlink(stateFile(store.state, id));
+                await store.state.sync();
+              });
+            });
+        }).pipe(Effect.ensuring(Effect.sync(() => cleaning.delete(id))));
       }),
     );
   }
@@ -405,12 +405,13 @@ export function privateJobStore(statePath: string) {
     checkPrerequisites: () =>
       withStore((store) =>
         io(async () => {
+          await locked(store, async () => {});
           await folderIdentity(store.runtime, store.path);
           const probe =
             "import os, signal; fd = os.pidfd_open(os.getpid()); signal.pidfd_send_signal(fd, 0)";
           if ((await run("/usr/bin/python3", ["-I", "-S", "-c", probe])) !== 0) throw refused();
         }),
-      ),
+      ).pipe(Effect.uninterruptible),
     create: (checkout: string) =>
       withStore((store) =>
         io(async () => {
@@ -421,33 +422,38 @@ export function privateJobStore(statePath: string) {
           const name = jobName(jobId);
           const path = NodePath.join(store.path, name);
           const entry = `${fdPath(store.runtime.fd)}/${name}`;
-          const creating = { version: 1, jobId, state: "creating", checkout, supervisor } as const;
-          await using existingRecord = await openIfPresent(stateFile(store.state, jobId));
-          if (existingRecord) throw refused();
-          await persist(store.state, creating);
-          try {
-            await NodeFSP.mkdir(entry, { mode: 0o700 });
-            await using handle = await openEntry(entry);
-            await NodeFSP.chmod(fdPath(handle.fd), 0o700);
-            const folder = await folderIdentity(handle, path);
-            for (const directory of subfolders) {
-              const child = `${fdPath(handle.fd)}/${directory}`;
-              await NodeFSP.mkdir(child, { mode: 0o700 });
-              await NodeFSP.chmod(child, 0o700);
-            }
-            await using directory = await NodeFSP.open(
-              fdPath(handle.fd),
-              NodeFS.constants.O_DIRECTORY,
-            );
-            await directory.sync();
-            await store.runtime.sync();
-            await persist(store.state, { ...creating, state: "running", folder });
-          } catch (error) {
-            if (error instanceof Error && "code" in error && error.code === "EEXIST") throw error;
-            await wipe(store.runtime, creating);
-            await removeRecord(store, creating);
-            throw error;
+          const requireUnusedId = async () => {
+            await using existing = await openIfPresent(stateFile(store.state, jobId));
+            if (existing) throw refused();
+          };
+          await locked(store, requireUnusedId);
+          await NodeFSP.mkdir(entry, { mode: 0o700 });
+          // A failure before publication can leave empty directories until the runtime is cleared.
+          await using handle = await openEntry(entry);
+          await NodeFSP.chmod(fdPath(handle.fd), 0o700);
+          const folder = await folderIdentity(handle, path);
+          for (const directory of subfolders) {
+            const child = `${fdPath(handle.fd)}/${directory}`;
+            await NodeFSP.mkdir(child, { mode: 0o700 });
+            await NodeFSP.chmod(child, 0o700);
           }
+          await using directory = await NodeFSP.open(
+            fdPath(handle.fd),
+            NodeFS.constants.O_DIRECTORY,
+          );
+          await directory.sync();
+          await store.runtime.sync();
+          await locked(store, async () => {
+            await requireUnusedId();
+            await persist(store.state, {
+              version: 1,
+              jobId,
+              state: "running",
+              checkout,
+              supervisor,
+              folder,
+            });
+          });
           return { jobId, path };
         }),
       ).pipe(Effect.uninterruptible),
@@ -476,41 +482,23 @@ export function privateJobStore(statePath: string) {
         return { ...job, state };
       }),
     finish: (id: string, reconcile: PrivateJobReconcile) =>
-      withStore((store) =>
-        Effect.gen(function* () {
-          const job = yield* io(() => readJob(store.state, store.path, id));
-          if (
-            job.supervisor.pid !== process.pid ||
-            !matches(job.supervisor, yield* io(() => observe(process.pid, store.boot)))
-          )
-            return yield* refused();
-          yield* clean(store, job, reconcile);
-        }),
-      ),
+      withStore((store) => clean(store, id, reconcile, false)),
     recover: (reconcile: PrivateJobReconcile) =>
       withStore((store) =>
         Effect.gen(function* () {
           for (const name of yield* io(() => NodeFSP.readdir(fdPath(store.state.fd)))) {
             if (/^\.[a-f0-9]{32}\.pending$/.test(name)) {
-              yield* io(() => removePending(`${fdPath(store.state.fd)}/${name}`)).pipe(
+              yield* io(() =>
+                locked(store, () => removePending(`${fdPath(store.state.fd)}/${name}`)),
+              ).pipe(
+                Effect.uninterruptible,
                 Effect.catch(() => Effect.logWarning("invalid")),
               );
-              continue;
+            } else if (name.endsWith(".json")) {
+              yield* clean(store, name.slice(0, -5), reconcile, true).pipe(
+                Effect.catch(() => Effect.logWarning("deferred")),
+              );
             }
-            if (!name.endsWith(".json")) continue;
-            const job = yield* io(() => readJob(store.state, store.path, name.slice(0, -5))).pipe(
-              Effect.catch(() => Effect.as(Effect.logWarning("invalid"), undefined)),
-            );
-            if (!job) continue;
-            yield* Effect.gen(function* () {
-              // Retained records owned by this server are revisited after it exits.
-              if (
-                job.supervisor.bootId === store.boot &&
-                matches(job.supervisor, yield* io(() => observe(job.supervisor.pid, store.boot)))
-              )
-                return;
-              yield* clean(store, job, reconcile);
-            }).pipe(Effect.catch(() => Effect.logWarning("deferred")));
           }
         }),
       ),

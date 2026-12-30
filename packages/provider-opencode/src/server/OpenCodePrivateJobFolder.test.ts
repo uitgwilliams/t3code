@@ -211,7 +211,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
     expect(await NodeFSP.readdir(state)).toEqual([]);
   });
 
-  const states = ["running", "copying", "done", "failed", "creating"] as const;
+  const states = ["running", "copying", "done", "failed"] as const;
   const allowed = new Set(["running:copying", "running:failed", "copying:done", "copying:failed"]);
   it.each(states.flatMap((from) => states.map((to) => [from, to] as const)))(
     "transition %s to %s",
@@ -219,7 +219,6 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
       const { jobId } = await create();
       const original = await read(jobId);
       original.state = from;
-      if (from === "creating") delete original.folder;
       await write(original);
       const transition = run(store.transition(jobId, to));
       if (allowed.has(`${from}:${to}`)) {
@@ -254,6 +253,23 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
     await missing(job.path);
     await missing(recordPath(job.jobId));
     expect(await NodeFSP.readFile(NodePath.join(checkout, "sentinel"), "utf8")).toBe("untouched");
+  });
+
+  it("wipes restrictive directories and leaves the other hard link intact", async () => {
+    const job = await create();
+    const sentinel = NodePath.join(scratch, "sentinel");
+    await NodeFSP.writeFile(sentinel, "untouched", { mode: 0o600 });
+    const work = NodePath.join(job.path, "work");
+    const nested = NodePath.join(work, "nested");
+    await NodeFSP.mkdir(nested);
+    await NodeFSP.link(sentinel, NodePath.join(nested, "link"));
+    await NodeFSP.chmod(nested, 0o000);
+    await NodeFSP.chmod(work, 0o500);
+    await run(store.finish(job.jobId, clear));
+    await missing(job.path);
+    expect(await NodeFSP.readFile(sentinel, "utf8")).toBe("untouched");
+    expect((await NodeFSP.stat(sentinel)).mode & 0o7777).toBe(0o600);
+    expect((await NodeFSP.stat(sentinel)).nlink).toBe(1);
   });
 
   it("keeps a replacement folder and the corresponding record", async () => {
@@ -310,12 +326,14 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
     await run(store.registerSandbox(job.jobId, child.pid!));
     await expect(run(store.registerSandbox(job.jobId, child.pid!))).rejects.toThrow(/^refused$/);
     await makeDead(job.jobId);
+    const exited = NodeEvents.EventEmitter.once(child, "exit");
     const calls: string[] = [];
     await recover((record) =>
       Effect.promise(async () => {
         calls.push(record.jobId);
         expect(record.checkout).toBe(checkout);
         expect((await read(job.jobId)).state).toBe("failed");
+        await exited;
         expect(() => process.kill(child.pid!, 0)).toThrow();
         expect((await NodeFSP.stat(job.path)).isDirectory()).toBe(true);
         return "clear" as const;
@@ -367,11 +385,27 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
     await missing(job.path);
   });
 
+  it("recovers when a supervisor disappears during the proc stat read", async () => {
+    const job = await create();
+    const worker = launch(`
+      const readFile = fs.readFile;
+      fs.readFile = async (path, ...args) => {
+        if (path === "/proc/${process.pid}/stat")
+          throw Object.assign(new Error("process exited"), { code: "ESRCH" });
+        return readFile(path, ...args);
+      };
+      const store = await load();
+      await Effect.runPromise(store.recover(() => Effect.succeed("clear")));
+    `);
+    expect(await worker.completed()).toBe("");
+    await missing(job.path);
+    await missing(recordPath(job.jobId));
+  });
+
   it.each(states)("never touches a live supervisor's %s record", async (state) => {
     const job = await create();
     const original = await read(job.jobId);
     original.state = state;
-    if (state === "creating") delete original.folder;
     await write(original);
     const reconcile = vi.fn(clear);
     await recover(reconcile);
@@ -412,8 +446,10 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
       await recover(reconcile);
       await missing(job.path);
       expect((await read(job.jobId)).state).toBe("failed");
-      await recover();
-      await missing(recordPath(job.jobId));
+      const retry = vi.fn(clear);
+      await recover(retry);
+      expect(retry).not.toHaveBeenCalled();
+      expect((await read(job.jobId)).supervisor.pid).toBe(process.pid);
     },
   );
 
@@ -431,6 +467,8 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
         yield* Fiber.interrupt(recovery);
         yield* Effect.promise(async () => missing(job.path));
         expect((yield* Effect.promise(() => read(job.jobId))).state).toBe("failed");
+        yield* store.finish(job.jobId, clear);
+        yield* Effect.promise(() => missing(recordPath(job.jobId)));
       }),
   );
 
@@ -485,31 +523,100 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
     expect((await NodeFSP.stat(hardLink)).nlink).toBe(2);
   });
 
-  it("refuses nonempty, linked, or unexpectedly named creating entries without deleting any part", async () => {
-    for (const kind of ["nonempty", "link", "unexpected"]) {
+  it.each(["extra field", "unknown state", "creating", "invalid name", "hard link", "wrong owner"])(
+    "keeps a record with %s",
+    async (kind) => {
       const job = await create();
       const record = await makeDead(job.jobId);
-      record.state = "creating";
-      delete record.folder;
-      await write(record);
-      if (kind === "nonempty")
-        await NodeFSP.writeFile(NodePath.join(job.path, "sockets", "sentinel"), "untouched");
-      if (kind === "link") {
-        await NodeFSP.rmdir(NodePath.join(job.path, "work"));
-        await NodeFSP.symlink(state, NodePath.join(job.path, "work"));
+      let path = recordPath(job.jobId);
+      if (kind === "extra field")
+        await NodeFSP.writeFile(path, JSON.stringify({ ...record, extra: true }));
+      if (kind === "unknown state") await write({ ...record, state: "unknown" });
+      if (kind === "creating") {
+        const { folder: _, ...fields } = record;
+        await write({ ...fields, state: "creating" });
       }
-      if (kind === "unexpected") await NodeFSP.mkdir(NodePath.join(job.path, "unrelated"));
-      const before = await NodeFSP.readdir(job.path);
+      if (kind === "invalid name") {
+        const invalid = NodePath.join(state, "invalid.json");
+        await NodeFSP.rename(path, invalid);
+        path = invalid;
+      }
+      if (kind === "hard link") await NodeFSP.link(path, NodePath.join(scratch, "record"));
+      const worker = launch(`
+        const open = fs.open;
+        fs.open = async (path, ...args) => {
+          const handle = await open(path, ...args);
+          if (${kind === "wrong owner"} && path.endsWith(".json")) {
+            const stat = await handle.stat();
+            stat.uid += 1;
+            handle.stat = async () => stat;
+          }
+          return handle;
+        };
+        const store = await load();
+        await Effect.runPromise(store.recover(() => Effect.die("unexpected reconcile")));
+      `);
+      expect(await worker.completed()).toMatch(/WARN.*invalid/);
+      expect((await NodeFSP.stat(path)).isFile()).toBe(true);
+      expect((await NodeFSP.stat(job.path)).isDirectory()).toBe(true);
+    },
+  );
+
+  const fixedId = "a".repeat(32);
+  const fixedRandomId = `
+    const { default: crypto } = await import("node:crypto");
+    crypto.randomBytes = () => Buffer.from(id, "hex");
+  `;
+
+  it.each(["empty", "with subfolders"])(
+    "preserves an existing job directory that is %s",
+    async (layout) => {
+      const entry = NodePath.join(runtime, `t3-priv-${fixedId}`);
+      await NodeFSP.mkdir(entry);
+      const expected = layout === "empty" ? [] : ["private", "sockets", "work"];
+      for (const name of expected) await NodeFSP.mkdir(NodePath.join(entry, name));
+      const worker = launch(
+        `
+      ${fixedRandomId}
+      const store = await load();
+      await assert.rejects(Effect.runPromise(store.create(checkout)), /refused$/);
+    `,
+        fixedId,
+      );
+      await worker.completed();
+      expect(await NodeFSP.readdir(state)).toEqual([]);
       const reconcile = vi.fn(clear);
       await recover(reconcile);
       expect(reconcile).not.toHaveBeenCalled();
-      expect(await NodeFSP.readdir(job.path)).toEqual(before);
-      expect(await read(job.jobId)).toEqual(record);
-    }
+      expect((await NodeFSP.readdir(entry)).sort()).toEqual(expected);
+    },
+  );
+
+  it("preserves a folder that appears before mkdir when the allocator is killed", async () => {
+    const worker = launch(
+      `
+      ${fixedRandomId}
+      const mkdir = fs.mkdir;
+      fs.mkdir = async (path, ...args) => {
+        if (path.endsWith("/t3-priv-" + id)) await checkpoint();
+        return mkdir(path, ...args);
+      };
+      const store = await load();
+      await Effect.runPromise(store.create(checkout));
+    `,
+      fixedId,
+    );
+    await worker.atCheckpoint();
+    const entry = NodePath.join(runtime, `t3-priv-${fixedId}`);
+    await NodeFSP.mkdir(entry);
+    await killChild(worker.child);
+    await recover();
+    expect(await NodeFSP.readdir(entry)).toEqual([]);
+    expect(await NodeFSP.readdir(state)).toEqual([]);
   });
 
-  it.each(["pending", "creating", "root", "layout", "running"])(
-    "recovers from SIGKILL during allocation at %s",
+  it.each(["pending", "root", "layout", "running"])(
+    "handles SIGKILL during allocation at %s",
     async (phase) => {
       const worker = launch(`
         const phase = ${JSON.stringify(phase)};
@@ -522,45 +629,37 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
         const rename = fs.rename;
         fs.rename = async (from, to) => {
           if (phase === "pending") await checkpoint();
-          return rename(from, to);
-        };
-        const open = fs.open;
-        fs.open = async (path, ...args) => {
-          const handle = await open(path, ...args);
-          if (path !== state) return handle;
-          const sync = handle.sync.bind(handle);
-          handle.sync = async () => {
-            await sync();
-            const name = (await fs.readdir(state)).find((name) => name.endsWith(".json"));
-            if (name && JSON.parse(await fs.readFile(state + "/" + name, "utf8")).state === phase)
-              await checkpoint();
-          };
-          return handle;
+          await rename(from, to);
+          if (phase === "running") await checkpoint();
         };
         const store = await load();
         await Effect.runPromise(store.create(checkout));
       `);
       await worker.atCheckpoint();
       const files = await NodeFSP.readdir(state);
-      expect(files).toHaveLength(1);
-      if (phase === "pending") expect(files[0]).toMatch(/^\.[a-f0-9]{32}\.pending$/);
-      else
-        expect((await read(files[0]!.slice(0, -5))).state).toBe(
-          phase === "running" ? "running" : "creating",
-        );
-      expect(await NodeFSP.readdir(runtime)).toHaveLength(
-        ["pending", "creating"].includes(phase) ? 0 : 1,
-      );
+      if (phase === "pending")
+        expect(files).toEqual([expect.stringMatching(/^\.[a-f0-9]{32}\.pending$/)]);
+      else if (phase === "running")
+        expect((await read(files[0]!.slice(0, -5))).state).toBe("running");
+      else expect(files).toEqual([]);
+      const entries = await NodeFSP.readdir(runtime);
+      expect(entries).toHaveLength(1);
       await killChild(worker.child);
       const reconcile = vi.fn(clear);
-      await recover(reconcile);
+      const log = vi.fn();
+      const logger = Logger.layer([Logger.make(log)], {
+        mergeWithExisting: false,
+      });
+      await run(store.recover(reconcile).pipe(Effect.provide(logger)));
+      expect(log).not.toHaveBeenCalled();
       expect(reconcile).toHaveBeenCalledTimes(phase === "running" ? 1 : 0);
-      expect(await NodeFSP.readdir(runtime)).toEqual([]);
+      expect(await NodeFSP.readdir(runtime)).toEqual(phase === "running" ? [] : entries);
       expect(await NodeFSP.readdir(state)).toEqual([]);
+      await run(store.finish((await create()).jobId, clear));
     },
   );
 
-  it("removes an empty allocation on an ordinary creation failure", async () => {
+  it("leaves empty unrecorded folders after an ordinary creation failure", async () => {
     const worker = launch(`
       const mkdir = fs.mkdir;
       fs.mkdir = async (path, ...args) => {
@@ -572,8 +671,56 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
     `);
     await worker.completed();
     expect(await NodeFSP.readdir(state)).toEqual([]);
-    expect(await NodeFSP.readdir(runtime)).toEqual([]);
+    const entries = await NodeFSP.readdir(runtime);
+    expect(entries).toHaveLength(1);
+    await recover();
+    expect(await NodeFSP.readdir(runtime)).toEqual(entries);
   });
+
+  it.each(["same folder", "replacement"])(
+    "preserves the running record when sync fails after rename with %s",
+    async (kind) => {
+      const worker = launch(
+        `
+        ${fixedRandomId}
+        const open = fs.open;
+        fs.open = async (path, ...args) => {
+          const handle = await open(path, ...args);
+          if (path !== state) return handle;
+          const sync = handle.sync.bind(handle);
+          handle.sync = async () => {
+            const record = JSON.parse(await fs.readFile(state + "/" + id + ".json", "utf8"));
+            if (record.state !== "running") return sync();
+            if (${kind === "replacement"}) {
+              await fs.rename(record.folder.path, record.folder.path + ".moved");
+              await fs.mkdir(record.folder.path);
+            }
+            throw new Error("sync failed");
+          };
+          return handle;
+        };
+        const store = await load();
+        await assert.rejects(Effect.runPromise(store.create(checkout)), /refused$/);
+      `,
+        fixedId,
+      );
+      await worker.completed();
+      const record = await read(fixedId);
+      const entry = record.folder!.path;
+      expect(record.state).toBe("running");
+      expect((await NodeFSP.stat(entry)).isDirectory()).toBe(true);
+      const reconcile = vi.fn(clear);
+      await recover(reconcile);
+      expect(reconcile).toHaveBeenCalledOnce();
+      if (kind === "replacement") {
+        expect(await NodeFSP.readdir(entry)).toEqual([]);
+        expect((await read(fixedId)).state).toBe("failed");
+      } else {
+        await missing(entry);
+        await missing(recordPath(fixedId));
+      }
+    },
+  );
 
   it.each(["failed", "stopped", "reconciled", "wiped", "deleted"])(
     "resumes recovery after SIGKILL at %s",
@@ -582,6 +729,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
       const child = await sandbox();
       await run(store.registerSandbox(job.jobId, child.pid!));
       await makeDead(job.jobId);
+      const exited = NodeEvents.EventEmitter.once(child, "exit");
       const worker = launch(
         `
         const phase = ${JSON.stringify(phase)};
@@ -616,7 +764,10 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
       await worker.atCheckpoint();
       if (phase !== "deleted") expect((await read(job.jobId)).state).toBe("failed");
       if (phase === "failed") expect(() => process.kill(child.pid!, 0)).not.toThrow();
-      else expect(() => process.kill(child.pid!, 0)).toThrow();
+      else {
+        await exited;
+        expect(() => process.kill(child.pid!, 0)).toThrow();
+      }
       if (["reconciled", "wiped", "deleted"].includes(phase))
         expect(await NodeFSP.readFile(checkout, "utf8")).toBe("reconciled");
       if (phase === "wiped" || phase === "deleted") await missing(job.path);
@@ -629,7 +780,108 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
     },
   );
 
-  it("serializes two real recovery processes and releases the kernel lock on SIGKILL", async () => {
+  async function lockAvailable() {
+    const contender = NodeChildProcess.spawn("/usr/bin/flock", ["-n", state, "/usr/bin/true"], {
+      stdio: "ignore",
+    });
+    children.add(contender);
+    expect(await NodeEvents.EventEmitter.once(contender, "exit")).toEqual([0, null]);
+  }
+
+  it.each(["finish", "recover"] as const)(
+    "allows other jobs while %s reconciles",
+    async (method) => {
+      const first = await create();
+      if (method === "recover") await makeDead(first.jobId);
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let checkNested = false;
+      let nestedFinished = false;
+      const reconcile: PrivateJobReconcile = () =>
+        Effect.promise(async () => {
+          entered.resolve();
+          await release.promise;
+          if (!checkNested) return "keep" as const;
+          const otherStore = privateJobStore(state);
+          await expect(run(otherStore.finish(first.jobId, clear))).rejects.toThrow(/^refused$/);
+          const second = await run(otherStore.create(checkout));
+          const child = await sandbox();
+          await run(otherStore.registerSandbox(second.jobId, child.pid!));
+          await run(otherStore.transition(second.jobId, "copying"));
+          await run(otherStore.transition(second.jobId, "done"));
+          await run(otherStore.finish(second.jobId, clear));
+          await missing(second.path);
+          nestedFinished = true;
+          return "clear" as const;
+        });
+      const cleanup =
+        method === "finish" ? run(store.finish(first.jobId, reconcile)) : recover(reconcile);
+      try {
+        await Promise.race([
+          entered.promise,
+          cleanup.then(() => {
+            throw new Error("Cleanup did not enter reconcile");
+          }),
+        ]);
+        await lockAvailable();
+        const second = await create();
+        const child = await sandbox();
+        await run(store.registerSandbox(second.jobId, child.pid!));
+        await run(store.transition(second.jobId, "copying"));
+        await run(store.finish(second.jobId, clear));
+        await missing(second.path);
+        checkNested = true;
+      } finally {
+        release.resolve();
+        await cleanup;
+      }
+      expect(nestedFinished).toBe(true);
+      await missing(first.path);
+    },
+  );
+
+  const reportingRecovery = `
+    const store = await load();
+    await Effect.runPromise(store.recover(({ jobId }) => Effect.sync(() => {
+      process.stdout.write(jobId);
+      return "clear";
+    })));
+  `;
+
+  it("lets two recovery processes reconcile each dead job exactly once", async () => {
+    const jobs = [await create(), await create()];
+    for (const job of jobs) await makeDead(job.jobId);
+    const first = launch(`
+      const store = await load();
+      let first = true;
+      await Effect.runPromise(store.recover(({ jobId }) => Effect.promise(async () => {
+        if (first) {
+          first = false;
+          const released = new Promise(resolve => process.stdin.once("data", resolve));
+          process.stdout.write("checkpoint");
+          await released;
+          process.stdin.pause();
+        }
+        process.stdout.write(jobId);
+        return "clear";
+      })));
+    `);
+    await first.atCheckpoint();
+    try {
+      await lockAvailable();
+      const second = launch(reportingRecovery);
+      const handled = await second.completed();
+      expect(jobs.map((job) => job.jobId)).toContain(handled);
+      first.child.stdin!.end("release");
+      const other = jobs.find((job) => job.jobId !== handled)!;
+      expect(await first.completed()).toBe("checkpoint" + other.jobId);
+      for (const job of jobs) await missing(recordPath(job.jobId));
+    } finally {
+      await killChild(first.child);
+    }
+  });
+
+  it("lets the next recovery take over a job when its claimer dies", async () => {
     const job = await create();
     await makeDead(job.jobId);
     const first = launch(`
@@ -637,20 +889,41 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
       await Effect.runPromise(store.recover(() => Effect.promise(checkpoint)));
     `);
     await first.atCheckpoint();
-    const contender = NodeChildProcess.spawn("/usr/bin/flock", ["-n", state, "/usr/bin/true"], {
-      stdio: "ignore",
-    });
-    children.add(contender);
-    expect(await NodeEvents.EventEmitter.once(contender, "exit")).toEqual([1, null]);
-    const second = launch(`
-      const store = await load();
-      await Effect.runPromise(store.recover(() => Effect.sync(() => {
-        process.stdout.write("recovered");
-        return "clear";
-      })));
-    `);
+    expect((await read(job.jobId)).supervisor.pid).toBe(first.child.pid);
+    await lockAvailable();
+    expect(await launch(reportingRecovery).completed()).toBe("");
     await killChild(first.child);
-    expect(await second.completed()).toBe("recovered");
+    expect(await launch(reportingRecovery).completed()).toBe(job.jobId);
     await missing(recordPath(job.jobId));
   });
+
+  it.each(["earlier boot", "own pid"])(
+    "claims a valid record with a sandbox from %s",
+    async (kind) => {
+      const job = await create();
+      const identity = (await read(job.jobId)).supervisor;
+      if (kind === "earlier boot") {
+        const child = await sandbox();
+        await run(store.registerSandbox(job.jobId, child.pid!));
+      }
+      const record = await makeDead(job.jobId);
+      if (kind === "earlier boot")
+        record.supervisor.bootId = "00000000-0000-0000-0000-000000000000";
+      record.supervisor.pid = 2147483647;
+      record.sandbox = { ...(record.sandbox ?? identity), bootId: record.supervisor.bootId };
+      const { pid } = record.sandbox;
+      await write(record);
+      const reconcile = vi.fn(keep);
+      await recover(reconcile);
+      expect(reconcile).toHaveBeenCalledOnce();
+      expect(await read(job.jobId)).toMatchObject({
+        state: "failed",
+        supervisor: { pid: process.pid },
+      });
+      expect(await read(job.jobId)).not.toHaveProperty("sandbox");
+      expect(() => process.kill(pid, 0)).not.toThrow();
+      await run(store.finish(job.jobId, clear));
+      await missing(recordPath(job.jobId));
+    },
+  );
 });
