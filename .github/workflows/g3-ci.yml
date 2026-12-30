@@ -336,6 +336,43 @@ jobs:
         with:
           packages: bubblewrap
 
+      - name: Ensure OpenCode trial sandbox runtime directory
+        id: trial_sandbox_runtime
+        if: ${{ steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode ')) }}
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          runtime_dir="/run/user/$runner_uid"
+          status=0
+          if ! mountpoint -q -- "$runtime_dir"; then
+            if ! sudo -n -- mkdir -p -m 0700 -- "$runtime_dir" ||
+              ! sudo -n -- mount -t tmpfs -o "uid=$runner_uid,gid=$runner_gid,mode=0700,nosuid,nodev,size=64M" tmpfs "$runtime_dir"; then
+              echo "::error::Could not mount the OpenCode sandbox runtime directory at $runtime_dir." >&2
+              status=1
+            fi
+          fi
+
+          runtime_mount="$(findmnt -nro FSTYPE,SOURCE -M "$runtime_dir" || true)"
+          runtime_stat="$(stat -c '%u %a' -- "$runtime_dir" || true)"
+          root_mount="$(findmnt -nro FSTYPE,SOURCE -M / || true)"
+          apparmor_userns="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns || true)"
+          printf '%s mount (type source): %s\n' "$runtime_dir" "${runtime_mount:-unavailable}"
+          printf '%s directory (uid mode): %s\n' "$runtime_dir" "${runtime_stat:-unavailable}"
+          printf '/ mount (type source): %s\n' "${root_mount:-unavailable}"
+          printf 'kernel.apparmor_restrict_unprivileged_userns=%s\n' "${apparmor_userns:-unavailable}"
+
+          if [[ "$runtime_mount" != 'tmpfs tmpfs' || "$runtime_stat" != "$runner_uid 700" ]]; then
+            echo "::error::Expected $runtime_dir to be a tmpfs named tmpfs, owned by UID $runner_uid with mode 0700." >&2
+            status=1
+          fi
+          if [[ "$apparmor_userns" != 1 ]]; then
+            echo "::error::Expected kernel.apparmor_restrict_unprivileged_userns=1 for OpenCode sandbox tests." >&2
+            status=1
+          fi
+          exit "$status"
+
       # OpenCode trial sandbox tests skip missing Linux capabilities in local dev; fail fast in CI
       # instead of silently dropping coverage when Bubblewrap user namespaces or mv --exchange break.
       - name: Verify OpenCode trial sandbox capabilities
