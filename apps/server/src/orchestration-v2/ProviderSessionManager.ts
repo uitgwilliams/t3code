@@ -81,6 +81,10 @@ import * as ServerSettings from "../serverSettings.ts";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as AgentPullRequestEnds from "./AgentPullRequestEnds.ts";
+import {
+  makeOpenCodeProjectPolicy,
+  OPENCODE_PROJECT_REFUSAL,
+} from "../provider/OpenCodeProjectPolicy.ts";
 import { hasOpenCodeTrialOption } from "./CommandPolicy.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -225,9 +229,13 @@ export class ProviderSessionOpenError extends Schema.TaggedError<ProviderSession
   },
 ) {
   override get message(): string {
+    if (this.cause === OPENCODE_PROJECT_REFUSAL) return OPENCODE_PROJECT_REFUSAL;
     return `Failed to open provider instance ${this.instanceId} session ${this.providerSessionId}.`;
   }
 }
+
+const isProviderSessionOpenError = Schema.is(ProviderSessionOpenError);
+const isProviderWorkspaceMissingError = Schema.is(ProviderWorkspaceMissingError);
 
 export class ProviderSessionLookupError extends Schema.TaggedError<ProviderSessionLookupError>()(
   "ProviderSessionLookupError",
@@ -566,6 +574,7 @@ export const layerWithOptions = (
     ProviderSessionManagerV2,
     Effect.gen(function* () {
       const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+      const { allowsProject: allowsOpenCodeProject } = yield* makeOpenCodeProjectPolicy();
       const fileSystem = yield* FileSystem.FileSystem;
       const prepareTextCache = yield* DocumentText.makeAttachmentTextPreparer();
       const mcpSessionRegistry = yield* McpSessionRegistry.McpSessionRegistry;
@@ -4017,7 +4026,8 @@ export const layerWithOptions = (
                   () => Effect.sync(() => openScopes.delete(openScope)),
                 );
               const cwd = input.runtimePolicy.cwd;
-              if (cwd !== null) {
+              const checkWorkspace = Effect.gen(function* () {
+                if (cwd === null) return;
                 const workspaceIsDirectory = yield* fileSystem.stat(cwd).pipe(
                   Effect.map((stat) => stat.type === "Directory"),
                   Effect.catch((error) => Effect.succeed(error.reason._tag !== "NotFound")),
@@ -4028,7 +4038,7 @@ export const layerWithOptions = (
                     cwd,
                   });
                 }
-              }
+              });
               const key = sessionKey(input.providerSessionId);
               let existing = (yield* Ref.get(sessions)).get(key);
               const target = {
@@ -4051,7 +4061,34 @@ export const layerWithOptions = (
                   cause: "This saved OpenCode trial used a shared session. Start a new trial turn.",
                 });
               }
+              const checkProject = Effect.fn("ProviderSessionManagerV2.checkOpenCodeProject")(
+                function* (driver: ProviderDriverKind, sessionCwd?: string | null) {
+                  if (driver !== "opencode" || hasOpenCodeTrialOption(input.modelSelection)) return;
+                  const thread = yield* projectionStore
+                    .getThreadShell(input.threadId)
+                    .pipe(Effect.orElseSucceed(() => null));
+                  const actualCwd = cwd ?? sessionCwd;
+                  const workspaceRoots = input.runtimePolicy.workspace?.extraRoots ?? [];
+                  if (
+                    actualCwd == null ||
+                    !(yield* allowsOpenCodeProject(
+                      driver,
+                      thread?.projectId,
+                      actualCwd,
+                      false,
+                      sessionCwd == null ? workspaceRoots : [sessionCwd, ...workspaceRoots],
+                    ))
+                  ) {
+                    return yield* new ProviderSessionOpenError({
+                      ...target,
+                      cause: OPENCODE_PROJECT_REFUSAL,
+                    });
+                  }
+                },
+              );
               if (existing !== undefined) {
+                yield* checkProject(existing.runtime.driver, existing.runtime.providerSession.cwd);
+                yield* checkWorkspace;
                 yield* checkDriver(target, existing.runtime.driver);
                 if (
                   isOpenCodeTrial &&
@@ -4149,14 +4186,17 @@ export const layerWithOptions = (
               }
 
               const adapter = yield* lookupAdapter(target);
-              yield* checkDriver(target, adapter.driver);
-              const prepared = yield* prepareMcpSession(
-                input.threadId,
-                input.modelSelection.instanceId,
-              );
-              const mcpCredentialId = prepared.mcpCredentialId;
-              let reservationDropped = mcpCredentialId === undefined;
+              const requiresProjectCheck =
+                adapter.driver === "opencode" && !hasOpenCodeTrialOption(input.modelSelection);
+              if (!requiresProjectCheck) {
+                yield* checkWorkspace;
+                yield* checkDriver(target, adapter.driver);
+              }
+              const prepare = prepareMcpSession(input.threadId, input.modelSelection.instanceId);
+              let prepared = requiresProjectCheck ? undefined : yield* prepare;
+              let reservationDropped = false;
               const dropReservation = Effect.sync(() => {
+                const mcpCredentialId = prepared?.mcpCredentialId;
                 if (!reservationDropped && mcpCredentialId !== undefined) {
                   reservationDropped = true;
                   dropMcpCredentialReservation(input.threadId, mcpCredentialId);
@@ -4171,7 +4211,7 @@ export const layerWithOptions = (
               // Added before the adapter's finalizers so it runs after them: the pump drains shutdown events first.
               const sessionClosed = yield* Deferred.make<void>();
               yield* Scope.addFinalizer(sessionScope, Deferred.done(sessionClosed, Exit.void));
-              yield* agentScope.clear(input.threadId);
+              if (!requiresProjectCheck) yield* agentScope.clear(input.threadId);
               const viewedIdlePolicy = adapter.viewedIdlePolicy?.();
               const requestIdleRelease =
                 adapter.requiresInstallationWhileRunning || adapter.superseded !== undefined
@@ -4187,10 +4227,23 @@ export const layerWithOptions = (
                   Effect.forkIn(sessionScope),
                 );
               }
+              const openProviderSession = (
+                sessionInput: ProviderAdapter.ProviderAdapterOpenSessionInput,
+              ) =>
+                requiresProjectCheck
+                  ? Effect.gen(function* () {
+                      yield* checkProject(adapter.driver);
+                      yield* checkWorkspace;
+                      yield* checkDriver(target, adapter.driver);
+                      prepared = yield* prepare;
+                      yield* agentScope.clear(input.threadId);
+                      return yield* adapter.openSession(sessionInput);
+                    })
+                  : adapter.openSession(sessionInput);
               const runtime = yield* installationGate
                 .execute(
                   input.modelSelection.instanceId,
-                  adapter.openSession({
+                  openProviderSession({
                     threadId: input.threadId,
                     providerSessionId: input.providerSessionId,
                     modelSelection: input.modelSelection,
@@ -4227,9 +4280,9 @@ export const layerWithOptions = (
                   // Bound scope close after cleanup; a wedged finalizer must not hold the open lock or interrupter.
                   Effect.onError(() =>
                     dropReservation.pipe(
-                      Effect.andThen(
-                        prepared.issued
-                          ? clearMcpSession(input.threadId, mcpCredentialId)
+                      Effect.andThen(() =>
+                        prepared?.issued
+                          ? clearMcpSession(input.threadId, prepared.mcpCredentialId)
                           : Effect.void,
                       ),
                       Effect.ensuring(
@@ -4240,19 +4293,21 @@ export const layerWithOptions = (
                       ),
                     ),
                   ),
-                  Effect.mapError(
-                    (cause) =>
-                      new ProviderSessionOpenError({
-                        instanceId: input.modelSelection.instanceId,
-                        providerSessionId: input.providerSessionId,
-                        cause,
-                      }),
+                  Effect.mapError((cause) =>
+                    isProviderSessionOpenError(cause) || isProviderWorkspaceMissingError(cause)
+                      ? cause
+                      : new ProviderSessionOpenError({
+                          instanceId: input.modelSelection.instanceId,
+                          providerSessionId: input.providerSessionId,
+                          cause,
+                        }),
                   ),
                   withMetrics({
                     counter: providerSessionsTotal,
                     attributes: { provider: adapter.driver, operation: "open" },
                   }),
                 );
+              const mcpCredentialId = prepared?.mcpCredentialId;
               const eventSubscribers = yield* Ref.make<ReadonlyMap<number, SessionSubscriber>>(
                 new Map(),
               );

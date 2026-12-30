@@ -1,11 +1,13 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { it } from "@effect/vitest";
-import { ProjectId } from "@t3tools/contracts/baseSchemas";
+import { EventId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER } from "@t3tools/contracts/model";
 import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import type { ManagedServerProvider } from "@t3tools/provider-core/server/snapshot";
 import * as TextGenerationOperations from "@t3tools/provider-core/server/textGenerationOperations";
@@ -26,6 +28,9 @@ import * as StubAdapter from "../../testkit/story/StubAdapter.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerConfig from "../config.ts";
+import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
@@ -351,6 +356,189 @@ it.effect.each(["openrouter", "opencode"] as const)(
         /^Review guides need a coding agent that can read the checkout/,
       );
     }),
+);
+
+it.effect.each([
+  "selected",
+  "without project",
+  "fallback",
+  "separate runner",
+  "private checkout",
+  "commit message",
+  "PR text",
+] as const)("refuses OpenCode text generation for %s", (route) =>
+  Effect.gen(function* () {
+    const openCode = ProviderInstanceId.make("writer");
+    const primary = ProviderInstanceId.make("codex");
+    const project = ProjectId.make("outside");
+    const enrolled = ProjectId.make("enrolled");
+    const calls: ModelSelection[] = [];
+    const makeInstance = (
+      instanceId: ProviderInstanceId,
+      driver: ProviderDriverKind,
+      enabled: boolean,
+    ) =>
+      ({
+        instanceId,
+        driverKind: driver,
+        continuationIdentity: { driverKind: driver, continuationKey: instanceId },
+        displayName: undefined,
+        enabled,
+        snapshot: makeStaticSnapshot({
+          instanceId,
+          driver,
+          enabled,
+          installed: true,
+          status: enabled ? "ready" : "disabled",
+          auth: { status: "authenticated" },
+          version: null,
+          checkedAt: "1970-01-01T00:00:00Z",
+          models: [],
+          slashCommands: [],
+          skills: [],
+          supportsTextGeneration: true,
+        }),
+        orchestrationAdapter: makeTestOrchestrationAdapter(instanceId, driver),
+        textGeneration: makeRecordingTextGeneration(calls, JSON.stringify({ title: "Generated" })),
+      }) satisfies ProviderInstance;
+    const selection = { instanceId: openCode, model: "model" };
+    const layerProject = Layer.effect(
+      ProjectStore.ProjectStoreV2,
+      ProjectStore.ProjectStoreV2.use((store) =>
+        store
+          .apply({
+            aggregateKind: "project",
+            aggregateId: enrolled,
+            sequence: 1,
+            occurredAt: "2026-01-01T00:00:00.000Z",
+            eventId: EventId.make("test-enrolled-project"),
+            commandId: null,
+            causationEventId: null,
+            correlationId: null,
+            metadata: {},
+            type: "project.created",
+            payload: {
+              projectId: enrolled,
+              title: "Project",
+              workspaceRoot: "/workspace/public",
+              scripts: [],
+              defaultModelSelection: null,
+              createdAt: "2026-01-01T00:00:00.000Z",
+              updatedAt: "2026-01-01T00:00:00.000Z",
+            },
+          })
+          .pipe(Effect.as(store)),
+      ),
+    ).pipe(Layer.provide(ProjectStore.layer), Layer.provide(SqlitePersistence.layerMemory));
+    const runner: TextGenerationOperations.Runner = (request) =>
+      Effect.sync(() => calls.push(request.modelSelection)).pipe(
+        Effect.andThen(
+          TextGenerationOperations.decodeJsonReply(request, "Test", '{"title":"Generated"}'),
+        ),
+      );
+    const services = yield* Layer.build(
+      Layer.mergeAll(
+        layerProviderInstanceRegistry([
+          makeInstance(openCode, ProviderDriverKind.make("opencode"), true),
+          makeInstance(primary, ProviderDriverKind.make("codex"), false),
+        ]),
+        Layer.effect(
+          ProviderHost,
+          Effect.map(ProviderHost, (host) => ({
+            ...host,
+            readOpenCodeTrialConfig: Effect.succeed({
+              schema: 1,
+              enabled: true,
+              killSwitch: false,
+              trialEpoch: "epoch",
+              enrolledProjects: [enrolled],
+              allowGeneral: false,
+              monthlyHeadroomStopPct: 10,
+              peakWindowsEt: [],
+              extraProtectedPathGlobs: [],
+              arms: {},
+            }),
+          })),
+        ).pipe(Layer.provide(TestProviderHost.layer()), Layer.provide(NodeServices.layer)),
+        Layer.succeed(TextGenerators.TextGenerators, {
+          runner: () => Effect.succeed(route === "separate runner" ? runner : undefined),
+          listModels: () => Effect.die("Text generation does not list text generator models"),
+        }),
+        layerProject,
+        Layer.succeed(RepositoryIdentityResolver, {
+          resolve: (cwd) =>
+            Effect.succeed({
+              canonicalKey:
+                cwd === "/workspace/public"
+                  ? "github.com/uitgwilliams/t3code"
+                  : "github.com/example/private",
+              locator: {
+                source: "git-remote",
+                remoteName: "origin",
+                remoteUrl: "https://github.com/uitgwilliams/t3code",
+              },
+              rootPath: cwd,
+            }),
+        }),
+        layerEmptySourceControlRegistry,
+        ProviderInstallationGate.layer,
+      ).pipe(
+        Layer.provideMerge(
+          ServerSettings.layerTest({
+            providerInstances: {
+              [openCode]: {
+                driver: "opencode",
+                enabled: true,
+                config: { customModels: ["model"] },
+              },
+            },
+            defaultModelSelection: selection,
+          }),
+        ),
+      ),
+    );
+    const service = yield* TextGeneration.make.pipe(Effect.provide(services));
+    const input = {
+      cwd: "/workspace/public",
+      message: "private text",
+      linkedContext: "",
+      modelSelection: route === "fallback" ? { instanceId: primary, model: "model" } : selection,
+    };
+    const request = {
+      ...input,
+      ...(route === "without project" ? {} : { projectId: project }),
+      ...(route === "private checkout" ? { projectId: enrolled, cwd: "/workspace/private" } : {}),
+    };
+    const error =
+      route === "commit message"
+        ? yield* service
+            .generateCommitMessage({
+              ...request,
+              branch: null,
+              stagedSummary: "summary",
+              stagedPatch: "patch",
+            })
+            .pipe(Effect.flip)
+        : route === "PR text"
+          ? yield* service
+              .generatePrContent({
+                ...request,
+                baseBranch: "main",
+                headBranch: "feature",
+                commitSummary: "summary",
+                diffSummary: "summary",
+                diffPatch: "patch",
+              })
+              .pipe(Effect.flip)
+          : yield* service.generateThreadTitle(request).pipe(Effect.flip);
+    expect(error.detail).toBe("OpenCode is unavailable for this project.");
+    expect(calls).toEqual([]);
+
+    expect(yield* service.generateThreadTitle({ ...input, projectId: enrolled })).toEqual({
+      title: "Generated",
+    });
+    expect(calls).toEqual([selection]);
+  }),
 );
 
 it.effect("a provider update does not hold a branch name past its timeout", () =>

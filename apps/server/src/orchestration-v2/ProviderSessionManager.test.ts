@@ -81,6 +81,8 @@ import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ThreadViewers from "./ThreadViewers.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
 import * as CommandOutputHub from "./CommandOutputHub.ts";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 
 const layerTestDatabase = SqlitePersistence.layerMemory;
@@ -326,10 +328,11 @@ function makeProviderSession(input: {
   readonly cwd: string;
   readonly now: DateTime.Utc;
   readonly capabilities?: OrchestrationV2ProviderCapabilities;
+  readonly driver?: ProviderDriverKind;
 }): OrchestrationV2ProviderSession {
   return {
     id: input.providerSessionId,
-    driver: CODEX_DRIVER,
+    driver: input.driver ?? CODEX_DRIVER,
     providerInstanceId: modelSelection.instanceId,
     status: "ready",
     cwd: input.cwd,
@@ -446,6 +449,7 @@ function unimplemented(detail: string) {
 const makeProviderAdapter = Effect.fnUntraced(function* (
   state: Ref.Ref<TestProviderRuntimeState>,
   options: {
+    readonly driver?: ProviderDriverKind;
     readonly failEventStream?: boolean;
     readonly normalizeThreadLoadModelSelection?: (selection: ModelSelection) => ModelSelection;
     readonly capabilities?: OrchestrationV2ProviderCapabilities;
@@ -479,6 +483,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
   } = {},
 ) {
   const mcpSessions = yield* McpProviderSessions.McpProviderSessions;
+  const driver = options.driver ?? CODEX_DRIVER;
   const countClose = Effect.addFinalizer(() =>
     Ref.update(state, (current) => ({
       ...current,
@@ -507,7 +512,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
   );
   return ProviderAdapter.ProviderAdapter.of({
     instanceId: ProviderInstanceId.make("codex"),
-    driver: CODEX_DRIVER,
+    driver,
     viewedIdlePolicy: codexViewedIdlePolicy,
     requiresInstallationWhileRunning: true,
     getCapabilities: () => Effect.succeed(options.capabilities ?? CodexCapabilities),
@@ -536,6 +541,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
             providerSessionId: input.providerSessionId,
             cwd: input.runtimePolicy.cwd ?? process.cwd(),
             now,
+            driver,
             ...(options.capabilities === undefined ? {} : { capabilities: options.capabilities }),
           }),
           ...(options.extensionStatuses === undefined
@@ -560,7 +566,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
         const archivedNativeThreadIds = new Set<string | null | undefined>();
         return {
           instanceId: ProviderInstanceId.make("codex"),
-          driver: CODEX_DRIVER,
+          driver,
           providerSessionId: input.providerSessionId,
           ...(options.normalizeThreadLoadModelSelection === undefined
             ? {}
@@ -696,6 +702,7 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
 
 function layerTest(input: {
   readonly state: Ref.Ref<TestProviderRuntimeState>;
+  readonly driver?: ProviderDriverKind;
   readonly idleTimeoutMs?: number;
   readonly maxIdlePinMs?: number;
   readonly failEventStream?: boolean;
@@ -769,6 +776,7 @@ function layerTest(input: {
                 : layerTestEventSink;
   const layerRegistry = Layer.unwrap(
     makeProviderAdapter(input.state, {
+      ...(input.driver === undefined ? {} : { driver: input.driver }),
       failEventStream: input.failEventStream ?? false,
       ...(input.normalizeThreadLoadModelSelection === undefined
         ? {}
@@ -1656,6 +1664,84 @@ it.effect(
             idleTimeoutMs: 60_000,
             runtime: { programReplaced: Ref.get(replaced) },
           }),
+        ),
+      );
+    }),
+);
+
+it.effect.each(["enrollment", "repository"] as const)(
+  "refuses reuse after OpenCode %s changes without closing the session",
+  (change) =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const projectId = ProjectId.make("enrolled");
+      const enrolled = yield* Ref.make(true);
+      const publicRepo = yield* Ref.make(true);
+      const host = Layer.effect(
+        ProviderHost,
+        Effect.map(ProviderHost, (host) => ({
+          ...host,
+          readOpenCodeTrialConfig: Ref.get(enrolled).pipe(
+            Effect.map((enabled) => ({
+              schema: 1,
+              enabled: true,
+              killSwitch: false,
+              trialEpoch: "epoch",
+              enrolledProjects: enabled ? [projectId] : [],
+              allowGeneral: false,
+              monthlyHeadroomStopPct: 10,
+              peakWindowsEt: [],
+              extraProtectedPathGlobs: [],
+              arms: {},
+            })),
+          ),
+        })),
+      ).pipe(Layer.provide(TestProviderHost.layer()), Layer.provide(NodeServices.layer));
+      const resolver = Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        resolve: (cwd) =>
+          Ref.get(publicRepo).pipe(
+            Effect.map((allowed) => ({
+              canonicalKey: allowed
+                ? "github.com/uitgwilliams/t3code"
+                : "github.com/example/private",
+              locator: {
+                source: "git-remote" as const,
+                remoteName: "origin",
+                remoteUrl: "https://github.com/uitgwilliams/t3code",
+              },
+              rootPath: cwd,
+            })),
+          ),
+      });
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const threadId = ThreadId.make("open-code-reuse");
+        const now = yield* DateTime.now;
+        yield* seedBrowserAccessProject(projectId);
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, now, projectId })],
+        });
+        const open = manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        const original = yield* open;
+        yield* Ref.set(change === "enrollment" ? enrolled : publicRepo, false);
+        const error = yield* open.pipe(Effect.flip);
+        assert.equal(error.message, "OpenCode is unavailable for this project.");
+        assert.deepInclude(yield* Ref.get(state), { openCount: 1, closeCount: 0 });
+        assert.deepEqual(yield* manager.get(providerSessionId), Option.some(original));
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            driver: ProviderDriverKind.make("opencode"),
+            idleTimeoutMs: 60_000,
+          }).pipe(Layer.provide(Layer.merge(host, resolver))),
         ),
       );
     }),

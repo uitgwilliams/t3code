@@ -75,6 +75,7 @@ import * as FeedbackStore from "../feedback/FeedbackStore.ts";
 import * as WorkspaceFolders from "../workspace/WorkspaceFolders.ts";
 import * as AgentSourceControlEnvironment from "../sourceControl/AgentSourceControlEnvironment.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
+import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 
 export const layerEventInfrastructure = Layer.mergeAll(
   OrchestrationEventStore.layer,
@@ -435,11 +436,14 @@ const layerLeaves = Layer.mergeAll(
   ProviderContinuationRequests.layer,
   layerRuntimePolicyProvided,
   ProjectionStore.layer,
+  ProjectStore.layer,
   CommandOutputHub.layer.pipe(Layer.provide(Layer.merge(layerEventSink, ProjectionStore.layer))),
-  TextGeneration.layer.pipe(Layer.provide(ProviderInstallationGate.layer)),
+  TextGeneration.layer.pipe(
+    Layer.provide(Layer.merge(ProviderInstallationGate.layer, ProjectStore.layer)),
+  ),
   // Terminal launch restores through it, so turn start still runs setup.
   layerThreadWorktreeRestore,
-);
+).pipe(Layer.provideMerge(RepositoryIdentityResolver.layer));
 
 export const layer = layerCore.pipe(Layer.provideMerge(layerLeaves));
 

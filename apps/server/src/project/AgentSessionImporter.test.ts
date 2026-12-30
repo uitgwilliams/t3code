@@ -14,6 +14,8 @@ import type { ServerSettingsError } from "@t3tools/contracts/settings";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as AcpRegistryRuntimeCoordinator from "@t3tools/provider-acp-registry/server/AcpRegistryRuntimeCoordinator";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -371,6 +373,7 @@ const makeImporter = Effect.fn(function* (
         Layer.mergeAll(
           layerOrchestrator,
           layerProjectService,
+          layerProjectStore,
           layerAdapterRegistry,
           sinkLayer,
           settings,
@@ -804,6 +807,64 @@ it.effect("re-import leaves an import thread that has runs at its stored message
       ),
     ).toEqual(["Fix it", "Fixed", "Continue here", "Continued here"]);
   }).pipe(Effect.scoped, Effect.provide(persistence)),
+);
+
+it.effect(
+  "refuses native history import after an instance resolves to OpenCode for a private folder",
+  () =>
+    Effect.gen(function* () {
+      const threadId = yield* seedOwner(candidate(CODEX_MODEL_SELECTION, "private-history"));
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      let opens = 0;
+      const adapter = {
+        ...makeSnapshotAdapter((_input) => {
+          opens++;
+          return Effect.die("Refused imports must not open a session");
+        }),
+        driver: ProviderDriverKind.make("opencode"),
+      };
+      const host = Layer.effect(
+        ProviderHost,
+        Effect.map(ProviderHost, (host) => ({
+          ...host,
+          readOpenCodeTrialConfig: Effect.succeed({
+            schema: 1,
+            enabled: true,
+            killSwitch: false,
+            trialEpoch: "epoch",
+            enrolledProjects: [projectId],
+            allowGeneral: false,
+            monthlyHeadroomStopPct: 10,
+            peakWindowsEt: [],
+            extraProtectedPathGlobs: [],
+            arms: {},
+          }),
+        })),
+      ).pipe(Layer.provide(TestProviderHost.layer()), Layer.provide(NodeServices.layer));
+      const identity = Layer.succeed(RepositoryIdentityResolver.RepositoryIdentityResolver, {
+        resolve: (cwd) =>
+          Effect.succeed({
+            canonicalKey: "github.com/example/private",
+            locator: {
+              source: "git-remote",
+              remoteName: "origin",
+              remoteUrl: "https://github.com/example/private",
+            },
+            rootPath: cwd,
+          }),
+      });
+      const importer = yield* makeImporter([], Effect.void, () => Effect.succeed(adapter)).pipe(
+        Effect.provide(Layer.merge(host, identity)),
+      );
+      const failure = yield* importer
+        .importNativeHistory({ threadId, workspaceRoot: "/workspace/project" })
+        .pipe(Effect.flip);
+      expect(failure.message).toBe("OpenCode is unavailable for this project.");
+      expect(opens).toBe(0);
+      const records = yield* projections.getThreadRecords(threadId, ["messages"]);
+      expect(records.thread.historyOrigin).toBeUndefined();
+      expect(records.messages).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(persistence)),
 );
 
 it.effect(

@@ -89,6 +89,9 @@ import { mergeProviderInstanceEnvironment } from "@t3tools/provider-core/server/
 import { makeManualOnlyProviderMaintenanceCapabilities } from "@t3tools/provider-core/server/maintenanceResolver";
 import * as SecretResolver from "@t3tools/secret-provider-core/server/SecretResolver";
 import * as ProviderHostPathWatcher from "./ProviderHostPathWatcher.ts";
+import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
+import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
+import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
 import { runUnlessUpdating } from "./providerMaintenanceCommandCoordinator.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 import { providerHostEnvironment } from "../policy/managedProviders.ts";
@@ -169,9 +172,11 @@ const layerBackgroundPolicyAlwaysRun = Layer.succeed(
   }),
 );
 
-const makeWorkspaceRescanHarness = Effect.gen(function* () {
-  const instanceId = ProviderInstanceId.make("claude");
-  const driver = ProviderDriverKind.make("claudeCode");
+const workspaceRescanHarness = Effect.fnUntraced(function* (
+  driver = ProviderDriverKind.make("claudeCode"),
+  immediate = false,
+) {
+  const instanceId = ProviderInstanceId.make(driver === "opencode" ? "opencode" : "claude");
   const provider = {
     instanceId,
     driver,
@@ -189,6 +194,7 @@ const makeWorkspaceRescanHarness = Effect.gen(function* () {
     readonly cwd: string;
     readonly result: Deferred.Deferred<ProviderWorkspaceSnapshot>;
   }>();
+  const scannedDirectories: string[] = [];
   const makeInstance = Effect.gen(function* () {
     const rescans = yield* Queue.unbounded<string>();
     const reports = yield* Queue.unbounded<string>();
@@ -217,6 +223,8 @@ const makeWorkspaceRescanHarness = Effect.gen(function* () {
       ),
       snapshotForCwd: (cwd) =>
         Effect.gen(function* () {
+          scannedDirectories.push(cwd);
+          if (immediate) return provider;
           const result = yield* Deferred.make<ProviderWorkspaceSnapshot>();
           yield* Queue.offer(scans, { cwd, result });
           return yield* Deferred.await(result);
@@ -299,8 +307,10 @@ const makeWorkspaceRescanHarness = Effect.gen(function* () {
     drainRescans,
     skillsOf,
     rescannedAtOf,
+    scannedDirectories,
   };
 });
+const makeWorkspaceRescanHarness = workspaceRescanHarness();
 
 function selectDescriptor(
   id: string,
@@ -2713,6 +2723,71 @@ it.layer(
             ?.skills.map((skill) => skill.name),
           ["worktree"],
         );
+      }),
+    );
+
+    it.effect.each([
+      { driver: "opencode", folder: "/private", scans: false },
+      { driver: "opencode", folder: "/public", scans: true },
+      { driver: "claudeCode", folder: "/private", scans: true },
+    ] as const)("scopes $driver workspace scans to $folder", ({ driver, folder, scans }) =>
+      Effect.gen(function* () {
+        const identityChecks: Array<{ cwd: string; refresh: boolean | undefined }> = [];
+        let configReads = 0;
+        const host = Layer.effect(
+          ProviderHost,
+          Effect.map(ProviderHost, (host) => ({
+            ...host,
+            readOpenCodeTrialConfig: Effect.sync(() => {
+              configReads++;
+              return {
+                schema: 1,
+                enabled: true,
+                killSwitch: false,
+                trialEpoch: "epoch",
+                enrolledProjects: ["enrolled"],
+                allowGeneral: false,
+                monthlyHeadroomStopPct: 10,
+                peakWindowsEt: [],
+                extraProtectedPathGlobs: [],
+                arms: {},
+              };
+            }),
+          })),
+        ).pipe(Layer.provide(TestProviderHost.layer()), Layer.provide(NodeServices.layer));
+        const resolver = Layer.succeed(RepositoryIdentityResolver, {
+          resolve: (cwd, options) =>
+            Effect.sync(() => {
+              identityChecks.push({ cwd, refresh: options?.refresh });
+              const canonicalKey =
+                cwd === "/public" ? "github.com/uitgwilliams/t3code" : "github.com/example/private";
+              return {
+                canonicalKey,
+                locator: {
+                  source: "git-remote" as const,
+                  remoteName: "origin",
+                  remoteUrl: `https://${canonicalKey}`,
+                },
+                rootPath: cwd,
+              };
+            }),
+        });
+        const h = yield* workspaceRescanHarness(ProviderDriverKind.make(driver), true).pipe(
+          Effect.provide(Layer.merge(host, resolver)),
+        );
+        const providers = yield* h.registry.refreshWorkspaceSnapshot({
+          instanceId: h.first.instance.instanceId,
+          cwd: "/workspace",
+          scanCwd: folder,
+          fresh: true,
+        });
+        assert.deepEqual(h.scannedDirectories, scans ? [folder] : []);
+        assert.deepEqual(
+          identityChecks,
+          driver === "opencode" ? [{ cwd: folder, refresh: true }] : [],
+        );
+        assert.equal(configReads, driver === "opencode" ? 1 : 0);
+        assert.equal(providers[0]?.workspaceSnapshots?.[0]?.cwd, scans ? "/workspace" : undefined);
       }),
     );
 

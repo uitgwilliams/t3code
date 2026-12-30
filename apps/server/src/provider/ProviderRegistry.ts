@@ -30,6 +30,7 @@ import * as PubSub from "effect/PubSub";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Scope from "effect/Scope";
+import { makeOpenCodeProjectPolicy } from "./OpenCodeProjectPolicy.ts";
 import * as Stream from "effect/Stream";
 import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -555,6 +556,7 @@ export const layer = Layer.effect(
   ProviderRegistry,
   Effect.gen(function* () {
     const instanceRegistry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+    const { allowsScan } = yield* makeOpenCodeProjectPolicy();
     // The gate sits below the instance registry, so the registry tells it which installation an
     // instance runs; only command installs replace files in place.
     const installationGate = yield* Effect.serviceOption(
@@ -1483,26 +1485,34 @@ export const layer = Layer.effect(
       }
       const providers = yield* Ref.get(providersRef);
       const provider = providers.find((candidate) => candidate.instanceId === input.instanceId);
+      if (!provider?.enabled) return providers;
+      const instance = yield* instanceRegistry.getInstance(input.instanceId);
+      const snapshotForCwd = instance?.snapshotForCwd;
+      if (!instance || !snapshotForCwd) return providers;
+      if (!(yield* allowsScan(instance.driverKind, scanCwd))) {
+        return yield* updateProviders((current) =>
+          current.map((candidate) =>
+            candidate.instanceId === input.instanceId
+              ? dropProviderWorkspaceSnapshot(candidate, input.cwd)
+              : candidate,
+          ),
+        );
+      }
       const scannedFrom = workspaceSnapshotOf(provider);
       const now = yield* DateTime.now;
       if (
-        !provider ||
-        !provider.enabled ||
-        (!input.fresh &&
-          !input.rescan &&
-          scannedFrom &&
-          // A folder that is back is scanned at once; its fallback's TTL does not hold it off.
-          (scannedFrom.fallbackCwd === undefined || scannedFrom.fallbackCwd === fallbackCwd) &&
-          !isProviderWorkspaceSnapshotPending(scannedFrom) &&
-          isProviderWorkspaceSnapshotCurrent(scannedFrom, DateTime.toEpochMillis(now)))
+        !input.fresh &&
+        !input.rescan &&
+        scannedFrom &&
+        // A folder that is back is scanned at once; its fallback's TTL does not hold it off.
+        (scannedFrom.fallbackCwd === undefined || scannedFrom.fallbackCwd === fallbackCwd) &&
+        !isProviderWorkspaceSnapshotPending(scannedFrom) &&
+        isProviderWorkspaceSnapshotCurrent(scannedFrom, DateTime.toEpochMillis(now))
       ) {
         return providers;
       }
       // Use scan start for TTL, not checkedAt inherited from the machine health check.
       const scannedAt = DateTime.formatIso(now);
-      const instance = yield* instanceRegistry.getInstance(input.instanceId);
-      const snapshotForCwd = instance?.snapshotForCwd;
-      if (!instance || !snapshotForCwd) return providers;
       if (input.modelsOnly && !instance.listsWorkspaceModels) return providers;
       // A report never enrolls a cwd nobody requested, nor outlives the instance that made it.
       if (input.rescan && (input.rescan !== instance || (!runningScan && !scannedFrom))) {
