@@ -241,10 +241,36 @@ export function sandboxOptions(input: {
   return args;
 }
 
+// The monitor can return the payload's status before the namespace init exits.
+// Keep the monitor's parent alive and reap any adopted children before reporting exit.
+const supervisor = String.raw`
+import ctypes
+import os
+import signal
+import sys
+
+PR_SET_CHILD_SUBREAPER = 36
+if ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0:
+    sys.exit(1)
+pid = os.fork()
+if pid == 0:
+    os.execv(sys.argv[1], sys.argv[1:])
+os.closerange(0, os.sysconf("SC_OPEN_MAX"))
+_, status = os.waitpid(pid, 0)
+signal.alarm(8)
+try:
+    while True:
+        os.wait()
+except ChildProcessError:
+    sys.exit(0 if status == 0 else 1)
+`;
+
 // The host's abstract listener has no filesystem entry, even inside the sandbox.
 const bootstrap = String.raw`
 import asyncio
+import contextlib
 import os
+import select
 import socket
 import sys
 
@@ -258,13 +284,45 @@ async def relay(reader, writer, connect):
     peer = None
     try:
         upstream, peer = await connect()
-        await asyncio.gather(copy(reader, peer), copy(upstream, writer))
-    except OSError:
+        async with asyncio.TaskGroup() as copies:
+            copies.create_task(copy(reader, peer))
+            copies.create_task(copy(upstream, writer))
+    except* OSError:
         pass
     finally:
         if peer is not None:
             peer.close()
         writer.close()
+
+def accept_relay(connect):
+    active = set()
+    def accept(reader, writer):
+        # The private proxy serves one request at a time and is tested with eight connections.
+        if len(active) >= 8:
+            writer.close()
+            return
+        task = asyncio.create_task(relay(reader, writer, connect))
+        active.add(task)
+        task.add_done_callback(active.discard)
+    return accept
+
+class Output(asyncio.SubprocessProtocol):
+    def __init__(self, exited):
+        self.exited = exited
+        self.line = b""
+
+    def pipe_data_received(self, fd, data):
+        if self.line is None:
+            return
+        *lines, tail = (self.line + data).split(b"\n")
+        if any(line.strip() == b"server listening on http://${LOOPBACK}:${CONTROL_PORT}" for line in lines):
+            print("ready", flush=True)
+            self.line = None
+        else:
+            self.line = tail if len(tail) <= 128 else b"\0"
+
+    def process_exited(self):
+        self.exited.set_result(None)
 
 async def main():
     fd = ${CONTROL_FD}
@@ -275,26 +333,34 @@ async def main():
         return 1
     listener.setblocking(False)
     os.set_inheritable(fd, False)
-    control = await asyncio.start_unix_server(
-        lambda r, w: relay(r, w, lambda: asyncio.open_connection("${LOOPBACK}", ${CONTROL_PORT})),
-        sock=listener,
-    )
-    model = await asyncio.start_server(
-        lambda r, w: relay(r, w, lambda: asyncio.open_unix_connection("${MODEL_SOCKET}")),
-        "${LOOPBACK}", ${MODEL_PORT},
-    )
-    async with control, model:
-        child = await asyncio.create_subprocess_exec(
-            "/opencode", "serve", "--hostname=${LOOPBACK}", "--port=${CONTROL_PORT}",
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.DEVNULL, close_fds=True,
+    loop = asyncio.get_running_loop()
+    host_closed = loop.create_future()
+    exited = loop.create_future()
+    def host_disconnected():
+        loop.remove_reader(0)
+        host_closed.set_result(None)
+
+    with contextlib.ExitStack() as cleanup:
+        control = await asyncio.start_unix_server(
+            accept_relay(lambda: asyncio.open_connection("${LOOPBACK}", ${CONTROL_PORT})), sock=listener,
         )
-        ready = False
-        while line := await child.stdout.readline():
-            if not ready and line.strip() == b"server listening on http://${LOOPBACK}:${CONTROL_PORT}":
-                print("ready", flush=True)
-                ready = True
-        return await child.wait()
+        cleanup.callback(control.close)
+        model = await asyncio.start_server(
+            accept_relay(lambda: asyncio.open_unix_connection("${MODEL_SOCKET}")), "${LOOPBACK}", ${MODEL_PORT},
+        )
+        cleanup.callback(model.close)
+        # The host never writes to stdin. Readability here means it closed its end.
+        if select.select([0], [], [], 0)[0]:
+            return 1
+        loop.add_reader(0, host_disconnected)
+        cleanup.callback(loop.remove_reader, 0)
+        child, _ = await loop.subprocess_exec(
+            lambda: Output(exited), "/opencode", "serve", "--hostname=${LOOPBACK}", "--port=${CONTROL_PORT}",
+            stdin=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL, close_fds=True,
+        )
+        cleanup.callback(child.close)
+        await asyncio.wait([exited, host_closed], return_when=asyncio.FIRST_COMPLETED)
+        return child.get_returncode() if exited.done() else 1
 
 sys.exit(asyncio.run(main()))
 `;
@@ -473,13 +539,25 @@ async function spawnSandbox(
   for (const file of claimFiles) await checkClaim(file, uid);
 
   const child = NodeChildProcess.spawn(
-    BWRAP,
-    ["--args", String(ARGUMENT_FD), "--", "/usr/bin/python3", "-IS", "/bootstrap.py", control],
+    "/usr/bin/python3",
+    [
+      "-IS",
+      "-c",
+      supervisor,
+      BWRAP,
+      "--args",
+      String(ARGUMENT_FD),
+      "--",
+      "/usr/bin/python3",
+      "-IS",
+      "/bootstrap.py",
+      control,
+    ],
     {
       cwd: "/",
       env: {},
       stdio: [
-        "ignore",
+        "pipe",
         "pipe",
         "ignore",
         input.controlListenerFd,
@@ -491,10 +569,11 @@ async function spawnSandbox(
       ],
     },
   );
-  const exited = new Promise<boolean>((resolve) => {
-    child.once("error", () => resolve(false));
-    child.once("exit", (code) => resolve(code === 0));
+  const completion = new Promise<number | null>((resolve) => {
+    child.once("error", () => resolve(1));
+    child.once("exit", resolve);
   });
+  const exited = completion.then((code) => code === 0);
   const ready = new Promise<boolean>((resolve) => {
     let output = "";
     child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
@@ -507,11 +586,15 @@ async function spawnSandbox(
     });
     void exited.then(() => resolve(false));
   });
-  const stop = async () => {
-    child.stdout?.destroy();
-    child.kill("SIGKILL");
-    await exited;
-  };
+  let stopping: Promise<void> | undefined;
+  const stop = () =>
+    (stopping ??= (async () => {
+      child.stdin?.destroy();
+      const timeout = AbortSignal.timeout(8_000);
+      const deadline = Promise.withResolvers<null>();
+      timeout.addEventListener("abort", () => deadline.resolve(null), { once: true });
+      check((await Promise.race([completion, deadline.promise])) !== null);
+    })());
   try {
     await resources.disposeAsync();
   } catch (error) {

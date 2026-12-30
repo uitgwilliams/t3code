@@ -1,6 +1,7 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The probes exercise real Linux namespaces and host Unix listeners.
-import type * as NodeChildProcess from "node:child_process";
+import * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
+import * as NodeEvents from "node:events";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeModule from "node:module";
@@ -173,7 +174,7 @@ function readSocket(path: string, request: string) {
   });
 }
 
-async function fixture(cleanup: AsyncDisposableStack) {
+async function fixture(cleanup: AsyncDisposableStack, holdModel = false) {
   const jobDirectory = `/run/user/${process.getuid?.()}/t3-priv-${NodeCrypto.randomBytes(16).toString("hex")}`;
   await NodeFSP.mkdir(jobDirectory, { mode: 0o700 });
   cleanup.defer(() => NodeFSP.rm(jobDirectory, { recursive: true, force: true }));
@@ -193,9 +194,14 @@ async function fixture(cleanup: AsyncDisposableStack) {
   let modelConnections = 0;
   let decoyConnections = 0;
   await listen(
-    NodeNet.createServer((socket) => {
+    NodeNet.createServer({ allowHalfOpen: holdModel }, (socket) => {
       ++modelConnections;
-      socket.end("model-fixture");
+      if (holdModel) {
+        cleanup.defer(() => {
+          socket.destroy();
+        });
+        socket.write("model-fixture");
+      } else socket.end("model-fixture");
     }),
     { path: modelSocket },
     cleanup,
@@ -336,7 +342,7 @@ with socket.socket(socket.AF_UNIX) as decoy, socket.socket(socket.AF_INET) as co
         conn.sendall(b"control-fixture")
 `;
 
-async function probePin(folder: string, source: string) {
+async function probePin(folder: string, source: string | Buffer) {
   const path = NodePath.join(folder, "synthetic-home", "synthetic-project", "synthetic-task");
   await NodeFSP.mkdir(NodePath.dirname(path), { recursive: true, mode: 0o700 });
   await NodeFSP.writeFile(path, source, { mode: 0o555 });
@@ -360,13 +366,15 @@ async function readDiagnostic(path: string) {
   }
 }
 
-const useFixture = Effect.gen(function* () {
-  const cleanup = yield* Effect.acquireRelease(
-    Effect.sync(() => new AsyncDisposableStack()),
-    (stack) => Effect.promise(() => stack.disposeAsync()),
-  );
-  return yield* Effect.promise(() => fixture(cleanup));
-});
+const useFixtureWith = (holdModel = false) =>
+  Effect.gen(function* () {
+    const cleanup = yield* Effect.acquireRelease(
+      Effect.sync(() => new AsyncDisposableStack()),
+      (stack) => Effect.promise(() => stack.disposeAsync()),
+    );
+    return yield* Effect.promise(() => fixture(cleanup, holdModel));
+  });
+const useFixture = useFixtureWith();
 
 it.live.skipIf(!canRunSandbox)(
   "enforces the mounts, descriptors, namespaces and host socket identities in Bubblewrap",
@@ -396,7 +404,7 @@ it.live.skipIf(!canRunSandbox)(
           Effect.sync(() =>
             vi.spyOn(childProcess, "spawn").mockImplementation((command, args, options) => {
               if (
-                command !== "/usr/bin/bwrap" ||
+                (command !== "/usr/bin/bwrap" && !args?.includes("/usr/bin/bwrap")) ||
                 !Array.isArray(options?.stdio) ||
                 options.stdio[2] !== "ignore"
               ) {
@@ -589,6 +597,291 @@ it.live.skipIf(!canRunSandbox)("releases a sandbox immediately after launch", ()
   Effect.gen(function* () {
     const job = yield* useFixture;
     const pinnedBinary = yield* Effect.promise(() => probePin(job.input.jobDirectory, probe));
-    yield* Sandbox.start({ ...job.input, claims: [], pinnedBinary });
+    yield* Sandbox.start({ ...job.input, claims: [], pinnedBinary }).pipe(Effect.scoped);
+    job.closeAcceptLoop();
+    yield* Effect.promise(() => assertReleased(job.controlPath));
+  }),
+);
+
+async function assertReleased(path: string) {
+  await using cleanup = new AsyncDisposableStack();
+  await listen(NodeNet.createServer(), { path }, cleanup);
+}
+
+// Feed the checked binary through a socket so the test can hold bwrap in --file
+// after it consumed the chosen prefix. --info-fd identifies the namespace init.
+const copyLauncher = String.raw`
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import { closeSync, readFileSync } from "node:fs";
+const [moduleUrl, effectPath, inputJson, bytes] = process.argv.slice(1);
+const Effect = await import(effectPath);
+const { start } = await import(moduleUrl);
+const input = JSON.parse(inputJson);
+const cp = createRequire(moduleUrl)("node:child_process");
+const spawn = cp.spawn;
+let feed, payload;
+cp.spawn = (command, args, options) => {
+    const stdio = [...options.stdio];
+    payload = readFileSync(stdio[6]);
+    stdio[6] = "pipe";
+    const flags = [...args];
+    flags.splice(flags.indexOf("--args"), 0, "--info-fd", String(stdio.push("pipe") - 1));
+    const child = spawn(command, flags, { ...options, stdio });
+    feed = child.stdio[6];
+    if (child.stdin) child.stdin.once("close", finishCopy);
+    else child.once("exit", finishCopy);
+    feed.on("error", () => {});
+    const info = child.stdio.at(-1).toArray().then((chunks) => JSON.parse(Buffer.concat(chunks)));
+    feed.write(payload.subarray(0, Number(bytes)), async () => {
+        process.send((await info)["child-pid"]);
+    });
+    return child;
+};
+syncBuiltinESMExports();
+const quit = Promise.withResolvers();
+function finishCopy() {
+    feed.end(payload.subarray(Number(bytes)));
+}
+process.once("message", quit.resolve);
+await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    yield* start({ ...input, controlListenerFd: 3 });
+    closeSync(3);
+    yield* Effect.promise(() => quit.promise);
+})));
+process.send("stopped");
+process.disconnect();
+`;
+
+const watchInit = String.raw`
+import os, select, signal, sys
+pidfd = os.pidfd_open(int(sys.argv[1]))
+poller = select.poll()
+poller.register(pidfd, select.POLLIN)
+print("watching", flush=True)
+if sys.argv[2] == "stop":
+    # Check the pidfd as soon as the parent sees the stop acknowledgement.
+    ack = select.poll()
+    ack.register(0, select.POLLIN)
+    ack.poll(8000)
+    timeout = 0
+else:
+    timeout = 3000
+if not poller.poll(timeout):
+    signal.pidfd_send_signal(pidfd, signal.SIGKILL)
+    poller.poll(3000)
+    sys.exit(1)
+`;
+
+for (const [name, bytes, kill] of [
+  ["at the start of setup", 0, false],
+  ["partway through the copy", 1024 * 1024, false],
+  ["at the end of the copy", 32 * 1024 * 1024, false],
+  ["when the launcher dies during the copy", 32 * 1024 * 1024, true],
+] as const) {
+  it.live.skipIf(!canRunSandbox)(`ends the private sandbox ${name}`, () =>
+    Effect.gen(function* () {
+      const job = yield* useFixture;
+      const source = Buffer.alloc(32 * 1024 * 1024);
+      source.write(
+        "#!/bin/sh\nprintf ran > /private/state/ran\nexec /usr/bin/python3 -IS -c 'import signal; signal.pause()'\n",
+      );
+      const pinnedBinary = yield* Effect.promise(() => probePin(job.input.jobDirectory, source));
+      yield* Effect.promise(async () => {
+        const moduleUrl = new URL("./OpenCodePrivateSandbox.ts", import.meta.url).href;
+        const launcher = NodeChildProcess.spawn(
+          process.execPath,
+          [
+            "--input-type=module",
+            "-e",
+            copyLauncher,
+            moduleUrl,
+            NodeModule.createRequire(import.meta.url).resolve("effect/Effect"),
+            JSON.stringify({ ...job.input, claims: [], pinnedBinary }),
+            String(bytes),
+          ],
+          { stdio: ["ignore", "ignore", "inherit", job.input.controlListenerFd, "ipc"] },
+        );
+        const launchExit = NodeEvents.EventEmitter.once(launcher, "exit");
+        try {
+          const [pid] = await Promise.race([
+            NodeEvents.EventEmitter.once(launcher, "message"),
+            launchExit.then(() => []),
+          ]);
+          assert.isNumber(pid);
+          const watcher = NodeChildProcess.spawn("/usr/bin/python3", [
+            "-IS",
+            "-c",
+            watchInit,
+            String(pid),
+            kill ? "crash" : "stop",
+          ]);
+          const watchExit = NodeEvents.EventEmitter.once(watcher, "exit");
+          try {
+            const listening = await Promise.race([
+              NodeEvents.EventEmitter.once(watcher.stdout, "data"),
+              watchExit.then(() => []),
+            ]);
+            assert.equal(String(listening[0]).trim(), "watching");
+            if (kill) {
+              launcher.kill("SIGKILL");
+            } else {
+              const stopped = NodeEvents.EventEmitter.once(launcher, "message");
+              launcher.send("stop");
+              const [message] = await Promise.race([stopped, launchExit.then(() => [])]);
+              assert.equal(message, "stopped");
+              watcher.stdin.end();
+            }
+            job.closeAcceptLoop();
+            if (!kill) await assertReleased(job.controlPath);
+            assert.deepEqual(await watchExit, [0, null]);
+            assert.deepEqual(await launchExit, kill ? [null, "SIGKILL"] : [0, null]);
+            await assertReleased(job.controlPath);
+            assert.isFalse(
+              NodeFS.existsSync(NodePath.join(job.input.jobDirectory, "private/state/ran")),
+            );
+          } finally {
+            watcher.stdin.destroy();
+            await watchExit;
+          }
+        } finally {
+          if (launcher.exitCode === null && launcher.signalCode === null) launcher.kill("SIGKILL");
+          await launchExit;
+        }
+      });
+    }),
+  );
+}
+
+const serverProbe = String.raw`#!/usr/bin/python3 -IS
+import socket
+import sys
+
+control = socket.socket()
+control.bind(("127.0.0.1", 19098))
+control.listen()
+`;
+const readyLine = 'print("server listening on http://127.0.0.1:19098", flush=True)\n';
+
+it.live.skipIf(!canRunSandbox)("releases a sandbox after readiness", () =>
+  Effect.gen(function* () {
+    const job = yield* useFixture;
+    const pinnedBinary = yield* Effect.promise(() =>
+      probePin(job.input.jobDirectory, serverProbe + readyLine + "import signal\nsignal.pause()\n"),
+    );
+    yield* Effect.gen(function* () {
+      const sandbox = yield* Sandbox.start({ ...job.input, claims: [], pinnedBinary });
+      yield* sandbox.ready.pipe(Effect.timeout("3 seconds"));
+    }).pipe(Effect.scoped);
+    job.closeAcceptLoop();
+    yield* Effect.promise(() => assertReleased(job.controlPath));
+  }),
+);
+
+for (const target of ["control", "model"] as const) {
+  it.live.skipIf(!canRunSandbox)(`exits with an open ${target} relay`, () =>
+    Effect.gen(function* () {
+      const job = yield* useFixtureWith(target === "model");
+      const body =
+        target === "control"
+          ? 'conn, _ = control.accept()\nassert conn.recv(64) == b"exit"\n'
+          : 'model = socket.create_connection(("127.0.0.1", 19099))\nassert model.recv(64) == b"model-fixture"\n';
+      const pinnedBinary = yield* Effect.promise(() =>
+        probePin(job.input.jobDirectory, serverProbe + readyLine + body),
+      );
+      const sandbox = yield* Sandbox.start({ ...job.input, claims: [], pinnedBinary });
+      job.closeAcceptLoop();
+      yield* sandbox.ready.pipe(Effect.timeout("3 seconds"));
+      const socket =
+        target === "control"
+          ? NodeNet.createConnection(
+              {
+                path: job.controlPath,
+                allowHalfOpen: true,
+              },
+              () => socket?.write("exit"),
+            )
+          : undefined;
+      try {
+        yield* sandbox.exited.pipe(Effect.timeout("3 seconds"));
+      } finally {
+        socket?.destroy();
+      }
+    }),
+  );
+}
+
+it.live.skipIf(!canRunSandbox)("caps the relay and preserves replies to half-closed requests", () =>
+  Effect.gen(function* () {
+    const pinned =
+      serverProbe +
+      readyLine +
+      String.raw`
+peers = []
+for _ in range(8):
+    conn, _ = control.accept()
+    peers.append(conn)
+    conn.sendall(b"accepted")
+with peers[0].makefile("rb") as request:
+    assert request.read() == b"request"
+    peers[0].sendall(b"x" * 100000)
+    peers[0].shutdown(socket.SHUT_WR)
+    assert peers[1].recv(64) == b"done"
+`;
+    const job = yield* useFixture;
+    const pinnedBinary = yield* Effect.promise(() => probePin(job.input.jobDirectory, pinned));
+    const sandbox = yield* Sandbox.start({ ...job.input, claims: [], pinnedBinary });
+    job.closeAcceptLoop();
+    yield* sandbox.ready.pipe(Effect.timeout("3 seconds"));
+    yield* Effect.promise(async (signal) => {
+      using cleanup = new DisposableStack();
+      const connect = () => {
+        const socket = NodeNet.createConnection({
+          path: job.controlPath,
+          allowHalfOpen: true,
+          signal,
+        });
+        socket.on("error", () => {});
+        cleanup.defer(() => {
+          socket.destroy();
+        });
+        return socket;
+      };
+      const peers = Array.from({ length: 8 }, connect);
+      for (const socket of peers) {
+        const [reply] = await NodeEvents.EventEmitter.once(socket, "data", { signal });
+        assert.equal(String(reply), "accepted");
+      }
+      const extra = connect();
+      extra.resume();
+      await NodeEvents.EventEmitter.once(extra, "end", { signal });
+      const reply = peers[0]!.toArray();
+      peers[0]!.end("request");
+      assert.equal(Buffer.concat(await reply).length, 100000);
+      await new Promise<void>((resolve) => peers[1]!.end("done", resolve));
+    }).pipe(Effect.timeout("3 seconds"));
+    yield* sandbox.exited.pipe(Effect.timeout("3 seconds"));
+  }),
+);
+
+it.live.skipIf(!canRunSandbox)("recognizes split readiness and drains a 100 KiB stdout line", () =>
+  Effect.gen(function* () {
+    const job = yield* useFixture;
+    const pinnedBinary = yield* Effect.promise(() =>
+      probePin(
+        job.input.jobDirectory,
+        serverProbe +
+          String.raw`
+sys.stdout.write("server listening on ")
+sys.stdout.flush()
+with socket.create_connection(("127.0.0.1", 19099)) as model:
+    assert model.recv(64) == b"model-fixture"
+print("http://127.0.0.1:19098", flush=True)
+print("x" * (100 * 1024), flush=True)
+`,
+      ),
+    );
+    const sandbox = yield* Sandbox.start({ ...job.input, claims: [], pinnedBinary });
+    yield* sandbox.ready.pipe(Effect.timeout("3 seconds"));
+    yield* sandbox.exited.pipe(Effect.timeout("3 seconds"));
   }),
 );
