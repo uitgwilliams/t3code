@@ -33,14 +33,16 @@ import * as TestClock from "effect/testing/TestClock";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
-import { OPENCODE_PRIVATE_COMMAND_PREFIX } from "../provider/OpenCodePrivateAdmission.ts";
+import {
+  OpenCodePrivateRefusalError,
+  OPENCODE_PRIVATE_COMMAND_PREFIX,
+} from "../provider/OpenCodePrivateAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as CheckpointRollbackService from "./CheckpointRollbackService.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import * as DelegateLaunches from "./DelegateLaunches.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
-import { ProjectionStoreReadError } from "./ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderTurnControlService from "./ProviderTurnControlService.ts";
 import * as ProviderTurnStartService from "./ProviderTurnStartService.ts";
@@ -267,65 +269,166 @@ const privateRefusalEffects = [
   { type: "thread-title.generate", kind: { type: "regenerate" } },
 ] satisfies ReadonlyArray<EffectOutbox.OrchestrationEffectRequestV2>;
 
-it.effect.each([
-  ...privateRefusalEffects.map((request) => ({
-    request,
-    name: request.type,
-    reason: "private-one-turn-only",
-  })),
-  {
-    request: { type: "provider-turn.start", runId } as const,
-    name: "an unreadable run",
-    reason: "private-check-failed",
+it.effect.each(privateRefusalEffects)(
+  "private children fail $type once with fixed text",
+  (request) => {
+    const logs: Array<ReturnType<typeof Logger.formatStructured.log>> = [];
+    const reason = "private-one-turn-only";
+    const runtime = makeExecutorLayer({
+      decorateThreads: (threads) => ({ ...threads, recoverDelegatedTask: () => Effect.void }),
+      wrapProjectionStore: (store) => ({ ...store, getRun: () => Effect.undefined }),
+    });
+    return Effect.gen(function* () {
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const id = "effect:example-sensitive";
+      logs.length = 0;
+      yield* outbox.enqueue([
+        {
+          id,
+          commandId: CommandId.make("example-command"),
+          threadId: examplePrivateThread,
+          request,
+        },
+      ]);
+      assert.isTrue(yield* worker.runOnce());
+      const stored = Option.getOrThrow(yield* outbox.get(id));
+      assert.equal(stored.status, "failed");
+      assert.equal(stored.attemptCount, 1);
+      assert.equal(stored.lastError, reason);
+      assert.isFalse(yield* worker.runOnce());
+      assert.lengthOf(logs, 1);
+      assert.deepInclude(logs[0]!, { message: reason, annotations: {} });
+      assert.isUndefined(logs[0]!.cause);
+    }).pipe(
+      Effect.provide([
+        EffectWorker.layerWithOptions().pipe(Layer.provideMerge(runtime)),
+        Logger.layer([Logger.make((entry) => logs.push(Logger.formatStructured.log(entry)))], {
+          mergeWithExisting: false,
+        }),
+      ]),
+    );
   },
-])("private children fail $name once with fixed text", ({ request, reason }) => {
+);
+
+it.effect.each([
+  { name: "private run read", target: examplePrivateThread, type: "provider-turn.start" },
+  {
+    name: "private parent recovery",
+    target: examplePrivateThread,
+    type: "provider-runtime.continue",
+  },
+  { name: "private allowed effect", target: examplePrivateThread, type: "checkpoint.capture" },
+  { name: "ordinary allowed effect", target: threadId, type: "checkpoint.capture" },
+] as const)("$name handles defects through bounded outbox retries", ({ target, type }) => {
   const logs: Array<ReturnType<typeof Logger.formatStructured.log>> = [];
+  const effectId = "effect:example-defect";
+  const details = ["/example/private-worktree", "example defect", target, runId, effectId];
+  const defect = () => Effect.die(new Error(details.join(" ")));
   const runtime = makeExecutorLayer({
-    decorateThreads: (threads) => threads,
+    decorateThreads: (threads) => ({
+      ...threads,
+      recoverDelegatedTask: (_threadId, options) => {
+        if (type === "provider-runtime.continue") assert.equal(options?.sourceRunId, runId);
+        return defect();
+      },
+    }),
     wrapProjectionStore: (store) => ({
       ...store,
-      getRun: () =>
-        reason === "private-check-failed"
-          ? Effect.fail(
-              new ProjectionStoreReadError({
-                threadId: examplePrivateThread,
-                cause: new Error("example workspace cause"),
-              }),
-            )
-          : Effect.undefined,
+      getRun: type === "provider-turn.start" ? defect : () => Effect.undefined,
     }),
   });
   return Effect.gen(function* () {
     const outbox = yield* EffectOutbox.EffectOutboxV2;
     const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
-    const id = "effect:example-sensitive";
-    logs.length = 0;
+    const executor = yield* EffectWorker.OrchestrationEffectExecutorV2;
     yield* outbox.enqueue([
       {
-        id,
-        commandId: CommandId.make("example-command"),
-        threadId: examplePrivateThread,
-        request,
+        id: effectId,
+        commandId: CommandId.make("example-defect"),
+        threadId: target,
+        request:
+          type === "provider-turn.start"
+            ? { type, runId }
+            : type === "provider-runtime.continue"
+              ? { type, sourceRunId: runId }
+              : { type, runId, scopeId: rollbackScopeId },
       },
     ]);
+    if (target === examplePrivateThread && type !== "checkpoint.capture") {
+      const effect = Option.getOrThrow(yield* outbox.get(effectId));
+      const result = yield* Effect.result(executor.execute(effect));
+      assert.equal(result._tag === "Failure" && result.failure.message, "private-check-failed");
+    }
+    logs.length = 0;
     assert.isTrue(yield* worker.runOnce());
-    const stored = Option.getOrThrow(yield* outbox.get(id));
-    assert.equal(stored.status, "failed");
-    assert.equal(stored.attemptCount, 1);
-    assert.equal(stored.lastError, reason);
-    assert.isFalse(yield* worker.runOnce());
-    assert.lengthOf(logs, 1);
-    assert.deepInclude(logs[0]!, { message: reason, annotations: {} });
-    assert.isUndefined(logs[0]!.cause);
+    const first = Option.getOrThrow(yield* outbox.get(effectId));
+    assert.equal(first.status, "pending");
+    yield* TestClock.adjust(100);
+    assert.isTrue(yield* worker.runOnce());
+    const last = Option.getOrThrow(yield* outbox.get(effectId));
+    assert.equal(last.status, "failed");
+    assert.equal(last.attemptCount, 2);
+    if (target === examplePrivateThread) {
+      assert.equal(first.lastError, "private-check-failed");
+      assert.equal(last.lastError, "private-check-failed");
+      assert.lengthOf(logs, 2);
+      for (const entry of logs) {
+        assert.deepInclude(entry, { message: "private-check-failed", annotations: {} });
+        assert.isUndefined(entry.cause);
+      }
+      for (const detail of details) assert.notInclude(JSON.stringify(logs), detail);
+    } else {
+      for (const detail of details) {
+        assert.include(last.lastError ?? "", detail);
+        assert.include(JSON.stringify(logs), detail);
+      }
+    }
   }).pipe(
     Effect.provide([
-      EffectWorker.layerWithOptions().pipe(Layer.provideMerge(runtime)),
+      EffectWorker.layerWithOptions({ maxAttempts: 2 }).pipe(Layer.provideMerge(runtime)),
       Logger.layer([Logger.make((entry) => logs.push(Logger.formatStructured.log(entry)))], {
         mergeWithExisting: false,
       }),
     ]),
   );
 });
+
+it.effect("a settled private refusal reports a lost lease as an error", () =>
+  Effect.gen(function* () {
+    const outbox = yield* EffectOutbox.EffectOutboxV2;
+    yield* outbox.enqueue([
+      {
+        id: "effect:example-lost-refusal",
+        commandId: CommandId.make("example-lost-refusal"),
+        threadId: examplePrivateThread,
+        request: { type: "thread-title.generate", kind: { type: "regenerate" } },
+      },
+    ]);
+    const result = yield* EffectWorker.OrchestrationEffectWorkerV2.use((worker) =>
+      worker.runOnce(),
+    ).pipe(
+      Effect.provide(
+        EffectWorker.layerWithOptions().pipe(
+          Layer.provide([
+            Layer.succeed(EffectOutbox.EffectOutboxV2, {
+              ...outbox,
+              fail: () => Effect.succeed(false),
+            }),
+            Layer.succeed(EffectWorker.OrchestrationEffectExecutorV2, {
+              execute: () =>
+                Effect.fail(new OpenCodePrivateRefusalError({ reason: "private-one-turn-only" })),
+            }),
+          ]),
+        ),
+      ),
+      Effect.result,
+    );
+    assert.equal(result._tag === "Failure" && result.failure.operation, "reschedule");
+    assert.equal(result._tag === "Failure" && result.failure.cause, "private-check-failed");
+    assert.isUndefined(result._tag === "Failure" ? result.failure.effectId : undefined);
+  }).pipe(Effect.provide(Layer.fresh(layerPersistence))),
+);
 
 it.effect("private children refuse new effect types by default", () =>
   Effect.gen(function* () {

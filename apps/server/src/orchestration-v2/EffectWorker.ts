@@ -60,6 +60,18 @@ export class OrchestrationEffectExecutionError extends Schema.TaggedError<Orches
 
 const isOrchestrationEffectExecutionError = Schema.is(OrchestrationEffectExecutionError);
 const isOpenCodePrivateRefusalError = Schema.is(OpenCodePrivateRefusalError);
+const privateCheckFailed = "private-check-failed";
+
+class PrivateEffectCheckError extends Schema.TaggedError<PrivateEffectCheckError>()(
+  "PrivateEffectCheckError",
+  { cannotSettle: Schema.Boolean },
+) {
+  override get message(): string {
+    return privateCheckFailed;
+  }
+}
+const isPrivateEffectCheckError = Schema.is(PrivateEffectCheckError);
+const unsettledPrivateStart = new PrivateEffectCheckError({ cannotSettle: false });
 
 /**
  * Do not apply this to `provider-turn.restart`: that compound effect also runs
@@ -89,8 +101,10 @@ const cannotSettleRun = (cause: Cause.Cause<unknown>) =>
   Cause.findErrorOption(cause).pipe(
     Option.exists(
       (error) =>
-        isOrchestrationEffectExecutionError(error) &&
-        ProviderTurnStartService.isProviderTurnStartRunStateMissingError(error.cause),
+        ProviderTurnStartService.isProviderTurnStartRunStateMissingError(
+          isOrchestrationEffectExecutionError(error) ? error.cause : error,
+        ) ||
+        (isPrivateEffectCheckError(error) && error.cannotSettle),
     ),
   );
 
@@ -104,7 +118,10 @@ export interface OrchestrationEffectExecutorV2Shape {
         update: Parameters<EffectOutbox.EffectOutboxV2Shape["updateSendAttempt"]>[1],
       ) => Effect.Effect<void>;
     },
-  ) => Effect.Effect<void, OrchestrationEffectExecutionError | OpenCodePrivateRefusalError>;
+  ) => Effect.Effect<
+    void,
+    OrchestrationEffectExecutionError | OpenCodePrivateRefusalError | PrivateEffectCheckError
+  >;
 }
 
 export class OrchestrationEffectExecutorV2 extends Context.Service<
@@ -205,7 +222,7 @@ export const layerExecutor: Layer.Layer<
                 cause,
               ).pipe(
                 Effect.andThen(
-                  Effect.suspend(() => {
+                  Effect.gen(function* () {
                     const failure = Option.getOrUndefined(Cause.findErrorOption(cause));
                     // A failed read cannot identify the attempt. Keep retry ownership
                     // rather than settling whichever attempt happens to be current.
@@ -214,9 +231,9 @@ export const layerExecutor: Layer.Layer<
                       failure.attemptId === undefined ||
                       failure.rootNodeId === undefined
                     ) {
-                      return Effect.failCause(cause);
+                      return yield* Effect.failCause(cause);
                     }
-                    return providerTurnStart.failStartingRun({
+                    return yield* providerTurnStart.failStartingRun({
                       threadId: effect.threadId,
                       runId,
                       attemptId: failure.attemptId,
@@ -252,79 +269,85 @@ export const layerExecutor: Layer.Layer<
         });
       },
     );
+    const executePrivateEffect: (
+      effect: EffectOutbox.OrchestrationEffectV2,
+      launchSlot: LaunchSlot | undefined,
+    ) => Effect.Effect<void, unknown> = Effect.fn("OrchestrationEffectExecutorV2.executePrivate")(
+      function* (effect, launchSlot) {
+        const { threadId, commandId, request } = effect;
+        const runId =
+          request.type === "provider-turn.start" || request.type === "provider-turn.restart"
+            ? request.runId
+            : request.type === "provider-runtime.continue"
+              ? request.sourceRunId
+              : request.type === "provider-session.detach"
+                ? request.handoffRunId
+                : undefined;
+        const run =
+          runId === undefined ? undefined : yield* projectionStore.getRun(threadId, runId);
+        // Private delegations always prepare a worktree. Only their original release can send.
+        const releaseSuffix = ":release";
+        const admissionCommandId =
+          commandId.length > releaseSuffix.length && commandId.endsWith(releaseSuffix)
+            ? CommandId.make(commandId.slice(0, -releaseSuffix.length))
+            : undefined;
+        const originalRelease =
+          request.type === "provider-turn.start" &&
+          admissionCommandId !== undefined &&
+          deriveIds.delegatedTaskThread({ commandId: admissionCommandId }) === threadId &&
+          effect.id === `effect:${commandId}:provider-turn.start:${request.runId}` &&
+          run?.ordinal === 1 &&
+          run.activeAttemptId === deriveIds.runAttempt({ runId: run.id, attemptOrdinal: 1 }) &&
+          run.userMessageId === deriveIds.delegatedTaskMessage({ commandId: admissionCommandId });
+        if (
+          originalRelease &&
+          effect.attemptCount === 1 &&
+          run.status === "starting" &&
+          run.startedAt === null
+        ) {
+          return yield* providerTurnStart
+            .start({ threadId, runId: run.id, willRetry: false, launchSlot })
+            .pipe(Effect.mapError(() => unsettledPrivateStart));
+        }
+        // The original release is process-bound and a successful start is never requeued.
+        const failedAfterStarting =
+          originalRelease && run.status === "running" && effect.attemptCount > 1;
+        const refusal = new OpenCodePrivateRefusalError({
+          reason: failedAfterStarting ? privateCheckFailed : "private-one-turn-only",
+        });
+        if (
+          run?.activeAttemptId != null &&
+          run.rootNodeId !== null &&
+          (run.status === "starting" || failedAfterStarting)
+        ) {
+          yield* providerTurnStart.failStartingRun({
+            threadId,
+            runId: run.id,
+            attemptId: run.activeAttemptId,
+            rootNodeId: run.rootNodeId,
+            expectedStatus: run.status,
+            message: refusal.reason,
+          });
+        }
+        if (request.type === "provider-runtime.continue") {
+          yield* threads.recoverDelegatedTask(threadId, { sourceRunId: request.sourceRunId });
+        }
+        return yield* refusal;
+      },
+    );
     const executePrivate: (
       effect: EffectOutbox.OrchestrationEffectV2,
       launchSlot: LaunchSlot | undefined,
-    ) => ReturnType<OrchestrationEffectExecutorV2Shape["execute"]> = Effect.fn(
-      "OrchestrationEffectExecutorV2.executePrivate",
-    )(function* (effect, launchSlot) {
-      const { threadId, commandId, request } = effect;
-      const refusal = new OpenCodePrivateRefusalError({ reason: "private-one-turn-only" });
-      const checkFailed = new OpenCodePrivateRefusalError({ reason: "private-check-failed" });
-      const runId =
-        request.type === "provider-turn.start" || request.type === "provider-turn.restart"
-          ? request.runId
-          : request.type === "provider-runtime.continue"
-            ? request.sourceRunId
-            : request.type === "provider-session.detach"
-              ? request.handoffRunId
-              : undefined;
-      const run =
-        runId === undefined
-          ? undefined
-          : yield* projectionStore.getRun(threadId, runId).pipe(Effect.mapError(() => checkFailed));
-      const settle = (error: OpenCodePrivateRefusalError) =>
-        run?.status === "starting" && run.activeAttemptId !== null && run.rootNodeId !== null
-          ? providerTurnStart
-              .failStartingRun({
-                threadId,
-                runId: run.id,
-                attemptId: run.activeAttemptId,
-                rootNodeId: run.rootNodeId,
-                message: error.reason,
-              })
-              .pipe(Effect.mapError(() => checkFailed))
-          : Effect.void;
-      // Private delegations always prepare a worktree. Only their original release can send.
-      const releaseSuffix = ":release";
-      const admissionCommandId =
-        commandId.length > releaseSuffix.length && commandId.endsWith(releaseSuffix)
-          ? CommandId.make(commandId.slice(0, -releaseSuffix.length))
-          : undefined;
-      if (
-        request.type === "provider-turn.start" &&
-        effect.attemptCount === 1 &&
-        admissionCommandId !== undefined &&
-        deriveIds.delegatedTaskThread({ commandId: admissionCommandId }) === threadId &&
-        effect.id === `effect:${commandId}:provider-turn.start:${request.runId}` &&
-        run?.status === "starting" &&
-        run.ordinal === 1 &&
-        run.activeAttemptId === deriveIds.runAttempt({ runId: run.id, attemptOrdinal: 1 }) &&
-        run.startedAt === null &&
-        run.userMessageId === deriveIds.delegatedTaskMessage({ commandId: admissionCommandId })
-      ) {
-        return yield* providerTurnStart
-          .start({ threadId, runId: run.id, willRetry: false, launchSlot })
-          .pipe(
-            Effect.catchCauseIf(
-              (cause) => !Cause.hasInterruptsOnly(cause),
-              () => settle(checkFailed).pipe(Effect.andThen(Effect.fail(checkFailed))),
-            ),
-            Effect.mapError(() => checkFailed),
-          );
-      }
-      yield* settle(refusal);
-      if (
-        request.type === "provider-runtime.continue" &&
-        run?.ordinal === 1 &&
-        run.restartContinuationOfRunId === undefined
-      ) {
-        yield* threads
-          .recoverDelegatedTask(threadId, { sourceRunId: run.id })
-          .pipe(Effect.mapError(() => checkFailed));
-      }
-      return yield* refusal;
-    });
+    ) => ReturnType<OrchestrationEffectExecutorV2Shape["execute"]> = (effect, launchSlot) =>
+      executePrivateEffect(effect, launchSlot).pipe(
+        Effect.catchCause((cause) => {
+          if (Cause.hasInterruptsOnly(cause)) return Effect.interrupt;
+          const failure = Option.getOrUndefined(Cause.findErrorOption(cause));
+          return isOpenCodePrivateRefusalError(failure) || isPrivateEffectCheckError(failure)
+            ? Effect.fail(failure)
+            : Effect.fail(new PrivateEffectCheckError({ cannotSettle: cannotSettleRun(cause) }));
+        }),
+      );
     return OrchestrationEffectExecutorV2.of({
       execute: Effect.fn("OrchestrationEffectExecutorV2.execute")(function (effect, options) {
         if (isOpenCodePrivateChildThread(effect.threadId)) {
@@ -1230,12 +1253,41 @@ export const layerWithOptions = (
           }
 
           const failure = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
-          if (isOpenCodePrivateRefusalError(failure)) {
-            yield* Effect.logWarning(failure.reason);
-            const failed = yield* retryWhileLocked(
-              outbox.fail({ effectId: effect.id, workerId, error: failure.reason }),
+          const delayMs = Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1));
+          if (isOpenCodePrivateChildThread(effect.threadId)) {
+            if (Cause.hasInterruptsOnly(exit.cause)) return yield* Effect.interrupt;
+            const refusal = isOpenCodePrivateRefusalError(failure) ? failure : undefined;
+            const error = refusal?.reason ?? privateCheckFailed;
+            const claim = { effectId: effect.id, workerId, error };
+            const terminal =
+              refusal !== undefined ||
+              effect.attemptCount >= maxAttempts ||
+              cannotSettleRun(exit.cause);
+            yield* Effect.logWarning(error);
+            const updated = yield* retryWhileLocked(
+              terminal ? outbox.fail(claim) : outbox.retry({ ...claim, delayMs }),
+            ).pipe(
+              Effect.flatMap((updated) =>
+                updated ? Effect.succeed(true) : wasCancelled(effect.id),
+              ),
+              Effect.catchCause((cause) =>
+                Cause.hasInterruptsOnly(cause)
+                  ? Effect.interrupt
+                  : Effect.fail(
+                      new OrchestrationEffectWorkerError({
+                        operation: "reschedule",
+                        cause: privateCheckFailed,
+                      }),
+                    ),
+              ),
             );
-            return failed || (yield* wasCancelled(effect.id));
+            if (!updated) {
+              return yield* new OrchestrationEffectWorkerError({
+                operation: "reschedule",
+                cause: privateCheckFailed,
+              });
+            }
+            return true;
           }
           const error = Cause.pretty(exit.cause);
           const nonRetryable = isNonRetryableProviderTurnControlFailure(effect.request.type, error);
@@ -1272,7 +1324,7 @@ export const layerWithOptions = (
                     effectId: effect.id,
                     workerId,
                     error,
-                    delayMs: Math.min(30_000, 100 * 2 ** Math.max(0, effect.attemptCount - 1)),
+                    delayMs,
                   })
                   .pipe(Effect.onError((cause) => requeueClaim(effect, cause)));
           if (!updated) {

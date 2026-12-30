@@ -46,7 +46,10 @@ import * as TestClock from "effect/testing/TestClock";
 import * as Statement from "effect/sql/Statement";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettings from "../serverSettings.ts";
-import { OPENCODE_PRIVATE_COMMAND_PREFIX } from "../provider/OpenCodePrivateAdmission.ts";
+import {
+  isOpenCodePrivateChildThread,
+  OPENCODE_PRIVATE_COMMAND_PREFIX,
+} from "../provider/OpenCodePrivateAdmission.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -2331,6 +2334,14 @@ it.effect.each(["unaccepted", "in progress", "stored resend", "stored continuati
 it.effect.each([
   "success",
   "session open fails",
+  "ordinary session open fails",
+  "start fails",
+  "ordinary start fails",
+  "final write fails",
+  "ordinary final write fails",
+  "first run read fails",
+  "settlement defects",
+  "missing settlement state",
   "native loss",
   "second claim",
   "second run",
@@ -2341,14 +2352,27 @@ it.effect.each([
     const logs: string[] = [];
     const provider = makeCapturingCodexAdapter(captured, { response: "Done", modelSelection });
     const providerStarts: ThreadId[] = [];
+    const ordinary = scenario.startsWith("ordinary ");
+    const sessionOpenFails = scenario.endsWith("session open fails");
+    const finalWriteFails = scenario.endsWith("final write fails");
+    const startFails = scenario.endsWith("start fails") || finalWriteFails;
+    const continuation = scenario.endsWith("live continuation");
+    const markerPath = "/example/worktree-sensitive";
+    const markerCause = "example-sensitive-cause";
+    const diagnostics = `${markerPath}: ${markerCause}`;
+    const delegationId = ordinary ? CommandId.make("ordinary-delegate") : privateDelegationId;
+    let failNextRunRead = false;
+    let failNextSettlement = false;
     const observedProvider: ProviderAdapter.ProviderAdapter["Service"] = {
       ...provider,
       openSession: (input) =>
-        scenario === "session open fails"
+        sessionOpenFails
           ? Effect.fail(
               new ProviderAdapter.ProviderAdapterOpenSessionError({
                 driver,
                 providerSessionId: input.providerSessionId,
+                ...(ordinary ? { requiresSignIn: true as const } : {}),
+                cause: new Error(diagnostics),
               }),
             )
           : provider.openSession(input).pipe(
@@ -2368,18 +2392,18 @@ it.effect.each([
                 startTurn: (request) =>
                   Effect.suspend(() => {
                     providerStarts.push(request.threadId);
-                    return scenario === "native loss" && providerStarts.length === 1
+                    return startFails || (scenario === "native loss" && providerStarts.length === 1)
                       ? Effect.fail(
                           new ProviderAdapter.ProviderAdapterTurnStartError({
                             driver,
                             threadId: request.threadId,
                             providerThreadId: request.providerThread.id,
                             runId: request.runId,
-                            cause: {
-                              _tag: "AcpTransportError",
-                              detail: "example transport diagnostics",
-                            },
-                            refusedBeforePrompt: true,
+                            cause:
+                              scenario === "native loss"
+                                ? { _tag: "AcpTransportError", detail: diagnostics }
+                                : new Error(diagnostics),
+                            ...(scenario === "native loss" ? { refusedBeforePrompt: true } : {}),
                           }),
                         )
                       : session.startTurn(request);
@@ -2391,16 +2415,17 @@ it.effect.each([
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const sink = yield* EventSink.EventSinkV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
       const parent = ThreadId.make("example-parent");
       yield* startThread(parent);
-      const child = yield* delegate(parent, privateDelegationId, {
+      const child = yield* delegate(parent, delegationId, {
         type: "worktree",
         baseRef: GitRefName.make("main"),
       });
       const { runs } = yield* orchestrator.getThreadProjection(child);
       const run = runs[0]!;
-      const commandId = CommandId.make(`${privateDelegationId}:release`);
+      const commandId = CommandId.make(`${delegationId}:release`);
       yield* orchestrator.dispatch({
         type: "prepared-run.release",
         commandId,
@@ -2412,11 +2437,10 @@ it.effect.each([
         effectTypes: ["provider-turn.start"],
         reason: "fixture",
       });
-      const id =
-        scenario === "live continuation"
-          ? `effect:restart-continuation:${run.id}`
-          : `effect:${commandId}:provider-turn.start:${run.id}`;
-      if (scenario === "live continuation") {
+      const id = continuation
+        ? `effect:restart-continuation:${run.id}`
+        : `effect:${commandId}:provider-turn.start:${run.id}`;
+      if (continuation) {
         yield* outbox.cancelUnsettled({
           threadId: child,
           effectTypes: ["provider-turn.start"],
@@ -2435,7 +2459,11 @@ it.effect.each([
           },
         ]);
       }
-      if (scenario === "second claim") {
+      if (
+        scenario === "second claim" ||
+        scenario === "settlement defects" ||
+        scenario === "missing settlement state"
+      ) {
         const claim = Option.getOrThrow(
           yield* outbox.claimNext({ workerId: "lost-worker", lane: "turns" }),
         );
@@ -2458,8 +2486,102 @@ it.effect.each([
           payload: { ...run, status: "starting", ordinal: 2 },
         });
       }
+      if (scenario === "missing settlement state") {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`DELETE FROM orchestration_v2_projection_run_attempts WHERE attempt_id = ${run.activeAttemptId}`;
+      }
+      if (finalWriteFails) {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`
+          CREATE TRIGGER fail_error_item BEFORE INSERT ON orchestration_v2_projection_turn_items
+          WHEN NEW.type = 'error'
+          BEGIN SELECT RAISE(ABORT, '/example/failed-write: example-write-cause'); END
+        `;
+      }
+      const before = yield* sink.latestSequence();
+      failNextRunRead = scenario === "first run read fails";
+      failNextSettlement = scenario === "settlement defects";
       assert.isTrue(yield* worker.runOnce({ lane: "turns" }));
+      const forbidden = [
+        markerPath,
+        markerCause,
+        "/example/failed-write",
+        "example-write-cause",
+        child,
+        run.id,
+        id,
+      ];
+      const retry =
+        scenario === "first run read fails" ||
+        scenario === "settlement defects" ||
+        (finalWriteFails && !ordinary);
+      if (retry) {
+        const pending = Option.getOrThrow(yield* outbox.get(id));
+        assert.equal(pending.status, "pending");
+        assert.equal(pending.attemptCount, scenario === "settlement defects" ? 2 : 1);
+        assert.equal(pending.lastError, "private-check-failed");
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(child)).runs[0]?.status,
+          finalWriteFails ? "running" : "starting",
+        );
+        assert.equal(
+          (yield* orchestrator.getThreadProjection(parent)).subagents[0]?.status,
+          "running",
+        );
+        if (finalWriteFails) {
+          const sql = yield* SqlClient.SqlClient;
+          yield* sql`DROP TRIGGER fail_error_item`;
+        }
+        yield* TestClock.adjust(scenario === "settlement defects" ? 200 : 100);
+        assert.isTrue(yield* worker.runOnce({ lane: "turns" }));
+      }
+      if (retry) {
+        const row = Option.getOrThrow(yield* outbox.get(id));
+        assert.equal(row.status, "failed");
+        assert.equal(row.attemptCount, scenario === "settlement defects" ? 3 : retry ? 2 : 1);
+        assert.deepEqual(providerStarts, finalWriteFails ? [child] : []);
+        const reason = finalWriteFails ? "private-check-failed" : "private-one-turn-only";
+        const projection = yield* orchestrator.getThreadProjection(child);
+        assert.equal(projection.runs[0]?.status, "failed");
+        assert.equal(
+          projection.attempts.find((attempt) => attempt.id === run.activeAttemptId)?.status,
+          "failed",
+        );
+        assert.equal(projection.nodes.find((node) => node.id === run.rootNodeId)?.status, "failed");
+        assert.equal(
+          projection.turnItems.find((item) => item.type === "error")?.failure.message,
+          reason,
+        );
+        if (retry) {
+          yield* sink
+            .stream({ threadId: parent, afterSequence: before, eventType: "subagent.updated" })
+            .pipe(
+              Stream.filter(
+                ({ event }) =>
+                  event.type === "subagent.updated" && event.payload.status === "failed",
+              ),
+              Stream.runHead,
+            );
+        }
+        const task = (yield* orchestrator.getThreadProjection(parent)).subagents[0]!;
+        assert.equal(task.status, "failed");
+        assert.include(task.result ?? "", reason);
+        assert.equal(row.lastError, reason);
+        for (const detail of forbidden) {
+          assert.notInclude(logs.join("\n"), detail);
+          assert.notInclude(task.result ?? "", detail);
+        }
+        return;
+      }
       const effect = Option.getOrThrow(yield* outbox.get(id));
+      if (scenario === "missing settlement state") {
+        assert.deepEqual(providerStarts, []);
+        assert.equal(effect.status, "failed");
+        assert.equal(effect.attemptCount, 2);
+        assert.equal(effect.lastError, "private-check-failed");
+        for (const detail of forbidden) assert.notInclude(logs.join("\n"), detail);
+        return;
+      }
       if (
         scenario === "second claim" ||
         scenario === "second run" ||
@@ -2475,21 +2597,49 @@ it.effect.each([
         }
         return;
       }
-      assert.deepEqual(providerStarts, scenario === "session open fails" ? [] : [child]);
+      assert.deepEqual(providerStarts, sessionOpenFails ? [] : [child]);
       assert.equal(effect.status, "succeeded");
-      if (scenario === "native loss" || scenario === "session open fails") {
+      if (finalWriteFails) {
+        assert.include(logs.join("\n"), "Run execution failed after starting");
+        assert.include(logs.join("\n"), "example-write-cause");
+        assert.include(logs.join("\n"), run.id);
+        return;
+      }
+      if (scenario === "native loss" || sessionOpenFails || startFails) {
         const projection = yield* orchestrator.getThreadProjection(child);
         assert.equal(projection.runs[0]?.status, "failed");
-        if (scenario === "native loss") {
-          assert.equal(
-            projection.turnItems.find((item) => item.type === "error")?.failure.message,
-            "private-one-turn-only",
-          );
-          assert.include(logs.join("\n"), '"message":"private-one-turn-only"');
-          assert.notInclude(logs.join("\n"), "example transport diagnostics");
+        const error = projection.turnItems.find((item) => item.type === "error");
+        if (ordinary) {
+          if (sessionOpenFails) {
+            assert.include(error?.failure.message ?? "", "Failed to open codex provider session");
+            assert.equal(error?.failure.class, "provider_error");
+          }
+          if (startFails) {
+            assert.include(logs.join("\n"), "orchestration V2 provider turn start failed");
+            assert.include(logs.join("\n"), diagnostics);
+            assert.include(logs.join("\n"), run.id);
+          }
+        } else {
+          const reason =
+            scenario === "native loss" ? "private-one-turn-only" : "private-check-failed";
+          assert.equal(error?.failure.message, reason);
+          if (startFails || scenario === "native loss") {
+            assert.include(logs.join("\n"), `"message":"${reason}"`);
+          }
         }
         yield* orchestrator.recoverDelegatedTasks;
-        assert.isNotNull((yield* orchestrator.getThreadProjection(parent)).subagents[0]?.result);
+        const result = (yield* orchestrator.getThreadProjection(parent)).subagents[0]?.result;
+        assert.isString(result);
+        if (!ordinary) {
+          assert.include(result ?? "", error!.failure.message);
+          const failureText = JSON.stringify({
+            error: error?.failure,
+            result,
+            logs,
+            lastError: effect.lastError,
+          });
+          for (const detail of forbidden) assert.notInclude(failureText, detail);
+        }
       } else {
         const delivered = yield* Ref.get(captured);
         assert.lengthOf(delivered, 1);
@@ -2501,8 +2651,39 @@ it.effect.each([
         ProviderReplayHarness.layerWithRegistry(
           { name: "private-release" },
           ProviderAdapterRegistry.layerFromAdapters([observedProvider]),
-          { runEffectWorker: false },
-        ),
+          {
+            runEffectWorker: false,
+            databaseLayer: SqlitePersistence.layerMemory,
+            openCodeProject: { id: ProjectId.make("project") },
+            wrapProjectionStore: (store) => ({
+              ...store,
+              getTurnStartContext: (threadId, runId) =>
+                Effect.suspend(() => {
+                  if (!failNextSettlement || !isOpenCodePrivateChildThread(threadId)) {
+                    return store.getTurnStartContext(threadId, runId);
+                  }
+                  failNextSettlement = false;
+                  return Effect.die(new Error(`${diagnostics} ${threadId} ${runId}`));
+                }),
+              getRun: (threadId, runId) =>
+                Effect.gen(function* () {
+                  if (
+                    failNextRunRead &&
+                    isOpenCodePrivateChildThread(threadId) &&
+                    Option.getOrUndefined(yield* Effect.option(Effect.currentSpan))?.name ===
+                      "OrchestrationEffectExecutorV2.executePrivate"
+                  ) {
+                    failNextRunRead = false;
+                    return yield* new ProjectionStore.ProjectionStoreReadError({
+                      threadId,
+                      cause: new Error(diagnostics),
+                    });
+                  }
+                  return yield* store.getRun(threadId, runId);
+                }),
+            }),
+          },
+        ).pipe(Layer.provideMerge(SqlitePersistence.layerMemory)),
       ]),
     );
   }),
