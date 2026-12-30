@@ -62,6 +62,10 @@ import type * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ProviderAuthService from "../provider/ProviderAuthService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import {
+  isOpenCodePrivateChildThread,
+  OpenCodePrivateRefusalError,
+} from "../provider/OpenCodePrivateAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import {
   makeFindRemovedWorktree,
@@ -343,6 +347,7 @@ function unsettledStoppedProviderTurn(
 }
 
 export const isProviderTurnStartError = Schema.is(ProviderTurnStartError);
+const isOpenCodePrivateRefusalError = Schema.is(OpenCodePrivateRefusalError);
 const isProviderAdapterProtocolError = Schema.is(ProviderAdapter.ProviderAdapterProtocolError);
 const isProviderAdapterTurnStartError = Schema.is(ProviderAdapter.ProviderAdapterTurnStartError);
 const isProviderAdapterOpenSessionError = Schema.is(
@@ -541,12 +546,13 @@ export interface ProviderTurnStartServiceV2Shape {
     readonly willRetry?: boolean;
     readonly launchSlot?: DelegateLaunches.LaunchSlot | undefined;
     readonly beforeNativeRetry?: Effect.Effect<void> | undefined;
-  }) => Effect.Effect<void, ProviderTurnStartError>;
+  }) => Effect.Effect<void, ProviderTurnStartError | OpenCodePrivateRefusalError>;
   readonly failStartingRun: (input: {
     readonly threadId: ThreadId;
     readonly runId: RunId;
     readonly attemptId: RunAttemptId;
     readonly rootNodeId: NodeId;
+    readonly expectedStatus?: "starting" | "running";
     readonly message?: string;
     /** Owner of a native thread that was never released; the next start releases it again. */
     readonly unreleasedProviderThread?: OrchestrationV2ProviderThread;
@@ -844,6 +850,7 @@ export const layer: Layer.Layer<
         /** Checked right before the write; false leaves the run as it is. */
         readonly beforeWrite?: Effect.Effect<boolean>;
         readonly additionalEvents?: ReadonlyArray<OrchestrationV2DomainEvent>;
+        readonly expectedStatus?: "starting" | "running";
       }) {
         const { run, rootNode, attempt, turnItems, now, status } = input;
         const runId = run.id;
@@ -911,7 +918,7 @@ export const layer: Layer.Layer<
           threadId: run.threadId,
           runId,
           activeAttemptId: attempt.id,
-          expectedStatus: "starting",
+          expectedStatus: input.expectedStatus ?? "starting",
           events: [...events, ...(input.additionalEvents ?? [])],
         });
         // A steering restart that cannot start still ends a run whose earlier turns counted.
@@ -1376,12 +1383,14 @@ export const layer: Layer.Layer<
             item: {
               type: "error",
               title: failed.title,
-              failure: makeProviderFailure({
-                cause: failed.error,
-                message: failed.message ?? startFailureMessage(failed.error),
-                class: "provider_error",
-                code: failed.code,
-              }),
+              failure: isOpenCodePrivateChildThread(threadId)
+                ? makeProviderFailure({ message: "private-check-failed", retryable: false })
+                : makeProviderFailure({
+                    cause: failed.error,
+                    message: failed.message ?? startFailureMessage(failed.error),
+                    class: "provider_error",
+                    code: failed.code,
+                  }),
             },
           });
         },
@@ -4172,6 +4181,9 @@ export const layer: Layer.Layer<
             (yield* hasPendingWork(runningProviderThread))
           )
             return undefined;
+          if (isOpenCodePrivateChildThread(run.threadId)) {
+            return yield* new OpenCodePrivateRefusalError({ reason: "private-one-turn-only" });
+          }
           yield* Effect.logWarning("Recovering provider context in a fresh native session", {
             driver: session.driver,
             providerThreadId: providerThread.id,
@@ -4258,7 +4270,8 @@ export const layer: Layer.Layer<
           return recoveredThread;
         },
         Effect.mapError((cause) =>
-          cause._tag === "ProviderAdapterTurnStartError"
+          cause._tag === "ProviderAdapterTurnStartError" ||
+          cause._tag === "OpenCodePrivateRefusalError"
             ? cause
             : new ProviderAdapter.ProviderAdapterTurnStartError({
                 driver: session.driver,
@@ -4475,19 +4488,30 @@ export const layer: Layer.Layer<
             yield* providerTurn.pipe(
               Effect.catchCauseIf(
                 (cause) => !Cause.hasInterruptsOnly(cause),
-                (cause) =>
-                  Effect.logWarning(
+                (cause) => {
+                  if (isOpenCodePrivateChildThread(input.threadId)) {
+                    const refusal = new OpenCodePrivateRefusalError({
+                      reason: "private-check-failed",
+                    });
+                    return Effect.logWarning(refusal.reason).pipe(
+                      Effect.andThen(Effect.fail(refusal)),
+                    );
+                  }
+                  return Effect.logWarning(
                     "Run execution failed after starting",
                     { runId: input.runId },
                     cause,
-                  ),
+                  );
+                },
               ),
             );
           }
         }).pipe(
           Effect.scoped,
           Effect.catchCauseIf(
-            (cause) => !Cause.hasInterruptsOnly(cause),
+            (cause) =>
+              !Cause.hasInterruptsOnly(cause) &&
+              !Option.exists(Cause.findErrorOption(cause), isOpenCodePrivateRefusalError),
             (cause) =>
               Effect.fail(
                 new ProviderTurnStartError({
@@ -4507,7 +4531,7 @@ export const layer: Layer.Layer<
       (effect, input) =>
         effect.pipe(
           Effect.mapError((cause) =>
-            isProviderTurnStartError(cause)
+            isProviderTurnStartError(cause) || isOpenCodePrivateRefusalError(cause)
               ? cause
               : new ProviderTurnStartError({ runId: input.runId, cause }),
           ),
@@ -4516,12 +4540,15 @@ export const layer: Layer.Layer<
     return ProviderTurnStartServiceV2.of({
       start: startWithWorkspaceLease,
       failStartingRun: Effect.fn("ProviderTurnStartService.failStartingRun")(
-        function* ({ threadId, runId, attemptId, rootNodeId, message, unreleasedProviderThread }) {
+        function* (input) {
+          const { threadId, runId, attemptId, rootNodeId, message, unreleasedProviderThread } =
+            input;
+          const expectedStatus = input.expectedStatus ?? "starting";
           const projection = yield* projectionStore.getTurnStartContext(threadId, runId);
           const run = projection.runs.find((candidate) => candidate.id === runId);
           if (
             run === undefined ||
-            run.status !== "starting" ||
+            run.status !== expectedStatus ||
             run.activeAttemptId !== attemptId ||
             run.rootNodeId !== rootNodeId
           )
@@ -4534,12 +4561,9 @@ export const layer: Layer.Layer<
             return yield* new ProviderTurnStartRunStateMissingError({ runId });
           }
           const now = yield* DateTime.now;
-          const providerThread =
-            unreleasedProviderThread === undefined
-              ? undefined
-              : projection.providerThreads.find(
-                  (candidate) => candidate.id === unreleasedProviderThread.id,
-                );
+          const providerThread = projection.providerThreads.find(
+            (candidate) => candidate.id === (unreleasedProviderThread?.id ?? run.providerThreadId),
+          );
           yield* writeBeforeStart({
             run,
             rootNode,
@@ -4547,6 +4571,7 @@ export const layer: Layer.Layer<
             turnItems: projection.turnItems,
             signal: "provider-turn-start-failure",
             status: "failed",
+            expectedStatus,
             now,
             ...(unreleasedProviderThread === undefined || providerThread === undefined
               ? {}
@@ -4558,6 +4583,9 @@ export const layer: Layer.Layer<
                     updatedAt: now,
                   },
                 }),
+            ...(expectedStatus === "running" && providerThread?.status === "active"
+              ? { providerThreadUpdate: { ...providerThread, status: "idle", updatedAt: now } }
+              : {}),
             providerInstanceId: run.providerInstanceId,
             itemProviderThreadId: run.providerThreadId,
             item: {

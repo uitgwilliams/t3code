@@ -49,6 +49,10 @@ import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as McpAppModelContext from "../mcpApps/McpAppModelContext.ts";
 import * as PreviewAgentActivity from "../preview/PreviewAgentActivity.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import {
+  isOpenCodePrivateChildThread,
+  OpenCodePrivateRefusalError,
+} from "../provider/OpenCodePrivateAdmission.ts";
 import * as CheckpointService from "./CheckpointService.ts";
 import { ThreadViewers } from "./ThreadViewers.ts";
 import { isEndedProviderTurn, withTerminalTurnUsage } from "./turnTokenUsage.ts";
@@ -718,6 +722,7 @@ function isStorageUnavailable(cause: Cause.Cause<unknown>): boolean {
 export const RunExecutionServiceV2Error = Schema.Union([
   RunExecutionStartError,
   RunExecutionIngestError,
+  OpenCodePrivateRefusalError,
 ]);
 export type RunExecutionServiceV2Error = typeof RunExecutionServiceV2Error.Type;
 
@@ -778,7 +783,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
     error: ProviderAdapter.ProviderAdapterError,
   ) => Effect.Effect<
     OrchestrationV2ProviderThread | undefined,
-    ProviderAdapter.ProviderAdapterError
+    ProviderAdapter.ProviderAdapterError | OpenCodePrivateRefusalError
   >;
   readonly message: ProviderAdapter.ProviderAdapterTurnMessage;
   readonly modelSelection: ModelSelection;
@@ -1264,7 +1269,9 @@ export const layer: Layer.Layer<
               ? {
                   cancelUnsettledEffects: {
                     effectTypes: ["provider-turn.steer"],
-                    reason: `Run ${input.run.id} failed during steer delivery.`,
+                    reason: isOpenCodePrivateChildThread(input.run.threadId)
+                      ? "private-check-failed"
+                      : `Run ${input.run.id} failed during steer delivery.`,
                   },
                 }
               : {}),
@@ -2887,11 +2894,31 @@ export const layer: Layer.Layer<
               Effect.forkDetach,
             ),
           ),
-          Effect.catchCause((cause) =>
-            Effect.logError("orchestration V2 provider turn start failed", {
-              runId: input.run.id,
-              cause,
-            }).pipe(
+          Effect.catchCause((cause) => {
+            const privateChild = isOpenCodePrivateChildThread(input.run.threadId);
+            if (privateChild && Cause.hasInterruptsOnly(cause)) {
+              return launches
+                .finish(input.attempt.id, false)
+                .pipe(
+                  Effect.andThen(Fiber.interrupt(providerEventFiber)),
+                  Effect.andThen(Effect.interrupt),
+                );
+            }
+            const failure = Option.getOrUndefined(Cause.findErrorOption(cause));
+            const reason =
+              failure?._tag === "OpenCodePrivateRefusalError"
+                ? failure.reason
+                : privateChild
+                  ? "private-check-failed"
+                  : undefined;
+            return (
+              reason === undefined
+                ? Effect.logError("orchestration V2 provider turn start failed", {
+                    runId: input.run.id,
+                    cause,
+                  })
+                : Effect.logError(reason)
+            ).pipe(
               Effect.andThen(launches.finish(input.attempt.id, false)),
               Effect.andThen(Fiber.interrupt(providerEventFiber)),
               Effect.andThen(Ref.get(latestProviderThread)),
@@ -2912,10 +2939,12 @@ export const layer: Layer.Layer<
                           },
                           openRunOwnedSubagents: openSubagents,
                           terminal: makeFailedTerminalEvent(
-                            makeProviderFailure({
-                              cause: Cause.squash(cause),
-                              class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
-                            }),
+                            reason === undefined
+                              ? makeProviderFailure({
+                                  cause: Cause.squash(cause),
+                                  class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
+                                })
+                              : makeProviderFailure({ message: reason, retryable: false }),
                             latestItemOrdinal + 1,
                           ),
                           failureItemPersisted: false,
@@ -2926,16 +2955,22 @@ export const layer: Layer.Layer<
                   ),
                 ),
               ),
-              Effect.mapError(
-                (writeCause) =>
-                  new RunExecutionStartError({
-                    commandId: input.commandId,
-                    runId: input.run.id,
-                    cause: { start: cause, write: writeCause },
-                  }),
+              Effect.catchCauseIf(
+                (writeCause) => privateChild && !Cause.hasInterruptsOnly(writeCause),
+                () =>
+                  Effect.fail(new OpenCodePrivateRefusalError({ reason: "private-check-failed" })),
               ),
-            ),
-          ),
+              Effect.mapError((writeCause) =>
+                writeCause._tag === "OpenCodePrivateRefusalError"
+                  ? writeCause
+                  : new RunExecutionStartError({
+                      commandId: input.commandId,
+                      runId: input.run.id,
+                      cause: { start: cause, write: writeCause },
+                    }),
+              ),
+            );
+          }),
         );
       }),
     } satisfies RunExecutionServiceV2Shape);

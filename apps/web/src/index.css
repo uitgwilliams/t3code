@@ -2205,6 +2205,13 @@ html.electron {
   overscroll-behavior-y: contain;
 }
 
+/* Avoid Chromium's skipped-container style recalculation crash in Electron.
+   https://github.com/electron/electron/issues/56405
+   Remove once the desktop app ships an Electron release with the fix. */
+html.electron [class~="[content-visibility:auto]"] {
+  content-visibility: visible;
+}
+
 body {
   height: 100%;
   overflow: hidden;
