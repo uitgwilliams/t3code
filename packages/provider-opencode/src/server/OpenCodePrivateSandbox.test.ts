@@ -1,0 +1,496 @@
+// oxlint-disable effecttsgo/node-builtin-import -- The probes exercise real Linux namespaces and host Unix listeners.
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodeNet from "node:net";
+import * as NodePath from "node:path";
+
+import { assert, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+
+import * as Sandbox from "./OpenCodePrivateSandbox.ts";
+
+const canRunSandbox =
+  HostProcess.Platform.defaultValue() === "linux" &&
+  HostProcess.Architecture.defaultValue() === "x64" &&
+  (NodeFS.existsSync("/usr/bin/bwrap") ||
+    ["true", "1"].includes(HostProcess.Environment.defaultValue().CI ?? ""));
+const realPin = HostProcess.Environment.defaultValue().T3_OPENCODE_REAL_BINARY?.trim();
+
+function verdict(program: Buffer, arch: number, syscall: number, family: number) {
+  let accumulator = 0;
+  for (let pc = 0; pc < program.length;) {
+    const value = program.readUInt32LE(pc + 4);
+    const whenTrue = program.readUInt8(pc + 2);
+    const whenFalse = program.readUInt8(pc + 3);
+    switch (program.readUInt16LE(pc)) {
+      case 0x20:
+        accumulator = value === 0 ? syscall : value === 4 ? arch : family;
+        pc += 8;
+        break;
+      case 0x15:
+        pc += 8 * (1 + (accumulator === value ? whenTrue : whenFalse));
+        break;
+      case 0x45:
+        pc += 8 * (1 + ((accumulator & value) !== 0 ? whenTrue : whenFalse));
+        break;
+      case 0x06:
+        return value;
+      default:
+        throw new Error("Unexpected BPF instruction");
+    }
+  }
+  throw new Error("BPF program has no verdict");
+}
+
+it("permits only the four socket families and rejects alternate ABIs and io_uring", () => {
+  const program = Sandbox.socketFilter();
+  const allow = 0x7fff0000;
+  const eperm = 0x00050001;
+  const kill = 0x80000000;
+  const x64 = 0xc000003e;
+  for (const syscall of [41, 53]) {
+    for (let family = 0; family < 256; ++family) {
+      assert.equal(
+        verdict(program, x64, syscall, family),
+        [1, 2, 10, 16].includes(family) ? allow : eperm,
+      );
+    }
+  }
+  assert.equal(verdict(program, x64, 41, 0xffffffff), eperm);
+  for (const syscall of [425, 426, 427, 0x40000029, 0x40000000]) {
+    assert.equal(verdict(program, x64, syscall, 1), eperm);
+  }
+  assert.equal(verdict(program, 0x40000003, 102, 1), kill);
+  assert.equal(verdict(program, 0xc00000b7, 198, 1), kill);
+  assert.equal(verdict(program, x64, 0, 0), allow);
+});
+
+it("refuses a missing or disabled user-namespace restriction and non-x86-64 hosts", () => {
+  assert.doesNotThrow(() => Sandbox.checkHost("linux", "x64", "1\n"));
+  for (const reading of ["", "0\n", "on", "2", "1\n0"]) {
+    assert.throws(() => Sandbox.checkHost("linux", "x64", reading), /^private-check-failed$/);
+  }
+  assert.throws(() => Sandbox.checkHost("linux", "arm64", "1"), /^private-check-failed$/);
+  assert.throws(() => Sandbox.checkHost("darwin", "x64", "1"), /^private-check-failed$/);
+});
+
+it("accepts only neutral runtime mounts and system tool overlays", () => {
+  const runtime = "/run/user/1234";
+  const job = `${runtime}/t3-priv-${"a".repeat(32)}`;
+  const mounts = [
+    "10 1 8:1 / / rw - ext4 /dev/sda1 rw",
+    `11 10 0:42 / ${runtime} rw - tmpfs tmpfs rw`,
+    "12 10 8:1 /usr/local/libexec/mv /usr/bin/mv ro - ext4 /dev/sda1 rw",
+  ].join("\n");
+  assert.doesNotThrow(() => Sandbox.checkMounts(mounts, runtime, job));
+  for (const invalid of [
+    mounts.replace("/usr/local/libexec/mv", "/home/example/mv"),
+    mounts.replace("/usr/bin/mv", `${job}/work/nested`),
+    mounts.replace(`/ ${runtime}`, `/home/example ${runtime}`),
+    mounts.replace("ext4 /dev/sda1", "overlay overlay"),
+  ]) {
+    assert.throws(() => Sandbox.checkMounts(invalid, runtime, job), /^private-check-failed$/);
+  }
+});
+
+it("binds only the claims writable over the workspace and pins the model socket separately", () => {
+  const options = Sandbox.sandboxOptions({
+    password: Redacted.make("fixture"),
+    work: 8,
+    modelSocket: 9,
+    privateDirectories: [10, 11, 12, 13, 14, 15],
+    claims: [
+      ["one.ts", 16],
+      ["nested/two.ts", 17],
+    ],
+  });
+  const workspace = options.indexOf("/workspace");
+  assert.deepEqual(options.slice(workspace - 2, workspace + 7), [
+    "--ro-bind-fd",
+    "8",
+    "/workspace",
+    "--bind-fd",
+    "16",
+    "/workspace/one.ts",
+    "--bind-fd",
+    "17",
+    "/workspace/nested/two.ts",
+  ]);
+  const model = options.indexOf("/model.sock");
+  assert.deepEqual(options.slice(model - 2, model + 1), ["--ro-bind-fd", "9", "/model.sock"]);
+  assert.isFalse(options.includes("--share-net"));
+  assert.isFalse(options.includes("--unshare-user-try"));
+  assert.equal(options.filter((option) => option === "--unshare-all").length, 1);
+  assert.equal(options.at(-2), "--seccomp");
+});
+
+async function listen(
+  server: NodeNet.Server,
+  address: NodeNet.ListenOptions,
+  cleanup: AsyncDisposableStack,
+) {
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(address, () => {
+      server.off("error", reject);
+      resolve();
+    });
+  });
+  cleanup.defer(async () => {
+    if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  return server;
+}
+
+function readSocket(path: string, request: string) {
+  return new Promise<string>((resolve, reject) => {
+    const socket = NodeNet.createConnection(path);
+    let output = "";
+    socket.setTimeout(3_000, () => socket.destroy(new Error("Local probe timed out")));
+    socket.setEncoding("utf8");
+    socket.once("connect", () => socket.write(request));
+    socket.on("data", (chunk: string) => {
+      output += chunk;
+    });
+    socket.once("error", reject);
+    socket.once("end", () => resolve(output));
+  });
+}
+
+async function fixture(cleanup: AsyncDisposableStack) {
+  const jobDirectory = `/run/user/${process.getuid?.()}/t3-priv-${NodeCrypto.randomBytes(16).toString("hex")}`;
+  await NodeFSP.mkdir(jobDirectory, { mode: 0o700 });
+  cleanup.defer(() => NodeFSP.rm(jobDirectory, { recursive: true, force: true }));
+  const createDir = (directory: string) =>
+    NodeFSP.mkdir(NodePath.join(jobDirectory, directory), { mode: 0o700 });
+  for (const dir of [
+    "work",
+    "work/nested",
+    "private",
+    "sockets",
+    ...["home", "config", "data", "cache", "state", "temp"].map((name) => `private/${name}`),
+  ]) {
+    await createDir(dir);
+  }
+  const modelSocket = `${jobDirectory}/sockets/model.sock`;
+  const controlPath = Sandbox.controlAddress(jobDirectory);
+  let modelConnections = 0;
+  let decoyConnections = 0;
+  await listen(
+    NodeNet.createServer((socket) => {
+      ++modelConnections;
+      socket.end("model-fixture");
+    }),
+    { path: modelSocket },
+    cleanup,
+  );
+  const decoy = () =>
+    NodeNet.createServer((socket) => {
+      ++decoyConnections;
+      socket.end("decoy-fixture");
+    });
+  const loopback = await listen(decoy(), { host: "127.0.0.1", port: 0 }, cleanup);
+  await listen(decoy(), { path: `${controlPath}-decoy` }, cleanup);
+  await listen(decoy(), { path: `${jobDirectory}/sockets/decoy.sock` }, cleanup);
+
+  const control = await listen(NodeNet.createServer(), { path: controlPath }, cleanup);
+  // Node exposes listening descriptors only on its native handle. The host
+  // relinquishes this accept loop before any client connects.
+  const controlListenerFd = (control as NodeNet.Server & { _handle?: { fd: number } })._handle?.fd;
+  assert.isNumber(controlListenerFd);
+  const address = loopback.address() as NodeNet.AddressInfo;
+  return {
+    input: {
+      jobDirectory,
+      modelSocket,
+      controlListenerFd: controlListenerFd!,
+      claims: ["one.ts", "nested/two.ts"],
+    },
+    controlPath,
+    closeAcceptLoop: () => control.close(),
+    counts: () => [modelConnections, decoyConnections],
+    loopbackPort: address.port,
+    write: (name: string, contents: string) =>
+      NodeFSP.writeFile(NodePath.join(jobDirectory, name), contents),
+    read: (name: string) => NodeFSP.readFile(NodePath.join(jobDirectory, name), "utf8"),
+  };
+}
+
+const probe = String.raw`#!/usr/bin/python3 -IS
+import errno
+import json
+import os
+import pathlib
+import socket
+import sys
+
+def denied(call, expected):
+    try:
+        call()
+    except OSError as error:
+        assert error.errno in expected, (error.errno, expected)
+    else:
+        raise AssertionError("operation unexpectedly succeeded")
+
+fds = [int(fd) for fd in os.listdir("/proc/self/fd") if os.path.exists("/proc/self/fd/" + fd)]
+assert sorted(fds) == [0, 1, 2], fds
+assert os.uname().nodename == "private"
+assert os.getcwd() == "/workspace"
+assert os.environ.get("XDG_RUNTIME_DIR") is None
+assert os.environ["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
+config = json.loads(os.environ["OPENCODE_CONFIG_CONTENT"])
+assert config["share"] == "disabled" and config["update"] == "disable"
+assert config["plugins"] == [] and config["mcp"] == {}
+assert [rule["action"] for rule in config["permissions"]] == ["*", "read", "glob", "grep", "edit"]
+assert [rule["effect"] for rule in config["permissions"]] == ["deny"] + ["allow"] * 4
+
+state = pathlib.Path(os.environ["XDG_STATE_HOME"])
+(state / "mountinfo").write_text(pathlib.Path("/proc/self/mountinfo").read_text())
+(state / "cmdline").write_bytes(pathlib.Path("/proc/1/cmdline").read_bytes())
+
+assert "CapEff:\t0000000000000000" in pathlib.Path("/proc/self/status").read_text()
+assert "Seccomp:\t2" in pathlib.Path("/proc/self/status").read_text()
+for variable in ["HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "TMPDIR"]:
+    (pathlib.Path(os.environ[variable]) / "marker").write_text(variable)
+for claimed in ["one.ts", "nested/two.ts"]:
+    pathlib.Path(claimed).write_text("changed " + claimed)
+    denied(lambda: pathlib.Path(claimed).unlink(), [errno.EROFS, errno.EBUSY])
+    denied(lambda: pathlib.Path(claimed).rename("moved"), [errno.EROFS, errno.EBUSY])
+for path in ["unclaimed.ts", "new.ts", "/new", "/usr/new"]:
+    denied(lambda: pathlib.Path(path).write_text("denied"), [errno.EROFS])
+denied(lambda: pathlib.Path("unclaimed.ts").unlink(), [errno.EROFS])
+denied(lambda: pathlib.Path("unclaimed.ts").rename("moved"), [errno.EROFS])
+assert pathlib.Path("/proc/net/route").read_text().count("\n") == 1
+assert not pathlib.Path("/etc/resolv.conf").exists()
+
+import ctypes
+libc = ctypes.CDLL(None, use_errno=True)
+assert libc.unshare(0x10000000) == -1 and ctypes.get_errno() in [errno.EPERM, errno.ENOSPC, errno.EUSERS]
+denied(lambda: socket.socket(40, socket.SOCK_STREAM), [errno.EPERM])
+denied(lambda: socket.socketpair(40, socket.SOCK_STREAM), [errno.EPERM])
+for syscall in [425, 426, 427, 0x40000029]:
+    assert libc.syscall(syscall, 0, 0) == -1 and ctypes.get_errno() == errno.EPERM
+
+denied(lambda: os.chmod("/model.sock", 0o777), [errno.EROFS])
+for target in ["/model.sock", "/control.sock"]:
+    denied(lambda: os.unlink(target), [errno.EBUSY, errno.EROFS, errno.ENOENT])
+    with socket.socket(socket.AF_UNIX) as sock:
+        denied(lambda: sock.bind(target), [errno.EADDRINUSE, errno.EROFS])
+    denied(lambda: os.symlink("/tmp/decoy.sock", target), [errno.EEXIST, errno.EROFS])
+    denied(lambda: os.link("/model.sock", target), [errno.EEXIST, errno.EROFS, errno.EXDEV])
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.bind("/tmp/decoy.sock")
+        denied(lambda: os.replace("/tmp/decoy.sock", target), [errno.EROFS, errno.EXDEV, errno.EBUSY])
+    os.unlink("/tmp/decoy.sock")
+
+settings = json.loads(pathlib.Path("probe.json").read_text())
+with socket.socket(socket.AF_INET) as sock:
+    denied(lambda: sock.connect(("127.0.0.1", settings["port"])), [errno.ECONNREFUSED])
+with socket.socket(socket.AF_INET) as sock:
+    denied(lambda: sock.connect(("192.0.2.1", 80)), [errno.ENETUNREACH])
+with socket.socket(socket.AF_UNIX) as sock:
+    denied(lambda: sock.connect("\0" + settings["control"] + "-decoy"), [errno.ECONNREFUSED])
+with socket.socket(socket.AF_UNIX) as sock:
+    denied(lambda: sock.connect("/decoy.sock"), [errno.ENOENT])
+# A same-name abstract listener is local to this network namespace.
+with socket.socket(socket.AF_UNIX) as decoy, socket.socket(socket.AF_INET) as control:
+    decoy.bind("\0" + settings["control"])
+    decoy.listen()
+    control.bind(("127.0.0.1", 19098))
+    control.listen()
+    with socket.create_connection(("127.0.0.1", 19099)) as model:
+        assert model.recv(64) == b"model-fixture"
+    print("server listening on http://127.0.0.1:19098", flush=True)
+    conn, _ = control.accept()
+    with conn:
+        assert conn.recv(64) == b"probe"
+        conn.sendall(b"control-fixture")
+`;
+
+async function probePin(folder: string, source: string) {
+  const path = NodePath.join(folder, "synthetic-home", "synthetic-project", "synthetic-task");
+  await NodeFSP.mkdir(NodePath.dirname(path), { recursive: true, mode: 0o700 });
+  await NodeFSP.writeFile(path, source, { mode: 0o555 });
+  return { path, sha256: NodeCrypto.createHash("sha256").update(source).digest("hex") };
+}
+
+const useFixture = Effect.gen(function* () {
+  const cleanup = yield* Effect.acquireRelease(
+    Effect.sync(() => new AsyncDisposableStack()),
+    (stack) => Effect.promise(() => stack.disposeAsync()),
+  );
+  return yield* Effect.promise(() => fixture(cleanup));
+});
+
+it.live.skipIf(!canRunSandbox)(
+  "enforces the mounts, descriptors, namespaces and host socket identities in Bubblewrap",
+  () =>
+    Effect.gen(function* () {
+      const job = yield* useFixture;
+      const pinnedBinary = yield* Effect.promise(() => probePin(job.input.jobDirectory, probe));
+      const untouched = NodePath.join(job.input.jobDirectory, "outside.ts");
+      yield* Effect.promise(async () => {
+        await NodeFSP.writeFile(untouched, "base");
+        await NodeFSP.copyFile(untouched, NodePath.join(job.input.jobDirectory, "work/one.ts"));
+        await job.write("work/nested/two.ts", "base");
+        await job.write("work/unclaimed.ts", "untouched");
+        await job.write(
+          "work/probe.json",
+          JSON.stringify({ port: job.loopbackPort, control: job.controlPath.slice(1) }),
+        );
+      });
+
+      const sandbox = yield* Sandbox.start({ ...job.input, pinnedBinary });
+      job.closeAcceptLoop();
+      yield* sandbox.ready.pipe(Effect.timeout("8 seconds"));
+      assert.equal(
+        yield* Effect.promise(() => readSocket(job.controlPath, "probe")),
+        "control-fixture",
+      );
+      yield* sandbox.exited;
+
+      assert.deepEqual(job.counts(), [1, 0]);
+      const forbidden = [
+        yield* HostProcess.Username,
+        yield* HostProcess.HomeDirectory,
+        yield* HostProcess.WorkingDirectory,
+        "synthetic-home",
+        "synthetic-project",
+        "synthetic-task",
+        pinnedBinary.path,
+      ];
+      yield* Effect.promise(async () => {
+        assert.equal(await job.read("work/one.ts"), "changed one.ts");
+        assert.equal(await job.read("work/nested/two.ts"), "changed nested/two.ts");
+        assert.equal(await job.read("work/unclaimed.ts"), "untouched");
+        assert.equal(await NodeFSP.readFile(untouched, "utf8"), "base");
+        for (const [directory, variable] of [
+          ["home", "HOME"],
+          ["config", "XDG_CONFIG_HOME"],
+          ["data", "XDG_DATA_HOME"],
+          ["cache", "XDG_CACHE_HOME"],
+          ["state", "XDG_STATE_HOME"],
+          ["temp", "TMPDIR"],
+        ] as const) {
+          assert.equal(await job.read(`private/${directory}/marker`), variable);
+        }
+        const mountinfo = await job.read("private/state/mountinfo");
+        const cmdline = await job.read("private/state/cmdline");
+        assert.include(cmdline, "--args\0");
+        assert.include(mountinfo, "/workspace/nested/two.ts");
+        for (const value of forbidden) {
+          assert.isString(value);
+          assert.notInclude(mountinfo, value!);
+          assert.notInclude(cmdline, value!);
+        }
+      });
+    }),
+);
+
+it.live.skipIf(!canRunSandbox)(
+  "refuses changed claims, unsafe mount inputs and an unverified binary",
+  () =>
+    Effect.gen(function* () {
+      const job = yield* useFixture;
+      const pinnedBinary = yield* Effect.promise(() => probePin(job.input.jobDirectory, probe));
+      yield* Effect.promise(async () => {
+        await job.write("work/one.ts", "base");
+        await job.write("work/nested/two.ts", "base");
+        const workspace = NodePath.join(job.input.jobDirectory, "work");
+        await NodeFSP.link(NodePath.join(workspace, "one.ts"), NodePath.join(workspace, "hard.ts"));
+        await NodeFSP.symlink("nested", NodePath.join(workspace, "alias"));
+        await NodeFSP.symlink("nested/two.ts", NodePath.join(workspace, "link.ts"));
+      });
+
+      const refuses = (overrides: Partial<Parameters<typeof Sandbox.start>[0]>) =>
+        Effect.scoped(Sandbox.start({ ...job.input, pinnedBinary, ...overrides })).pipe(
+          Effect.flip,
+        );
+      for (const claims of [
+        ["one.ts"],
+        ["alias/two.ts"],
+        ["link.ts"],
+        ["nested"],
+        ["../outside.ts"],
+        ["/nested/two.ts"],
+        ["nested/two.ts", "nested/two.ts"],
+      ]) {
+        assert.equal((yield* refuses({ claims })).message, "private-check-failed");
+      }
+      assert.equal(
+        (yield* refuses({
+          claims: [],
+          pinnedBinary: { ...pinnedBinary, sha256: "0".repeat(64) },
+        })).message,
+        "private-check-failed",
+      );
+      yield* Effect.promise(() => job.write("private/config/old.json", "{}"));
+      assert.equal((yield* refuses({ claims: [] })).message, "private-check-failed");
+      yield* Effect.promise(() =>
+        NodeFSP.unlink(NodePath.join(job.input.jobDirectory, "private/config/old.json")),
+      );
+      yield* Effect.promise(async () => {
+        const socketAlias = NodePath.join(job.input.jobDirectory, "sockets/alias.sock");
+        await NodeFSP.rename(job.input.modelSocket, socketAlias);
+        await NodeFSP.symlink(socketAlias, job.input.modelSocket);
+      });
+      assert.equal((yield* refuses({ claims: [] })).message, "private-check-failed");
+    }),
+);
+
+it.live.skipIf(!canRunSandbox || realPin === undefined)(
+  "starts the existing pinned OpenCode through the private control socket",
+  () =>
+    Effect.gen(function* () {
+      const job = yield* useFixture;
+      assert.isString(realPin);
+      const pinnedBinary = yield* Effect.promise(async () => {
+        const digest = NodeCrypto.createHash("sha256");
+        for await (const chunk of NodeFS.createReadStream(realPin!)) digest.update(chunk);
+        return { path: realPin!, sha256: digest.digest("hex") };
+      });
+      yield* Effect.promise(() =>
+        job.write(
+          "work/opencode.json",
+          JSON.stringify({
+            username: "blocked-project-config",
+          }),
+        ),
+      );
+      const sandbox = yield* Sandbox.start({ ...job.input, claims: [], pinnedBinary });
+      job.closeAcceptLoop();
+      yield* sandbox.ready.pipe(Effect.timeout("8 seconds"));
+      const response = yield* Effect.promise(() =>
+        readSocket(
+          job.controlPath,
+          "GET /global/health HTTP/1.1\r\nHost: test\r\nConnection: close\r\n\r\n",
+        ),
+      );
+      assert.match(response, /^HTTP\/1\.1 200 /);
+      const authorization = Buffer.from(`opencode:${Redacted.value(sandbox.password)}`).toString(
+        "base64",
+      );
+      const config = yield* Effect.promise(() =>
+        readSocket(
+          job.controlPath,
+          `GET /api/config?directory=%2Fworkspace HTTP/1.1\r\nHost: test\r\nAuthorization: Basic ${authorization}\r\nConnection: close\r\n\r\n`,
+        ),
+      );
+      assert.match(config, /^HTTP\/1\.1 200 /);
+      assert.include(config, '"share":"disabled"');
+      assert.include(config, '"action":"edit"');
+      assert.notInclude(config, "blocked-project-config");
+      assert.deepEqual(job.counts(), [0, 0]);
+    }),
+);
+
+it.live.skipIf(!canRunSandbox)("releases a sandbox immediately after launch", () =>
+  Effect.gen(function* () {
+    const job = yield* useFixture;
+    const pinnedBinary = yield* Effect.promise(() => probePin(job.input.jobDirectory, probe));
+    yield* Sandbox.start({ ...job.input, claims: [], pinnedBinary });
+  }),
+);

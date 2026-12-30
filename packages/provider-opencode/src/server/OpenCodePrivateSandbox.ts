@@ -1,0 +1,539 @@
+// oxlint-disable effecttsgo/node-builtin-import -- Bubblewrap consumes Linux file descriptors and raw seccomp instructions.
+import * as NodeChildProcess from "node:child_process";
+import * as NodeCrypto from "node:crypto";
+import * as NodeFS from "node:fs";
+import * as NodeFSP from "node:fs/promises";
+import * as NodePath from "node:path";
+
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Effect from "effect/Effect";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+
+import type { OpenCodeTrialBinary } from "./OpenCodeTrialConfig.ts";
+
+const BWRAP = "/usr/bin/bwrap";
+const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
+const CHECK_FAILED = "private-check-failed";
+const JOB_NAME = /^t3-priv-[0-9a-f]{32}$/;
+const PRIVATE_DIRECTORIES = ["home", "config", "data", "cache", "state", "temp"] as const;
+const LOOPBACK = "127.0.0.1";
+const CONTROL_PORT = 19_098;
+const MODEL_PORT = 19_099;
+const MODEL_SOCKET = "/model.sock";
+const CONTROL_FD = 3;
+const ARGUMENT_FD = 4;
+const SECCOMP_FD = 5;
+const BINARY_FD = 6;
+const BOOTSTRAP_FD = 7;
+const FIRST_MOUNT_FD = 8;
+const O_PATH = 0o10000000;
+const { O_DIRECTORY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY } = NodeFS.constants;
+
+class PrivateSandboxError extends Schema.TaggedError<PrivateSandboxError>()(
+  "OpenCodePrivateSandboxError",
+  { message: Schema.Literal(CHECK_FAILED) },
+) {}
+
+function check(condition: unknown): asserts condition {
+  if (!condition) throw new Error(CHECK_FAILED);
+}
+
+export function checkHost(platform: string, arch: string, restriction: string) {
+  check(platform === "linux" && arch === "x64" && restriction.trim() === "1");
+}
+
+const BPF = {
+  loadWord: 0x20,
+  jumpEqual: 0x15,
+  jumpSet: 0x45,
+  return: 0x06,
+  syscall: 0,
+  architecture: 4,
+  firstArgument: 16,
+  x86_64: 0xc000003e,
+  x32Bit: 0x40000000,
+  killProcess: 0x80000000,
+  allow: 0x7fff0000,
+  eperm: 0x00050001,
+};
+const SYSCALL = {
+  socket: 41,
+  socketpair: 53,
+  ioUringSetup: 425,
+  ioUringEnter: 426,
+  ioUringRegister: 427,
+};
+const SOCKET_FAMILIES = Object.values({ AF_UNIX: 1, AF_INET: 2, AF_INET6: 10, AF_NETLINK: 16 });
+
+export function socketFilter() {
+  const denied = [SYSCALL.ioUringSetup, SYSCALL.ioUringEnter, SYSCALL.ioUringRegister];
+  const instructions: ReadonlyArray<readonly [number, number, number, number]> = [
+    [BPF.loadWord, 0, 0, BPF.architecture],
+    [BPF.jumpEqual, 1, 0, BPF.x86_64],
+    [BPF.return, 0, 0, BPF.killProcess],
+    [BPF.loadWord, 0, 0, BPF.syscall],
+    [BPF.jumpSet, 0, 1, BPF.x32Bit],
+    [BPF.return, 0, 0, BPF.eperm],
+    ...denied.flatMap(
+      (number) =>
+        [
+          [BPF.jumpEqual, 0, 1, number],
+          [BPF.return, 0, 0, BPF.eperm],
+        ] as const,
+    ),
+    [BPF.jumpEqual, 2, 0, SYSCALL.socket],
+    [BPF.jumpEqual, 1, 0, SYSCALL.socketpair],
+    [BPF.return, 0, 0, BPF.allow],
+    [BPF.loadWord, 0, 0, BPF.firstArgument],
+    ...SOCKET_FAMILIES.map(
+      (family, index) => [BPF.jumpEqual, SOCKET_FAMILIES.length - index, 0, family] as const,
+    ),
+    [BPF.return, 0, 0, BPF.eperm],
+    [BPF.return, 0, 0, BPF.allow],
+  ] as const;
+  const bytecode = Buffer.alloc(instructions.length * 8);
+  for (const [index, [code, yes, no, value]] of instructions.entries()) {
+    const offset = index * 8;
+    bytecode.writeUInt16LE(code, offset);
+    bytecode.writeUInt8(yes, offset + 2);
+    bytecode.writeUInt8(no, offset + 3);
+    bytecode.writeUInt32LE(value, offset + 4);
+  }
+  return bytecode;
+}
+
+export function controlAddress(jobDirectory: string) {
+  const name = NodePath.basename(jobDirectory);
+  check(JOB_NAME.test(name));
+  return `\0${name}`;
+}
+
+const config = JSON.stringify({
+  share: "disabled",
+  update: "disable",
+  plugins: [],
+  mcp: {},
+  instructions: [],
+  formatter: false,
+  lsp: false,
+  snapshots: false,
+  compaction: { auto: false, background: false },
+  permissions: [
+    { action: "*", resource: "*", effect: "deny" },
+    ...["read", "glob", "grep", "edit"].map((action) => ({
+      action,
+      resource: "*",
+      effect: "allow",
+    })),
+  ],
+  enabled_providers: ["opencode-go"],
+  providers: {
+    "opencode-go": {
+      settings: {
+        baseURL: `http://${LOOPBACK}:${MODEL_PORT}/v1`,
+        apiKey: "private-proxy",
+        encoding: "none",
+      },
+    },
+  },
+  model: "opencode-go/deepseek-v4.1-flash",
+  small_model: "opencode-go/deepseek-v4.1-flash",
+});
+
+const environment = {
+  HOME: "/private/home",
+  XDG_CONFIG_HOME: "/private/config",
+  XDG_CONFIG_DIRS: "/private/config",
+  XDG_DATA_HOME: "/private/data",
+  XDG_DATA_DIRS: "/private/data",
+  XDG_CACHE_HOME: "/private/cache",
+  XDG_STATE_HOME: "/private/state",
+  TMPDIR: "/tmp",
+  PATH: "/usr/bin:/bin",
+  LANG: "C.UTF-8",
+  OPENCODE_CONFIG_CONTENT: config,
+  OPENCODE_DISABLE_PROJECT_CONFIG: "1",
+  OPENCODE_DISABLE_AUTOUPDATE: "1",
+  OPENCODE_DISABLE_CLAUDE_CODE: "1",
+  OPENCODE_DISABLE_FREE_MODELS: "1",
+  OPENCODE_DISABLE_MODELS_FETCH: "1",
+};
+
+export function sandboxOptions(input: {
+  readonly work: number;
+  readonly claims: ReadonlyArray<readonly [string, number]>;
+  readonly privateDirectories: ReadonlyArray<number>;
+  readonly modelSocket: number;
+  readonly password: Redacted.Redacted<string>;
+}) {
+  const args = [
+    "--unshare-all",
+    "--unshare-user",
+    "--unshare-cgroup",
+    "--disable-userns",
+    "--assert-userns-disabled",
+    "--cap-drop",
+    "ALL",
+    "--new-session",
+    "--die-with-parent",
+    "--hostname",
+    "private",
+    "--proc",
+    "/proc",
+    "--remount-ro",
+    "/proc",
+    "--ro-bind",
+    "/usr",
+    "/usr",
+    "--tmpfs",
+    "/usr/local",
+    "--remount-ro",
+    "/usr/local",
+    "--symlink",
+    "usr/bin",
+    "/bin",
+    "--symlink",
+    "usr/lib",
+    "/lib",
+    "--symlink",
+    "usr/lib64",
+    "/lib64",
+    "--dev-bind",
+    "/dev/null",
+    "/dev/null",
+    "--ro-bind-fd",
+    String(input.work),
+    "/workspace",
+    ...input.claims.flatMap(([claim, fd]) => ["--bind-fd", String(fd), `/workspace/${claim}`]),
+    ...PRIVATE_DIRECTORIES.flatMap((directory, index) => [
+      "--bind-fd",
+      String(input.privateDirectories[index]),
+      directory === "temp" ? "/tmp" : `/private/${directory}`,
+    ]),
+    "--ro-bind-fd",
+    String(input.modelSocket),
+    MODEL_SOCKET,
+    "--perms",
+    "0555",
+    "--ro-bind-data",
+    String(BINARY_FD),
+    "/opencode",
+    "--perms",
+    "0444",
+    "--file",
+    String(BOOTSTRAP_FD),
+    "/bootstrap.py",
+    "--clearenv",
+    ...Object.entries({
+      ...environment,
+      OPENCODE_PASSWORD: Redacted.value(input.password),
+    }).flatMap(([key, value]) => ["--setenv", key, value]),
+    "--chdir",
+    "/workspace",
+    "--remount-ro",
+    "/",
+    "--seccomp",
+    String(SECCOMP_FD),
+  ];
+  return args;
+}
+
+// The host's abstract listener has no filesystem entry, even inside the sandbox.
+const bootstrap = String.raw`
+import asyncio
+import os
+import socket
+import sys
+
+async def copy(reader, writer):
+    while data := await reader.read(65536):
+        writer.write(data)
+        await writer.drain()
+    writer.write_eof()
+
+async def relay(reader, writer, connect):
+    peer = None
+    try:
+        upstream, peer = await connect()
+        await asyncio.gather(copy(reader, peer), copy(upstream, writer))
+    except OSError:
+        pass
+    finally:
+        if peer is not None:
+            peer.close()
+        writer.close()
+
+async def main():
+    fd = ${CONTROL_FD}
+    listener = socket.socket(fileno=fd)
+    if (listener.family != socket.AF_UNIX
+        or listener.getsockname() != b"\0" + sys.argv[1].encode("ascii")
+        or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+        return 1
+    listener.setblocking(False)
+    os.set_inheritable(fd, False)
+    control = await asyncio.start_unix_server(
+        lambda r, w: relay(r, w, lambda: asyncio.open_connection("${LOOPBACK}", ${CONTROL_PORT})),
+        sock=listener,
+    )
+    model = await asyncio.start_server(
+        lambda r, w: relay(r, w, lambda: asyncio.open_unix_connection("${MODEL_SOCKET}")),
+        "${LOOPBACK}", ${MODEL_PORT},
+    )
+    async with control, model:
+        child = await asyncio.create_subprocess_exec(
+            "/opencode", "serve", "--hostname=${LOOPBACK}", "--port=${CONTROL_PORT}",
+            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL, close_fds=True,
+        )
+        ready = False
+        while line := await child.stdout.readline():
+            if not ready and line.strip() == b"server listening on http://${LOOPBACK}:${CONTROL_PORT}":
+                print("ready", flush=True)
+                ready = True
+        return await child.wait()
+
+sys.exit(asyncio.run(main()))
+`;
+
+export function checkMounts(mountinfo: string, runtime: string, job: string) {
+  const mounts = mountinfo
+    .trimEnd()
+    .split("\n")
+    .map((line) => {
+      const [left, right] = line.split(" - ");
+      const [, , device, root, path] = left?.split(" ") ?? [];
+      const [fs, source] = right?.split(" ") ?? [];
+      check(device && root && path && fs && source);
+      return { path, device, root, fs, source };
+    });
+  const rootMounts = mounts.filter((mount) => mount.path === "/");
+  const system = rootMounts[0];
+  check(rootMounts.length === 1 && system?.root === "/" && system.source.startsWith("/dev/"));
+  const runtimeMounts = mounts.filter((mount) => mount.path === runtime);
+  const scratch = runtimeMounts[0];
+  check(
+    runtimeMounts.length === 1 &&
+      scratch?.root === "/" &&
+      scratch.fs === "tmpfs" &&
+      scratch.source === "tmpfs",
+  );
+  for (const mount of mounts) {
+    check(mount.path !== job && !mount.path.startsWith(`${job}/`));
+    if (mount.path === "/usr" || mount.path.startsWith("/usr/")) {
+      // A system tool may have a bind mount from elsewhere in /usr (including in CI).
+      check(
+        mount.device === system.device &&
+          mount.source === system.source &&
+          mount.fs === system.fs &&
+          mount.root.startsWith("/usr/"),
+      );
+    }
+  }
+}
+
+const fdPath = (fd: number, name: string) => `/proc/self/fd/${fd}/${name}`;
+
+async function openClaim(work: number, claim: string, uid: number) {
+  const parts = claim.split("/");
+  const file = parts.pop()!;
+  check(
+    parts
+      .concat(file)
+      .every((part) => part && part !== "." && part !== ".." && !/[\\\p{Cc}]/u.test(part)),
+  );
+  await using parents = new AsyncDisposableStack();
+  let parent = work;
+  for (const part of parts) {
+    parent = parents.use(await NodeFSP.open(fdPath(parent, part), O_DIRECTORY | O_NOFOLLOW)).fd;
+  }
+  const child = await NodeFSP.open(fdPath(parent, file), O_PATH | O_NOFOLLOW);
+  try {
+    await checkClaim(child, uid);
+    return child;
+  } catch (error) {
+    await child.close();
+    throw error;
+  }
+}
+
+async function checkClaim(file: NodeFSP.FileHandle, uid: number) {
+  const stat = await file.stat();
+  check(stat.isFile() && stat.nlink === 1 && stat.uid === uid);
+}
+
+async function openPin(pin: OpenCodeTrialBinary, resources: AsyncDisposableStack) {
+  check(NodePath.isAbsolute(pin.path) && /^[0-9a-f]{64}$/.test(pin.sha256));
+  const file = resources.use(await NodeFSP.open(pin.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK));
+  const stat = await file.stat();
+  // The caller supplies an immutable installation pin. Bubblewrap copies this inode to its own tmpfs.
+  check(
+    stat.isFile() &&
+      (stat.mode & 0o222) === 0 &&
+      (stat.uid === 0 || stat.uid === process.getuid?.()),
+  );
+  check(stat.size > 0 && stat.size <= 512 * 1024 * 1024);
+  const digest = NodeCrypto.createHash("sha256");
+  for await (const chunk of file.createReadStream({ start: 0, autoClose: false }))
+    digest.update(chunk);
+  const after = await file.stat();
+  check(after.ctimeMs === stat.ctimeMs && digest.digest("hex") === pin.sha256);
+  return file.fd;
+}
+
+async function openData(job: number, content: string | Buffer, resources: AsyncDisposableStack) {
+  const path = fdPath(job, `.launch-${NodeCrypto.randomBytes(16).toString("hex")}`);
+  const file = resources.use(await NodeFSP.open(path, "wx+", 0o600));
+  await NodeFSP.unlink(path);
+  const buffer = typeof content === "string" ? Buffer.from(content) : content;
+  check((await file.write(buffer, 0, buffer.length, 0)).bytesWritten === buffer.length);
+  return file.fd;
+}
+
+async function spawnSandbox(
+  host: { readonly platform: NodeJS.Platform; readonly arch: NodeJS.Architecture },
+  input: {
+    readonly jobDirectory: string;
+    readonly claims: ReadonlyArray<string>;
+    readonly pinnedBinary: OpenCodeTrialBinary;
+    readonly modelSocket: string;
+    // The caller owns this listener and stops its host accept loop before connecting.
+    readonly controlListenerFd: number;
+  },
+) {
+  const uid = process.getuid?.();
+  check(uid !== undefined && uid !== 0);
+  const runtime = `/run/user/${uid}`;
+  const control = controlAddress(input.jobDirectory).slice(1);
+  check(input.jobDirectory === `${runtime}/${control}`);
+  check(input.modelSocket === `${input.jobDirectory}/sockets/model.sock`);
+  check(Number.isSafeInteger(input.controlListenerFd) && input.controlListenerFd >= 3);
+  const listener = NodeFS.fstatSync(input.controlListenerFd);
+  check(listener.isSocket() && listener.uid === uid);
+
+  await using resources = new AsyncDisposableStack();
+  const ownerDirectory = async (path: string) => {
+    const file = resources.use(await NodeFSP.open(path, O_DIRECTORY | O_NOFOLLOW));
+    const stat = await file.stat();
+    check(stat.uid === uid && (stat.mode & 0o7777) === 0o700);
+    return file.fd;
+  };
+  const runtimeFd = await ownerDirectory(runtime);
+  const job = await ownerDirectory(fdPath(runtimeFd, control));
+  const work = await ownerDirectory(fdPath(job, "work"));
+  const privateDir = await ownerDirectory(fdPath(job, "private"));
+  const privateDirectories = [];
+  for (const directory of PRIVATE_DIRECTORIES) {
+    const fd = await ownerDirectory(fdPath(privateDir, directory));
+    check((await NodeFSP.readdir(fdPath(fd, "."))).length === 0);
+    privateDirectories.push(fd);
+  }
+  const sockets = await ownerDirectory(fdPath(job, "sockets"));
+  const modelSocket = resources.use(
+    await NodeFSP.open(fdPath(sockets, "model.sock"), O_PATH | O_NOFOLLOW),
+  );
+  const stat = await modelSocket.stat();
+  check(stat.isSocket() && stat.uid === uid && stat.nlink === 1);
+
+  const usr = await NodeFSP.lstat("/usr");
+  check(usr.isDirectory() && usr.uid === 0);
+  checkMounts(await NodeFSP.readFile("/proc/self/mountinfo", "utf8"), runtime, input.jobDirectory);
+
+  const binaryFd = await openPin(input.pinnedBinary, resources);
+  const bootstrapFd = await openData(job, bootstrap, resources);
+  const seccompFd = await openData(job, socketFilter(), resources);
+  const claimFiles = [];
+  check(new Set(input.claims).size === input.claims.length);
+  for (const claim of input.claims) {
+    claimFiles.push(resources.use(await openClaim(work, claim, uid)));
+  }
+  const mountFds = [
+    work,
+    modelSocket.fd,
+    ...privateDirectories,
+    ...claimFiles.map((file) => file.fd),
+  ];
+  const password = Redacted.make(NodeCrypto.randomBytes(32).toString("hex"));
+  const opts = sandboxOptions({
+    password,
+    work: FIRST_MOUNT_FD,
+    modelSocket: FIRST_MOUNT_FD + 1,
+    privateDirectories: privateDirectories.map((_, index) => FIRST_MOUNT_FD + 2 + index),
+    claims: input.claims.map((claim, index) => [
+      claim,
+      FIRST_MOUNT_FD + 2 + privateDirectories.length + index,
+    ]),
+  });
+  const argsFd = await openData(job, `${opts.join("\0")}\0`, resources);
+
+  checkHost(host.platform, host.arch, await NodeFSP.readFile(USERNS_RESTRICTION, "utf8"));
+  for (const file of claimFiles) await checkClaim(file, uid);
+
+  const child = NodeChildProcess.spawn(
+    BWRAP,
+    ["--args", String(ARGUMENT_FD), "--", "/usr/bin/python3", "-IS", "/bootstrap.py", control],
+    {
+      cwd: "/",
+      env: {},
+      stdio: [
+        "ignore",
+        "pipe",
+        "ignore",
+        input.controlListenerFd,
+        argsFd,
+        seccompFd,
+        binaryFd,
+        bootstrapFd,
+        ...mountFds,
+      ],
+    },
+  );
+  const exited = new Promise<boolean>((resolve) => {
+    child.once("error", () => resolve(false));
+    child.once("exit", (code) => resolve(code === 0));
+  });
+  const ready = new Promise<boolean>((resolve) => {
+    let output = "";
+    child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
+      output += chunk;
+      if (output === "ready\n") resolve(true);
+      if (output.length >= 6) {
+        output = "";
+        child.stdout!.destroy();
+      }
+    });
+    void exited.then(() => resolve(false));
+  });
+  const stop = async () => {
+    child.stdout?.destroy();
+    child.kill("SIGKILL");
+    await exited;
+  };
+  try {
+    await resources.disposeAsync();
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+  return { stop, exited, ready, password };
+}
+
+const awaitSuccess = (result: Promise<boolean>) =>
+  Effect.promise(() => result).pipe(
+    Effect.flatMap((ok) => (ok ? Effect.void : new PrivateSandboxError({ message: CHECK_FAILED }))),
+  );
+
+export const start = Effect.fn("OpenCodePrivateSandbox.start")(function* (
+  input: Parameters<typeof spawnSandbox>[1],
+) {
+  const host = { platform: yield* HostProcess.Platform, arch: yield* HostProcess.Architecture };
+  const { ready, exited, password } = yield* Effect.acquireRelease(
+    Effect.tryPromise({
+      try: () => spawnSandbox(host, input),
+      catch: () => new PrivateSandboxError({ message: CHECK_FAILED }),
+    }),
+    ({ stop }) => Effect.promise(stop),
+  );
+  return { ready: awaitSuccess(ready), exited: awaitSuccess(exited), password };
+});
