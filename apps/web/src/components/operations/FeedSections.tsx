@@ -269,15 +269,17 @@ export function FeedSections({
   feed,
   checkedAt,
   now,
+  current,
 }: {
   feed: OperationsFeed;
   checkedAt: string;
   now: number;
+  current: boolean;
 }) {
   const gt = useGT();
   const m = useMessages();
   const checkedTime = feedTime(checkedAt, now);
-  const outOfDate = isOutOfDate(checkedAt, now);
+  const outOfDate = !current || isOutOfDate(checkedAt, now);
   const needsYouRows = feed.sections["Needs you"];
   const waitingRows = feed.sections.Blocked;
   const runningRows = feed.sections.Running;

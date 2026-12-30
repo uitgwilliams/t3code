@@ -104,7 +104,7 @@ function cleanText(element: Element): string {
 
 it("shows the four sections, the summary sentence, and the rows of a complete feed", async () => {
   await using screen = await render(
-    <FeedSections feed={baseFeed} checkedAt={FRESH_CHECK} now={NOW} />,
+    <FeedSections current feed={baseFeed} checkedAt={FRESH_CHECK} now={NOW} />,
     { router: "/operations" },
   );
 
@@ -146,7 +146,7 @@ it('says "Nothing needs you." when an empty "Needs you" list is complete', async
   };
 
   await using screen = await render(
-    <FeedSections feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
+    <FeedSections current feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
     { router: "/operations" },
   );
 
@@ -166,9 +166,12 @@ it.each([
     sections: { "Needs you": [], Blocked: [], Running: [], Finished: [] },
   };
 
-  await using screen = await render(<FeedSections feed={feed} checkedAt={checkedAt} now={now} />, {
-    router: "/operations",
-  });
+  await using screen = await render(
+    <FeedSections current feed={feed} checkedAt={checkedAt} now={now} />,
+    {
+      router: "/operations",
+    },
+  );
 
   expect(cleanText(screen.getByRole("status").element())).toBe(warning);
   expect(cleanText(screen.container)).not.toContain("Nothing needs you.");
@@ -194,7 +197,7 @@ it('never says "Nothing needs you." or "Nothing here right now." for an incomple
   };
 
   await using screen = await render(
-    <FeedSections feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
+    <FeedSections current feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
     { router: "/operations" },
   );
 
@@ -226,7 +229,7 @@ it("keeps rows for an incomplete list, prefixes with At least, and deduplicates 
   };
 
   await using screen = await render(
-    <FeedSections feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
+    <FeedSections current feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
     { router: "/operations" },
   );
 
@@ -284,7 +287,7 @@ it('shows "time unknown" for unknown times and never "0" or "just now"', async (
   };
 
   await using screen = await render(
-    <FeedSections feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
+    <FeedSections current feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
     { router: "/operations" },
   );
 
@@ -300,7 +303,7 @@ it('shows "time unknown" for unknown times and never "0" or "just now"', async (
 
 it("wires thread links without printing addresses and leaves web or unlinked rows plain", async () => {
   await using screen = await render(
-    <FeedSections feed={baseFeed} checkedAt={FRESH_CHECK} now={NOW} />,
+    <FeedSections current feed={baseFeed} checkedAt={FRESH_CHECK} now={NOW} />,
     { router: "/operations" },
   );
 
@@ -354,6 +357,7 @@ it("counts only today's Eastern finished rows and leaves unknown completion time
 
   await using screen = await render(
     <FeedSections
+      current
       feed={{
         ...baseFeed,
         sections: {
@@ -382,6 +386,7 @@ it("counts only today's Eastern finished rows and leaves unknown completion time
 
   await screen.rerender(
     <FeedSections
+      current
       feed={{
         ...baseFeed,
         sections: {
@@ -427,7 +432,7 @@ it('never says "Nothing needs you." when the feed or another section is incomple
   };
 
   await using screen = await render(
-    <FeedSections feed={partialFeed} checkedAt={FRESH_CHECK} now={NOW} />,
+    <FeedSections current feed={partialFeed} checkedAt={FRESH_CHECK} now={NOW} />,
     { router: "/operations" },
   );
 
@@ -444,6 +449,7 @@ it('never says "Nothing needs you." when the feed or another section is incomple
 
   await screen.rerender(
     <FeedSections
+      current
       feed={{
         ...partialFeed,
         complete: true,
@@ -459,6 +465,7 @@ it('never says "Nothing needs you." when the feed or another section is incomple
 
   await screen.rerender(
     <FeedSections
+      current
       feed={{
         ...baseFeed,
         complete: false,
@@ -508,6 +515,7 @@ it("keeps focus on a thread link when earlier rows are added and removed", async
 
   await using screen = await render(
     <FeedSections
+      current
       feed={{
         ...baseFeed,
         sections: {
@@ -530,6 +538,7 @@ it("keeps focus on a thread link when earlier rows are added and removed", async
 
   await screen.rerender(
     <FeedSections
+      current
       feed={{
         ...baseFeed,
         sections: {
@@ -545,6 +554,7 @@ it("keeps focus on a thread link when earlier rows are added and removed", async
 
   await screen.rerender(
     <FeedSections
+      current
       feed={{
         ...baseFeed,
         sections: {
@@ -600,7 +610,7 @@ it('shows "time unknown" for date-based waiting rows without a readable date', a
   };
 
   await using screen = await render(
-    <FeedSections feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
+    <FeedSections current feed={feed} checkedAt={FRESH_CHECK} now={NOW} />,
     { router: "/operations" },
   );
 
@@ -616,7 +626,7 @@ it("shows a warning when the check is 11 minutes old", async () => {
   const staleCheck = "2026-03-04T16:04:00Z"; // 11 minutes before NOW (11:04 AM EST)
 
   await using screen = await render(
-    <FeedSections feed={baseFeed} checkedAt={staleCheck} now={NOW} />,
+    <FeedSections current feed={baseFeed} checkedAt={staleCheck} now={NOW} />,
     { router: "/operations" },
   );
 
@@ -635,7 +645,7 @@ it("shows an unknown Finished count without an empty message when the clock is u
   };
 
   await using screen = await render(
-    <FeedSections feed={emptyFinishedFeed} checkedAt={FRESH_CHECK} now={Number.NaN} />,
+    <FeedSections current feed={emptyFinishedFeed} checkedAt={FRESH_CHECK} now={Number.NaN} />,
     { router: "/operations" },
   );
 
@@ -652,7 +662,7 @@ it("shows an unknown Finished count without an empty message when the clock is u
   expect(unknownFinishedText).not.toContain("Part of this list could not be read.");
 
   await screen.rerender(
-    <FeedSections feed={emptyFinishedFeed} checkedAt={FRESH_CHECK} now={NOW} />,
+    <FeedSections current feed={emptyFinishedFeed} checkedAt={FRESH_CHECK} now={NOW} />,
   );
 
   expect(cleanText(finishedSection.element().querySelector("h2 + span")!)).toBe("0");
