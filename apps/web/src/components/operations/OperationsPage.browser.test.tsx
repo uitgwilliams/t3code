@@ -1,4 +1,5 @@
 import { RegistryContext } from "@effect/atom-react";
+import { minuteTick } from "@t3tools/client-runtime/clock";
 import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { OPERATIONS_FEED_SCHEMA, type OperationsFeed } from "@t3tools/contracts/operations/feed";
 import type { OperationsSummary } from "@t3tools/contracts/operations/m1";
@@ -271,6 +272,42 @@ it("keeps the last feed on screen and says when disconnected", async () => {
   await expect.element(notice).toBeVisible();
   expect(notice.element().textContent).toContain("The environment is disconnected.");
 });
+
+const failedCheck = { reason: "read_failed", attemptedAt: "2026-03-04T16:14:00Z" } as const;
+const failedCheckNotice = "The last check failed. Showing the last list that was read.";
+
+it.each([
+  ["ready", null, null],
+  ["ready", failedCheck, failedCheckNotice],
+  ["disconnected", null, "The environment is disconnected."],
+  ["loading", failedCheck, failedCheckNotice],
+  ["loading", null, "Connecting to the environment…"],
+] as const)(
+  "describes a recent empty feed when %s with failure %j",
+  async (status, failure, notice) => {
+    const { registry, ui } = setupFeed(
+      feedState({
+        status,
+        failure,
+        feed: { ...sampleFeed, sections: { ...sampleFeed.sections, "Needs you": [] } },
+      }),
+    );
+    using _dispose = { [Symbol.dispose]: () => registry.dispose() };
+    using _clock = vi.spyOn(minuteTick, "getSnapshot").mockReturnValue("2026-03-04T16:14");
+    await using screen = await render(ui, { router: "/operations" });
+
+    const text = (screen.container.textContent ?? "").replaceAll(/\p{Cf}/gu, "");
+    if (notice === null) {
+      expect(text).toContain("Updated 11:12 AM ET");
+      expect(text).toContain("Nothing needs you.");
+    } else {
+      expect.soft(text).not.toContain("Updated 11:12 AM ET");
+      expect.soft(text).not.toContain("Nothing needs you.");
+      expect.soft(text).toContain("Out of date. Last read 11:12 AM ET.");
+      expect.soft(text).toContain(notice);
+    }
+  },
+);
 
 it("shows the existing access text and no section heading when denied", async () => {
   const { registry, ui } = setupFeed(feedState({ status: "denied", feed: null, checkedAt: null }));

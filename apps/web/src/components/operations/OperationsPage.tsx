@@ -179,7 +179,10 @@ function feedNotice(
   failure: OperationsFeedState["failure"],
 ) {
   if (status !== "ready" && status !== "loading") return states[status];
-  if (status === "loading") return feed === null ? feedStates.loading : null;
+  if (status === "loading") {
+    if (feed === null) return feedStates.loading;
+    return failure === null ? states.connecting : feedStates.lastCheckFailed;
+  }
   if (failure !== null) {
     if (feed !== null) return feedStates.lastCheckFailed;
     if (failure.reason === "not_available") return feedStates.notAvailable;
@@ -216,7 +219,12 @@ function OperationsFeedContent({ atom, environmentId, label, children }: Operati
           </div>
         )}
         {feed !== null && checkedAt !== null && (
-          <FeedSections feed={feed} checkedAt={checkedAt} now={now} />
+          <FeedSections
+            feed={feed}
+            checkedAt={checkedAt}
+            now={now}
+            current={status === "ready" && failure === null}
+          />
         )}
       </div>
     </>
