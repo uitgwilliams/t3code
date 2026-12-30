@@ -42,6 +42,7 @@ export const inspectOpenCodeProjectRemote = Effect.fn("OpenCodeProjectRemote.ins
                 GIT_CONFIG_NOSYSTEM: "1",
                 GIT_CONFIG_GLOBAL: "/dev/null",
               }),
+          ...(options?.requireRoot ? { GIT_NAMESPACE: undefined } : {}),
           GIT_TERMINAL_PROMPT: "0",
           GIT_NO_LAZY_FETCH: "1",
           HOME: home,

@@ -1,3 +1,7 @@
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
+import { openCodeVariant } from "@t3tools/provider-opencode/server/OpenCodeRuntime";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { graphemePrefix } from "@t3tools/shared/graphemes";
 import {
   CommandId,
@@ -124,9 +128,11 @@ import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as References from "effect/References";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -163,6 +169,22 @@ import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { isSnoozed } from "../orchestration-v2/ThreadSettlementService.ts";
 import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import {
+  consumeOpenCodePrivateReceipt,
+  deriveOpenCodePrivateReceiptKey,
+  hasOpenCodePrivateModeOption,
+  OPENCODE_PRIVATE_COMMAND_PREFIX,
+  OPENCODE_PRIVATE_EFFORT_PATTERN,
+  OPENCODE_PRIVATE_INSTANCE_ID,
+  OPENCODE_PRIVATE_MODEL,
+  OPENCODE_PRIVATE_SANDBOX_MODE,
+  OpenCodePrivateRefusalError,
+  readOpenCodePrivateSwitch,
+  type OpenCodePrivateRefusalReason,
+} from "../provider/OpenCodePrivateAdmission.ts";
+import * as OpenCodePrivateAdmissionStore from "../provider/OpenCodePrivateAdmissionStore.ts";
+import { inspectOpenCodeProjectRemote } from "../provider/OpenCodeProjectRemote.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
@@ -246,7 +268,37 @@ const THREAD_PULL_REQUEST_PREVIEW_LIMIT = 5;
 // chars: CJK text runs near one token per char, which a char budget lets through at 30k tokens.
 const THREAD_RESULT_MAX_BYTES = 30_000;
 const LOGICAL_REQUEST_NAMESPACE = "logical-mcp";
-
+const OPENCODE_PRIVATE_TASK_TITLE = "OpenCode private task";
+const isOpenCodePrivateRefusalError = Schema.is(OpenCodePrivateRefusalError);
+const canonicalPrivateSelectionJson = (s: ModelSelection) =>
+  JSON.stringify({
+    instanceId: s.instanceId,
+    model: s.model,
+    options: [...(s.options ?? [])].toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
+  });
+const cmpStr = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+const canonicalRequestedTargetJson = (t: OrchestratorMcpTarget | undefined) =>
+  JSON.stringify(
+    t === undefined
+      ? null
+      : {
+          providerInstanceId: t.providerInstanceId ?? null,
+          driverKind: t.driverKind ?? null,
+          model: t.model ?? null,
+          environmentId: t.environmentId ?? null,
+          projectId: t.projectId ?? null,
+          options:
+            t.options === undefined
+              ? null
+              : t.options
+                  .map(({ id, value }) => ({ id, value }))
+                  .toSorted(
+                    (a, b) =>
+                      cmpStr(a.id, b.id) ||
+                      cmpStr(JSON.stringify(a.value), JSON.stringify(b.value)),
+                  ),
+        },
+  );
 function promptTitle(prompt: string): string {
   return graphemePrefix(firstLineTitle(prompt) ?? "", 80);
 }
@@ -741,12 +793,13 @@ export const validateModelOptions = (
   options: ReadonlyArray<ProviderOptionSelection> | undefined,
   descriptorModel: ServerProviderModel | undefined = advertisedModel(provider, model),
   allowOpenCodeTrial = false,
+  allowOpenCodePrivate = false,
 ): Effect.Effect<ReadonlyArray<ProviderOptionSelection> | undefined, OrchestratorMcpFailure> => {
   const descriptors = descriptorModel?.capabilities?.optionDescriptors;
   const normalized = withLegacyUltracodeEffort(descriptors, options);
   if (normalized === undefined) return Effect.undefined;
   const trial = normalized.filter((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION);
-  if (trial.length > 0 && !allowOpenCodeTrial) {
+  if (trial.length > 0 && !allowOpenCodeTrial && !allowOpenCodePrivate) {
     return Effect.fail(
       failure(
         "invalid_request",
@@ -758,7 +811,9 @@ export const validateModelOptions = (
     trial.length > 0 &&
     (provider.driver !== "opencode" ||
       trial.length !== 1 ||
-      !isOpenCodeTrialSandboxMode(trial[0]?.value))
+      (allowOpenCodePrivate
+        ? trial[0]?.value !== OPENCODE_PRIVATE_SANDBOX_MODE
+        : !isOpenCodeTrialSandboxMode(trial[0]?.value)))
   ) {
     return Effect.fail(failure("invalid_request", "Invalid OpenCode trial sandbox option."));
   }
@@ -1817,6 +1872,8 @@ const make = Effect.gen(function* () {
   const digest = yield* Digest.Digest;
   const sql = yield* SqlClient.SqlClient;
   const logicalRequests = yield* LogicalMcpRequests.LogicalMcpRequests;
+  const privateAdmissions = yield* OpenCodePrivateAdmissionStore.OpenCodePrivateAdmissionStore;
+  const privateAdmissionLocks = yield* KeyedLock.make<string>();
   const events = yield* EventStore.EventStoreV2;
   const commandReceipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
@@ -1832,6 +1889,7 @@ const make = Effect.gen(function* () {
   const projects = yield* ProjectService.ProjectService;
   const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
   const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+  const vcsProcess = yield* VcsProcess.VcsProcess;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const remoteDelegation = yield* RemoteDelegation.RemoteDelegation;
 
@@ -2239,6 +2297,7 @@ const make = Effect.gen(function* () {
     readonly target: OrchestratorMcpTarget | undefined;
     readonly providers: ReadonlyArray<ServerProvider>;
     readonly allowOpenCodeTrial?: boolean;
+    readonly allowOpenCodePrivate?: boolean;
     /** Receipt replays bypass current settings because they start no work. Dispatch must reuse the checked command ID. */
     readonly skipProjectEnablementFilter?: boolean;
     /** A retry replays its accepted command; refusing it here would lose that replay. */
@@ -2352,6 +2411,7 @@ const make = Effect.gen(function* () {
       input.target?.options,
       optionCatalogModel,
       input.allowOpenCodeTrial,
+      input.allowOpenCodePrivate,
     );
     // A retry only replays its accepted command; options it can no longer validate must not refuse it.
     const requestedOptions = yield* input.skipAgentModeRefusal === true
@@ -2370,7 +2430,9 @@ const make = Effect.gen(function* () {
     }
 
     let options: ReadonlyArray<ProviderOptionSelection> | undefined;
-    if (selectsModel(inheritedSelection, provider, model)) {
+    if (input.allowOpenCodePrivate === true) {
+      options = undefined;
+    } else if (selectsModel(inheritedSelection, provider, model)) {
       options = knownOptions(
         withLegacyUltracodeEffort(descriptors, inheritedSelection.options),
         descriptors,
@@ -2724,11 +2786,20 @@ const make = Effect.gen(function* () {
     requestedTimeoutMs: number | undefined,
     restore: <A, E, R>(effect: Effect.Effect<A, E, R>) => Effect.Effect<A, E, R> = (effect) =>
       effect,
+    privateRedacted = false,
   ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult, OrchestratorMcpFailure> {
     const timeoutMs = Math.min(
       MAX_WAIT_TIMEOUT_MS,
       Math.max(1, requestedTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS),
     );
+    const logWakeFailure = (outcome: string, extra: Record<string, unknown>) =>
+      privateRedacted
+        ? Effect.logWarning("private-check-failed")
+        : Effect.logWarning("orchestrator-mcp.delegate-task.wake-policy-failed", {
+            taskId,
+            outcome,
+            ...extra,
+          });
     const upgradeWake = threadManagement
       .dispatch({
         type: "delegated_task.wake-policy",
@@ -2743,22 +2814,14 @@ const make = Effect.gen(function* () {
       })
       .pipe(
         Effect.catch((error) =>
-          Effect.logWarning("orchestrator-mcp.delegate-task.wake-policy-failed", {
-            taskId,
-            outcome:
-              error._tag === "OrchestratorCommandPreviouslyRejectedError"
-                ? "previously_rejected"
-                : "dispatch_failed",
-            error,
-          }),
+          logWakeFailure(
+            error._tag === "OrchestratorCommandPreviouslyRejectedError"
+              ? "previously_rejected"
+              : "dispatch_failed",
+            { error },
+          ),
         ),
-        Effect.catchCause((cause) =>
-          Effect.logWarning("orchestrator-mcp.delegate-task.wake-policy-failed", {
-            taskId,
-            outcome: "defect",
-            cause,
-          }),
-        ),
+        Effect.catchCause((cause) => logWakeFailure("defect", { cause })),
       );
     const delivered = (waited: Option.Option<OrchestratorMcpDelegateTaskResult>) =>
       Option.isSome(waited) && isTerminalTaskStatus(waited.value.status);
@@ -3105,6 +3168,305 @@ const make = Effect.gen(function* () {
       ),
   );
 
+  const failPrivate = (reason: OpenCodePrivateRefusalReason) =>
+    Effect.fail(new OpenCodePrivateRefusalError({ reason }));
+  const mapPrivate = (reason: OpenCodePrivateRefusalReason) =>
+    Effect.catch(() => failPrivate(reason));
+  const refusePrivate = (reason: OpenCodePrivateRefusalReason) =>
+    Effect.logWarning(reason).pipe(Effect.andThen(Effect.fail(failure("invalid_request", reason))));
+  const withPrivateRefusalBoundary = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    effect.pipe(
+      Effect.catch((e) =>
+        refusePrivate(isOpenCodePrivateRefusalError(e) ? e.reason : "private-check-failed"),
+      ),
+      Effect.catchDefect(() => refusePrivate("private-check-failed")),
+    );
+  const sha256Bytes = (bytes: Uint8Array) =>
+    digest.digest(Digest.sha256, bytes).pipe(Effect.map(Hex.encode));
+  const sha256Utf8 = (text: string) => sha256Bytes(new TextEncoder().encode(text));
+  const returnPrivateTask = (
+    scope: McpThreadInvocationScope,
+    committedId: NodeId,
+    receiptKey: string,
+    input: OrchestratorMcpDelegateTaskInput,
+  ) =>
+    input.mode === "wait"
+      ? Effect.uninterruptibleMask((restore) =>
+          awaitTask(scope, committedId, receiptKey, input.timeoutMs, restore, true),
+        )
+      : readTask(scope, committedId, false, true);
+
+  const replayRecordedPrivateAdmission = Effect.fn("OrchestratorMcpService.replayOpenCodePrivate")(
+    function* (
+      scope: McpThreadInvocationScope,
+      parent: Pick<OrchestrationV2ThreadProjection, "thread">,
+      input: OrchestratorMcpDelegateTaskInput,
+      existing: OpenCodePrivateAdmissionStore.OpenCodePrivateAdmissionRecord,
+      taskSha256: string,
+      requestedTargetSha256: string,
+    ) {
+      const { projectId } = parent.thread;
+      const badProject =
+        input.target?.projectId !== undefined && input.target.projectId !== projectId;
+      if (
+        !input.task.isWellFormed() ||
+        input.logicalRequestId !== undefined ||
+        existing.callerThreadId !== scope.thread.threadId ||
+        existing.projectId !== projectId ||
+        existing.taskSha256 !== taskSha256 ||
+        existing.requestedTargetSha256 !== requestedTargetSha256 ||
+        input.isolation !== "worktree" ||
+        badProject ||
+        existing.baseCommit !== input.baseCommit
+      ) {
+        return yield* failPrivate("receipt-reused");
+      }
+      const shell = yield* threadManagement.getThreadShell(existing.threadId);
+      const task =
+        shell && shell.deletedAt === null
+          ? yield* readCommittedDelegation(existing.commandId)
+          : undefined;
+      return task?.childThreadId === existing.threadId
+        ? task
+        : yield* failPrivate("receipt-reused");
+    },
+  );
+
+  const delegateOpenCodePrivateTask = Effect.fn("OrchestratorMcpService.delegateOpenCodePrivate")(
+    function* (
+      scope: McpThreadInvocationScope,
+      input: OrchestratorMcpDelegateTaskInput,
+      environmentId: EnvironmentId | undefined,
+    ) {
+      const callerThreadId = scope.thread.threadId;
+      const resolveSelection = Effect.fn("OrchestratorMcpService.resolvePrivateSelection")(
+        function* (
+          parent: Pick<OrchestrationV2ThreadProjection, "thread">,
+          providers: ReadonlyArray<ServerProvider>,
+        ) {
+          const resolved = yield* resolveTarget({
+            parent,
+            target: input.target,
+            providers,
+            allowOpenCodePrivate: true,
+          }).pipe(mapPrivate("receipt-mismatch"));
+          const { instanceId, model, options } = resolved.modelSelection;
+          const modes = options?.filter((o) => o.id === OPENCODE_TRIAL_SANDBOX_OPTION);
+          const level = openCodeVariant(resolved.modelSelection);
+          const ok =
+            instanceId === OPENCODE_PRIVATE_INSTANCE_ID &&
+            model === OPENCODE_PRIVATE_MODEL &&
+            providers.find((c) => c.instanceId === instanceId)?.driver === "opencode" &&
+            modes?.length === 1 &&
+            modes[0]?.value === OPENCODE_PRIVATE_SANDBOX_MODE &&
+            level !== undefined &&
+            OPENCODE_PRIVATE_EFFORT_PATTERN.test(level) &&
+            (yield* threadManagement.isProviderInstanceEnabledForProject({
+              projectId: parent.thread.projectId,
+              instanceId,
+            }));
+          if (!ok) return yield* failPrivate("receipt-mismatch");
+          return {
+            ...resolved,
+            level,
+            selectionJson: canonicalPrivateSelectionJson(resolved.modelSelection),
+          };
+        },
+      );
+      const spendAndDispatch = Effect.fn("OrchestratorMcpService.commitOpenCodePrivate")(function* (
+        receiptKey: string,
+      ) {
+        const existing = yield* privateAdmissions.findByReceiptKey(receiptKey);
+        if (environmentId !== undefined || Option.isNone(existing))
+          yield* readOpenCodePrivateSwitch();
+        if (environmentId !== undefined) return yield* failPrivate("receipt-mismatch");
+        if (Option.isNone(existing) && input.logicalRequestId !== undefined) {
+          return yield* failPrivate("receipt-missing");
+        }
+        const parent = yield* loadCallerRecords(callerThreadId, ["runs"]).pipe(
+          Effect.provideService(References.MinimumLogLevel, "None"),
+        );
+        const { projectId } = parent.thread;
+        const badProject =
+          input.target?.projectId !== undefined && input.target.projectId !== projectId;
+        const rawTaskBytes = new TextEncoder().encode(input.task);
+        const taskSha256 = yield* sha256Bytes(rawTaskBytes);
+        const requestedTargetSha256 = yield* sha256Utf8(canonicalRequestedTargetJson(input.target));
+        if (Option.isSome(existing)) {
+          return yield* replayRecordedPrivateAdmission(
+            scope,
+            parent,
+            input,
+            existing.value,
+            taskSha256,
+            requestedTargetSha256,
+          );
+        }
+        if (
+          !input.task.isWellFormed() ||
+          badProject ||
+          input.isolation !== "worktree" ||
+          typeof input.baseCommit !== "string" ||
+          !/^[0-9a-f]{40}$/.test(input.baseCommit)
+        )
+          return yield* failPrivate("receipt-mismatch");
+        const baseCommit = input.baseCommit;
+        const workspaceRoot = yield* projects.getWorkspaceRoot(projectId);
+        if (Option.isNone(workspaceRoot)) return yield* failPrivate("receipt-mismatch");
+        const { repo } = yield* inspectOpenCodeProjectRemote(vcsProcess, workspaceRoot.value, {
+          requireRoot: true,
+        });
+        if (repo === undefined) return yield* failPrivate("receipt-mismatch");
+        const home = yield* HostProcess.HomeDirectory;
+        const baseRes = yield* gitDriver
+          .execute({
+            operation: "delegate-task.resolve-private-base",
+            cwd: workspaceRoot.value,
+            args: [
+              "-c",
+              "core.fsmonitor=false",
+              "-c",
+              "core.commitGraph=false",
+              "--no-replace-objects",
+              "rev-parse",
+              "--verify",
+              `${baseCommit}^{commit}`,
+            ],
+            env: {
+              GIT_CONFIG: undefined,
+              GIT_CONFIG_COUNT: undefined,
+              GIT_CONFIG_PARAMETERS: undefined,
+              GIT_CONFIG_NOSYSTEM: "1",
+              GIT_CONFIG_GLOBAL: "/dev/null",
+              GIT_DIR: undefined,
+              GIT_WORK_TREE: undefined,
+              GIT_COMMON_DIR: undefined,
+              GIT_NAMESPACE: undefined,
+              GIT_TERMINAL_PROMPT: "0",
+              GIT_NO_LAZY_FETCH: "1",
+              HOME: home,
+            },
+          })
+          .pipe(Effect.orElseSucceed(() => undefined));
+        if (baseRes?.stdout.trim() !== baseCommit) return yield* failPrivate("receipt-mismatch");
+        const target = yield* resolveSelection(parent, yield* loadProviders);
+        const runtimeMode = yield* resolveRuntimeMode(
+          parent.thread.runtimeMode,
+          input.runtimeMode,
+          target,
+        ).pipe(mapPrivate("receipt-mismatch"));
+        const interactionMode = yield* resolveInteractionMode(
+          parent.thread.interactionMode,
+          input.interactionMode,
+        ).pipe(mapPrivate("receipt-mismatch"));
+        const parentRun =
+          ThreadManagementService.latestActiveRun(parent) ??
+          (yield* backgroundSubagentRun(scope, parent.thread.id));
+        if (
+          parentRun?.rootNodeId == null ||
+          parentRun.providerInstanceId !== scope.thread.providerInstanceId
+        )
+          return yield* failPrivate("private-check-failed");
+        return yield* Effect.uninterruptible(
+          Effect.gen(function* () {
+            const currentRoot = yield* projects.getWorkspaceRoot(projectId);
+            if (Option.isNone(currentRoot) || currentRoot.value !== workspaceRoot.value) {
+              return yield* failPrivate("receipt-mismatch");
+            }
+            const consumed = yield* consumeOpenCodePrivateReceipt({
+              environmentId: scope.environmentId,
+              projectId,
+              callerThreadId,
+              clientRequestId: input.clientRequestId!,
+              repo,
+              baseCommit,
+              instanceId: target.modelSelection.instanceId,
+              model: target.modelSelection.model,
+              level: target.level,
+              mode: OPENCODE_PRIVATE_SANDBOX_MODE,
+              taskBytes: rawTaskBytes,
+            });
+            const commandId = CommandId.make(
+              `${OPENCODE_PRIVATE_COMMAND_PREFIX}delegate-task:${consumed.key}`,
+            );
+            yield* privateAdmissions
+              .insert({
+                admissionId: consumed.receipt.admissionId,
+                receiptKey: consumed.key,
+                threadId: IdAllocator.derive.delegatedTaskThread({ commandId }),
+                commandId,
+                projectId,
+                callerThreadId,
+                taskSha256: consumed.receipt.taskSha256,
+                baseCommit: consumed.receipt.baseCommit,
+                selectionJson: target.selectionJson,
+                requestedTargetSha256,
+                policySha256: consumed.policySha256,
+                claims: consumed.receipt.claims,
+                expiresAt: consumed.receipt.expiresAt,
+                createdAt: yield* Clock.currentTimeMillis,
+              })
+              .pipe(
+                Effect.catchTags({
+                  OpenCodePrivateAdmissionDuplicateError: () => failPrivate("receipt-reused"),
+                  OpenCodePrivateAdmissionStoreError: () => failPrivate("private-check-failed"),
+                }),
+              );
+            const dispatched = yield* threadManagement.dispatch({
+              type: "delegated_task.request",
+              createdBy: "agent",
+              creationSource: "mcp",
+              commandId,
+              parentThreadId: callerThreadId,
+              parentRunId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              task: input.task,
+              title: OPENCODE_PRIVATE_TASK_TITLE,
+              modelSelection: target.modelSelection,
+              runtimeMode,
+              interactionMode,
+              workspaceStrategy: {
+                type: "worktree",
+                baseRef: baseCommit,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+              completionWake: input.mode === "wait" ? "settled_only" : "always",
+            });
+            return (
+              (yield* prepareCommittedDelegation(commandId, dispatched.storedEvents)) ??
+              (yield* failPrivate("private-check-failed"))
+            );
+          }),
+        );
+      });
+      return yield* Effect.gen(function* () {
+        const derivedKey =
+          input.clientRequestId !== undefined
+            ? yield* deriveOpenCodePrivateReceiptKey({
+                environmentId: scope.environmentId,
+                callerThreadId,
+                clientRequestId: input.clientRequestId,
+              }).pipe(Effect.option)
+            : Option.none();
+        if (Option.isNone(derivedKey)) {
+          yield* readOpenCodePrivateSwitch();
+          if (environmentId !== undefined) return yield* failPrivate("receipt-mismatch");
+          return yield* failPrivate(
+            input.clientRequestId === undefined || input.logicalRequestId !== undefined
+              ? "receipt-missing"
+              : "private-check-failed",
+          );
+        }
+        const committed = yield* privateAdmissionLocks.withLock(
+          derivedKey.value,
+          spendAndDispatch(derivedKey.value),
+        );
+        return yield* returnPrivateTask(scope, committed.id, derivedKey.value, input);
+      }).pipe(withPrivateRefusalBoundary);
+    },
+  );
+
   const dispatchDelegation = Effect.fn("OrchestratorMcpService.dispatchDelegation")(function* (
     requestScope: McpInvocationScope,
     input: OrchestratorMcpDelegateTaskInput,
@@ -3202,6 +3564,9 @@ const make = Effect.gen(function* () {
       skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
       skipAgentModeRefusal: isRetryOfAcceptedDelegation,
     });
+    if (hasOpenCodePrivateModeOption(target.modelSelection.options)) {
+      return yield* refusePrivate("receipt-missing");
+    }
     if (
       !isRetryOfAcceptedDelegation &&
       input.isolation !== "worktree" &&
@@ -3946,11 +4311,23 @@ const make = Effect.gen(function* () {
         },
       };
     }),
-    delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, input) {
+    delegateTask: Effect.fn("OrchestratorMcpService.delegateTask")(function* (callerScope, raw) {
       const environmentId =
-        input.target === undefined
+        raw.target === undefined
           ? undefined
-          : PeerForwarding.remoteTarget(callerScope, input.target.environmentId);
+          : PeerForwarding.remoteTarget(callerScope, raw.target.environmentId);
+      if (hasOpenCodePrivateModeOption(raw.target?.options)) {
+        yield* requireCapability(callerScope);
+        const scope = yield* requireThreadScope(callerScope, "delegate_task");
+        return yield* delegateOpenCodePrivateTask(scope, raw, environmentId);
+      }
+      const input: OrchestratorMcpDelegateTaskInput = {
+        ...raw,
+        task: raw.task.trim(),
+        ...(raw.clientRequestId === undefined
+          ? {}
+          : { clientRequestId: raw.clientRequestId.trim() }),
+      };
       if (
         (environmentId !== undefined || input.isolation !== "worktree") &&
         input.target?.options?.some((option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION)
@@ -4000,6 +4377,15 @@ const make = Effect.gen(function* () {
                     )
                   : readTask(logicalScope, task.id, false, true);
               }
+            }
+            if (
+              environmentId !== undefined &&
+              RemoteDelegation.mayInheritOpenCodePrivateMode(
+                parent.thread.modelSelection,
+                input.target,
+              )
+            ) {
+              return yield* refusePrivate("receipt-missing");
             }
             const remoteProject =
               environmentId === undefined || input.baseCommit !== undefined
@@ -5268,6 +5654,7 @@ export const layer: Layer.Layer<
   | ThreadManagementService.ThreadManagementService
   | ThreadLaunchService.ThreadLaunchService
   | GitVcsDriver.GitVcsDriver
+  | VcsProcess.VcsProcess
   | ProviderRegistry.ProviderRegistry
   | ProviderAdapterRegistry.ProviderAdapterRegistryV2
   | ScheduledTaskService.ScheduledTaskService
@@ -5279,6 +5666,7 @@ export const layer: Layer.Layer<
   | SqlClient.SqlClient
 > = Layer.effect(OrchestratorMcpService, make).pipe(
   Layer.provide(LogicalMcpRequests.layer),
+  Layer.provide(OpenCodePrivateAdmissionStore.layer),
   Layer.provide(EventStore.layer),
   Layer.provide(CommandReceiptStore.layer),
 );

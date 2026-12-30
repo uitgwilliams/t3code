@@ -77,6 +77,7 @@ import * as VcsProjectConfig from "../src/vcs/VcsProjectConfig.ts";
 import * as LayoutCommandApprovals from "../src/workspace/LayoutCommandApprovals.ts";
 import * as TaskFolders from "../src/workspace/TaskFolders.ts";
 import * as TaskFolderStore from "../src/workspace/TaskFolderStore.ts";
+import * as CommandOutputHub from "../src/orchestration-v2/CommandOutputHub.ts";
 import * as WorkspacePaths from "../src/workspace/WorkspacePaths.ts";
 import * as ProviderReplayHarness from "./ProviderReplayHarness.ts";
 import { makeProviderSession, makeProviderThread } from "./PersistenceFixtures.ts";
@@ -218,6 +219,7 @@ export const makeMcpTestBaseLayer = (options?: {
   readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly managedPolicy?: Parameters<typeof ManagedPolicy.layerTest>[0];
   readonly runEffectWorker?: boolean;
+  readonly legacyThreadImports?: boolean;
   readonly recoverOnStartup?: boolean;
   readonly databaseLayer?: ProviderReplayHarness.ProviderReplayLayerOptions["databaseLayer"];
   readonly openCodeProject?: ProviderReplayHarness.ProviderReplayLayerOptions["openCodeProject"];
@@ -262,7 +264,12 @@ export const makeMcpTestBaseLayer = (options?: {
   const layerSettings = ServerSettings.layerTest(options?.settings).pipe(
     Layer.provide(layerManagedPolicy),
   );
-  const layerThreads = ThreadManagementService.layer.pipe(
+  const layerManagement = options?.legacyThreadImports
+    ? ThreadManagementService.layerWithLegacyImporter.pipe(
+        Layer.provide(Layer.merge(LegacyV1ThreadImporter.layer, CommandOutputHub.layer)),
+      )
+    : ThreadManagementService.layer;
+  const layerThreads = layerManagement.pipe(
     Layer.provideMerge(CommandReceiptStore.layer.pipe(Layer.provide(layerDatabase))),
     Layer.provideMerge(Layer.mergeAll(layerOrchestrator, layerSettings, layerManagedPolicy)),
     Layer.provideMerge(EventSink.layer.pipe(Layer.provide(layerStores))),

@@ -10,6 +10,7 @@ import {
   IsoDateTime,
   MessageId,
   NodeId,
+  NonBlankString,
   NonNegativeInt,
   PositiveInt,
   ProjectId,
@@ -62,16 +63,30 @@ import { TurnTokenUsage } from "./providerRuntime.ts";
 import { ServerProviderUsageLimits } from "./providerUsageLimits.ts";
 
 const OrchestratorMcpPrompt = TrimmedNonEmptyString.check(Schema.isMaxLength(120_000));
+const OrchestratorMcpDelegateTaskPrompt = NonBlankString.check(
+  Schema.makeFilter((value) => value.trim().length <= 120_000, {
+    expected: "a string of at most 120000 characters",
+  }),
+);
 const OrchestratorMcpTitle = TrimmedNonEmptyString.check(Schema.isMaxLength(512));
+const clientRequestIdSurrogates = Schema.makeFilter((value: string) =>
+  hasOnlyPairedSurrogates(value)
+    ? true
+    : "clientRequestId must contain valid paired Unicode surrogates.",
+);
+const clientRequestIdAnnotation = {
+  description: "Reuse it to retry the same call. A new call gets a new key.",
+} as const;
 export const OrchestratorMcpClientRequestId = TrimmedNonEmptyString.check(Schema.isMaxLength(256))
-  .check(
-    Schema.makeFilter((value) =>
-      hasOnlyPairedSurrogates(value)
-        ? true
-        : "clientRequestId must contain valid paired Unicode surrogates.",
-    ),
-  )
-  .annotate({ description: "Reuse it to retry the same call. A new call gets a new key." });
+  .check(clientRequestIdSurrogates)
+  .annotate(clientRequestIdAnnotation);
+const OrchestratorMcpDelegateTaskClientRequestId = NonBlankString.check(
+  Schema.makeFilter((value) => value.trim().length <= 256, {
+    expected: "a string of at most 256 characters",
+  }),
+)
+  .check(clientRequestIdSurrogates)
+  .annotate(clientRequestIdAnnotation);
 
 export const OrchestratorMcpLogicalRequestId = Schema.optional(
   TrimmedNonEmptyString.check(Schema.isMaxLength(256)).check(
@@ -215,7 +230,7 @@ export const OrchestratorMcpResponseDetail = Schema.optional(Schema.Literal("ful
 
 export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   detail: OrchestratorMcpResponseDetail,
-  task: OrchestratorMcpPrompt,
+  task: OrchestratorMcpDelegateTaskPrompt,
   // Some providers send the whole target object as JSON text.
   target: Schema.optional(
     Schema.Union([OrchestratorMcpTarget, Schema.fromJsonString(OrchestratorMcpTarget)]),
@@ -243,7 +258,7 @@ export const OrchestratorMcpDelegateTaskInput = Schema.Struct({
   timeoutMs: Schema.optional(Schema.Finite).annotate({
     description: "Mode 'wait' only. At most 45 s. A timeout does not cancel the child.",
   }),
-  clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
+  clientRequestId: Schema.optional(OrchestratorMcpDelegateTaskClientRequestId),
   logicalRequestId: OrchestratorMcpLogicalRequestId,
   runtimeMode: Schema.optional(
     OrchestratorMcpRuntimeMode.annotate({

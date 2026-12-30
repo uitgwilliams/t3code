@@ -9,6 +9,7 @@ import {
   type ThreadId,
 } from "@t3tools/contracts/baseSchemas";
 import { canonicalJsonDigest } from "@t3tools/contracts/canonicalDigest";
+import type { ModelSelection } from "@t3tools/contracts/modelSelection";
 import type {
   OrchestrationV2RemoteTaskChild,
   OrchestrationV2Subagent,
@@ -54,6 +55,7 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
+import { hasOpenCodePrivateModeOption } from "../provider/OpenCodePrivateAdmission.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
@@ -86,6 +88,16 @@ export const FollowRetrySchedule = Context.Reference<Schedule.Schedule<unknown>>
 );
 
 type ThreadScope = McpInvocationContext.McpThreadInvocationScope;
+
+// Without a named instance, the peer can select the caller's instance even when a driver is named.
+export const mayInheritOpenCodePrivateMode = (
+  inherited: ModelSelection,
+  target: OrchestratorMcpDelegateTaskInput["target"],
+) =>
+  target?.options === undefined &&
+  (target?.providerInstanceId ?? inherited.instanceId) === inherited.instanceId &&
+  (target?.model ?? inherited.model) === inherited.model &&
+  hasOpenCodePrivateModeOption(inherited.options);
 
 /** `orchestrator_capabilities` there. Its toolkit imports this module, so it is described here. */
 const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
@@ -325,6 +337,12 @@ const make = Effect.gen(function* () {
       // The provider and model inherit as they do for a task here. Another
       // provider there has no model to inherit, so the caller names one.
       const inherited = parent.thread.modelSelection;
+      if (mayInheritOpenCodePrivateMode(inherited, target)) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "receipt-missing",
+        });
+      }
       const instanceId =
         target.driverKind === undefined
           ? (target.providerInstanceId ?? inherited.instanceId)

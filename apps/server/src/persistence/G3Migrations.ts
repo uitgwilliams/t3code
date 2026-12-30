@@ -46,6 +46,11 @@ export const g3MigrationEntries = [
     "ScheduledTaskConsumeClaim",
     () => import("./G3Migrations/015_ScheduledTaskConsumeClaim.ts"),
   ],
+  [
+    16,
+    "OpenCodePrivateAdmissions",
+    () => import("./G3Migrations/016_OpenCodePrivateAdmissions.ts"),
+  ],
 ] as const;
 
 // G3 builds before g3_sql_migrations recorded ProjectLeadThread as upstream 121. That receipt stays

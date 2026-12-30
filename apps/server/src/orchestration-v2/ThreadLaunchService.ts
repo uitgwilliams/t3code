@@ -31,6 +31,7 @@ import type {
 import type { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import {
   hasOpenCodeWriteTrialOption,
+  OPENCODE_TRIAL_SANDBOX_OPTION,
   type ProviderInteractionMode,
   type RuntimeMode,
 } from "@t3tools/contracts/providerPolicy";
@@ -52,6 +53,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as References from "effect/References";
 import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
@@ -71,6 +73,10 @@ import { parseGitCloneProgressLine } from "../project/gitCloneProgress.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
+import {
+  isOpenCodePrivateChildThread,
+  OPENCODE_PRIVATE_SANDBOX_MODE,
+} from "../provider/OpenCodePrivateAdmission.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
@@ -87,6 +93,27 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
+
+const hasOpenCodePrivateSandboxOption = (selection: ModelSelection): boolean => {
+  const options = selection.options?.filter(
+    (option) => option.id === OPENCODE_TRIAL_SANDBOX_OPTION,
+  );
+  return options?.length === 1 && options[0]?.value === OPENCODE_PRIVATE_SANDBOX_MODE;
+};
+
+const isPrivatePreparation = (
+  input: Pick<PreparationInput, "modelSelection" | "initialMessage">,
+  threadId: ThreadId,
+): boolean =>
+  isOpenCodePrivateChildThread(threadId) ||
+  hasOpenCodePrivateSandboxOption(input.modelSelection) ||
+  (input.initialMessage?.modelSelection !== undefined &&
+    hasOpenCodePrivateSandboxOption(input.initialMessage.modelSelection));
+
+const silencePrivateLogs =
+  (isPrivate: boolean) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
+    isPrivate ? Effect.provideService(effect, References.MinimumLogLevel, "None") : effect;
 
 // The agent waits for its branch name; a rate-limited provider would hold it for minutes.
 const BRANCH_NAME_TIMEOUT = "20 seconds";
@@ -712,6 +739,7 @@ const make = Effect.gen(function* () {
     runId: RunId | null,
     releaseWorkspace: Effect.Effect<void>,
   ) {
+    const isOpenCodePrivate = isPrivatePreparation(input, threadId);
     const project = yield* projects.getById(input.projectId).pipe(
       Effect.mapError(mapError(input, "resolve-project", threadId)),
       Effect.flatMap(
@@ -836,10 +864,12 @@ const make = Effect.gen(function* () {
       if (generatedTemporaryBranch) {
         const uuid = yield* randomUuidV4;
         branch = buildTemporaryWorktreeBranchName(() => uuid.replaceAll("-", ""));
-        const settings = yield* serverSettings.getSettings.pipe(
-          Effect.map((settings) => resolveProjectSettings(settings, input.projectId).settings),
-          Effect.orElseSucceed(() => null),
-        );
+        const settings = isOpenCodePrivate
+          ? null
+          : yield* serverSettings.getSettings.pipe(
+              Effect.map((settings) => resolveProjectSettings(settings, input.projectId).settings),
+              Effect.orElseSucceed(() => null),
+            );
         if (settings?.branchNamingMode === "static" || settings?.branchNamingMode === "custom") {
           branch = formatGeneratedBranchName(branch.slice(-8), {
             mode: settings.branchNamingMode,
@@ -856,6 +886,7 @@ const make = Effect.gen(function* () {
           : null;
       // The agent waits for this LLM call; start it now so it overlaps fetch, checkout and setup.
       const branchName =
+        !isOpenCodePrivate &&
         reused === undefined &&
         initialMessage !== undefined &&
         (input.workspaceStrategy.type === "worktree" || worktreePath !== null) &&
@@ -868,15 +899,17 @@ const make = Effect.gen(function* () {
           : null;
       if (branchName !== null) stopBranchName = Fiber.interrupt(branchName);
       if (input.workspaceStrategy.type === "worktree") {
-        const taskPlan = yield* taskFolders
-          .plan({
-            projectId: project.id,
-            repositories: input.workspaceStrategy.repositories,
-            // Nobody is there to choose repositories for a scheduled run.
-            uncapped: input.initialMessage?.scheduledTaskId !== undefined,
-            discoveredOptional: input.workspaceStrategy.discoveredOptional,
-          })
-          .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+        const taskPlan = yield* (
+          isOpenCodePrivate
+            ? Effect.succeed(null)
+            : taskFolders.plan({
+                projectId: project.id,
+                repositories: input.workspaceStrategy.repositories,
+                // Nobody is there to choose repositories for a scheduled run.
+                uncapped: input.initialMessage?.scheduledTaskId !== undefined,
+                discoveredOptional: input.workspaceStrategy.discoveredOptional,
+              })
+        ).pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
         // A plain project folder has no branch of its own to fetch or start from.
         const projectIsRepository = taskPlan === null || taskPlan.projectIsRepository;
         if (runId !== null) {
@@ -896,6 +929,11 @@ const make = Effect.gen(function* () {
         let baseRefName = startRef;
         const startFromOrigin =
           exactBase === undefined && input.workspaceStrategy.startFromOrigin === true;
+        const provisionGit = <A, E>(effect: Effect.Effect<A, E>) =>
+          effect.pipe(
+            silencePrivateLogs(isOpenCodePrivate),
+            Effect.mapError(mapError(input, "provision-worktree", threadId)),
+          );
         const remote =
           startFromOrigin && projectIsRepository
             ? yield* git
@@ -903,7 +941,7 @@ const make = Effect.gen(function* () {
                   cwd: project.workspaceRoot,
                   refName: input.workspaceStrategy.baseRef,
                 })
-                .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)))
+                .pipe(provisionGit)
             : null;
         const shouldFetch = remote !== null;
         yield* setupTracker.stageStatus(threadId, "fetch", shouldFetch ? "running" : "skipped");
@@ -914,7 +952,7 @@ const make = Effect.gen(function* () {
           remote !== null && taskPlan === null
             ? yield* git
                 .prepareWorktreeCheckout(project.workspaceRoot, requestedBaseRef)
-                .pipe(Scope.provide(checkoutScope))
+                .pipe(Scope.provide(checkoutScope), silencePrivateLogs(isOpenCodePrivate))
             : undefined;
         if (remote !== null) {
           const remoteBase = yield* git
@@ -923,7 +961,7 @@ const make = Effect.gen(function* () {
               refName: input.workspaceStrategy.baseRef,
               remote,
             })
-            .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+            .pipe(provisionGit);
           if (remoteBase !== null) {
             startRef = remoteBase.commitSha;
             baseRefName = `refs/remotes/${remoteBase.remoteRefName}`;
@@ -944,14 +982,16 @@ const make = Effect.gen(function* () {
               // `git worktree add` reads `-` as the previous checkout.
               refName: startRef === "-" ? "@{-1}" : startRef,
             })
-            .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId))));
+            .pipe(provisionGit));
         if (!recordedBaseResolves) {
           const remoteName =
             remote?.remoteName ??
-            (yield* git
-              .resolvePrimaryRemoteName(project.workspaceRoot)
-              .pipe(Effect.orElseSucceed(() => null)));
+            (yield* git.resolvePrimaryRemoteName(project.workspaceRoot).pipe(
+              silencePrivateLogs(isOpenCodePrivate),
+              Effect.orElseSucceed(() => null),
+            ));
           const fallback = yield* worktreeFallbackBase(project.workspaceRoot, remoteName).pipe(
+            silencePrivateLogs(isOpenCodePrivate),
             Effect.orElseSucceed(() => null),
           );
           if (fallback !== null) {
@@ -976,7 +1016,7 @@ const make = Effect.gen(function* () {
                   cwd: project.workspaceRoot,
                   refName: `refs/heads/${parts.slice(0, depth).join("/")}`,
                 })
-                .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)))
+                .pipe(provisionGit)
             ) {
               branch = generatedTemporaryBranch
                 ? branch.replaceAll("/", "-")
@@ -1003,8 +1043,14 @@ const make = Effect.gen(function* () {
               .stageStatus(threadId, "checkout", "done")
               .pipe(Effect.andThen(setupTracker.stageStatus(threadId, "submodules", "running"))),
           onSubmodulesDisabled: ({ source }) =>
-            setupTracker.stageStatus(threadId, "submodules", "skipped", `disabled in ${source}`),
+            setupTracker.stageStatus(
+              threadId,
+              "submodules",
+              "skipped",
+              isOpenCodePrivate ? "none" : `disabled in ${source}`,
+            ),
           onSubmoduleLine: (line) => {
+            if (isOpenCodePrivate) return Effect.void;
             // Paths may contain quotes; git closes the path with "': ".
             const submodulePath = /^\s*Submodule path '(.+)': /.exec(line)?.[1];
             if (submodulePath !== undefined) {
@@ -1025,7 +1071,11 @@ const make = Effect.gen(function* () {
               threadId,
               "submodules",
               ok ? "done" : "warning",
-              ok ? undefined : (detail ?? "submodule checkout failed"),
+              ok
+                ? undefined
+                : isOpenCodePrivate
+                  ? "private-check-failed"
+                  : (detail ?? "submodule checkout failed"),
             ),
         };
         const worktree =
@@ -1039,9 +1089,14 @@ const make = Effect.gen(function* () {
                     baseRefName,
                     path: null,
                   },
-                  { progress, preparedCheckout },
+                  {
+                    progress,
+                    preparedCheckout,
+                    ...(isOpenCodePrivate ? { submodules: "none" as const } : {}),
+                  },
                 )
                 .pipe(
+                  silencePrivateLogs(isOpenCodePrivate),
                   Effect.catchIf(
                     (error) => error.reason === "ref_not_found",
                     (cause) =>
@@ -1102,7 +1157,80 @@ const make = Effect.gen(function* () {
         branch = worktree.refName;
         createdWorktreePath = worktreePath;
         createdBranch = branch;
-        if (
+        if (isOpenCodePrivate) {
+          const runPrivateGit = (
+            cwd: string,
+            operation: string,
+            args: ReadonlyArray<string>,
+            env?: NodeJS.ProcessEnv,
+          ) =>
+            gitDriver
+              .execute({
+                operation,
+                cwd,
+                args: ["--no-replace-objects", ...args],
+                env: { GIT_NO_LAZY_FETCH: "1", ...env },
+                allowNonZeroExit: true,
+              })
+              .pipe(
+                silencePrivateLogs(true),
+                Effect.orElseSucceed(() => undefined),
+              );
+          const readCommit = (cwd: string, rev: string, op: string) =>
+            runPrivateGit(cwd, op, ["rev-parse", "--verify", `${rev}^{commit}`]).pipe(
+              Effect.map((r) =>
+                r?.exitCode === 0 &&
+                !r.stdoutTruncated &&
+                !r.stderrTruncated &&
+                /^[0-9a-f]{40}$/.test(r.stdout.trim())
+                  ? r.stdout.trim()
+                  : undefined,
+              ),
+            );
+          const expectedCommit =
+            exactBase ??
+            (yield* readCommit(
+              project.workspaceRoot,
+              startRef === "-" ? "@{-1}" : startRef,
+              "thread-launch.resolve-private-base",
+            ));
+          const headCommit =
+            expectedCommit &&
+            (yield* readCommit(worktreePath, "HEAD", "thread-launch.verify-private-head"));
+          const noCache = ["-c", "core.fsmonitor=false", "-c", "core.commitGraph=false"];
+          const diffArgs = [...noCache, "diff", "--quiet", "--no-ext-diff", "--no-textconv"];
+          const ok = (op: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv) =>
+            runPrivateGit(worktree.path, op, args, env).pipe(
+              Effect.map((r) => r?.exitCode === 0 && !r.stdoutTruncated && !r.stderrTruncated),
+            );
+          const verified =
+            headCommit === expectedCommit && expectedCommit !== undefined
+              ? yield* Effect.scoped(
+                  Effect.gen(function* () {
+                    const cached = [...diffArgs, "--cached", expectedCommit, "--"];
+                    if (!(yield* ok("thread-launch.verify-private-index", cached))) return false;
+                    const dir = yield* fileSystem.makeTempDirectoryScoped({
+                      prefix: "t3-private-verify-",
+                    });
+                    const env = { GIT_INDEX_FILE: path.join(dir, "index") };
+                    const read = [...noCache, "read-tree", expectedCommit];
+                    if (!(yield* ok("thread-launch.verify-private-read-tree", read, env)))
+                      return false;
+                    const work = [...diffArgs, expectedCommit, "--"];
+                    return yield* ok("thread-launch.verify-private-worktree", work, env);
+                  }),
+                ).pipe(Effect.orElseSucceed(() => false))
+              : false;
+          if (!verified) {
+            return yield* mapError(
+              input,
+              "provision-worktree",
+              threadId,
+            )(
+              `The project worktree did not match the admitted commit ${expectedCommit ?? startRef}.`,
+            );
+          }
+        } else if (
           exactBase !== undefined &&
           (yield* gitDriver
             .resolveCommit({ cwd: worktreePath, revision: "HEAD" })
@@ -1160,6 +1288,7 @@ const make = Effect.gen(function* () {
       }
 
       if (
+        !isOpenCodePrivate &&
         reused === undefined &&
         worktreePath !== null &&
         branch !== null &&
@@ -1279,11 +1408,12 @@ const make = Effect.gen(function* () {
 
       const skipTrialSetup =
         worktreePath !== null &&
-        hasOpenCodeWriteTrialOption(input.modelSelection) &&
-        (yield* providerAdapters.get(input.modelSelection.instanceId).pipe(
-          Effect.map((adapter) => adapter.driver === "opencode"),
-          Effect.orElseSucceed(() => false),
-        ));
+        (isOpenCodePrivate ||
+          (hasOpenCodeWriteTrialOption(input.modelSelection) &&
+            (yield* providerAdapters.get(input.modelSelection.instanceId).pipe(
+              Effect.map((adapter) => adapter.driver === "opencode"),
+              Effect.orElseSucceed(() => false),
+            ))));
       if (!skipTrialSetup && runId !== null && worktreePath !== null) {
         yield* threads
           .dispatch({
@@ -1412,7 +1542,11 @@ const make = Effect.gen(function* () {
           yield* setupTracker.finish(
             threadId,
             cancelled ? "cancelled" : "failed",
-            cancelled ? null : failureDetail(Cause.squash(cause)),
+            cancelled
+              ? null
+              : isOpenCodePrivate
+                ? "private-check-failed"
+                : failureDetail(Cause.squash(cause)),
           );
           if (cancelled && setupTerminalId)
             yield* terminals
@@ -1436,6 +1570,7 @@ const make = Effect.gen(function* () {
                         force: true,
                       })
                       .pipe(
+                        silencePrivateLogs(isOpenCodePrivate),
                         Effect.andThen(
                           removedBranch === null
                             ? Effect.void
@@ -1445,7 +1580,14 @@ const make = Effect.gen(function* () {
                                   refName: removedBranch,
                                   force: true,
                                 })
-                                .pipe(Effect.ignoreCause({ log: true })),
+                                .pipe(
+                                  silencePrivateLogs(isOpenCodePrivate),
+                                  isOpenCodePrivate
+                                    ? Effect.catchCause(() =>
+                                        Effect.logWarning("private-check-failed"),
+                                      )
+                                    : Effect.ignoreCause({ log: true }),
+                                ),
                         ),
                       )
                   : taskFolders
@@ -1492,12 +1634,14 @@ const make = Effect.gen(function* () {
                   ? cleanup
                   : withWorkspaceLease(path.resolve(removedPath), cleanup),
               Effect.catchCause((removeCause) =>
-                Effect.logWarning("Failed to remove an abandoned thread worktree", {
-                  commandId: input.commandId,
-                  threadId,
-                  path: removedPath,
-                  cause: removeCause,
-                }),
+                isOpenCodePrivate
+                  ? Effect.logWarning("private-check-failed")
+                  : Effect.logWarning("Failed to remove an abandoned thread worktree", {
+                      commandId: input.commandId,
+                      threadId,
+                      path: removedPath,
+                      cause: removeCause,
+                    }),
               ),
             );
           }
@@ -1512,13 +1656,16 @@ const make = Effect.gen(function* () {
     runId: RunId | null,
     cause: unknown,
     retryPersistence = true,
+    isPrivate = false,
   ) => {
     if (runId === null) {
-      return Effect.logWarning("Thread workspace preparation failed", {
-        commandId: input.commandId,
-        threadId,
-        cause,
-      });
+      return isPrivate
+        ? Effect.logWarning("private-check-failed")
+        : Effect.logWarning("Thread workspace preparation failed", {
+            commandId: input.commandId,
+            threadId,
+            cause,
+          });
     }
     const persistFailure = threads.dispatch({
       type: "prepared-run.fail",
@@ -1526,8 +1673,8 @@ const make = Effect.gen(function* () {
       threadId,
       runId,
       failure: makeProviderFailure({
-        cause,
-        message: failureDetail(cause),
+        ...(isPrivate ? {} : { cause }),
+        message: isPrivate ? "private-check-failed" : failureDetail(cause),
         class: "validation_error",
         retryable: false,
       }),
@@ -1542,12 +1689,14 @@ const make = Effect.gen(function* () {
     return persistFailure.pipe(
       Effect.catchCause((persistCause) =>
         Effect.gen(function* () {
-          yield* Effect.logWarning("Failed to persist thread workspace preparation failure", {
-            commandId: input.commandId,
-            threadId,
-            cause,
-            persistCause,
-          });
+          yield* isPrivate
+            ? Effect.logWarning("private-check-failed")
+            : Effect.logWarning("Failed to persist thread workspace preparation failure", {
+                commandId: input.commandId,
+                threadId,
+                cause,
+                persistCause,
+              });
           if (
             !retryPersistence ||
             Cause.hasInterruptsOnly(persistCause) ||
@@ -1644,18 +1793,24 @@ const make = Effect.gen(function* () {
         );
       yield* Effect.raceFirst(prepare, interruption);
     });
+    const isPrivate = isPrivatePreparation(input, threadId);
     yield* preparation.pipe(
       Effect.onError((cause) =>
         Effect.andThen(
           // No run carries this failure, so the next message must not start in the checkout.
           runId === null && holdsWorkspace && !Cause.hasInterruptsOnly(cause)
-            ? setupTracker.failWorkspace(threadId, failureDetail(Cause.squash(cause)))
+            ? setupTracker.failWorkspace(
+                threadId,
+                isPrivate ? "private-check-failed" : failureDetail(Cause.squash(cause)),
+              )
             : Effect.void,
           failPreparedRun(
             input,
             threadId,
             runId,
             Cause.hasInterruptsOnly(cause) ? "Worktree setup cancelled." : Cause.squash(cause),
+            true,
+            isPrivate,
           ),
         ),
       ),
@@ -2038,11 +2193,14 @@ const make = Effect.gen(function* () {
   const prepareRun: ThreadLaunchService["Service"]["prepareRun"] = Effect.fn(
     "ThreadLaunchService.prepareRun",
   )(function* (input) {
+    let isPrivate = isOpenCodePrivateChildThread(input.threadId);
     const scheduled = yield* Effect.gen(function* () {
       const { thread, runs } = yield* threads.getThreadRecords(input.threadId, ["runs"], {
         runIds: [input.runId],
       });
       const run = runs.find((candidate) => candidate.id === input.runId);
+      isPrivate =
+        isPrivate || hasOpenCodePrivateSandboxOption(run?.modelSelection ?? thread.modelSelection);
       const workspacePreparation = run?.workspacePreparation;
       if (run?.status !== "preparing" || workspacePreparation === undefined) return;
       if (!(yield* reservePreparation(input.commandId))) return;
@@ -2057,6 +2215,7 @@ const make = Effect.gen(function* () {
         input.runId,
         Cause.squash(scheduled.cause),
         false,
+        isPrivate,
       );
     }
   });

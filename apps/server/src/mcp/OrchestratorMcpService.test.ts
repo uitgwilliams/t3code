@@ -1,6 +1,6 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { assert, describe, it } from "@effect/vitest";
+import { assert, describe, it, vi } from "@effect/vitest";
 import {
   CommandId,
   ContextTransferId,
@@ -45,29 +45,40 @@ import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ScheduledTask, ScheduledTaskUpsertInput } from "@t3tools/contracts/scheduledTask";
 import type { ServerProvider } from "@t3tools/contracts/server";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Hex from "effect/encoding/Hex";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import type * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import * as Tracer from "effect/Tracer";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import { makeProviderThread } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
-import { layerOpenCodeEnrollment } from "../../testkit/OpenCodeProjectFixtures.ts";
+import {
+  layerOpenCodeConfig,
+  layerOpenCodeEnrollment,
+} from "../../testkit/OpenCodeProjectFixtures.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -92,12 +103,21 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import {
+  deriveOpenCodePrivateReceiptKey,
+  OPENCODE_PRIVATE_SANDBOX_MODE,
+  OpenCodePrivateAdmissionTestHooks,
+} from "../provider/OpenCodePrivateAdmission.ts";
+import * as OpenCodePrivateAdmissionStore from "../provider/OpenCodePrivateAdmissionStore.ts";
+import { OPENCODE_PROJECT_REFUSAL } from "../provider/OpenCodeProjectPolicy.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
+import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -415,6 +435,9 @@ interface McpServiceOverrides {
   readonly wrapScheduledTasks?: (
     real: ScheduledTaskService.ScheduledTaskService["Service"],
   ) => ScheduledTaskService.ScheduledTaskService["Service"];
+  readonly wrapRemoteDelegation?: (
+    real: RemoteDelegation.RemoteDelegation["Service"],
+  ) => RemoteDelegation.RemoteDelegation["Service"];
 }
 
 const layerOrchestratorMcp = (
@@ -495,6 +518,17 @@ const layerOrchestratorMcp = (
         Layer.effect(
           ScheduledTaskService.ScheduledTaskService,
           Effect.map(ScheduledTaskService.ScheduledTaskService, wrap),
+        ),
+      ),
+    );
+  }
+  if (overrides.wrapRemoteDelegation !== undefined) {
+    const wrap = overrides.wrapRemoteDelegation;
+    layer = layer.pipe(
+      Layer.provide(
+        Layer.effect(
+          RemoteDelegation.RemoteDelegation,
+          Effect.map(RemoteDelegation.RemoteDelegation, wrap),
         ),
       ),
     );
@@ -6851,5 +6885,1557 @@ describe("OrchestratorMcpService thread stop", () => {
         }).pipe(Effect.provide(makeLayer(true)));
       }
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("OpenCode private admission in delegate_task", () => {
+  const ENV = EnvironmentId.make("env-example");
+  const PROJ = ProjectId.make("project-example");
+  const CALLER = ThreadId.make("thread:example-caller");
+  const TASK = "Rename the label.\n";
+  const TASK_SHA = "0f9dad047a311c01f25ee74ce3f3ab5fb72b1b872fc2ab423d7660d72a86e012";
+  const BASE_MS = Date.parse("2027-02-01T15:01:00.000Z");
+  const OC = ProviderInstanceId.make("opencode");
+  const CX = ProviderInstanceId.make("codex");
+  const MODEL = "opencode-go/deepseek-v4.1-flash";
+  const opts = (mode?: string, variant?: string) => [
+    ...(mode ? [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: mode }] : []),
+    ...(variant ? [{ id: "variant", value: variant }] : []),
+  ];
+  const PRIV_TARGET = {
+    providerInstanceId: OC,
+    model: MODEL,
+    options: opts(OPENCODE_PRIVATE_SANDBOX_MODE, "high"),
+  } as const;
+  const ocCaps = {
+    optionDescriptors: [
+      {
+        id: "variant",
+        label: "Reasoning",
+        type: "select" as const,
+        options: [
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+        ],
+        currentValue: "high",
+      },
+    ],
+  };
+  const prov = (
+    instanceId: ProviderInstanceId,
+    driver: string,
+    slug: string,
+    extraSlugs: ReadonlyArray<string> = [],
+  ): ServerProvider => ({
+    instanceId,
+    driver: ProviderDriverKind.make(driver),
+    enabled: true,
+    installed: true,
+    version: "1.0.0",
+    status: "ready",
+    auth: { status: "authenticated" },
+    checkedAt: "2027-02-01T15:00:00.000Z",
+    supportedRuntimeModes: ["full-access"],
+    models: [slug, ...extraSlugs].map((s) => ({
+      slug: s,
+      name: s,
+      isCustom: false,
+      capabilities: driver === "opencode" ? ocCaps : null,
+    })),
+    slashCommands: [],
+    skills: [],
+  });
+  const providers = [prov(CX, "codex", "gpt-5.4"), prov(OC, "opencode", MODEL)];
+  const scopeOf = (
+    s = "s1",
+    threadId: ThreadId = CALLER,
+    inst: ProviderInstanceId = CX,
+  ): McpInvocationScope => ({
+    environmentId: ENV,
+    requestNamespace: s,
+    thread: { threadId, providerSessionId: s, providerInstanceId: inst },
+    client: undefined,
+    capabilities: new Set(["orchestration"]),
+    issuedAt: 1,
+  });
+  const policyFor = (repo = "example/app") =>
+    `{"schema":1,"enabled":true,"expiresAt":"2027-02-28T05:00:00.000Z","retentionConfirmedThrough":"2027-02-28T05:00:00.000Z","trainingOffConfirmedThrough":"2027-02-28T05:00:00.000Z","repos":[{"projectId":"project-example","repo":"${repo}","expiresAt":"2027-02-28T05:00:00.000Z","roots":["src"],"endings":[".ts",".tsx"]}]}`;
+  const BASE_RECEIPT = JSON.parse(
+    `{"schema":"uit.opencode.private-admission.v1","admissionId":"${"a".repeat(32)}","pickId":"${"b".repeat(32)}","issuedAt":"2027-02-01T15:00:00.000Z","launchBy":"2027-02-01T15:02:00.000Z","expiresAt":"2027-02-01T18:00:00.000Z","environmentId":"env-example","projectId":"project-example","callerThreadId":"thread:example-caller","repo":"example/app","category":"routine","instanceId":"opencode","model":"${MODEL}","effort":"high","sandboxMode":"${OPENCODE_PRIVATE_SANDBOX_MODE}","claims":["src/Label.tsx","src/label.ts"],"taskSha256":"${TASK_SHA}"}`,
+  ) as Record<string, unknown>;
+  type DelegateIn = Parameters<
+    OrchestratorMcpService.OrchestratorMcpService["Service"]["delegateTask"]
+  >[1];
+  interface PrivateFxOpts {
+    readonly remoteUrl?: string | null | undefined;
+    readonly policyRepo?: string | undefined;
+    readonly extraGit?: ReadonlyArray<ReadonlyArray<string>> | undefined;
+    readonly withPolicy?: boolean | undefined;
+    readonly realProjectPolicy?: boolean;
+    readonly legacyThreadImports?: boolean;
+    readonly onOpenCodeSession?: () => void;
+    readonly opencodeEnabled?: boolean | undefined;
+    readonly providers?: ReadonlyArray<ServerProvider> | undefined;
+    readonly extraAdapters?: ReadonlyArray<ProviderAdapter.ProviderAdapter["Service"]> | undefined;
+    readonly extraProviderInstances?:
+      | Record<string, { readonly driver: ProviderDriverKind; readonly enabled: boolean }>
+      | undefined;
+    readonly databasePath?: string | undefined;
+    readonly callerThreadId?: ThreadId | undefined;
+    readonly callerModelSelection?: ModelSelection | undefined;
+    readonly wrapProviderRegistry?: McpServiceOverrides["wrapProviderRegistry"];
+    readonly wrapThreads?: McpServiceOverrides["wrapThreads"];
+    readonly wrapProjects?: McpServiceOverrides["wrapProjects"];
+    readonly wrapRemoteDelegation?: McpServiceOverrides["wrapRemoteDelegation"];
+  }
+  const setupPrivate = (o: PrivateFxOpts) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-priv-home-" });
+      const repoDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-priv-repo-" });
+      const cfgDir = path.join(home, ".config", "uit-agent");
+      const stateDir = path.join(home, ".local", "state", "uit-agent", "opencode-private");
+      const [admDir, usedDir, policyFile, stopFile] = [
+        path.join(stateDir, "admissions"),
+        path.join(stateDir, "used"),
+        path.join(cfgDir, "opencode-private.json"),
+        path.join(stateDir, "STOP"),
+      ];
+      let scanCalls = 0;
+      let refreshCalls = 0;
+      const logs: Array<string> = [];
+      const baseLayer = McpToolkitSupport.makeMcpTestBaseLayer({
+        prefix: "t3-priv-mcp-",
+        name: "priv-mcp",
+        ...(o.legacyThreadImports === undefined
+          ? {}
+          : { legacyThreadImports: o.legacyThreadImports }),
+        environmentDescriptor: { ...defaultEnvDescriptor, environmentId: ENV },
+        ...(o.databasePath === undefined
+          ? {}
+          : {
+              databaseLayer: SqlitePersistence.layerFromPath(o.databasePath).pipe(
+                Layer.provide(NodeServices.layer),
+              ),
+            }),
+        adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([
+          makeStubAdapter(CX, ProviderDriverKind.make("codex")),
+          {
+            ...makeStubAdapter(OC, ProviderDriverKind.make("opencode")),
+            openSession: () =>
+              Effect.sync(() => o.onOpenCodeSession?.()).pipe(
+                Effect.andThen(Effect.die("Unexpected OpenCode session.")),
+              ),
+          },
+          ...(o.extraAdapters ?? []),
+        ]),
+        settings: {
+          providerInstances: {
+            [CX]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+            [OC]: {
+              driver: ProviderDriverKind.make("opencode"),
+              enabled: o.opencodeEnabled ?? true,
+            },
+            ...o.extraProviderInstances,
+          },
+        },
+      }).pipe(
+        Layer.provide(
+          o.realProjectPolicy
+            ? Layer.merge(
+                layerOpenCodeConfig(Effect.succeed([PROJ])),
+                VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+              )
+            : layerOpenCodeEnrollment(Effect.succeed([PROJ])),
+        ),
+      );
+      const mcpLayer = Layer.merge(
+        layerOrchestratorMcp({
+          providers: o.providers ?? providers,
+          wrapProviderRegistry: (real) => {
+            const counted = ProviderRegistry.ProviderRegistry.of({
+              ...real,
+              refreshInstance: (id) =>
+                Effect.sync(() => (refreshCalls += 1)).pipe(
+                  Effect.andThen(real.refreshInstance(id)),
+                ),
+              refreshWorkspaceSnapshot: (r) =>
+                Effect.sync(() => (scanCalls += 1)).pipe(
+                  Effect.andThen(real.refreshWorkspaceSnapshot(r)),
+                ),
+            });
+            return o.wrapProviderRegistry ? o.wrapProviderRegistry(counted) : counted;
+          },
+          ...(o.wrapThreads ? { wrapThreads: o.wrapThreads } : {}),
+          ...(o.wrapProjects ? { wrapProjects: o.wrapProjects } : {}),
+          ...(o.wrapRemoteDelegation ? { wrapRemoteDelegation: o.wrapRemoteDelegation } : {}),
+        }),
+        OpenCodePrivateAdmissionStore.layer,
+      );
+      const envLayer = Layer.mergeAll(
+        mcpLayer.pipe(Layer.provideMerge(baseLayer)),
+        Logger.layer([Logger.make((e) => logs.push(Logger.formatJson.log(e)))], {
+          mergeWithExisting: false,
+        }),
+      );
+      yield* TestClock.setTime(BASE_MS);
+      const policyRepo = o.policyRepo ?? "example/app";
+      const policyBody = policyFor(policyRepo);
+      const policySha =
+        o.withPolicy === false
+          ? ""
+          : Hex.encode(
+              yield* (yield* Digest.Digest).digest(
+                Digest.sha256,
+                new TextEncoder().encode(policyBody),
+              ),
+            );
+      if (o.withPolicy !== false) {
+        for (const d of [cfgDir, admDir, usedDir]) yield* fs.makeDirectory(d, { recursive: true });
+        for (const p of [".config", ".local", ".local/state"])
+          yield* fs.chmod(path.join(home, p), 0o755);
+        for (const d of [cfgDir, path.dirname(stateDir), stateDir, admDir, usedDir])
+          yield* fs.chmod(d, 0o700);
+        yield* fs.writeFileString(policyFile, policyBody);
+        yield* fs.chmod(policyFile, 0o600);
+      }
+
+      const init = Effect.gen(function* () {
+        const gitDriver = yield* GitVcsDriver.GitVcsDriver;
+        const orch = yield* Orchestrator.OrchestratorV2;
+        const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const store = yield* OpenCodePrivateAdmissionStore.OpenCodePrivateAdmissionStore;
+        const commands = yield* CommandReceiptStore.CommandReceiptStoreV2;
+        const enrichment = yield* ProjectEnrichmentService.ProjectEnrichmentService;
+        const projects = yield* ProjectService.ProjectService;
+        const sql = yield* SqlClient.SqlClient;
+        const git = (args: ReadonlyArray<string>) =>
+          gitDriver
+            .execute({
+              operation: "test.git",
+              cwd: repoDir,
+              args,
+              env: { HOME: home, GIT_CONFIG_NOSYSTEM: "1" },
+            })
+            .pipe(Effect.map((r) => r.stdout.trim()));
+        let baseCommit = "c".repeat(40);
+        if (o.remoteUrl !== null) {
+          yield* fs.writeFileString(path.join(repoDir, "README.md"), "ok\n");
+          for (const args of [
+            ["init", "-q", "-b", "main"],
+            ["config", "user.email", "test@example.com"],
+            ["config", "user.name", "Test"],
+            ["add", "."],
+            ["commit", "-qm", "init"],
+            ...(o.remoteUrl ? [["remote", "add", "origin", o.remoteUrl]] : []),
+            ...(o.extraGit ?? []),
+          ])
+            yield* git(args);
+          baseCommit = yield* git(["rev-parse", "HEAD"]);
+        }
+        yield* projects.create({
+          commandId: CommandId.make("c-proj"),
+          projectId: PROJ,
+          title: "Priv",
+          workspaceRoot: repoDir,
+        });
+        const callerId = o.callerThreadId ?? CALLER;
+        yield* orch.dispatch({
+          type: "thread.create",
+          commandId: CommandId.make("c-par"),
+          threadId: callerId,
+          projectId: PROJ,
+          title: "Parent",
+          modelSelection: o.callerModelSelection ?? { instanceId: CX, model: "gpt-5.4" },
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: repoDir,
+          createdBy: "user",
+          creationSource: "web",
+        });
+        yield* orch.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make("s-par"),
+          threadId: callerId,
+          messageId: MessageId.make("m-par"),
+          text: "Start",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+          createdBy: "user",
+          creationSource: "web",
+        });
+        const stage = (clientRequestId: string, patch: Record<string, unknown> = {}) =>
+          Effect.gen(function* () {
+            const key = yield* deriveOpenCodePrivateReceiptKey({
+              environmentId: ENV,
+              callerThreadId: CALLER,
+              clientRequestId,
+            });
+            const waitingPath = path.join(admDir, `${key}.json`);
+            yield* fs.writeFileString(
+              waitingPath,
+              JSON.stringify({
+                ...BASE_RECEIPT,
+                repo: policyRepo,
+                clientRequestId,
+                baseCommit,
+                policySha256: policySha,
+                ...patch,
+              }),
+            );
+            yield* fs.chmod(waitingPath, 0o600);
+            return { key, waitingPath, usedPath: path.join(usedDir, `${key}.json`) };
+          }).pipe(Effect.orDie);
+        const privReq = (id: string, extra: Partial<DelegateIn> = {}): DelegateIn => ({
+          task: TASK,
+          target: PRIV_TARGET,
+          isolation: "worktree",
+          baseCommit,
+          clientRequestId: id,
+          ...extra,
+        });
+        const failMsg = (input: DelegateIn, session = "s1") =>
+          mcp.delegateTask(scopeOf(session), input).pipe(
+            Effect.flip,
+            Effect.map((e) => e.message),
+            Effect.orDie,
+          );
+        return {
+          mcp,
+          gitDriver,
+          store,
+          commands,
+          orch,
+          enrichment,
+          projects,
+          sql,
+          fs,
+          path,
+          home,
+          repoDir,
+          policyFile,
+          stateDir,
+          stopFile,
+          baseCommit,
+          logs,
+          counts: () => ({ scanCalls, refreshCalls }),
+          stage,
+          privReq,
+          failMsg,
+        };
+      });
+      return { envLayer, home, init };
+    });
+  type PrivateCtx = Effect.Success<Effect.Success<ReturnType<typeof setupPrivate>>["init"]>;
+  const withPrivateFx = <A, E>(
+    o: PrivateFxOpts,
+    body: (ctx: PrivateCtx) => Effect.Effect<A, E, Scope.Scope>,
+  ) =>
+    setupPrivate(o).pipe(
+      Effect.flatMap(({ envLayer, home, init }) =>
+        init.pipe(
+          Effect.flatMap(body),
+          Effect.provide(envLayer),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+        ),
+      ),
+      Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer)),
+    );
+
+  it.effect("refuses new explicit private calls while off without reading the caller", () => {
+    let callerReads = 0;
+    return withPrivateFx(
+      {
+        withPolicy: false,
+        wrapThreads: (real) => ({
+          ...real,
+          getThreadRecords: (...args) =>
+            Effect.sync(() => (callerReads += 1)).pipe(
+              Effect.andThen(real.getThreadRecords(...args)),
+            ),
+        }),
+      },
+      ({ failMsg, privReq, logs }) =>
+        Effect.gen(function* () {
+          assert.strictEqual(yield* failMsg(privReq("off")), "private-off");
+          assert.strictEqual(callerReads, 0);
+          const output = logs.join("\n");
+          assert.include(output, "private-off");
+          assert.notInclude(output, CALLER);
+        }),
+    );
+  });
+
+  it.effect("rejects ambiguous or rewritten origins before spending a private receipt", () =>
+    Effect.gen(function* () {
+      const pub = "https://github.com/uitgwilliams/t3code.git";
+      const priv = "https://github.com/example/priv.git";
+      const cases: ReadonlyArray<
+        readonly [string, string | null | undefined, PrivateFxOpts["extraGit"]?]
+      > = [
+        ["second URL", pub, [["remote", "set-url", "--add", "origin", priv]]],
+        ["public origin rewritten to private", pub, [["config", `url.${priv}.insteadOf`, pub]]],
+        ["private origin rewritten to public", priv, [["config", `url.${pub}.insteadOf`, priv]]],
+        ["no origin", undefined],
+        ["no checkout", null],
+      ];
+      for (const [label, remoteUrl, extraGit] of cases) {
+        yield* withPrivateFx({ remoteUrl, extraGit }, ({ stage, privReq, failMsg, fs }) =>
+          Effect.gen(function* () {
+            const receipt = yield* stage("ambiguous-origin");
+            assert.strictEqual(
+              yield* failMsg(privReq("ambiguous-origin")),
+              "receipt-mismatch",
+              label,
+            );
+            assert.isTrue(yield* fs.exists(receipt.waitingPath), label);
+            assert.isFalse(yield* fs.exists(receipt.usedPath), label);
+          }),
+        );
+      }
+    }),
+  );
+
+  it.effect.each(["new call", "replay"] as const)(
+    "keeps private caller transcript failures out of logs on %s",
+    (kind) =>
+      withPrivateFx(
+        { legacyThreadImports: true },
+        ({ mcp, sql, store, logs, privReq, failMsg, baseCommit }) =>
+          Effect.gen(function* () {
+            const clientRequestId = "caller-transcript";
+            if (kind === "replay") {
+              const receiptKey = yield* deriveOpenCodePrivateReceiptKey({
+                environmentId: ENV,
+                callerThreadId: CALLER,
+                clientRequestId,
+              });
+              const commandId = CommandId.make(
+                `command:opencode-private:delegate-task:${receiptKey}`,
+              );
+              yield* store.insert({
+                admissionId: "a".repeat(32),
+                receiptKey,
+                commandId,
+                threadId: IdAllocator.derive.delegatedTaskThread({ commandId }),
+                projectId: PROJ,
+                callerThreadId: CALLER,
+                taskSha256: TASK_SHA,
+                baseCommit,
+                selectionJson: JSON.stringify(PRIV_TARGET),
+                requestedTargetSha256: "0".repeat(64),
+                policySha256: "0".repeat(64),
+                claims: ["src/Label.tsx"],
+                expiresAt: "2027-02-01T18:00:00.000Z",
+                createdAt: BASE_MS,
+              });
+            }
+            yield* sql`DROP TABLE orchestration_v2_legacy_imports`;
+            const beforePrivate = logs.length;
+            assert.strictEqual(yield* failMsg(privReq(clientRequestId)), "private-check-failed");
+            const privateLogs = logs.slice(beforePrivate).join("\n");
+            const beforeOrdinary = logs.length;
+            const ordinary = yield* mcp
+              .delegateTask(scopeOf(), { task: "Ordinary task" })
+              .pipe(Effect.flip);
+            assert.strictEqual(ordinary.code, "orchestration_error");
+            const ordinaryLogs = logs.slice(beforeOrdinary).join("\n");
+            assert.include(ordinaryLogs, CALLER);
+            assert.include(ordinaryLogs, "Unable to hydrate migrated v1 thread transcript");
+            assert.include(ordinaryLogs, "orchestration_v2_legacy_imports");
+            assert.include(privateLogs, "private-check-failed");
+            for (const leaked of [CALLER, "Unable to hydrate", "orchestration_v2_legacy_imports"]) {
+              assert.notInclude(privateLogs, leaked, kind);
+            }
+          }),
+      ),
+  );
+
+  it.effect.each(["first call", "retry"] as const)(
+    "preserves the ordinary remote caller read behavior on %s",
+    (kind) =>
+      withPrivateFx(
+        {
+          withPolicy: false,
+          legacyThreadImports: true,
+          wrapThreads: (real) => ({
+            ...real,
+            getThreadRecords: (threadId, fields, filter) =>
+              kind === "retry" && fields.some((field) => field === "runs")
+                ? Effect.fail(
+                    new OrchestratorProjectionError({
+                      threadId,
+                      cause: new Error("Active runs unavailable"),
+                    }),
+                  )
+                : real.getThreadRecords(threadId, fields, filter),
+          }),
+        },
+        ({ mcp, orch, sql }) =>
+          Effect.gen(function* () {
+            const scope = scopeOf();
+            const peer = EnvironmentId.make("peer");
+            const target = { environmentId: peer, providerInstanceId: OC, model: MODEL };
+            const request = { task: "Remote task", target };
+            if (kind === "first call") {
+              yield* sql`DROP TABLE orchestration_v2_legacy_imports`;
+              const err = yield* mcp.delegateTask(scope, request).pipe(Effect.flip);
+              assert.deepStrictEqual(
+                [err.code, err.message],
+                ["thread_not_found", "The calling thread was not found."],
+              );
+              return;
+            }
+
+            const clientRequestId = "remote-retry";
+            const commandId = OrchestratorMcpService.stableCommandId({
+              scope,
+              requestKey: clientRequestId,
+              operation: "remote-delegate",
+            });
+            const parentRun = (yield* orch.getThreadProjection(CALLER)).runs[0]!;
+            const remoteChild = {
+              environmentId: peer,
+              threadId: ThreadId.make("thread:already-remote"),
+              label: "Peer",
+              title: "Remote task",
+            };
+            yield* orch.dispatch({
+              type: "delegated_task.remote.request",
+              commandId,
+              parentThreadId: CALLER,
+              parentRunId: parentRun.id,
+              parentNodeId: parentRun.rootNodeId!,
+              task: request.task,
+              driver: ProviderDriverKind.make("opencode"),
+              modelSelection: { instanceId: OC, model: MODEL },
+              remoteChild,
+              completionWake: "always",
+            });
+            const retried = yield* mcp.delegateTask(scope, { ...request, clientRequestId });
+            assert.deepStrictEqual(retried.remoteChild, remoteChild);
+            assert.lengthOf((yield* orch.getThreadProjection(CALLER)).subagents, 1);
+          }),
+      ),
+  );
+
+  it.effect("refuses a project root change after checking the origin and before spending", () => {
+    let moveProject = Effect.void;
+    return withPrivateFx(
+      {
+        remoteUrl: "https://github.com/example/app.git",
+        wrapProviderRegistry: (real) => ({
+          ...real,
+          getProviders: Effect.suspend(() => moveProject).pipe(Effect.andThen(real.getProviders)),
+        }),
+      },
+      ({ projects, orch, fs, stage, privReq, failMsg }) =>
+        Effect.gen(function* () {
+          const nextRoot = yield* fs.makeTempDirectoryScoped({ prefix: "t3-private-root-update-" });
+          const receipt = yield* stage("root-change");
+          moveProject = projects
+            .update({
+              commandId: CommandId.make("move-project"),
+              projectId: PROJ,
+              workspaceRoot: nextRoot,
+            })
+            .pipe(Effect.orDie, Effect.asVoid);
+          assert.strictEqual(yield* failMsg(privReq("root-change")), "receipt-mismatch");
+          assert.isTrue(yield* fs.exists(receipt.waitingPath));
+          assert.isFalse(yield* fs.exists(receipt.usedPath));
+          assert.lengthOf((yield* orch.getThreadProjection(CALLER)).subagents, 0);
+        }),
+    );
+  });
+
+  it.effect("refuses ordinary OpenCode and both legacy modes in a non-public project", () =>
+    withPrivateFx(
+      { remoteUrl: "https://github.com/example/app.git", realProjectPolicy: true },
+      ({ mcp, orch, fs, stage, baseCommit }) =>
+        Effect.gen(function* () {
+          for (const mode of [undefined, "opencode-trial-ro", "opencode-trial-rw-sandbox"]) {
+            const clientRequestId = mode ?? "plain-opencode";
+            const receipt = yield* stage(clientRequestId);
+            const err = yield* mcp
+              .delegateTask(scopeOf(), {
+                task: "OpenCode task",
+                target: { providerInstanceId: OC, model: MODEL, options: opts(mode, "high") },
+                isolation: "worktree",
+                baseCommit,
+                clientRequestId,
+              })
+              .pipe(Effect.flip);
+            assert.strictEqual(err.code, "orchestration_error");
+            assert.include(err.message, OPENCODE_PROJECT_REFUSAL);
+            assert.isTrue(yield* fs.exists(receipt.waitingPath));
+            assert.isFalse(yield* fs.exists(receipt.usedPath));
+          }
+          assert.lengthOf((yield* orch.getThreadProjection(CALLER)).subagents, 0);
+        }),
+    ),
+  );
+
+  it.effect("spends an admission before the project policy refuses the private command", () => {
+    let sessionAttempts = 0;
+    return withPrivateFx(
+      {
+        remoteUrl: "https://github.com/example/app.git",
+        realProjectPolicy: true,
+        onOpenCodeSession: () => (sessionAttempts += 1),
+      },
+      ({ fs, orch, store, commands, stage, privReq, failMsg }) =>
+        Effect.gen(function* () {
+          const receipt = yield* stage("admitted-but-refused");
+          assert.strictEqual(
+            yield* failMsg(privReq("admitted-but-refused")),
+            "private-check-failed",
+          );
+          assert.isFalse(yield* fs.exists(receipt.waitingPath));
+          assert.isTrue(yield* fs.exists(receipt.usedPath));
+          const admission = Option.getOrThrow(yield* store.findByReceiptKey(receipt.key));
+          const refusal = Option.getOrThrow(yield* commands.getByCommandId(admission.commandId));
+          assert.strictEqual(refusal.status, "rejected");
+          assert.include(refusal.error ?? "", OPENCODE_PROJECT_REFUSAL);
+          assert.strictEqual(yield* failMsg(privReq("admitted-but-refused")), "receipt-reused");
+          assert.lengthOf((yield* orch.getThreadProjection(CALLER)).subagents, 0);
+          assert.strictEqual(sessionAttempts, 0);
+        }),
+    );
+  });
+
+  it.effect(
+    "spends receipt, records row, preserves raw task/neutral title, dedupes concurrent waits and restart repeats, and rejects reuse",
+    () =>
+      withPrivateFx(
+        { remoteUrl: "https://github.com/example/app.git" },
+        ({ mcp, store, orch, fs, baseCommit, policyFile, stateDir, stage, privReq, failMsg }) =>
+          Effect.gen(function* () {
+            const staged = yield* stage("private-example-1");
+            const req = privReq("private-example-1", {
+              title: "Sensitive client title",
+              role: "implementation",
+            });
+            let entered!: () => void;
+            let release!: () => void;
+            const enteredP = new Promise<void>((r) => (entered = r));
+            const releaseP = new Promise<void>((r) => (release = r));
+            const waitFiber = yield* mcp
+              .delegateTask(scopeOf("s1"), { ...req, mode: "wait", timeoutMs: 30_000 })
+              .pipe(
+                Effect.provideService(OpenCodePrivateAdmissionTestHooks, {
+                  beforeLink: () => (entered(), releaseP),
+                }),
+                Effect.onExit(() => Effect.sync(entered)),
+                Effect.forkChild,
+              );
+            yield* Effect.promise(() => enteredP);
+            const secondFiber = yield* mcp.delegateTask(scopeOf("s1"), req).pipe(Effect.forkChild);
+            release();
+            const concurrent = yield* Fiber.join(secondFiber);
+            assert.isUndefined(waitFiber.pollUnsafe());
+            yield* Fiber.interrupt(waitFiber);
+
+            assert.deepStrictEqual(
+              [yield* fs.exists(staged.waitingPath), yield* fs.exists(staged.usedPath)],
+              [false, true],
+            );
+            const child = yield* orch.getThreadProjection(concurrent.childThreadId!);
+            assert.deepStrictEqual(
+              [child.thread.title, child.messages[0]?.text],
+              ["OpenCode private task", TASK],
+            );
+            assert.deepStrictEqual(child.runs[0]?.workspacePreparation, {
+              type: "worktree",
+              baseRef: baseCommit,
+              exactBase: true,
+              startFromOrigin: false,
+            });
+            const row = Option.getOrThrow(yield* store.findByReceiptKey(staged.key));
+            assert.deepStrictEqual(
+              [row.admissionId, row.threadId, row.taskSha256, row.claims],
+              [
+                "a".repeat(32),
+                concurrent.childThreadId,
+                TASK_SHA,
+                ["src/Label.tsx", "src/label.ts"],
+              ],
+            );
+            assert.isFalse(JSON.stringify(row).includes("Rename the label"));
+
+            yield* fs.chmod(policyFile, 0o000);
+            yield* fs.chmod(stateDir, 0o000);
+            const repeated = yield* mcp
+              .delegateTask(scopeOf("session-after-restart"), req)
+              .pipe(
+                Effect.ensuring(
+                  Effect.all([fs.chmod(policyFile, 0o600), fs.chmod(stateDir, 0o700)]).pipe(
+                    Effect.ignore,
+                  ),
+                ),
+              );
+            assert.deepStrictEqual(
+              [repeated.taskId, repeated.childThreadId],
+              [concurrent.taskId, concurrent.childThreadId],
+            );
+
+            for (const bad of [
+              { ...req, task: "Other task.\n" },
+              { ...req, baseCommit: "0".repeat(40) },
+              {
+                ...req,
+                target: { ...PRIV_TARGET, options: opts(OPENCODE_PRIVATE_SANDBOX_MODE, "low") },
+              },
+            ])
+              assert.strictEqual(yield* failMsg(bad), "receipt-reused");
+            yield* stage("private-example-dup");
+            assert.strictEqual(yield* failMsg(privReq("private-example-dup")), "receipt-reused");
+            assert.lengthOf((yield* orch.getThreadProjection(CALLER)).subagents, 1);
+          }),
+      ),
+  );
+
+  it.effect("fails closed on crash between spend and row, and between row and dispatch", () =>
+    Effect.gen(function* () {
+      yield* withPrivateFx(
+        { remoteUrl: "https://github.com/example/app.git" },
+        ({ mcp, store, fs, stage, privReq, failMsg }) =>
+          Effect.gen(function* () {
+            const staged = yield* stage("crash-spend");
+            const req = privReq("crash-spend");
+            const err = yield* mcp.delegateTask(scopeOf(), req).pipe(
+              Effect.provideService(OpenCodePrivateAdmissionTestHooks, {
+                afterUnlink: () => {
+                  throw new Error("crash");
+                },
+              }),
+              Effect.flip,
+            );
+            assert.strictEqual(err.message, "private-check-failed");
+            assert.isTrue(yield* fs.exists(staged.usedPath));
+            assert.isTrue(Option.isNone(yield* store.findByReceiptKey(staged.key)));
+            assert.strictEqual(yield* failMsg(req), "receipt-reused");
+          }),
+      );
+      let failDispatch = true;
+      yield* withPrivateFx(
+        {
+          remoteUrl: "https://github.com/example/app.git",
+          wrapThreads: (real) => ({
+            ...real,
+            dispatch: (cmd) =>
+              failDispatch && cmd.type === "delegated_task.request"
+                ? Effect.fail(new OrchestratorProjectionError({ threadId: CALLER }))
+                : real.dispatch(cmd),
+          }),
+        },
+        ({ store, stage, privReq, failMsg }) =>
+          Effect.gen(function* () {
+            const staged = yield* stage("crash-dispatch");
+            const req = privReq("crash-dispatch");
+            assert.strictEqual(yield* failMsg(req), "private-check-failed");
+            assert.isTrue(Option.isSome(yield* store.findByReceiptKey(staged.key)));
+            failDispatch = false;
+            assert.strictEqual(yield* failMsg(req, "s2"), "receipt-reused");
+          }),
+      );
+    }),
+  );
+
+  it.effect("leaves receipt waiting on every early refusal and never runs scanWorkspace", () =>
+    Effect.gen(function* () {
+      yield* withPrivateFx(
+        { remoteUrl: "https://github.com/example/app.git" },
+        ({ fs, stopFile, counts, stage, privReq, failMsg }) =>
+          Effect.gen(function* () {
+            const staged = yield* stage("early-refusal");
+            const base = privReq("early-refusal");
+            const tgt = (over: Partial<NonNullable<DelegateIn["target"]>>): DelegateIn => ({
+              ...base,
+              target: { ...PRIV_TARGET, ...over },
+            });
+            const cases: ReadonlyArray<readonly [string, DelegateIn, string]> = [
+              [
+                "missing clientRequestId",
+                { ...base, clientRequestId: undefined },
+                "receipt-missing",
+              ],
+              ["logicalRequestId", { ...base, logicalRequestId: "log-1" }, "receipt-missing"],
+              ["shared isolation", { ...base, isolation: "shared" }, "receipt-mismatch"],
+              ["missing baseCommit", { ...base, baseCommit: undefined }, "receipt-mismatch"],
+              ["bad baseCommit", { ...base, baseCommit: "main" }, "receipt-mismatch"],
+              ["absent baseCommit", { ...base, baseCommit: "0".repeat(40) }, "receipt-mismatch"],
+              [
+                "remote env",
+                tgt({ environmentId: EnvironmentId.make("peer") }),
+                "receipt-mismatch",
+              ],
+              [
+                "missing variant",
+                tgt({ options: opts(OPENCODE_PRIVATE_SANDBOX_MODE) }),
+                "receipt-mismatch",
+              ],
+              ["unlisted model", tgt({ model: "opencode-go/unlisted" }), "receipt-mismatch"],
+            ];
+            for (const [label, input, expected] of cases) {
+              assert.strictEqual(yield* failMsg(input), expected, label);
+              assert.deepStrictEqual(
+                [yield* fs.exists(staged.waitingPath), yield* fs.exists(staged.usedPath)],
+                [true, false],
+                label,
+              );
+            }
+            yield* fs.writeFileString(stopFile, "stop");
+            assert.strictEqual(yield* failMsg(base), "private-stopped");
+            assert.isTrue(yield* fs.exists(staged.waitingPath));
+            assert.deepStrictEqual(counts(), { scanCalls: 0, refreshCalls: 0 });
+          }),
+      );
+      yield* withPrivateFx(
+        { remoteUrl: "https://github.com/example/app.git", opencodeEnabled: false },
+        ({ fs, stage, privReq, failMsg }) =>
+          Effect.gen(function* () {
+            const staged = yield* stage("disabled-oc");
+            assert.strictEqual(yield* failMsg(privReq("disabled-oc")), "receipt-mismatch");
+            assert.isTrue(yield* fs.exists(staged.waitingPath));
+          }),
+      );
+    }),
+  );
+
+  it.effect(
+    "keeps ordinary OpenCode and other providers independent of the admission store and switch",
+    () =>
+      withPrivateFx(
+        {
+          remoteUrl: "https://github.com/uitgwilliams/t3code.git",
+          extraGit: [["remote", "add", "upstream-ro", "https://github.com/pingdotgg/t3code.git"]],
+          realProjectPolicy: true,
+        },
+        ({ mcp, orch, sql, baseCommit, privReq, failMsg }) =>
+          Effect.gen(function* () {
+            let switchReads = 0;
+            const tracer = Tracer.make({
+              span(options) {
+                if (options.name === "OpenCodePrivateAdmission.readSwitch") switchReads += 1;
+                return new Tracer.NativeSpan(options);
+              },
+            });
+            yield* sql`DROP TABLE g3_opencode_private_admissions`;
+            yield* Effect.gen(function* () {
+              const cxTarget = { providerInstanceId: CX, model: "gpt-5.4" };
+              const c1 = yield* mcp.delegateTask(scopeOf(), {
+                task: "  Check this  ",
+                target: cxTarget,
+                clientRequestId: "  codex-req  ",
+              });
+              assert.strictEqual(
+                (yield* orch.getThreadProjection(c1.childThreadId!)).messages[0]?.text,
+                "Check this",
+              );
+              assert.strictEqual(
+                (yield* mcp.delegateTask(scopeOf(), {
+                  task: "Check this",
+                  target: cxTarget,
+                  clientRequestId: "codex-req",
+                })).childThreadId,
+                c1.childThreadId,
+              );
+              const l1 = yield* mcp.delegateTask(scopeOf(), {
+                task: "  Logical  ",
+                target: cxTarget,
+                logicalRequestId: "log-trim",
+              });
+              assert.strictEqual(
+                (yield* mcp.delegateTask(scopeOf(), {
+                  task: "Logical",
+                  target: cxTarget,
+                  logicalRequestId: "log-trim",
+                })).childThreadId,
+                l1.childThreadId,
+              );
+              const pubTrial = yield* mcp.delegateTask(scopeOf(), {
+                task: "Public trial",
+                target: {
+                  providerInstanceId: OC,
+                  model: MODEL,
+                  options: opts("opencode-trial-ro", "high"),
+                },
+                isolation: "worktree",
+                baseCommit,
+                clientRequestId: "pub-1",
+              });
+              assert.isNotNull(pubTrial.childThreadId);
+              const ordinary = yield* mcp.delegateTask(scopeOf(), {
+                task: "Plain OpenCode",
+                target: { providerInstanceId: OC, model: MODEL },
+                clientRequestId: "plain-opencode",
+              });
+              assert.isNotNull(ordinary.childThreadId);
+            }).pipe(Effect.withTracer(tracer));
+            assert.strictEqual(switchReads, 0);
+            assert.strictEqual(yield* failMsg(privReq("early-db-err")), "private-check-failed");
+            assert.lengthOf((yield* orch.getThreadProjection(CALLER)).subagents, 4);
+          }),
+      ),
+  );
+
+  it.effect(
+    "replays a recorded private admission from stored facts without a catalog or private files",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dbDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-priv-f2-db-" });
+        const dbPath = path.join(dbDir, "state.sqlite");
+        yield* withPrivateFx(
+          { remoteUrl: "https://github.com/example/app.git", databasePath: dbPath },
+          ({ mcp, orch, home, policyFile, stateDir, stage, privReq }) =>
+            Effect.gen(function* () {
+              yield* stage("f2-replay");
+              const req = privReq("f2-replay");
+              const first = yield* mcp.delegateTask(scopeOf("s1"), req);
+
+              // Same options in another order is the same request.
+              const reversed = yield* mcp.delegateTask(scopeOf("s2"), {
+                ...req,
+                target: {
+                  ...PRIV_TARGET,
+                  options: [
+                    { id: "variant", value: "high" },
+                    { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: OPENCODE_PRIVATE_SANDBOX_MODE },
+                  ],
+                },
+              });
+              assert.deepStrictEqual(
+                [reversed.taskId, reversed.childThreadId],
+                [first.taskId, first.childThreadId],
+              );
+
+              yield* fs.chmod(policyFile, 0o000);
+              yield* fs.chmod(stateDir, 0o000);
+              const runWithNewService = (nextProviders: ReadonlyArray<ServerProvider>) => {
+                const nextBase = McpToolkitSupport.makeMcpTestBaseLayer({
+                  prefix: "t3-priv-f2-next-",
+                  name: "priv-f2-next",
+                  environmentDescriptor: { ...defaultEnvDescriptor, environmentId: ENV },
+                  databaseLayer: SqlitePersistence.layerFromPath(dbPath).pipe(
+                    Layer.provide(NodeServices.layer),
+                  ),
+                  adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([
+                    makeStubAdapter(CX, ProviderDriverKind.make("codex")),
+                  ]),
+                  settings: {
+                    providerInstances: {
+                      [CX]: { driver: ProviderDriverKind.make("codex"), enabled: true },
+                    },
+                  },
+                });
+                const nextLayer = Layer.fresh(
+                  layerOrchestratorMcp({ providers: nextProviders }).pipe(
+                    Layer.provideMerge(nextBase),
+                  ),
+                );
+                return Effect.flatMap(OrchestratorMcpService.OrchestratorMcpService, (nextMcp) =>
+                  nextMcp.delegateTask(scopeOf("after-restart"), req),
+                ).pipe(
+                  Effect.provide(nextLayer, { local: true }),
+                  Effect.provideService(HostProcess.HomeDirectory, home),
+                );
+              };
+
+              yield* Effect.gen(function* () {
+                const missingProvider = yield* runWithNewService([prov(CX, "codex", "gpt-5.4")]);
+                assert.deepStrictEqual(
+                  [missingProvider.taskId, missingProvider.childThreadId],
+                  [first.taskId, first.childThreadId],
+                );
+                const missingModel = yield* runWithNewService([
+                  prov(CX, "codex", "gpt-5.4"),
+                  prov(OC, "opencode", "opencode-go/other-model"),
+                ]);
+                assert.deepStrictEqual(
+                  [missingModel.taskId, missingModel.childThreadId],
+                  [first.taskId, first.childThreadId],
+                );
+                assert.lengthOf((yield* orch.getThreadProjection(CALLER)).subagents, 1);
+              }).pipe(
+                Effect.ensuring(
+                  Effect.all([fs.chmod(policyFile, 0o600), fs.chmod(stateDir, 0o700)]).pipe(
+                    Effect.ignore,
+                  ),
+                ),
+              );
+            }),
+        );
+      }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect(
+    "refuses another advertised OpenCode model and a custom enabled OpenCode instance before spending",
+    () => {
+      const OC_CUSTOM = ProviderInstanceId.make("opencode-custom");
+      const OTHER_MODEL = "opencode-go/other-advertised";
+      return withPrivateFx(
+        {
+          remoteUrl: "https://github.com/example/app.git",
+          providers: [
+            prov(CX, "codex", "gpt-5.4"),
+            prov(OC, "opencode", MODEL, [OTHER_MODEL]),
+            prov(OC_CUSTOM, "opencode", MODEL),
+          ],
+          extraAdapters: [makeStubAdapter(OC_CUSTOM, ProviderDriverKind.make("opencode"))],
+          extraProviderInstances: {
+            [OC_CUSTOM]: { driver: ProviderDriverKind.make("opencode"), enabled: true },
+          },
+        },
+        ({ fs, stage, privReq, failMsg }) =>
+          Effect.gen(function* () {
+            const otherModelStaged = yield* stage("f4-other-model");
+            assert.strictEqual(
+              yield* failMsg(
+                privReq("f4-other-model", {
+                  target: { ...PRIV_TARGET, model: OTHER_MODEL },
+                }),
+              ),
+              "receipt-mismatch",
+            );
+            assert.deepStrictEqual(
+              [
+                yield* fs.exists(otherModelStaged.waitingPath),
+                yield* fs.exists(otherModelStaged.usedPath),
+              ],
+              [true, false],
+            );
+
+            const customInstStaged = yield* stage("f4-custom-inst");
+            assert.strictEqual(
+              yield* failMsg(
+                privReq("f4-custom-inst", {
+                  target: { ...PRIV_TARGET, providerInstanceId: OC_CUSTOM },
+                }),
+              ),
+              "receipt-mismatch",
+            );
+            assert.deepStrictEqual(
+              [
+                yield* fs.exists(customInstStaged.waitingPath),
+                yield* fs.exists(customInstStaged.usedPath),
+              ],
+              [true, false],
+            );
+          }),
+      );
+    },
+  );
+
+  it.effect(
+    "keeps caller-read failures and private wait wake-policy warnings inside the fixed-word boundary",
+    () =>
+      Effect.gen(function* () {
+        const secretCaller = "secret-caller-db-boom";
+        let failCallerRead = true;
+        yield* withPrivateFx(
+          {
+            remoteUrl: "https://github.com/example/app.git",
+            wrapThreads: (real) => ({
+              ...real,
+              getThreadRecords: (threadId, fields, filter) =>
+                failCallerRead && threadId === CALLER
+                  ? Effect.fail(
+                      new OrchestratorProjectionError({
+                        threadId,
+                        cause: new Error(secretCaller),
+                      }),
+                    )
+                  : real.getThreadRecords(threadId, fields, filter),
+            }),
+          },
+          ({ mcp, logs, privReq }) =>
+            Effect.gen(function* () {
+              const privErr = yield* mcp
+                .delegateTask(scopeOf("s1"), privReq("f5-caller-priv"))
+                .pipe(Effect.flip);
+              assert.deepStrictEqual(
+                [privErr.code, privErr.message],
+                ["invalid_request", "private-check-failed"],
+              );
+              const out = `${privErr.message} ${logs.join("\n")}`;
+              assert.isFalse(
+                [CALLER, secretCaller, "Unable to"].some((s) => out.includes(s)),
+                out,
+              );
+
+              // Non-private call keeps generic caller-read error.
+              const pubErr = yield* mcp
+                .delegateTask(scopeOf("s1"), {
+                  task: "Normal task",
+                  target: { providerInstanceId: CX, model: "gpt-5.4" },
+                })
+                .pipe(Effect.flip);
+              assert.include(pubErr.message, "Unable to read thread");
+              failCallerRead = false;
+            }),
+        );
+
+        const secretWake = "secret-wake-policy-boom";
+        const waitSubscribed = yield* Deferred.make<void>();
+        yield* withPrivateFx(
+          {
+            remoteUrl: "https://github.com/example/app.git",
+            wrapThreads: (real) => ({
+              ...real,
+              streamStoredEventsFrom: (input) =>
+                Stream.unwrap(
+                  Deferred.succeed(waitSubscribed, undefined).pipe(
+                    Effect.as(real.streamStoredEventsFrom(input)),
+                  ),
+                ),
+              dispatch: (cmd) =>
+                cmd.type === "delegated_task.wake-policy"
+                  ? Effect.fail(
+                      new OrchestratorProjectionError({
+                        threadId: CALLER,
+                        cause: new Error(secretWake),
+                      }),
+                    )
+                  : real.dispatch(cmd),
+            }),
+          },
+          ({ mcp, logs, stage, privReq }) =>
+            Effect.gen(function* () {
+              yield* stage("f5-wake");
+              const waitFiber = yield* mcp
+                .delegateTask(scopeOf("s1"), privReq("f5-wake", { mode: "wait", timeoutMs: 100 }))
+                .pipe(Effect.forkChild);
+              yield* Deferred.await(waitSubscribed);
+              yield* TestClock.adjust("200 millis");
+              const res = yield* Fiber.join(waitFiber);
+              assert.isTrue(res.waitTimedOut);
+              const combined = logs.join("\n");
+              assert.include(combined, "private-check-failed");
+              assert.isFalse(
+                [res.taskId, secretWake, "wake-policy-failed"].some((s) => combined.includes(s)),
+                combined,
+              );
+            }),
+        );
+      }),
+  );
+
+  it.effect(
+    "refuses ill-formed UTF-16 private tasks after the switch check without spending while keeping public tasks unchanged",
+    () =>
+      Effect.gen(function* () {
+        const illFormed = "Rename \uD800 label.\n";
+        assert.isFalse(illFormed.isWellFormed());
+        yield* withPrivateFx(
+          { remoteUrl: "https://github.com/example/app.git", withPolicy: false },
+          ({ failMsg, privReq }) =>
+            Effect.gen(function* () {
+              assert.strictEqual(
+                yield* failMsg(privReq("f7-off", { task: illFormed })),
+                "private-off",
+              );
+            }),
+        );
+        yield* withPrivateFx(
+          { remoteUrl: "https://github.com/example/app.git" },
+          ({ mcp, fs, stage, privReq, failMsg }) =>
+            Effect.gen(function* () {
+              const staged = yield* stage("f7-on");
+              assert.strictEqual(
+                yield* failMsg(privReq("f7-on", { task: illFormed })),
+                "receipt-mismatch",
+              );
+              assert.deepStrictEqual(
+                [yield* fs.exists(staged.waitingPath), yield* fs.exists(staged.usedPath)],
+                [true, false],
+              );
+              // Public Codex call accepts ill-formed text unchanged.
+              const pub = yield* mcp.delegateTask(scopeOf("s1"), {
+                task: illFormed,
+                target: { providerInstanceId: CX, model: "gpt-5.4" },
+                clientRequestId: "f7-pub",
+              });
+              assert.isNotNull(pub.childThreadId);
+            }),
+        );
+      }),
+  );
+
+  it.effect(
+    "reads stored workspace root without folder scan or enrichment when off and before spend when on",
+    () =>
+      Effect.gen(function* () {
+        const forbidden = (name: string) =>
+          name === "ProjectService.hydrate" ||
+          name === "ProjectService.syncFolders" ||
+          name === "WorkspaceFolders.discover" ||
+          name.startsWith("ProjectEnrichmentService.");
+        const captureSpans = () => {
+          const seen: Array<string> = [];
+          const tracer = Tracer.make({
+            span(options) {
+              if (forbidden(options.name)) seen.push(options.name);
+              return new Tracer.NativeSpan(options);
+            },
+          });
+          return { seen, tracer };
+        };
+        const makeStale = (
+          enrichment: ProjectEnrichmentService.ProjectEnrichmentService["Service"],
+          repoDir: string,
+        ) =>
+          Effect.gen(function* () {
+            yield* TestClock.adjust("35 seconds");
+            yield* enrichment.invalidate([repoDir]);
+            yield* Effect.yieldNow;
+          });
+
+        yield* withPrivateFx(
+          { remoteUrl: "https://github.com/example/app.git", withPolicy: false },
+          ({ mcp, enrichment, repoDir, privReq }) =>
+            Effect.gen(function* () {
+              yield* makeStale(enrichment, repoDir);
+              const { seen, tracer } = captureSpans();
+              const err = yield* mcp
+                .delegateTask(scopeOf("s1"), privReq("f8-off"))
+                .pipe(Effect.withTracer(tracer), Effect.flip);
+              yield* Effect.yieldNow;
+              assert.strictEqual(err.message, "private-off");
+              assert.deepStrictEqual(seen, []);
+            }),
+        );
+
+        // Feature ON: no hydrate/scan/enrichment on pre-spend refusal or before receipt spend.
+        yield* withPrivateFx(
+          { remoteUrl: "https://github.com/example/app.git" },
+          ({ mcp, enrichment, repoDir, stage, privReq }) =>
+            Effect.gen(function* () {
+              yield* makeStale(enrichment, repoDir);
+              const refused = captureSpans();
+              const err = yield* mcp
+                .delegateTask(scopeOf("s1"), privReq("f8-bad-base", { baseCommit: "0".repeat(40) }))
+                .pipe(Effect.withTracer(refused.tracer), Effect.flip);
+              yield* Effect.yieldNow;
+              assert.strictEqual(err.message, "receipt-mismatch");
+              assert.deepStrictEqual(refused.seen, []);
+
+              yield* enrichment.invalidate([repoDir]);
+              yield* Effect.yieldNow;
+              yield* stage("f8-on-spend");
+              const beforeSpend = captureSpans();
+              let seenBeforeSpend: ReadonlyArray<string> = ["not-reached"];
+              const ok = yield* mcp.delegateTask(scopeOf("s1"), privReq("f8-on-spend")).pipe(
+                Effect.provideService(OpenCodePrivateAdmissionTestHooks, {
+                  beforeLink: () => {
+                    seenBeforeSpend = [...beforeSpend.seen];
+                  },
+                }),
+                Effect.withTracer(beforeSpend.tracer),
+              );
+              assert.isNotNull(ok.childThreadId);
+              assert.deepStrictEqual(seenBeforeSpend, []);
+            }),
+        );
+      }),
+  );
+
+  it.effect("refuses explicit private remote calls before provider, project, or peer reads", () =>
+    Effect.gen(function* () {
+      const peer = EnvironmentId.make("environment:peer-r1");
+      let providerListCalls = 0;
+      let projectReadCalls = 0;
+      let peerCalls = 0;
+      const makeOpts = (withPolicy: boolean): PrivateFxOpts => ({
+        remoteUrl: "https://github.com/example/app.git",
+        withPolicy,
+        wrapProviderRegistry: (real) =>
+          ProviderRegistry.ProviderRegistry.of({
+            ...real,
+            getProviders: Effect.sync(() => (providerListCalls += 1)).pipe(
+              Effect.andThen(real.getProviders),
+            ),
+          }),
+        wrapProjects: (real) =>
+          ProjectService.ProjectService.of({
+            ...real,
+            getById: (id, optsArg) =>
+              Effect.sync(() => (projectReadCalls += 1)).pipe(
+                Effect.andThen(real.getById(id, optsArg)),
+              ),
+            getWorkspaceRoot: (id, optsArg) =>
+              Effect.sync(() => (projectReadCalls += 1)).pipe(
+                Effect.andThen(real.getWorkspaceRoot(id, optsArg)),
+              ),
+          }),
+        wrapRemoteDelegation: (real) => ({
+          ...real,
+          resolveProject: (...args) =>
+            Effect.sync(() => (peerCalls += 1)).pipe(Effect.andThen(real.resolveProject(...args))),
+          delegate: (...args) =>
+            Effect.sync(() => (peerCalls += 1)).pipe(Effect.andThen(real.delegate(...args))),
+        }),
+      });
+      for (const withPolicy of [false, true]) {
+        yield* withPrivateFx(makeOpts(withPolicy), ({ failMsg, privReq }) =>
+          Effect.gen(function* () {
+            const target = { ...PRIV_TARGET, environmentId: peer };
+            const expected = withPolicy ? "receipt-mismatch" : "private-off";
+            assert.strictEqual(yield* failMsg(privReq("remote", { target })), expected);
+            assert.strictEqual(
+              yield* failMsg(privReq("remote-both-ids", { target, logicalRequestId: "remote" })),
+              expected,
+            );
+            assert.deepStrictEqual([providerListCalls, projectReadCalls, peerCalls], [0, 0, 0]);
+          }),
+        );
+      }
+      yield* withPrivateFx(makeOpts(false), ({ mcp }) =>
+        Effect.gen(function* () {
+          yield* mcp
+            .delegateTask(scopeOf(), {
+              task: "Ordinary remote task",
+              target: { environmentId: peer, providerInstanceId: OC, model: "gpt-5.4" },
+              clientRequestId: "ordinary-remote",
+            })
+            .pipe(Effect.flip);
+          assert.deepStrictEqual([providerListCalls, peerCalls], [0, 1]);
+        }),
+      );
+    }),
+  );
+
+  it.effect("refuses inherited private mode before local dispatch or peer contact", () => {
+    const caller = IdAllocator.derive.delegatedTaskThread({
+      commandId: CommandId.make(`command:opencode-private:delegate-task:${"b".repeat(64)}`),
+    });
+    return withPrivateFx(
+      {
+        withPolicy: false,
+        callerThreadId: caller,
+        callerModelSelection: { instanceId: OC, model: MODEL, options: PRIV_TARGET.options },
+        providers: [providers[0]!, { ...providers[1]!, models: [] }],
+        wrapRemoteDelegation: (real) => ({
+          ...real,
+          resolveProject: () => Effect.die("Unexpected peer project lookup."),
+        }),
+      },
+      ({ mcp, orch }) =>
+        Effect.gen(function* () {
+          for (const extra of [
+            {},
+            { target: { environmentId: EnvironmentId.make("peer") } },
+            {
+              target: {
+                environmentId: EnvironmentId.make("peer"),
+                driverKind: ProviderDriverKind.make("opencode"),
+              },
+              logicalRequestId: "inherited-peer",
+            },
+          ]) {
+            const fail = yield* mcp
+              .delegateTask(scopeOf("s1", caller, OC), {
+                task: "Ordinary task",
+                ...extra,
+              })
+              .pipe(Effect.flip);
+            assert.deepStrictEqual(
+              [fail.code, fail.message],
+              ["invalid_request", "receipt-missing"],
+            );
+          }
+          assert.lengthOf((yield* orch.getThreadProjection(caller)).subagents, 0);
+        }),
+    );
+  });
+
+  it.effect(
+    "refuses a recorded private request with both IDs and lets an ordinary receipt replay during a wait",
+    () =>
+      withPrivateFx(
+        {
+          remoteUrl: "https://github.com/uitgwilliams/t3code.git",
+          policyRepo: "uitgwilliams/t3code",
+        },
+        ({ mcp, orch, stage, privReq, failMsg }) =>
+          Effect.gen(function* () {
+            yield* stage("r3-overlap");
+            const admitted = yield* mcp.delegateTask(scopeOf("s1"), privReq("r3-overlap"));
+            assert.isNotNull(admitted.childThreadId);
+            assert.strictEqual(
+              yield* failMsg(privReq("r3-overlap", { logicalRequestId: "r3-log-priv" })),
+              "receipt-reused",
+            );
+            assert.lengthOf((yield* orch.getThreadProjection(CALLER)).subagents, 1);
+
+            const waitFiber = yield* mcp
+              .delegateTask(scopeOf("s3"), {
+                task: "Ordinary wait task",
+                target: { providerInstanceId: CX, model: "gpt-5.4" },
+                clientRequestId: "r3-ord-wait",
+                mode: "wait",
+                timeoutMs: 30_000,
+              })
+              .pipe(Effect.forkChild);
+            for (let i = 0; i < 10; i++) yield* Effect.yieldNow;
+            const fastRepeat = yield* mcp.delegateTask(scopeOf("s3"), {
+              task: "Ordinary wait task",
+              target: { providerInstanceId: CX, model: "gpt-5.4" },
+              clientRequestId: "r3-ord-wait",
+            });
+            assert.isNotNull(fastRepeat.childThreadId);
+            assert.isUndefined(waitFiber.pollUnsafe());
+            yield* Fiber.interrupt(waitFiber);
+          }),
+      ),
+  );
+
+  it.effect(
+    "refuses an advertised variant that does not match the receipt effort format before spending",
+    () => {
+      const ocWithBadVariant: ServerProvider = {
+        ...prov(OC, "opencode", MODEL),
+        models: [
+          {
+            slug: MODEL,
+            name: MODEL,
+            isCustom: false,
+            capabilities: {
+              optionDescriptors: [
+                {
+                  id: "variant",
+                  label: "Reasoning",
+                  type: "select",
+                  options: [
+                    { id: "high", label: "high" },
+                    { id: "High", label: "High" },
+                  ],
+                  currentValue: "high",
+                },
+              ],
+            },
+          },
+        ],
+      };
+      return withPrivateFx(
+        {
+          remoteUrl: "https://github.com/example/app.git",
+          providers: [prov(CX, "codex", "gpt-5.4"), ocWithBadVariant],
+        },
+        ({ fs, stage, privReq, failMsg }) =>
+          Effect.gen(function* () {
+            const staged = yield* stage("r5-bad-variant");
+            assert.strictEqual(
+              yield* failMsg(
+                privReq("r5-bad-variant", {
+                  target: {
+                    ...PRIV_TARGET,
+                    options: opts(OPENCODE_PRIVATE_SANDBOX_MODE, "High"),
+                  },
+                }),
+              ),
+              "receipt-mismatch",
+            );
+            assert.deepStrictEqual(
+              [yield* fs.exists(staged.waitingPath), yield* fs.exists(staged.usedPath)],
+              [true, false],
+            );
+          }),
+      );
+    },
+  );
+
+  it.effect(
+    "rejects private receipts when effective Git configuration differs from raw local origin",
+    () =>
+      Effect.gen(function* () {
+        const PUB = "https://github.com/uitgwilliams/t3code.git";
+        const REWRITTEN = "https://github.com/example/rewritten.git";
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cfgDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-r8-gitconfig-" });
+        const globalCfg = path.join(cfgDir, "global.gitconfig");
+        yield* fs.writeFileString(globalCfg, `[url "${REWRITTEN}"]\n\tinsteadOf = ${PUB}\n`);
+
+        const rewriteEnvs: ReadonlyArray<readonly [string, NodeJS.ProcessEnv]> = [
+          [
+            "GIT_CONFIG_COUNT rewrite",
+            {
+              GIT_CONFIG_COUNT: "1",
+              GIT_CONFIG_KEY_0: `url.${REWRITTEN}.insteadOf`,
+              GIT_CONFIG_VALUE_0: PUB,
+            },
+          ],
+          [
+            "GIT_CONFIG_PARAMETERS rewrite",
+            {
+              GIT_CONFIG_PARAMETERS: `'url.${REWRITTEN}.insteadOf=${PUB}'`,
+            },
+          ],
+          [
+            "GIT_CONFIG_GLOBAL rewrite",
+            {
+              GIT_CONFIG_GLOBAL: globalCfg,
+            },
+          ],
+        ];
+        for (const [label, extraEnv] of rewriteEnvs) {
+          yield* withPrivateFx(
+            { remoteUrl: PUB, policyRepo: "uitgwilliams/t3code" },
+            ({ mcp, privReq, stage, fs }) =>
+              Effect.scoped(
+                Effect.gen(function* () {
+                  yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+                  for (const [name, value] of Object.entries(extraEnv)) vi.stubEnv(name, value);
+                  const receipt = yield* stage("r8-env-rewrite");
+                  const err = yield* mcp
+                    .delegateTask(scopeOf(), privReq("r8-env-rewrite"))
+                    .pipe(Effect.flip);
+                  assert.deepStrictEqual(
+                    [err.code, err.message],
+                    ["invalid_request", "receipt-mismatch"],
+                    label,
+                  );
+                  assert.isTrue(yield* fs.exists(receipt.waitingPath));
+                  assert.isFalse(yield* fs.exists(receipt.usedPath));
+                }),
+              ),
+          );
+        }
+
+        // Private repo with env rewrite to public URL and GIT_DIR pointing at a public repo still refuses the receipt.
+        const pubRepoDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-r8-pubrepo-" });
+        yield* withPrivateFx(
+          { remoteUrl: "https://github.com/example/app.git", policyRepo: "uitgwilliams/t3code" },
+          ({ mcp, gitDriver, privReq, stage, fs }) =>
+            Effect.gen(function* () {
+              for (const args of [
+                ["init", "-q", "-b", "main"],
+                ["remote", "add", "origin", PUB],
+              ]) {
+                yield* gitDriver.execute({ operation: "r8-pub-init", cwd: pubRepoDir, args });
+              }
+              yield* Effect.addFinalizer(() => Effect.sync(() => vi.unstubAllEnvs()));
+              vi.stubEnv("GIT_DIR", path.join(pubRepoDir, ".git"));
+              vi.stubEnv("GIT_WORK_TREE", pubRepoDir);
+              vi.stubEnv("GIT_CONFIG_COUNT", "1");
+              vi.stubEnv("GIT_CONFIG_KEY_0", `url.${PUB}.insteadOf`);
+              vi.stubEnv("GIT_CONFIG_VALUE_0", "https://github.com/example/app.git");
+              const receipt = yield* stage("r8-spoof-dir");
+              const err = yield* mcp
+                .delegateTask(scopeOf(), privReq("r8-spoof-dir"))
+                .pipe(Effect.flip);
+              assert.deepStrictEqual(
+                [err.code, err.message],
+                ["invalid_request", "receipt-mismatch"],
+              );
+              assert.isTrue(yield* fs.exists(receipt.waitingPath));
+              assert.isFalse(yield* fs.exists(receipt.usedPath));
+            }),
+        );
+      }).pipe(Effect.provide(Layer.merge(NodeServices.layer, NodeCrypto.layer))),
   );
 });
