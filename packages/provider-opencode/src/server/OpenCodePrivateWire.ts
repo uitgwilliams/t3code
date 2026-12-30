@@ -242,7 +242,7 @@ function keys(value: JsonObject, required: readonly string[], optional: readonly
 // Check decoded keys before inserting them. JSON.parse alone would silently keep the last one.
 function parseJson(input: string): unknown {
   const whitespace = /[\x20\t\r\n]*/y;
-  const primitive = /(?:true|false|null|-?(?:0|[1-9][0-9]*))/y;
+  const primitive = /(?:true|false|null|0|-?[1-9][0-9]*)/y;
   const stringDelimiter = /["\\\x00-\x1f]/g;
   let offset = 0;
 
@@ -369,6 +369,17 @@ function workspacePath(value: unknown): string {
   return path;
 }
 
+function checkWorkspacePattern(value: string): void {
+  const pattern = value.startsWith("!") ? value.slice(1) : value;
+  requireWire(pattern.length > 0 && pattern.trim() === pattern && !pattern.startsWith("~"));
+  requireWire(
+    !pattern.startsWith("/") || pattern === "/workspace" || pattern.startsWith("/workspace/"),
+  );
+  requireWire(!/[\\:|\x00-\x1f\x7f-\x9f\u2028\u2029]/u.test(pattern));
+  // Refuse ambiguous brace alternatives and dot pairs, even in otherwise harmless patterns.
+  requireWire(!pattern.includes("..") && !/[{,][./~,}]|\.[,}]/u.test(pattern));
+}
+
 function toolName(value: unknown): string {
   const name = string(value);
   requireWire(ALLOWED_TOOLS.has(name));
@@ -394,6 +405,9 @@ function toolArguments(name: string, source: string): string {
     switch (spec.type) {
       case "string": {
         const text = key === "path" ? workspacePath(value) : string(value);
+        if ((name === "glob" && key === "pattern") || (name === "grep" && key === "include")) {
+          checkWorkspacePattern(text);
+        }
         requireWire(!("minLength" in spec) || text.length >= spec.minLength);
         checked[key] = text;
         break;
@@ -434,7 +448,7 @@ function requestMessages(value: unknown) {
     if (role === "user" || role === "system") {
       keys(message, ["role", "content"]);
       const content = string(message.content);
-      requireWire(role !== "system" || !content.startsWith(TITLE_PREFIX));
+      requireWire(role !== "system" || !content.includes(TITLE_PREFIX));
       return { role, content };
     }
 

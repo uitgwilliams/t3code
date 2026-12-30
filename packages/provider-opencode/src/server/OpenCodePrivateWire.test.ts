@@ -120,6 +120,7 @@ it.each([
   ["malformed string escape", requestBody.replace("Change the example.", "\\q")],
   ["trailing comma", requestBody.replace('"include_usage":true}', '"include_usage":true,}')],
   ["noncanonical number", requestBody.replace("256000", "256000.00000000000001")],
+  ["negative zero", JSON.stringify(request(history("read", '{"path":".","offset":-0}')))],
   [
     "too deep",
     requestBody.replace(
@@ -176,6 +177,20 @@ it.each([
   expect(checkPrivateRequest(encoder.encode(JSON.stringify(request(overrides))))).toStrictEqual(
     requestRefused,
   );
+});
+
+it.each([" ", "\n", "Instructions.\n\n"])("request refuses a title with prefix %j", (prefix) => {
+  const messages = [{ ...titleSystem, content: prefix + titleSystem.content }, user];
+  expect(checkPrivateRequest(encoder.encode(JSON.stringify(request({ messages }))))).toStrictEqual(
+    requestRefused,
+  );
+});
+
+it("keeps title text in user and tool messages", () => {
+  const content = `Example: ${titleSystem.content}`;
+  const messages = [{ ...user, content }, assistant(call()), { ...result(), content }];
+  const input = JSON.stringify(request({ messages }));
+  expect(expectStable(checkPrivateRequest, input)).toBe(input);
 });
 
 it.each(["changed", "schema changed", "reordered", "added", "missing"])(
@@ -278,6 +293,85 @@ it.each([
   expect(checkPrivateReply(encoder.encode(toolReply(name, args)))).toStrictEqual(replyRefused);
 });
 
+function workspacePatterns(pattern: string) {
+  return [
+    ["glob", JSON.stringify({ pattern })],
+    ["grep", JSON.stringify({ pattern: "../example: x|y", include: pattern })],
+  ] as const;
+}
+
+it.each([
+  "**/*.ts",
+  "*.{ts,tsx}",
+  "src/**/*.{test,spec}.ts",
+  "{src,test/unit}/**",
+  "./src/**",
+  "/workspace/src/**",
+  "/workspace",
+  "!**/dist/**",
+  ".github/**",
+  "[a-z]*.md",
+])("both directions keep workspace pattern %j", (pattern) => {
+  for (const [name, args] of workspacePatterns(pattern)) {
+    const input = JSON.stringify(request(history(name, args)));
+    expect(expectStable(checkPrivateRequest, input)).toBe(input);
+    const reply = toolReply(name, args);
+    expect(expectStable(checkPrivateReply, reply)).toBe(reply);
+  }
+});
+
+it.each([
+  "",
+  "!",
+  " **/*.ts",
+  "**/*.ts ",
+  "! **/*.ts",
+  "a\\..\\b",
+  "src\\file",
+  "src:example",
+  "src|test",
+  "a\u0000b",
+  "*\u0000*",
+  "a\u007fb",
+  "a\u0085b",
+  "a\u2028b",
+  "a\u2029b",
+  "../../outside/**/*",
+  "../data/**/*",
+  "../../**",
+  "/proc/self/environ",
+  "/data/**/*",
+  "/etc/**",
+  "!/etc/**",
+  "/workspace-other/**",
+  "~/.ssh/*",
+  "!~/**",
+  "{..,src}/**",
+  "{..,src}/*.ts",
+  "src/{../../etc,foo}/*",
+  ".{.,a}/**",
+  ".{,a}./**",
+  "{x/.,b}./**",
+  "{,a}/etc/**",
+  "{src,{test,}}/**",
+  "{src,{test,/other}}/**",
+  "{src,{test,~other}}/**",
+  "*{.ts,.tsx}",
+  "[...slug]",
+])("both directions refuse workspace pattern %j", (pattern) => {
+  for (const [name, args] of workspacePatterns(pattern)) {
+    expect
+      .soft(
+        checkPrivateRequest(encoder.encode(JSON.stringify(request(history(name, args))))),
+        `${name} request`,
+      )
+      .toStrictEqual(requestRefused);
+    expect
+      .soft(checkPrivateReply(encoder.encode(toolReply(name, args))), `${name} reply`)
+      .toStrictEqual(replyRefused);
+  }
+});
+
 it.each([
   ["BOM", "\uFEFF" + textReply],
   ["event field", "event: other\n" + textReply],
@@ -304,6 +398,7 @@ it.each([
   ["wrong model", start.replace(model, "other") + finish + done],
   ["two choices", frame({ choices: [choice({}, "stop"), choice({}, "stop")] }) + done],
   ["wrong index", frame({ choices: [{ ...choice({}, "stop"), index: 1 }] }) + done],
+  ["negative zero", textReply.replace('"index":0', '"index":-0')],
   [
     "unknown choice field",
     frame({ choices: [{ ...choice({}), extra: "marker" }] }) + finish + done,
@@ -405,6 +500,14 @@ it("accepts empty choices for final usage and normalizes finish-inline usage", (
       start + text + frame({ ...envelope, choices: [choice({}, "stop")], usage }) + done,
     ),
   ).toBe(standard);
+});
+
+it("drops null usage and refuses false usage on a non-final frame", () => {
+  const nonfinal = { ...envelope, choices: [choice({ content: "Done." })] };
+  const withNull = start + frame({ ...nonfinal, usage: null }) + finish + done;
+  const withFalse = start + frame({ ...nonfinal, usage: false }) + finish + done;
+  expect(expectStable(checkPrivateReply, withNull)).toBe(textReply);
+  expect(checkPrivateReply(encoder.encode(withFalse))).toStrictEqual(replyRefused);
 });
 
 it("refuses malformed UTF-8 in both directions", () => {
