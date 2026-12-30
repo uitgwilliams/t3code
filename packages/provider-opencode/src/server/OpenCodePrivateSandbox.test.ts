@@ -1,7 +1,9 @@
 // oxlint-disable effecttsgo/node-builtin-import -- The probes exercise real Linux namespaces and host Unix listeners.
+import type * as NodeChildProcess from "node:child_process";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
+import * as NodeModule from "node:module";
 import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 
@@ -10,6 +12,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
+import { vi } from "vite-plus/test";
 
 import * as Sandbox from "./OpenCodePrivateSandbox.ts";
 
@@ -330,6 +333,23 @@ async function probePin(folder: string, source: string) {
   return { path, sha256: NodeCrypto.createHash("sha256").update(source).digest("hex") };
 }
 
+async function readDiagnostic(path: string) {
+  try {
+    await using file = await NodeFSP.open(path, "r");
+    const buffer = Buffer.alloc(2048);
+    const { size } = await file.stat();
+    const { bytesRead } = await file.read(
+      buffer,
+      0,
+      buffer.length,
+      Math.max(0, size - buffer.length),
+    );
+    return buffer.toString("utf8", 0, bytesRead).trimEnd();
+  } catch {
+    return "";
+  }
+}
+
 const useFixture = Effect.gen(function* () {
   const cleanup = yield* Effect.acquireRelease(
     Effect.sync(() => new AsyncDisposableStack()),
@@ -356,9 +376,35 @@ it.live.skipIf(!canRunSandbox)(
         );
       });
 
-      const sandbox = yield* Sandbox.start({ ...job.input, pinnedBinary });
-      job.closeAcceptLoop();
+      const stderrPath = NodePath.join(job.input.jobDirectory, "sandbox-stderr");
       yield* Effect.gen(function* () {
+        const childProcess: typeof NodeChildProcess = NodeModule.createRequire(import.meta.url)(
+          "node:child_process",
+        );
+        const { spawn } = childProcess;
+        using _sync = { [Symbol.dispose]: NodeModule.syncBuiltinESMExports };
+        using _spawn = vi
+          .spyOn(childProcess, "spawn")
+          .mockImplementation((command, args, options) => {
+            if (
+              command !== "/usr/bin/bwrap" ||
+              !Array.isArray(options?.stdio) ||
+              options.stdio[2] !== "ignore"
+            ) {
+              return spawn(command, args, options);
+            }
+            const stderr = NodeFS.openSync(stderrPath, "wx", 0o600);
+            try {
+              const stdio = [...options.stdio];
+              stdio[2] = stderr;
+              return spawn(command, args, { ...options, stdio });
+            } finally {
+              NodeFS.closeSync(stderr);
+            }
+          });
+        NodeModule.syncBuiltinESMExports();
+        const sandbox = yield* Sandbox.start({ ...job.input, pinnedBinary });
+        job.closeAcceptLoop();
         yield* sandbox.ready.pipe(Effect.timeout("8 seconds"));
         assert.equal(
           yield* Effect.tryPromise({
@@ -371,11 +417,17 @@ it.live.skipIf(!canRunSandbox)(
         yield* sandbox.exited;
       }).pipe(
         Effect.catch((error) =>
-          Effect.promise(() => job.read("private/state/probe-error").catch(() => "")).pipe(
-            Effect.flatMap((trace) =>
-              trace
-                ? new ProbeFailure({ message: trace.trimEnd(), cause: error })
-                : Effect.fail(error),
+          Effect.promise(async () => {
+            const [stderr, trace] = await Promise.all([
+              readDiagnostic(stderrPath),
+              readDiagnostic(NodePath.join(job.input.jobDirectory, "private/state/probe-error")),
+            ]);
+            return [stderr && `Sandbox stderr:\n${stderr}`, trace && `Probe traceback:\n${trace}`]
+              .filter(Boolean)
+              .join("\n\n");
+          }).pipe(
+            Effect.flatMap((message) =>
+              message ? new ProbeFailure({ message, cause: error }) : Effect.fail(error),
             ),
           ),
         ),
