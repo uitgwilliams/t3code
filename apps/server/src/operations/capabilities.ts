@@ -6,4 +6,5 @@ export const capabilities = {
   hostSourcesConfigured: false,
   hostSourcesAvailable: [],
   interactiveActions: false,
+  feed: true,
 } satisfies OperationsCapabilities;
