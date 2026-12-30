@@ -510,6 +510,17 @@ const readDatabase = Effect.fn("readDatabase")(function* (
   );
 });
 
+function sharePreviousKeys(
+  previous: readonly string[] | undefined,
+  keys: readonly string[],
+): readonly string[] {
+  if (previous === undefined || keys.length === 0 || previous.length !== keys.length) return keys;
+  for (let index = 0; index < keys.length; index += 1) {
+    if (previous[index] !== keys[index]) return keys;
+  }
+  return previous;
+}
+
 function usageCandidates(
   sessionId: string,
   generations: ReadonlyArray<{ idx: number; entry: Metadata }>,
@@ -519,6 +530,7 @@ function usageCandidates(
 ): UsageCandidate[] {
   const records: UsageCandidate[] = [];
   const generationModels = new Map(generations.map(({ idx, entry }) => [idx, entry]));
+  let previousKeys: readonly string[] | undefined;
   for (const [source, entries] of [
     ["step", steps],
     ["generation", generations],
@@ -537,7 +549,8 @@ function usageCandidates(
               : "";
         const totals = usageTokens(usage);
         if (!hasUsageTokens(totals)) continue;
-        const keys = usageKeys(usage);
+        const keys = sharePreviousKeys(previousKeys, usageKeys(usage));
+        previousKeys = keys;
         const record: UsageRecord = {
           provider: "antigravity",
           sessionId,
@@ -725,6 +738,7 @@ export function decodeAntigravityUsageCache(document: unknown): Map<string, Cach
     }
     if (!valid) continue;
     const candidates: UsageCandidate[] = [];
+    let previousKeys: readonly string[] | undefined;
     for (const row of entry.c) {
       if (!Array.isArray(row) || row.length !== 13) {
         valid = false;
@@ -768,6 +782,8 @@ export function decodeAntigravityUsageCache(document: unknown): Map<string, Cach
         valid = false;
         break;
       }
+      const shared = sharePreviousKeys(previousKeys, keys);
+      previousKeys = shared;
       candidates.push({
         record: {
           provider: "antigravity",
@@ -783,11 +799,11 @@ export function decodeAntigravityUsageCache(document: unknown): Map<string, Cach
           },
           reportedCostUsd: null,
           speed: "standard",
-          dedupeKey,
+          dedupeKey: dedupeKey !== null && dedupeKey === shared[0] ? shared[0] : dedupeKey,
         },
         modelId,
         modelQuality,
-        keys,
+        keys: shared,
         timestampQuality,
       });
     }
