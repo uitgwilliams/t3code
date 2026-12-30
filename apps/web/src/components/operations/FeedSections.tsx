@@ -64,6 +64,7 @@ function finishedResultLabel(result: string, m: Messages): string {
 function buildSummarySentence(
   feed: OperationsFeed,
   finished: FinishedTodayView<OperationsFeed["sections"]["Finished"][number]>,
+  isCurrent: boolean,
   gt: GT,
   m: Messages,
 ): string {
@@ -85,7 +86,7 @@ function buildSummarySentence(
     needsYouCount === 0
       ? !needsYouComplete
         ? m(msg("What needs you could not be fully read."))
-        : feedComplete
+        : feedComplete && isCurrent
           ? m(msg("Nothing needs you."))
           : null
       : needsYouComplete
@@ -281,7 +282,8 @@ export function FeedSections({
   const waitingRows = feed.sections.Blocked;
   const runningRows = feed.sections.Running;
   const finished = finishedToday(feed.sections.Finished, now, feed.sectionComplete.Finished);
-  const summarySentence = buildSummarySentence(feed, finished, gt, m);
+  const isCurrent = checkedTime !== null && !outOfDate;
+  const summarySentence = buildSummarySentence(feed, finished, isCurrent, gt, m);
   const runningGroups = groupByProject(runningRows);
 
   return (
@@ -298,7 +300,9 @@ export function FeedSections({
         ) : (
           <p className="text-xs text-muted-foreground">{gt`Updated ${{ time: checkedTime }} ET`}</p>
         )}
-        <p className="min-w-0 text-sm wrap-anywhere text-foreground">{summarySentence}</p>
+        {summarySentence && (
+          <p className="min-w-0 text-sm wrap-anywhere text-foreground">{summarySentence}</p>
+        )}
       </div>
 
       <FeedSection

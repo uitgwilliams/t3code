@@ -156,6 +156,25 @@ it('says "Nothing needs you." when an empty "Needs you" list is complete', async
   expect(cleanText(needsYouSection.element())).toContain("Nothing here right now.");
 });
 
+it.each([
+  ["an unreadable clock", FRESH_CHECK, Number.NaN, "Last read time unknown."],
+  ["an unreadable check time", "invalid", NOW, "Last read time unknown."],
+  ["an 11-minute-old check", "2026-03-04T16:04:00Z", NOW, "Out of date. Last read 11:04 AM ET."],
+] as const)('omits "Nothing needs you." with %s', async (_, checkedAt, now, warning) => {
+  const feed: OperationsFeed = {
+    ...baseFeed,
+    sections: { "Needs you": [], Blocked: [], Running: [], Finished: [] },
+  };
+
+  await using screen = await render(<FeedSections feed={feed} checkedAt={checkedAt} now={now} />, {
+    router: "/operations",
+  });
+
+  expect(cleanText(screen.getByRole("status").element())).toBe(warning);
+  expect(cleanText(screen.container)).not.toContain("Nothing needs you.");
+  expect(screen.container.querySelector("p:empty")).toBeNull();
+});
+
 it('never says "Nothing needs you." or "Nothing here right now." for an incomplete empty "Needs you" list', async () => {
   const feed: OperationsFeed = {
     ...baseFeed,
