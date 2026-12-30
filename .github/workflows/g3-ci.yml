@@ -336,6 +336,70 @@ jobs:
         with:
           packages: bubblewrap
 
+      - name: Ensure Bubblewrap supports descriptor mounts
+        id: trial_sandbox_bwrap
+        if: ${{ steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode ')) }}
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          supports_descriptor_mounts() {
+            local help
+            help="$(/usr/bin/bwrap --help)" &&
+              grep -qE '^[[:space:]]+--bind-fd[[:space:]]' <<< "$help" &&
+              grep -qE '^[[:space:]]+--ro-bind-fd[[:space:]]' <<< "$help"
+          }
+
+          dpkg-query -W -f='Installed ${Package} ${Version}\n' bubblewrap
+          if ! supports_descriptor_mounts; then
+            echo "Upgrading bubblewrap for descriptor mounts."
+            timeout -k 10s 90s sudo -n -- env DEBIAN_FRONTEND=noninteractive \
+              apt-get -o APT::Update::Error-Mode=any update
+            timeout -k 10s 90s sudo -n -- env DEBIAN_FRONTEND=noninteractive \
+              apt-get install -y --only-upgrade --no-install-recommends bubblewrap
+            dpkg-query -W -f='Installed ${Package} ${Version}\n' bubblewrap
+            if ! supports_descriptor_mounts; then
+              echo "::error::The installed bubblewrap must support both --bind-fd and --ro-bind-fd for OpenCode private sandbox tests." >&2
+              exit 1
+            fi
+          fi
+
+      - name: Ensure OpenCode trial sandbox runtime directory
+        id: trial_sandbox_runtime
+        if: ${{ steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode ')) }}
+        timeout-minutes: 1
+        run: |
+          set -euo pipefail
+          runner_uid="$(id -u)"
+          runner_gid="$(id -g)"
+          runtime_dir="/run/user/$runner_uid"
+          status=0
+          if ! mountpoint -q -- "$runtime_dir"; then
+            if ! sudo -n -- mkdir -p -m 0700 -- "$runtime_dir" ||
+              ! sudo -n -- mount -t tmpfs -o "uid=$runner_uid,gid=$runner_gid,mode=0700,nosuid,nodev,size=64M" tmpfs "$runtime_dir"; then
+              echo "::error::Could not mount the OpenCode sandbox runtime directory at $runtime_dir." >&2
+              status=1
+            fi
+          fi
+
+          runtime_mount="$(findmnt -nro FSTYPE,SOURCE -M "$runtime_dir" || true)"
+          runtime_stat="$(stat -c '%u %a' -- "$runtime_dir" || true)"
+          root_mount="$(findmnt -nro FSTYPE,SOURCE -M / || true)"
+          apparmor_userns="$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns || true)"
+          printf '%s mount (type source): %s\n' "$runtime_dir" "${runtime_mount:-unavailable}"
+          printf '%s directory (uid mode): %s\n' "$runtime_dir" "${runtime_stat:-unavailable}"
+          printf '/ mount (type source): %s\n' "${root_mount:-unavailable}"
+          printf 'kernel.apparmor_restrict_unprivileged_userns=%s\n' "${apparmor_userns:-unavailable}"
+
+          if [[ "$runtime_mount" != 'tmpfs tmpfs' || "$runtime_stat" != "$runner_uid 700" ]]; then
+            echo "::error::Expected $runtime_dir to be a tmpfs named tmpfs, owned by UID $runner_uid with mode 0700." >&2
+            status=1
+          fi
+          if [[ "$apparmor_userns" != 1 ]]; then
+            echo "::error::Expected kernel.apparmor_restrict_unprivileged_userns=1 for OpenCode sandbox tests." >&2
+            status=1
+          fi
+          exit "$status"
+
       # OpenCode trial sandbox tests skip missing Linux capabilities in local dev; fail fast in CI
       # instead of silently dropping coverage when Bubblewrap user namespaces or mv --exchange break.
       - name: Verify OpenCode trial sandbox capabilities
@@ -351,6 +415,20 @@ jobs:
             echo "::error::Expected uid ${expected_uid} inside the /usr/bin/mv mount namespace, got $(id -u)." >&2
             exit 1
           fi
+          tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/g3-sandbox-caps-XXXXXX")"
+          trap 'rm -rf -- "$tmp_dir"' EXIT
+          printf 'read-only fixture\n' > "$tmp_dir/readonly"
+          printf 'writable fixture\n' > "$tmp_dir/writable"
+          cat > "$tmp_dir/probe" <<'PY'
+          #!/usr/bin/python3 -IS
+          from pathlib import Path
+          assert Path("/readonly").read_text() == "read-only fixture\n"
+          assert Path("/writable").read_text() == "writable fixture\n"
+          PY
+          printf '%s\0' \
+            --ro-bind-fd 4 /readonly --bind-fd 5 /writable \
+            --perms 0555 --file 6 /probe > "$tmp_dir/args"
+
           if [[ ! -x /usr/bin/bwrap ]]; then
             echo "::error::OpenCode trial sandbox tests require executable /usr/bin/bwrap (install bubblewrap)." >&2
             failed=1
@@ -358,6 +436,7 @@ jobs:
             --unshare-all \
             --unshare-user \
             --disable-userns \
+            --assert-userns-disabled \
             --cap-drop ALL \
             --new-session \
             --die-with-parent \
@@ -367,15 +446,17 @@ jobs:
             --symlink usr/bin /bin \
             --symlink usr/lib /lib \
             --symlink usr/lib64 /lib64 \
-            -- /bin/true; then
-            echo "::error::/usr/bin/bwrap failed its unprivileged user-namespace sandbox check inside the /usr/bin/mv mount namespace (ensure Bubblewrap >= 0.8 and an AppArmor userns profile for /usr/bin/bwrap)." >&2
+            --args 3 \
+            --remount-ro / \
+            -- /usr/bin/python3 -IS -c 'import subprocess; subprocess.run(["/probe"], check=True)' \
+            3< "$tmp_dir/args" 4< "$tmp_dir/readonly" 5< "$tmp_dir/writable" \
+            6< "$tmp_dir/probe"; then
+            echo "::error::/usr/bin/bwrap failed the user-namespace, descriptor mount, or copied script execution check inside the /usr/bin/mv mount namespace." >&2
             failed=1
           else
             /usr/bin/bwrap --version
           fi
 
-          tmp_dir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/g3-mv-exchange-XXXXXX")"
-          trap 'rm -rf -- "$tmp_dir"' EXIT
           mkdir "$tmp_dir/left" "$tmp_dir/right"
           if ! /usr/bin/mv --exchange --no-copy -T -- "$tmp_dir/left" "$tmp_dir/right"; then
             mv_version="$({ /usr/bin/mv --version 2>/dev/null || true; } | sed -n '1p')"
