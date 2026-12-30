@@ -19,6 +19,7 @@ export interface TestProviderHostOptions {
   readonly runBackgroundWork?: boolean;
   readonly compatibility?: ProviderCompatibilityLookup;
   readonly readOpenCodeTrialConfig?: ProviderHost.ProviderHost["Service"]["readOpenCodeTrialConfig"];
+  readonly allowsWorkspaceRead?: ProviderHost.ProviderHost["Service"]["allowsWorkspaceRead"];
 }
 
 export class TestProviderHostSettings extends Context.Service<
@@ -53,6 +54,9 @@ export const layer = (
         ...(options.readOpenCodeTrialConfig === undefined
           ? {}
           : { readOpenCodeTrialConfig: options.readOpenCodeTrialConfig }),
+        ...(options.allowsWorkspaceRead === undefined
+          ? {}
+          : { allowsWorkspaceRead: options.allowsWorkspaceRead }),
         paths: {
           cwd: options.cwd ?? process.cwd(),
           baseDir,

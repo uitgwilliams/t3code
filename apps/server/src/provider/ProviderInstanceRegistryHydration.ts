@@ -34,6 +34,7 @@ import type * as ProviderHost from "@t3tools/provider-core/server/ProviderHost";
 import type * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ServerConfig from "../config.ts";
 import type * as PortScanner from "../preview/PortScanner.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 
 type ProviderInstanceRegistryHydrationEnv =
   | Exclude<
@@ -134,7 +135,9 @@ const vaultConfigs = (settings: ServerSettings) =>
   Object.entries(settings.secretProviders).map(([id, { kind, config }]) => [id, kind, config]);
 
 // A host built earlier (for the ACP registry) lacks PortDiscovery; build this one fresh.
-const providerHostLayer = Layer.fresh(ProviderHostLive.layer);
+export const layerProviderHost = Layer.fresh(ProviderHostLive.layer).pipe(
+  Layer.provide(VcsProcess.layer),
+);
 
 export const layerSettingsWatcher = (
   settingsChanges: Stream.Stream<ServerSettings>,
@@ -209,7 +212,7 @@ export const layer: Layer.Layer<
     }).pipe(
       Layer.provide(ProviderOrchestrationAdapterInfrastructure.layer),
       Layer.provide(AcpRegistrySupport.layerFromHost),
-      Layer.provide(providerHostLayer),
+      Layer.provide(layerProviderHost),
       Layer.provide(Layer.succeed(HostProcess.Environment, hostEnvironment)),
       Layer.provide(SecretResolver.layer),
     );

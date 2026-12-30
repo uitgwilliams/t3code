@@ -103,9 +103,9 @@ const hasOpenCodePrivateSandboxOption = (selection: ModelSelection): boolean => 
 
 const isPrivatePreparation = (
   input: Pick<PreparationInput, "modelSelection" | "initialMessage">,
-  threadId: ThreadId,
+  threadId: ThreadId | undefined,
 ): boolean =>
-  isOpenCodePrivateChildThread(threadId) ||
+  (threadId !== undefined && isOpenCodePrivateChildThread(threadId)) ||
   hasOpenCodePrivateSandboxOption(input.modelSelection) ||
   (input.initialMessage?.modelSelection !== undefined &&
     hasOpenCodePrivateSandboxOption(input.initialMessage.modelSelection));
@@ -740,7 +740,8 @@ const make = Effect.gen(function* () {
     releaseWorkspace: Effect.Effect<void>,
   ) {
     const isOpenCodePrivate = isPrivatePreparation(input, threadId);
-    const project = yield* projects.getById(input.projectId).pipe(
+    const readOptions = isOpenCodePrivate ? { hydrate: false as const } : undefined;
+    const project = yield* projects.getById(input.projectId, readOptions).pipe(
       Effect.mapError(mapError(input, "resolve-project", threadId)),
       Effect.flatMap(
         Option.match({
@@ -1833,7 +1834,13 @@ const make = Effect.gen(function* () {
         type: "thread.create",
         projectId: input.projectId,
       }).pipe(Effect.mapError(mapError(input, "resolve-project")));
-      const project = yield* projects.getById(input.projectId).pipe(
+      const launchReceipt = yield* readReceipt(input, input.commandId);
+      const isOpenCodePrivate = isPrivatePreparation(
+        input,
+        input.threadId ?? Option.getOrUndefined(launchReceipt)?.threadId ?? undefined,
+      );
+      const readOptions = isOpenCodePrivate ? { hydrate: false as const } : undefined;
+      const project = yield* projects.getById(input.projectId, readOptions).pipe(
         Effect.mapError(mapError(input, "resolve-project")),
         Effect.flatMap(
           Option.match({
@@ -1849,7 +1856,6 @@ const make = Effect.gen(function* () {
         )("Reusing an existing thread requires a thread id.");
       }
 
-      const launchReceipt = yield* readReceipt(input, input.commandId);
       yield* threads.assertProviderInstanceEnabled({
         projectId: input.projectId,
         commandId: input.commandId,
@@ -1951,7 +1957,9 @@ const make = Effect.gen(function* () {
               ...(input.initialMessage.outputSchema === undefined
                 ? {}
                 : { outputSchema: input.initialMessage.outputSchema }),
-              ...(input.generateTitle === true ? { titleSeed: input.title } : {}),
+              ...(input.generateTitle === true && !isOpenCodePrivate
+                ? { titleSeed: input.title }
+                : {}),
             };
       const claimDispatch =
         input.reuseExistingThread === true

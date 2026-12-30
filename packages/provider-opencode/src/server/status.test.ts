@@ -865,6 +865,78 @@ it.effect("publishes the catalog OpenCode lists after its startup snapshot had s
   }),
 );
 
+it.effect.each(["changed origin", "removed enrollment", "unreadable enrollment"] as const)(
+  "drops a watched folder after %s and only follows it again after a new scan",
+  (revocation) =>
+    Effect.gen(function* () {
+      const events = yield* Queue.unbounded<{ readonly type: string }>();
+      const subscribe = Effect.succeed(Stream.fromQueue(events));
+      const watch = yield* makeOpenCode2CatalogWatch();
+      const reads: Array<string> = [];
+      const machine: Array<ReadonlyArray<OpenCode2Model> | undefined> = [];
+      const rescans: Array<string> = [];
+      let current = "initial";
+      let revoked = false;
+      const read = (name: string) =>
+        Effect.sync(() => {
+          reads.push(name);
+          return [model(current)];
+        });
+      const allowed = Effect.suspend(() =>
+        revoked && revocation === "unreadable enrollment"
+          ? Effect.fail(
+              new OpenCodeRuntime.OpenCodeRuntimeError({
+                operation: "workspace.read",
+                detail: "Enrollment is unreadable.",
+              }),
+            )
+          : Effect.succeed(!revoked),
+      );
+      yield* Stream.runForEach(watch.changes, (catalog) =>
+        Effect.sync(() => void machine.push(catalog?.models)),
+      ).pipe(Effect.forkScoped);
+      yield* Stream.runForEach(watch.rescans, (cwd) =>
+        Effect.sync(() => void rescans.push(cwd)),
+      ).pipe(Effect.forkScoped);
+      yield* watch.follow("server", subscribe, read("machine"));
+      const followRevokedFolder = () =>
+        watch.follow("server", subscribe, read("first"), {
+          cwd: "/work/first",
+          settled: [model(current)],
+          allowed,
+        });
+      yield* followRevokedFolder();
+      const second = {
+        cwd: "/work/second",
+        settled: [model(current)],
+        allowed: Effect.succeed(true),
+      };
+      yield* watch.follow("server", subscribe, read("second"), second);
+      yield* TestClock.adjust("1 second");
+      NodeAssert.ok(reads.includes("first"));
+      const update = Queue.offerAll(events, [
+        { type: "model.updated" },
+        { type: "model.updated" },
+      ]).pipe(Effect.andThen(TestClock.adjust("1 second")));
+      current = "revised";
+      revoked = true;
+      reads.length = 0;
+      yield* update;
+      NodeAssert.ok(!reads.includes("first"));
+      NodeAssert.ok(reads.includes("second"));
+      NodeAssert.deepEqual(machine.at(-1), [model("revised")]);
+      NodeAssert.deepEqual(rescans, ["/work/second"]);
+
+      revoked = false;
+      reads.length = 0;
+      yield* update;
+      NodeAssert.ok(!reads.includes("first"));
+      yield* followRevokedFolder();
+      yield* TestClock.adjust("1 second");
+      NodeAssert.ok(reads.includes("first"));
+    }),
+);
+
 it.effect("keeps the last listed catalog once its server has stopped", () =>
   Effect.gen(function* () {
     const live = [model("live-only")];
