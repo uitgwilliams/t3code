@@ -9,19 +9,21 @@ import {
 } from "./overview.logic";
 
 it.each([
-  ["connected", true, ["overview"], true],
-  ["connected", true, ["workers"], false],
-  ["connected", false, ["overview"], false],
-  ["reconnecting", true, ["overview"], false],
-  ["connected", undefined, [], false],
+  ["connected", true, ["overview"], true, false],
+  ["connected", true, ["workers"], true, true],
+  ["connected", false, ["workers"], false, true],
+  ["connected", true, ["workers"], false, false],
+  ["connected", false, ["overview"], false, false],
+  ["reconnecting", true, ["overview"], false, false],
+  ["connected", undefined, [], false, false],
 ] as const)(
   "gates discovery on connection %s, read %s and views %j",
-  (phase, read, views, shown) => {
+  (phase, read, views, shown, feed) => {
     const environment = {
       connection: { phase },
       serverConfig: {
         environment: {
-          capabilities: { operations: read === undefined ? undefined : { read, views } },
+          capabilities: { operations: read === undefined ? undefined : { read, views, feed } },
         },
       },
     } as unknown as EnvironmentPresentation;

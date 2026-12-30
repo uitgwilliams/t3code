@@ -12,6 +12,7 @@ import type {
   OperationsViewResult,
 } from "@t3tools/contracts/operations/m1";
 import type {
+  OperationsCapabilities,
   OperationsSubscribeInput,
   OperationsSummaryInput,
   OperationsViewInput,
@@ -56,11 +57,11 @@ export {
 } from "./operationsPaging.ts";
 export type OperationsViewTarget = Target<Omit<OperationsViewInput, "cursor">>;
 
-type UnavailableStatus = "connecting" | "disconnected" | "denied" | "unsupported";
+export type OperationsUnavailableStatus = "connecting" | "disconnected" | "denied" | "unsupported";
 
 /** @internal */
 export type OperationsAccess<T> =
-  | { readonly status: UnavailableStatus }
+  | { readonly status: OperationsUnavailableStatus }
   | { readonly status: "ready"; readonly transport: T; readonly session: AuthSessionState };
 
 interface Target<Input> {
@@ -85,7 +86,7 @@ interface OperationsReads<T, R, ReadError, StreamError> {
 }
 
 export interface OperationsQueryState<A> {
-  readonly status: UnavailableStatus | "loading" | "ready" | "error";
+  readonly status: OperationsUnavailableStatus | "loading" | "ready" | "error";
   readonly data: A | null;
   readonly lastSuccessAt: number | null;
   readonly error: unknown;
@@ -94,10 +95,11 @@ export interface OperationsQueryState<A> {
 type PagedState<A> = OperationsQueryState<A> & { readonly loadingMore: readonly OperationsList[] };
 export type OperationsViewState = PagedState<OperationsViewData>;
 
-type Identity = { readonly fingerprint: string };
+/** @internal */
+export type OperationsIdentity = { readonly fingerprint: string };
 type Binding<T> = {
-  readonly status: UnavailableStatus | "ready";
-  readonly identity: Identity | null;
+  readonly status: OperationsUnavailableStatus | "ready";
+  readonly identity: OperationsIdentity | null;
   readonly transport: T | null;
 };
 
@@ -139,42 +141,49 @@ const summaryTarget = (key: string): Target<OperationsSummaryInput> => {
 };
 
 /** @internal */
-export function makeOperationsQueries<T extends object, R, E, ReadError, StreamError>(
-  runtime: Atom.AtomRuntime<R, E>,
-  reads: OperationsReads<T, R, ReadError, StreamError>,
+export function makeOperationsBindings<T>(
+  access: (id: EnvironmentId) => Atom.Atom<OperationsAccess<T>>,
 ) {
-  const bindings = Atom.family((id: EnvironmentId) =>
+  return Atom.family((id: EnvironmentId) =>
     Atom.make((get): Binding<T> => {
-      const access = get(reads.access(id));
+      const current = get(access(id));
       const previous = Option.getOrUndefined(get.self<Binding<T>>());
-      if (access.status !== "ready") {
+      if (current.status !== "ready") {
         const identity =
-          access.status === "disconnected" || access.status === "connecting"
+          current.status === "disconnected" || current.status === "connecting"
             ? (previous?.identity ?? null)
             : null;
         return {
-          status: identity === null ? access.status : "disconnected",
+          status: identity === null ? current.status : "disconnected",
           identity,
           transport: null,
         };
       }
       if (
-        access.session.sessionId === undefined ||
-        !sessionGrantsScope(access.session, READ_SCOPE)
+        current.session.sessionId === undefined ||
+        !sessionGrantsScope(current.session, READ_SCOPE)
       ) {
         return { status: "denied", identity: null, transport: null };
       }
-      const key = fingerprint(access.session);
+      const key = fingerprint(current.session);
       const identity =
         previous?.identity?.fingerprint === key ? previous.identity : { fingerprint: key };
-      return { status: "ready", identity, transport: access.transport };
+      return { status: "ready", identity, transport: current.transport };
     }).pipe(Atom.setIdleTTL(0)),
   );
+}
+
+/** @internal */
+export function makeOperationsQueries<T extends object, R, E, ReadError, StreamError>(
+  runtime: Atom.AtomRuntime<R, E>,
+  reads: OperationsReads<T, R, ReadError, StreamError>,
+) {
+  const bindings = makeOperationsBindings(reads.access);
 
   const scopes = Atom.family((key: string) => {
     const target = summaryTarget(key);
     const binding = bindings(target.environmentId);
-    return Atom.family((identity: Identity) => {
+    return Atom.family((identity: OperationsIdentity) => {
       const transportAtom = Atom.make((get) => {
         const current = get(binding);
         return current.identity?.fingerprint === identity.fingerprint ? current.transport : null;
@@ -251,7 +260,7 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
       const scopeForIdentity = scopes(summaryKey(target));
       const refresh = Atom.make(() => ({})).pipe(Atom.setIdleTTL(0));
       const load = Atom.make<{ list: OperationsList } | null>(null).pipe(Atom.setIdleTTL(0));
-      const cache = Atom.family((identity: Identity) => {
+      const cache = Atom.family((identity: OperationsIdentity) => {
         const scope = scopeForIdentity(identity);
         return runtime
           .atom<Snapshot, never>((get) =>
@@ -511,9 +520,11 @@ export function makeOperationsQueries<T extends object, R, E, ReadError, StreamE
   };
 }
 
-/** @public Shared query families for the web and mobile Operations screens. */
-export function createOperationsDashboardAtoms<R, E>(
+/** @internal */
+export function createOperationsAccess<R, E>(
   runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
+  supports: (operations: OperationsCapabilities | undefined) => boolean = (ops) =>
+    ops?.read === true,
 ) {
   const environments = createEnvironmentCatalogAtoms(runtime);
   const sessions = createEnvironmentSessionAtoms(runtime);
@@ -533,8 +544,8 @@ export function createOperationsDashboardAtoms<R, E>(
       const entry = catalog.entries.get(id);
       if (entry === undefined) return { status: "denied" };
       const routes = connectionRoutes(entry);
-      const hasRoute = (id: string) =>
-        routes.some(({ target }) => connectionRouteId(target) === id);
+      const hasRoute = (routeId: string) =>
+        routes.some(({ target }) => connectionRouteId(target) === routeId);
       const previousRoute = Option.getOrUndefined(get.self<RoutedAccess>())?.route;
       const current = AsyncResult.getOrElse(get(connection), () => null);
       const failure = current?.[0].lastFailure;
@@ -547,7 +558,7 @@ export function createOperationsDashboardAtoms<R, E>(
         const config = AsyncResult.getOrElse(get(configForTransport(transport)), () => null);
         if (config !== null) {
           if (config.environment.environmentId !== id) return { status: "denied" };
-          if (config.environment.capabilities.operations?.read !== true) {
+          if (!supports(config.environment.capabilities.operations)) {
             return { status: "unsupported" };
           }
           const result = get(sessions.sessionSnapshotAtom(id));
@@ -589,6 +600,15 @@ export function createOperationsDashboardAtoms<R, E>(
             registry.set(refused(id), transport);
         }
       });
+
+  return { access, reject };
+}
+
+/** @public Shared query families for the web and mobile Operations screens. */
+export function createOperationsDashboardAtoms<R, E>(
+  runtime: Atom.AtomRuntime<EnvironmentRegistry.EnvironmentRegistry | R, E>,
+) {
+  const { access, reject } = createOperationsAccess(runtime);
 
   const read =
     <Tag extends typeof WS_METHODS.operationsGetView | typeof WS_METHODS.operationsGetSummary>(

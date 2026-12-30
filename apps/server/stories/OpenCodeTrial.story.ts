@@ -20,6 +20,7 @@ const parent = Thread.ref("parent");
 const child = Thread.ref("trial");
 const story = Story.make({
   name: "opencode-trial",
+  enrollOpenCodeProject: true,
   defaultModel: codex,
   providers: {
     codex: {

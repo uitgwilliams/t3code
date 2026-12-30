@@ -1,6 +1,7 @@
 import { ProjectId, RunId, ThreadId, type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
 import { collectUint8StreamText } from "@t3tools/provider-core/server/collectStreamText";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -237,6 +238,125 @@ export interface UitLeadConfig {
   readonly user: string;
 }
 
+export const isStateInsidePrimaryUserdata = Effect.fn(
+  "OperationsSources.isStateInsidePrimaryUserdata",
+)(function* (
+  fs: FileSystem.FileSystem,
+  path: Path.Path,
+  stateDir: string,
+  primaryUserdata: string,
+) {
+  const resolved = yield* Effect.all([fs.realPath(stateDir), fs.realPath(primaryUserdata)]).pipe(
+    Effect.orElseSucceed(() => null),
+  );
+  if (!resolved) return "missing" as const;
+  const relative = path.relative(resolved[1], resolved[0]);
+  return relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)
+    ? ("outside" as const)
+    : ("inside" as const);
+});
+
+export const isTrustedHostBinary = Effect.fn("OperationsSources.isTrustedHostBinary")(function* (
+  path: Path.Path,
+  binary: string,
+) {
+  if (!path.isAbsolute(binary)) return false;
+  return yield* Effect.tryPromise({
+    try: async () => {
+      const stat = await NodeFSP.lstat(binary);
+      return stat.isFile() && stat.uid === process.getuid?.() && (stat.mode & 0o022) === 0;
+    },
+    catch: () => false,
+  }).pipe(Effect.orElseSucceed(() => false));
+});
+
+export const runBoundedHostCommand = Effect.fn("OperationsSources.runBoundedHostCommand")(
+  function* (
+    spawner: ChildProcessSpawner.ChildProcessSpawner["Service"],
+    options: {
+      readonly binary: string;
+      readonly args: ReadonlyArray<string>;
+      readonly env: Readonly<Record<string, string>>;
+      readonly stdoutLimit: number;
+      readonly stderrLimit: number;
+      readonly timeout: Duration.Input;
+      readonly logName: string;
+    },
+  ) {
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let exitCode: number | null = null;
+    return yield* Effect.gen(function* () {
+      const child = yield* spawner.spawn(
+        ChildProcess.make(options.binary, options.args, {
+          shell: false,
+          extendEnv: false,
+          detached: true,
+          killSignal: "SIGKILL",
+          stdin: "ignore",
+          env: options.env,
+        }),
+      );
+      const [stdout] = yield* Effect.all(
+        [
+          collectUint8StreamText({
+            stream: child.stdout.pipe(
+              Stream.tap((chunk) =>
+                (stdoutBytes += chunk.byteLength) > options.stdoutLimit
+                  ? Effect.fail("stdout_limit" as const)
+                  : Effect.void,
+              ),
+            ),
+            maxBytes: options.stdoutLimit,
+          }),
+          child.stderr.pipe(
+            Stream.tap((chunk) =>
+              (stderrBytes += chunk.byteLength) > options.stderrLimit
+                ? Effect.fail("stderr_limit" as const)
+                : Effect.void,
+            ),
+            Stream.runDrain,
+          ),
+        ],
+        { concurrency: "unbounded" },
+      );
+      exitCode = yield* child.exitCode;
+      return { kind: "exited", exitCode, stdout, stdoutBytes, stderrBytes } as const;
+    }).pipe(
+      Effect.scoped,
+      Effect.timeout(options.timeout),
+      Effect.catch((error) =>
+        Effect.succeed({
+          kind: "error" as const,
+          code:
+            typeof error === "string"
+              ? error
+              : error._tag === "TimeoutError"
+                ? ("timeout" as const)
+                : ("process_error" as const),
+          stdoutBytes,
+          stderrBytes,
+        }),
+      ),
+      Effect.catchDefect(() =>
+        Effect.succeed({
+          kind: "error" as const,
+          code: "process_error" as const,
+          stdoutBytes,
+          stderrBytes,
+        }),
+      ),
+      Effect.ensuring(
+        Effect.suspend(() =>
+          stderrBytes > 0 || (exitCode !== null && exitCode !== 0)
+            ? Effect.logDebug(options.logName).pipe(Effect.annotateLogs({ exitCode, stderrBytes }))
+            : Effect.void,
+        ),
+      ),
+    );
+  },
+);
+
 export const makeUitLeadSource = Effect.fn("OperationsSources.makeUitLeadSource")(function* (
   config: UitLeadConfig,
 ) {
@@ -246,16 +366,14 @@ export const makeUitLeadSource = Effect.fn("OperationsSources.makeUitLeadSource"
 
   const projects = Effect.fn("OperationsSources.projects")(function* () {
     if (!config.enabled) return notConfigured;
-    const resolved = yield* Effect.all([
-      fs.realPath(config.stateDir),
-      fs.realPath(config.primaryUserdata),
-    ]).pipe(Effect.orElseSucceed(() => null));
-    if (!resolved) return invalidRegistry;
-    const [state, primary] = resolved;
-    const relative = path.relative(primary, state);
-    if (relative === ".." || relative.startsWith(".." + path.sep) || path.isAbsolute(relative)) {
-      return notConfigured;
-    }
+    const placement = yield* isStateInsidePrimaryUserdata(
+      fs,
+      path,
+      config.stateDir,
+      config.primaryUserdata,
+    );
+    if (placement === "missing") return invalidRegistry;
+    if (placement === "outside") return notConfigured;
     return yield* Effect.tryPromise({
       try: () => loadProjects(path, path.join(config.home, ".config", "uit-agent")),
       catch: () => invalidRegistry,
@@ -273,99 +391,30 @@ export const makeUitLeadSource = Effect.fn("OperationsSources.makeUitLeadSource"
     if (registry.kind !== "registered") return registry;
     const project = registry.projects.get(projectId);
     if (!project) return failure("unregistered_project");
-    const { binary } = config;
-    const trusted =
-      path.isAbsolute(binary) &&
-      (yield* Effect.tryPromise({
-        try: async () => {
-          const stat = await NodeFSP.lstat(binary);
-          return stat.isFile() && stat.uid === process.getuid?.() && (stat.mode & 0o022) === 0;
-        },
-        catch: () => failure("untrusted_binary"),
-      }).pipe(Effect.orElseSucceed(() => false)));
-    if (!trusted) return failure("untrusted_binary");
+    if (!(yield* isTrustedHostBinary(path, config.binary))) return failure("untrusted_binary");
 
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    let exitCode: number | null = null;
-    const result = yield* Effect.gen(function* () {
-      const child = yield* spawner.spawn(
-        ChildProcess.make(
-          binary,
-          ["status", "--all", "--json", "--no-mark-seen", "--project", project.projectId],
-          {
-            shell: false,
-            extendEnv: false,
-            detached: true,
-            killSignal: "SIGKILL",
-            stdin: "ignore",
-            env: {
-              HOME: config.home,
-              USER: config.user,
-              LANG: "C.UTF-8",
-              LC_ALL: "C.UTF-8",
-              TZ: "UTC",
-            },
-          },
-        ),
-      );
-      const [stdout] = yield* Effect.all(
-        [
-          collectUint8StreamText({
-            stream: child.stdout.pipe(
-              Stream.tap((chunk) => {
-                stdoutBytes += chunk.byteLength;
-                return stdoutBytes > stdoutLimit
-                  ? Effect.fail("stdout_limit" as const)
-                  : Effect.void;
-              }),
-            ),
-            maxBytes: stdoutLimit,
-          }),
-          child.stderr.pipe(
-            Stream.tap((chunk) => {
-              stderrBytes += chunk.byteLength;
-              return stderrBytes > 16 * 1024 ? Effect.fail("stderr_limit" as const) : Effect.void;
-            }),
-            Stream.runDrain,
-          ),
-        ],
-        { concurrency: "unbounded" },
-      );
-      exitCode = yield* child.exitCode;
-      if (exitCode !== 0) return failure("nonzero_exit");
-      const board = stdout.invalidUtf8
-        ? null
-        : decodeBoard(stdout.text, environmentId, project.projectId);
-      return board ? ({ kind: "success", board } as const) : failure("invalid_board");
-    }).pipe(
-      Effect.scoped,
-      Effect.timeout("5 seconds"),
-      Effect.catch((error) =>
-        Effect.succeed(
-          failure(
-            typeof error === "string"
-              ? error
-              : error._tag === "TimeoutError"
-                ? "timeout"
-                : "process_error",
-          ),
-        ),
-      ),
-      Effect.catchDefect(() => Effect.succeed(failure("process_error"))),
-      Effect.ensuring(
-        Effect.suspend(() =>
-          stderrBytes > 0 || (exitCode !== null && exitCode !== 0)
-            ? Effect.logDebug("uit-lead stderr").pipe(
-                Effect.annotateLogs({ exitCode, stderrBytes }),
-              )
-            : Effect.void,
-        ),
-      ),
-    );
-    return result;
+    const run = yield* runBoundedHostCommand(spawner, {
+      binary: config.binary,
+      args: ["status", "--all", "--json", "--no-mark-seen", "--project", project.projectId],
+      env: {
+        HOME: config.home,
+        USER: config.user,
+        LANG: "C.UTF-8",
+        LC_ALL: "C.UTF-8",
+        TZ: "UTC",
+      },
+      stdoutLimit: 4 * 1024 * 1024,
+      stderrLimit: 16 * 1024,
+      timeout: "5 seconds",
+      logName: "uit-lead stderr",
+    });
+    if (run.kind === "error") return failure(run.code);
+    if (run.exitCode !== 0) return failure("nonzero_exit");
+    const board = run.stdout.invalidUtf8
+      ? null
+      : decodeBoard(run.stdout.text, environmentId, project.projectId);
+    return board ? ({ kind: "success", board } as const) : failure("invalid_board");
   });
 
-  const stdoutLimit = 4 * 1024 * 1024;
   return { projects, read };
 });

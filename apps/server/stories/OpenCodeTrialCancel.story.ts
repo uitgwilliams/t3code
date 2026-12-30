@@ -287,6 +287,7 @@ const cancelTrial = Effect.fn("OpenCodeTrialCancelStory.cancelTrial")(
       "source.txt": "original",
       "other.txt": "also original",
     });
+    const projectId = ProjectId.make("project:trial-cancel");
     const base = yield* fs.realPath(yield* fs.makeTempDirectoryScoped({ prefix: "trial-cancel-" }));
     const root = path.join(base, "worktrees");
     const cwd = path.join(root, "repo", "trial");
@@ -810,7 +811,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
         type: "thread.create",
         commandId: CommandId.make("create-parent"),
         threadId: parent,
-        projectId: ProjectId.make("project:trial-cancel"),
+        projectId,
         title: "Parent",
         modelSelection: parentModel,
         runtimeMode: "full-access",
@@ -1538,6 +1539,7 @@ sys.exit(subprocess.call(["/usr/bin/bwrap", *sys.argv[3:]]))
             McpToolkitSupport.makeMcpTestBaseLayer({
               name: "trial-cancel",
               adapterRegistry: registry,
+              openCodeProject: { id: projectId, workspaceRoot: repo },
             }),
           ),
         ),

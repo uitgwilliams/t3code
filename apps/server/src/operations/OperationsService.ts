@@ -1,5 +1,6 @@
 import { RoleRoutingScopeId } from "@t3tools/contracts/roleRouting";
 import { type EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { OperationsFeedEvent } from "@t3tools/contracts/operations/feed";
 import type {
   OperationsStreamEvent,
   OperationsSummary,
@@ -21,6 +22,7 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as SqlClient from "effect/sql/SqlClient";
 
+import { makeOperationsFeed } from "./OperationsFeed.ts";
 import { loadOperationsData } from "./OperationsLoader.ts";
 import * as OperationsRefreshHub from "./OperationsRefreshHub.ts";
 import { makeSharedReads } from "./OperationsSharedReads.ts";
@@ -64,6 +66,7 @@ export class OperationsService extends Context.Service<
     readonly getSummary: (input: OperationsSummaryInput) => Effect.Effect<OperationsSummary>;
     readonly getView: (input: OperationsViewInput) => Effect.Effect<OperationsViewResult>;
     readonly subscribe: (input: OperationsSubscribeInput) => Stream.Stream<OperationsStreamEvent>;
+    readonly subscribeFeed: () => Stream.Stream<OperationsFeedEvent>;
   }
 >()("t3/operations/OperationsService") {}
 
@@ -178,6 +181,9 @@ const make = Effect.gen(function* () {
   const environment = yield* ServerEnvironment.ServerEnvironment;
   const host = yield* OperationsSources.OperationsSources;
   const hub = yield* OperationsRefreshHub.OperationsRefreshHub;
+  const feed = yield* makeOperationsFeed(
+    host.readFeed ?? (() => Effect.succeed({ kind: "failed", reason: "not_available" } as const)),
+  );
   const selectProjects = selectOverviewProjects(sql);
 
   const load = Effect.fn("OperationsService.read")(function* (
@@ -628,7 +634,12 @@ const make = Effect.gen(function* () {
     return input.updates === true ? hub.subscribe(input, hello) : Stream.fromEffect(hello);
   };
 
-  return OperationsService.of({ getSummary, getView, subscribe });
+  return OperationsService.of({
+    getSummary,
+    getView,
+    subscribe,
+    subscribeFeed: () => feed.subscribe,
+  });
 });
 
 export const layer = Layer.effect(OperationsService, make);

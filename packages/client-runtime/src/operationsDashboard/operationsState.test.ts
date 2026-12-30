@@ -41,6 +41,7 @@ import {
   operationsHasMore,
   type OperationsAccess,
 } from "./operationsState.ts";
+import { createOperationsFeedAtoms } from "./operationsFeedState.ts";
 
 const environmentId = EnvironmentId.make("east");
 const west = EnvironmentId.make("west");
@@ -409,17 +410,38 @@ const connectedTarget = new PrimaryConnectionTarget({
 });
 
 it.effect.each([
-  { supported: false, scopes: [AuthOrchestrationReadScope], status: "unsupported" },
-  { supported: true, scopes: [], status: "denied" },
-  { supported: true, scopes: [AuthOrchestrationReadScope], status: "ready" },
+  {
+    supported: false,
+    feed: false,
+    scopes: [AuthOrchestrationReadScope],
+    status: "unsupported",
+    feedStatus: "unsupported",
+  },
+  {
+    supported: true,
+    feed: false,
+    scopes: [AuthOrchestrationReadScope],
+    status: "ready",
+    feedStatus: "unsupported",
+  },
+  { supported: true, feed: true, scopes: [], status: "denied", feedStatus: "denied" },
+  {
+    supported: true,
+    feed: true,
+    scopes: [AuthOrchestrationReadScope],
+    status: "ready",
+    feedStatus: "ready",
+  },
 ] as const)(
-  "gates both query families and hello by capability and scope ($status)",
-  ({ supported, scopes, status }) =>
+  "gates both query families, hello, and feed by capability and scope ($status/$feedStatus)",
+  ({ supported, feed, scopes, status, feedStatus }) =>
     Effect.gen(function* () {
       const config = {
         environment: {
           environmentId,
-          capabilities: supported ? { operations: { read: true } } : {},
+          capabilities: supported
+            ? { operations: { read: true, ...(feed ? { feed: true } : {}) } }
+            : {},
         },
       } as ServerConfig;
       const summary = vi.fn(() => Effect.succeed({ revision: 0, sources: [] }));
@@ -432,12 +454,19 @@ it.effect.each([
           viewCounts: { overview: null },
         }).pipe(Stream.concat(Stream.never)),
       );
+      const subscribeFeed = vi.fn(() =>
+        Stream.make({
+          _tag: "checked" as const,
+          checkedAt: "2026-03-04T12:00:00.000Z",
+        }).pipe(Stream.concat(Stream.never)),
+      );
       const transport = {
         initialConfig: Effect.succeed(config),
         client: {
           [WS_METHODS.operationsGetSummary]: summary,
           [WS_METHODS.operationsGetView]: view,
           [WS_METHODS.operationsSubscribe]: subscribe,
+          [WS_METHODS.operationsSubscribeFeed]: subscribeFeed,
         },
       } as unknown as RpcSession;
       const supervisor = EnvironmentSupervisor.EnvironmentSupervisor.of({
@@ -490,17 +519,21 @@ it.effect.each([
         Effect.sync(() => registry.dispose()),
       );
       const operations = createOperationsDashboardAtoms(runtime);
+      const feedAtoms = createOperationsFeedAtoms(runtime);
       const viewAtom = operations.operationsView(target);
       const summaryAtom = operations.operationsSummary({ environmentId, input: {} });
       const helloAtom = operations.operationsHello({ environmentId, input: {} });
+      const feedAtom = feedAtoms.operationsFeed(environmentId);
       yield* AtomRegistry.mount(registry, helloAtom);
       yield* AtomRegistry.getResult(
         registry,
         Atom.make((get) => {
           const results = [get(viewAtom), get(summaryAtom)];
           const hello = get(helloAtom);
+          const feedState = get(feedAtom);
           return results.every((result) => result.status === status) &&
-            (status !== "ready" || hello !== null)
+            (status !== "ready" || hello !== null) &&
+            feedState.status === feedStatus
             ? AsyncResult.success(results)
             : AsyncResult.initial();
         }),
@@ -509,6 +542,7 @@ it.effect.each([
       expect(view).toHaveBeenCalledTimes(calls);
       expect(summary).toHaveBeenCalledTimes(calls);
       expect(subscribe).toHaveBeenCalledTimes(calls);
+      expect(subscribeFeed).toHaveBeenCalledTimes(feedStatus === "ready" ? 1 : 0);
       if (calls) expect(subscribe).toHaveBeenCalledWith({ updates: true });
     }),
 );

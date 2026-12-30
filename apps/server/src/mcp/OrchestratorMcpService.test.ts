@@ -74,6 +74,7 @@ import * as Tracer from "effect/Tracer";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import { makeProviderThread } from "../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import { layerOpenCodeEnrollment } from "../../testkit/OpenCodeProjectFixtures.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
@@ -6359,6 +6360,15 @@ describe("OrchestratorMcpService thread stop", () => {
       wakes: 0,
     },
     {
+      name: "late parent Stop after removing enrollment",
+      action: "stop",
+      mode: "opencode-trial-rw-sandbox",
+      terminal: "completed",
+      expected: "completed",
+      wakes: 0,
+      removeEnrollment: true,
+    },
+    {
       name: "late write-trial cancel followed by archive before capture",
       action: "archive",
       mode: "opencode-trial-rw-sandbox",
@@ -6428,8 +6438,9 @@ describe("OrchestratorMcpService thread stop", () => {
       expected: "failed",
       wakes: 1,
     },
-  ] as const)("settles $name", ({ action, mode, terminal, expected, wakes }) =>
+  ] as const)("settles $name", (scenario) =>
     Effect.gen(function* () {
+      const { action, mode, terminal, expected, wakes } = scenario;
       const handoff = action === "handoff" || action === "detach";
       const driver = ProviderDriverKind.make("opencode");
       const instanceId = ProviderInstanceId.make("opencode");
@@ -6452,6 +6463,8 @@ describe("OrchestratorMcpService thread stop", () => {
       });
       const fs = yield* FileSystem.FileSystem;
       const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-task-cancel-trial-" });
+      const projectId = ProjectId.make("project:task-cancel-trial");
+      const enrolled = yield* Ref.make<ReadonlyArray<ProjectId>>([projectId]);
       const makeLayer = (recoverOnStartup: boolean) =>
         OrchestratorMcpService.layer.pipe(
           Layer.provideMerge(
@@ -6469,6 +6482,7 @@ describe("OrchestratorMcpService thread stop", () => {
               recoverOnStartup,
             }),
           ),
+          Layer.provide(layerOpenCodeEnrollment(Ref.get(enrolled))),
         );
       const parentThreadId = ThreadId.make("thread:task-cancel-trial-parent");
       const owner: McpInvocationScope = {
@@ -6492,7 +6506,6 @@ describe("OrchestratorMcpService thread stop", () => {
         const sink = yield* EventSink.EventSinkV2;
         const launch = yield* ThreadLaunchService.ThreadLaunchService;
         const projects = yield* ProjectService.ProjectService;
-        const projectId = ProjectId.make("project:task-cancel-trial");
         yield* projects.create({
           commandId: CommandId.make("create-project"),
           projectId,
@@ -6665,6 +6678,24 @@ describe("OrchestratorMcpService thread stop", () => {
           });
         }
         if (action === "stop") {
+          if ("removeEnrollment" in scenario) {
+            yield* Ref.set(enrolled, []);
+            const refusal = yield* orchestrator
+              .dispatch({
+                type: "message.dispatch",
+                commandId: CommandId.make("refused-child-follow-up"),
+                threadId: childThreadId,
+                messageId: MessageId.make("message:refused-child-follow-up"),
+                text: "Start new work",
+                attachments: [],
+                modelSelection: childSelection,
+                dispatchMode: { type: "queue_after_active" },
+                createdBy: "user",
+                creationSource: "web",
+              })
+              .pipe(Effect.flip);
+            assert.include(refusal.message, "OpenCode is unavailable for this project.");
+          }
           const childStopReached = yield* watch(
             (event) =>
               event.type === "turn-item.updated" &&

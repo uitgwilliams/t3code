@@ -32,11 +32,12 @@ import { runOrchestratorV2ProviderReplayScenario } from "../testkit/ProviderRepl
 
 // OpenCode fixtures are recorded against either the v1 or the v2 HTTP protocol.
 function runOpenCodeReplayFixture(input: ReplayFixtureCase) {
+  const enrolled = { ...input, enrollOpenCodeProject: true };
   return readReplayFixtureTranscript(input.driver.transcriptFile).pipe(
     Effect.flatMap((transcript) =>
       transcript.protocol === OPENCODE2_HTTP_PROTOCOL
-        ? runReplayFixture({ ...input, harness: OpenCode2OrchestratorReplayHarness })
-        : runReplayFixture({ ...input, harness: OpenCodeOrchestratorReplayHarness }),
+        ? runReplayFixture({ ...enrolled, harness: OpenCode2OrchestratorReplayHarness })
+        : runReplayFixture({ ...enrolled, harness: OpenCodeOrchestratorReplayHarness }),
     ),
     Effect.provide(NodeCrypto.layerSecureRandom),
   );
@@ -254,6 +255,7 @@ describe("OpenCode replay fixtures", () => {
       const result = yield* runOrchestratorV2ProviderReplayScenario(
         { name, transcript, commands, steps, projectionThreadIds: [source.threadId, target] },
         OpenCode2OrchestratorReplayHarness,
+        { openCodeProject: { id: source.create.projectId, workspaceRoot: cwd } },
       ).pipe(provideDeterministicTestRuntime);
       const forked = result.projections.get(target);
       assert.isDefined(forked);
@@ -388,6 +390,7 @@ describe("OpenCode replay fixtures", () => {
             ],
           },
           OpenCode2OrchestratorReplayHarness,
+          { openCodeProject: { id: thread.create.projectId, workspaceRoot: cwd } },
         ).pipe(provideDeterministicTestRuntime);
         const projection = result.projections.get(thread.threadId);
         assert.isDefined(projection);
@@ -470,6 +473,7 @@ describe("OpenCode replay fixtures", () => {
             ],
           },
           OpenCode2OrchestratorReplayHarness,
+          { openCodeProject: { id: thread.create.projectId, workspaceRoot: cwd } },
         ).pipe(provideDeterministicTestRuntime);
         const projection = result.projections.get(thread.threadId);
         assert.isDefined(projection);

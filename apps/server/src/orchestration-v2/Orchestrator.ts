@@ -184,6 +184,8 @@ import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
 import * as ProjectStore from "./ProjectStore.ts";
 import * as TaskFolderStore from "../workspace/TaskFolderStore.ts";
+import * as ServerConfig from "../config.ts";
+import { makeIsManagedWorktreePath } from "../worktreesDirectory.ts";
 import { remoteQuestionMessagePrefix } from "../peer/remoteQuestion.ts";
 import {
   isCheckpointRestoreIsolated,
@@ -281,6 +283,10 @@ import {
   type OlderSettledThreadsQuery,
   type ShellSnapshotOptions,
 } from "./ProjectionStore.ts";
+import {
+  makeOpenCodeProjectPolicy,
+  OPENCODE_PROJECT_REFUSAL,
+} from "../provider/OpenCodeProjectPolicy.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -389,6 +395,7 @@ export class OrchestratorCommandRejectedError extends Schema.TaggedError<Orchest
   { commandId: CommandId, commandType: Schema.String, cause: Schema.optional(Schema.Defect()) },
 ) {
   override get message(): string {
+    if (this.cause === OPENCODE_PROJECT_REFUSAL) return OPENCODE_PROJECT_REFUSAL;
     return `Orchestration command ${this.commandType} (${this.commandId}) was rejected before commit.`;
   }
 }
@@ -2461,13 +2468,75 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
+  const serverConfig = yield* Effect.serviceOption(ServerConfig.ServerConfig);
+  const isManagedWorktree = Option.isSome(serverConfig)
+    ? yield* makeIsManagedWorktreePath.pipe(
+        Effect.provideService(ServerConfig.ServerConfig, serverConfig.value),
+      )
+    : undefined;
   const providerAdapters = yield* ProviderAdapterRegistryV2;
+  const { allowsProject: allowsOpenCodeProject } = yield* makeOpenCodeProjectPolicy();
+  const checkOpenCodeSelection = Effect.fn("Orchestrator.checkOpenCodeSelection")(function* (
+    command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
+    thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath" | "branch">,
+    selection: ModelSelection,
+    resolvedDriver?: ProviderDriverKind,
+    cwd = thread.worktreePath,
+  ) {
+    const driver =
+      resolvedDriver ??
+      (yield* providerAdapters.get(selection.instanceId).pipe(
+        Effect.map((adapter) => adapter.driver),
+        Effect.orElseSucceed(() => undefined),
+      ));
+    if (yield* allowsOpenCodeProject(driver, thread.projectId, cwd)) return;
+    // Turn start restores a removed managed checkout and checks the actual folders before opening.
+    if (
+      resolvedDriver === undefined &&
+      (command.type === "message.dispatch" || command.type === "queued-run.start") &&
+      cwd !== null &&
+      cwd === thread.worktreePath &&
+      thread.branch !== null &&
+      isManagedWorktree !== undefined &&
+      (yield* fileSystem.lstat(cwd).pipe(
+        Effect.match({
+          onSuccess: () => false,
+          onFailure: (error) => error.reason._tag === "NotFound",
+        }),
+      )) &&
+      (yield* isManagedWorktree(cwd))
+    ) {
+      const folder = yield* taskFolderStore.findContaining(cwd).pipe(Effect.result);
+      if (Result.isSuccess(folder)) {
+        const task = folder.success;
+        if (task === null && (yield* allowsOpenCodeProject(driver, thread.projectId, null))) return;
+        if (
+          task?.projectId === thread.projectId &&
+          task.projectIsWorktree &&
+          task.projectPath === cwd &&
+          (yield* allowsOpenCodeProject(
+            driver,
+            thread.projectId,
+            task.projectRoot,
+            task.repositories.map(({ repositoryPath }) => repositoryPath),
+          ))
+        )
+          return;
+      }
+    }
+    return yield* new OrchestratorCommandRejectedError({
+      commandId: command.commandId,
+      commandType: command.type,
+      cause: OPENCODE_PROJECT_REFUSAL,
+    });
+  });
+
   const continuationRequests = yield* ProviderContinuationRequests.ProviderContinuationRequests;
   const providerSessions = yield* ProviderSessionManagerV2;
   const backgroundCompactions = yield* BackgroundCompactions;
   const providerSwitchService = yield* ProviderSwitchServiceV2;
   const switchFence = yield* SwitchFence.SwitchFence;
-  const serverSettings = yield* ServerSettings.ServerSettingsService;
   const runtimePolicy = yield* RuntimePolicyV2;
   // Dispatch records the checkpoint root. ProviderTurnStartService discovers the live folders after commit.
   const resolveCheckpointCwd = (thread: OrchestrationV2AppThread, modelSelection: ModelSelection) =>
@@ -6777,7 +6846,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let providerSwitchPlan: Effect.Success<ReturnType<typeof providerSwitchService.plan>> | null =
       null;
     if (targetSelection !== undefined) {
-      yield* providerAdapters.get(targetSelection.instanceId).pipe(
+      const adapter = yield* providerAdapters.get(targetSelection.instanceId).pipe(
         Effect.mapError(
           (cause) =>
             new OrchestratorProviderAdapterError({
@@ -6787,6 +6856,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             }),
         ),
       );
+      yield* checkOpenCodeSelection(command, thread, targetSelection, adapter.driver);
       const plan = yield* providerSwitchService
         .plan({
           projection: providerContext!,
@@ -8805,6 +8875,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     readonly notification?: OrchestrationV2ConversationMessage["notification"];
     readonly forceRestart: boolean;
   }) {
+    yield* checkOpenCodeSelection(input.command, input.projection.thread, input.modelSelection);
     const targetRun = input.projection.runs.find((candidate) => candidate.id === input.targetRunId);
     if (targetRun === undefined) {
       return yield* new OrchestratorDispatchError({
@@ -9089,6 +9160,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     );
 
     if (steeringPolicy === "active_steering") {
+      yield* checkOpenCodeSelection(
+        input.command,
+        input.projection.thread,
+        targetRun.modelSelection,
+        session.driver,
+        session.providerSession.cwd ?? input.projection.thread.worktreePath,
+      );
       yield* refuseAboveDispatchModeLimit(
         input.command,
         input.command.threadId,
@@ -10870,6 +10948,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? tail
         : projection.thread.modelSelection;
     }
+    yield* checkOpenCodeSelection(
+      command,
+      projection.thread,
+      modelSelection,
+      undefined,
+      dispatchMode.type === "defer_start" &&
+        dispatchMode.workspaceStrategy?.type === "existing_worktree"
+        ? dispatchMode.workspaceStrategy.worktreePath
+        : projection.thread.worktreePath,
+    );
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
     // A client send resumes a held queue. Answering a question leaves it paused.
     // Provider failure or usage limits re-hold the queue.
@@ -13158,6 +13246,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         interactionMode: command.interactionMode,
         ...(command.workspaceStrategy === undefined ? {} : { branch: null, worktreePath: null }),
       };
+      yield* checkOpenCodeSelection(
+        command,
+        childThread,
+        command.modelSelection,
+        targetAdapter.driver,
+        command.workspaceStrategy?.type === "existing_worktree"
+          ? command.workspaceStrategy.worktreePath
+          : childThread.worktreePath,
+      );
       const task: OrchestrationV2Subagent = {
         id: taskNodeId,
         threadId: command.parentThreadId,
@@ -16564,6 +16661,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       });
     }
     const modelSelection = command.modelSelection ?? queuedRunModelSelection(projection, queuedRun);
+    if (command.modelSelection !== undefined) {
+      yield* checkOpenCodeSelection(command, projection.thread, command.modelSelection);
+    }
     yield* ensureGoalCommandSupported(
       command,
       { text: command.text, attachments: command.attachments ?? queuedMessage.attachments },
@@ -21267,6 +21367,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     let updateDelegatedCompletionOnlyRunId: RunId | undefined;
     switch (command.type) {
       case "thread.create": {
+        yield* checkOpenCodeSelection(
+          command,
+          command,
+          command.modelSelection,
+          undefined,
+          command.initialMessage?.workspaceStrategy?.type === "existing_worktree"
+            ? command.initialMessage.workspaceStrategy.worktreePath
+            : command.worktreePath,
+        );
         const initialMessage = threadCreateInitialMessage(command);
         if (command.initialMessage?.modelSelection !== undefined) {
           const settings = yield* serverSettings.getSettings.pipe(Effect.orDie);
@@ -21790,6 +21899,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           nextRun === undefined
             ? projection.thread.providerInstanceId
             : queuedRunModelSelection(projection, nextRun).instanceId;
+        if (nextRun !== undefined) {
+          yield* checkOpenCodeSelection(
+            command,
+            thread,
+            queuedRunModelSelection(projection, nextRun),
+            undefined,
+            nextRun.workspacePreparation?.type === "existing_worktree"
+              ? nextRun.workspacePreparation.worktreePath
+              : thread.worktreePath,
+          );
+        }
         // A manual start only honors a usage limit on the latest executed run.
         const latest = latestExecutedRun(runs);
         if (latest?.status === "failed" && latest.providerInstanceId === nextInstanceId) {
@@ -22169,6 +22289,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         );
         if (Result.isFailure(planned)) {
           const cause = planned.failure;
+          if (
+            cause._tag === "OrchestratorCommandRejectedError" &&
+            cause.cause === OPENCODE_PROJECT_REFUSAL
+          ) {
+            return yield* commit({
+              rejection: { reason: "target_unavailable", detail: OPENCODE_PROJECT_REFUSAL },
+            });
+          }
           const unavailable =
             cause._tag === "OrchestratorProviderAdapterError" ||
             (cause._tag === "OrchestratorDispatchError" && isProviderSwitchPlanError(cause.cause));

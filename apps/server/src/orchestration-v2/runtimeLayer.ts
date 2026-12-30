@@ -435,8 +435,11 @@ const layerLeaves = Layer.mergeAll(
   ProviderContinuationRequests.layer,
   layerRuntimePolicyProvided,
   ProjectionStore.layer,
+  ProjectStore.layer,
   CommandOutputHub.layer.pipe(Layer.provide(Layer.merge(layerEventSink, ProjectionStore.layer))),
-  TextGeneration.layer.pipe(Layer.provide(ProviderInstallationGate.layer)),
+  TextGeneration.layer.pipe(
+    Layer.provide(Layer.merge(ProviderInstallationGate.layer, ProjectStore.layer)),
+  ),
   // Terminal launch restores through it, so turn start still runs setup.
   layerThreadWorktreeRestore,
 );

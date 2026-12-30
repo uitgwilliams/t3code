@@ -5,14 +5,18 @@ import type {
 } from "@t3tools/contracts/operations/common";
 import type { EnvironmentPresentation } from "../../state/environments";
 
-export function supportsOverview(capability: OperationsCapabilities | undefined) {
+function supportsOverview(capability: OperationsCapabilities | undefined) {
   return capability?.read === true && capability.views.includes("overview");
+}
+
+export function supportsOperations(capability: OperationsCapabilities | undefined) {
+  return supportsOverview(capability) || (capability?.read === true && capability.feed === true);
 }
 
 export function offersOperations(environment: EnvironmentPresentation) {
   return (
     environment.connection.phase === "connected" &&
-    supportsOverview(environment.serverConfig?.environment.capabilities.operations)
+    supportsOperations(environment.serverConfig?.environment.capabilities.operations)
   );
 }
 

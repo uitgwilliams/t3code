@@ -33,6 +33,7 @@ import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolv
 import * as T3ProjectFileLoader from "../project/T3ProjectFileLoader.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as LayoutCommandApprovals from "../workspace/LayoutCommandApprovals.ts";
 import * as WorktreeRestore from "../workspace/restoreMissingWorktree.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
@@ -43,6 +44,10 @@ import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as ProviderReplayHarness from "../../testkit/ProviderReplayHarness.ts";
+import {
+  layerOpenCodeConfig,
+  publicOpenCodeOrigin,
+} from "../../testkit/OpenCodeProjectFixtures.ts";
 import * as ProviderTurnStartFixtures from "../../testkit/ProviderTurnStartFixtures.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EffectWorker from "./EffectWorker.ts";
@@ -80,7 +85,7 @@ const layerTest = layerRestore.pipe(
 const registerProject = Effect.fn("WorktreeRecovery.registerProject")(function* (
   workspaceRoot: string,
 ) {
-  const projectId = ProjectId.make(workspaceRoot);
+  const projectId = ProjectId.make(`project:${encodeURIComponent(workspaceRoot)}`);
   const projects = yield* ProjectStore.ProjectStoreV2;
   const at = "2026-03-24T00:00:00.000Z";
   yield* projects.apply({
@@ -344,7 +349,19 @@ const readOnly = trialSelection("opencode-trial-ro");
 const writeTrial = trialSelection("opencode-trial-rw-sandbox");
 const prepareWorktree = { type: "worktree", baseRef: "main" } as const;
 
-function workspaceTurnRuntime(worktreesDir: string, worktreePath: string) {
+const publicOpenCodeFixture = Effect.gen(function* () {
+  const workspace = yield* fixture;
+  yield* workspace.git(workspace.workspaceRoot, ["remote", "add", "origin", publicOpenCodeOrigin]);
+  yield* workspace.git(workspace.workspaceRoot, [
+    "remote",
+    "add",
+    "upstream-ro",
+    "https://github.com/example/upstream",
+  ]);
+  return workspace;
+});
+
+function workspaceTurnRuntime(projectId: ProjectId, worktreesDir: string, worktreePath: string) {
   const turns: Array<McpToolkitSupport.ScriptedStartedTurn> = [];
   const adapters = ProviderAdapterRegistry.layerFromAdapters([
     McpToolkitSupport.makeScriptedProviderAdapter({
@@ -366,7 +383,10 @@ function workspaceTurnRuntime(worktreesDir: string, worktreePath: string) {
       worktreesDirectory: worktreesDir,
       providerInstances: { [openCodeInstance]: { driver: openCodeDriver, enabled: true } },
     },
-  });
+  }).pipe(
+    Layer.provide(Layer.merge(layerOpenCodeConfig(Effect.succeed([projectId])), VcsProcess.layer)),
+    Layer.provide(NodeServices.layer),
+  );
   let setupCalls = 0;
   const tracer = Tracer.make({
     span(options) {
@@ -487,13 +507,18 @@ it.effect.each(["write trial", "read-only trial"] as const)(
   "keeps setup pending when a %s restores a worktree used by a write trial",
   (restoredBy) =>
     Effect.gen(function* () {
-      const { fs, path, git, workspaceRoot, worktreesDir, worktreePath, thread } = yield* fixture;
+      const { fs, path, git, workspaceRoot, worktreesDir, worktreePath, thread } =
+        yield* publicOpenCodeFixture;
       yield* git(workspaceRoot, ["branch", thread.branch]);
       const recreateOnWrite = restoredBy === "write trial";
       if (!recreateOnWrite) {
         yield* git(workspaceRoot, ["worktree", "add", worktreePath, thread.branch]);
       }
-      const { layer, tracer, turns, setupCalls } = workspaceTurnRuntime(worktreesDir, worktreePath);
+      const { layer, tracer, turns, setupCalls } = workspaceTurnRuntime(
+        thread.projectId,
+        worktreesDir,
+        worktreePath,
+      );
       yield* Effect.gen(function* () {
         const projectService = yield* ProjectService.ProjectService;
         yield* projectService.create({
@@ -543,6 +568,20 @@ it.effect.each(["write trial", "read-only trial"] as const)(
         if (!recreateOnWrite) {
           yield* git(workspaceRoot, ["worktree", "remove", worktreePath]);
           assert.isFalse(yield* fs.exists(worktreePath));
+          yield* git(workspaceRoot, [
+            "remote",
+            "set-url",
+            "origin",
+            "https://github.com/example/private",
+          ]);
+          const refusal = yield* sendWorkspaceMessage(
+            orchestrator,
+            threadId,
+            "Refuse",
+            readOnly,
+          ).pipe(Effect.flip);
+          assert.equal(refusal.message, "OpenCode is unavailable for this project.");
+          yield* git(workspaceRoot, ["remote", "set-url", "origin", publicOpenCodeOrigin]);
         }
         yield* sendWorkspaceMessage(orchestrator, threadId, "Read", readOnly);
         yield* orchestrator.resumeQueuedRuns;
@@ -596,9 +635,9 @@ it.effect.each([
   "an ordinary thread",
 ] as const)("refuses a third trial turn for %s", (scenario) =>
   Effect.gen(function* () {
-    const { git, workspaceRoot, worktreesDir, worktreePath, thread } = yield* fixture;
+    const { git, workspaceRoot, worktreesDir, worktreePath, thread } = yield* publicOpenCodeFixture;
     yield* git(workspaceRoot, ["worktree", "add", "-b", thread.branch, worktreePath]);
-    const { layer, turns } = workspaceTurnRuntime(worktreesDir, worktreePath);
+    const { layer, turns } = workspaceTurnRuntime(thread.projectId, worktreesDir, worktreePath);
     yield* Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
@@ -717,10 +756,15 @@ it.effect.each([
 
 it.effect("runs pending setup once for ordinary turns sharing a restored checkout", () =>
   Effect.gen(function* () {
-    const { fs, git, workspaceRoot, worktreesDir, worktreePath, thread } = yield* fixture;
+    const { fs, git, workspaceRoot, worktreesDir, worktreePath, thread } =
+      yield* publicOpenCodeFixture;
     yield* git(workspaceRoot, ["worktree", "add", "-b", thread.branch, worktreePath]);
     yield* git(workspaceRoot, ["worktree", "remove", worktreePath]);
-    const { layer, tracer, turns, setupCalls } = workspaceTurnRuntime(worktreesDir, worktreePath);
+    const { layer, tracer, turns, setupCalls } = workspaceTurnRuntime(
+      thread.projectId,
+      worktreesDir,
+      worktreePath,
+    );
     yield* Effect.gen(function* () {
       const projects = yield* ProjectService.ProjectService;
       yield* projects.create({

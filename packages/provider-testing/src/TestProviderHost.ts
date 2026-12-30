@@ -18,6 +18,7 @@ export interface TestProviderHostOptions {
   readonly settings?: ServerSettings;
   readonly runBackgroundWork?: boolean;
   readonly compatibility?: ProviderCompatibilityLookup;
+  readonly readOpenCodeTrialConfig?: ProviderHost.ProviderHost["Service"]["readOpenCodeTrialConfig"];
 }
 
 export class TestProviderHostSettings extends Context.Service<
@@ -49,6 +50,9 @@ export const layer = (
       const credentials = new Map<string, Uint8Array>();
       const host = ProviderHost.ProviderHost.of({
         compatibility: options.compatibility ?? noCompatibilityPolicy,
+        ...(options.readOpenCodeTrialConfig === undefined
+          ? {}
+          : { readOpenCodeTrialConfig: options.readOpenCodeTrialConfig }),
         paths: {
           cwd: options.cwd ?? process.cwd(),
           baseDir,

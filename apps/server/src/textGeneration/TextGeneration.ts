@@ -14,6 +14,10 @@ import { fallbackTextGenerationModelSelection } from "@t3tools/shared/serverSett
 import * as ServerSettings from "../serverSettings.ts";
 import type { ProviderTextGeneration } from "@t3tools/provider-core/server/textGeneration";
 
+import {
+  makeOpenCodeProjectPolicy,
+  OPENCODE_PROJECT_REFUSAL,
+} from "../provider/OpenCodeProjectPolicy.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
@@ -53,17 +57,15 @@ const resolveInstance = (
   registry: ProviderInstanceRegistry.ProviderInstanceRegistry["Service"],
   operation: TextGenerationOp,
   instanceId: ProviderInstanceId,
-): Effect.Effect<ProviderInstance["textGeneration"], TextGenerationError> =>
+): Effect.Effect<ProviderInstance, TextGenerationError> =>
   registry.getInstance(instanceId).pipe(
-    Effect.flatMap((instance) =>
-      instance
-        ? Effect.succeed(instance.textGeneration)
-        : Effect.fail(
-            new TextGenerationError({
-              operation,
-              detail: `No provider instance registered for id '${instanceId}'.`,
-            }),
-          ),
+    Effect.filterOrFail(
+      (instance) => instance !== undefined,
+      () =>
+        new TextGenerationError({
+          operation,
+          detail: `No provider instance registered for id '${instanceId}'.`,
+        }),
     ),
   );
 
@@ -74,18 +76,37 @@ export const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const installationGate = yield* ProviderInstallationGate.ProviderInstallationGate;
   const textGenerators = yield* TextGenerators.TextGenerators;
+  const { allowsProject } = yield* makeOpenCodeProjectPolicy();
   const generate = Effect.fn("TextGeneration.generate")(function* <A>(
     operation: TextGenerationOp,
     selection: ModelSelection,
-    projectId: ProjectId | null | undefined,
+    workspace: {
+      readonly cwd: string;
+      readonly projectId?: ProjectId | null | undefined;
+      readonly projectCwd?: string | undefined;
+    },
     invoke: (
       service: ProviderTextGeneration,
       modelSelection: ModelSelection,
     ) => Effect.Effect<A, TextGenerationError>,
   ) {
+    const { projectId, projectCwd, cwd } = workspace;
+    const checkProject = (instance: ProviderInstance | undefined) =>
+      allowsProject(
+        instance?.orchestrationAdapter.driver,
+        projectId,
+        cwd,
+        projectCwd === undefined ? [] : [projectCwd],
+      ).pipe(
+        Effect.filterOrFail(
+          (allowed) => allowed,
+          () => new TextGenerationError({ operation, detail: OPENCODE_PROJECT_REFUSAL }),
+        ),
+      );
     const textGenerator = yield* textGenerators.runner(selection.instanceId);
     const rejectedId = selection.instanceId;
     if (textGenerator !== undefined && operation !== "generateReviewGuide") {
+      yield* checkProject(yield* registry.getInstance(selection.instanceId));
       return yield* invoke(
         TextGenerationOperations.fromRunner("TextGenerator", textGenerator),
         selection,
@@ -169,7 +190,11 @@ export const make = Effect.gen(function* () {
     return yield* installationGate.execute(
       selection.instanceId,
       resolveInstance(registry, operation, selection.instanceId).pipe(
-        Effect.flatMap((service) => invoke(service, selection)),
+        Effect.flatMap((instance) =>
+          checkProject(instance).pipe(
+            Effect.andThen(() => invoke(instance.textGeneration, selection)),
+          ),
+        ),
       ),
     );
   });
@@ -178,16 +203,13 @@ export const make = Effect.gen(function* () {
       return generate(
         "generateCommitMessage",
         input.modelSelection,
-        input.projectId,
+        input,
         (service, modelSelection) => service.generateCommitMessage({ ...input, modelSelection }),
       );
     }),
     generatePrContent: Effect.fn("TextGeneration.generatePrContent")(function (input) {
-      return generate(
-        "generatePrContent",
-        input.modelSelection,
-        input.projectId,
-        (service, modelSelection) => service.generatePrContent({ ...input, modelSelection }),
+      return generate("generatePrContent", input.modelSelection, input, (service, modelSelection) =>
+        service.generatePrContent({ ...input, modelSelection }),
       );
     }),
     generateBranchName: Effect.fn("TextGeneration.generateBranchName")(function* (input) {
@@ -204,7 +226,7 @@ export const make = Effect.gen(function* () {
       return yield* generate(
         "generateBranchName",
         input.modelSelection,
-        input.projectId,
+        input,
         (service, modelSelection) =>
           Deferred.succeed(admitted, undefined).pipe(
             Effect.andThen(service.generateBranchName({ ...input, modelSelection })),
@@ -215,7 +237,7 @@ export const make = Effect.gen(function* () {
       return generate(
         "generateReviewGuide",
         input.modelSelection,
-        input.projectId,
+        input,
         (service, modelSelection) => service.generateReviewGuide({ ...input, modelSelection }),
       );
     }),
@@ -225,7 +247,7 @@ export const make = Effect.gen(function* () {
       return generate(
         "generateTranscriptionPostProcessing",
         input.modelSelection,
-        null,
+        input,
         (service, modelSelection) =>
           service.generateTranscriptionPostProcessing({ ...input, modelSelection }),
       );
@@ -234,7 +256,7 @@ export const make = Effect.gen(function* () {
       return generate(
         "generateThreadTitle",
         input.modelSelection,
-        input.projectId,
+        input,
         (textGeneration, modelSelection) =>
           Effect.gen(function* () {
             const linkedContext =

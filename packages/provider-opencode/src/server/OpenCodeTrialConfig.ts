@@ -115,19 +115,19 @@ function validGlob(glob: string): boolean {
     );
 }
 
-export function checkTrialConfig(
+function inspectTrialConfig(
   data: unknown,
-  model: string,
-  level: string | undefined,
-  mode: string,
+  selection?: { readonly model: string; readonly level: string | undefined; readonly mode: string },
 ) {
   if (data === null) return Result.fail("config-unavailable" as const);
   const decoded = decode(data, { onExcessProperty: "error" });
   if (Option.isNone(decoded) || decoded.value.arms["v4-pro"] !== undefined)
     return Result.fail("invalid-config" as const);
   const config = decoded.value;
-  if (config.killSwitch) return Result.fail("kill-switch" as const);
-  if (!config.enabled) return Result.fail("trials-disabled" as const);
+  if (selection !== undefined) {
+    if (config.killSwitch) return Result.fail("kill-switch" as const);
+    if (!config.enabled) return Result.fail("trials-disabled" as const);
+  }
   if (
     new Set(config.enrolledProjects).size !== config.enrolledProjects.length ||
     new Set(config.extraProtectedPathGlobs).size !== config.extraProtectedPathGlobs.length ||
@@ -159,17 +159,40 @@ export function checkTrialConfig(
         const rate = (liveRates.get(name) ?? 0) + cell.sampleRate;
         if (rate > 1) return Result.fail("invalid-config" as const);
         liveRates.set(name, rate);
-        if (arm.model === model && cell.variant === level) {
+        if (arm.model === selection?.model && cell.variant === selection.level) {
           levelAdmitted = true;
           writeLevelAdmitted ||= !readOnly.has(name);
         }
       }
-      modelAdmitted ||= arm.model === model;
+      modelAdmitted ||= arm.model === selection?.model;
     }
   }
+  if (selection === undefined) return Result.succeed(config);
   if (!modelAdmitted) return Result.fail("model-not-admitted" as const);
   if (!levelAdmitted) return Result.fail("level-not-admitted" as const);
-  if (mode !== "opencode-trial-ro" && (mode !== "opencode-trial-rw-sandbox" || !writeLevelAdmitted))
+  if (
+    selection.mode !== "opencode-trial-ro" &&
+    (selection.mode !== "opencode-trial-rw-sandbox" || !writeLevelAdmitted)
+  )
     return Result.fail("mode-not-admitted" as const);
   return Result.succeed(config);
+}
+
+export function checkTrialConfig(
+  data: unknown,
+  model: string,
+  level: string | undefined,
+  mode: string,
+) {
+  return inspectTrialConfig(data, { model, level, mode });
+}
+
+export function hasOpenCodeEnrollment(data: unknown, projectId?: string): boolean {
+  const checked = inspectTrialConfig(data);
+  return (
+    Result.isSuccess(checked) &&
+    (projectId === undefined
+      ? checked.success.enrolledProjects.length > 0
+      : checked.success.enrolledProjects.includes(projectId))
+  );
 }

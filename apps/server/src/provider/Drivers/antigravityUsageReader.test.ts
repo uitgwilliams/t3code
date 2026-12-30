@@ -712,4 +712,184 @@ describe("readAntigravityUsage", () => {
       );
     }).pipe(Effect.provide(NodeServices.layer)),
   );
+
+  it.effect(
+    "shares equal neighbouring key arrays on database read and version 3 load while preserving A, B, C, A order",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const dir = yield* fs.realPath(yield* tempDir);
+        const stamp = protoBytes(9, protoBytes(4, protoNumber(1, 1780000000)));
+        const generation = (tokens: number, keys: ReadonlyArray<readonly [number, string]>) =>
+          new Uint8Array(
+            protoBytes(1, [
+              ...protoBytes(4, [
+                ...protoNumber(2, tokens),
+                ...keys.flatMap(([field, value]) => protoText(field, value)),
+              ]),
+              ...protoText(19, "Gemini 3 Pro"),
+              ...stamp,
+            ]),
+          );
+        const keysA: ReadonlyArray<readonly [number, string]> = [
+          [11, "a"],
+          [12, "req-a"],
+          [7, "msg-a"],
+        ];
+        const abcaFile = path.join(dir, "abca.db");
+        const neighboursFile = path.join(dir, "neighbours.db");
+        yield* seedDatabase(abcaFile, (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [0, generation(2, keysA)]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              1,
+              generation(7, [[11, "b"]]),
+            ]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [
+              2,
+              generation(19991, [[11, "c"]]),
+            ]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [3, generation(2, keysA)]);
+          }),
+        );
+        const keysN: ReadonlyArray<readonly [number, string]> = [
+          [11, "n"],
+          [12, "req-n"],
+          [7, "msg-n"],
+        ];
+        yield* seedDatabase(neighboursFile, (db) =>
+          Effect.gen(function* () {
+            yield* createTables(db);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [0, generation(5, keysN)]);
+            yield* db.run("INSERT INTO gen_metadata VALUES (?, ?)", [1, generation(6, keysN)]);
+          }),
+        );
+        const cache = makeAntigravityUsageCache();
+        const result = yield* readAntigravityUsage(dir, 0, cache);
+        assert.deepStrictEqual(result.errors, []);
+        const abcaCandidates = cache.databases.get(abcaFile)?.data?.candidates ?? [];
+        const neighbourCandidates = cache.databases.get(neighboursFile)?.data?.candidates ?? [];
+        assert.strictEqual(abcaCandidates.length, 4);
+        assert.strictEqual(neighbourCandidates.length, 2);
+        assert.strictEqual(neighbourCandidates[0]!.keys, neighbourCandidates[1]!.keys);
+        assert.notStrictEqual(abcaCandidates[0]!.keys, abcaCandidates[1]!.keys);
+        const expectedAbca = [
+          ["antigravity:11:b", 7],
+          ["antigravity:11:c", 19991],
+          ["antigravity:11:a", 2],
+        ];
+        const abcaRecords = result.files.find((file) => file.path === abcaFile)?.records ?? [];
+        assert.deepStrictEqual(
+          abcaRecords.map((record) => [record.dedupeKey, record.totals.uncachedInputTokens]),
+          expectedAbca,
+        );
+
+        const encoded = encodeAntigravityUsageCache(cache);
+        const reloaded = makeAntigravityUsageCache();
+        for (const [canonical, entry] of decodeAntigravityUsageCache(JSON.parse(encoded))) {
+          reloaded.databases.set(canonical, entry);
+        }
+        const reloadedNeighbours = reloaded.databases.get(neighboursFile)?.data?.candidates ?? [];
+        assert.strictEqual(reloadedNeighbours.length, 2);
+        assert.strictEqual(reloadedNeighbours[0]!.keys, reloadedNeighbours[1]!.keys);
+        assert.strictEqual(encodeAntigravityUsageCache(reloaded), encoded);
+        const reloadedAbca =
+          (yield* readAntigravityUsageFromCache([dir], 0, reloaded)).files.find(
+            (file) => file.path === abcaFile,
+          )?.records ?? [];
+        assert.deepStrictEqual(
+          reloadedAbca.map((record) => [record.dedupeKey, record.totals.uncachedInputTokens]),
+          expectedAbca,
+        );
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect(
+    "keeps differing keys unshared, preserves null dedupe keys, and round-trips version 3 content",
+    () =>
+      Effect.gen(function* () {
+        const root = "/tmp/v3-share-keys";
+        const dbPath = `${root}/session.db`;
+        const row = (
+          tokens: number,
+          dedupeKey: string | null,
+          keys: readonly string[],
+          modelIndex = 0,
+          modelQuality = 4,
+        ) => [
+          1780000000000,
+          modelIndex,
+          1,
+          tokens,
+          0,
+          0,
+          0,
+          0,
+          dedupeKey,
+          0,
+          modelQuality,
+          2,
+          keys,
+        ];
+        const original = JSON.stringify({
+          version: 3,
+          strings: ["gemini-3-pro", "session-v3", "claude-opus-4-6"],
+          databases: {
+            [dbPath]: {
+              f: "fp",
+              m: [],
+              c: [
+                row(
+                  10,
+                  "antigravity:11:a",
+                  ["antigravity:11:a", "antigravity:12:b", "antigravity:7:c"],
+                  0,
+                  4,
+                ),
+                row(
+                  12,
+                  "antigravity:11:a",
+                  ["antigravity:11:a", "antigravity:12:b", "antigravity:7:c"],
+                  2,
+                  5,
+                ),
+                row(14, "antigravity:11:a", [
+                  "antigravity:11:a",
+                  "antigravity:7:c",
+                  "antigravity:12:b",
+                ]),
+                row(16, "antigravity:11:a", ["antigravity:11:a", "antigravity:7:c"]),
+                row(18, "antigravity:11:a", ["antigravity:11:a", "antigravity:7:x"]),
+                row(20, null, ["antigravity:11:null-key"]),
+                row(22, null, ["antigravity:11:null-key"]),
+                row(24, null, []),
+                row(26, null, []),
+              ],
+            },
+          },
+        });
+        const cache = makeAntigravityUsageCache();
+        for (const [canonical, entry] of decodeAntigravityUsageCache(JSON.parse(original))) {
+          cache.databases.set(canonical, entry);
+        }
+        const candidates = cache.databases.get(dbPath)?.data?.candidates ?? [];
+        assert.strictEqual(candidates.length, 9);
+        assert.strictEqual(candidates[0]!.keys, candidates[1]!.keys);
+        assert.notStrictEqual(candidates[1]!.keys, candidates[2]!.keys);
+        assert.notStrictEqual(candidates[2]!.keys, candidates[3]!.keys);
+        assert.notStrictEqual(candidates[3]!.keys, candidates[4]!.keys);
+        assert.strictEqual(candidates[5]!.keys, candidates[6]!.keys);
+        assert.strictEqual(candidates[5]!.record.dedupeKey, null);
+        assert.strictEqual(candidates[6]!.record.dedupeKey, null);
+        assert.notStrictEqual(candidates[7]!.keys, candidates[8]!.keys);
+        assert.strictEqual(encodeAntigravityUsageCache(cache), original);
+
+        const resolved = records(yield* readAntigravityUsageFromCache([root], 0, cache));
+        assert.strictEqual(resolved[0]?.model, "claude-opus-4-6");
+        assert.strictEqual(resolved[1]?.dedupeKey, null);
+        assert.strictEqual(resolved[1]?.totals.uncachedInputTokens, 22);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
 });
