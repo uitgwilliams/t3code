@@ -710,6 +710,23 @@ export const OpenCodeDriver: ProviderDriver<
       ),
       processEnv,
     );
+    const allowsWorkspaceRead = (cwd: string) =>
+      Effect.suspend(() => host.allowsWorkspaceRead?.(DRIVER_KIND, cwd) ?? Effect.succeed(false));
+    const requireWorkspaceRead = (allowed: Effect.Effect<boolean, Error>, onDenied?: () => void) =>
+      allowed.pipe(
+        Effect.orElseSucceed(() => false),
+        Effect.catchDefect(() => Effect.succeed(false)),
+        Effect.flatMap((ok) => {
+          if (ok) return Effect.void;
+          onDenied?.();
+          return Effect.fail(
+            new OpenCodeRuntime.OpenCodeRuntimeError({
+              operation: "workspace.read",
+              detail: "OpenCode is unavailable for this project.",
+            }),
+          );
+        }),
+      );
     const listOpenCode2Workspace = (cwd: string) =>
       openCode2Server.withConnection((connection) =>
         Effect.gen(function* () {
@@ -735,10 +752,14 @@ export const OpenCodeDriver: ProviderDriver<
           }
           const wasListed = listed.has(directory);
           let skillUpdatesBeforeRead = 0;
+          const guard = requireWorkspaceRead(allowsWorkspaceRead(cwd));
           const workspace = yield* loadOpenCode2Workspace(
-            Effect.sync(() => {
-              skillUpdatesBeforeRead = skillUpdates.get(directory) ?? 0;
-            }).pipe(
+            Effect.andThen(
+              guard,
+              Effect.sync(() => {
+                skillUpdatesBeforeRead = skillUpdates.get(directory) ?? 0;
+              }),
+            ).pipe(
               Effect.andThen(
                 Effect.all(
                   {
@@ -951,10 +972,12 @@ export const OpenCodeDriver: ProviderDriver<
         client: Parameters<typeof OpenCodeRuntime.loadOpenCodeCommands>[0],
         version: string,
       ) => Effect.Effect<A, E>,
+      guard: Effect.Effect<void, OpenCodeRuntime.OpenCodeRuntimeError> = Effect.void,
     ) =>
       effectiveConfig.serverUrl.trim().length > 0
         ? Effect.scoped(
             Effect.gen(function* () {
+              yield* guard;
               const server = yield* openCodeRuntime.connectToOpenCodeServer({
                 binaryPath: effectiveConfig.binaryPath,
                 directory: cwd,
@@ -985,7 +1008,14 @@ export const OpenCodeDriver: ProviderDriver<
               })
               .pipe(Effect.flatMap((client) => use(client, server.version))),
           );
-    const loadWorkspaceForCwd = (cwd: string) => withOpenCode1Client(cwd, loadWorkspaceInventory);
+    const loadWorkspaceForCwd = (cwd: string) => {
+      const guard = requireWorkspaceRead(allowsWorkspaceRead(cwd));
+      return withOpenCode1Client(
+        cwd,
+        (client) => guard.pipe(Effect.andThen(loadWorkspaceInventory(client))),
+        guard,
+      );
+    };
 
     const refreshGoModels = Effect.fn("OpenCodeDriver.refreshGoModels")((version: string) =>
       ((parseSemver(version)?.major ?? 0) >= 2
@@ -1249,16 +1279,23 @@ export const OpenCodeDriver: ProviderDriver<
                       openCode2Server
                         .withConnection(({ client, events, url }) => {
                           const read = loadOpenCode2DirectoryCatalog(client, cwd);
-                          return readSettledOpenCode2Catalog(read, processEnv).pipe(
-                            Effect.tap((settled) =>
-                              catalogWatch.follow(url, events, read, {
+                          const allowed = allowsWorkspaceRead(cwd);
+                          let denied = false;
+                          const checkedRead = requireWorkspaceRead(allowed, () => {
+                            denied = true;
+                          }).pipe(Effect.andThen(read));
+                          return readSettledOpenCode2Catalog(checkedRead, processEnv).pipe(
+                            Effect.tap((settled) => {
+                              if (denied) return Effect.void;
+                              return catalogWatch.follow(url, events, read, {
                                 cwd,
+                                allowed,
                                 ...Option.match(settled, {
                                   onNone: () => ({}),
                                   onSome: (catalog) => ({ settled: catalog }),
                                 }),
-                              }),
-                            ),
+                              });
+                            }),
                           );
                         })
                         .pipe(

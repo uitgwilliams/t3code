@@ -16,6 +16,7 @@ import { isOtherServerOnBaseDir } from "../serverOwnership.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DocumentText from "./DocumentText.ts";
 import * as ModelManifest from "./ModelManifest.ts";
+import { makeOpenCodeProjectPolicy } from "./OpenCodeProjectPolicy.ts";
 import { readOpenCodeTestSupport } from "./OpenCodeTestSupport.ts";
 import { readOpenCodeTrialConfig } from "./OpenCodeTrialConfig.ts";
 import * as ProviderCredentialStore from "./ProviderCredentialStore.ts";
@@ -29,6 +30,7 @@ export const layer = Layer.effect(
     const secrets = yield* ServerSecretStore.ServerSecretStore;
     const digest = yield* Digest.Digest;
     const fileSystem = yield* FileSystem.FileSystem;
+    const { allowsScan } = yield* makeOpenCodeProjectPolicy();
     // Optional so standalone provider layers in tests probe at once.
     const lifecycleEvents = yield* Effect.serviceOption(
       ServerLifecycleEvents.ServerLifecycleEvents,
@@ -59,6 +61,7 @@ export const layer = Layer.effect(
         subscribe: serverSettings.subscribeChanges,
       },
       shouldRunBackgroundWork: backgroundPolicy.shouldRunScopeWork,
+      allowsWorkspaceRead: allowsScan,
       readOpenCodeTrialConfig: readOpenCodeTrialConfig(),
       readOpenCodeTestSupport: Effect.fn("ProviderHost.readOpenCodeTestSupport")((input) =>
         readOpenCodeTestSupport({ ...input, dataRoot: config.baseDir }).pipe(

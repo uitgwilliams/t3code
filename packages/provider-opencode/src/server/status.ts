@@ -707,6 +707,10 @@ interface WatchedCatalog {
   previous: string | undefined;
 }
 
+interface WatchedDirectory extends WatchedCatalog {
+  readonly allowed: Effect.Effect<boolean, Error>;
+}
+
 /**
  * OpenCode serves a startup snapshot until discovery ends and only `model.updated` says when, so
  * no wait proves a catalog complete. The watch re-reads after each followed read and each change
@@ -724,7 +728,7 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
     | {
         readonly server: string;
         machine: WatchedCatalog | undefined;
-        readonly directories: Map<string, WatchedCatalog>;
+        readonly directories: Map<string, WatchedDirectory>;
       }
     | undefined;
   const reread = (
@@ -761,12 +765,16 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
       server: string,
       subscribe: Effect.Effect<Stream.Stream<{ readonly type: string }, SE>, E, Scope.Scope>,
       read: Effect.Effect<ReadonlyArray<OpenCode2Model>, OpenCodeRuntime.OpenCodeRuntimeError>,
-      directory?: { readonly cwd: string; readonly settled?: ReadonlyArray<OpenCode2Model> },
+      directory?: {
+        readonly cwd: string;
+        readonly settled?: ReadonlyArray<OpenCode2Model>;
+        readonly allowed: WatchedDirectory["allowed"];
+      },
     ) =>
       Effect.suspend(() => {
         const started = following?.server !== server;
         const watching = started
-          ? { server, machine: undefined, directories: new Map<string, WatchedCatalog>() }
+          ? { server, machine: undefined, directories: new Map<string, WatchedDirectory>() }
           : following!;
         following = watching;
         if (directory === undefined) {
@@ -777,7 +785,7 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
             ? catalogFingerprint(settled)
             : watching.directories.get(cwd)?.previous;
           watching.directories.delete(cwd);
-          watching.directories.set(cwd, { read, previous });
+          watching.directories.set(cwd, { read, previous, allowed: directory.allowed });
           for (const oldest of watching.directories.keys()) {
             if (watching.directories.size <= WATCHED_DIRECTORIES) break;
             watching.directories.delete(oldest);
@@ -811,9 +819,26 @@ export const makeOpenCode2CatalogWatch = Effect.fn(
           Effect.forEach(
             [
               settleMachine,
-              ...Array.from(watching.directories, ([cwd, watched]) =>
-                reread(watched, () => Queue.offer(rescans, cwd)),
-              ),
+              ...Array.from(watching.directories, ([cwd, watched]) => {
+                const isCurrent = () =>
+                  following === watching && watching.directories.get(cwd) === watched;
+                const read = watched.allowed.pipe(
+                  Effect.orElseSucceed(() => false),
+                  Effect.catchDefect(() => Effect.succeed(false)),
+                  Effect.flatMap((allowed) => {
+                    if (isCurrent()) {
+                      if (allowed) return watched.read;
+                      watching.directories.delete(cwd);
+                    }
+                    return Effect.succeed([]);
+                  }),
+                );
+                return reread(
+                  watched,
+                  () => (isCurrent() ? Queue.offer(rescans, cwd) : Effect.void),
+                  read,
+                );
+              }),
             ],
             (effect) => effect,
             { concurrency: 4, discard: true },

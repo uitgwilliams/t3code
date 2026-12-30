@@ -1321,7 +1321,7 @@ const layer = Layer.mergeAll(
   IdAllocator.layer,
   McpProviderSessions.layer,
   ProviderLatestVersions.layer,
-  TestProviderHost.layer(),
+  TestProviderHost.layer({ allowsWorkspaceRead: () => Effect.succeed(true) }),
   Layer.succeed(
     ProviderEventLoggers.ProviderEventLoggers,
     ProviderEventLoggers.NoOpProviderEventLoggers,
@@ -1773,80 +1773,112 @@ it.layer(layer)("OpenCodeDriver runtime selection", (it) => {
       }),
   );
 
-  it.effect("caches a cold OpenCode 2 directory's skills only after its scan ends", () =>
-    Effect.gen(function* () {
-      // OpenCode 2.2.7: touching a location lists it as loaded with built-in commands and skills
-      // at once, while provider.list waits for the scan that adds the project's skills.
-      const scanEnded = yield* Deferred.make<void>();
-      const builtinSkills = JSON.stringify({
-        location: { directory: "/work" },
-        data: (
-          JSON.parse(OPENCODE_2_WORKSPACE_RESPONSES["/api/skill"].body).data as Array<{
-            id: string;
-          }>
-        ).filter((skill) => skill.id !== "plum"),
-      });
-      // A real skill file under a top-level /builtin directory keeps its path.
-      const allSkills = OPENCODE_2_WORKSPACE_RESPONSES["/api/skill"].body.replace(
-        "/work/.opencode/",
-        "/builtin/work/.opencode/",
-      );
-      const http = HttpClient.make((request) => {
-        const path = new URL(request.url).pathname;
-        const json = (body: string) =>
-          Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(JSON.parse(body))));
-        const afterScan = (body: string) =>
-          Deferred.await(scanEnded).pipe(Effect.andThen(json(body)));
-        switch (path) {
-          case "/api/info":
-            return json(
-              JSON.stringify({
-                ...JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body),
-                version: "2.2.7",
-              }),
-            );
-          case "/api/event":
-            return Effect.succeed(
-              HttpClientResponse.fromWeb(
-                request,
-                new Response(new ReadableStream(), {
-                  headers: { "content-type": "text/event-stream" },
+  it.effect.each(["allowed", "revoked mid-scan", "missing policy"] as const)(
+    "checks a cold OpenCode 2 directory's inventory when admission is %s",
+    (admission) =>
+      Effect.gen(function* () {
+        // OpenCode 2.2.7: touching a location lists it as loaded with built-in commands and skills
+        // at once, while provider.list waits for the scan that adds the project's skills.
+        const scanEnded = yield* Deferred.make<void>();
+        const workspaceReads: Array<string> = [];
+        let allowed = true;
+        const builtinSkills = JSON.stringify({
+          location: { directory: "/work" },
+          data: (
+            JSON.parse(OPENCODE_2_WORKSPACE_RESPONSES["/api/skill"].body).data as Array<{
+              id: string;
+            }>
+          ).filter((skill) => skill.id !== "plum"),
+        });
+        // A real skill file under a top-level /builtin directory keeps its path.
+        const allSkills = OPENCODE_2_WORKSPACE_RESPONSES["/api/skill"].body.replace(
+          "/work/.opencode/",
+          "/builtin/work/.opencode/",
+        );
+        const http = HttpClient.make((request) => {
+          const path = new URL(request.url).pathname;
+          if (Option.isSome(UrlParams.getFirst(request.urlParams, "location[directory]"))) {
+            workspaceReads.push(path);
+          }
+          const json = (body: string) =>
+            Effect.succeed(HttpClientResponse.fromWeb(request, Response.json(JSON.parse(body))));
+          const afterScan = (body: string) =>
+            Deferred.await(scanEnded).pipe(Effect.andThen(json(body)));
+          switch (path) {
+            case "/api/info":
+              return json(
+                JSON.stringify({
+                  ...JSON.parse(OPENCODE_2_RESPONSES["/api/info"].body),
+                  version: "2.2.7",
                 }),
-              ),
-            );
-          case "/api/debug/location":
-            return json('[{"directory":"/work"}]');
-          case "/api/provider":
-          case "/api/model":
-            return afterScan('{"location":{"directory":"/work"},"data":[]}');
-          case "/api/model/default":
-            return afterScan('{"location":{"directory":"/work"}}');
-          case "/api/command":
-            return json(OPENCODE_2_WORKSPACE_RESPONSES["/api/command"].body);
-          case "/api/skill":
-            return Deferred.isDone(scanEnded).pipe(
-              Effect.flatMap((done) => json(done ? allSkills : builtinSkills)),
-            );
-          default:
-            return Effect.die(`Unexpected request: ${path}`);
-        }
-      });
-      const instance = yield* create({ serverUrl: "http://127.0.0.1:4096" }, http);
+              );
+            case "/api/event":
+              return Effect.succeed(
+                HttpClientResponse.fromWeb(
+                  request,
+                  new Response(new ReadableStream(), {
+                    headers: { "content-type": "text/event-stream" },
+                  }),
+                ),
+              );
+            case "/api/debug/location":
+              return json('[{"directory":"/work"}]');
+            case "/api/provider":
+            case "/api/model":
+              return afterScan('{"location":{"directory":"/work"},"data":[]}');
+            case "/api/model/default":
+              return afterScan('{"location":{"directory":"/work"}}');
+            case "/api/command":
+              return json(OPENCODE_2_WORKSPACE_RESPONSES["/api/command"].body);
+            case "/api/skill":
+              return Deferred.isDone(scanEnded).pipe(
+                Effect.flatMap((done) => json(done ? allSkills : builtinSkills)),
+              );
+            default:
+              return Effect.die(`Unexpected request: ${path}`);
+          }
+        });
+        const host = yield* ProviderHost.ProviderHost;
+        const { allowsWorkspaceRead: _allowsWorkspaceRead, ...hostWithoutPolicy } = host;
+        const instance = yield* create({ serverUrl: "http://127.0.0.1:4096" }, http).pipe(
+          Effect.provideService(ProviderHost.ProviderHost, {
+            ...hostWithoutPolicy,
+            ...(admission === "missing policy"
+              ? {}
+              : { allowsWorkspaceRead: () => Effect.sync(() => allowed) }),
+          }),
+        );
 
-      const snapshot = yield* instance.snapshotForCwd!("/work").pipe(Effect.forkChild);
-      yield* TestClock.adjust("1 second");
-      yield* Deferred.succeed(scanEnded, undefined);
-      yield* TestClock.adjust("30 seconds");
-      const { skills } = yield* Fiber.join(snapshot);
-      assert.include(
-        skills.map((skill) => skill.name),
-        "plum",
-      );
-      assert.deepEqual(
-        skills.map((skill) => skill.path),
-        ["skill://opencode", "/builtin/work/.opencode/skills/plum/SKILL.md", "skill://report"],
-      );
-    }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
+        const snapshot = yield* instance.snapshotForCwd!("/work").pipe(
+          Effect.exit,
+          Effect.forkChild,
+        );
+        yield* TestClock.adjust("1 second");
+        if (admission === "revoked mid-scan") {
+          assert.include(workspaceReads, "/api/skill");
+          assert.include(workspaceReads, "/api/model");
+          allowed = false;
+        }
+        const beforeScanEnd = workspaceReads.slice();
+        yield* Deferred.succeed(scanEnded, undefined);
+        yield* TestClock.adjust("30 seconds");
+        const result = yield* Fiber.join(snapshot);
+        if (admission !== "allowed") {
+          assert(Exit.isFailure(result));
+          assert.deepEqual(workspaceReads, beforeScanEnd);
+          if (admission === "missing policy") assert.isEmpty(workspaceReads);
+          return;
+        }
+        const { skills } = yield* result;
+        assert.include(
+          skills.map((skill) => skill.name),
+          "plum",
+        );
+        assert.deepEqual(
+          skills.map((skill) => skill.path),
+          ["skill://opencode", "/builtin/work/.opencode/skills/plum/SKILL.md", "skill://report"],
+        );
+      }).pipe(Effect.scoped, Effect.provide(TestClock.layer())),
   );
 
   it.effect.each(["probe", "error", "empty"] as const)(
@@ -2928,7 +2960,7 @@ const layerUpdate = Layer.mergeAll(
   IdAllocator.layer,
   McpProviderSessions.layer,
   ProviderLatestVersions.layer,
-  TestProviderHost.layer(),
+  TestProviderHost.layer({ allowsWorkspaceRead: () => Effect.succeed(true) }),
   Layer.succeed(
     ProviderEventLoggers.ProviderEventLoggers,
     ProviderEventLoggers.NoOpProviderEventLoggers,
