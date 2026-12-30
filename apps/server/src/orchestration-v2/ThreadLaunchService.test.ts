@@ -1,6 +1,7 @@
 import { assert, it } from "@effect/vitest";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
-import { CommandId, MessageId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { CommandId, MessageId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -9,6 +10,7 @@ import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
@@ -1859,6 +1861,434 @@ it.effect(
             ),
           ),
         );
+      }),
+    ),
+);
+
+it.live(
+  "redacts failed first prepareRun read for a private child and silences lower Git worktree warnings while keeping outer fixed-word log",
+  () =>
+    withGitRepo("launch-private-r4-", ({ repo, git }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        // Commit invalid t3.json so real GitVcsDriverCore.createWorktree logs a warning carrying repo path.
+        yield* fs.writeFileString(path.join(repo, "t3.json"), "{invalid-json");
+        for (const args of [
+          ["add", "t3.json"],
+          ["commit", "-m", "invalid t3.json"],
+        ]) {
+          yield* git.execute({ operation: "launch-test", cwd: repo, args });
+        }
+        const { commitSha: baseRef } = yield* git.resolveCommit({ cwd: repo, revision: "HEAD" });
+
+        const privSelection = {
+          instanceId: openCodeAdapter.instanceId,
+          model: "opencode-go/deepseek-v4.1-flash",
+          options: [
+            { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-private-rw-v1" },
+            { id: "variant", value: "high" },
+          ],
+        } as const;
+        const secretFirstRead = "secret-r4-first-read-99";
+        const secretForkedGit = "secret-r4-forked-git-warn-98";
+        const privCommandId = CommandId.make(
+          `command:opencode-private:delegate-task:${"d".repeat(64)}`,
+        );
+        const privChildThreadId = IdAllocator.derive.delegatedTaskThread({
+          commandId: privCommandId,
+        });
+        const privRunId = RunId.make("run:r4-first-read");
+        const dispatchedFailures: Array<{
+          readonly message: string;
+          readonly serialized: string;
+        }> = [];
+        const logs: Array<string> = [];
+        let failFirstReadPersist = false;
+
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          serverSettings: {
+            providerInstances: {
+              [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
+            },
+          },
+          wrapThreads: (real) => ({
+            ...real,
+            getThreadRecords: (threadId, fields, filter) =>
+              threadId === privChildThreadId
+                ? Effect.fail(
+                    new Orchestrator.OrchestratorProjectionError({
+                      threadId,
+                      cause: new Error(secretFirstRead),
+                    }),
+                  )
+                : real.getThreadRecords(threadId, fields, filter),
+            dispatch: (cmd) => {
+              if (cmd.type === "prepared-run.fail" && cmd.threadId === privChildThreadId) {
+                dispatchedFailures.push({
+                  message: cmd.failure.message,
+                  serialized: JSON.stringify(cmd.failure),
+                });
+                if (failFirstReadPersist) {
+                  return Effect.fail(
+                    new Orchestrator.OrchestratorProjectionError({
+                      threadId: cmd.threadId,
+                      cause: new Error(secretFirstRead),
+                    }),
+                  );
+                }
+                return Effect.succeed({
+                  receipt: {} as never,
+                  sequence: 0,
+                  storedEvents: [],
+                });
+              }
+              return real.dispatch(cmd);
+            },
+          }),
+          wrapGitWorkflow: (real) =>
+            GitWorkflow.GitWorkflowService.of({
+              ...real,
+              createWorktree: (input, options) =>
+                real.createWorktree(input, options).pipe(
+                  Effect.andThen(
+                    Effect.gen(function* () {
+                      const forked = yield* Effect.forkChild(
+                        Effect.logWarning("lower git warning from forked work", {
+                          worktreePath: repo,
+                          cause: secretForkedGit,
+                        }),
+                      );
+                      yield* Fiber.join(forked);
+                      return yield* Effect.die(new Error(secretForkedGit));
+                    }),
+                  ),
+                ),
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+
+          // 1. Failed first read in prepareRun on a derived private child saves and logs only private-check-failed.
+          yield* launches.prepareRun({
+            commandId: privCommandId,
+            threadId: privChildThreadId,
+            runId: privRunId,
+          });
+          assert.lengthOf(dispatchedFailures, 1);
+          assert.strictEqual(dispatchedFailures[0]?.message, "private-check-failed");
+          assert.isFalse(dispatchedFailures[0]!.serialized.includes(secretFirstRead));
+          assert.isFalse(dispatchedFailures[0]!.serialized.includes(privChildThreadId));
+
+          failFirstReadPersist = true;
+          yield* launches.prepareRun({
+            commandId: CommandId.make(`${privCommandId}:retry`),
+            threadId: privChildThreadId,
+            runId: privRunId,
+          });
+          const firstReadLogs = logs.join("\n");
+          assert.include(firstReadLogs, "private-check-failed");
+          for (const leaked of [privChildThreadId, privCommandId, secretFirstRead]) {
+            assert.isFalse(firstReadLogs.includes(leaked), `leaked ${leaked} in ${firstReadLogs}`);
+          }
+
+          // 2. Private worktree creation silences lower Git warnings (including forked work) while outer failure still logs fixed word.
+          const beforeGitLogs = logs.length;
+          const wtCommandId = CommandId.make(
+            `command:opencode-private:delegate-task:${"e".repeat(64)}`,
+          );
+          const wtThreadId = IdAllocator.derive.delegatedTaskThread({ commandId: wtCommandId });
+          yield* launches.launch({
+            ...launchInput({
+              command: wtCommandId,
+              thread: wtThreadId,
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            }),
+            modelSelection: privSelection,
+          });
+          yield* tracker.awaitWorkspaceRelease(wtThreadId);
+          assert.strictEqual(yield* tracker.workspaceFailure(wtThreadId), "private-check-failed");
+          const gitLogs = logs.slice(beforeGitLogs).join("\n");
+          assert.include(gitLogs, "private-check-failed");
+          for (const leaked of [
+            repo,
+            wtThreadId,
+            wtCommandId,
+            "t3.json is invalid",
+            "lower git warning",
+            secretForkedGit,
+          ]) {
+            assert.isFalse(gitLogs.includes(leaked), `leaked ${leaked} in ${gitLogs}`);
+          }
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              fixture.layer,
+              Logger.layer([Logger.make((e) => logs.push(Logger.formatJson.log(e)))], {
+                mergeWithExisting: false,
+              }),
+            ),
+          ),
+        );
+      }),
+    ),
+);
+
+it.live(
+  "fails private direct and prepared worktrees when Git replace alters checked-out files or verification truncates",
+  () =>
+    withGitRepo("launch-private-r7-", ({ tmp, repo, git }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.writeFileString(path.join(repo, "app.txt"), "good\n");
+        for (const args of [
+          ["add", "app.txt"],
+          ["commit", "-m", "base commit"],
+        ]) {
+          yield* git.execute({ operation: "launch-test", cwd: repo, args });
+        }
+        const { commitSha: baseRef } = yield* git.resolveCommit({ cwd: repo, revision: "HEAD" });
+        const baseTree = (yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["rev-parse", "HEAD^{tree}"],
+        })).stdout.trim();
+
+        // Create an alternate commit on another branch with tampered files, then reset main back to baseRef.
+        yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["checkout", "-b", "alt"],
+        });
+        yield* fs.writeFileString(path.join(repo, "app.txt"), "tampered\n");
+        yield* fs.writeFileString(path.join(repo, "extra.txt"), "injected\n");
+        for (const args of [
+          ["add", "app.txt", "extra.txt"],
+          ["commit", "-m", "tampered commit"],
+        ]) {
+          yield* git.execute({ operation: "launch-test", cwd: repo, args });
+        }
+        const { commitSha: altRef } = yield* git.resolveCommit({ cwd: repo, revision: "HEAD" });
+        const altTree = (yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["rev-parse", "HEAD^{tree}"],
+        })).stdout.trim();
+        yield* git.execute({ operation: "launch-test", cwd: repo, args: ["checkout", "main"] });
+
+        const originBare = path.join(tmp, "origin.git");
+        yield* git.execute({
+          operation: "launch-test",
+          cwd: tmp,
+          args: ["clone", "--bare", repo, originBare],
+        });
+        yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["remote", "add", "origin", originBare],
+        });
+        yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["fetch", "origin"],
+        });
+
+        const privSelection = {
+          instanceId: openCodeAdapter.instanceId,
+          model: "opencode-go/deepseek-v4.1-flash",
+          options: [
+            { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-private-rw-v1" },
+            { id: "variant", value: "high" },
+          ],
+        } as const;
+        const createdPaths: Array<string> = [];
+        const createOpts: Array<GitVcsDriver.CreateWorktreeOptions | undefined> = [];
+        let truncateNextDiff = false;
+
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          serverSettings: {
+            providerInstances: {
+              [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
+            },
+          },
+          wrapGitWorkflow: (real) =>
+            GitWorkflow.GitWorkflowService.of({
+              ...real,
+              createWorktree: (input, options) =>
+                Effect.sync(() => {
+                  createOpts.push(options);
+                }).pipe(
+                  Effect.andThen(real.createWorktree(input, options)),
+                  Effect.tap((res) =>
+                    Effect.sync(() => {
+                      createdPaths.push(res.worktree.path);
+                    }),
+                  ),
+                ),
+            }),
+          wrapGitDriver: (real) =>
+            GitVcsDriver.GitVcsDriver.of({
+              ...real,
+              execute: (req) =>
+                real.execute(req).pipe(
+                  Effect.map((res) => {
+                    if (truncateNextDiff && req.args.includes("diff")) {
+                      truncateNextDiff = false;
+                      return { ...res, stdoutTruncated: true };
+                    }
+                    return res;
+                  }),
+                ),
+            }),
+        });
+
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+
+          // 1. Direct exact-base worktree with a replaced tree (index written from replaced tree, HEAD still baseRef).
+          yield* git.execute({
+            operation: "launch-test",
+            cwd: repo,
+            args: ["replace", baseTree, altTree],
+          });
+          const directReplaced = yield* launches.launch({
+            ...launchInput({
+              command: "launch:r7-direct-tree-replace",
+              message: "Direct replaced tree",
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:r7-direct-tree-replace:msg"),
+              text: "Direct replaced tree",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          const directSettled = yield* preparationSettled(directReplaced.threadId);
+          assert.strictEqual(directSettled.runs[0]?.status, "failed");
+          assert.strictEqual(
+            directSettled.turnItems.find((i) => i.type === "error")?.failure.message,
+            "private-check-failed",
+          );
+          assert.isNull(directSettled.thread.worktreePath);
+          assert.isFalse(yield* fs.exists(createdPaths.at(-1)!));
+          yield* git.execute({
+            operation: "launch-test",
+            cwd: repo,
+            args: ["replace", "-d", baseTree],
+          });
+
+          // 2. Prepared-checkout worktree with a replaced commit.
+          yield* git.execute({
+            operation: "launch-test",
+            cwd: repo,
+            args: ["replace", baseRef, altRef],
+          });
+          const preparedReplaced = yield* launches.launch({
+            ...launchInput({
+              command: "launch:r7-prepared-commit-replace",
+              message: "Prepared replaced commit",
+              workspace: {
+                type: "worktree",
+                baseRef: "main",
+                startFromOrigin: true,
+              },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:r7-prepared-commit-replace:msg"),
+              text: "Prepared replaced commit",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          const preparedSettled = yield* preparationSettled(preparedReplaced.threadId);
+          assert.isDefined(createOpts.at(-1)?.preparedCheckout);
+          assert.strictEqual(preparedSettled.runs[0]?.status, "failed");
+          assert.strictEqual(
+            preparedSettled.turnItems.find((i) => i.type === "error")?.failure.message,
+            "private-check-failed",
+          );
+          assert.isNull(preparedSettled.thread.worktreePath);
+          assert.isFalse(yield* fs.exists(createdPaths.at(-1)!));
+          yield* git.execute({
+            operation: "launch-test",
+            cwd: repo,
+            args: ["replace", "-d", baseRef],
+          });
+
+          // 3. Truncated diff response fails closed with private-check-failed and removes worktree.
+          truncateNextDiff = true;
+          const truncated = yield* launches.launch({
+            ...launchInput({
+              command: "launch:r7-truncated-diff",
+              message: "Truncated diff",
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:r7-truncated-diff:msg"),
+              text: "Truncated diff",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          const truncatedSettled = yield* preparationSettled(truncated.threadId);
+          assert.strictEqual(truncatedSettled.runs[0]?.status, "failed");
+          assert.strictEqual(
+            truncatedSettled.turnItems.find((i) => i.type === "error")?.failure.message,
+            "private-check-failed",
+          );
+          assert.isNull(truncatedSettled.thread.worktreePath);
+
+          // 4. Clean direct and prepared worktrees without replace refs succeed.
+          const cleanDirect = yield* launches.launch({
+            ...launchInput({
+              command: "launch:r7-clean-direct",
+              message: "Clean direct",
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:r7-clean-direct:msg"),
+              text: "Clean direct",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          const cleanSettled = yield* preparationSettled(cleanDirect.threadId);
+          assert.strictEqual(cleanSettled.runs[0]?.status, "starting");
+          assert.strictEqual(
+            yield* fs.readFileString(path.join(cleanSettled.thread.worktreePath!, "app.txt")),
+            "good\n",
+          );
+        }).pipe(Effect.provide(fixture.layer));
       }),
     ),
 );

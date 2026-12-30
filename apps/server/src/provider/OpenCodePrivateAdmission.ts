@@ -4,6 +4,8 @@ import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
+import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -16,6 +18,15 @@ import { parseDeskJson } from "../desk/DeskJson.ts";
 export const OPENCODE_PRIVATE_SANDBOX_MODE = "opencode-private-rw-v1" as const;
 export const OPENCODE_PRIVATE_INSTANCE_ID = "opencode" as const;
 export const OPENCODE_PRIVATE_MODEL = "opencode-go/deepseek-v4.1-flash" as const;
+export const OPENCODE_PRIVATE_EFFORT_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
+export const OPENCODE_PRIVATE_COMMAND_PREFIX = "command:opencode-private:" as const;
+
+const OPENCODE_PRIVATE_THREAD_PREFIX = IdAllocator.derive.delegatedTaskThread({
+  commandId: CommandId.make(OPENCODE_PRIVATE_COMMAND_PREFIX),
+});
+
+export const isOpenCodePrivateChildThread = (threadId: ThreadId): boolean =>
+  threadId.startsWith(OPENCODE_PRIVATE_THREAD_PREFIX);
 
 export const OpenCodePrivateRefusalReason = Schema.Literals([
   "private-off",
@@ -175,7 +186,7 @@ const decodeReceipt = Schema.decodeUnknownOption(
     category: Schema.Literals(["routine", "documentation", "test-gen"]),
     instanceId: Schema.Literal(OPENCODE_PRIVATE_INSTANCE_ID),
     model: Schema.Literal(OPENCODE_PRIVATE_MODEL),
-    effort: Schema.String.check(Schema.isPattern(/^[a-z0-9][a-z0-9_-]*$/)),
+    effort: Schema.String.check(Schema.isPattern(OPENCODE_PRIVATE_EFFORT_PATTERN)),
     sandboxMode: Schema.Literal(OPENCODE_PRIVATE_SANDBOX_MODE),
     claims: Schema.Array(PlainPath).check(Schema.isMinLength(1), Schema.isMaxLength(20)),
     taskSha256: Hex64,

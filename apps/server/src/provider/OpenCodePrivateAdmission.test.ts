@@ -6,6 +6,8 @@ import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import { CommandId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
@@ -19,6 +21,9 @@ import * as TestClock from "effect/testing/TestClock";
 import {
   consumeOpenCodePrivateReceipt,
   deriveOpenCodePrivateReceiptKey,
+  isOpenCodePrivateChildThread,
+  OPENCODE_PRIVATE_COMMAND_PREFIX,
+  OPENCODE_PRIVATE_EFFORT_PATTERN,
   OPENCODE_PRIVATE_INSTANCE_ID,
   OPENCODE_PRIVATE_MODEL,
   OPENCODE_PRIVATE_SANDBOX_MODE,
@@ -272,6 +277,26 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("OpenCodePrivat
       yield* expectRefusal(fx.consume(factsFor()), "receipt-reused");
       assert.strictEqual(OPENCODE_PRIVATE_INSTANCE_ID, "opencode");
       assert.strictEqual(OPENCODE_PRIVATE_MODEL, "opencode-go/deepseek-v4.1-flash");
+      assert.isTrue(OPENCODE_PRIVATE_EFFORT_PATTERN.test("high"));
+      assert.isFalse(OPENCODE_PRIVATE_EFFORT_PATTERN.test("High"));
+      assert.isFalse(OPENCODE_PRIVATE_EFFORT_PATTERN.test("-high"));
+      assert.isTrue(
+        isOpenCodePrivateChildThread(
+          IdAllocator.derive.delegatedTaskThread({
+            commandId: CommandId.make(
+              `${OPENCODE_PRIVATE_COMMAND_PREFIX}delegate-task:${VECTOR_KEY}`,
+            ),
+          }),
+        ),
+      );
+      assert.isFalse(
+        isOpenCodePrivateChildThread(
+          IdAllocator.derive.delegatedTaskThread({
+            commandId: CommandId.make("command:mcp:s1:delegate-task:k1"),
+          }),
+        ),
+      );
+      assert.isFalse(isOpenCodePrivateChildThread(ThreadId.make("thread:example-caller")));
       assert.strictEqual(OpenCodePrivateRefusalReason.literals.length, 10);
       assert.include(OpenCodePrivateRefusalReason.literals, "private-one-turn-only");
     }).pipe(Effect.provide(NodeServices.layer)),

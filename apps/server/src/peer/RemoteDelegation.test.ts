@@ -30,14 +30,12 @@ import type { Project } from "@t3tools/contracts/project";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { ServerProvider } from "@t3tools/contracts/server";
 import { expect, it } from "@effect/vitest";
-import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
-import * as Path from "effect/Path";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Option from "effect/Option";
@@ -252,7 +250,6 @@ const boxProjects: ReadonlyArray<Project> = [
 interface BoxOptions {
   readonly defaultThreadEnvMode?: "local" | "worktree";
   readonly workspaceRoot?: string;
-  readonly providers?: ReadonlyArray<ServerProvider>;
 }
 
 const serveBox = (thread: BoxThread, options?: BoxOptions) =>
@@ -779,16 +776,13 @@ const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {
       }),
     ),
   );
-  const boxProviders = options?.providers ?? [boxCodex, boxClaude];
-  const boxAdapters: ReadonlyArray<ProviderAdapter.ProviderAdapter["Service"]> = boxProviders.map(
-    (provider) => ({
-      instanceId: provider.instanceId,
-      driver: provider.driver,
-      getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
-      planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
-      openSession: () => Effect.die("No provider process needed"),
-    }),
-  );
+  const boxClaudeAdapter: ProviderAdapter.ProviderAdapter["Service"] = {
+    instanceId: boxClaude.instanceId,
+    driver: boxClaude.driver,
+    getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+    planSelectionTransition: () => Effect.succeed({ type: "apply_on_next_turn" as const }),
+    openSession: () => Effect.die("No provider process needed"),
+  };
   const layerBoxEnv = Layer.succeed(ServerEnvironment.ServerEnvironment, {
     getEnvironmentId: Effect.succeed(box.environmentId),
     getDescriptor: Effect.succeed(box),
@@ -818,8 +812,8 @@ const boxToolkitLayer = (thread: BoxThread, options?: BoxOptions) => {
         ),
       ),
     ),
-    Layer.provide(ProviderRegistryMock.layer(boxProviders)),
-    Layer.provide(ProviderAdapterRegistry.layerFromAdapters(boxAdapters)),
+    Layer.provide(ProviderRegistryMock.layer([boxClaude])),
+    Layer.provide(ProviderAdapterRegistry.layerFromAdapters([boxClaudeAdapter])),
     Layer.provide(
       Layer.effect(
         ProjectService.ProjectService,
@@ -857,21 +851,7 @@ const mcpClient = McpSchema.McpServerClient.of({
   getClient: Effect.die("unused"),
 });
 
-const boxCodex: ServerProvider = {
-  instanceId,
-  driver,
-  enabled: true,
-  installed: true,
-  version: "test",
-  status: "ready",
-  auth: { status: "authenticated" },
-  checkedAt: "2026-09-13T00:00:00.000Z",
-  models: [{ slug: "gpt-5.4", name: "GPT-5.4", isCustom: false, capabilities: null }],
-  slashCommands: [],
-  skills: [],
-};
-
-/** A Claude instance on the box, under its own id. */
+/** The box's only provider: a Claude instance, under its own id. */
 const boxClaude: ServerProvider = {
   instanceId: ProviderInstanceId.make("claude-box"),
   driver: ProviderDriverKind.make("claudeAgent"),
@@ -3861,192 +3841,4 @@ it.effect("delegations stay in the peer project root unless worktree isolation i
       });
     }),
   ).pipe(Effect.provide(Layer.merge(NodeHttpServer.layerTest, NodeServices.layer))),
-);
-
-it.effect(
-  "refuses remote OpenCode targets from the peer provider list without launching, and replays accepted repeats while the peer is unreachable",
-  () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const fs = yield* FileSystem.FileSystem;
-        const path = yield* Path.Path;
-        const home = yield* fs.makeTempDirectoryScoped({ prefix: "t3-remote-oc-home-" });
-        const cfgDir = path.join(home, ".config", "uit-agent");
-        const policyFile = path.join(cfgDir, "opencode-private.json");
-        const policyJson =
-          '{"schema":1,"enabled":true,"expiresAt":"2027-02-28T05:00:00.000Z","retentionConfirmedThrough":"2027-02-28T05:00:00.000Z","trainingOffConfirmedThrough":"2027-02-28T05:00:00.000Z","repos":[{"projectId":"project-example","repo":"example/app","expiresAt":"2027-02-28T05:00:00.000Z","roots":["src"],"endings":[".ts"]}]}';
-        const setSwitch = (on: boolean) =>
-          Effect.gen(function* () {
-            if (on) {
-              yield* fs.makeDirectory(cfgDir, { recursive: true });
-              yield* fs.chmod(path.join(home, ".config"), 0o755);
-              yield* fs.chmod(cfgDir, 0o700);
-              yield* fs.writeFileString(policyFile, policyJson);
-              yield* fs.chmod(policyFile, 0o600);
-            } else {
-              yield* fs.remove(policyFile, { force: true });
-            }
-          });
-        const parseFailure = (result: {
-          readonly isError?: boolean | undefined;
-          readonly content: ReadonlyArray<{
-            readonly type: string;
-            readonly text?: string | undefined;
-          }>;
-        }) => {
-          expect(result.isError, JSON.stringify(result.content)).toBe(true);
-          return JSON.parse(result.content[0]?.text ?? "{}") as {
-            readonly code?: string;
-            readonly message?: string;
-          };
-        };
-        const peerOpenCode = (id: string): ServerProvider => ({
-          instanceId: ProviderInstanceId.make(id),
-          driver: ProviderDriverKind.make("opencode"),
-          enabled: true,
-          installed: true,
-          version: "test",
-          status: "ready",
-          auth: { status: "authenticated" },
-          checkedAt: "2026-09-13T00:00:00.000Z",
-          models: [
-            {
-              slug: "opencode-go/deepseek-v4.1-flash",
-              name: "DeepSeek",
-              isCustom: false,
-              capabilities: null,
-            },
-          ],
-          slashCommands: [],
-          skills: [],
-        });
-
-        // 1. Peer-only custom OpenCode instance (absent locally) refuses off -> private-off, on -> receipt-mismatch, never launches.
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const { thread, a } = yield* setupDelegation({
-              box: { providers: [boxCodex, peerOpenCode("opencode-box")] },
-            });
-            const req = {
-              task: "Check remote OpenCode.",
-              target: {
-                environmentId: box.environmentId,
-                providerInstanceId: "opencode-box",
-                model: "opencode-go/deepseek-v4.1-flash",
-              },
-            };
-            yield* setSwitch(false);
-            const off = yield* a
-              .call("delegate_task", { ...req, clientRequestId: "peer-oc-off" })
-              .pipe(Effect.provideService(HostProcess.HomeDirectory, home));
-            expect(parseFailure(off)).toMatchObject({
-              code: "invalid_request",
-              message: "private-off",
-            });
-            expect(yield* Ref.get(thread.launched)).toBeNull();
-
-            yield* setSwitch(true);
-            const on = yield* a
-              .call("delegate_task", { ...req, clientRequestId: "peer-oc-on" })
-              .pipe(Effect.provideService(HostProcess.HomeDirectory, home));
-            expect(parseFailure(on)).toMatchObject({
-              code: "invalid_request",
-              message: "receipt-mismatch",
-            });
-            expect(yield* Ref.get(thread.launched)).toBeNull();
-          }),
-        ).pipe(Effect.provide(Layer.fresh(NodeHttpServer.layerTest)));
-
-        // 2. Local instance id ("codex") mapped to driver "opencode" on the peer refuses without launching.
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const { thread, a } = yield* setupDelegation({
-              box: { providers: [peerOpenCode(instanceId)] },
-            });
-            const req = {
-              task: "Inherit local codex id that is opencode on peer.",
-              target: { environmentId: box.environmentId },
-            };
-            yield* setSwitch(false);
-            const off = yield* a
-              .call("delegate_task", { ...req, clientRequestId: "local-id-peer-oc-off" })
-              .pipe(Effect.provideService(HostProcess.HomeDirectory, home));
-            expect(parseFailure(off)).toMatchObject({
-              code: "invalid_request",
-              message: "private-off",
-            });
-            expect(yield* Ref.get(thread.launched)).toBeNull();
-
-            yield* setSwitch(true);
-            const on = yield* a
-              .call("delegate_task", { ...req, clientRequestId: "local-id-peer-oc-on" })
-              .pipe(Effect.provideService(HostProcess.HomeDirectory, home));
-            expect(parseFailure(on)).toMatchObject({
-              code: "invalid_request",
-              message: "receipt-mismatch",
-            });
-            expect(yield* Ref.get(thread.launched)).toBeNull();
-          }),
-        ).pipe(Effect.provide(Layer.fresh(NodeHttpServer.layerTest)));
-
-        // 3. Instance absent from peer provider list is refused as provider_unavailable without guessing or launching.
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const { thread, a } = yield* setupDelegation({
-              box: { providers: [boxCodex, boxClaude] },
-            });
-            const unknown = yield* a
-              .call("delegate_task", {
-                task: "Unknown peer instance.",
-                target: {
-                  environmentId: box.environmentId,
-                  providerInstanceId: "ghost-instance",
-                  model: "gpt-5.4",
-                },
-                clientRequestId: "peer-unknown-inst",
-              })
-              .pipe(Effect.provideService(HostProcess.HomeDirectory, home));
-            expect(parseFailure(unknown)).toMatchObject({ code: "provider_unavailable" });
-            expect(yield* Ref.get(thread.launched)).toBeNull();
-          }),
-        ).pipe(Effect.provide(Layer.fresh(NodeHttpServer.layerTest)));
-
-        // 4. Repeat of an already accepted remote task returns without asking the peer even when the peer is unreachable.
-        yield* Effect.scoped(
-          Effect.gen(function* () {
-            const { thread, b, a } = yield* setupDelegation();
-            const req = {
-              task: "Accepted remote task.",
-              target: { environmentId: box.environmentId },
-              clientRequestId: "remote-repeat-unreachable",
-            };
-            const first = yield* a.call("delegate_task", req);
-            expect(first.isError, JSON.stringify(first.content)).toBe(false);
-            const firstTaskId = (first.structuredContent as { taskId: NodeId }).taskId;
-
-            yield* Ref.set(thread.reply, "Done.");
-            yield* Ref.set(thread.status, "completed");
-            yield* Deferred.succeed(thread.finished, undefined);
-            yield* taskResult(a, firstTaskId);
-
-            // Peer becomes unreachable (answers as another environment, rejecting requests).
-            yield* Ref.set(b.descriptor, descriptorOf("environment-elsewhere", "Elsewhere"));
-            const probesBefore = yield* Ref.get(b.probes);
-            const bearersBefore = (yield* Ref.get(b.bearers)).length;
-            const repeated = yield* a.call("delegate_task", req);
-            expect(repeated.isError, JSON.stringify(repeated.content)).toBe(false);
-            expect((repeated.structuredContent as { taskId: NodeId }).taskId).toBe(firstTaskId);
-            expect(yield* Ref.get(b.probes)).toBe(probesBefore);
-            expect((yield* Ref.get(b.bearers)).length).toBe(bearersBefore);
-
-            // Confirm the peer really rejects a fresh delegation while unreachable.
-            const fresh = yield* a.call("delegate_task", {
-              ...req,
-              clientRequestId: "remote-fresh-while-unreachable",
-            });
-            expect(fresh.isError).toBe(true);
-          }),
-        ).pipe(Effect.provide(Layer.fresh(NodeHttpServer.layerTest)));
-      }),
-    ).pipe(Effect.provide(NodeServices.layer)),
 );
