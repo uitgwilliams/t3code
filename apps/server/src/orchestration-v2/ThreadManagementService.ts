@@ -101,6 +101,7 @@ import {
 } from "./RestartBackgroundNote.ts";
 import { contextBoundaryOrdinal } from "./contextBoundary.ts";
 import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
+import { isOpenCodePrivateChildThread } from "../provider/OpenCodePrivateAdmission.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import { ThreadWorktreeRestore } from "../workspace/restoreMissingWorktree.ts";
 import { checkOutput, outputRequestProblem } from "./runOutput.ts";
@@ -838,10 +839,12 @@ const make = Effect.gen(function* () {
   )(function* (threadId: ThreadId) {
     yield* legacyImporter.ensureTranscript(threadId).pipe(
       Effect.tapError((cause) =>
-        Effect.logWarning("Unable to hydrate migrated v1 thread transcript", {
-          threadId,
-          cause,
-        }),
+        isOpenCodePrivateChildThread(threadId)
+          ? Effect.logWarning("private-check-failed")
+          : Effect.logWarning("Unable to hydrate migrated v1 thread transcript", {
+              threadId,
+              cause,
+            }),
       ),
     );
   });

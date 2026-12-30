@@ -929,6 +929,11 @@ const make = Effect.gen(function* () {
         let baseRefName = startRef;
         const startFromOrigin =
           exactBase === undefined && input.workspaceStrategy.startFromOrigin === true;
+        const provisionGit = <A, E>(effect: Effect.Effect<A, E>) =>
+          effect.pipe(
+            silencePrivateLogs(isOpenCodePrivate),
+            Effect.mapError(mapError(input, "provision-worktree", threadId)),
+          );
         const remote =
           startFromOrigin && projectIsRepository
             ? yield* git
@@ -936,7 +941,7 @@ const make = Effect.gen(function* () {
                   cwd: project.workspaceRoot,
                   refName: input.workspaceStrategy.baseRef,
                 })
-                .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)))
+                .pipe(provisionGit)
             : null;
         const shouldFetch = remote !== null;
         yield* setupTracker.stageStatus(threadId, "fetch", shouldFetch ? "running" : "skipped");
@@ -956,7 +961,7 @@ const make = Effect.gen(function* () {
               refName: input.workspaceStrategy.baseRef,
               remote,
             })
-            .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)));
+            .pipe(provisionGit);
           if (remoteBase !== null) {
             startRef = remoteBase.commitSha;
             baseRefName = `refs/remotes/${remoteBase.remoteRefName}`;
@@ -977,14 +982,16 @@ const make = Effect.gen(function* () {
               // `git worktree add` reads `-` as the previous checkout.
               refName: startRef === "-" ? "@{-1}" : startRef,
             })
-            .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId))));
+            .pipe(provisionGit));
         if (!recordedBaseResolves) {
           const remoteName =
             remote?.remoteName ??
-            (yield* git
-              .resolvePrimaryRemoteName(project.workspaceRoot)
-              .pipe(Effect.orElseSucceed(() => null)));
+            (yield* git.resolvePrimaryRemoteName(project.workspaceRoot).pipe(
+              silencePrivateLogs(isOpenCodePrivate),
+              Effect.orElseSucceed(() => null),
+            ));
           const fallback = yield* worktreeFallbackBase(project.workspaceRoot, remoteName).pipe(
+            silencePrivateLogs(isOpenCodePrivate),
             Effect.orElseSucceed(() => null),
           );
           if (fallback !== null) {
@@ -1009,7 +1016,7 @@ const make = Effect.gen(function* () {
                   cwd: project.workspaceRoot,
                   refName: `refs/heads/${parts.slice(0, depth).join("/")}`,
                 })
-                .pipe(Effect.mapError(mapError(input, "provision-worktree", threadId)))
+                .pipe(provisionGit)
             ) {
               branch = generatedTemporaryBranch
                 ? branch.replaceAll("/", "-")
@@ -1151,13 +1158,18 @@ const make = Effect.gen(function* () {
         createdWorktreePath = worktreePath;
         createdBranch = branch;
         if (isOpenCodePrivate) {
-          const runPrivateGit = (cwd: string, operation: string, args: ReadonlyArray<string>) =>
+          const runPrivateGit = (
+            cwd: string,
+            operation: string,
+            args: ReadonlyArray<string>,
+            env?: NodeJS.ProcessEnv,
+          ) =>
             gitDriver
               .execute({
                 operation,
                 cwd,
                 args: ["--no-replace-objects", ...args],
-                env: { GIT_NO_LAZY_FETCH: "1" },
+                env: { GIT_NO_LAZY_FETCH: "1", ...env },
                 allowNonZeroExit: true,
               })
               .pipe(
@@ -1185,22 +1197,31 @@ const make = Effect.gen(function* () {
           const headCommit =
             expectedCommit &&
             (yield* readCommit(worktreePath, "HEAD", "thread-launch.verify-private-head"));
-          const diff =
+          const noCache = ["-c", "core.fsmonitor=false", "-c", "core.commitGraph=false"];
+          const diffArgs = [...noCache, "diff", "--quiet", "--no-ext-diff", "--no-textconv"];
+          const ok = (op: string, args: ReadonlyArray<string>, env?: NodeJS.ProcessEnv) =>
+            runPrivateGit(worktree.path, op, args, env).pipe(
+              Effect.map((r) => r?.exitCode === 0 && !r.stdoutTruncated && !r.stderrTruncated),
+            );
+          const verified =
             headCommit === expectedCommit && expectedCommit !== undefined
-              ? yield* runPrivateGit(worktreePath, "thread-launch.verify-private-worktree", [
-                  "-c",
-                  "core.fsmonitor=false",
-                  "-c",
-                  "core.commitGraph=false",
-                  "diff",
-                  "--quiet",
-                  "--no-ext-diff",
-                  "--no-textconv",
-                  expectedCommit,
-                  "--",
-                ])
-              : undefined;
-          if (diff?.exitCode !== 0 || diff.stdoutTruncated || diff.stderrTruncated) {
+              ? yield* Effect.scoped(
+                  Effect.gen(function* () {
+                    const cached = [...diffArgs, "--cached", expectedCommit, "--"];
+                    if (!(yield* ok("thread-launch.verify-private-index", cached))) return false;
+                    const dir = yield* fileSystem.makeTempDirectoryScoped({
+                      prefix: "t3-private-verify-",
+                    });
+                    const env = { GIT_INDEX_FILE: path.join(dir, "index") };
+                    const read = [...noCache, "read-tree", expectedCommit];
+                    if (!(yield* ok("thread-launch.verify-private-read-tree", read, env)))
+                      return false;
+                    const work = [...diffArgs, expectedCommit, "--"];
+                    return yield* ok("thread-launch.verify-private-worktree", work, env);
+                  }),
+                ).pipe(Effect.orElseSucceed(() => false))
+              : false;
+          if (!verified) {
             return yield* mapError(
               input,
               "provision-worktree",

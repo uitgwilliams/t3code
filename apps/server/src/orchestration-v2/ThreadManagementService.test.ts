@@ -39,6 +39,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as Tracer from "effect/Tracer";
@@ -101,6 +102,7 @@ const makeLayer = (options?: {
   readonly settings?: Parameters<typeof ServerSettings.layerTest>[0];
   readonly adapters?: ReadonlyArray<ProviderAdapter.ProviderAdapter["Service"]>;
   readonly worktreeRestore?: Layer.Layer<ThreadWorktreeRestore>;
+  readonly legacyImporter?: Layer.Layer<LegacyV1ThreadImporter.LegacyV1ThreadImporter>;
   readonly agentScope?: Layer.Layer<never>;
   readonly runEffectWorker?: boolean;
 }) => {
@@ -118,7 +120,12 @@ const makeLayer = (options?: {
     },
   );
   const layerReceipts = CommandReceiptStore.layer.pipe(Layer.provide(layerDb));
-  const layerMgmt = Layer.fresh(ThreadManagementService.layerWithLegacyImporter).pipe(
+  const baseMgmt = Layer.fresh(ThreadManagementService.layerWithLegacyImporter);
+  const layerMgmt = (
+    options?.legacyImporter === undefined
+      ? baseMgmt
+      : baseMgmt.pipe(Layer.provide(options.legacyImporter))
+  ).pipe(
     Layer.provide(
       options?.worktreeRestore === undefined
         ? Layer.mergeAll(layerCore, layerReceipts, layerSettings)
@@ -2378,4 +2385,83 @@ it.effect.each([
       });
       expect(waited.resultRun).toBeUndefined();
     }).pipe(Effect.provide(makeLayer())),
+);
+
+it.effect(
+  "redacts ensureLegacyTranscript warnings for private child threads while keeping ordinary thread warnings and returned errors unchanged",
+  () => {
+    const privateKey = "a".repeat(64);
+    const privateThreadId = IdAllocator.derive.delegatedTaskThread({
+      commandId: CommandId.make(`command:opencode-private:delegate-task:${privateKey}`),
+    });
+    const ordinaryThreadId = ThreadId.make("thread:ordinary-transcript-warn");
+    const secretCause = "secret-sqlite-io-error-r4";
+    const ordinaryCause = "ordinary-sqlite-io-error-r4";
+    const logs: Array<string> = [];
+
+    const failingImporter = Layer.succeed(
+      LegacyV1ThreadImporter.LegacyV1ThreadImporter,
+      LegacyV1ThreadImporter.LegacyV1ThreadImporter.of({
+        pendingThreadCount: Effect.succeed(0),
+        reconcileShells: Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 }),
+        ensureTranscript: (threadId) =>
+          Effect.fail(
+            new LegacyV1ThreadImporter.LegacyV1ThreadImportError({
+              operation: "hydrate transcript for",
+              threadId,
+              cause: new Error(threadId === privateThreadId ? secretCause : ordinaryCause),
+            }),
+          ),
+        importPendingTranscripts: Effect.succeed({
+          importedThreadCount: 0,
+          importedMessageCount: 0,
+        }),
+      }),
+    );
+
+    return Effect.gen(function* () {
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+
+      const privateDirect = yield* Effect.flip(threads.ensureLegacyTranscript(privateThreadId));
+      expect(privateDirect).toBeInstanceOf(LegacyV1ThreadImporter.LegacyV1ThreadImportError);
+      expect(privateDirect.threadId).toBe(privateThreadId);
+      expect(String(privateDirect.cause)).toContain(secretCause);
+
+      const privateRead = yield* Effect.flip(threads.getThreadRecords(privateThreadId, ["runs"]));
+      expect(privateRead).toBeInstanceOf(Orchestrator.OrchestratorProjectionError);
+      expect(privateRead).toMatchObject({ threadId: privateThreadId });
+
+      const privateLogs = logs.join("\n");
+      expect(privateLogs).toContain("private-check-failed");
+      for (const leaked of [
+        "Unable to hydrate migrated v1 thread transcript",
+        privateThreadId,
+        privateKey,
+        secretCause,
+      ]) {
+        expect(privateLogs).not.toContain(leaked);
+      }
+
+      const beforeOrdinary = logs.length;
+      const ordinaryDirect = yield* Effect.flip(threads.ensureLegacyTranscript(ordinaryThreadId));
+      expect(ordinaryDirect).toBeInstanceOf(LegacyV1ThreadImporter.LegacyV1ThreadImportError);
+      expect(ordinaryDirect.threadId).toBe(ordinaryThreadId);
+      expect(String(ordinaryDirect.cause)).toContain(ordinaryCause);
+
+      const ordinaryLogs = logs.slice(beforeOrdinary).join("\n");
+      expect(ordinaryLogs).toContain("Unable to hydrate migrated v1 thread transcript");
+      expect(ordinaryLogs).toContain(ordinaryThreadId);
+      expect(ordinaryLogs).toContain(ordinaryCause);
+      expect(ordinaryLogs).not.toContain("private-check-failed");
+    }).pipe(
+      Effect.provide(
+        Layer.merge(
+          makeLayer({ legacyImporter: failingImporter }),
+          Logger.layer([Logger.make((e) => logs.push(Logger.formatJson.log(e)))], {
+            mergeWithExisting: false,
+          }),
+        ),
+      ),
+    );
+  },
 );

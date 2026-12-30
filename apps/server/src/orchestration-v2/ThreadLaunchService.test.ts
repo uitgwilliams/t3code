@@ -39,6 +39,7 @@ import {
 } from "../workspace/TaskFolders.testkit.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
+import * as LegacyV1ThreadImporter from "./legacy/LegacyV1ThreadImporter.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ThreadLaunch from "./ThreadLaunchService.ts";
@@ -72,6 +73,7 @@ interface LaunchFixtureOptions {
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
+  readonly legacyImporter?: Layer.Layer<LegacyV1ThreadImporter.LegacyV1ThreadImporter>;
   readonly wrapThreads?: (
     real: ThreadManagement.ThreadManagementService["Service"],
   ) => ThreadManagement.ThreadManagementService["Service"];
@@ -81,6 +83,7 @@ interface LaunchFixtureOptions {
   readonly wrapGitDriver?: (
     real: GitVcsDriver.GitVcsDriver["Service"],
   ) => GitVcsDriver.GitVcsDriver["Service"];
+  readonly wrapFileSystem?: (real: FileSystem.FileSystem) => FileSystem.FileSystem;
 }
 
 const makeLaunchFixture = (options: LaunchFixtureOptions) => {
@@ -116,6 +119,13 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
         }),
     ...(options.serverSettings === undefined ? {} : { settings: options.serverSettings }),
   });
+  const baseWithImporter =
+    options.legacyImporter === undefined
+      ? base
+      : Layer.fresh(ThreadManagement.layerWithLegacyImporter).pipe(
+          Layer.provide(options.legacyImporter),
+          Layer.provideMerge(base),
+        );
   const overrides = Layer.mergeAll(
     Layer.effect(
       ProjectService.ProjectService,
@@ -190,7 +200,15 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
             Effect.map(GitVcsDriver.GitVcsDriver, options.wrapGitDriver),
           ),
         ]),
-  ).pipe(Layer.provideMerge(base));
+    ...(options.wrapFileSystem === undefined
+      ? []
+      : [
+          Layer.effect(
+            FileSystem.FileSystem,
+            Effect.map(FileSystem.FileSystem, options.wrapFileSystem),
+          ),
+        ]),
+  ).pipe(Layer.provideMerge(baseWithImporter));
   const layerLaunch = Layer.fresh(ThreadLaunch.layer).pipe(Layer.provideMerge(overrides));
   return {
     setupCalls,
@@ -2288,6 +2306,742 @@ it.live(
             yield* fs.readFileString(path.join(cleanSettled.thread.worktreePath!, "app.txt")),
             "good\n",
           );
+        }).pipe(Effect.provide(fixture.layer));
+      }),
+    ),
+);
+
+it.live(
+  "redacts real ThreadManagementService transcript-lookup failures during private prepareRun and silences pre-checkout VCS config warnings",
+  () =>
+    withGitRepo("launch-private-r4-real-", ({ repo, git }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        yield* fs.makeDirectory(path.join(repo, ".t3code"), { recursive: true });
+        yield* fs.writeFileString(path.join(repo, ".t3code", "vcs.json"), "{invalid-json");
+        const { commitSha: baseRef } = yield* git.resolveCommit({ cwd: repo, revision: "HEAD" });
+
+        const privSelection = {
+          instanceId: openCodeAdapter.instanceId,
+          model: "opencode-go/deepseek-v4.1-flash",
+          options: [
+            { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-private-rw-v1" },
+            { id: "variant", value: "high" },
+          ],
+        } as const;
+        const receiptKey1 = "b".repeat(64);
+        const privCommandId1 = CommandId.make(
+          `command:opencode-private:delegate-task:${receiptKey1}`,
+        );
+        const privThreadId1 = IdAllocator.derive.delegatedTaskThread({
+          commandId: privCommandId1,
+        });
+        const receiptKey2 = "c".repeat(64);
+        const privCommandId2 = CommandId.make(
+          `command:opencode-private:delegate-task:${receiptKey2}`,
+        );
+        const privThreadId2 = IdAllocator.derive.delegatedTaskThread({
+          commandId: privCommandId2,
+        });
+        const secretCause = "secret-real-transcript-io-r4";
+        let failFirstReadOnce = true;
+        let failAllForSecond = true;
+        const logs: Array<string> = [];
+
+        const legacyImporter = Layer.succeed(
+          LegacyV1ThreadImporter.LegacyV1ThreadImporter,
+          LegacyV1ThreadImporter.LegacyV1ThreadImporter.of({
+            pendingThreadCount: Effect.succeed(0),
+            reconcileShells: Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 }),
+            ensureTranscript: (threadId) => {
+              if (threadId === privThreadId1 && failFirstReadOnce) {
+                failFirstReadOnce = false;
+                return Effect.fail(
+                  new LegacyV1ThreadImporter.LegacyV1ThreadImportError({
+                    operation: "hydrate transcript for",
+                    threadId,
+                    cause: new Error(secretCause),
+                  }),
+                );
+              }
+              if (threadId === privThreadId2 && failAllForSecond) {
+                return Effect.fail(
+                  new LegacyV1ThreadImporter.LegacyV1ThreadImportError({
+                    operation: "hydrate transcript for",
+                    threadId,
+                    cause: new Error(secretCause),
+                  }),
+                );
+              }
+              return Effect.succeed({ importedThreadCount: 0, importedMessageCount: 0 });
+            },
+            importPendingTranscripts: Effect.succeed({
+              importedThreadCount: 0,
+              importedMessageCount: 0,
+            }),
+          }),
+        );
+
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          serverSettings: {
+            providerInstances: {
+              [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
+            },
+          },
+          legacyImporter,
+        });
+
+        yield* Effect.gen(function* () {
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const threads = yield* ThreadManagement.ThreadManagementService;
+
+          // Seed a real private child thread with a preparing run via Orchestrator (bypassing importer).
+          const created1 = yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: privCommandId1,
+            threadId: privThreadId1,
+            projectId,
+            title: "OpenCode private task",
+            modelSelection: privSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "agent",
+            creationSource: "mcp",
+            initialMessage: {
+              messageId: MessageId.make(`${privCommandId1}:msg`),
+              text: "Private task",
+              attachments: [],
+              modelSelection: privSelection,
+              workspaceStrategy: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            },
+          });
+          const runId1 = created1.storedEvents.find((s) => s.event.type === "run.created")?.event
+            .runId;
+          assert.isDefined(runId1);
+
+          // 1. Transient first-read failure: logs fixed word only and saves redacted failure to SQLite.
+          yield* launches.prepareRun({
+            commandId: privCommandId1,
+            threadId: privThreadId1,
+            runId: runId1!,
+          });
+          const proj1 = yield* threads.getThreadProjection(privThreadId1);
+          assert.strictEqual(proj1.runs[0]?.status, "failed");
+          assert.strictEqual(
+            proj1.turnItems.find((item) => item.type === "error")?.failure.message,
+            "private-check-failed",
+          );
+          assert.strictEqual(
+            proj1.turnItems.find((item) => item.type === "command_execution")?.output,
+            "private-check-failed",
+          );
+          assert.isFalse(JSON.stringify(proj1.turnItems).includes(secretCause));
+
+          // 2. Persistent failure on both first read and failure-write dispatch: logs fixed word only.
+          const created2 = yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: privCommandId2,
+            threadId: privThreadId2,
+            projectId,
+            title: "OpenCode private task",
+            modelSelection: privSelection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: null,
+            createdBy: "agent",
+            creationSource: "mcp",
+            initialMessage: {
+              messageId: MessageId.make(`${privCommandId2}:msg`),
+              text: "Private task 2",
+              attachments: [],
+              modelSelection: privSelection,
+              workspaceStrategy: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            },
+          });
+          const runId2 = created2.storedEvents.find((s) => s.event.type === "run.created")?.event
+            .runId;
+          assert.isDefined(runId2);
+          yield* launches.prepareRun({
+            commandId: privCommandId2,
+            threadId: privThreadId2,
+            runId: runId2!,
+          });
+          failAllForSecond = false;
+
+          // 3. Full private worktree launch in a repo with invalid .t3code/vcs.json logs no repo path.
+          const vcsCommandId = CommandId.make(
+            `command:opencode-private:delegate-task:${"f".repeat(64)}`,
+          );
+          const vcsThreadId = IdAllocator.derive.delegatedTaskThread({ commandId: vcsCommandId });
+          yield* launches.launch({
+            ...launchInput({
+              command: vcsCommandId,
+              thread: vcsThreadId,
+              message: "Private vcs config",
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make(`${vcsCommandId}:msg`),
+              text: "Private vcs config",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          const vcsSettled = yield* preparationSettled(vcsThreadId);
+          assert.strictEqual(vcsSettled.runs[0]?.status, "starting");
+
+          const allLogs = logs.join("\n");
+          assert.include(allLogs, "private-check-failed");
+          for (const leaked of [
+            "Unable to hydrate migrated v1 thread transcript",
+            privThreadId1,
+            privThreadId2,
+            receiptKey1,
+            receiptKey2,
+            secretCause,
+            "VcsProjectConfigError",
+            "vcs.json",
+            repo,
+          ]) {
+            assert.isFalse(allLogs.includes(leaked), `leaked ${leaked} in ${allLogs}`);
+          }
+        }).pipe(
+          Effect.provide(
+            Layer.merge(
+              fixture.layer,
+              Logger.layer([Logger.make((e) => logs.push(Logger.formatJson.log(e)))], {
+                mergeWithExisting: false,
+              }),
+            ),
+          ),
+        );
+      }),
+    ),
+);
+
+it.live(
+  "fails private direct and prepared worktrees on a replaced blob with cached later-second index mtime, keeps CRLF and filter controls, and cleans up temp dirs",
+  () =>
+    withGitRepo("launch-private-r7-blob-", ({ tmp, repo, git }) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        for (const args of [
+          ["config", "filter.rev.clean", "tr A-Z a-z"],
+          ["config", "filter.rev.smudge", "tr a-z A-Z"],
+        ]) {
+          yield* git.execute({ operation: "launch-test", cwd: repo, args });
+        }
+        yield* fs.writeFileString(
+          path.join(repo, ".gitattributes"),
+          "*.crlf text eol=crlf\n*.filt filter=rev\n",
+        );
+        yield* fs.writeFileString(path.join(repo, "app.txt"), "original\n");
+        yield* fs.writeFileString(path.join(repo, "line.crlf"), "one\ntwo\n");
+        yield* fs.writeFileString(path.join(repo, "filtered.filt"), "hello world\n");
+        for (const args of [
+          ["add", ".gitattributes", "app.txt", "line.crlf", "filtered.filt"],
+          ["commit", "-m", "base with crlf and filter"],
+        ]) {
+          yield* git.execute({ operation: "launch-test", cwd: repo, args });
+        }
+        const { commitSha: baseRef } = yield* git.resolveCommit({ cwd: repo, revision: "HEAD" });
+        const origBlob = (yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["rev-parse", "HEAD:app.txt"],
+        })).stdout.trim();
+        const altBlob = (yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["hash-object", "-w", "--stdin"],
+          stdin: "alternate\n",
+        })).stdout.trim();
+        const baseTree = (yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["rev-parse", "HEAD^{tree}"],
+        })).stdout.trim();
+
+        // Build an add-only replacement tree (leaves app.txt identical, only adds extra.txt).
+        yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["checkout", "-b", "add-only"],
+        });
+        yield* fs.writeFileString(path.join(repo, "extra.txt"), "injected\n");
+        for (const args of [
+          ["add", "extra.txt"],
+          ["commit", "-m", "add only"],
+        ]) {
+          yield* git.execute({ operation: "launch-test", cwd: repo, args });
+        }
+        const addOnlyTree = (yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["rev-parse", "HEAD^{tree}"],
+        })).stdout.trim();
+        yield* git.execute({ operation: "launch-test", cwd: repo, args: ["checkout", "main"] });
+
+        const originBare = path.join(tmp, "origin.git");
+        yield* git.execute({
+          operation: "launch-test",
+          cwd: tmp,
+          args: ["clone", "--bare", repo, originBare],
+        });
+        yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["remote", "add", "origin", originBare],
+        });
+        yield* git.execute({
+          operation: "launch-test",
+          cwd: repo,
+          args: ["fetch", "origin"],
+        });
+
+        const privSelection = {
+          instanceId: openCodeAdapter.instanceId,
+          model: "opencode-go/deepseek-v4.1-flash",
+          options: [
+            { id: OPENCODE_TRIAL_SANDBOX_OPTION, value: "opencode-private-rw-v1" },
+            { id: "variant", value: "high" },
+          ],
+        } as const;
+        const createdPaths: Array<string> = [];
+        const createOpts: Array<GitVcsDriver.CreateWorktreeOptions | undefined> = [];
+        const seenVerifyTempDirs: Array<string> = [];
+        let advanceWorktreeIndex = false;
+        let failNextReadTree = false;
+        let truncateNextReadTree = false;
+        let failNextVerifyTempDir = false;
+        let pauseReadTree: {
+          readonly entered: Deferred.Deferred<string>;
+        } | null = null;
+        let capturedCleanIndexBefore: {
+          readonly path: string;
+          readonly bytes: Uint8Array;
+        } | null = null;
+        let capturedCleanIndexAfter: Uint8Array | null = null;
+
+        const readWorktreeIndexPath = (wtPath: string) =>
+          git
+            .execute({
+              operation: "launch-test",
+              cwd: wtPath,
+              args: ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+            })
+            .pipe(Effect.map((r) => r.stdout.trim()));
+
+        const fixture = makeLaunchFixture({
+          workspaceRoot: repo,
+          serverSettings: {
+            providerInstances: {
+              [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
+            },
+          },
+          wrapGitWorkflow: (real) =>
+            GitWorkflow.GitWorkflowService.of({
+              ...real,
+              createWorktree: (input, options) =>
+                Effect.sync(() => {
+                  createOpts.push(options);
+                }).pipe(
+                  Effect.andThen(real.createWorktree(input, options)),
+                  Effect.tap((res) =>
+                    Effect.gen(function* () {
+                      createdPaths.push(res.worktree.path);
+                      if (advanceWorktreeIndex) {
+                        // Rebuild index with replace refs active so app.txt has original OID + alternate stat,
+                        // then set the index mtime 5 seconds later without sleeping.
+                        yield* git.execute({
+                          operation: "launch-test",
+                          cwd: res.worktree.path,
+                          args: ["read-tree", "--reset", "-u", "HEAD"],
+                        });
+                        const indexPath = yield* readWorktreeIndexPath(res.worktree.path);
+                        const stat = yield* fs.stat(indexPath);
+                        const futureSec =
+                          Math.floor(Option.getOrThrow(stat.mtime).getTime() / 1000) + 5;
+                        yield* fs.utimes(indexPath, futureSec, futureSec);
+                      }
+                    }).pipe(Effect.orDie),
+                  ),
+                ),
+            }),
+          wrapGitDriver: (real) =>
+            GitVcsDriver.GitVcsDriver.of({
+              ...real,
+              execute: (req) =>
+                Effect.gen(function* () {
+                  const indexFile = req.env?.GIT_INDEX_FILE;
+                  if (
+                    indexFile !== undefined &&
+                    (req.operation === "thread-launch.verify-private-read-tree" ||
+                      req.operation === "thread-launch.verify-private-worktree")
+                  ) {
+                    seenVerifyTempDirs.push(path.dirname(indexFile));
+                  }
+                  if (
+                    req.operation === "thread-launch.verify-private-index" &&
+                    capturedCleanIndexBefore === null &&
+                    !advanceWorktreeIndex
+                  ) {
+                    const indexPath = yield* readWorktreeIndexPath(req.cwd);
+                    capturedCleanIndexBefore = {
+                      path: indexPath,
+                      bytes: yield* fs.readFile(indexPath).pipe(Effect.orDie),
+                    };
+                  }
+                  if (req.args.includes("read-tree")) {
+                    if (pauseReadTree !== null) {
+                      const pause = pauseReadTree;
+                      pauseReadTree = null;
+                      yield* Deferred.succeed(
+                        pause.entered,
+                        indexFile === undefined ? "" : path.dirname(indexFile),
+                      );
+                      return yield* Effect.never;
+                    }
+                    if (failNextReadTree) {
+                      failNextReadTree = false;
+                      return yield* real.execute({
+                        ...req,
+                        args: ["--no-replace-objects", "read-tree", "0".repeat(40)],
+                      });
+                    }
+                    if (truncateNextReadTree) {
+                      truncateNextReadTree = false;
+                      const res = yield* real.execute(req);
+                      return { ...res, stderrTruncated: true };
+                    }
+                  }
+                  const res = yield* real.execute(req);
+                  if (
+                    req.operation === "thread-launch.verify-private-worktree" &&
+                    capturedCleanIndexBefore !== null &&
+                    capturedCleanIndexAfter === null
+                  ) {
+                    capturedCleanIndexAfter = yield* fs
+                      .readFile(capturedCleanIndexBefore.path)
+                      .pipe(Effect.orDie);
+                  }
+                  return res;
+                }),
+            }),
+          wrapFileSystem: (real) => ({
+            ...real,
+            makeTempDirectoryScoped: (opts) =>
+              failNextVerifyTempDir && opts?.prefix === "t3-private-verify-"
+                ? Effect.suspend(() => {
+                    failNextVerifyTempDir = false;
+                    return real
+                      .stat(path.join(tmp, "missing-verify-tmpdir-trigger"))
+                      .pipe(Effect.as(""));
+                  })
+                : real.makeTempDirectoryScoped(opts),
+          }),
+        });
+
+        yield* Effect.gen(function* () {
+          const launches = yield* ThreadLaunch.ThreadLaunchService;
+          const tracker = yield* WorktreeSetupTracker.WorktreeSetupTracker;
+
+          // 1. Replaced BLOB with later-second index mtime on direct exact-base path must fail.
+          yield* git.execute({
+            operation: "launch-test",
+            cwd: repo,
+            args: ["replace", origBlob, altBlob],
+          });
+          advanceWorktreeIndex = true;
+          const directBlob = yield* launches.launch({
+            ...launchInput({
+              command: "launch:r7-blob-direct",
+              message: "Direct replaced blob",
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:r7-blob-direct:msg"),
+              text: "Direct replaced blob",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          const directSettled = yield* preparationSettled(directBlob.threadId);
+          assert.strictEqual(directSettled.runs[0]?.status, "failed");
+          assert.strictEqual(
+            directSettled.turnItems.find((i) => i.type === "error")?.failure.message,
+            "private-check-failed",
+          );
+          assert.isNull(directSettled.thread.worktreePath);
+          assert.isFalse(yield* fs.exists(createdPaths.at(-1)!));
+
+          // 2. Replaced BLOB with later-second index mtime on prepared worktree path must fail.
+          const preparedBlob = yield* launches.launch({
+            ...launchInput({
+              command: "launch:r7-blob-prepared",
+              message: "Prepared replaced blob",
+              workspace: {
+                type: "worktree",
+                baseRef: "main",
+                startFromOrigin: true,
+              },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:r7-blob-prepared:msg"),
+              text: "Prepared replaced blob",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          const preparedSettled = yield* preparationSettled(preparedBlob.threadId);
+          assert.isDefined(createOpts.at(-1)?.preparedCheckout);
+          assert.strictEqual(preparedSettled.runs[0]?.status, "failed");
+          assert.strictEqual(
+            preparedSettled.turnItems.find((i) => i.type === "error")?.failure.message,
+            "private-check-failed",
+          );
+          assert.isNull(preparedSettled.thread.worktreePath);
+          assert.isFalse(yield* fs.exists(createdPaths.at(-1)!));
+          yield* git.execute({
+            operation: "launch-test",
+            cwd: repo,
+            args: ["replace", "-d", origBlob],
+          });
+
+          // 3. Add-only replaced tree (leaves existing files untouched) still fails closed.
+          yield* git.execute({
+            operation: "launch-test",
+            cwd: repo,
+            args: ["replace", baseTree, addOnlyTree],
+          });
+          const addOnly = yield* launches.launch({
+            ...launchInput({
+              command: "launch:r7-add-only-tree",
+              message: "Add-only tree",
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:r7-add-only-tree:msg"),
+              text: "Add-only tree",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          const addOnlySettled = yield* preparationSettled(addOnly.threadId);
+          assert.strictEqual(addOnlySettled.runs[0]?.status, "failed");
+          assert.strictEqual(
+            addOnlySettled.turnItems.find((i) => i.type === "error")?.failure.message,
+            "private-check-failed",
+          );
+          assert.isNull(addOnlySettled.thread.worktreePath);
+          assert.isFalse(yield* fs.exists(createdPaths.at(-1)!));
+          yield* git.execute({
+            operation: "launch-test",
+            cwd: repo,
+            args: ["replace", "-d", baseTree],
+          });
+          advanceWorktreeIndex = false;
+
+          // 4. Clean checkout with CRLF + reversible clean/smudge filter launches and leaves worktree index unchanged.
+          const clean = yield* launches.launch({
+            ...launchInput({
+              command: "launch:r7-blob-controls",
+              message: "Clean controls",
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:r7-blob-controls:msg"),
+              text: "Clean controls",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          const cleanSettled = yield* preparationSettled(clean.threadId);
+          assert.strictEqual(cleanSettled.runs[0]?.status, "starting");
+          const cleanWt = cleanSettled.thread.worktreePath!;
+          assert.strictEqual(yield* fs.readFileString(path.join(cleanWt, "app.txt")), "original\n");
+          assert.strictEqual(
+            yield* fs.readFileString(path.join(cleanWt, "line.crlf")),
+            "one\r\ntwo\r\n",
+          );
+          assert.strictEqual(
+            yield* fs.readFileString(path.join(cleanWt, "filtered.filt")),
+            "HELLO WORLD\n",
+          );
+          assert.isNotNull(capturedCleanIndexBefore);
+          assert.isNotNull(capturedCleanIndexAfter);
+          assert.deepStrictEqual(capturedCleanIndexAfter, capturedCleanIndexBefore!.bytes);
+
+          // 5. Non-zero read-tree fails closed with private-check-failed and removes temp dir + worktree.
+          failNextReadTree = true;
+          const badReadTree = yield* launches.launch({
+            ...launchInput({
+              command: "launch:r7-read-tree-fail",
+              message: "Failing read-tree",
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:r7-read-tree-fail:msg"),
+              text: "Failing read-tree",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          const badReadTreeSettled = yield* preparationSettled(badReadTree.threadId);
+          assert.strictEqual(badReadTreeSettled.runs[0]?.status, "failed");
+          assert.strictEqual(
+            badReadTreeSettled.turnItems.find((i) => i.type === "error")?.failure.message,
+            "private-check-failed",
+          );
+          assert.isNull(badReadTreeSettled.thread.worktreePath);
+          assert.isFalse(yield* fs.exists(createdPaths.at(-1)!));
+
+          // 5b. Truncated read-tree answer also fails closed with private-check-failed.
+          truncateNextReadTree = true;
+          const truncReadTree = yield* launches.launch({
+            ...launchInput({
+              command: "launch:r7-read-tree-truncated",
+              message: "Truncated read-tree",
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:r7-read-tree-truncated:msg"),
+              text: "Truncated read-tree",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          const truncReadTreeSettled = yield* preparationSettled(truncReadTree.threadId);
+          assert.strictEqual(truncReadTreeSettled.runs[0]?.status, "failed");
+          assert.strictEqual(
+            truncReadTreeSettled.turnItems.find((i) => i.type === "error")?.failure.message,
+            "private-check-failed",
+          );
+          assert.isNull(truncReadTreeSettled.thread.worktreePath);
+          assert.isFalse(yield* fs.exists(createdPaths.at(-1)!));
+
+          // 5c. Failing to create the temporary verification directory fails closed and cleans up.
+          failNextVerifyTempDir = true;
+          const badTempDir = yield* launches.launch({
+            ...launchInput({
+              command: "launch:r7-tmpdir-fail",
+              message: "Failing temp dir",
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:r7-tmpdir-fail:msg"),
+              text: "Failing temp dir",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          const badTempDirSettled = yield* preparationSettled(badTempDir.threadId);
+          assert.strictEqual(badTempDirSettled.runs[0]?.status, "failed");
+          assert.strictEqual(
+            badTempDirSettled.turnItems.find((i) => i.type === "error")?.failure.message,
+            "private-check-failed",
+          );
+          assert.isNull(badTempDirSettled.thread.worktreePath);
+          assert.isFalse(yield* fs.exists(createdPaths.at(-1)!));
+
+          // 6. Interruption during read-tree removes the temp dir and abandoned worktree.
+          const readTreeEntered = yield* Deferred.make<string>();
+          pauseReadTree = { entered: readTreeEntered };
+          const interrupted = yield* launches.launch({
+            ...launchInput({
+              command: "launch:r7-read-tree-interrupt",
+              message: "Interrupted read-tree",
+              workspace: {
+                type: "worktree",
+                baseRef,
+                exactBase: true,
+                startFromOrigin: false,
+              },
+            }),
+            modelSelection: privSelection,
+            initialMessage: {
+              messageId: MessageId.make("launch:r7-read-tree-interrupt:msg"),
+              text: "Interrupted read-tree",
+              attachments: [],
+              modelSelection: privSelection,
+            },
+          });
+          const liveTempDir = yield* Deferred.await(readTreeEntered);
+          assert.isTrue(liveTempDir.length > 0);
+          assert.isTrue(yield* fs.exists(liveTempDir));
+          yield* tracker.cancel(interrupted.threadId);
+          yield* tracker.awaitWorkspaceRelease(interrupted.threadId);
+          assert.isFalse(yield* fs.exists(liveTempDir));
+          assert.isFalse(yield* fs.exists(createdPaths.at(-1)!));
+
+          // Every temporary verification directory was outside the worktree and cleaned up.
+          assert.isAbove(seenVerifyTempDirs.length, 0);
+          for (const dir of new Set(seenVerifyTempDirs)) {
+            assert.isFalse(yield* fs.exists(dir), `leftover temp dir: ${dir}`);
+            for (const wt of createdPaths) {
+              assert.isFalse(dir.startsWith(wt), `temp dir ${dir} inside worktree ${wt}`);
+            }
+          }
         }).pipe(Effect.provide(fixture.layer));
       }),
     ),
