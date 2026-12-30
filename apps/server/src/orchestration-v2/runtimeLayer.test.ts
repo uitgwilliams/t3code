@@ -81,6 +81,7 @@ import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
+import { RepositoryIdentityResolver } from "../project/RepositoryIdentityResolver.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProjectSetupScriptRunner from "../project/ProjectSetupScriptRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -101,6 +102,10 @@ import * as EventSink from "./EventSink.ts";
 import * as ProviderRuntimeRecoveryService from "./ProviderRuntimeRecoveryService.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionReplay from "../../testkit/ProjectionReplay.ts";
+import {
+  layerOpenCodeEnrollment,
+  seedOpenCodeProject,
+} from "../../testkit/OpenCodeProjectFixtures.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { resolveAutoSettlementAt } from "./ThreadSettlementService.ts";
 import * as ProjectStore from "./ProjectStore.ts";
@@ -402,26 +407,29 @@ const layerProjectionReplayTest = ProjectionReplay.layer.pipe(
   ),
 );
 
-const layerTest = Layer.mergeAll(
-  RuntimeLayer.layer,
-  layerProjectionReplayTest,
-  RuntimeLayer.layerEventSink,
-  ProjectStore.layer,
-  ProjectionStore.layer,
-  EffectOutbox.layer,
-  ThreadCommandExecutor.layer,
-).pipe(
-  Layer.provide(layerGitWorkflowTest),
-  Layer.provide(layerProjectServiceTest),
-  Layer.provide(McpSessionRegistryTestkit.layer),
-  Layer.provide(McpProviderSessions.layer),
-  Layer.provide(SqlitePersistence.layerMemory),
-  Layer.provide(layerCheckpointStoreTest),
-  Layer.provide(layerServerConfig),
-  Layer.provideMerge(ServerSettings.layerTest()),
-  Layer.provide(layerTestProviderInstanceRegistry),
-  Layer.provide(layerPlatformTest),
-);
+const makeLayerTest = (providerRegistry = layerTestProviderInstanceRegistry) =>
+  Layer.mergeAll(
+    RuntimeLayer.layer,
+    layerProjectionReplayTest,
+    RuntimeLayer.layerEventSink,
+    ProjectStore.layer,
+    ProjectionStore.layer,
+    EffectOutbox.layer,
+    ThreadCommandExecutor.layer,
+  ).pipe(
+    Layer.provide(layerGitWorkflowTest),
+    Layer.provide(layerProjectServiceTest),
+    Layer.provide(McpSessionRegistryTestkit.layer),
+    Layer.provide(McpProviderSessions.layer),
+    Layer.provide(SqlitePersistence.layerMemory),
+    Layer.provide(layerCheckpointStoreTest),
+    Layer.provide(layerServerConfig),
+    Layer.provideMerge(ServerSettings.layerTest()),
+    Layer.provide(providerRegistry),
+    Layer.provide(layerPlatformTest),
+  );
+
+const layerTest = makeLayerTest();
 
 const layerLegacyImportTest = Layer.merge(RuntimeLayer.layer, layerProjectionReplayTest).pipe(
   Layer.provide(layerGitWorkflowTest),
@@ -1324,6 +1332,62 @@ const layerSharedApplicationDataPlaneTest = Layer.mergeAll(
   Layer.provide(ServerSettings.layerTest()),
   Layer.provide(layerTestProviderInstanceRegistry),
   Layer.provide(layerPlatformTest),
+);
+
+it.effect(
+  "runtime leaves wire the OpenCode project policy without exporting a repository resolver",
+  () => {
+    const projectId = ProjectId.make("enrolled");
+    const openCode = ProviderDriverKind.make("opencode");
+    const openCodeInstance = {
+      ...providerInstance,
+      driverKind: openCode,
+      continuationIdentity: { driverKind: openCode, continuationKey: "opencode:test" },
+      orchestrationAdapter: { ...orchestrationAdapter, driver: openCode },
+    };
+    const registry = Layer.effect(
+      ProviderInstanceRegistry.ProviderInstanceRegistry,
+      Effect.map(ProviderInstanceRegistry.ProviderInstanceRegistry, (registry) => ({
+        ...registry,
+        getInstance: (id) =>
+          id === openCodeInstance.instanceId
+            ? Effect.succeed(openCodeInstance)
+            : registry.getInstance(id),
+      })),
+    ).pipe(Layer.provideMerge(layerTestProviderInstanceRegistry));
+    return Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const create = {
+        type: "thread.create",
+        threadId: ThreadId.make("enrolled-thread"),
+        projectId,
+        title: "Enrolled thread",
+        branch: null,
+        worktreePath: null,
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        createdBy: "user",
+        creationSource: "web",
+      } as const;
+      const refused = yield* orchestrator
+        .dispatch({ ...create, commandId: CommandId.make("create-without-project") })
+        .pipe(Effect.flip);
+      assert.equal(refused.message, "OpenCode is unavailable for this project.");
+      yield* seedOpenCodeProject(projectId, "/workspace/public");
+      yield* orchestrator.dispatch({
+        ...create,
+        commandId: CommandId.make("create-enrolled-thread"),
+      });
+      assert.isTrue(Option.isNone(yield* Effect.serviceOption(RepositoryIdentityResolver)));
+    }).pipe(
+      Effect.provide(
+        makeLayerTest(registry).pipe(
+          Layer.provide(layerOpenCodeEnrollment(Effect.succeed([projectId]))),
+        ),
+      ),
+    );
+  },
 );
 
 it.layer(layerTest)("OrchestrationV2LayerLive", (it) => {

@@ -103,6 +103,7 @@ const makeLayer = (options?: {
   readonly worktreeRestore?: Layer.Layer<ThreadWorktreeRestore>;
   readonly agentScope?: Layer.Layer<never>;
   readonly runEffectWorker?: boolean;
+  readonly openCodeProject?: ProviderReplayHarness.ProviderReplayLayerOptions["openCodeProject"];
 }) => {
   const layerDb = SqlitePersistence.layerMemory;
   const layerSettings = ServerSettings.layerTest(options?.settings);
@@ -114,6 +115,9 @@ const makeLayer = (options?: {
     {
       databaseLayer: layerDb,
       runEffectWorker: options?.runEffectWorker ?? false,
+      ...(options?.openCodeProject === undefined
+        ? {}
+        : { openCodeProject: options.openCodeProject }),
       ...(options?.settings === undefined ? {} : { settings: options.settings }),
     },
   );
@@ -1707,6 +1711,7 @@ it.effect("forceStopThread ends the OpenCode server when no other thread is work
     const instanceId = ProviderInstanceId.make("opencode");
     const selection = { instanceId, model: "opencode/big-pickle" };
     const threadId = ThreadId.make("thread:force-stop-opencode");
+    const projectId = ProjectId.make("project:force-stop-opencode");
     const providerSessionId = ProviderSessionId.make("provider-session:force-stop-opencode");
     let running = 0;
     const server = yield* OpenCode2Server.make({
@@ -1779,7 +1784,7 @@ it.effect("forceStopThread ends the OpenCode server when no other thread is work
       yield* sink.write({
         events: [
           threadCreatedEvent("force-stop-opencode:thread", {
-            ...makeThread(threadId, now),
+            ...makeThread(threadId, now, { projectId }),
             modelSelection: selection,
             providerInstanceId: instanceId,
           }),
@@ -1816,7 +1821,7 @@ it.effect("forceStopThread ends the OpenCode server when no other thread is work
         sharedWithThreadIds: [],
       });
       expect(running).toBe(0);
-    }).pipe(Effect.provide(makeLayer({ adapters: [adapter] })));
+    }).pipe(Effect.provide(makeLayer({ adapters: [adapter], openCodeProject: { id: projectId } })));
   }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
 );
 

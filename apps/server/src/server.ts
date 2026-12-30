@@ -968,6 +968,7 @@ const layerRuntimeCoreDependencies = layerRuntimeCoreDependenciesBase.pipe(
   Layer.provideMerge(ProjectEnrichmentService.layer),
   Layer.provideMerge(Layer.mergeAll(NativeAppIconResolver.layer, layerProjectFaviconResolver)),
   Layer.provideMerge(layerRepositoryIdentityResolver),
+  Layer.provideMerge(ProjectStore.layer),
   Layer.provideMerge(CodexManagedTokenBroker.layer),
   Layer.provideMerge(DeskRuntime.layer),
   Layer.provideMerge(layerServerEnvironment),

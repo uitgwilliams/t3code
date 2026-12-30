@@ -53,6 +53,7 @@ export interface StoryOptions extends Pick<
   | "wrapProjectionStore"
 > {
   readonly name?: string;
+  readonly enrollOpenCodeProject?: boolean;
   readonly defaultModel?: ModelSelection;
   readonly settings?: { readonly backgroundCompactionEnabled?: boolean };
 }
@@ -75,6 +76,7 @@ const rejectionText = (error: Orchestrator.OrchestratorV2Error) =>
 const run = Effect.fn("Story.run")(function* (
   {
     name,
+    enrollOpenCodeProject,
     defaultModel,
     providers,
     settings,
@@ -85,6 +87,7 @@ const run = Effect.fn("Story.run")(function* (
   input: ReadonlyArray<Steps>,
 ) {
   const storyName = name ?? "story";
+  const defaultProjectId = ProjectId.make(`project:${storyName}`);
   const steps: ReadonlyArray<Step> = input.flat();
   const quiescence = Quiescence.makeController();
   const calls = Calls.make(quiescence.tracker);
@@ -113,6 +116,7 @@ const run = Effect.fn("Story.run")(function* (
         // Stories drive the effect worker one claim at a time instead of running its daemon.
         {
           ...harnessOptions,
+          ...(enrollOpenCodeProject ? { openCodeProject: { id: defaultProjectId } } : {}),
           databaseLayer: layerDatabase,
           runEffectWorker: false,
           settings: {
@@ -168,7 +172,7 @@ const run = Effect.fn("Story.run")(function* (
       instanceId: ProviderInstanceId.make(providers[0]?.[0] ?? "codex"),
       model: "test-model",
     },
-    defaultProjectId: ProjectId.make(`project:${storyName}`),
+    defaultProjectId,
     nextCommandId: (prefix) => CommandId.make(`${storyName}:${prefix}:${++commandSeq}`),
     nextMessageId: (prefix) => MessageId.make(`${storyName}:${prefix}:${++messageSeq}`),
   };

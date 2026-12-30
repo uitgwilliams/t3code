@@ -61,6 +61,7 @@ const openCodeAdapter = {
 
 interface LaunchFixtureOptions {
   readonly workspaceRoot: string;
+  readonly enrollOpenCodeProject?: boolean;
   readonly databasePath?: string;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
@@ -92,6 +93,9 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
     name: "thread-launch",
     baseDir: options.workspaceRoot,
     adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([codexAdapter, openCodeAdapter]),
+    ...(options.enrollOpenCodeProject
+      ? { openCodeProject: { id: projectId, workspaceRoot: options.workspaceRoot } }
+      : {}),
     ...(options.databasePath === undefined
       ? {}
       : {
@@ -669,6 +673,7 @@ it.effect.each([
       const path = yield* Path.Path;
       const fixture = makeLaunchFixture({
         workspaceRoot: repo,
+        enrollOpenCodeProject: adapter === openCodeAdapter,
         serverSettings: {
           providerInstances: {
             [openCodeAdapter.instanceId]: { driver: openCodeAdapter.driver, enabled: true },
