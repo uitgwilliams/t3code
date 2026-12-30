@@ -13,6 +13,7 @@ export function passesPrivateNameBlock(path: string): boolean {
 
   return !path
     .replace(/(\p{Ll})(?=\p{Lu})/gu, "$1 ")
+    .replace(/(\p{Lu})(?=\p{Lu}\p{Ll})/gu, "$1 ")
     .toLowerCase()
     .split(/[^\p{L}]+/u)
     .some((word) => blockedWord.test(word));

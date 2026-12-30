@@ -41,17 +41,24 @@ describe("private export path policy", () => {
     "src/Docs/Label.tsx",
     "src/Specs.ts",
     "src/Snap.ts",
+    "src/APILog.ts",
+    "src/XMLSpec.ts",
+    "src/HTTPDocs.ts",
+    "src/UISnap.tsx",
     "src/NODE_MODULES/Label.tsx",
   ])("blocks unsafe names (%j)", (path) => {
     expect(passesPrivateNameBlock(path)).toBe(false);
   });
 
-  it.each(["src/Label.tsx", "src/Parser.ts", "lib/Output-2.js", "src/Café/Logic.ts"])(
-    "allows ordinary names (%s)",
-    (path) => {
-      expect(passesPrivateNameBlock(path)).toBe(true);
-    },
-  );
+  it.each([
+    "src/Label.tsx",
+    "src/Parser.ts",
+    "lib/Output-2.js",
+    "src/Café/Logic.ts",
+    "src/HTMLView.tsx",
+  ])("allows ordinary names (%s)", (path) => {
+    expect(passesPrivateNameBlock(path)).toBe(true);
+  });
 
   it.each([
     ["src/Label.tsx", ["lib", "src"], [".ts", ".tsx"], true],
