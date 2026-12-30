@@ -54,6 +54,10 @@ import {
 import { orchestrationV2WorktreePending } from "@t3tools/shared/orchestrationV2ThreadError";
 import { withTerminalTurnUsage } from "./turnTokenUsage.ts";
 import { isQuestionCardAnswerMessage } from "./UserInputProvenance.ts";
+import {
+  isOpenCodePrivateChildThread,
+  OpenCodePrivateRefusalError,
+} from "../provider/OpenCodePrivateAdmission.ts";
 
 export class ProviderRuntimeRecoveryError extends Schema.TaggedError<ProviderRuntimeRecoveryError>()(
   "ProviderRuntimeRecoveryError",
@@ -286,8 +290,13 @@ export const make = Effect.gen(function* () {
     ) {
       const now = yield* DateTime.now;
       const projection = yield* rewindUnacceptedRuns(stored);
-      const trialThread = hasOpenCodeTrialOption(projection.thread.modelSelection);
+      const privateRefusal = isOpenCodePrivateChildThread(projection.thread.id)
+        ? new OpenCodePrivateRefusalError({ reason: "private-one-turn-only" })
+        : undefined;
+      const trialThread =
+        privateRefusal !== undefined || hasOpenCodeTrialOption(projection.thread.modelSelection);
       const isTrial = (run: OrchestrationV2ThreadProjection["runs"][number]) =>
+        privateRefusal !== undefined ||
         hasOpenCodeTrialOption(run.modelSelection, projection.thread.modelSelection);
       const trialRunIds = new Set(projection.runs.filter(isTrial).map((run) => run.id));
       let runs = [] as Array<OrchestrationV2ThreadProjection["runs"][number]>;
@@ -363,7 +372,13 @@ export const make = Effect.gen(function* () {
           item.type === "subagent" && isAppOwnedDelegation(item) ? [item.subagentId] : [],
         ),
       ]);
-      const detail = `Cancelled because the server ${trigger === "startup" ? "restarted" : "shut down"} before the provider work completed.`;
+      const detail =
+        privateRefusal?.reason ??
+        `Cancelled because the server ${trigger === "startup" ? "restarted" : "shut down"} before the provider work completed.`;
+      const processBoundEffects =
+        privateRefusal === undefined
+          ? EffectOutbox.PROCESS_BOUND_EFFECT_TYPES
+          : ([...EffectOutbox.PROCESS_BOUND_EFFECT_TYPES, "provider-runtime.continue"] as const);
       const commandId = CommandId.make(
         `command:runtime-reconcile:${trigger}:${projection.thread.id}:${DateTime.formatIso(now)}`,
       );
@@ -1105,13 +1120,17 @@ export const make = Effect.gen(function* () {
                         status: "failed" as const,
                         failure: {
                           class: "validation_error" as const,
-                          code: ProjectionStore.OPENCODE_TRIAL_ENDED,
-                          message: `T3 Code ${trigger === "startup" ? "restarted" : "shut down"} before this OpenCode trial finished. The trial was ended and will not resume.`,
+                          code: privateRefusal?.reason ?? ProjectionStore.OPENCODE_TRIAL_ENDED,
+                          message:
+                            privateRefusal?.reason ??
+                            `T3 Code ${trigger === "startup" ? "restarted" : "shut down"} before this OpenCode trial finished. The trial was ended and will not resume.`,
                           retryable: false,
                         },
                       }
                     : { type: "system_notice" as const, status: "completed" as const }),
-                  title: trigger === "startup" ? "Server restarted" : "Server shut down",
+                  title:
+                    privateRefusal?.reason ??
+                    (trigger === "startup" ? "Server restarted" : "Server shut down"),
                   message: resendLimitedRunIds.has(run.id)
                     ? `Cancelled because the server ${trigger === "startup" ? "restarted" : "shut down"} before T3 Code could confirm that the provider accepted this prompt. T3 Code already tried to send it again ${MAX_RESENDS} times, the maximum, and will not try again automatically.`
                     : detail,
@@ -1293,7 +1312,7 @@ export const make = Effect.gen(function* () {
         });
       }
       const continuationRun =
-        continueAfterRestart && trigger === "startup"
+        privateRefusal === undefined && continueAfterRestart && trigger === "startup"
           ? restartContinuationRun(
               { ...projection, providerSessions: sessionsLiveAtStart(projection, stoppedThisPass) },
               now,
@@ -1344,7 +1363,7 @@ export const make = Effect.gen(function* () {
         const retiredEffectIds = yield* outbox
           .cancelUnsettled({
             threadId: projection.thread.id,
-            effectTypes: EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
+            effectTypes: processBoundEffects,
             reason: detail,
           })
           .pipe(
@@ -1371,7 +1390,7 @@ export const make = Effect.gen(function* () {
             ),
             effects,
             cancelUnsettledEffects: {
-              effectTypes: EffectOutbox.PROCESS_BOUND_EFFECT_TYPES,
+              effectTypes: processBoundEffects,
               reason: detail,
             },
           })
@@ -1535,6 +1554,7 @@ export const make = Effect.gen(function* () {
       threadIds,
       (threadId) =>
         Effect.gen(function* () {
+          if (isOpenCodePrivateChildThread(threadId)) return;
           const projection = yield* projections.getRuntimeRecoveryProjection(threadId);
           if (
             !resolveProjectSettings(enabled, projection.thread.projectId).settings
