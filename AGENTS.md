@@ -84,6 +84,18 @@ See [00_development.md](docs/operations/00_development.md) for setup, ports, see
 - Proof of a fix is not automatically a permanent test: commit a new test only when it clears the keep bar in [15_testing.md](docs/internals/15_testing.md) (zero new tests is valid, and almost never add a new standalone test file for a single bug fix). Follow [15_testing.md](docs/internals/15_testing.md) for draining async work (no sleeps/polling), web browser tests (`await using screen = await render(...)`), and real-app [Scenarios](docs/internals/15_testing.md#scenarios) (`vp run scenarios:prove`).
 - Give user-visible frontend changes one integrated pass in a real client: `test-t3-app` for web, `test-t3-mobile` for mobile (primary agent only; subagents do not launch dev servers). Inspect the rendered result and walk the flow as a user using the feature—checking layout, visual hierarchy, and ergonomics—and fix anything rough until you are satisfied before handing back. Use the free `Replay (dev)` provider unless the change depends on a real provider (then pick its cheapest model, e.g. Haiku or Luna). On mobile, run `vp run mobile:install <ios|android> [device-id]` before Metro rather than rebuilding from scratch.
 
+### Pre-review builder checklist
+
+Apply the checks that match the diff and record concise evidence.
+
+- Read the whole diff against the base. Drop unrelated edits and name the existing behavior the change must preserve.
+- Trace affected entry points to the authoritative implementation. Exercise one alternate caller, client, or provider where the path differs.
+- At a trust boundary, check the value the next layer actually uses. Cover an equivalent encoding, omitted field, or alternate source, and verify safe errors and logs.
+- Force a failure after the first side effect. Check cancel, retry, and restart where applicable for duplicate work, leaked resources, and partial writes.
+- Exercise retained or older state through the changed path. Check reconnect, migration, or downgrade when the change touches it.
+- Exercise realistic large input and one over-limit case when handling unbounded data. Check where CPU, memory, or concurrent work is capped.
+- Show the smallest check that would catch the regression. For a bug fix, confirm it fails on base and passes on the review head. Keep a test only if it meets the [test keep bar](docs/internals/15_testing.md#what-to-test).
+
 ## Evals
 
 `evals/` checks how real models behave with T3 Code's model-facing text: agent instructions, MCP tool descriptions and schemas, and generated titles. Before changing that text, read [evals/README.md](evals/README.md) and run the evals it names. When fixing a model behavior bug, add a case that fails before the fix.
