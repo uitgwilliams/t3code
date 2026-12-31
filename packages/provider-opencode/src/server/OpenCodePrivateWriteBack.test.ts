@@ -297,6 +297,20 @@ function child(s: Scenario, action: string, stop = 0, time = epoch) {
 }
 
 describe.skipIf(!enabled)("private OpenCode copy-back", () => {
+  it.effect("refuses invalid directory descriptors before staging", () =>
+    Effect.gen(function* () {
+      using fixture = temp();
+      const s = scenario(fixture.root);
+      for (const work of [-1, 0, 1, 2, 3.5, Number.MAX_SAFE_INTEGER + 1]) {
+        yield* expectRefusal(
+          writeBackPrivateOpenCode({ ...s.input, work, stillAllowed: () => Effect.succeed(true) }),
+        );
+      }
+      expect(NodeFS.existsSync(s.stage)).toBe(false);
+      expect(hostBytes(s)).toEqual(["base 0", "base 1", "base 2"]);
+    }),
+  );
+
   it.effect("copies back from the pinned directory after its former path is replaced", () =>
     Effect.gen(function* () {
       using fixture = temp();

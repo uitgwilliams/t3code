@@ -598,6 +598,9 @@ export const writeBackPrivateOpenCode = Effect.fn("OpenCodePrivateWriteBack.writ
     const ready = yield* Effect.try({
       try: () => {
         ensure(idPattern.test(input.jobId) && oidPattern.test(input.baseCommit));
+        ensure(
+          typeof input.work === "string" || (Number.isSafeInteger(input.work) && input.work >= 3),
+        );
         const work =
           typeof input.work === "string"
             ? absoluteDir(stack, input.work)

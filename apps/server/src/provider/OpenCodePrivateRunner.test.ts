@@ -11,10 +11,14 @@ import * as NodeNet from "node:net";
 import * as NodePath from "node:path";
 import * as NodeTls from "node:tls";
 
+import { it as effectIt } from "@effect/vitest";
 import { CommandId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Redacted from "effect/Redacted";
+import * as TestClock from "effect/testing/TestClock";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { startOpenCodePrivateProxy } from "../../../../packages/provider-opencode/src/server/OpenCodePrivateProxy.ts";
 import * as Sandbox from "../../../../packages/provider-opencode/src/server/OpenCodePrivateSandbox.ts";
@@ -472,11 +476,42 @@ server.serve_forever()
     expect(f.events).not.toContain("proxy");
   });
 
+  it("scans large source text and rejects sensitive values", async () => {
+    await using resources = new AsyncDisposableStack();
+    const f = await fixture(resources);
+    await expect(
+      f.run(runPrivateJob(f.input), {
+        startProxy: (input) => {
+          expect(input.scanText("export const layer = 0;\n".repeat(4096))).toBe(true);
+          for (const value of ["a", "a@b", "a@b.", "a@12."]) {
+            expect(input.scanText(value)).toBe(true);
+          }
+          for (const value of [
+            "Example+tag@EXAMPLE.invalid",
+            "example@sub_domain..invalid",
+            "alias@name@domain.invalid",
+            "12345678-1234-1234-1234-123456789abc",
+            "API key = 'synthetic-value'",
+            ["-----BEGIN OPENSSH", "PRIVATE KEY-----"].join(" "),
+          ]) {
+            expect(input.scanText(value)).toBe(false);
+          }
+          return f.hooks.startProxy(input);
+        },
+      }),
+    ).resolves.toBe("done");
+    await f.cleaned(1);
+  });
+
   it.each([
     "host",
     "stop-lookup",
     "stop-link",
+    "stop-parent-link",
     "expiry",
+    "expiry-format",
+    "expiry-date",
+    "policy-format",
     "export",
     "proxy",
     "session",
@@ -517,9 +552,17 @@ server.serve_forever()
       };
     };
     if (phase === "stop-link") await NodeFSP.symlink("missing", f.input.stopPath);
+    const stopParentLink = f.input.stopPath + "-parent";
+    if (phase === "stop-parent-link") {
+      await NodeFSP.symlink(NodePath.dirname(f.input.stopPath), stopParentLink, "dir");
+    }
     await f.refuse(
       {
         client,
+        ...(phase === "stop-parent-link"
+          ? { stopPath: NodePath.join(stopParentLink, "stop") }
+          : {}),
+        ...(phase === "policy-format" ? { policyHash: async () => "" } : {}),
         ...(phase === "stop-lookup"
           ? {
               lookupStop: () => {
@@ -531,6 +574,9 @@ server.serve_forever()
           ...f.input.admission,
           ...(phase === "export" ? { baseCommit: "0".repeat(40) } : {}),
           ...(phase === "expiry" ? { expiresAt: "2000-01-01T00:00:00.000Z" } : {}),
+          ...(phase === "expiry-format" ? { expiresAt: "2090-01-01" } : {}),
+          ...(phase === "expiry-date" ? { expiresAt: "2090-02-30T00:00:00.000Z" } : {}),
+          ...(phase === "policy-format" ? { policySha256: "" } : {}),
         },
       },
       {
@@ -557,6 +603,42 @@ server.serve_forever()
     );
     expect(f.events).not.toContain("finished");
   });
+
+  effectIt.effect.each(["readiness", "overall"] as const)(
+    "cleans up without copy-back after the %s timeout",
+    (phase) =>
+      Effect.gen(function* () {
+        const resources = yield* Effect.acquireRelease(
+          Effect.sync(() => new AsyncDisposableStack()),
+          (resources) => Effect.promise(() => resources.disposeAsync()),
+        );
+        const f = yield* Effect.promise(() => fixture(resources));
+        const stalled = yield* Deferred.make<void>();
+        const hang = Deferred.succeed(stalled, undefined).pipe(Effect.andThen(Effect.never));
+        const job = yield* runPrivateJob(f.input).pipe(
+          Effect.provideService(HostProcess.Environment, { XDG_RUNTIME_DIR: f.runtime }),
+          Effect.provideService(OpenCodePrivateRunnerTestHooks, {
+            ...f.hooks,
+            startSandbox: (...args) =>
+              f.hooks.startSandbox(...args).pipe(
+                Effect.map((sandbox) => ({
+                  ...sandbox,
+                  ...(phase === "readiness" ? { ready: hang } : { finish: hang }),
+                })),
+              ),
+          }),
+          Effect.forkScoped,
+        );
+        yield* Deferred.await(stalled);
+        yield* TestClock.adjust(phase === "readiness" ? "8 seconds" : "120 seconds");
+        expect((yield* Fiber.join(job).pipe(Effect.flip)).reason).toBe("private-check-failed");
+        expect(f.events.includes("prompt")).toBe(phase === "overall");
+        expect(
+          yield* Effect.promise(() => NodeFSP.readFile(f.input.checkout + "/" + claim, "utf8")),
+        ).toBe(base);
+        yield* Effect.promise(() => f.cleaned());
+      }).pipe(Effect.scoped),
+  );
 
   it("blocks a second run on the same checkout while a different checkout runs", async () => {
     await using resources = new AsyncDisposableStack();

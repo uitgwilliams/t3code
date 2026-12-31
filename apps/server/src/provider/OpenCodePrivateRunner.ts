@@ -21,6 +21,7 @@ import {
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import type * as Redacted from "effect/Redacted";
@@ -136,12 +137,23 @@ async function readNameScanner(path: string) {
     .filter(Boolean);
   check(names.length > 0 && names.length <= 512);
   const sensitive =
-    /[\w.+-]+@[\w.-]+\.[a-z]{2,}|\b[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b|\b(?:\d{6}-){7}\d{6}\b|-----begin [a-z ]*private key-----|\b(?:api[_ -]?key|secret[_ -]?key|access[_ -]?token|serial[_ -]?number)\s*[:=]\s*["']?[\w-]{6,}|(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}\b/iu;
+    /\b[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}\b|\b(?:\d{6}-){7}\d{6}\b|-----begin [a-z ]*private key-----|\b(?:api[_ -]?key|secret[_ -]?key|access[_ -]?token|serial[_ -]?number)\s*[:=]\s*["']?[\w-]{6,}|(?:\+?1[ .-]?)?\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}\b/iu;
+  const emailDomain = /[\w.-]*/iuy;
+  const hasEmail = (text: string) => {
+    // Each local-part run starts once. The domain scan stops before the next possible @.
+    for (const match of text.matchAll(/(?<![\w.+-])[\w.+-]+@/giu)) {
+      emailDomain.lastIndex = match.index + match[0].length;
+      const domain = emailDomain.exec(text)?.[0];
+      if (domain && /\.[a-z]{2}/iu.test(domain.slice(1))) return true;
+    }
+    return false;
+  };
   return (text: string) => {
     const folded = fold(text);
     return (
       !folded.includes("\0") &&
       !sensitive.test(folded) &&
+      !hasEmail(folded) &&
       !names.some((name) => folded.includes(name))
     );
   };
@@ -202,6 +214,25 @@ async function bindControl(address: string) {
 
 const liveCheckouts = new Set<string>();
 
+function stopIsAbsent(path: string, lookup: NonNullable<Job["lookupStop"]>) {
+  const parts = path.split("/").filter(Boolean);
+  const leaf = parts.pop();
+  if (!leaf) return false;
+  using handles = new DisposableStack();
+  const open = (path: string) => {
+    const fd = NodeFS.openSync(path, dirFlags);
+    return handles.adopt(fd, NodeFS.closeSync);
+  };
+  let parent = open("/");
+  for (const part of parts) parent = open(fdPath(parent, part));
+  try {
+    lookup(fdPath(parent, leaf));
+    return false;
+  } catch (error) {
+    return absent(error);
+  }
+}
+
 export const runPrivateJob = Effect.fn("OpenCodePrivateRunner.run")(
   function* (input: Job) {
     const hooks = yield* OpenCodePrivateRunnerTestHooks;
@@ -211,10 +242,9 @@ export const runPrivateJob = Effect.fn("OpenCodePrivateRunner.run")(
     const timeAndStop = () => {
       if (!(clock.currentTimeMillisUnsafe() < expiresAt)) return false;
       try {
-        (input.lookupStop ?? NodeFS.lstatSync)(input.stopPath);
+        return stopIsAbsent(input.stopPath, input.lookupStop ?? NodeFS.lstatSync);
+      } catch {
         return false;
-      } catch (error) {
-        return absent(error);
       }
     };
     const allowed = async (signal: AbortSignal) =>
@@ -227,7 +257,10 @@ export const runPrivateJob = Effect.fn("OpenCodePrivateRunner.run")(
       check(
         NodePath.isAbsolute(input.stopPath) &&
           NodePath.resolve(input.stopPath) === input.stopPath &&
+          admission.expiresAt.length === 24 &&
           Number.isSafeInteger(expiresAt) &&
+          DateTime.formatIso(DateTime.makeUnsafe(expiresAt)) === admission.expiresAt &&
+          /^[0-9a-f]{64}$/.test(admission.policySha256) &&
           bytes.length > 0 &&
           bytes.length <= textLimit &&
           digest(bytes) === admission.taskSha256,
