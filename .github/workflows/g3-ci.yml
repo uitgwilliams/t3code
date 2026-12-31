@@ -843,7 +843,7 @@ jobs:
           set -euo pipefail
           reports="$RUNNER_TEMP/ci-reports"
           bash "$GITHUB_WORKSPACE/scripts/ci/run-step.sh" --safe-output test-server "Test Server" \
-            vp test run --fileParallelism --maxWorkers 8 \
+            bash "$GITHUB_WORKSPACE/scripts/ci/with-trial-mv.sh" vp test run --fileParallelism --maxWorkers 8 \
             --reporter=default --reporter=github-actions --reporter=json \
             --outputFile.json="$reports/vitest-test-server.json"
 
