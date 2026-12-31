@@ -20,6 +20,7 @@ import {
   collectLimitAccounts,
   collectLimitPools,
   type LimitPoolWindow,
+  usageLimitDisplayPercent,
 } from "@t3tools/shared/usageLimits";
 import { formatDuration, usageWindowLabel } from "@t3tools/shared/usageLimitsCopy";
 import { useGT, useLocale, useMessages } from "gt-react";
@@ -41,10 +42,12 @@ import {
   visibleSidebarUsageCounters,
 } from "../usage/sidebarUsagePreferences";
 
-function CounterReset({ window }: { readonly window: LimitPoolWindow }) {
+const RING_CENTER = 16;
+const RING_RADIUS = 12.5;
+
+function CounterReset({ window, now }: { readonly window: LimitPoolWindow; readonly now: number }) {
   const gt = useGT();
   const m = useMessages();
-  const now = Date.parse(`${useNowMinute()}Z`);
   const reset = nextSidebarUsageReset(window, now);
   if (!reset) return null;
 
@@ -62,11 +65,13 @@ function Counter({
   counter,
   spent,
   autoOrder,
+  now,
   onClick,
 }: {
   readonly counter: ReturnType<typeof sidebarUsageCounters>[number];
   readonly spent: boolean;
   readonly autoOrder: boolean;
+  readonly now: number;
   readonly onClick: () => void;
 }) {
   const gt = useGT();
@@ -82,6 +87,8 @@ function Counter({
     Math.min(100, spent ? counter.window.usedPercent : counter.window.remainingPercent),
   );
   const percent = new Intl.NumberFormat(locale, { style: "percent" }).format(value / 100);
+  const timeLeft = counter.window.paceRemainingPercent;
+  const paceAngle = timeLeft === null ? null : usageLimitDisplayPercent(timeLeft, spent) * 3.6;
   const label = spent
     ? gt`${{ provider }} · ${{ window: usageWindowLabel(counter.window, m) }} · ${{ percent }} spent`
     : gt`${{ provider }} · ${{ window: usageWindowLabel(counter.window, m) }} · ${{ percent }} remaining`;
@@ -109,24 +116,47 @@ function Counter({
           >
             <svg
               aria-hidden="true"
-              viewBox="0 0 30 30"
+              viewBox={`0 0 ${RING_CENTER * 2} ${RING_CENTER * 2}`}
               fill="none"
               strokeWidth="2"
-              className="pointer-events-none absolute size-[30px]"
+              className="pointer-events-none absolute size-8"
             >
-              <circle cx="15" cy="15" r="12.5" className="stroke-border" />
+              <circle cx={RING_CENTER} cy={RING_CENTER} r={RING_RADIUS} className="stroke-border" />
               {value > 0 && (
                 // Shorten the dash above 84% so round ends keep a visible gap that fills at each step.
                 <circle
-                  cx="15"
-                  cy="15"
-                  r="12.5"
+                  cx={RING_CENTER}
+                  cy={RING_CENTER}
+                  r={RING_RADIUS}
                   pathLength="100"
-                  transform="rotate(-90 15 15)"
+                  transform={`rotate(-90 ${RING_CENTER} ${RING_CENTER})`}
                   strokeDasharray={`${value > 84 && value < 100 ? 84 + (value - 84) * 0.85 : value} 100`}
                   strokeLinecap="round"
                   className="stroke-muted-foreground"
                 />
+              )}
+              {paceAngle !== null && (
+                <g
+                  transform={`rotate(${paceAngle} ${RING_CENTER} ${RING_CENTER})`}
+                  strokeLinecap="round"
+                >
+                  <line
+                    x1={RING_CENTER}
+                    x2={RING_CENTER}
+                    y1={RING_CENTER - RING_RADIUS + 1.9}
+                    y2={RING_CENTER - RING_RADIUS - 2.2}
+                    strokeWidth="2.15"
+                    className="stroke-sidebar-foreground dark:stroke-sidebar"
+                  />
+                  <line
+                    x1={RING_CENTER}
+                    x2={RING_CENTER}
+                    y1={RING_CENTER - RING_RADIUS + 1.9}
+                    y2={RING_CENTER - RING_RADIUS - 2.2}
+                    strokeWidth="1.3"
+                    className="stroke-white"
+                  />
+                </g>
               )}
             </svg>
             <ProviderInstanceIcon
@@ -140,7 +170,7 @@ function Counter({
       />
       <TooltipPopup side="top">
         <div>{spent ? gt`${{ percent }} spent` : gt`${{ percent }} remaining`}</div>
-        <CounterReset window={counter.window} />
+        <CounterReset window={counter.window} now={now} />
       </TooltipPopup>
     </Tooltip>
   );
@@ -156,12 +186,9 @@ export function SidebarUsageCounters({
   const gt = useGT();
   const presentations = useAtomValue(environmentPresentations.presentationsWithProvidersAtom);
   const [preferences, setPreferences] = useSidebarUsagePreferences();
+  const now = Date.parse(`${useNowMinute()}Z`);
   const accounts = collectLimitAccounts(presentations);
-  const checkedAt = accounts.reduce(
-    (latest, account) => Math.max(latest, Date.parse(account.limits.checkedAt) || 0),
-    0,
-  );
-  const counters = sidebarUsageCounters(collectLimitPools(accounts, checkedAt));
+  const counters = sidebarUsageCounters(collectLimitPools(accounts, now));
   const visible = visibleSidebarUsageCounters(counters, preferences);
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
@@ -227,6 +254,7 @@ export function SidebarUsageCounters({
                 counter={counter}
                 spent={preferences.spent}
                 autoOrder={preferences.autoOrder}
+                now={now}
                 onClick={onClick}
               />
             ))}
