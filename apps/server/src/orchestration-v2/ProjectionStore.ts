@@ -1592,6 +1592,7 @@ function preserveRunRecordedFields(
     ...(next.answersRuntimeRequestId === undefined && current.answersRuntimeRequestId !== undefined
       ? { answersRuntimeRequestId: current.answersRuntimeRequestId }
       : {}),
+    ...(current.quietTurn === true ? { quietTurn: true as const } : {}),
     // Only a submission sets the output; a lifecycle write carries it as it was when read.
     ...(current.output !== undefined ? { output: current.output } : {}),
   };
@@ -1715,17 +1716,29 @@ export function applyToProjection(
         thread: applyOrchestrationV2ThreadVisit(projection.thread, event.payload),
       };
     case "run.created":
-    case "run.updated":
+    case "run.updated": {
+      const previous = base.runs.find((run) => run.id === event.payload.id);
+      const run = preserveRunRecordedFields(previous, event.payload);
+      const quiet =
+        run.status === "completed" &&
+        previous !== undefined &&
+        isActivityRunForShell(previous) &&
+        projection.thread.quietTurnRunId === run.id &&
+        projection.messages.some(
+          (message) => message.id === run.userMessageId && message.createdBy !== "user",
+        ) &&
+        !projection.messages.some(
+          (message) => message.runId === run.id && message.createdBy === "user",
+        ) &&
+        !projection.turnItems.some(
+          (item) => item.runId === run.id && item.type === "error" && item.status === "failed",
+        ) &&
+        allowsQuietCompletion(threadShellFromProjection(projection));
       return withLocalVisibleTurnItems({
         ...base,
-        runs: upsertById(
-          base.runs,
-          preserveRunRecordedFields(
-            base.runs.find((run) => run.id === event.payload.id),
-            event.payload,
-          ),
-        ),
+        runs: upsertById(base.runs, quiet ? { ...run, quietTurn: true } : run),
       });
+    }
     case "run.background-work-cancelled":
       return {
         ...base,
@@ -1912,6 +1925,8 @@ type ShellThreadRow = {
   readonly latest_run_stop_requested: number;
   readonly latest_run_background_wake: number;
   readonly latest_run_quiet_tools_json: string | null;
+  readonly latest_run_explicitly_quiet: number;
+  readonly earlier_completion_candidates: string | null;
   readonly active_run_id: string | null;
   readonly active_run_status: string | null;
   readonly handoff_blocked: number;
@@ -2630,6 +2645,26 @@ export function threadShellFromProjection(
       projection.turnItems,
       providerSession?.lastError ?? null,
     ) ?? latestUnheldRun(runs);
+  const latestRunQuiet = latestRun !== null && isQuietCompletion(latestRun, projection);
+  const visitedAt = projection.thread.lastVisitedAt;
+  const earlierCompletion =
+    latestRunQuiet && visitedAt !== null
+      ? runs.reduce<DateTime.Utc | undefined>((latest, run) => {
+          if (
+            run.completedAt === null ||
+            run.id === latestRun.id ||
+            (run.status !== "completed" && run.status !== "failed") ||
+            !DateTime.isGreaterThan(run.completedAt, latest ?? visitedAt) ||
+            isQuietCompletion(run, projection)
+          )
+            return latest;
+          return run.completedAt;
+        }, undefined)
+      : undefined;
+  const attentionAt = attentionCompletionAt(
+    projection.thread,
+    earlierCompletion === undefined ? undefined : DateTime.formatIso(earlierCompletion),
+  );
   const activeRun =
     runs
       .filter(isInterruptibleRunForShell)
@@ -2770,7 +2805,8 @@ export function threadShellFromProjection(
       ),
     latestRunBackgroundWake:
       latestRun != null && isBackgroundWakeRunForShell(latestRun, projection),
-    latestRunQuiet: latestRun != null && isQuietRunForShell(latestRun, projection),
+    latestRunQuiet,
+    ...(attentionAt === undefined ? {} : { attentionCompletionAt: attentionAt }),
     activeRunId: activeRun?.id ?? null,
     blockedOnThreadWait: deriveBlockedOnThreadWait({ activeRun, turnItems: projection.turnItems }),
     // Every run, silent and held ones too, as ThreadHandoff.start checks them.
@@ -2934,6 +2970,34 @@ function isQuietRunForShell(
   );
 }
 
+function isQuietCompletion(
+  run: OrchestrationV2Run,
+  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "turnItems">,
+): boolean {
+  return (
+    run.status === "completed" && (run.quietTurn === true || isQuietRunForShell(run, projection))
+  );
+}
+
+function allowsQuietCompletion(shell: OrchestrationV2ThreadShell): boolean {
+  return (
+    shell.pendingRuntimeRequest === null &&
+    (shell.pendingGuestMessageCount ?? 0) === 0 &&
+    !shell.hasActionableProposedPlan &&
+    !(shell.pendingBackgroundTasks ?? []).some((task) => task.needsUserAction === true)
+  );
+}
+
+function attentionCompletionAt(
+  thread: OrchestrationV2AppThread,
+  earlier: string | undefined,
+): string | undefined {
+  const marked = thread.markedUnreadAt;
+  return marked !== undefined && (earlier === undefined || Date.parse(marked) > Date.parse(earlier))
+    ? marked
+    : earlier;
+}
+
 /** A tool call that showed the user a message or page, which counts as the run's reply. */
 function isToolReply(item: { readonly toolName: string | null; readonly output?: unknown }) {
   return sentMessageFromToolItem(item) !== undefined || htmlRenderFromToolItem(item) !== undefined;
@@ -2955,6 +3019,10 @@ const quietRunFromToolsJson = (json: string | null) =>
           Effect.map((tools) => !tools.some(isToolReply)),
           Effect.orElseSucceed(() => false),
         );
+
+const decodeEarlierCompletions = Schema.decodeEffect(
+  Schema.fromJsonString(Schema.Array(Schema.Tuple([Schema.String, Schema.NullOr(Schema.String)]))),
+);
 
 function isInterruptibleRunForShell(run: OrchestrationV2ThreadProjection["runs"][number]): boolean {
   return run.status === "preparing" || run.status === "starting" || run.status === "running";
@@ -2980,6 +3048,7 @@ type ShellThreadState = {
   readonly latestRunStopRequested: boolean;
   readonly latestRunBackgroundWake: boolean;
   readonly latestRunQuiet: boolean;
+  readonly attentionCompletionAt: string | undefined;
   readonly activeRunId: RunId | null;
   readonly blockedOnThreadWait: boolean;
   readonly handoffBlocked: boolean;
@@ -3099,6 +3168,9 @@ function shellFromState(input: {
     latestRunStopRequested: input.state.latestRunStopRequested,
     latestRunBackgroundWake: input.state.latestRunBackgroundWake,
     latestRunQuiet: input.state.latestRunQuiet,
+    ...(input.state.attentionCompletionAt === undefined
+      ? {}
+      : { attentionCompletionAt: input.state.attentionCompletionAt }),
     activeRunId: input.state.activeRunId,
     blockedOnThreadWait: input.state.blockedOnThreadWait,
     ...(input.state.handoffBlocked ? { handoffBlocked: true as const } : {}),
@@ -3524,7 +3596,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
     >();
 
     // A read must see every preceding event, including any writes still queued for this worker.
-    const readProjectionRow = Effect.fnUntraced(function* <Row extends PayloadRow>(
+    const readProjectionRow = Effect.fnUntraced(function* <Row>(
       writes: Array<Statement.Statement<unknown>>,
       query: Statement.Statement<Row>,
     ) {
@@ -3725,7 +3797,39 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             }
             case "run.created":
             case "run.updated": {
-              const payloadJson = yield* encodeRunPayload(event.payload);
+              const run = event.payload;
+              // A terminal event can have been planned before the MCP request. Check the
+              // writer's projection, including preceding events in this provider batch.
+              const requested =
+                event.type === "run.updated" && run.status === "completed"
+                  ? yield* readProjectionRow(
+                      writes,
+                      sql<{ eligible: number }>`
+                    SELECT 1 AS eligible
+                    FROM orchestration_v2_projection_threads t
+                    JOIN orchestration_v2_projection_runs r ON r.thread_id = t.thread_id
+                    JOIN orchestration_v2_projection_messages prompt
+                      ON prompt.message_id = ${run.userMessageId}
+                    WHERE t.thread_id = ${run.threadId} AND r.run_id = ${run.id}
+                      AND json_extract(t.payload_json, '$.quietTurnRunId') = r.run_id
+                      AND r.status IN ('preparing', 'starting', 'running', 'waiting')
+                      AND json_extract(prompt.payload_json, '$.createdBy') <> 'user'
+                      AND NOT EXISTS (
+                        SELECT 1 FROM orchestration_v2_projection_messages steer
+                        WHERE steer.run_id = r.run_id
+                          AND json_extract(steer.payload_json, '$.createdBy') = 'user'
+                      )
+                      AND NOT EXISTS (
+                        SELECT 1 FROM orchestration_v2_projection_turn_items item
+                        WHERE item.run_id = r.run_id AND item.type = 'error' AND item.status = 'failed'
+                      )
+                  `,
+                    )
+                  : [];
+              const shell = requested.length > 0 ? yield* getThreadShell(run.threadId) : null;
+              const payloadJson = yield* encodeRunPayload(
+                shell !== null && allowsQuietCompletion(shell) ? { ...run, quietTurn: true } : run,
+              );
               const payload = parseEncodedPayload(payloadJson);
               writes.push(sql`
               INSERT INTO orchestration_v2_projection_runs (
@@ -3766,7 +3870,10 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                   keepRecordedRunField(
                     keepRecordedRunField(
                       keepRecordedRunField(
-                        keepRecordedRunField(sql`excluded.payload_json`, "$.delegatedCompletion"),
+                        keepRecordedRunField(
+                          keepRecordedRunField(sql`excluded.payload_json`, "$.quietTurn"),
+                          "$.delegatedCompletion",
+                        ),
                         "$.restartCancelledBackgroundWork",
                       ),
                       "$.explicitQueue",
@@ -13714,6 +13821,26 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
               ) AS latest_run_stop_requested,
               ${isBackgroundWakeShellRun("presented")} AS latest_run_background_wake,
               ${quietShellRunTools("presented")} AS latest_run_quiet_tools_json,
+              coalesce(presented.status = 'completed'
+                AND json_extract(presented.payload_json, '$.quietTurn') = 1, 0)
+                AS latest_run_explicitly_quiet,
+              CASE WHEN json_extract(t.payload_json, '$.lastVisitedAt') IS NOT NULL
+                AND presented.status = 'completed'
+                AND (json_extract(presented.payload_json, '$.quietTurn') = 1
+                  OR ${quietShellRunTools("presented")} IS NOT NULL)
+              THEN (
+                SELECT json_group_array(json_array(completed_at, tools))
+                FROM (
+                  SELECT earlier.completed_at, ${quietShellRunTools("earlier")} AS tools
+                  FROM orchestration_v2_projection_runs earlier
+                  WHERE earlier.thread_id = t.thread_id AND earlier.run_id <> presented.run_id
+                    AND earlier.status IN ('completed', 'failed')
+                    AND earlier.completed_at > json_extract(t.payload_json, '$.lastVisitedAt')
+                    AND json_extract(earlier.payload_json, '$.quietTurn') IS NOT 1
+                    AND NOT ${isSilentShellRun("earlier")}
+                  ORDER BY earlier.completed_at DESC
+                )
+              ) END AS earlier_completion_candidates,
               active.run_id AS active_run_id,
               active.status AS active_run_status,
               -- Mirrors ORCHESTRATION_V2_HANDOFF_BLOCKING_RUN_STATUSES over every run, held ones too.
@@ -14659,7 +14786,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
             : DateTime.makeUnsafe(row.latest_run_completed_at);
         let latestRunStopRequested = row.latest_run_stop_requested === 1;
         let latestRunBackgroundWake = row.latest_run_background_wake === 1;
-        let latestRunQuiet = yield* quietRunFromToolsJson(row.latest_run_quiet_tools_json);
+        let latestRunQuiet =
+          row.latest_run_explicitly_quiet === 1 ||
+          (yield* quietRunFromToolsJson(row.latest_run_quiet_tools_json));
         if (row.blocking_run_id !== null && row.blocking_failure_payload_json !== null) {
           const blockingFailure = yield* decodeTurnItemPayload(
             row.blocking_failure_payload_json,
@@ -14692,6 +14821,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
         }
         const providerThreads = providerThreadsByThreadId.get(thread.id) ?? [];
         const pendingTurnItems = pendingTurnItemsByThreadId.get(thread.id) ?? [];
+        let earlierCompletion: string | undefined;
+        if (latestRunQuiet && row.earlier_completion_candidates !== null) {
+          const candidates = yield* decodeEarlierCompletions(row.earlier_completion_candidates);
+          for (const [completedAt, tools] of candidates) {
+            if (yield* quietRunFromToolsJson(tools)) continue;
+            earlierCompletion = completedAt;
+            break;
+          }
+        }
         const latestRunForBackground =
           latestRunId === null || latestRunStatus === "idle"
             ? null
@@ -14726,6 +14864,7 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           latestRunStopRequested,
           latestRunBackgroundWake,
           latestRunQuiet,
+          attentionCompletionAt: attentionCompletionAt(thread, earlierCompletion),
           activeRunId: row.active_run_id === null ? null : RunId.make(row.active_run_id),
           blockedOnThreadWait: deriveBlockedOnThreadWait({
             activeRun:

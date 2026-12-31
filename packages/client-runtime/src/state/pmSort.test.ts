@@ -8,7 +8,13 @@ import {
   buildThreadListRowItems,
   splitThreadListLeadThreads,
 } from "./threadList.ts";
-import { isInactivePm, PM_URGENCY, sortPmEntries, type PmUrgency } from "./pmSort.ts";
+import {
+  isInactivePm,
+  PM_URGENCY,
+  pmThreadUrgency,
+  sortPmEntries,
+  type PmUrgency,
+} from "./pmSort.ts";
 
 const time = "2026-11-30T18:00:00.000Z";
 const pm = (title: string, urgency: PmUrgency, activity: number, pinOrderKey?: string) => ({
@@ -195,6 +201,24 @@ describe("inactive PM fold", () => {
   it("keeps Desk visible when idle", () => {
     expect(isInactivePm(lead, true, false)).toBe(false);
     expect(isInactivePm(lead, false, false)).toBe(true);
+  });
+  it("puts quiet completions in the fold and keeps user-action waits above it", () => {
+    const quiet = { ...unread, source: { ...unread.source, latestRunQuiet: true } };
+    expect(isInactivePm(quiet, false, false)).toBe(true);
+    const action = {
+      ...quiet,
+      hasPendingUserInput: true,
+      pendingBackgroundTasks: [
+        { taskId: "action", kind: "command" as const, needsUserAction: true as const },
+      ],
+    };
+    expect(isInactivePm(action, false, false)).toBe(false);
+    expect(pmThreadUrgency(action)).toBe(PM_URGENCY.needsInput);
+    const earlier = { ...quiet.source, attentionCompletionAt: "2026-06-19T23:30:00.000Z" };
+    expect(isInactivePm({ ...quiet, source: earlier }, false, false)).toBe(false);
+    expect(
+      isInactivePm({ ...quiet, source: earlier }, false, false, "2026-06-19T23:30:00.000Z"),
+    ).toBe(true);
   });
   it("puts the fold before ordinary threads and shows the newest activity", () => {
     const older = { ...lead, id: ThreadId.make("older"), updatedAt: "2026-11-30T17:00:00.000Z" };

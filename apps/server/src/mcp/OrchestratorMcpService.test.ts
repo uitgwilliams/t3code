@@ -50,6 +50,8 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as McpServer from "effect/ai/McpServer";
 import * as Digest from "effect/crypto/Digest";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -107,6 +109,7 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
+import * as DocumentText from "../provider/DocumentText.ts";
 import {
   deriveOpenCodePrivateReceiptKey,
   OPENCODE_PRIVATE_SANDBOX_MODE,
@@ -122,7 +125,8 @@ import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
-import type { McpInvocationScope } from "./McpInvocationContext.ts";
+import * as McpHttpServer from "./McpHttpServer.ts";
+import { McpInvocationContext, type McpInvocationScope } from "./McpInvocationContext.ts";
 import { idleThreadProjection, liveThreadShell } from "./McpToolAccess.testkit.ts";
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { resolveRuntimeMode, taskPrompt } from "./delegatedTaskModes.ts";
@@ -645,6 +649,165 @@ const layerIsolatedMcpEnvironment = (options: {
 };
 
 it.layer(layerMcpSupportBase)("OrchestratorMcpService", (it) => {
+  it.effect("accepts quiet_turn only for the caller's active run and keeps human attention", () =>
+    Effect.gen(function* () {
+      const eventSink = yield* EventSink.EventSinkV2;
+      const store = yield* ProjectionStore.ProjectionStoreV2;
+      const threads = yield* ThreadManagementService.ThreadManagementService;
+      const server = yield* McpServer.McpServer;
+      const ownThreadId = ThreadId.make("thread:quiet-own");
+      const otherThreadId = ThreadId.make("thread:quiet-other");
+      const scope: McpInvocationScope = {
+        environmentId: defaultEnvDescriptor.environmentId,
+        requestNamespace: "provider-session:quiet",
+        thread: {
+          threadId: ownThreadId,
+          providerSessionId: "provider-session:quiet",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+        client: undefined,
+        capabilities: new Set(["orchestration"]),
+        issuedAt: 1,
+      };
+      const clientInfo = { name: "quiet-turn-test", version: "1" };
+      const protocolVersion = "2025-06-18";
+      const client = McpSchema.McpServerClient.of({
+        clientId: 1,
+        protocolVersion,
+        clientCapabilities: {},
+        clientInfo,
+        initializePayload: { protocolVersion, capabilities: {}, clientInfo },
+        getClient: Effect.die("unused"),
+      });
+      const quietTurn = (args: { threadId?: ThreadId; runId?: RunId } = {}) =>
+        server
+          .callTool({ name: "t3_thread_organize", arguments: { action: "quiet_turn", ...args } })
+          .pipe(
+            Effect.provideService(McpInvocationContext, scope),
+            Effect.provideService(McpSchema.McpServerClient, client),
+          );
+      for (const threadId of [ownThreadId, otherThreadId]) {
+        yield* eventSink.write({
+          events: [
+            {
+              id: EventId.make(`event:${threadId}`),
+              type: "thread.created",
+              threadId,
+              occurredAt: EPOCH,
+              payload: makeThreadProjection(threadId, {
+                thread: { pinnedAt: EPOCH, lastVisitedAt: EPOCH },
+              }).thread,
+            },
+          ],
+        });
+      }
+      const start = Effect.fnUntraced(function* (threadId: ThreadId, ordinal: number) {
+        const run = makeRun({ id: RunId.make(`run:${threadId}:${ordinal}`), threadId, ordinal });
+        yield* eventSink.write({
+          events: [
+            runCreatedEvent(ordinal, run).event,
+            {
+              id: EventId.make(`event:${run.userMessageId}`),
+              type: "message.updated",
+              threadId,
+              occurredAt: EPOCH,
+              payload: makeMessage({
+                id: run.userMessageId,
+                threadId,
+                runId: run.id,
+                role: "user",
+                text: "Check background work.",
+              }),
+            },
+          ],
+        });
+        return run;
+      });
+      const completedAt = DateTime.add(EPOCH, { minutes: 10 });
+      const complete = (run: OrchestrationV2Run) =>
+        eventSink.write({
+          events: [
+            runUpdatedEvent(run.ordinal, { ...run, status: "completed", completedAt }).event,
+          ],
+        });
+
+      const first = yield* start(ownThreadId, 1);
+      const other = yield* start(otherThreadId, 1);
+      assert.isTrue((yield* quietTurn({ threadId: otherThreadId, runId: other.id })).isError);
+      assert.isTrue((yield* quietTurn({ runId: other.id })).isError);
+      assert.isFalse((yield* quietTurn()).isError);
+      yield* complete(first);
+      const quiet = yield* store.getThreadShell(ownThreadId);
+      assert.isTrue(quiet?.latestRunQuiet);
+      assert.deepEqual(quiet?.pinnedAt, EPOCH);
+      assert.isNull(quiet?.settledAt);
+      assert.isTrue((yield* quietTurn()).isError);
+      assert.isTrue((yield* quietTurn({ runId: first.id })).isError);
+      yield* threads.dispatch({
+        type: "thread.mark-unread",
+        commandId: CommandId.make("command:quiet-turn:mark-unread"),
+        threadId: ownThreadId,
+      });
+      assert.equal(
+        (yield* store.getThreadShell(ownThreadId))?.attentionCompletionAt,
+        DateTime.formatIso(completedAt),
+      );
+
+      const steered = yield* start(ownThreadId, 2);
+      assert.isFalse((yield* quietTurn({ runId: steered.id })).isError);
+      yield* eventSink.write({
+        events: [
+          {
+            id: EventId.make("event:quiet-turn:human-steer"),
+            type: "message.updated",
+            threadId: ownThreadId,
+            occurredAt: EPOCH,
+            payload: makeMessage({
+              id: MessageId.make("msg:quiet-turn:human-steer"),
+              threadId: ownThreadId,
+              runId: steered.id,
+              createdBy: "user",
+              creationSource: "web",
+              role: "user",
+              text: "Please report what you found.",
+            }),
+          },
+        ],
+      });
+      yield* complete(steered);
+      assert.isFalse((yield* store.getThreadShell(ownThreadId))?.latestRunQuiet);
+
+      const blocked = yield* start(ownThreadId, 3);
+      assert.isFalse((yield* quietTurn({ runId: blocked.id })).isError);
+      yield* eventSink.write({
+        events: [
+          runtimeRequestUpdatedEvent(
+            3,
+            ownThreadId,
+            makeRuntimeRequest({
+              id: RuntimeRequestId.make("request:quiet-turn:question"),
+              nodeId: NodeId.make("node:quiet-turn:question"),
+            }),
+          ).event,
+        ],
+      });
+      assert.equal(
+        (yield* store.getThreadShell(ownThreadId))?.pendingRuntimeRequest?.kind,
+        "user_input",
+      );
+      yield* complete(blocked);
+      assert.isFalse((yield* store.getThreadShell(ownThreadId))?.latestRunQuiet);
+    }).pipe(
+      Effect.provide(
+        McpHttpServer.layerThreadToolkit.pipe(
+          Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+          Layer.provide(DocumentText.layer),
+          Layer.provide(FetchHttpClient.layer),
+        ),
+      ),
+    ),
+  );
+
   it.effect("retries terminal acknowledgement with a fresh command id", () =>
     Effect.gen(function* () {
       const parentThreadId = ThreadId.make("thread:mcp-ack-parent");

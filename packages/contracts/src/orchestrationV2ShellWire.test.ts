@@ -298,6 +298,7 @@ describe("compact shell wire codec", () => {
         itemCount: 5,
         visibleItemCount: 5,
         updatedAt: t1,
+        attentionCompletionAt: DateTime.formatIso(t1),
       },
     } as const satisfies OrchestrationV2ShellStreamItem;
     const patchedWire = JSON.parse(JSON.stringify(encodeStreamItem(patched)));

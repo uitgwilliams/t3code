@@ -40,6 +40,7 @@ export function pmThreadUrgency(thread: EnvironmentThreadShell): PmUrgency {
   switch (resolveThreadListStatus(thread)) {
     case "approval":
     case "input":
+    case "action":
     case "request":
       return PM_URGENCY.needsInput;
     case "failed":
@@ -70,6 +71,7 @@ export function isPmThreadBusy(thread: EnvironmentThreadShell): boolean {
   switch (resolveThreadListStatus(thread)) {
     case "approval":
     case "input":
+    case "action":
     case "request":
     case "connecting":
     case "reconnecting":
@@ -98,7 +100,7 @@ export function isInactivePm(
     status !== "limited" &&
     (thread.unsettledSubagentOutcomes?.failed ?? 0) === 0 &&
     !hasUnseenRunFailure({ latestRun: thread.latestRun, lastVisitedAt }) &&
-    !hasUnseenCompletion({ latestRun: thread.latestRun, lastVisitedAt })
+    !hasUnseenCompletion({ ...thread, lastVisitedAt })
   );
 }
 

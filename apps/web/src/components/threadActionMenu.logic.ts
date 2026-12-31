@@ -184,19 +184,13 @@ export function threadActionRequiresOperate(action: ThreadActionMenuId): boolean
 }
 
 /**
- * The server marks unread against the latest run's completion, but a stopped run and a scheduled
- * check that said nothing never read as unread, so neither can be marked unread.
+ * The server marks unread against the latest run's completion.
  */
 export function canMarkLatestRunUnread(
   run: { readonly status: string; readonly completedAt?: string | null } | null | undefined,
-  source?: { readonly latestRunQuiet?: boolean | undefined } | undefined,
+  _source?: { readonly latestRunQuiet?: boolean | undefined } | undefined,
 ): boolean {
-  return (
-    run?.completedAt != null &&
-    run.status !== "interrupted" &&
-    run.status !== "cancelled" &&
-    source?.latestRunQuiet !== true
-  );
+  return run?.completedAt != null && run.status !== "interrupted" && run.status !== "cancelled";
 }
 
 export function isThreadTriageAction(action: string): boolean {

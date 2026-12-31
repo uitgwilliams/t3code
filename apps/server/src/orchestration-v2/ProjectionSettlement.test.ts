@@ -156,6 +156,67 @@ const createItem = Effect.fn(function* (
   });
 });
 
+it.effect("preserves unread attention through a quiet turn without changing settlement", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* createThread("quiet-turn", {
+      lastVisitedAt: DateTime.subtract(old, { minutes: 1 }),
+    });
+    yield* createRun(threadId);
+    const runId = yield* createRun(threadId, "running", 2);
+    const before = yield* store.getThreadProjection(threadId);
+    const run = before.runs.find((entry) => entry.id === runId)!;
+    yield* store.apply({
+      id: EventId.make("event:quiet-turn:prompt"),
+      type: "message.updated",
+      threadId,
+      occurredAt: old,
+      payload: {
+        createdBy: "agent",
+        creationSource: "server",
+        id: run.userMessageId,
+        threadId,
+        runId,
+        nodeId: null,
+        role: "user",
+        text: "Check background work.",
+        attachments: [],
+        streaming: false,
+        createdAt: old,
+        updatedAt: old,
+      },
+    });
+    yield* store.apply({
+      id: EventId.make("event:quiet-turn:request"),
+      type: "thread.metadata-updated",
+      threadId,
+      occurredAt: old,
+      payload: { ...before.thread, quietTurnRunId: runId },
+    });
+    const completion = {
+      id: EventId.make("event:quiet-turn:complete"),
+      type: "run.updated",
+      threadId,
+      occurredAt: now,
+      payload: { ...run, status: "completed", completedAt: now },
+    } as const;
+    const reduced = ProjectionStore.applyToProjection(
+      yield* store.getThreadProjection(threadId),
+      completion,
+    );
+    yield* store.apply(completion);
+    for (const shell of [
+      yield* store.getThreadShell(threadId),
+      ProjectionStore.threadShellFromProjection(reduced),
+    ]) {
+      assert.isTrue(shell?.latestRunQuiet);
+      assert.equal(shell?.attentionCompletionAt, DateTime.formatIso(old));
+    }
+    const candidates = yield* store.getSettlementCandidates(threadId);
+    assert.isFalse(candidates.find((entry) => entry.id === threadId)?.latestRunQuiet);
+  }).pipe(Effect.provide(layerSql)),
+);
+
 it.effect(
   "sql: discovers settlement work with the same activity and background semantics as the shell",
   () =>

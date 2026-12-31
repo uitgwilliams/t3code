@@ -207,7 +207,7 @@ import {
 import { useBottomInset, useListBottomPadding } from "../../ui/bottomInsets.ts";
 import { useSafeArea } from "../../ui/safeArea.ts";
 
-type ShelfKind = "working" | "snoozed" | "settled";
+type ShelfKind = "working" | "snoozed" | "settled" | "inactive";
 
 const SELECTION_DISMISS_COMMANDS: ReadonlyArray<HardwareKeyboardCommand> = [
   "back",
@@ -253,6 +253,7 @@ type Rows = {
     readonly kind: ShelfKind;
     readonly count: number;
     readonly expanded: boolean;
+    readonly timeLabel?: string;
     readonly onToggle: () => void;
     readonly sidebarPane: boolean;
   };
@@ -271,6 +272,7 @@ const SHELF_PREFERENCE = {
   working: "threadListWorkingShelfExpanded",
   snoozed: "threadListSnoozedShelfExpanded",
   settled: "threadListSettledShelfExpanded",
+  inactive: "threadListInactivePmExpanded",
 } as const;
 
 const chatRenderers: ListRenderers<Rows> = {
@@ -302,6 +304,7 @@ const chatRenderers: ListRenderers<Rows> = {
       kind={item.data.kind}
       count={item.data.count}
       expanded={item.data.expanded}
+      timeLabel={item.data.timeLabel}
       onToggle={item.data.onToggle}
       sidebarPane={item.data.sidebarPane}
     />
@@ -438,7 +441,9 @@ const rowContent: NonNullable<ListDataSourceConfig<Rows>["isContentEqualByType"]
     left.data.hiddenCount === right.data.hiddenCount &&
     left.data.sidebarPane === right.data.sidebarPane,
   shelf: (left, right) =>
+    left.data.kind === right.data.kind &&
     left.data.count === right.data.count &&
+    left.data.timeLabel === right.data.timeLabel &&
     left.data.expanded === right.data.expanded &&
     left.data.sidebarPane === right.data.sidebarPane,
   showMore: (left, right) =>
@@ -978,6 +983,7 @@ function ChatsContent() {
     threadListWorkingShelfExpanded: workingShelfExpanded,
     threadListSnoozedShelfExpanded: snoozedShelfExpanded,
     threadListSettledShelfExpanded: settledShelfExpanded,
+    threadListInactivePmExpanded: inactivePmExpanded,
     threadListToggledGroups,
   } = preferences;
   const toggledGroupKeys = useMemo(
@@ -1096,6 +1102,8 @@ function ChatsContent() {
         items: layout.items,
         pendingTasks,
         showPinnedSections: query.length === 0,
+        inactivePmExpanded,
+        selectedThreadKey,
         projectFolders: layout.projectFolders,
         workingCount: layout.workingCount,
         workingShelfExpanded,
@@ -1115,6 +1123,8 @@ function ChatsContent() {
       layout,
       pendingTasks,
       query,
+      inactivePmExpanded,
+      selectedThreadKey,
       workingShelfExpanded,
       snoozedShelfExpanded,
       settledShelfExpanded,
@@ -1629,11 +1639,13 @@ function ChatsContent() {
         });
       } else {
         const kind: ShelfKind =
-          entry.type === "list-working-shelf"
-            ? "working"
-            : entry.type === "list-snoozed-shelf"
-              ? "snoozed"
-              : "settled";
+          entry.type === "list-inactive-pms"
+            ? "inactive"
+            : entry.type === "list-working-shelf"
+              ? "working"
+              : entry.type === "list-snoozed-shelf"
+                ? "snoozed"
+                : "settled";
         listRows.push({
           type: "shelf",
           key: entry.key,
@@ -1641,6 +1653,7 @@ function ChatsContent() {
             kind,
             count: entry.count,
             expanded: entry.expanded,
+            ...(entry.type === "list-inactive-pms" ? { timeLabel: entry.timeLabel } : {}),
             onToggle: () => toggleShelf(kind),
             sidebarPane: inSidebar,
           },
@@ -1667,7 +1680,9 @@ function ChatsContent() {
     }
     const next: ListItem<Rows>[] = [...chips, ...listRows];
     if (gap > 0) {
-      const firstShelf = next.findIndex((row) => row.type === "shelf");
+      const firstShelf = next.findIndex(
+        (row) => row.type === "shelf" && row.data.kind !== "inactive",
+      );
       if (firstShelf >= 0) {
         next.splice(firstShelf, 0, { type: "shelfGap", key: "shelf-gap", height: gap, data: null });
       }
