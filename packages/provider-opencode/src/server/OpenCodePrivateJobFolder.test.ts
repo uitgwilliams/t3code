@@ -592,30 +592,41 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
     },
   );
 
-  it("preserves a folder that appears before mkdir when the allocator is killed", async () => {
-    const worker = launch(
-      `
+  it.each(["crash", "collision"])(
+    "preserves a competing folder during an allocation %s",
+    async (end) => {
+      const worker = launch(
+        `
       ${fixedRandomId}
+      const crash = ${end === "crash"};
       const mkdir = fs.mkdir;
       fs.mkdir = async (path, ...args) => {
-        if (path.endsWith("/t3-priv-" + id)) await checkpoint();
+        if (path.endsWith("/.t3-priv-" + id + ".allocating")) {
+          if (crash) await checkpoint();
+          await mkdir(path.slice(0, path.lastIndexOf("/")) + "/t3-priv-" + id, { mode: 0o700 });
+        }
         return mkdir(path, ...args);
       };
       const store = await load();
-      await Effect.runPromise(store.create(checkout));
+      const creating = Effect.runPromise(store.create(checkout));
+      if (crash) await creating;
+      else await assert.rejects(creating, /refused$/);
     `,
-      fixedId,
-    );
-    await worker.atCheckpoint();
-    const entry = NodePath.join(runtime, `t3-priv-${fixedId}`);
-    await NodeFSP.mkdir(entry);
-    await killChild(worker.child);
-    await recover();
-    expect(await NodeFSP.readdir(entry)).toEqual([]);
-    expect(await NodeFSP.readdir(state)).toEqual([]);
-  });
+        fixedId,
+      );
+      const entry = NodePath.join(runtime, `t3-priv-${fixedId}`);
+      if (end === "crash") {
+        await worker.atCheckpoint();
+        await NodeFSP.mkdir(entry);
+        await killChild(worker.child);
+      } else await worker.completed();
+      await recover();
+      expect(await NodeFSP.readdir(entry)).toEqual([]);
+      expect(await NodeFSP.readdir(state)).toEqual([]);
+    },
+  );
 
-  it.each(["pending", "root", "layout", "running"])(
+  it.each(["pending", "draft", "identity", "layout", "running"])(
     "handles SIGKILL during allocation at %s",
     async (phase) => {
       const worker = launch(`
@@ -623,14 +634,16 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
         const mkdir = fs.mkdir;
         fs.mkdir = async (path, ...args) => {
           await mkdir(path, ...args);
-          if (phase === "root" && /\\/t3-priv-[0-9a-f]{32}$/.test(path)) await checkpoint();
+          if (phase === "draft" && path.endsWith(".allocating")) await checkpoint();
           if (phase === "layout" && path.endsWith("/sockets")) await checkpoint();
         };
         const rename = fs.rename;
         fs.rename = async (from, to) => {
           if (phase === "pending") await checkpoint();
+          const { state, folder } = JSON.parse(await fs.readFile(from, "utf8"));
           await rename(from, to);
-          if (phase === "running") await checkpoint();
+          if (phase === "identity" && folder.birth !== "0") await checkpoint();
+          if (phase === "running" && state === "running") await checkpoint();
         };
         const store = await load();
         await Effect.runPromise(store.create(checkout));
@@ -639,11 +652,12 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
       const files = await NodeFSP.readdir(state);
       if (phase === "pending")
         expect(files).toEqual([expect.stringMatching(/^\.[a-f0-9]{32}\.pending$/)]);
-      else if (phase === "running")
-        expect((await read(files[0]!.slice(0, -5))).state).toBe("running");
-      else expect(files).toEqual([]);
+      else
+        expect((await read(files[0]!.slice(0, -5))).state).toBe(
+          phase === "running" ? "running" : "allocating",
+        );
       const entries = await NodeFSP.readdir(runtime);
-      expect(entries).toHaveLength(1);
+      expect(entries).toHaveLength(phase === "pending" ? 0 : 1);
       await killChild(worker.child);
       const reconcile = vi.fn(clear);
       const log = vi.fn();
@@ -653,29 +667,42 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("private OpenCo
       await run(store.recover(reconcile).pipe(Effect.provide(logger)));
       expect(log).not.toHaveBeenCalled();
       expect(reconcile).toHaveBeenCalledTimes(phase === "running" ? 1 : 0);
-      expect(await NodeFSP.readdir(runtime)).toEqual(phase === "running" ? [] : entries);
+      expect(await NodeFSP.readdir(runtime)).toEqual([]);
       expect(await NodeFSP.readdir(state)).toEqual([]);
       await run(store.finish((await create()).jobId, clear));
     },
   );
 
-  it("leaves empty unrecorded folders after an ordinary creation failure", async () => {
-    const worker = launch(`
+  it.each(["record", "identity", "layout"])(
+    "cleans up allocation on an I/O error at %s",
+    async (phase) => {
+      const worker = launch(`
+      const phase = ${JSON.stringify(phase)};
+      const open = fs.open;
+      let writes = 0;
+      fs.open = async (path, ...args) => {
+        if (typeof path === "string" && path.endsWith(".pending") && args[0] === "wx") {
+          writes++;
+          if ((writes === 1 && phase === "record") || (writes === 2 && phase === "identity"))
+            throw Object.assign(new Error("record write"), { code: "EIO" });
+        }
+        return open(path, ...args);
+      };
       const mkdir = fs.mkdir;
       fs.mkdir = async (path, ...args) => {
-        if (path.endsWith("/sockets")) throw new Error("private path");
+        if (phase === "layout" && path.endsWith("/sockets")) throw new Error("private path");
         return mkdir(path, ...args);
       };
       const store = await load();
       await assert.rejects(Effect.runPromise(store.create(checkout)), /refused$/);
     `);
-    await worker.completed();
-    expect(await NodeFSP.readdir(state)).toEqual([]);
-    const entries = await NodeFSP.readdir(runtime);
-    expect(entries).toHaveLength(1);
-    await recover();
-    expect(await NodeFSP.readdir(runtime)).toEqual(entries);
-  });
+      await worker.completed();
+      expect(await NodeFSP.readdir(state)).toEqual([]);
+      expect(await NodeFSP.readdir(runtime)).toEqual([]);
+      await recover();
+      expect(await NodeFSP.readdir(runtime)).toEqual([]);
+    },
+  );
 
   it.each(["same folder", "replacement"])(
     "preserves the running record when sync fails after rename with %s",

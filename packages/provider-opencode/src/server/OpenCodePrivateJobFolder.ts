@@ -26,7 +26,7 @@ const processIdentity = Schema.Struct({
 const recordSchema = Schema.Struct({
   version: Schema.Literal(1),
   jobId: Schema.String.check(Schema.isPattern(idPattern)),
-  state: Schema.Literals(["running", "copying", "failed", "done"]),
+  state: Schema.Literals(["allocating", "running", "copying", "failed", "done"]),
   checkout: Schema.String,
   supervisor: processIdentity,
   folder: Schema.Struct({
@@ -55,6 +55,7 @@ const absolute = (path: string) =>
 const randomId = () => NodeCrypto.randomBytes(16).toString("hex");
 const subfolders = ["work", "private", "sockets"];
 const jobName = (id: string) => `t3-priv-${id}`;
+const draftName = (id: string) => `.${jobName(id)}.allocating`;
 const privateDirectory = async (path: string) => {
   if (!absolute(path)) throw refused();
   const handle = await NodeFSP.open(
@@ -258,8 +259,11 @@ async function readJob(state: NodeFSP.FileHandle, runtime: string, id: string) {
     job.jobId !== id ||
     !absolute(job.checkout) ||
     job.folder.path !== NodePath.join(runtime, jobName(id)) ||
+    (job.folder.birth === "0" &&
+      (job.state !== "allocating" || job.folder.device !== "0" || job.folder.inode !== "0")) ||
     (job.sandbox &&
-      (job.sandbox.pid < 2 ||
+      (job.state === "allocating" ||
+        job.sandbox.pid < 2 ||
         job.sandbox.pid === job.supervisor.pid ||
         job.sandbox.bootId !== job.supervisor.bootId))
   )
@@ -287,6 +291,39 @@ async function persist(state: NodeFSP.FileHandle, job: Job) {
 }
 
 type Store = { state: NodeFSP.FileHandle; runtime: NodeFSP.FileHandle; path: string; boot: string };
+
+async function deleteRecord(store: Store, id: string) {
+  await removePending(pendingFile(store.state, id));
+  await NodeFSP.unlink(stateFile(store.state, id));
+  await store.state.sync();
+}
+
+async function discardAllocation(store: Store, job: Job, createdDraft = true) {
+  const path = `${fdPath(store.runtime.fd)}/${draftName(job.jobId)}`;
+  await using draft = createdDraft ? await openIfPresent(path) : undefined;
+  if (draft) {
+    const stat = await draft.stat({ bigint: true });
+    const { birth, device, inode } = job.folder;
+    if (
+      !stat.isDirectory() ||
+      stat.uid !== BigInt(process.getuid?.() ?? -1) ||
+      (await mountId(draft.fd)) !== (await mountId(store.runtime.fd)) ||
+      (birth !== "0" &&
+        (String(stat.birthtimeNs) !== birth ||
+          String(stat.dev) !== device ||
+          String(stat.ino) !== inode))
+    )
+      throw refused();
+    await assertSameEntry(path, stat);
+    // A draft is always empty. An unrecorded inode never authorizes recursive cleanup.
+    await NodeFSP.rmdir(path);
+  } else if (job.folder.birth !== "0") {
+    await wipe(store.runtime, job);
+  }
+  await store.runtime.sync();
+  await deleteRecord(store, job.jobId);
+}
+
 const openScoped = (path: string) =>
   Effect.acquireRelease(
     io(() => privateDirectory(path)),
@@ -356,6 +393,11 @@ export function privateJobStore(statePath: string) {
         if (recover) return;
         throw refused();
       }
+      if (job.state === "allocating") {
+        if (!recover) throw refused();
+        await discardAllocation(store, job);
+        return;
+      }
       const supervisor = recover ? await observe(process.pid, store.boot) : job.supervisor;
       if (!supervisor) throw refused();
       const { sandbox, ...record } = job;
@@ -390,11 +432,7 @@ export function privateJobStore(statePath: string) {
           if (Exit.isSuccess(result) && result.value === "clear")
             yield* io(async () => {
               await store.runtime.sync();
-              await locked(store, async () => {
-                await removePending(pendingFile(store.state, id));
-                await NodeFSP.unlink(stateFile(store.state, id));
-                await store.state.sync();
-              });
+              await locked(store, () => deleteRecord(store, id));
             });
         }).pipe(Effect.ensuring(Effect.sync(() => cleaning.delete(id))));
       }),
@@ -410,52 +448,89 @@ export function privateJobStore(statePath: string) {
           const probe =
             "import os, signal; fd = os.pidfd_open(os.getpid()); signal.pidfd_send_signal(fd, 0)";
           if ((await run("/usr/bin/python3", ["-I", "-S", "-c", probe])) !== 0) throw refused();
+          if ((await run("/usr/bin/mv", ["--update=none-fail", "--no-copy", "--version"])) !== 0)
+            throw refused();
         }),
       ).pipe(Effect.uninterruptible),
     create: (checkout: string) =>
       withStore((store) =>
-        io(async () => {
-          if (!absolute(checkout)) throw refused();
-          const supervisor = await observe(process.pid, store.boot);
-          if (!supervisor) throw refused();
-          const jobId = randomId();
-          const name = jobName(jobId);
-          const path = NodePath.join(store.path, name);
-          const entry = `${fdPath(store.runtime.fd)}/${name}`;
-          const requireUnusedId = async () => {
-            await using existing = await openIfPresent(stateFile(store.state, jobId));
-            if (existing) throw refused();
-          };
-          await locked(store, requireUnusedId);
-          await NodeFSP.mkdir(entry, { mode: 0o700 });
-          // A failure before publication can leave empty directories until the runtime is cleared.
-          await using handle = await openEntry(entry);
-          await NodeFSP.chmod(fdPath(handle.fd), 0o700);
-          const folder = await folderIdentity(handle, path);
-          for (const directory of subfolders) {
-            const child = `${fdPath(handle.fd)}/${directory}`;
-            await NodeFSP.mkdir(child, { mode: 0o700 });
-            await NodeFSP.chmod(child, 0o700);
-          }
-          await using directory = await NodeFSP.open(
-            fdPath(handle.fd),
-            NodeFS.constants.O_DIRECTORY,
-          );
-          await directory.sync();
-          await store.runtime.sync();
-          await locked(store, async () => {
-            await requireUnusedId();
-            await persist(store.state, {
+        io(() =>
+          locked(store, async () => {
+            if (!absolute(checkout)) throw refused();
+            const supervisor = await observe(process.pid, store.boot);
+            if (!supervisor) throw refused();
+            const jobId = randomId();
+            const name = jobName(jobId);
+            const staged = draftName(jobId);
+            const path = NodePath.join(store.path, name);
+            const dir = fdPath(store.runtime.fd);
+            for (const entry of [
+              stateFile(store.state, jobId),
+              `${dir}/${name}`,
+              `${dir}/${staged}`,
+            ]) {
+              await using existing = await openIfPresent(entry);
+              if (existing) throw refused();
+            }
+            let job: Job = {
               version: 1,
               jobId,
-              state: "running",
+              state: "allocating",
               checkout,
               supervisor,
-              folder,
-            });
-          });
-          return { jobId, path };
-        }),
+              folder: { path, device: "0", inode: "0", birth: "0" },
+            };
+            let createdDraft = false;
+            try {
+              await persist(store.state, job);
+              await NodeFSP.mkdir(`${dir}/${staged}`, { mode: 0o700 });
+              createdDraft = true;
+              await using handle = await openEntry(`${dir}/${staged}`);
+              await NodeFSP.chmod(fdPath(handle.fd), 0o700);
+              job = { ...job, folder: await folderIdentity(handle, path) };
+              await store.runtime.sync();
+              await persist(store.state, job);
+              if (
+                (await run(
+                  "/usr/bin/mv",
+                  [
+                    "--update=none-fail",
+                    "--no-copy",
+                    "-T",
+                    "--",
+                    "/proc/self/fd/3/" + staged,
+                    "/proc/self/fd/3/" + name,
+                  ],
+                  store.runtime.fd,
+                )) !== 0
+              )
+                throw refused();
+              await assertSameEntry(`${dir}/${name}`, await handle.stat({ bigint: true }));
+              for (const directory of subfolders) {
+                const child = `${fdPath(handle.fd)}/${directory}`;
+                await NodeFSP.mkdir(child, { mode: 0o700 });
+                await NodeFSP.chmod(child, 0o700);
+              }
+              await using directory = await NodeFSP.open(
+                fdPath(handle.fd),
+                NodeFS.constants.O_DIRECTORY,
+              );
+              await directory.sync();
+              await store.runtime.sync();
+              await persist(store.state, { ...job, state: "running" });
+              return { jobId, path };
+            } catch (error) {
+              const record = await readJob(store.state, store.path, jobId).catch(
+                (cause: unknown) => {
+                  if (!absent(cause)) throw cause;
+                },
+              );
+              // A failed directory sync can follow a published running record.
+              if (record?.state === "allocating") await discardAllocation(store, job, createdDraft);
+              throw error;
+            }
+          }),
+        ),
       ).pipe(Effect.uninterruptible),
     registerSandbox: (id: string, pid: number) =>
       update(id, async (job, boot) => {
@@ -472,7 +547,7 @@ export function privateJobStore(statePath: string) {
         if (!sandbox) throw refused();
         return { ...job, sandbox };
       }),
-    transition: (id: string, state: Job["state"]) =>
+    transition: (id: string, state: Exclude<Job["state"], "allocating">) =>
       update(id, async (job) => {
         if (!(
           (job.state === "running" && (state === "copying" || state === "failed")) ||
