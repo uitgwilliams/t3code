@@ -50,6 +50,7 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { makeLocalFileTracer, type TraceRecord } from "@t3tools/shared/observability";
 import * as McpSchema from "effect/ai/McpSchema";
 import * as McpServer from "effect/ai/McpServer";
 import * as Digest from "effect/crypto/Digest";
@@ -109,6 +110,7 @@ import {
 } from "../orchestration-v2/DispatchModeLimit.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
+import { PrivateWorkspacePreparation } from "../orchestration-v2/UserInputProvenance.ts";
 import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
@@ -7140,9 +7142,10 @@ describe("OpenCode private admission in delegate_task", () => {
     readonly policyRepo?: string | undefined;
     readonly extraGit?: ReadonlyArray<ReadonlyArray<string>> | undefined;
     readonly withPolicy?: boolean | undefined;
-    readonly realProjectPolicy?: boolean;
     readonly legacyThreadImports?: boolean;
     readonly onOpenCodeSession?: () => void;
+    readonly openCodeDriver?: () => ProviderDriverKind;
+    readonly openFakeSession?: true;
     readonly opencodeEnabled?: boolean | undefined;
     readonly providers?: ReadonlyArray<ServerProvider> | undefined;
     readonly extraAdapters?: ReadonlyArray<ProviderAdapter.ProviderAdapter["Service"]> | undefined;
@@ -7174,6 +7177,26 @@ describe("OpenCode private admission in delegate_task", () => {
       let scanCalls = 0;
       let refreshCalls = 0;
       const logs: Array<string> = [];
+      const getOpenCode = () => {
+        const driver = o.openCodeDriver?.() ?? ProviderDriverKind.make("opencode");
+        const adapter = o.openFakeSession
+          ? McpToolkitSupport.makeScriptedProviderAdapter({
+              instanceId: OC,
+              driver,
+              model: MODEL,
+              cwd: repoDir,
+              capabilities: CodexProviderCapabilities,
+              turns: [],
+            })
+          : makeStubAdapter(OC, driver);
+        return {
+          ...adapter,
+          openSession: (input: ProviderAdapter.ProviderAdapterOpenSessionInput) =>
+            Effect.sync(() => o.onOpenCodeSession?.()).pipe(
+              Effect.andThen(adapter.openSession(input)),
+            ),
+        };
+      };
       const baseLayer = McpToolkitSupport.makeMcpTestBaseLayer({
         prefix: "t3-priv-mcp-",
         name: "priv-mcp",
@@ -7188,17 +7211,21 @@ describe("OpenCode private admission in delegate_task", () => {
                 Layer.provide(NodeServices.layer),
               ),
             }),
-        adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([
-          makeStubAdapter(CX, ProviderDriverKind.make("codex")),
-          {
-            ...makeStubAdapter(OC, ProviderDriverKind.make("opencode")),
-            openSession: () =>
-              Effect.sync(() => o.onOpenCodeSession?.()).pipe(
-                Effect.andThen(Effect.die("Unexpected OpenCode session.")),
-              ),
-          },
-          ...(o.extraAdapters ?? []),
-        ]),
+        adapterRegistry: Layer.effect(
+          ProviderAdapterRegistry.ProviderAdapterRegistryV2,
+          Effect.map(ProviderAdapterRegistry.ProviderAdapterRegistryV2, (registry) => ({
+            ...registry,
+            get: (id) => (id === OC ? Effect.sync(getOpenCode) : registry.get(id)),
+          })),
+        ).pipe(
+          Layer.provide(
+            ProviderAdapterRegistry.layerFromAdapters([
+              makeStubAdapter(CX),
+              getOpenCode(),
+              ...(o.extraAdapters ?? []),
+            ]),
+          ),
+        ),
         settings: {
           providerInstances: {
             [CX]: { driver: ProviderDriverKind.make("codex"), enabled: true },
@@ -7211,12 +7238,10 @@ describe("OpenCode private admission in delegate_task", () => {
         },
       }).pipe(
         Layer.provide(
-          o.realProjectPolicy
-            ? Layer.merge(
-                layerOpenCodeConfig(Effect.succeed([PROJ])),
-                VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
-              )
-            : layerOpenCodeEnrollment(Effect.succeed([PROJ])),
+          Layer.merge(
+            layerOpenCodeConfig(Effect.succeed([PROJ])),
+            VcsProcess.layer.pipe(Layer.provide(NodeServices.layer)),
+          ),
         ),
       );
       const mcpLayer = Layer.merge(
@@ -7225,9 +7250,9 @@ describe("OpenCode private admission in delegate_task", () => {
           wrapProviderRegistry: (real) => {
             const counted = ProviderRegistry.ProviderRegistry.of({
               ...real,
-              refreshInstance: (id) =>
+              refreshInstance: (id, cwd) =>
                 Effect.sync(() => (refreshCalls += 1)).pipe(
-                  Effect.andThen(real.refreshInstance(id)),
+                  Effect.andThen(real.refreshInstance(id, cwd)),
                 ),
               refreshWorkspaceSnapshot: (r) =>
                 Effect.sync(() => (scanCalls += 1)).pipe(
@@ -7273,6 +7298,9 @@ describe("OpenCode private admission in delegate_task", () => {
       const init = Effect.gen(function* () {
         const gitDriver = yield* GitVcsDriver.GitVcsDriver;
         const orch = yield* Orchestrator.OrchestratorV2;
+        const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const sink = yield* EventSink.EventSinkV2;
+        const launcher = yield* ThreadLaunchService.ThreadLaunchService;
         const mcp = yield* OrchestratorMcpService.OrchestratorMcpService;
         const store = yield* OpenCodePrivateAdmissionStore.OpenCodePrivateAdmissionStore;
         const commands = yield* CommandReceiptStore.CommandReceiptStoreV2;
@@ -7408,6 +7436,9 @@ describe("OpenCode private admission in delegate_task", () => {
           store,
           commands,
           orch,
+          sessions,
+          sink,
+          launcher,
           enrichment,
           projects,
           sql,
@@ -7419,6 +7450,8 @@ describe("OpenCode private admission in delegate_task", () => {
           stateDir,
           stopFile,
           baseCommit,
+          policySha,
+          git,
           logs,
           counts: () => ({ scanCalls, refreshCalls }),
           stage,
@@ -7431,7 +7464,7 @@ describe("OpenCode private admission in delegate_task", () => {
   type PrivateCtx = Effect.Success<Effect.Success<ReturnType<typeof setupPrivate>>["init"]>;
   const withPrivateFx = <A, E>(
     o: PrivateFxOpts,
-    body: (ctx: PrivateCtx) => Effect.Effect<A, E, Scope.Scope>,
+    body: (ctx: PrivateCtx) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path | Scope.Scope>,
   ) =>
     setupPrivate(o).pipe(
       Effect.flatMap(({ envLayer, home, init }) =>
@@ -7652,7 +7685,7 @@ describe("OpenCode private admission in delegate_task", () => {
 
   it.effect("refuses ordinary OpenCode and both legacy modes in a non-public project", () =>
     withPrivateFx(
-      { remoteUrl: "https://github.com/example/app.git", realProjectPolicy: true },
+      { remoteUrl: "https://github.com/example/app.git" },
       ({ mcp, orch, fs, stage, baseCommit }) =>
         Effect.gen(function* () {
           for (const mode of [undefined, "opencode-trial-ro", "opencode-trial-rw-sandbox"]) {
@@ -7677,30 +7710,364 @@ describe("OpenCode private admission in delegate_task", () => {
     ),
   );
 
-  it.effect("spends an admission before the project policy refuses the private command", () => {
-    let sessionAttempts = 0;
+  const privateRequestFixture = (ctx: PrivateCtx) =>
+    Effect.gen(function* () {
+      const parent = (yield* ctx.orch.getThreadProjection(CALLER)).runs[0]!;
+      const commandId = CommandId.make("command:opencode-private:delegate-task:start-check");
+      const threadId = IdAllocator.derive.delegatedTaskThread({ commandId });
+      const modelSelection = { instanceId: OC, model: MODEL, options: PRIV_TARGET.options };
+      yield* ctx.store.insert({
+        admissionId: "a".repeat(32),
+        receiptKey: "b".repeat(64),
+        threadId,
+        commandId,
+        projectId: PROJ,
+        callerThreadId: CALLER,
+        taskSha256: TASK_SHA,
+        baseCommit: ctx.baseCommit,
+        selectionJson: JSON.stringify({
+          ...modelSelection,
+          options: [...modelSelection.options].toSorted((a, b) =>
+            a.id < b.id ? -1 : a.id > b.id ? 1 : 0,
+          ),
+        }),
+        requestedTargetSha256: "e".repeat(64),
+        policySha256: ctx.policySha,
+        claims: ["src/label.ts"],
+        expiresAt: "2027-02-01T18:00:00.000Z",
+        createdAt: BASE_MS,
+      });
+      const commit = ctx.orch.dispatch({
+        type: "delegated_task.request",
+        commandId,
+        parentThreadId: CALLER,
+        parentRunId: parent.id,
+        parentNodeId: parent.rootNodeId!,
+        task: TASK,
+        modelSelection,
+        creationSource: "mcp",
+        createdBy: "agent",
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        workspaceStrategy: {
+          type: "worktree",
+          exactBase: true,
+          startFromOrigin: false,
+          baseRef: ctx.baseCommit,
+        },
+      });
+      const cwd = ctx.path.join(ctx.home, "session");
+      const providerSessionId = IdAllocator.derive.providerSession({
+        providerInstanceId: OC,
+        trialThreadId: threadId,
+      });
+      const prepare = Effect.gen(function* () {
+        yield* ctx.git(["worktree", "add", "-b", "session", cwd, ctx.baseCommit]);
+        const run = (yield* ctx.orch.getThreadProjection(threadId)).runs[0]!;
+        yield* ctx.orch.dispatch({
+          type: "thread.metadata.update",
+          threadId,
+          commandId: CommandId.make(`${commandId}:workspace`),
+          branch: "session",
+          worktreePath: cwd,
+        });
+        yield* ctx.orch.dispatch({
+          type: "prepared-run.release",
+          threadId,
+          runId: run.id,
+          commandId: CommandId.make(`${commandId}:release`),
+        });
+      }).pipe(Effect.provideService(PrivateWorkspacePreparation, true));
+      const openInput = {
+        threadId,
+        providerSessionId,
+        modelSelection,
+        expectedDriver: ProviderDriverKind.make("opencode"),
+        runtimePolicy: { cwd, runtimeMode: "full-access", interactionMode: "default" } as const,
+      };
+      return {
+        commit,
+        prepare,
+        openInput,
+        open: ctx.sessions.open(openInput),
+        threadId,
+        providerSessionId,
+      };
+    });
+
+  const privateStartRefusals = [
+    ["row for another thread only", "receipt-missing"],
+    ["project", "receipt-mismatch"],
+    ["base", "receipt-mismatch"],
+    ["selection", "receipt-mismatch"],
+    ["expired", "receipt-expired"],
+    ["removed", "private-off"],
+    ["changed", "policy-changed"],
+    ["stopped", "private-stopped"],
+    ["oversized policy", "private-off"],
+    ["tracked", "receipt-mismatch"],
+    ["nested", "receipt-mismatch"],
+    ["driver", "receipt-mismatch"],
+    ["origin", "receipt-mismatch", true],
+    ["head", "receipt-mismatch", true],
+    ["extra root", "receipt-mismatch", true],
+    ["second run", "private-one-turn-only", true],
+  ] as const;
+  const otherOrigin = "https://github.com/example/other";
+
+  it.effect.each(
+    privateStartRefusals.flatMap(([change, reason, openOnly]) =>
+      (openOnly ? [true] : [false, true]).map((start) => ({ change, reason, start })),
+    ),
+  )("refuses $change at session open ($start) or commit", ({ change, reason, start }) => {
+    let driver = ProviderDriverKind.make("opencode");
+    let opens = 0;
     return withPrivateFx(
       {
         remoteUrl: "https://github.com/example/app.git",
-        realProjectPolicy: true,
-        onOpenCodeSession: () => (sessionAttempts += 1),
+        openCodeDriver: () => driver,
+        onOpenCodeSession: () => (opens += 1),
       },
-      ({ fs, orch, store, commands, stage, privReq, failMsg }) =>
+      (ctx) =>
         Effect.gen(function* () {
-          const receipt = yield* stage("admitted-but-refused");
-          assert.strictEqual(
-            yield* failMsg(privReq("admitted-but-refused")),
-            "private-check-failed",
+          const { commit, prepare, openInput, threadId } = yield* privateRequestFixture(ctx);
+          let runtimePolicy: Parameters<typeof ctx.sessions.open>[0]["runtimePolicy"] =
+            openInput.runtimePolicy;
+          if (start) {
+            yield* commit;
+            yield* prepare;
+          }
+          switch (change) {
+            case "row for another thread only":
+              yield* ctx.sql`UPDATE g3_opencode_private_admissions SET thread_id = 'other' WHERE thread_id = ${threadId}`;
+              break;
+            case "project":
+              yield* ctx.sql`UPDATE g3_opencode_private_admissions SET project_id = 'other' WHERE thread_id = ${threadId}`;
+              break;
+            case "base":
+              yield* ctx.sql`UPDATE g3_opencode_private_admissions SET base_commit = ${"0".repeat(40)} WHERE thread_id = ${threadId}`;
+              break;
+            case "selection":
+              yield* ctx.sql`UPDATE g3_opencode_private_admissions SET selection_json = '{}' WHERE thread_id = ${threadId}`;
+              break;
+            case "expired":
+              yield* TestClock.setTime(Date.parse("2027-02-01T18:00:00.000Z"));
+              break;
+            case "removed":
+              yield* ctx.fs.remove(ctx.policyFile);
+              break;
+            case "changed":
+              yield* ctx.fs.writeFileString(ctx.policyFile, policyFor() + "\n");
+              break;
+            case "stopped":
+              yield* ctx.fs.writeFileString(ctx.stopFile, "");
+              break;
+            case "oversized policy":
+              yield* ctx.fs.writeFileString(ctx.policyFile, " ".repeat(65_537));
+              break;
+            case "extra root":
+            case "tracked":
+            case "nested": {
+              const folder = ctx.path.join(change === "nested" ? ctx.repoDir : ctx.home, "other");
+              yield* ctx.git(["init", folder]);
+              yield* ctx.git(["-C", folder, "remote", "add", "origin", otherOrigin]);
+              if (change === "tracked") {
+                yield* ctx.sql`UPDATE projection_projects SET tracked_folders_json =
+                ${JSON.stringify([{ path: folder, name: "Other" }])} WHERE project_id = ${PROJ}`;
+              } else if (change === "extra root") {
+                runtimePolicy = {
+                  ...runtimePolicy,
+                  workspace: { folders: [], extraRoots: [folder] },
+                };
+              }
+              break;
+            }
+            case "driver":
+              driver = ProviderDriverKind.make("codex");
+              break;
+            case "origin":
+              yield* ctx.git(["remote", "set-url", "origin", otherOrigin]);
+              break;
+            case "head": {
+              const { cwd } = openInput.runtimePolicy;
+              yield* ctx.git(["-C", cwd, "commit", "--allow-empty", "-m", "moved"]);
+              break;
+            }
+            case "second run": {
+              const now = yield* DateTime.now;
+              yield* ctx.sink.write({
+                events: [
+                  runEvent(
+                    "event:second-run",
+                    "run.created",
+                    makePersistedRun(threadId, RunId.make("second"), now, {
+                      status: "starting",
+                      ordinal: 2,
+                    }),
+                    now,
+                  ),
+                ],
+              });
+              break;
+            }
+          }
+          const open = ctx.sessions.open({ ...openInput, runtimePolicy });
+          const failure = yield* start ? open.pipe(Effect.flip) : commit.pipe(Effect.flip);
+          const expected =
+            !start && ["row for another thread only", "base"].includes(change)
+              ? "private-one-turn-only"
+              : reason;
+          assert.equal(failure.message, expected);
+          assert.equal(opens, 0);
+          if (!start) {
+            assert.lengthOf((yield* ctx.orch.getThreadProjection(CALLER)).subagents, 0);
+            if (change === "driver") {
+              driver = ProviderDriverKind.make("opencode");
+              assert.equal((yield* open.pipe(Effect.flip)).message, "private-check-failed");
+              assert.equal(opens, 0);
+            }
+          }
+        }),
+    );
+  });
+
+  it.effect("opens the admitted private session once and refuses reuse, resume and reopen", () => {
+    let opens = 0;
+    return withPrivateFx(
+      {
+        remoteUrl: "https://github.com/example/app.git",
+        openFakeSession: true,
+        onOpenCodeSession: () => (opens += 1),
+      },
+      (ctx) =>
+        Effect.gen(function* () {
+          const { commit, prepare, open, openInput, providerSessionId } =
+            yield* privateRequestFixture(ctx);
+          yield* commit;
+          yield* prepare;
+          assert.equal(
+            (yield* ctx.sessions
+              .open({ ...openInput, initialNativeThreadId: "old" })
+              .pipe(Effect.flip)).message,
+            "private-one-turn-only",
           );
-          assert.isFalse(yield* fs.exists(receipt.waitingPath));
-          assert.isTrue(yield* fs.exists(receipt.usedPath));
-          const admission = Option.getOrThrow(yield* store.findByReceiptKey(receipt.key));
-          const refusal = Option.getOrThrow(yield* commands.getByCommandId(admission.commandId));
-          assert.strictEqual(refusal.status, "rejected");
-          assert.include(refusal.error ?? "", OPENCODE_PROJECT_REFUSAL);
-          assert.strictEqual(yield* failMsg(privReq("admitted-but-refused")), "receipt-reused");
-          assert.lengthOf((yield* orch.getThreadProjection(CALLER)).subagents, 0);
-          assert.strictEqual(sessionAttempts, 0);
+          const results = yield* Effect.forEach([open, open], Effect.result, { concurrency: 2 });
+          assert.deepEqual(results.map((result) => result._tag).toSorted(), ["Failure", "Success"]);
+          const valid = results.find((result) => result._tag === "Success")!.success;
+          assert.equal(
+            (yield* ctx.sessions
+              .open({ ...openInput, resumeFromSession: valid.providerSession })
+              .pipe(Effect.flip)).message,
+            "private-one-turn-only",
+          );
+          yield* ctx.sessions.detach({ threadId: openInput.threadId, providerSessionId });
+          yield* ctx.sessions.close(providerSessionId);
+          assert.equal((yield* open.pipe(Effect.flip)).message, "private-one-turn-only");
+          assert.equal(opens, 1);
+        }),
+    );
+  });
+
+  it.effect("refuses a swapped live adapter even without an expected-driver hint", () => {
+    let opens = 0;
+    return withPrivateFx(
+      {
+        remoteUrl: "https://github.com/example/app.git",
+        openCodeDriver: () => ProviderDriverKind.make("codex"),
+        openFakeSession: true,
+        onOpenCodeSession: () => (opens += 1),
+      },
+      (ctx) =>
+        Effect.gen(function* () {
+          const { threadId, openInput } = yield* privateRequestFixture(ctx);
+          const now = yield* DateTime.now;
+          const { modelSelection, providerSessionId, runtimePolicy } = openInput;
+          yield* ctx.sink.write({
+            events: [
+              threadCreatedEvent(
+                "event:private-swap",
+                makeThread(threadId, now, {
+                  projectId: PROJ,
+                  modelSelection,
+                  providerInstanceId: OC,
+                }),
+                now,
+              ),
+            ],
+          });
+          const result = yield* ctx.sessions
+            .open({
+              threadId,
+              providerSessionId,
+              modelSelection,
+              runtimePolicy: { ...runtimePolicy, cwd: ctx.repoDir },
+            })
+            .pipe(Effect.result);
+          assert.equal(opens, 0);
+          assert.equal(result._tag === "Failure" && result.failure.message, "receipt-mismatch");
+        }),
+    );
+  });
+
+  it.effect("redacts private adapter startup failure from logs and trace records", () => {
+    let diagnostic = "";
+    return withPrivateFx(
+      {
+        remoteUrl: "https://github.com/example/app.git",
+        onOpenCodeSession: () => {
+          throw new Error(diagnostic);
+        },
+      },
+      (ctx) =>
+        Effect.gen(function* () {
+          const { commit, prepare, open } = yield* privateRequestFixture(ctx);
+          yield* commit;
+          yield* prepare;
+          diagnostic = `adapter detail ${ctx.repoDir} ${TASK}`;
+          const records: TraceRecord[] = [];
+          const filePath = ctx.path.join(ctx.home, "trace.jsonl");
+          const tracer = yield* makeLocalFileTracer({
+            filePath,
+            maxBytes: 4096,
+            maxFiles: 1,
+            batchWindowMs: 0,
+            sink: {
+              filePath,
+              push: (record) => void records.push(record),
+              flush: Effect.void,
+              flushSync: () => {},
+              close: () => Effect.void,
+            },
+          });
+          const logStart = ctx.logs.length;
+          const error = yield* open.pipe(Effect.withTracer(tracer), Effect.flip);
+          assert.equal(error.message, "private-check-failed");
+          assert.deepEqual(records, []);
+          const logs = ctx.logs.slice(logStart).join("\n");
+          for (const secret of [ctx.repoDir, TASK, "adapter detail"])
+            assert.notInclude(logs, secret);
+        }),
+    );
+  });
+
+  it.effect("does not re-probe a missing OpenCode model in a non-public folder", () => {
+    let driver = ProviderDriverKind.make("codex");
+    return withPrivateFx(
+      { remoteUrl: "https://github.com/example/app.git", openCodeDriver: () => driver },
+      ({ mcp, counts }) =>
+        Effect.gen(function* () {
+          const request = {
+            task: "Do work",
+            target: { providerInstanceId: OC, model: "missing-model" },
+            isolation: "worktree",
+          } as const;
+          const before = yield* mcp.delegateTask(scopeOf(), request).pipe(Effect.flip);
+          assert.equal(before.code, "model_unavailable");
+          assert.deepEqual(counts(), { refreshCalls: 1, scanCalls: 1 });
+          driver = ProviderDriverKind.make("opencode");
+          const after = yield* mcp.delegateTask(scopeOf(), request).pipe(Effect.flip);
+          assert.equal(after.code, "model_unavailable");
+          assert.deepEqual(counts(), { refreshCalls: 1, scanCalls: 1 });
         }),
     );
   });
@@ -7911,7 +8278,6 @@ describe("OpenCode private admission in delegate_task", () => {
         {
           remoteUrl: "https://github.com/uitgwilliams/t3code.git",
           extraGit: [["remote", "add", "upstream-ro", "https://github.com/pingdotgg/t3code.git"]],
-          realProjectPolicy: true,
         },
         ({ mcp, orch, sql, baseCommit, privReq, failMsg }) =>
           Effect.gen(function* () {
@@ -8423,7 +8789,7 @@ describe("OpenCode private admission in delegate_task", () => {
           resolveProject: () => Effect.die("Unexpected peer project lookup."),
         }),
       },
-      ({ mcp, orch }) =>
+      ({ mcp, orch, launcher }) =>
         Effect.gen(function* () {
           for (const extra of [
             {},
@@ -8447,6 +8813,39 @@ describe("OpenCode private admission in delegate_task", () => {
               ["invalid_request", "receipt-missing"],
             );
           }
+          const callerScope = scopeOf("s1", caller, OC);
+          const creation = yield* mcp
+            .createThreads(callerScope, {
+              threads: [{ title: "Separate thread", target: PRIV_TARGET }],
+            })
+            .pipe(Effect.flip);
+          assert.equal(creation.code, "invalid_request");
+          const launch = yield* launcher
+            .launch({
+              commandId: CommandId.make("receiving-launch"),
+              projectId: PROJ,
+              title: "Separate thread",
+              createdBy: "agent",
+              creationSource: "mcp",
+              modelSelection: { instanceId: OC, model: MODEL, options: PRIV_TARGET.options },
+              runtimeMode: "full-access",
+              interactionMode: "default",
+              workspaceStrategy: { type: "root" },
+            })
+            .pipe(Effect.flip);
+          assert.equal(launch.message, "private-one-turn-only");
+          const schedule = yield* mcp
+            .scheduleTask(callerScope, {
+              projectId: PROJ,
+              prompt: "Run later",
+              schedule: { type: "interval", everyMs: 3_600_000 },
+            })
+            .pipe(Effect.flip);
+          assert.equal(schedule.message, "private-one-turn-only");
+          assert.lengthOf(
+            (yield* mcp.listScheduledTasks(callerScope, { projectId: PROJ })).tasks,
+            0,
+          );
           assert.lengthOf((yield* orch.getThreadProjection(caller)).subagents, 0);
         }),
     );

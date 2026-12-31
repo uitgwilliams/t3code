@@ -32,6 +32,7 @@ import {
   type OrchestrationV2Notification,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2AppThread,
+  type OrchestrationV2ThreadLaunchWorkspaceStrategy,
   type OrchestrationV2ContextHandoff,
   type OrchestrationV2ContextSourcePoint,
   type OrchestrationV2ContextTransfer,
@@ -295,6 +296,10 @@ import {
   OpenCodePrivateRefusalError,
 } from "../provider/OpenCodePrivateAdmission.ts";
 import * as OpenCodePrivateAdmissionStore from "../provider/OpenCodePrivateAdmissionStore.ts";
+import {
+  canonicalPrivateSelectionJson,
+  makeOpenCodePrivateStartCheck,
+} from "../provider/OpenCodePrivateStartCheck.ts";
 import { ProviderAdapterRegistryV2 } from "./ProviderAdapterRegistry.ts";
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
@@ -2670,6 +2675,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     : undefined;
   const providerAdapters = yield* ProviderAdapterRegistryV2;
   const { allowsProject: allowsOpenCodeProject } = yield* makeOpenCodeProjectPolicy();
+  const checkPrivateStart = yield* makeOpenCodePrivateStartCheck();
   const checkOpenCodeSelection = Effect.fn("Orchestrator.checkOpenCodeSelection")(function* (
     command: Pick<OrchestrationV2ServerCommand, "commandId" | "type">,
     thread: Pick<OrchestrationV2AppThread, "projectId" | "worktreePath" | "branch"> &
@@ -2677,12 +2683,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     selection: ModelSelection,
     resolvedDriver?: ProviderDriverKind,
     cwd = thread.worktreePath,
+    privateWorkspace?: Extract<OrchestrationV2ThreadLaunchWorkspaceStrategy, { type: "worktree" }>,
   ) {
-    yield* rejectOrdinaryPrivateSelection(
-      command,
-      "id" in thread ? thread.id : thread.threadId,
-      selection,
-    );
+    const threadId = "id" in thread ? thread.id : thread.threadId;
+    if (isOpenCodePrivateChildThread(threadId)) {
+      if (
+        command.type !== "delegated_task.request" ||
+        privateWorkspace?.exactBase !== true ||
+        resolvedDriver === undefined
+      )
+        return yield* privateOneTurnOnly();
+      return yield* checkPrivateStart({
+        driver: resolvedDriver,
+        threadId,
+        projectId: thread.projectId,
+        selection,
+        baseCommit: privateWorkspace.baseRef,
+        cwd,
+        folders: privateWorkspace.repositories?.map(({ path }) => path) ?? [],
+      });
+    }
+    yield* rejectOrdinaryPrivateSelection(command, threadId, selection);
     const driver =
       resolvedDriver ??
       (yield* providerAdapters.get(selection.instanceId).pipe(
@@ -10076,6 +10097,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     options?: {
       readonly preserveQueueHold: boolean;
       readonly askingProviderThreadId?: ProviderThreadId | undefined;
+      readonly checkedPrivateSelection?: ModelSelection;
     },
   ) {
     yield* ensureWithinTurnInputLimit(command, command.text);
@@ -11166,16 +11188,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ? tail
         : projection.thread.modelSelection;
     }
-    yield* checkOpenCodeSelection(
-      command,
-      projection.thread,
-      modelSelection,
-      undefined,
-      dispatchMode.type === "defer_start" &&
-        dispatchMode.workspaceStrategy?.type === "existing_worktree"
-        ? dispatchMode.workspaceStrategy.worktreePath
-        : projection.thread.worktreePath,
-    );
+    if (
+      options?.checkedPrivateSelection === undefined ||
+      canonicalPrivateSelectionJson(options.checkedPrivateSelection) !==
+        canonicalPrivateSelectionJson(modelSelection)
+    ) {
+      yield* checkOpenCodeSelection(
+        command,
+        projection.thread,
+        modelSelection,
+        undefined,
+        dispatchMode.type === "defer_start" &&
+          dispatchMode.workspaceStrategy?.type === "existing_worktree"
+          ? dispatchMode.workspaceStrategy.worktreePath
+          : projection.thread.worktreePath,
+      );
+    }
     yield* ensureGoalCommandSupported(command, command, modelSelection.instanceId);
     // A client send resumes a held queue. Answering a question leaves it paused.
     // Provider failure or usage limits re-hold the queue.
@@ -13418,13 +13446,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
 
       const targetAdapter = yield* providerAdapters.get(command.modelSelection.instanceId).pipe(
-        Effect.mapError(
-          (cause) =>
-            new OrchestratorProviderAdapterError({
-              commandId: command.commandId,
-              providerInstanceId: command.modelSelection.instanceId,
-              cause,
-            }),
+        Effect.mapError((cause) =>
+          command.commandId.startsWith(OPENCODE_PRIVATE_COMMAND_PREFIX)
+            ? privateCheckFailed()
+            : new OrchestratorProviderAdapterError({
+                commandId: command.commandId,
+                providerInstanceId: command.modelSelection.instanceId,
+                cause,
+              }),
         ),
       );
 
@@ -13472,6 +13501,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         command.workspaceStrategy?.type === "existing_worktree"
           ? command.workspaceStrategy.worktreePath
           : childThread.worktreePath,
+        command.workspaceStrategy?.type === "worktree" ? command.workspaceStrategy : undefined,
       );
       const task: OrchestrationV2Subagent = {
         id: taskNodeId,
@@ -13595,7 +13625,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             ? { type: "start_immediately" }
             : { type: "defer_start", workspaceStrategy: command.workspaceStrategy },
       } satisfies Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>;
-      yield* dispatchMessage(childMessageCommand, events, effects);
+      yield* dispatchMessage(
+        childMessageCommand,
+        events,
+        effects,
+        undefined,
+        undefined,
+        undefined,
+        isOpenCodePrivateChildThread(childThreadId)
+          ? { preserveQueueHold: false, checkedPrivateSelection: command.modelSelection }
+          : undefined,
+      );
 
       const childProjection = yield* getProjectionWithPendingEvents(childThreadId, events);
       const childRun = childProjection.runs[0];

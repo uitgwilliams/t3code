@@ -82,6 +82,7 @@ export class ProviderRegistry extends Context.Service<
     /** Unknown instance ids return the cached list without error. */
     readonly refreshInstance: (
       instanceId: ProviderInstanceId,
+      workspaceCwd?: string,
     ) => Effect.Effect<ReadonlyArray<ServerProvider>>;
 
     /** Re-reads secret-backed environments first, so a fixed secret applies without a restart. */
@@ -1061,6 +1062,7 @@ export const layer = Layer.effect(
 
     const refreshInstance = Effect.fn("refreshInstance")(function* (
       instanceId: ProviderInstanceId,
+      workspaceCwd?: string,
     ) {
       yield* refreshHostPath;
       yield* syncLiveSourcesAndContinue;
@@ -1068,6 +1070,13 @@ export const layer = Layer.effect(
       if (!instance) {
         return yield* Ref.get(providersRef);
       }
+      if (
+        workspaceCwd !== undefined &&
+        instance.driverKind === "opencode" &&
+        (!(yield* allowsScan(instance.driverKind, workspaceCwd)) ||
+          (workspaceCwd !== config.cwd && !(yield* allowsScan(instance.driverKind, config.cwd))))
+      )
+        return yield* Ref.get(providersRef);
       return yield* refreshOneSource(instance);
     });
 
@@ -1112,7 +1121,9 @@ export const layer = Layer.effect(
       value: string,
     ) {
       const instanceIds = yield* instanceRegistryMutator.applySecret(reference, value);
-      yield* Effect.forEach(instanceIds, refreshInstance, { discard: true });
+      yield* Effect.forEach(instanceIds, (instanceId) => refreshInstance(instanceId), {
+        discard: true,
+      });
       return yield* Ref.get(providersRef);
     });
 
@@ -1837,8 +1848,8 @@ export const layer = Layer.effect(
       getProviders: Ref.get(providersRef),
       refresh: (provider?: ProviderDriverKind) =>
         refresh(provider).pipe(Effect.catchCause(recoverRefreshFailure)),
-      refreshInstance: (instanceId: ProviderInstanceId) =>
-        refreshInstance(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
+      refreshInstance: (instanceId, workspaceCwd) =>
+        refreshInstance(instanceId, workspaceCwd).pipe(Effect.catchCause(recoverRefreshFailure)),
       reloadSecretsAndRefresh: (instanceId?: ProviderInstanceId) =>
         reloadSecretsAndRefresh(instanceId).pipe(Effect.catchCause(recoverRefreshFailure)),
       rebuildMissingAndRefresh: rebuildMissingAndRefresh().pipe(

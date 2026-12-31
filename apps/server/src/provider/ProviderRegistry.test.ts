@@ -23,7 +23,7 @@ import * as Scope from "effect/Scope";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import {
   ServerProvider,
@@ -92,7 +92,11 @@ import * as ProviderHostPathWatcher from "./ProviderHostPathWatcher.ts";
 import { ProviderHost } from "@t3tools/provider-core/server/ProviderHost";
 import * as TestProviderHost from "@t3tools/provider-testing/TestProviderHost";
 import { VcsProcess } from "../vcs/VcsProcess.ts";
-import { gitWithOrigin, publicOpenCodeOrigin } from "../../testkit/OpenCodeProjectFixtures.ts";
+import {
+  gitWithOrigin,
+  layerOpenCodeConfig,
+  publicOpenCodeOrigin,
+} from "../../testkit/OpenCodeProjectFixtures.ts";
 import { runUnlessUpdating } from "./providerMaintenanceCommandCoordinator.ts";
 import * as DesktopTelemetryReceiver from "../resourceTelemetry/DesktopTelemetryReceiver.ts";
 import { providerHostEnvironment } from "../policy/managedProviders.ts";
@@ -196,6 +200,7 @@ const workspaceRescanHarness = Effect.fnUntraced(function* (
     readonly result: Deferred.Deferred<ProviderWorkspaceSnapshot>;
   }>();
   const scannedDirectories: string[] = [];
+  let refreshCount = 0;
   const makeInstance = Effect.gen(function* () {
     const rescans = yield* Queue.unbounded<string>();
     const reports = yield* Queue.unbounded<string>();
@@ -214,7 +219,10 @@ const workspaceRescanHarness = Effect.fnUntraced(function* (
             }),
           ),
         getSnapshot: Effect.succeed(provider),
-        refresh: Effect.succeed(provider),
+        refresh: Effect.sync(() => {
+          refreshCount++;
+          return provider;
+        }),
         streamChanges: Stream.empty,
         applyUsageLimits: () => Effect.void,
       },
@@ -309,6 +317,7 @@ const workspaceRescanHarness = Effect.fnUntraced(function* (
     skillsOf,
     rescannedAtOf,
     scannedDirectories,
+    refreshCount: () => refreshCount,
   };
 });
 const makeWorkspaceRescanHarness = workspaceRescanHarness();
@@ -2794,6 +2803,31 @@ it.layer(
           });
           assert.equal(yield* Queue.size(h.scans), 0);
           assert.isUndefined(yield* h.skillsOf("/workspace"));
+        }),
+    );
+
+    it.effect.each(["request folder", "server folder", "both public"] as const)(
+      "checks the %s before a workspace-triggered OpenCode status refresh",
+      (privateFolder) =>
+        Effect.gen(function* () {
+          const cwd = "/public";
+          const git = gitWithOrigin((folder) =>
+            (privateFolder === "request folder" && folder === cwd) ||
+            (privateFolder === "server folder" && folder !== cwd)
+              ? "https://github.com/example/private"
+              : publicOpenCodeOrigin,
+          );
+          const h = yield* workspaceRescanHarness(ProviderDriverKind.make("opencode"), true).pipe(
+            Effect.provide(
+              Layer.merge(
+                layerOpenCodeConfig(Effect.succeed([ProjectId.make("public")])),
+                Layer.succeed(VcsProcess, git),
+              ),
+            ),
+          );
+          const before = h.refreshCount();
+          yield* h.registry.refreshInstance(h.first.instance.instanceId, cwd);
+          assert.equal(h.refreshCount() - before, privateFolder === "both public" ? 1 : 0);
         }),
     );
 
