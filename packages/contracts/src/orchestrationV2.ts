@@ -689,6 +689,8 @@ export const OrchestrationV2AppThread = Schema.Struct({
   lastVisitedAt: Schema.NullOr(Schema.DateTimeUtc).pipe(
     Schema.withDecodingDefault(Effect.succeed(null)),
   ),
+  markedUnreadAt: Schema.optional(IsoDateTime),
+  quietTurnRunId: Schema.optional(RunId),
   opens: Schema.optional(LenientThreadOpens),
   titleRegeneration: Schema.optional(
     Schema.NullOr(
@@ -999,6 +1001,8 @@ export const OrchestrationV2Run = Schema.Struct({
   queueHeld: Schema.optional(Schema.Boolean),
   /** The sender asked for a separate turn; it holds back later auto sends only once it has waited a while. */
   explicitQueue: Schema.optional(Schema.Literal(true)),
+  /** The projection accepted this run's quiet request when the run completed. */
+  quietTurn: Schema.optional(Schema.Literal(true)),
   /**
    * The question card this run's message answers, which lets it past held messages. Set only by the
    * server's answer handler, for a web or mobile answer from a client session not known to be an
@@ -3084,8 +3088,10 @@ export const OrchestrationV2ThreadShell = Schema.Struct({
   latestRunStopRequested: Schema.optional(Schema.Boolean),
   /** The latest run answers a background-work progress wake, like a Monitor line, not a terminal one. Absent from older servers. */
   latestRunBackgroundWake: Schema.optional(Schema.Boolean),
-  /** The latest run is a completed scheduled task run with no reply. Absent from older servers. */
+  /** The latest run completed quietly. Absent from older servers. */
   latestRunQuiet: Schema.optional(Schema.Boolean),
+  /** The completion to surface when the latest one is quiet, including an explicit unread. */
+  attentionCompletionAt: Schema.optional(IsoDateTime),
   activeRunId: Schema.NullOr(RunId),
   activityRunStartedAt: Schema.optional(Schema.NullOr(Schema.DateTimeUtc)),
   activityRunStatus: Schema.optional(
@@ -3191,6 +3197,7 @@ export const OrchestrationV2ThreadShellPatch = Schema.Struct({
   latestRunStopRequested: OrchestrationV2ThreadShell.fields.latestRunStopRequested,
   latestRunBackgroundWake: OrchestrationV2ThreadShell.fields.latestRunBackgroundWake,
   latestRunQuiet: OrchestrationV2ThreadShell.fields.latestRunQuiet,
+  attentionCompletionAt: OrchestrationV2ThreadShell.fields.attentionCompletionAt,
   activeRunId: Schema.optionalKey(OrchestrationV2ThreadShell.fields.activeRunId),
   activityRunStartedAt: OrchestrationV2ThreadShell.fields.activityRunStartedAt,
   activityRunStatus: OrchestrationV2ThreadShell.fields.activityRunStatus,
@@ -4499,6 +4506,12 @@ export type OrchestrationV2Command = typeof OrchestrationV2Command.Type;
 
 // Excluded from dispatchCommand so only the server can send these.
 const OrchestrationV2InternalCommand = Schema.Union([
+  Schema.Struct({
+    type: Schema.Literal("run.quiet.request"),
+    commandId: CommandId,
+    threadId: ThreadId,
+    runId: RunId,
+  }),
   Schema.Struct({
     type: Schema.Literal("thread.switch.fenced"),
     commandId: CommandId,

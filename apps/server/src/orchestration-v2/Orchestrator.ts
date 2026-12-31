@@ -1128,6 +1128,7 @@ function commandThreadId(command: OrchestrationV2ServerCommand): ThreadId {
     case "subagent.stop":
     case "run.interrupt":
     case "run.output.submit":
+    case "run.quiet.request":
     case "queued-message.promote-to-steer":
     case "queued-run.start":
     case "queue.resume":
@@ -6319,6 +6320,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           | "thread.tool-overrides.set"
           | "thread.active.reorder"
           | "thread.mark-unread"
+          | "run.quiet.request"
           | "thread.metadata.update"
           | "thread.workspace.move"
           | "thread.pull-request.link"
@@ -7099,7 +7101,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
     }
-    let markUnreadVisitedAt: DateTime.Utc | null = null;
+    let markUnreadCompletedAt: DateTime.Utc | null = null;
+    let markQuietCompletionUnread = false;
     if (command.type === "thread.mark-unread") {
       const shell = yield* projectionStore
         .getThreadShell(command.threadId)
@@ -7116,7 +7119,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Thread ${command.threadId} has no completed run to mark unread.`,
         });
       }
-      markUnreadVisitedAt = DateTime.subtract(latestRunCompletedAt, { milliseconds: 1 });
+      markUnreadCompletedAt = latestRunCompletedAt;
+      markQuietCompletionUnread = shell?.latestRunQuiet === true;
     }
     let unlinkedStoppedTaskId: NodeId | undefined;
     const updatedThread: OrchestrationV2AppThread = (() => {
@@ -7279,12 +7283,17 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             DateTime.toEpochMillis(thread.snoozedUntil) <= DateTime.toEpochMillis(now);
           return {
             ...thread,
-            lastVisitedAt: markUnreadVisitedAt,
+            lastVisitedAt: DateTime.subtract(markUnreadCompletedAt!, { milliseconds: 1 }),
+            ...(markQuietCompletionUnread
+              ? { markedUnreadAt: DateTime.formatIso(markUnreadCompletedAt!) }
+              : {}),
             ...(snoozeExpired
               ? { snoozedUntil: null, snoozedAt: null, lastSnoozeWakeAt: thread.snoozedUntil }
               : {}),
           };
         }
+        case "run.quiet.request":
+          return { ...thread, quietTurnRunId: command.runId };
         case "thread.workspace.move":
           return {
             ...thread,
@@ -7818,6 +7827,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           return "thread.marked-unread" as const;
         case "thread.workspace.move":
         case "thread.metadata.update":
+        case "run.quiet.request":
         case "thread.title.regeneration.complete":
           return "thread.metadata-updated" as const;
         case "thread.pull-request.link":
@@ -21662,6 +21672,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       case "thread.group.set":
       case "thread.tool-overrides.set":
       case "thread.mark-unread":
+      case "run.quiet.request":
       case "thread.pull-request.link":
       case "thread.pull-request.unlink":
       case "thread.pull-request-link.sync":
@@ -22818,6 +22829,27 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         threadId: commandThreadId(command),
         commandType: command.type,
         ...(guarded === undefined ? {} : { afterCommit: afterGuardedCommit }),
+        ...(command.type === "run.quiet.request"
+          ? {
+              checkBeforeWrite: sql<{ run_id: string }>`
+                SELECT r.run_id
+                FROM orchestration_v2_projection_runs r
+                JOIN orchestration_v2_projection_threads t ON t.thread_id = r.thread_id
+                WHERE r.thread_id = ${command.threadId}
+                  AND t.archived_at IS NULL AND t.deleted_at IS NULL
+                  AND r.status IN ('preparing', 'starting', 'running')
+                ORDER BY r.ordinal DESC, r.run_id DESC
+                LIMIT 1
+              `.pipe(
+                Effect.map((rows) =>
+                  rows[0]?.run_id === command.runId
+                    ? undefined
+                    : "quiet_turn requires the same active run in an open thread.",
+                ),
+                Effect.orElseSucceed(() => "Could not verify the active run for quiet_turn."),
+              ),
+            }
+          : {}),
         acceptedAt,
         events:
           cancelledTask === undefined

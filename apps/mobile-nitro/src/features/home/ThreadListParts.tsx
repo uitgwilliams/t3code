@@ -68,9 +68,10 @@ export const SHELF_MIN_HEIGHT = 32;
 
 /** apps/mobile's ThreadListShelfHeader: a label, the shelf's count, and a disclosure chevron. */
 export function ShelfHeader(props: {
-  readonly kind: keyof typeof SHELF_LABELS;
+  readonly kind: keyof typeof SHELF_LABELS | "inactive";
   readonly count: number;
   readonly expanded: boolean;
+  readonly timeLabel?: string | undefined;
   readonly onToggle: () => void;
   /** On the split view's drawer surface, where apps/mobile uses the drawer's own roles. */
   readonly sidebarPane?: boolean;
@@ -78,6 +79,7 @@ export function ShelfHeader(props: {
   const theme = useTheme();
   const m = useMessages();
   const color = props.sidebarPane === true ? theme.drawerForegroundMuted : theme.muted;
+  const { count, kind } = props;
   return (
     <Pressable
       onPress={props.onToggle}
@@ -98,10 +100,10 @@ export function ShelfHeader(props: {
         iosRenderer="core-text"
         layout={{ flex: 1 }}
       >
-        {m(SHELF_LABELS[props.kind])}
+        {kind === "inactive" ? m(msg`Inactive · ${{ count }}`) : m(SHELF_LABELS[kind])}
       </Text>
       <Text fontSize={13} color={color}>
-        {String(props.count)}
+        {kind === "inactive" ? props.timeLabel : String(count)}
       </Text>
       <Icon name={props.expanded ? "chevron.down" : "chevron.right"} size={12} color={color} />
     </Pressable>

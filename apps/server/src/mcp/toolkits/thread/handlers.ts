@@ -545,6 +545,25 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
       const { threads, projection, caller } = yield* readThread(input.threadId);
       const common = { commandId: yield* newCommandId(), threadId: projection.thread.id };
       const byOwnAgent = caller?.id === projection.thread.id;
+      if (input.action === "quiet_turn") {
+        if (!byOwnAgent) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "quiet_turn requires the calling agent's own thread.",
+          });
+        }
+        const runId = input.runId ?? caller?.activeRunId;
+        if (runId == null) {
+          return yield* new OrchestratorMcpFailure({
+            code: "invalid_request",
+            message: "quiet_turn requires an active run.",
+          });
+        }
+        const result = yield* threads
+          .dispatch({ ...common, type: "run.quiet.request", runId })
+          .pipe(Effect.mapError(dispatchFailure));
+        return { sequence: result.sequence };
+      }
       if (input.action === "settle" || (input.action === "archive" && byOwnAgent)) {
         return yield* threads
           .closeThread({ ...common, action: input.action, byOwnAgent })

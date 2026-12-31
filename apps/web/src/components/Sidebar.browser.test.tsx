@@ -2171,7 +2171,21 @@ describe("PM sidebar redesign", () => {
       title: "Zulu",
       hasPendingApprovals: true,
     };
-    const second = { ...threadShell(secondProject.id, 902), title: "Alpha" };
+    const secondShell = threadShell(secondProject.id, 902);
+    const second = {
+      ...secondShell,
+      title: "Alpha",
+      lastVisitedAt: "2026-01-01T00:00:00.000Z",
+      latestRun: {
+        runId: RunId.make("run:quiet-pm"),
+        status: "completed" as const,
+        requestedAt: "2026-01-02T00:00:00.000Z",
+        startedAt: "2026-01-02T00:00:00.000Z",
+        completedAt: "2026-01-02T00:00:00.000Z",
+        assistantMessageId: null,
+      },
+      source: { ...secondShell.source, latestRunQuiet: true },
+    };
     const projects = [
       { ...deskProject, leadThreadId: desk.id },
       { ...firstProject, leadThreadId: first.id },

@@ -140,6 +140,9 @@ export const markUnread: ThreadShellUpdate = (thread, now) =>
     : {
         ...thread,
         lastVisitedAt: DateTime.subtract(thread.latestRunCompletedAt, { milliseconds: 1 }),
+        ...(thread.latestRunQuiet === true
+          ? { attentionCompletionAt: DateTime.formatIso(thread.latestRunCompletedAt) }
+          : {}),
         ...(thread.snoozedUntil != null && DateTime.isLessThanOrEqualTo(thread.snoozedUntil, now)
           ? { snoozedUntil: null, snoozedAt: null }
           : {}),
