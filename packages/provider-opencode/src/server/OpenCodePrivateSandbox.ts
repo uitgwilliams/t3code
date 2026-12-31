@@ -16,8 +16,10 @@ const BWRAP = "/usr/bin/bwrap";
 const USERNS_RESTRICTION = "/proc/sys/kernel/apparmor_restrict_unprivileged_userns";
 const CHECK_FAILED = "private-check-failed";
 const REAPED_FAILURE = 3;
+const FINISHED = 4;
+const FINISHED_PAYLOAD = 42;
 const JOB_NAME = /^t3-priv-[0-9a-f]{32}$/;
-const PRIVATE_DIRECTORIES = ["home", "config", "data", "cache", "state", "temp"] as const;
+export const privateDirectoryNames = ["home", "config", "data", "cache", "state", "temp"] as const;
 const LOOPBACK = "127.0.0.1";
 const CONTROL_PORT = 19_098;
 const MODEL_PORT = 19_099;
@@ -207,7 +209,7 @@ export function sandboxOptions(input: {
     String(input.work),
     "/workspace",
     ...input.claims.flatMap(([claim, fd]) => ["--bind-fd", String(fd), `/workspace/${claim}`]),
-    ...PRIVATE_DIRECTORIES.flatMap((directory, index) => [
+    ...privateDirectoryNames.flatMap((directory, index) => [
       "--bind-fd",
       String(input.privateDirectories[index]),
       directory === "temp" ? "/tmp" : `/private/${directory}`,
@@ -253,6 +255,10 @@ import select
 import signal
 import sys
 
+gated = sys.argv.pop(1) == "gated"
+if gated and os.read(0, 1) != b"1":
+    sys.exit(${REAPED_FAILURE})
+
 def namespace_init(report, monitor):
     if not report:
         return None
@@ -288,7 +294,7 @@ try:
         poller.register(0, select.POLLIN)
         poller.register(os.pidfd_open(pid), select.POLLIN)
         poller.poll()
-        # Allow stdin EOF to stop a responsive bootstrap, then kill PID 1 even if it is stalled.
+        # Let a responsive bootstrap shut down before killing a stalled PID 1.
         grace = select.poll()
         grace.register(init, select.POLLIN)
         if not grace.poll(250):
@@ -300,19 +306,65 @@ try:
         while True:
             os.wait()
     except ChildProcessError:
+        if gated and os.waitstatus_to_exitcode(status) == ${FINISHED_PAYLOAD}:
+            sys.exit(${FINISHED})
         sys.exit(0 if status == 0 else ${REAPED_FAILURE})
 except (OSError, ValueError, KeyError):
     sys.exit(2)
 `;
 
 // The host's abstract listener has no filesystem entry, even inside the sandbox.
-const bootstrap = String.raw`
+const bootstrap = (manifest: ReadonlyArray<readonly [string, string]> | undefined) => String.raw`
 import asyncio
 import contextlib
+import hashlib
+import json
 import os
 import select
 import socket
+import stat
 import sys
+
+expected = dict(json.loads(${JSON.stringify(JSON.stringify(manifest ?? []))}))
+gated = ${manifest === undefined ? "False" : "True"}
+def verify_workspace():
+    parents = set()
+    for path in expected:
+        parent = os.path.dirname(path)
+        while parent:
+            parents.add(parent)
+            parent = os.path.dirname(parent)
+
+    def visit(fd, prefix):
+        for name in os.listdir(fd):
+            path = prefix + name
+            if path in parents:
+                with contextlib.ExitStack() as directory:
+                    child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    directory.callback(os.close, child)
+                    if stat.S_IMODE(os.fstat(child).st_mode) != 0o700:
+                        raise ValueError()
+                    visit(child, path + "/")
+                parents.remove(path)
+            else:
+                digest = expected.pop(path)
+                child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+                with os.fdopen(child, "rb") as stream:
+                    info = os.fstat(child)
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600:
+                        raise ValueError()
+                    data = stream.read(262145)
+                    if os.fstat(child).st_ctime_ns != info.st_ctime_ns:
+                        raise ValueError()
+                    if len(data) > 262144 or hashlib.sha256(data).hexdigest() != digest:
+                        raise ValueError()
+    fd = os.open("/workspace", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        visit(fd, "")
+    finally:
+        os.close(fd)
+    if parents or expected:
+        raise ValueError()
 
 async def copy(reader, writer):
     while data := await reader.read(65536):
@@ -378,9 +430,11 @@ async def main():
     exited = loop.create_future()
     def host_disconnected():
         loop.remove_reader(0)
-        host_closed.set_result(None)
+        host_closed.set_result(gated and os.read(0, 1) == b"2")
 
     with contextlib.ExitStack() as cleanup:
+        if gated:
+            verify_workspace()
         control = await asyncio.start_unix_server(
             accept_relay(lambda: asyncio.open_connection("${LOOPBACK}", ${CONTROL_PORT})), sock=listener,
         )
@@ -389,7 +443,7 @@ async def main():
             accept_relay(lambda: asyncio.open_unix_connection("${MODEL_SOCKET}")), "${LOOPBACK}", ${MODEL_PORT},
         )
         cleanup.callback(model.close)
-        # The host never writes to stdin. Readability here means it closed its end.
+        # The host only sends finish after readiness. Readability here means it disconnected.
         if select.select([0], [], [], 0)[0]:
             return 1
         loop.add_reader(0, host_disconnected)
@@ -400,7 +454,9 @@ async def main():
         )
         cleanup.callback(child.close)
         await asyncio.wait([exited, host_closed], return_when=asyncio.FIRST_COMPLETED)
-        return child.get_returncode() if exited.done() else 1
+        if exited.done():
+            return 1 if gated else child.get_returncode()
+        return ${FINISHED_PAYLOAD} if host_closed.result() else 1
 
 sys.exit(asyncio.run(main()))
 `;
@@ -490,6 +546,34 @@ async function openPin(pin: OpenCodeTrialBinary, resources: AsyncDisposableStack
   return file.fd;
 }
 
+export const checkPrerequisites = Effect.fn("OpenCodePrivateSandbox.checkPrerequisites")(function* (
+  pin: OpenCodeTrialBinary,
+) {
+  const platform = yield* HostProcess.Platform;
+  const arch = yield* HostProcess.Architecture;
+  const env = yield* HostProcess.Environment;
+  yield* Effect.tryPromise({
+    try: async () => {
+      const uid = process.getuid?.();
+      const runtime = `/run/user/${uid}`;
+      check(uid && env.XDG_RUNTIME_DIR === runtime);
+      checkHost(platform, arch, await NodeFSP.readFile(USERNS_RESTRICTION, "utf8"));
+      await NodeFSP.access(BWRAP, NodeFS.constants.X_OK);
+      await NodeFSP.access("/usr/bin/python3", NodeFS.constants.X_OK);
+      const usr = await NodeFSP.lstat("/usr");
+      check(usr.isDirectory() && usr.uid === 0);
+      checkMounts(
+        await NodeFSP.readFile("/proc/self/mountinfo", "utf8"),
+        runtime,
+        runtime + "/.preflight",
+      );
+      await using resources = new AsyncDisposableStack();
+      await openPin(pin, resources);
+    },
+    catch: () => new PrivateSandboxError({ message: CHECK_FAILED }),
+  });
+});
+
 async function openData(job: number, content: string | Buffer, resources: AsyncDisposableStack) {
   const path = fdPath(job, `.launch-${NodeCrypto.randomBytes(16).toString("hex")}`);
   const file = resources.use(await NodeFSP.open(path, "wx+", 0o600));
@@ -508,6 +592,10 @@ async function spawnSandbox(
     readonly modelSocket: string;
     // The caller owns this listener and stops its host accept loop before connecting.
     readonly controlListenerFd: number;
+    readonly checked?: {
+      readonly workFd: number;
+      readonly manifest: ReadonlyArray<readonly [string, string]>;
+    };
   },
 ) {
   const uid = process.getuid?.();
@@ -529,10 +617,19 @@ async function spawnSandbox(
   };
   const runtimeFd = await ownerDirectory(runtime);
   const job = await ownerDirectory(fdPath(runtimeFd, control));
-  const work = await ownerDirectory(fdPath(job, "work"));
+  const work = input.checked?.workFd ?? (await ownerDirectory(fdPath(job, "work")));
+  const workStat = NodeFS.fstatSync(work, { bigint: true });
+  const named = await NodeFSP.lstat(fdPath(job, "work"), { bigint: true });
+  check(
+    workStat.isDirectory() &&
+      workStat.uid === BigInt(uid) &&
+      (workStat.mode & 0o7777n) === 0o700n &&
+      workStat.dev === named.dev &&
+      workStat.ino === named.ino,
+  );
   const privateDir = await ownerDirectory(fdPath(job, "private"));
   const privateDirectories = [];
-  for (const directory of PRIVATE_DIRECTORIES) {
+  for (const directory of privateDirectoryNames) {
     const fd = await ownerDirectory(fdPath(privateDir, directory));
     check((await NodeFSP.readdir(fdPath(fd, "."))).length === 0);
     privateDirectories.push(fd);
@@ -549,7 +646,7 @@ async function spawnSandbox(
   checkMounts(await NodeFSP.readFile("/proc/self/mountinfo", "utf8"), runtime, input.jobDirectory);
 
   const binaryFd = await openPin(input.pinnedBinary, resources);
-  const bootstrapFd = await openData(job, bootstrap, resources);
+  const bootstrapFd = await openData(job, bootstrap(input.checked?.manifest), resources);
   const seccompFd = await openData(job, socketFilter(), resources);
   const claimFiles = [];
   check(new Set(input.claims).size === input.claims.length);
@@ -584,6 +681,7 @@ async function spawnSandbox(
       "-IS",
       "-c",
       supervisor,
+      input.checked ? "gated" : "direct",
       BWRAP,
       "--args",
       String(ARGUMENT_FD),
@@ -613,7 +711,8 @@ async function spawnSandbox(
     child.once("error", () => resolve(REAPED_FAILURE));
     child.once("exit", resolve);
   });
-  const exited = completion.then((code) => code === 0);
+  child.stdin?.on("error", () => child.stdin?.destroy());
+  const exited = completion.then((code) => code === (input.checked ? FINISHED : 0));
   const ready = new Promise<boolean>((resolve) => {
     let output = "";
     child.stdout!.setEncoding("utf8").on("data", (chunk: string) => {
@@ -634,7 +733,7 @@ async function spawnSandbox(
       const deadline = Promise.withResolvers<null>();
       timeout.addEventListener("abort", () => deadline.resolve(null), { once: true });
       const code = await Promise.race([completion, deadline.promise]);
-      check(code === 0 || code === REAPED_FAILURE);
+      check(code === 0 || code === REAPED_FAILURE || code === FINISHED);
     })());
   try {
     await resources.disposeAsync();
@@ -642,7 +741,15 @@ async function spawnSandbox(
     await stop();
     throw error;
   }
-  return { stop, exited, ready, password };
+  return {
+    stop,
+    exited,
+    ready,
+    password,
+    pid: child.pid,
+    activate: () => child.stdin?.write("1"),
+    finish: () => child.stdin?.write("2"),
+  };
 }
 
 const awaitSuccess = (result: Promise<boolean>) =>
@@ -650,16 +757,28 @@ const awaitSuccess = (result: Promise<boolean>) =>
     Effect.flatMap((ok) => (ok ? Effect.void : new PrivateSandboxError({ message: CHECK_FAILED }))),
   );
 
-export const start = Effect.fn("OpenCodePrivateSandbox.start")(function* (
-  input: Parameters<typeof spawnSandbox>[1],
-) {
+export const start = Effect.fn("OpenCodePrivateSandbox.start")(function* <
+  E extends { readonly _tag: string } = never,
+>(input: Parameters<typeof spawnSandbox>[1], register?: (pid: number) => Effect.Effect<void, E>) {
+  if (Boolean(input.checked) !== Boolean(register))
+    return yield* new PrivateSandboxError({ message: CHECK_FAILED });
   const host = { platform: yield* HostProcess.Platform, arch: yield* HostProcess.Architecture };
-  const { ready, exited, password } = yield* Effect.acquireRelease(
+  const { ready, exited, password, pid, activate, finish } = yield* Effect.acquireRelease(
     Effect.tryPromise({
       try: () => spawnSandbox(host, input),
       catch: () => new PrivateSandboxError({ message: CHECK_FAILED }),
     }),
     ({ stop }) => Effect.promise(stop),
   );
-  return { ready: awaitSuccess(ready), exited: awaitSuccess(exited), password };
+  if (register) {
+    if (!pid) return yield* new PrivateSandboxError({ message: CHECK_FAILED });
+    yield* register(pid);
+    yield* Effect.sync(activate);
+  }
+  return {
+    ready: awaitSuccess(ready),
+    exited: awaitSuccess(exited),
+    password,
+    finish: Effect.sync(finish).pipe(Effect.andThen(awaitSuccess(exited))),
+  };
 });

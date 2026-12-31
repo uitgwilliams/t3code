@@ -585,7 +585,7 @@ function discard(gitDir: number, stage: NonNullable<ReturnType<typeof stageDirec
 export const writeBackPrivateOpenCode = Effect.fn("OpenCodePrivateWriteBack.writeBack")(
   function* (
     input: Job & {
-      readonly work: string;
+      readonly work: string | number;
       readonly baseCommit: string;
       readonly exported: ReadonlyArray<Export>;
       readonly stillAllowed: () => Effect.Effect<boolean>;
@@ -598,7 +598,11 @@ export const writeBackPrivateOpenCode = Effect.fn("OpenCodePrivateWriteBack.writ
     const ready = yield* Effect.try({
       try: () => {
         ensure(idPattern.test(input.jobId) && oidPattern.test(input.baseCommit));
-        const output = readOutput(absoluteDir(stack, input.work), input.exported);
+        const work =
+          typeof input.work === "string"
+            ? absoluteDir(stack, input.work)
+            : openDir(stack, handlePath(input.work), NodeFS.constants.O_RDONLY);
+        const output = readOutput(work, input.exported);
         const checkout = gitDirectory(stack, input.checkout);
         ensure(checkout);
         const { root, gitDir } = checkout;

@@ -139,6 +139,38 @@ it("binds only the claims writable over the workspace and pins the model socket 
   assert.isFalse(options.includes("--unshare-user-try"));
   assert.equal(options.filter((option) => option === "--unshare-all").length, 1);
   assert.equal(options.at(-2), "--seccomp");
+  assert.deepEqual(
+    options.flatMap((option, index) => {
+      if (["--proc", "--tmpfs"].includes(option)) return [options.slice(index, index + 2)];
+      if (
+        ["--ro-bind", "--dev-bind", "--ro-bind-fd", "--bind-fd", "--symlink", "--file"].includes(
+          option,
+        )
+      )
+        return [options.slice(index, index + 3)];
+      return [];
+    }),
+    [
+      ["--proc", "/proc"],
+      ["--ro-bind", "/usr", "/usr"],
+      ["--tmpfs", "/usr/local"],
+      ["--symlink", "usr/bin", "/bin"],
+      ["--symlink", "usr/lib", "/lib"],
+      ["--symlink", "usr/lib64", "/lib64"],
+      ["--dev-bind", "/dev/null", "/dev/null"],
+      ["--ro-bind-fd", "8", "/workspace"],
+      ["--bind-fd", "16", "/workspace/one.ts"],
+      ["--bind-fd", "17", "/workspace/nested/two.ts"],
+      ...["home", "config", "data", "cache", "state", "temp"].map((dir, index) => [
+        "--bind-fd",
+        String(10 + index),
+        dir === "temp" ? "/tmp" : "/private/" + dir,
+      ]),
+      ["--ro-bind-fd", "9", "/model.sock"],
+      ["--file", "6", "/opencode"],
+      ["--file", "7", "/bootstrap.py"],
+    ],
+  );
 });
 
 async function listen(
@@ -783,6 +815,76 @@ control.bind(("127.0.0.1", 19098))
 control.listen()
 `;
 const readyLine = 'print("server listening on http://127.0.0.1:19098", flush=True)\n';
+
+for (const change of ["clean", "contents", "swap", "register", "payload-exit"] as const) {
+  it.live.skipIf(!canRunSandbox)(
+    `gates and verifies the mounted work directory with ${change}`,
+    () =>
+      Effect.gen(function* () {
+        const job = yield* useFixture;
+        const payload =
+          serverProbe +
+          'open("/private/state/ran", "w").close()\n' +
+          readyLine +
+          (change === "payload-exit" ? "sys.exit(42)\n" : "import signal\nsignal.pause()\n");
+        const pin = yield* Effect.promise(() => probePin(job.input.jobDirectory, payload));
+        const path = job.input.jobDirectory + "/work";
+        const ran = job.input.jobDirectory + "/private/state/ran";
+        const work = yield* Effect.acquireRelease(
+          Effect.promise(async () => {
+            await NodeFSP.writeFile(path + "/one.ts", "base", { mode: 0o600 });
+            await NodeFSP.rmdir(path + "/nested");
+            return NodeFSP.open(path, NodeFS.constants.O_DIRECTORY);
+          }),
+          (handle) => Effect.promise(() => handle.close()),
+        );
+        if (change === "swap") {
+          yield* Effect.promise(async () => {
+            await NodeFSP.rename(path, path + "-moved");
+            await NodeFSP.mkdir(path, { mode: 0o700 });
+          });
+        }
+        let registered = false;
+        const started = Sandbox.start(
+          {
+            ...job.input,
+            claims: ["one.ts"],
+            pinnedBinary: pin,
+            checked: {
+              workFd: work.fd,
+              manifest: [["one.ts", NodeCrypto.createHash("sha256").update("base").digest("hex")]],
+            },
+          },
+          (pid) =>
+            Effect.gen(function* () {
+              assert.isAbove(pid, 1);
+              assert.isFalse(NodeFS.existsSync(ran));
+              registered = true;
+              if (change === "register") return yield* Effect.fail({ _tag: "refused" } as const);
+              if (change === "contents")
+                yield* Effect.promise(() => NodeFSP.writeFile(path + "/one.ts", "changed"));
+            }),
+        );
+        if (change === "swap" || change === "register") {
+          assert.equal((yield* Effect.result(started))._tag, "Failure");
+          assert.equal(registered, change === "register");
+          assert.isFalse(NodeFS.existsSync(ran));
+          return;
+        }
+        const sandbox = yield* started;
+        job.closeAcceptLoop();
+        if (change === "payload-exit") {
+          assert.equal((yield* Effect.result(sandbox.exited))._tag, "Failure");
+          return;
+        }
+        const ready = yield* Effect.result(sandbox.ready.pipe(Effect.timeout("3 seconds")));
+        assert.isTrue(registered);
+        assert.equal(ready._tag, change === "clean" ? "Success" : "Failure");
+        assert.equal(NodeFS.existsSync(ran), change === "clean");
+        if (change === "clean") yield* sandbox.finish.pipe(Effect.timeout("3 seconds"));
+      }),
+  );
+}
 
 it.live.skipIf(!canRunSandbox)("releases a sandbox after readiness", () =>
   Effect.gen(function* () {
