@@ -48,7 +48,9 @@ function setupCounters(used = [32, 59, 43]) {
             label: driver === "antigravity" ? "Gemini weekly" : "Weekly",
             kind: "weekly",
             usedPercent: used[index],
-            ...(driver === "codex" ? { resetsAt: "2026-12-03T19:00:00Z" } : {}),
+            ...(driver === "codex"
+              ? { resetsAt: "2026-12-03T19:00:00Z", windowDurationMins: 7 * 24 * 60 }
+              : {}),
           },
         ],
       },
@@ -224,7 +226,7 @@ it("shows reset details, toggles auto-order, and preserves manual drag order", a
 
 it.each([false, true])("draws the selected percentage and tooltip with spent=%s", async (spent) => {
   using _fixture = setupCounters([18, 100, 0]);
-  using _clock = vi.spyOn(minuteTick, "getSnapshot").mockReturnValue("2026-12-03T18:00");
+  using _clock = vi.spyOn(minuteTick, "getSnapshot").mockReturnValue("2026-12-02T01:00");
   localStorage.setItem(key, JSON.stringify({ providers: drivers, pins: [], unpinned: [], spent }));
   await using screen = await render(
     <AppAtomRegistryProvider>
@@ -237,10 +239,10 @@ it.each([false, true])("draws the selected percentage and tooltip with spent=%s"
     name: spent ? /Codex.*Weekly.*18% spent/ : /Codex.*Weekly.*82% remaining/,
   });
   await codex.hover();
-  const reset = page.getByText("Resets in 1h 0m", { exact: true });
+  const reset = page.getByText("Resets in 1d 18h", { exact: true });
   await expect.element(reset).toBeVisible();
   expect(reset.element().parentElement?.textContent).toBe(
-    spent ? "18% spentResets in 1h 0m" : "82% remainingResets in 1h 0m",
+    spent ? "18% spentResets in 1d 18h" : "82% remainingResets in 1d 18h",
   );
   const rings = screen
     .getByRole("button")
@@ -249,6 +251,25 @@ it.each([false, true])("draws the selected percentage and tooltip with spent=%s"
   expect(
     rings.map((ring) => ring?.querySelector("circle + circle")?.getAttribute("stroke-dasharray")),
   ).toEqual(spent ? ["100 100", "18 100", undefined] : [undefined, "82 100", "100 100"]);
+
+  const ring = codex.element().querySelector<SVGSVGElement>("svg:has(circle)")!;
+  const halo = ring.querySelector<SVGLineElement>("g > line")!;
+  expect(halo.parentElement?.getAttribute("transform")).toMatch(
+    spent ? /^rotate\(270 / : /^rotate\(90 /,
+  );
+  expect(rings.map((ring) => ring?.querySelectorAll("line").length)).toEqual([0, 2, 0]);
+
+  const viewport = ring.getBoundingClientRect();
+  const icon = ring.nextElementSibling!.getBoundingClientRect();
+  const tick = halo.getBoundingClientRect();
+  const strokeRadius = Number.parseFloat(getComputedStyle(halo).strokeWidth) / 2;
+  expect(tick.left - strokeRadius).toBeGreaterThan(viewport.left);
+  expect(tick.right + strokeRadius).toBeLessThan(viewport.right);
+  if (spent) {
+    expect(tick.right + strokeRadius).toBeLessThan(icon.left);
+  } else {
+    expect(tick.left - strokeRadius).toBeGreaterThan(icon.right);
+  }
 });
 
 it.each([299, 208])("keeps the footer controls and rings visible at %i px", async (width) => {
