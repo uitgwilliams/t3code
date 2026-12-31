@@ -156,7 +156,12 @@ const createItem = Effect.fn(function* (
   });
 });
 
-it.effect("preserves unread attention through a quiet turn without changing settlement", () =>
+it.effect.each([
+  "agent prompt",
+  "scheduled",
+  "scheduled with human steer",
+  "human prompt",
+] as const)("honors quiet completion requests for %s", (promptKind) =>
   Effect.gen(function* () {
     const store = yield* ProjectionStore.ProjectionStoreV2;
     const threadId = yield* createThread("quiet-turn", {
@@ -166,14 +171,15 @@ it.effect("preserves unread attention through a quiet turn without changing sett
     const runId = yield* createRun(threadId, "running", 2);
     const before = yield* store.getThreadProjection(threadId);
     const run = before.runs.find((entry) => entry.id === runId)!;
-    yield* store.apply({
+    const scheduled = promptKind === "scheduled" || promptKind === "scheduled with human steer";
+    const prompt = {
       id: EventId.make("event:quiet-turn:prompt"),
       type: "message.updated",
       threadId,
       occurredAt: old,
       payload: {
-        createdBy: "agent",
-        creationSource: "server",
+        createdBy: promptKind === "agent prompt" ? "agent" : "user",
+        creationSource: promptKind === "human prompt" ? "web" : "server",
         id: run.userMessageId,
         threadId,
         runId,
@@ -184,8 +190,23 @@ it.effect("preserves unread attention through a quiet turn without changing sett
         streaming: false,
         createdAt: old,
         updatedAt: old,
+        ...(scheduled ? { scheduledTaskId: ScheduledTaskId.make("sweep") } : {}),
       },
-    });
+    } as const;
+    yield* store.apply(prompt);
+    if (promptKind === "scheduled with human steer") {
+      const { scheduledTaskId: _scheduledTaskId, ...payload } = prompt.payload;
+      yield* store.apply({
+        ...prompt,
+        id: EventId.make("event:quiet-turn:steer"),
+        payload: {
+          ...payload,
+          creationSource: "web",
+          id: MessageId.make("message:quiet-turn:steer"),
+          text: "Stop and explain.",
+        },
+      });
+    }
     yield* store.apply({
       id: EventId.make("event:quiet-turn:request"),
       type: "thread.metadata-updated",
@@ -198,22 +219,69 @@ it.effect("preserves unread attention through a quiet turn without changing sett
       type: "run.updated",
       threadId,
       occurredAt: now,
-      payload: { ...run, status: "completed", completedAt: now },
+      payload: {
+        ...run,
+        status: "completed",
+        completedAt: now,
+        output: { value: "Sweep complete", submittedAt: DateTime.formatIso(now) },
+      },
     } as const;
     const reduced = ProjectionStore.applyToProjection(
       yield* store.getThreadProjection(threadId),
       completion,
     );
     yield* store.apply(completion);
+    const persisted = yield* store.getThreadProjection(threadId);
+    const quiet = promptKind === "scheduled" || promptKind === "agent prompt";
+    assert.deepEqual(
+      [reduced, persisted].map(
+        (projection) => projection.runs.find((entry) => entry.id === runId)?.quietTurn,
+      ),
+      [quiet ? true : undefined, quiet ? true : undefined],
+    );
     for (const shell of [
       yield* store.getThreadShell(threadId),
       ProjectionStore.threadShellFromProjection(reduced),
     ]) {
-      assert.isTrue(shell?.latestRunQuiet);
-      assert.equal(shell?.attentionCompletionAt, DateTime.formatIso(old));
+      assert.equal(shell?.latestRunQuiet, quiet);
+      assert.equal(shell?.attentionCompletionAt, quiet ? DateTime.formatIso(old) : undefined);
     }
     const candidates = yield* store.getSettlementCandidates(threadId);
     assert.isFalse(candidates.find((entry) => entry.id === threadId)?.latestRunQuiet);
+  }).pipe(Effect.provide(layerSql)),
+);
+
+it.effect("drops explicitly marked unread attention on visit", () =>
+  Effect.gen(function* () {
+    const store = yield* ProjectionStore.ProjectionStoreV2;
+    const threadId = yield* createThread("marked-unread", {
+      lastVisitedAt: DateTime.subtract(old, { milliseconds: 1 }),
+      markedUnreadAt: DateTime.formatIso(old),
+    });
+    const before = yield* store.getThreadProjection(threadId);
+    for (const shell of [
+      yield* store.getThreadShell(threadId),
+      ProjectionStore.threadShellFromProjection(before),
+    ]) {
+      assert.equal(shell?.attentionCompletionAt, DateTime.formatIso(old));
+    }
+
+    const visit = {
+      id: EventId.make("event:marked-unread:visit"),
+      type: "thread.visit-recorded",
+      threadId,
+      occurredAt: now,
+      payload: { lastVisitedAt: now },
+    } as const;
+    yield* store.apply(visit);
+    assert.deepEqual(
+      [
+        (yield* store.getThreadShell(threadId))?.attentionCompletionAt,
+        ProjectionStore.threadShellFromProjection(ProjectionStore.applyToProjection(before, visit))
+          .attentionCompletionAt,
+      ],
+      [undefined, undefined],
+    );
   }).pipe(Effect.provide(layerSql)),
 );
 

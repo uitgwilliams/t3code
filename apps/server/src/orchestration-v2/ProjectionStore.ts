@@ -1725,10 +1725,15 @@ export function applyToProjection(
         isActivityRunForShell(previous) &&
         projection.thread.quietTurnRunId === run.id &&
         projection.messages.some(
-          (message) => message.id === run.userMessageId && message.createdBy !== "user",
+          (message) =>
+            message.id === run.userMessageId &&
+            (message.createdBy !== "user" || message.scheduledTaskId !== undefined),
         ) &&
         !projection.messages.some(
-          (message) => message.runId === run.id && message.createdBy === "user",
+          (message) =>
+            message.runId === run.id &&
+            message.createdBy === "user" &&
+            message.scheduledTaskId === undefined,
         ) &&
         !projection.turnItems.some(
           (item) => item.runId === run.id && item.type === "error" && item.status === "failed",
@@ -2993,7 +2998,11 @@ function attentionCompletionAt(
   earlier: string | undefined,
 ): string | undefined {
   const marked = thread.markedUnreadAt;
-  return marked !== undefined && (earlier === undefined || Date.parse(marked) > Date.parse(earlier))
+  if (marked === undefined) return earlier;
+  const markedAt = Date.parse(marked);
+  return (thread.lastVisitedAt === null ||
+    markedAt > DateTime.toEpochMillis(thread.lastVisitedAt)) &&
+    (earlier === undefined || markedAt > Date.parse(earlier))
     ? marked
     : earlier;
 }
@@ -3813,11 +3822,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     WHERE t.thread_id = ${run.threadId} AND r.run_id = ${run.id}
                       AND json_extract(t.payload_json, '$.quietTurnRunId') = r.run_id
                       AND r.status IN ('preparing', 'starting', 'running', 'waiting')
-                      AND json_extract(prompt.payload_json, '$.createdBy') <> 'user'
+                      AND (
+                        json_extract(prompt.payload_json, '$.createdBy') <> 'user'
+                        OR json_extract(prompt.payload_json, '$.scheduledTaskId') IS NOT NULL
+                      )
                       AND NOT EXISTS (
                         SELECT 1 FROM orchestration_v2_projection_messages steer
                         WHERE steer.run_id = r.run_id
                           AND json_extract(steer.payload_json, '$.createdBy') = 'user'
+                          AND json_extract(steer.payload_json, '$.scheduledTaskId') IS NULL
                       )
                       AND NOT EXISTS (
                         SELECT 1 FROM orchestration_v2_projection_turn_items item

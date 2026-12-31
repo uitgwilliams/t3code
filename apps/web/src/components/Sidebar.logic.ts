@@ -901,7 +901,10 @@ type ThreadStatusInput = Pick<
   lastVisitedAt?: string | null | undefined;
   pendingBackgroundTasks?: SidebarThreadSummary["pendingBackgroundTasks"] | undefined;
   source?:
-    | Pick<SidebarThreadSummary["source"], "pendingRuntimeRequest" | "latestRunQuiet">
+    | Pick<
+        SidebarThreadSummary["source"],
+        "pendingRuntimeRequest" | "latestRunQuiet" | "attentionCompletionAt"
+      >
     | undefined;
   blockedOnThreadWait?: boolean | undefined;
 };
