@@ -297,6 +297,40 @@ function child(s: Scenario, action: string, stop = 0, time = epoch) {
 }
 
 describe.skipIf(!enabled)("private OpenCode copy-back", () => {
+  it.effect("refuses invalid directory descriptors before staging", () =>
+    Effect.gen(function* () {
+      using fixture = temp();
+      const s = scenario(fixture.root);
+      for (const work of [-1, 0, 1, 2, 3.5, Number.MAX_SAFE_INTEGER + 1]) {
+        yield* expectRefusal(
+          writeBackPrivateOpenCode({ ...s.input, work, stillAllowed: () => Effect.succeed(true) }),
+        );
+      }
+      expect(NodeFS.existsSync(s.stage)).toBe(false);
+      expect(hostBytes(s)).toEqual(["base 0", "base 1", "base 2"]);
+    }),
+  );
+
+  it.effect("copies back from the pinned directory after its former path is replaced", () =>
+    Effect.gen(function* () {
+      using fixture = temp();
+      using cleanup = new DisposableStack();
+      const s = scenario(fixture.root);
+      const work = NodeFS.openSync(s.work, NodeFS.constants.O_DIRECTORY);
+      cleanup.defer(() => NodeFS.closeSync(work));
+      NodeFS.renameSync(s.work, s.work + "-moved");
+      NodeFS.mkdirSync(s.work);
+      yield* expectRefusal(write(s));
+      yield* writeBackPrivateOpenCode({
+        ...s.input,
+        work,
+        stillAllowed: () => Effect.succeed(true),
+      });
+      expect(hostBytes(s)).toEqual(updated);
+      expect(NodeFS.fstatSync(work).isDirectory()).toBe(true);
+    }),
+  );
+
   it.effect(
     "applies several nested claims in a linked worktree, keeps host mode, and hides the retained files from Git status",
     () =>
