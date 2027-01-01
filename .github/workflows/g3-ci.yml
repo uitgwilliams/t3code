@@ -42,7 +42,7 @@ jobs:
     name: Check
     if: ${{ !github.event.pull_request.draft }}
     runs-on: [self-hosted, linux, bair-h1]
-    timeout-minutes: 40
+    timeout-minutes: 55
     steps:
       - name: Check VM disk space
         timeout-minutes: 1
