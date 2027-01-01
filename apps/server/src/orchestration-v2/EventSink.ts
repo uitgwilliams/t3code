@@ -61,7 +61,13 @@ import * as SwitchFence from "./SwitchFence.ts";
 import { DeskError } from "../desk/DeskError.ts";
 import { DeskDispatchCommitGuard } from "../desk/DeskFence.ts";
 import type { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
-import { eligibleRetentionThread, MAX_TOOL_PAYLOAD_BYTES } from "./StepRetentionPreview.ts";
+import {
+  eligibleRetentionOutputBytes,
+  eligibleRetentionThread,
+  MAX_TOOL_PAYLOAD_BYTES,
+  MIN_OUTPUT_BYTES,
+  type StepRetentionPreviewOptions,
+} from "./StepRetentionPreview.ts";
 
 const TOOL_OUTPUT_EXPIRY_POLICY_VERSION = 1;
 export const TOOL_OUTPUT_EXPIRY_BATCH_ITEMS = 16;
@@ -72,10 +78,10 @@ type ExpiryItem = {
   readonly item: OrchestrationV2TurnItem;
 };
 
-type ExpiryBatch = {
-  readonly projectId: ProjectId;
+type ExpiryBatch = Pick<StepRetentionPreviewOptions, "projectId" | "includeSettledSubagents"> & {
   readonly threadId: ThreadId;
   readonly cutoff: string;
+  readonly toolNames: string;
   readonly items: ReadonlyArray<ExpiryItem>;
   readonly enabled: () => boolean;
 };
@@ -1409,7 +1415,7 @@ const layerBase: Layer.Layer<
 
     const expireToolOutput = Effect.fn("orchestrationV2.EventSink.expireToolOutput")(
       function* (batch: ExpiryBatch) {
-        const { threadId, projectId, cutoff, enabled } = batch;
+        const { threadId, projectId, cutoff, toolNames, includeSettledSubagents, enabled } = batch;
         const bytes = batch.items.reduce(
           (sum, row) => sum + Buffer.byteLength(row.originalJson),
           0,
@@ -1463,13 +1469,7 @@ const layerBase: Layer.Layer<
         const commit = Effect.gen(function* () {
           if (!enabled()) return { storedEvents: [], outcomes: [] };
           const [thread] = yield* sql<{ readonly eligible: number }>`
-            SELECT ${eligibleRetentionThread(sql, cutoff)} AND NOT EXISTS (
-              SELECT 1 FROM orchestration_v2_projection_threads AS fork
-              WHERE (CASE WHEN json_valid(fork.payload_json)
-                THEN json_extract(fork.payload_json, '$.forkedFrom.type') END) = 'run'
-                AND (CASE WHEN json_valid(fork.payload_json)
-                  THEN json_extract(fork.payload_json, '$.forkedFrom.threadId') END) = ${threadId}
-            ) AS eligible
+            SELECT ${eligibleRetentionThread(sql, cutoff, includeSettledSubagents)} AS eligible
             FROM orchestration_v2_projection_threads AS thread
             WHERE thread.thread_id = ${threadId} AND thread.project_id = ${projectId}
           `;
@@ -1482,13 +1482,9 @@ const layerBase: Layer.Layer<
             const rows = yield* sql`
               SELECT 1 FROM orchestration_v2_projection_turn_items AS item
               WHERE item.turn_item_id = ${event.payload.id} AND item.thread_id = ${threadId}
-                AND item.output_expired = 0 AND item.status = 'completed'
-                AND item.inline_work_output = 0 AND item.parent_item_id IS NULL
                 AND item.ordinal = ${event.payload.ordinal} AND item.type = ${event.payload.type}
-                AND julianday(item.updated_at) < julianday(${cutoff})
                 AND item.payload_json = ${originalJson}
-                AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items AS child
-                  WHERE child.parent_item_id = item.turn_item_id)
+                AND (${eligibleRetentionOutputBytes(sql, cutoff, toolNames)}) > ${MIN_OUTPUT_BYTES}
             `;
             if (rows.length === 0) continue;
             events.push(event);

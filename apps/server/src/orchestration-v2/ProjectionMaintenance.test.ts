@@ -553,10 +553,19 @@ const makeRetentionFixture = Effect.fnUntraced(function* () {
     INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
     VALUES (${retentionProject}, 'Ordinary', '/project', '[]', ${iso}, ${iso})
   `;
-  const create = (key: string, lengths: ReadonlyArray<number>) =>
+  const create = (
+    key: string,
+    lengths: ReadonlyArray<number>,
+    overrides: Partial<OrchestrationV2AppThread> = {},
+  ) =>
     Effect.gen(function* () {
       const threadId = ThreadId.make(`thread:expiry:${key}`);
-      const thread = { ...makeThread(threadId, old), projectId: retentionProject, archivedAt: old };
+      const thread = {
+        ...makeThread(threadId, old),
+        projectId: retentionProject,
+        archivedAt: old,
+        ...overrides,
+      };
       const items = lengths.map((length, index) => {
         const id = TurnItemId.make(`${threadId}:tool:${index}`);
         const output = "é".repeat(length / 2);
@@ -579,6 +588,203 @@ const makeRetentionFixture = Effect.fnUntraced(function* () {
     });
   return { sql, sink, iso, old, create };
 });
+
+it.effect("opts old settled and archived subagent forks into preview and expiry", () =>
+  Effect.gen(function* () {
+    const { sql, sink, iso, old, create } = yield* makeRetentionFixture();
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const parent = ThreadId.make("thread:expiry:parent");
+    const subagent = {
+      lineage: { rootThreadId: parent, parentThreadId: parent, relationshipToParent: "subagent" },
+      forkedFrom: { type: "node", nodeId: NodeId.make("task") },
+      archivedAt: null,
+      settledOverride: "settled",
+      settledAt: old,
+    } as const;
+    const makeChild = (key: string, patch: Partial<OrchestrationV2AppThread> = {}) =>
+      create(key, [6_000], { ...subagent, ...patch });
+    const settled = yield* makeChild("settled");
+    yield* makeChild("archived", { archivedAt: old, settledAt: null, settledOverride: null });
+    const protectedThreads = {
+      unconfirmed: yield* makeChild("unconfirmed", { settledOverride: null }),
+      active: yield* makeChild("active", { archivedAt: old, settledOverride: "active" }),
+      reopened: yield* makeChild("reopened", {
+        unsettledAt: DateTime.add(old, { hours: 1 }),
+      }),
+      young: yield* makeChild("young", { settledAt: DateTime.add(old, { days: 2 }) }),
+      userFork: yield* makeChild("user-fork", {
+        lineage: { ...subagent.lineage, relationshipToParent: "fork" },
+        forkedFrom: { type: "run", threadId: parent, runId: RunId.make("source") },
+      }),
+      pinned: yield* makeChild("pinned", { pinnedAt: old }),
+      pm: yield* makeChild("pm"),
+      deskActive: yield* makeChild("desk-active"),
+      deskPrevious: yield* makeChild("desk-previous"),
+      deskRetired: yield* makeChild("desk-retired"),
+      queued: yield* makeChild("queued"),
+      liveTask: yield* makeChild("live-task"),
+      pendingDelivery: yield* makeChild("pending-delivery"),
+      claimedDelivery: yield* makeChild("claimed-delivery"),
+      ownsSubagent: yield* makeChild("owns-subagent"),
+      pendingMerge: yield* makeChild("pending-merge"),
+      activeTransfer: yield* makeChild("active-transfer"),
+      parentItem: yield* makeChild("parent-item"),
+      childItem: yield* makeChild("child-item"),
+      shownSource: yield* makeChild("shown-source"),
+    };
+    const p = protectedThreads;
+    yield* create("run-fork", [], {
+      forkedFrom: { type: "run", threadId: p.shownSource.threadId, runId: RunId.make("shown") },
+    });
+    yield* sink.write({
+      events: [
+        runEvent(
+          "queued-child-run",
+          "run.created",
+          makeRun(p.queued.threadId, RunId.make("queued-child"), old, { status: "queued" }),
+        ),
+      ],
+    });
+    yield* sql`UPDATE projection_projects SET lead_thread_id = ${p.pm.threadId}`;
+    yield* sql`
+      UPDATE g3_desk_generation_fence
+      SET environment_id = 'env', project_id = 'desk-project', desk_generation = 2,
+        active_thread_id = ${p.deskActive.threadId}, previous_thread_id = ${p.deskPrevious.threadId},
+        previous_generation = 1, rotated_at = ${iso}, last_idempotency_key = 'rotation'
+    `;
+    yield* sql`INSERT INTO g3_desk_retired_threads VALUES ('env', ${p.deskRetired.threadId})`;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_subagents
+        (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status,
+         completion_delivery_state, updated_at, payload_json)
+      VALUES
+        ('task', ${parent}, 'parent-node', 'codex', ${settled.threadId}, 'app_owned', 'completed', 'delivered', ${iso}, '{}'),
+        ('live-task', ${parent}, 'parent-node', 'codex', ${p.liveTask.threadId}, 'app_owned', 'waiting', NULL, ${iso}, '{}'),
+        ('pending-task', ${parent}, 'parent-node', 'codex', ${p.pendingDelivery.threadId}, 'app_owned', 'completed', 'pending', ${iso}, '{}'),
+        ('claimed-task', ${parent}, 'parent-node', 'codex', ${p.claimedDelivery.threadId}, 'app_owned', 'completed', 'claimed', ${iso}, '{}'),
+        ('owned-task', ${p.ownsSubagent.threadId}, 'parent-node', 'codex', NULL, 'app_owned', 'completed', 'delivered', ${iso}, '{}')
+    `;
+    yield* sql`
+      INSERT INTO orchestration_v2_projection_context_transfers
+        (context_transfer_id, source_thread_id, target_thread_id, type, status, updated_at, payload_json)
+      VALUES ('spawn', ${parent}, ${settled.threadId}, 'subagent_spawn', 'consumed', ${iso}, '{}'),
+        ('result', ${settled.threadId}, ${parent}, 'subagent_result', 'consumed', ${iso}, '{}'),
+        ('merge', ${p.pendingMerge.threadId}, ${parent}, 'merge_back', 'pending', ${iso}, '{}'),
+        ('transfer', ${parent}, ${p.activeTransfer.threadId}, 'subagent_spawn', 'resolved_portable', ${iso}, '{}')
+    `;
+    yield* sql`
+      UPDATE orchestration_v2_projection_turn_items SET parent_item_id = ${p.parentItem.items[0]!.id}
+      WHERE turn_item_id = ${p.childItem.items[0]!.id}
+    `;
+    yield* TestClock.adjust("31 days");
+
+    assert.equal((yield* maintenance.previewSteps(retentionOptions)).candidateCount, 0);
+    const disabled = { ...retentionOptions, includeSettledSubagents: false };
+    assert.equal(yield* expireOldToolOutput(sql, sink, disabled, () => true), 0);
+    const options = { ...retentionOptions, includeSettledSubagents: true };
+    const queries = new Map<string, ReadonlyArray<unknown>>();
+    const capture: Statement.Transformer = (statement) => {
+      const [query, params] = statement.compile();
+      if (
+        query.includes("AS eligible") ||
+        query.includes("AS bytes") ||
+        query.includes("AND item.payload_json = ")
+      ) {
+        queries.set(query, params);
+      }
+      return Effect.succeed(statement);
+    };
+    const observed = Effect.provideService(Statement.CurrentTransformer, capture);
+    const preview = yield* maintenance.previewSteps(options).pipe(observed);
+    assert.include(preview, { candidateCount: 2, outputBytes: 12_000 });
+
+    // Send stale candidates directly to the writer, bypassing the preview filters.
+    for (const {
+      threadId,
+      items: [item],
+    } of Object.values(protectedThreads)) {
+      const [row] = yield* sql<{ readonly payload_json: string }>`
+        SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${item!.id}
+      `;
+      assert.equal(
+        yield* sink
+          .expireToolOutput({
+            ...options,
+            threadId,
+            cutoff: preview.cutoff,
+            toolNames: JSON.stringify(options.dynamicToolNames),
+            items: [{ item: item!, originalJson: row!.payload_json }],
+            enabled: () => true,
+          })
+          .pipe(observed),
+        0,
+        threadId,
+      );
+    }
+    assert.equal(yield* expireOldToolOutput(sql, sink, options, () => true), 2);
+    assert.equal((yield* maintenance.previewSteps(options)).candidateCount, 0);
+    const tombstones = yield* sql`
+      SELECT thread_id FROM orchestration_v2_projection_turn_items WHERE output_expired = 1 ORDER BY thread_id
+    `;
+    assert.deepEqual(tombstones, [
+      { thread_id: "thread:expiry:archived" },
+      { thread_id: settled.threadId },
+    ]);
+
+    const plans = yield* Effect.forEach(queries, ([query, params]) =>
+      sql.unsafe<{ readonly detail: string }>(`EXPLAIN QUERY PLAN ${query}`, params),
+    );
+    assert.lengthOf(plans, 4);
+    const threadPlans = plans.filter((plan) =>
+      plan.some(({ detail }) => detail.includes("transfer")),
+    );
+    assert.lengthOf(threadPlans, 2);
+    for (const plan of threadPlans) {
+      for (const alias of ["transfer", "parent", "fork"]) {
+        assert.match(
+          plan.map(({ detail }) => detail).join("\n"),
+          new RegExp(`SEARCH ${alias} USING`),
+        );
+      }
+    }
+    const itemPlans = plans.filter((plan) => !threadPlans.includes(plan));
+    for (const plan of itemPlans) {
+      assert.include(
+        plan.map(({ detail }) => detail).join("\n"),
+        "SEARCH child USING COVERING INDEX orchestration_v2_retention_parent_item_idx",
+      );
+    }
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("pauses between retention scan pages even when no output qualifies", () =>
+  Effect.gen(function* () {
+    const { sql, sink, old, create } = yield* makeRetentionFixture();
+    const parent = ThreadId.make("thread:expiry:parent");
+    yield* create("small-output", [10], {
+      lineage: { rootThreadId: parent, parentThreadId: parent, relationshipToParent: "subagent" },
+      forkedFrom: { type: "node", nodeId: NodeId.make("task") },
+      archivedAt: null,
+      settledOverride: "settled",
+      settledAt: old,
+    });
+    yield* TestClock.adjust("31 days");
+
+    let pauses = 0;
+    const expired = yield* expireOldToolOutput(
+      sql,
+      sink,
+      { ...retentionOptions, includeSettledSubagents: true },
+      () => true,
+      Effect.sync(() => {
+        pauses++;
+      }),
+    );
+    assert.equal(expired, 0);
+    // One pause each for the reference, candidate, and thread pages.
+    assert.equal(pauses, 3);
+  }).pipe(Effect.provide(layerTest)),
+);
 
 it.effect(
   "commits expiry and its receipt atomically and keeps stale writes from restoring output",
