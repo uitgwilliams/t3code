@@ -1,4 +1,5 @@
-import type { ProjectId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type { ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
+import type { ToolOutputRetention } from "@t3tools/contracts/settings";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -13,13 +14,18 @@ export const MAX_TOOL_PAYLOAD_BYTES = 1024 ** 2;
 export const MIN_OUTPUT_BYTES = 4 * 1024;
 const encodeToolNames = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 
-export interface StepRetentionPreviewOptions {
-  /** A reviewed ordinary project and tool names approved for plain-text result measurement. */
-  readonly projectId: ProjectId;
-  readonly dynamicToolNames: ReadonlyArray<string>;
-}
+/** A reviewed ordinary project and tool names approved for plain-text result measurement. */
+export type StepRetentionPreviewOptions = ToolOutputRetention;
 
-export const eligibleRetentionThread = (sql: SqlClient.SqlClient, cutoff: string) => sql`
+export const eligibleRetentionThread = (
+  sql: SqlClient.SqlClient,
+  cutoff: string,
+  includeSettledSubagents: boolean = false,
+) => {
+  const optedInSubagent = includeSettledSubagents
+    ? sql`json_extract(thread.payload_json, '$.lineage.relationshipToParent') IS 'subagent'`
+    : sql`0`;
+  return sql`
   CASE WHEN octet_length(thread.payload_json) <= ${MAX_TOOL_PAYLOAD_BYTES}
   AND json_valid(thread.payload_json) THEN
   thread.deleted_at IS NULL AND julianday(thread.updated_at) < julianday(${cutoff})
@@ -30,13 +36,27 @@ export const eligibleRetentionThread = (sql: SqlClient.SqlClient, cutoff: string
   END
   AND (json_extract(thread.payload_json, '$.unsettledAt') IS NULL
     OR julianday(json_extract(thread.payload_json, '$.unsettledAt')) < julianday(${cutoff}))
-  AND json_extract(thread.payload_json, '$.lineage.rootThreadId') = thread.thread_id
-  AND json_extract(thread.payload_json, '$.lineage.relationshipToParent') IS NULL
-  AND json_extract(thread.payload_json, '$.lineage.parentThreadId') IS NULL
+  AND CASE WHEN ${optedInSubagent} THEN
+    json_extract(thread.payload_json, '$.forkedFrom.type') = 'node'
+    AND json_type(thread.payload_json, '$.forkedFrom.nodeId') = 'text'
+    AND json_type(thread.payload_json, '$.lineage.parentThreadId') = 'text'
+    AND json_extract(thread.payload_json, '$.lineage.parentThreadId') <> thread.thread_id
+    AND json_type(thread.payload_json, '$.lineage.rootThreadId') = 'text'
+    AND json_extract(thread.payload_json, '$.lineage.rootThreadId') <> thread.thread_id
+    AND (thread.archived_at IS NOT NULL
+      OR json_extract(thread.payload_json, '$.settledOverride') IS 'settled')
+    AND (json_extract(thread.payload_json, '$.unsettledAt') IS NULL
+      OR julianday(json_extract(thread.payload_json, '$.unsettledAt')) <
+        julianday(coalesce(thread.archived_at, json_extract(thread.payload_json, '$.settledAt'))))
+  ELSE
+    json_extract(thread.payload_json, '$.lineage.rootThreadId') = thread.thread_id
+    AND json_extract(thread.payload_json, '$.lineage.relationshipToParent') IS NULL
+    AND json_extract(thread.payload_json, '$.lineage.parentThreadId') IS NULL
+    AND json_extract(thread.payload_json, '$.forkedFrom') IS NULL
+  END
   AND json_extract(thread.payload_json, '$.lineage.sideChat') IS NOT 1
   AND json_extract(thread.payload_json, '$.lineage.workflowStep') IS NOT 1
   AND json_extract(thread.payload_json, '$.workflowRun') IS NULL
-  AND json_extract(thread.payload_json, '$.forkedFrom') IS NULL
   AND json_extract(thread.payload_json, '$.delegatedFrom') IS NULL
   AND json_extract(thread.payload_json, '$.launchedFrom') IS NULL
   AND json_extract(thread.payload_json, '$.pinnedAt') IS NULL
@@ -70,13 +90,29 @@ export const eligibleRetentionThread = (sql: SqlClient.SqlClient, cutoff: string
   AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox AS effect
     WHERE effect.thread_id = thread.thread_id AND effect.status NOT IN ('succeeded', 'cancelled'))
   AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_context_transfers AS transfer
-    WHERE transfer.source_thread_id = thread.thread_id)
+    WHERE transfer.source_thread_id = thread.thread_id
+      AND NOT (${optedInSubagent} AND transfer.type IN ('subagent_spawn', 'subagent_result')
+        AND transfer.status IN ('consumed', 'failed', 'superseded')))
   AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_context_transfers AS transfer
-    WHERE transfer.target_thread_id = thread.thread_id)
+    WHERE transfer.target_thread_id = thread.thread_id
+      AND NOT (${optedInSubagent} AND transfer.type IN ('subagent_spawn', 'subagent_result')
+        AND transfer.status IN ('consumed', 'failed', 'superseded')))
   AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents AS child WHERE child.thread_id = thread.thread_id)
-  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents AS parent WHERE parent.child_thread_id = thread.thread_id)
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents AS parent
+    WHERE parent.child_thread_id = thread.thread_id
+      AND NOT (${optedInSubagent}
+        AND parent.status IN ('completed', 'failed', 'cancelled', 'interrupted')
+        AND (parent.completion_delivery_state IS NULL
+          OR parent.completion_delivery_state IN ('acknowledged', 'delivered', 'disposed'))))
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_threads AS fork
+    WHERE (CASE WHEN json_valid(fork.payload_json)
+      THEN json_extract(fork.payload_json, '$.forkedFrom.type') END) = 'run'
+      -- IN keeps the indexed JSON expression free of the thread ID column's text affinity.
+      AND (CASE WHEN json_valid(fork.payload_json)
+        THEN json_extract(fork.payload_json, '$.forkedFrom.threadId') END) IN (thread.thread_id))
 END
 `;
+};
 
 export const eligibleRetentionOutputBytes = (
   sql: SqlClient.SqlClient,
@@ -84,10 +120,13 @@ export const eligibleRetentionOutputBytes = (
   toolNames: string,
 ) => sql`
   CASE WHEN item.type IN ('command_execution', 'dynamic_tool')
-  AND item.status = 'completed' AND item.inline_work_output = 0 AND item.parent_item_id IS NULL
+  AND item.status = 'completed' AND item.output_expired = 0 AND item.inline_work_output = 0
+  AND item.parent_item_id IS NULL
   AND julianday(item.updated_at) < julianday(${cutoff})
   AND octet_length(item.payload_json) > ${MIN_OUTPUT_BYTES}
   AND octet_length(item.payload_json) <= ${MAX_TOOL_PAYLOAD_BYTES}
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items AS child
+    WHERE child.parent_item_id = item.turn_item_id)
 THEN CASE WHEN json_valid(item.payload_json) THEN CASE WHEN
   json_extract(item.payload_json, '$.type') = item.type
   AND json_extract(item.payload_json, '$.status') = 'completed'
@@ -129,6 +168,7 @@ export const scanStepRetention = Effect.fn("StepRetention.scan")(function* <E = 
     cutoff: string,
     toolNames: string,
   ) => Effect.Effect<void, E>,
+  betweenPages: Effect.Effect<void> = Effect.void,
 ) {
   const cutoff = DateTime.formatIso(DateTime.subtract(yield* DateTime.now, { days: 30 }));
   const toolNames = yield* encodeToolNames(options.dynamicToolNames);
@@ -168,7 +208,7 @@ export const scanStepRetention = Effect.fn("StepRetention.scan")(function* <E = 
           ORDER BY updated_at, rowid LIMIT ${PAGE_SIZE}
         )
         SELECT page.*, thread.thread_id,
-          ${eligibleRetentionThread(sql, cutoff)} AS eligible
+          ${eligibleRetentionThread(sql, cutoff, options.includeSettledSubagents)} AS eligible
         FROM page JOIN orchestration_v2_projection_threads AS thread ON thread.rowid = page.row_id
         ORDER BY page.updated_at, page.row_id
       `.pipe(NodeSqliteClient.readOnly);
@@ -195,6 +235,7 @@ export const scanStepRetention = Effect.fn("StepRetention.scan")(function* <E = 
         for (const item of items) {
           if (item.parent_item_id !== null) references.add(item.parent_item_id);
         }
+        yield* betweenPages;
         const last = items.at(-1);
         if (!last || items.length < PAGE_SIZE || references.size > MAX_REFERENCES) break;
         cursor = last;
@@ -215,12 +256,7 @@ export const scanStepRetention = Effect.fn("StepRetention.scan")(function* <E = 
           `.pipe(NodeSqliteClient.readOnly);
         const candidates: RetentionCandidate[] = [];
         for (const item of items) {
-          if (
-            item.bytes === null ||
-            item.bytes <= MIN_OUTPUT_BYTES ||
-            references.has(item.turn_item_id)
-          )
-            continue;
+          if (item.bytes === null || item.bytes <= MIN_OUTPUT_BYTES) continue;
           candidateCount++;
           outputBytes += item.bytes;
           if (consume !== undefined) candidates.push(item);
@@ -228,12 +264,14 @@ export const scanStepRetention = Effect.fn("StepRetention.scan")(function* <E = 
         if (consume !== undefined && candidates.length > 0) {
           yield* consume(thread.thread_id, candidates, cutoff, toolNames);
         }
+        yield* betweenPages;
         const last = items.at(-1);
         if (!last || items.length < PAGE_SIZE) break;
         cursor = last;
         yield* Effect.yieldNow;
       }
     }
+    yield* betweenPages;
     const last = threads.at(-1);
     if (!last || threads.length < PAGE_SIZE) break;
     after = last;

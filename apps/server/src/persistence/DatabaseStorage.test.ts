@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -18,6 +19,7 @@ import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
+import * as StepRetentionExpiry from "../orchestration-v2/StepRetentionExpiry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
 import * as DatabaseStorage from "./DatabaseStorage.ts";
@@ -33,15 +35,50 @@ const freePages = Effect.map(
 
 const testConfig = ServerConfig.layerTest(process.cwd(), { prefix: "database-storage-" });
 
-const storageLayer = (file: boolean) =>
+const storageLayer = (file: boolean, settings = ServerSettings.layerTest()) =>
   DatabaseStorage.layer.pipe(
     Layer.provide(ProjectionMaintenance.layer),
     Layer.provide(NodeCrypto.layerDigest),
-    Layer.provide(ServerSettings.layerTest()),
+    Layer.provideMerge(settings),
     Layer.provideMerge(file ? Sqlite.layerConfig : Sqlite.layerMemory),
     Layer.provideMerge(testConfig),
     Layer.provide(NodeServices.layer),
   );
+
+it.effect("stops an in-flight expiry pass when the settled subagent opt-in changes", () =>
+  Effect.gen(function* () {
+    const toolOutputRetention = {
+      projectId: ProjectId.make("retention-project"),
+      dynamicToolNames: [],
+      includeSettledSubagents: true,
+    };
+    const started = yield* Deferred.make<() => boolean>();
+    const interrupted = yield* Deferred.make<boolean>();
+    const expiry = vi
+      .spyOn(StepRetentionExpiry, "expireOldToolOutput")
+      .mockImplementation((_sql, _sink, _options, enabled) =>
+        Deferred.succeed(started, enabled).pipe(
+          Effect.andThen(Effect.never),
+          Effect.onInterrupt(() => Deferred.succeed(interrupted, enabled())),
+        ),
+      );
+    yield* Effect.gen(function* () {
+      const settings = yield* ServerSettings.ServerSettingsService;
+      yield* TestClock.adjust("1 minute");
+      const enabled = yield* Deferred.await(started);
+      assert.isTrue(enabled());
+      yield* settings.updateSettings({
+        toolOutputRetention: { ...toolOutputRetention, includeSettledSubagents: false },
+      });
+      yield* TestClock.adjust(0);
+      assert.isTrue(yield* Deferred.isDone(interrupted));
+      assert.isFalse(yield* Deferred.await(interrupted));
+    }).pipe(
+      Effect.provide(storageLayer(false, ServerSettings.layerTest({ toolOutputRetention }))),
+      Effect.ensuring(Effect.sync(() => expiry.mockRestore())),
+    );
+  }),
+);
 
 it.effect("returns only excess freed pages online without losing data", () =>
   Effect.gen(function* () {

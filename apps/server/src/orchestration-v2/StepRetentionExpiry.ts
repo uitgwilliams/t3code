@@ -28,46 +28,49 @@ export const expireOldToolOutput = Effect.fn("StepRetention.expireOldToolOutput"
 ) {
   if (!enabled()) return 0;
   let expired = 0;
-  yield* scanStepRetention(sql, options, (threadId, candidates, cutoff, toolNames) =>
-    Effect.gen(function* () {
-      let batch: Array<Parameters<EventSinkV2Shape["expireToolOutput"]>[0]["items"][number]> = [];
-      let bytes = 0;
-      const commit = () =>
-        sink.expireToolOutput({ ...options, threadId, cutoff, items: batch, enabled });
-      for (const candidate of candidates) {
-        if (!enabled()) return;
-        if (
-          batch.length >= TOOL_OUTPUT_EXPIRY_BATCH_ITEMS ||
-          (batch.length > 0 && bytes + candidate.payload_bytes > TOOL_OUTPUT_EXPIRY_BATCH_BYTES)
-        ) {
-          expired += yield* commit();
-          batch = [];
-          bytes = 0;
-        }
-        // Read only payloads measured by the metadata scan. A growing item waits for the next pass.
-        const [current] = yield* sql<{ readonly payload_json: string }>`
+  yield* scanStepRetention(
+    sql,
+    options,
+    (threadId, candidates, cutoff, toolNames) =>
+      Effect.gen(function* () {
+        let batch: Array<Parameters<EventSinkV2Shape["expireToolOutput"]>[0]["items"][number]> = [];
+        let bytes = 0;
+        const commit = () =>
+          sink.expireToolOutput({ ...options, threadId, cutoff, toolNames, items: batch, enabled });
+        for (const candidate of candidates) {
+          if (!enabled()) return;
+          if (
+            batch.length >= TOOL_OUTPUT_EXPIRY_BATCH_ITEMS ||
+            (batch.length > 0 && bytes + candidate.payload_bytes > TOOL_OUTPUT_EXPIRY_BATCH_BYTES)
+          ) {
+            expired += yield* commit();
+            batch = [];
+            bytes = 0;
+          }
+          // Read only payloads measured by the metadata scan. A growing item waits for the next pass.
+          const [current] = yield* sql<{ readonly payload_json: string }>`
           SELECT item.payload_json FROM orchestration_v2_projection_turn_items AS item
           WHERE item.turn_item_id = ${candidate.turn_item_id} AND item.thread_id = ${threadId}
             AND item.ordinal = ${candidate.ordinal}
             AND octet_length(item.payload_json) <= ${candidate.payload_bytes}
             AND (${eligibleRetentionOutputBytes(sql, cutoff, toolNames)}) > ${MIN_OUTPUT_BYTES}
         `.pipe(NodeSqliteClient.readOnly);
-        if (!current) continue;
-        const decoded = decodeItem(current.payload_json);
-        if (Option.isNone(decoded)) continue;
-        const item = decoded.value;
-        if (
-          item.id !== candidate.turn_item_id ||
-          item.threadId !== threadId ||
-          item.ordinal !== candidate.ordinal
-        )
-          continue;
-        batch.push({ item, originalJson: current.payload_json });
-        bytes += Buffer.byteLength(current.payload_json);
-      }
-      if (batch.length > 0 && enabled()) expired += yield* commit();
-      yield* betweenPages;
-    }),
+          if (!current) continue;
+          const decoded = decodeItem(current.payload_json);
+          if (Option.isNone(decoded)) continue;
+          const item = decoded.value;
+          if (
+            item.id !== candidate.turn_item_id ||
+            item.threadId !== threadId ||
+            item.ordinal !== candidate.ordinal
+          )
+            continue;
+          batch.push({ item, originalJson: current.payload_json });
+          bytes += Buffer.byteLength(current.payload_json);
+        }
+        if (batch.length > 0 && enabled()) expired += yield* commit();
+      }),
+    betweenPages,
   );
   return expired;
 });

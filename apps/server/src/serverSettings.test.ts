@@ -276,13 +276,23 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
           projectId: ProjectId.make("retention-project"),
           dynamicToolNames: ["read_text"],
         };
-        const optedIn = yield* service.updateSettings({ toolOutputRetention });
-        assert.deepStrictEqual(optedIn.toolOutputRetention, toolOutputRetention);
+        yield* fs.writeFileString(
+          config.settingsPath,
+          JSON.stringify({ deleteOldToolCalls: true, toolOutputRetention }),
+        );
+        const legacy = yield* decodeServerSettingsJson(
+          yield* fs.readFileString(config.settingsPath),
+        );
+        assert.deepStrictEqual(legacy.toolOutputRetention, toolOutputRetention);
+
+        const withSubagents = { ...toolOutputRetention, includeSettledSubagents: true };
+        const optedIn = yield* service.updateSettings({ toolOutputRetention: withSubagents });
+        assert.deepStrictEqual(optedIn.toolOutputRetention, withSubagents);
         assert.isTrue(optedIn.deleteOldToolCalls);
         const persisted = yield* decodeServerSettingsJson(
           yield* fs.readFileString(config.settingsPath),
         );
-        assert.deepStrictEqual(persisted.toolOutputRetention, toolOutputRetention);
+        assert.deepStrictEqual(persisted.toolOutputRetention, withSubagents);
 
         yield* service.updateSettings({ toolOutputRetention: null });
         const optedOut = yield* decodeServerSettingsJson(

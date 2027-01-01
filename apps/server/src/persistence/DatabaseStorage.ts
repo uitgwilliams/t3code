@@ -244,6 +244,8 @@ const make = Effect.gen(function* () {
                     deleteOldToolCalls ||
                     next === null ||
                     next.projectId !== toolOutputRetention.projectId ||
+                    (next.includeSettledSubagents === true) !==
+                      (toolOutputRetention.includeSettledSubagents === true) ||
                     next.dynamicToolNames.length !== toolOutputRetention.dynamicToolNames.length ||
                     next.dynamicToolNames.some(
                       (name, index) => name !== toolOutputRetention.dynamicToolNames[index],
