@@ -240,6 +240,7 @@ function layerPool(
           threadPopout: () => Effect.succeedNone,
           runMainContentsCommand:
             options.onMainContentsCommand ?? (() => Effect.die("unexpected main contents command")),
+          replaceMainFrontend: () => Effect.die("unexpected frontend replacement"),
           syncAppearance: Effect.void,
         } satisfies DesktopWindow.DesktopWindow["Service"]),
       ),

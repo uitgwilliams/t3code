@@ -1,7 +1,9 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
@@ -11,6 +13,7 @@ import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
+import { DesktopHaloWatch } from "../halo/DesktopHaloWatch.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
 import * as DesktopCustomFrontend from "./DesktopCustomFrontend.ts";
@@ -18,6 +21,88 @@ import * as DesktopCustomFrontend from "./DesktopCustomFrontend.ts";
 const unused = Effect.die("unused");
 
 describe("DesktopCustomFrontend", () => {
+  it.effect(
+    "holds an unavailable saved frontend denied and waits for revocation before switching the source",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const directory = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        yield* fs.writeFileString(path.join(directory, "index.html"), "custom assets");
+        const awaiting = yield* Deferred.make<void>();
+        const stop = yield* Deferred.make<void>();
+        const switching = yield* Ref.make(false);
+        let bundled = false;
+        const session = {} as Electron.Session;
+        const layer = DesktopCustomFrontend.layer.pipe(
+          Layer.provideMerge(
+            Layer.mergeAll(
+              NodeServices.layer,
+              DesktopAppSettings.layerTest({
+                ...DesktopAppSettings.DEFAULT_DESKTOP_SETTINGS,
+                customFrontend: { directory: path.join(directory, "missing") },
+                haloWatchEnabled: true,
+              }),
+              Layer.succeed(DesktopHaloWatch, {
+                configure: () => Effect.void,
+                disable: Effect.void,
+                attach: () => {},
+                documentResponse: () => undefined,
+                configuredSession: () => session,
+                selectedSession: () => (bundled ? session : undefined),
+                allowBundled: () => {
+                  bundled = true;
+                },
+                revoke: Effect.gen(function* () {
+                  bundled = false;
+                  if (yield* Ref.get(switching)) {
+                    yield* Deferred.succeed(awaiting, undefined);
+                    yield* Deferred.await(stop);
+                  }
+                }),
+              }),
+              Layer.succeed(ElectronDialog.ElectronDialog, {
+                pickFolder: () => unused,
+                pickFiles: () => unused,
+                showMessageBox: () => unused,
+                showMessageBoxSync: () => unused,
+                showErrorBox: () => unused,
+              }),
+              Layer.succeed(DesktopWindow.DesktopWindow, {
+                runMainContentsCommand: () => Effect.void,
+                replaceMainFrontend: (
+                  revoke: Effect.Effect<void>,
+                  switchSource: Effect.Effect<void>,
+                ) => revoke.pipe(Effect.andThen(switchSource)),
+              } as unknown as DesktopWindow.DesktopWindow["Service"]),
+            ),
+          ),
+        );
+        yield* Effect.gen(function* () {
+          const frontend = yield* DesktopCustomFrontend.DesktopCustomFrontend;
+          const settings = yield* DesktopAppSettings.DesktopAppSettings;
+          yield* frontend.start;
+          assert.isUndefined(frontend.current());
+          assert.isFalse(bundled);
+          yield* frontend.restore;
+          assert.isTrue(bundled);
+
+          yield* Ref.set(switching, true);
+          const choose = yield* frontend
+            .choose({ directory }, () => Effect.succeed(true))
+            .pipe(Effect.forkChild);
+          yield* Deferred.await(awaiting);
+          assert.isUndefined(frontend.current());
+          assert.isNull((yield* settings.get).customFrontend);
+          assert.isFalse(bundled);
+          yield* Deferred.succeed(stop, undefined);
+          assert.isUndefined(yield* Fiber.join(choose));
+          assert.deepEqual(frontend.current(), { assetDirectory: directory });
+          assert.isFalse(bundled);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
   it.effect("does not reload when a watched build file changes without a new index.html", () =>
     Effect.gen(function* () {
       const realFs = yield* FileSystem.FileSystem;

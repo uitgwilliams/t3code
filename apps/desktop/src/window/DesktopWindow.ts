@@ -28,6 +28,7 @@ import * as ElectronShell from "../electron/ElectronShell.ts";
 import * as ElectronTheme from "../electron/ElectronTheme.ts";
 import * as ElectronWindow from "../electron/ElectronWindow.ts";
 import {
+  HALO_WATCH_PRELOAD_ARGUMENT,
   MENU_ACTION_CHANNEL,
   QUIT_SHORTCUT_CHANNEL,
   SNAP_SHOT_EVENT_CHANNEL,
@@ -49,6 +50,7 @@ import * as DesktopClientSettings from "../settings/DesktopClientSettings.ts";
 import * as ElectronApp from "../electron/ElectronApp.ts";
 import { m } from "../i18n/messages.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
+import { DesktopHaloWatch } from "../halo/DesktopHaloWatch.ts";
 import * as WslImagePaste from "./WslImagePaste.ts";
 import { makeAltMenuTap } from "./AltMenuTap.ts";
 import { linuxTrayHostAvailable } from "./LinuxTrayHost.ts";
@@ -170,6 +172,10 @@ export class DesktopWindow extends Context.Service<
     /** The open thread pop-out window that was admitted under `name`. */
     readonly threadPopout: (name: string) => Effect.Effect<Option.Option<Electron.BrowserWindow>>;
     readonly runMainContentsCommand: (command: MainWindowContentsCommand) => Effect.Effect<void>;
+    readonly replaceMainFrontend: (
+      revoke: Effect.Effect<void>,
+      switchSource: Effect.Effect<void>,
+    ) => Effect.Effect<void>;
     readonly syncAppearance: Effect.Effect<void>;
   }
 >()("@t3tools/desktop/window/DesktopWindow") {}
@@ -541,6 +547,7 @@ export const make = Effect.gen(function* () {
   const clientSettings = yield* DesktopClientSettings.DesktopClientSettings;
   const electronApp = yield* ElectronApp.ElectronApp;
   const rendererHistory = yield* DesktopRendererHistory.DesktopRendererHistory;
+  const halo = Option.getOrUndefined(yield* Effect.serviceOption(DesktopHaloWatch));
   const backendReadyRef = yield* Ref.make(false);
   let backendHasStarted = false;
   let mainClosedDuringStartup = false;
@@ -761,6 +768,7 @@ export const make = Effect.gen(function* () {
       yield* logWindowWarning("saved main window bounds could not be restored; using defaults");
     }
     if (yield* Ref.get(desktopState.quitting)) return Option.none();
+    const bundledSession = halo?.selectedSession();
     const window = yield* electronWindow.create({
       ...initialBounds,
       minWidth: DesktopAppSettings.MIN_MAIN_WINDOW_SIZE.width,
@@ -780,6 +788,9 @@ export const make = Effect.gen(function* () {
       ...getWindowTitleBarOptions(shouldUseDarkColors, environment.platform),
       webPreferences: {
         preload: environment.preloadPath,
+        ...(bundledSession
+          ? { session: bundledSession, additionalArguments: [HALO_WATCH_PRELOAD_ARGUMENT] }
+          : {}),
         scrollBounce: true,
         // Hidden-renderer throttling stalls first paint; re-enable it after the first reveal.
         backgroundThrottling: false,
@@ -1028,6 +1039,7 @@ export const make = Effect.gen(function* () {
           minHeight: DesktopAppSettings.MIN_MAIN_WINDOW_SIZE.height,
           autoHideMenuBar: true,
           backgroundColor: window.getBackgroundColor(),
+          ...(bundledSession ? { webPreferences: { additionalArguments: [] } } : {}),
           ...iconOption,
           // The chat draws its own header, like the main window.
           ...getWindowTitleBarOptions(shouldUseDarkColors, environment.platform),
@@ -1527,6 +1539,7 @@ export const make = Effect.gen(function* () {
 
     // Desktop IPC only answers the main window, so register it before its renderer can call in.
     yield* electronWindow.setMain(window);
+    halo?.attach(window);
     remoteRequestHeaderOwner = window;
     const detachRemoteRequestHeaders = installMainWindowRemoteRequestHeaderPolicy(
       window.webContents.session,
@@ -1812,6 +1825,23 @@ export const make = Effect.gen(function* () {
       else if (command === "forceReload") webContents.reloadIgnoringCache();
       else webContents.toggleDevTools();
     }),
+    replaceMainFrontend: Effect.fn("desktop.window.replaceMainFrontend")(function* (
+      revoke,
+      switchSource,
+    ) {
+      yield* revoke;
+      const previous = yield* electronWindow.main;
+      if (Option.isSome(previous)) {
+        yield* flushMainWindowBounds;
+        if (!previous.value.isDestroyed()) previous.value.destroy();
+      }
+      yield* switchSource;
+      if (Option.isSome(previous)) {
+        yield* createMain.pipe(
+          Effect.catch((error) => logWindowWarning("failed to replace main frontend", { error })),
+        );
+      }
+    }, mainWindowMutex.withPermits(1)),
     syncAppearance: Effect.gen(function* () {
       shouldUseDarkColors = yield* electronTheme.shouldUseDarkColors;
       yield* electronWindow.syncAllAppearance((window, { titleBarOverlay, nativeGlass }) =>

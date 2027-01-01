@@ -18,7 +18,7 @@ import * as TestClock from "effect/testing/TestClock";
 import { beforeEach, vi } from "vite-plus/test";
 
 const { handleMock, netFetchMock, unhandleMock } = vi.hoisted(() => ({
-  handleMock: vi.fn(),
+  handleMock: vi.fn<(scheme: string, respond: (request: Request) => Promise<Response>) => void>(),
   netFetchMock: vi.fn(),
   unhandleMock: vi.fn(),
 }));
@@ -95,6 +95,45 @@ describe("ElectronProtocol", () => {
       assert.equal((yield* request("/%invalid")).status, 400);
       assert.equal((yield* request("/", { method: "POST" })).status, 405);
       assert.equal(netFetchMock.mock.calls.length, 0);
+    }).pipe(Effect.provide(Layer.merge(layerProtocol, NodeServices.layer))),
+  );
+
+  it.effect("records bundled documents only in the dedicated protocol session", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const bundled = yield* fs.makeTempDirectoryScoped();
+      const custom = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+      yield* fs.writeFileString(`${bundled}/index.html`, "bundled");
+      yield* fs.writeFileString(`${bundled}/app.js`, "export {}");
+      yield* fs.writeFileString(`${custom}/index.html`, "custom");
+      const dedicatedHandle =
+        vi.fn<(scheme: string, respond: (request: Request) => Promise<Response>) => void>();
+      const acknowledge = vi.fn();
+      const protocol = yield* ElectronProtocol.ElectronProtocol;
+      yield* protocol.registerDesktopProtocol({
+        scheme: "t3code",
+        custom: () => ({ assetDirectory: custom }),
+        assetDirectory: bundled,
+        clerkFrontendApiHostname: undefined,
+        bundled: {
+          session: {
+            protocol: { handle: dedicatedHandle, unhandle: vi.fn() },
+          } as unknown as Electron.Session,
+          documentResponse: () => acknowledge,
+        },
+      });
+      const document = new Request("t3code://app/", { headers: { "sec-fetch-dest": "document" } });
+      const general = yield* Effect.promise(() => handleMock.mock.calls[0]![1](document));
+      assert.equal(yield* Effect.promise(() => general.text()), "custom");
+      assert.equal(acknowledge.mock.calls.length, 0);
+      const respond = dedicatedHandle.mock.calls[0]![1];
+      const iframe = new Request("t3code://app/", { headers: { "sec-fetch-dest": "iframe" } });
+      yield* Effect.promise(() => respond(iframe));
+      assert.equal(acknowledge.mock.calls.length, 0);
+      const page = yield* Effect.promise(() => respond(document));
+      assert.equal(yield* Effect.promise(() => page.text()), "bundled");
+      assert.equal(page.headers.get("cache-control"), "no-store");
+      assert.equal(acknowledge.mock.calls.length, 1);
     }).pipe(Effect.provide(Layer.merge(layerProtocol, NodeServices.layer))),
   );
 

@@ -14,6 +14,53 @@ function strictStruct<Fields extends Schema.Struct.Fields>(fields: Fields) {
     ),
   ).pipe(Schema.decodeTo(Schema.Struct(fields)));
 }
+
+export const HaloWatchTicketId = Schema.Int.check(
+  Schema.isGreaterThanOrEqualTo(1),
+  Schema.isLessThanOrEqualTo(2_147_483_647),
+);
+
+export const HaloWatchNativeOperation = Schema.Union([
+  strictStruct({ operation: Schema.Literals(["status", "signIn", "signOut"]) }),
+  strictStruct({ operation: Schema.Literal("readTicket"), ticketId: HaloWatchTicketId }),
+]);
+export type HaloWatchNativeOperation = typeof HaloWatchNativeOperation.Type;
+
+export const HaloWatchNativeStatus = Schema.Literals([
+  "unavailable",
+  "signedOut",
+  "signingIn",
+  "signedIn",
+  "portInUse",
+  "signInTimedOut",
+  "signInRejected",
+  "scopeRejected",
+  "notFound",
+  "requestFailed",
+]);
+export type HaloWatchNativeStatus = typeof HaloWatchNativeStatus.Type;
+
+function displayText(limit: number) {
+  return Schema.String.check(
+    Schema.isMaxLength(limit),
+    Schema.makeFilter((text) => !/[<>\u0000-\u0008\u000b-\u001f\u007f-\u009f]/.test(text), {
+      description: "plain display text",
+    }),
+  );
+}
+
+export const HaloWatchNativeResult = Schema.Union([
+  strictStruct({ status: HaloWatchNativeStatus }),
+  strictStruct({
+    status: Schema.Literal("ticket"),
+    ticket: strictStruct({
+      id: HaloWatchTicketId,
+      summary: displayText(240),
+      details: displayText(4_000),
+    }),
+  }),
+]);
+export type HaloWatchNativeResult = typeof HaloWatchNativeResult.Type;
 const timestampPattern =
   /^(\d{4}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01]))[Tt](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/;
 

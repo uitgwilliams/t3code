@@ -1171,6 +1171,8 @@ export const LINUX_REQUIRED_RESOURCE_EXECUTABLES = [
 export const MAC_APPLE_SPEECH_EXTRA_RESOURCES = [
   { from: "apps/desktop/prod-resources/apple-speech", to: "apple-speech" },
 ] as const;
+const MAC_HALO_WATCH_DIRECTORY = "halo-watch";
+const MAC_HALO_WATCH_SOURCE = `apps/desktop/prod-resources/${MAC_HALO_WATCH_DIRECTORY}`;
 const MAC_LOCALIZED_BRANDING_EXTRA_RESOURCES = [
   {
     from: "apps/desktop/resources/mac/en.lproj/InfoPlist.strings",
@@ -2649,6 +2651,105 @@ export const stageAppleSpeech = Effect.fn("stageAppleSpeech")(function* (input: 
   );
 });
 
+class MacHaloWatchConfigurationError extends Schema.TaggedError<MacHaloWatchConfigurationError>()(
+  "MacHaloWatchConfigurationError",
+  {},
+) {
+  override get message() {
+    return "Halo Watch needs a pinned signing certificate, HTTPS origin and public client ID.";
+  }
+}
+
+export function resolveMacHaloWatchBuildSettings(
+  signed: boolean,
+  env: Readonly<Record<string, string | undefined>>,
+) {
+  const certificate = (signed ? env.G3_HALO_SIGN_CERT_SHA1 : undefined) ?? "";
+  const origin = (signed ? env.G3_HALO_ORIGIN : undefined) ?? "";
+  const clientId = (signed ? env.G3_HALO_CLIENT_ID : undefined) ?? "";
+  if (
+    (certificate || origin || clientId) &&
+    (!/^[a-fA-F0-9]{40}$/.test(certificate) ||
+      !/^https:\/\/[a-z0-9](?:[a-z0-9.-]*[a-z0-9])$/.test(origin) ||
+      !/^[a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$/.test(clientId) ||
+      URL.parse(origin)?.origin !== origin)
+  ) {
+    throw new MacHaloWatchConfigurationError();
+  }
+  return { certificate: certificate.toUpperCase(), origin, clientId };
+}
+
+const stageHaloWatch = Effect.fn("stageHaloWatch")(function* (input: {
+  readonly repoRoot: string;
+  readonly stageResourcesDir: string;
+  readonly platform: typeof BuildPlatform.Type;
+  readonly arch: typeof BuildArch.Type;
+  readonly signed: boolean;
+  readonly env: ReturnType<typeof loadRepoEnv>;
+  readonly verbose: boolean;
+}) {
+  if (input.platform !== "mac") return;
+  const path = yield* Path.Path;
+  const fs = yield* FileSystem.FileSystem;
+  const { certificate, origin, clientId } = yield* Effect.try({
+    try: () => resolveMacHaloWatchBuildSettings(input.signed, input.env),
+    catch: () => new MacHaloWatchConfigurationError(),
+  });
+  const temporary = yield* fs.makeTempDirectoryScoped({ prefix: "desktop-halo-watch-" });
+  const output = path.join(input.stageResourcesDir, MAC_HALO_WATCH_DIRECTORY);
+  const configuration = path.join(temporary, "HaloWatchConfiguration.swift");
+  const sources = ["HaloWatchHelper", "HaloWatchLoopback", "HaloWatchPrompt", "HaloWatchTrust"].map(
+    (name) => path.join(input.repoRoot, "apps/desktop/native/halo-watch", name + ".swift"),
+  );
+  yield* fs.makeDirectory(output, { recursive: true });
+  yield* fs.writeFileString(
+    configuration,
+    [
+      "enum HaloWatchConfiguration {",
+      `    static let certificate = "${certificate}"`,
+      `    static let origin = "${origin}"`,
+      `    static let clientID = "${clientId}"`,
+      "}",
+    ].join("\n"),
+  );
+  const architectures =
+    input.arch === "universal"
+      ? ["arm64", "x86_64"]
+      : [input.arch === "arm64" ? "arm64" : "x86_64"];
+  const slices: string[] = [];
+  for (const arch of architectures) {
+    const slice = path.join(temporary, arch);
+    yield* runCommand(
+      ChildProcess.make("/usr/bin/xcrun", [
+        "swiftc",
+        "-O",
+        "-swift-version",
+        "5",
+        "-parse-as-library",
+        "-target",
+        `${arch}-apple-macos13.0`,
+        ...sources,
+        configuration,
+        "-o",
+        slice,
+      ]),
+      { label: "compile macOS Halo Watch helper", verbose: input.verbose },
+    );
+    slices.push(slice);
+  }
+  yield* runCommand(
+    ChildProcess.make("/usr/bin/xcrun", [
+      "lipo",
+      "-create",
+      ...slices,
+      "-output",
+      path.join(output, "t3-halo-watch"),
+    ]),
+    { label: "stage macOS Halo Watch helper", verbose: input.verbose },
+  );
+  yield* fs.writeFileString(path.join(output, "signing-certificate"), certificate);
+}, Effect.scoped);
+
 const generateMacIconSet = Effect.fn("build-desktop-artifact.generateMacIconSet")(function* (
   sourcePng: string,
   targetIcns: string,
@@ -3014,6 +3115,14 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       ...(platform === "linux" ? LINUX_CAPTURE_EXTRA_RESOURCES : []),
       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
       ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
+      ...(platform === "mac"
+        ? [
+            {
+              from: `${MAC_HALO_WATCH_SOURCE}/signing-certificate`,
+              to: "halo-watch-signing-certificate",
+            },
+          ]
+        : []),
       ...(platform === "mac" ? MAC_LOCALIZED_BRANDING_EXTRA_RESOURCES : []),
       ...(platform === "win" ? WINDOWS_SERVER_EXTRA_RESOURCES : []),
       ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
@@ -3040,6 +3149,9 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
     const path = yield* Path.Path;
     const repoRoot = yield* RepoRoot;
     buildConfig.afterPack = path.join(repoRoot, "scripts/macos-after-pack.ts");
+    buildConfig.extraFiles = [
+      { from: `${MAC_HALO_WATCH_SOURCE}/t3-halo-watch`, to: "MacOS/t3-halo-watch" },
+    ];
     buildConfig.mac = {
       target: target === "dmg" ? [target, "zip"] : [target],
       icon: "icon.icns",
@@ -4208,6 +4320,16 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     arch: options.arch,
     verbose: options.verbose,
   });
+  const repoEnv = loadRepoEnv({ repoRoot });
+  yield* stageHaloWatch({
+    repoRoot,
+    stageResourcesDir,
+    platform: options.platform,
+    arch: options.arch,
+    signed: options.signed,
+    env: repoEnv,
+    verbose: options.verbose,
+  });
 
   yield* assertPlatformBuildResources(
     options.platform,
@@ -4224,7 +4346,6 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
   const stageProdResourcesDir = path.join(stageAppDir, "apps/desktop/prod-resources");
   yield* fs.copy(stageResourcesDir, stageProdResourcesDir);
 
-  const repoEnv = loadRepoEnv({ repoRoot });
   // G3 self-signed builds (scripts/sign-macos.ts) have no Team ID, so no passkey entitlements.
   const macSelfSigned = Boolean(repoEnv.G3_MAC_SIGN_IDENTITY?.trim());
   const configuredMacPasskeySigning =

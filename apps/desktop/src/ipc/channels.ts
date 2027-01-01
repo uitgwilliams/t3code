@@ -171,3 +171,6 @@ export const START_FILE_DRAG_CHANNEL = "desktop:start-file-drag";
 export const IS_CUSTOM_FRONTEND_CHANNEL = "desktop:is-custom-frontend";
 export const RESTORE_BUNDLED_FRONTEND_CHANNEL = "desktop:restore-bundled-frontend";
 export const CHOOSE_CUSTOM_FRONTEND_CHANNEL = "desktop:choose-custom-frontend";
+export const HALO_WATCH_PRELOAD_ARGUMENT = "--t3-bundled-halo-watch";
+export const HALO_WATCH_GRANT_CHANNEL = "desktop:halo-watch:grant";
+export const HALO_WATCH_INVOKE_CHANNEL = "desktop:halo-watch:invoke";

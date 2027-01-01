@@ -1,5 +1,6 @@
 import type {
   DesktopBridge,
+  DesktopHaloWatchBridge,
   DesktopPreviewAnnotationVoiceEvent,
   DesktopPreviewFindResultEvent,
   DesktopPreviewOpenLinkEvent,
@@ -116,7 +117,47 @@ function unwrapEnsureSshEnvironmentResult(result: unknown) {
 // Toggling this setting relaunches the app; cache per window to avoid repeated sync IPC.
 let cachedLocalEnvironmentEnabled: boolean | undefined;
 
+function bundledHaloWatchBridge(): DesktopHaloWatchBridge | undefined {
+  if (!process.isMainFrame || !process.argv.includes(IpcChannels.HALO_WATCH_PRELOAD_ARGUMENT))
+    return;
+  let grant: string | undefined;
+  const listeners = new Set<() => void>();
+  ipcRenderer.on(IpcChannels.HALO_WATCH_GRANT_CHANNEL, (_event, value: unknown) => {
+    if (typeof value !== "string" && value !== null) return;
+    grant = value ?? undefined;
+    for (const listener of listeners) listener();
+  });
+  const invoke = async (operation: object): ReturnType<DesktopHaloWatchBridge["readTicket"]> => {
+    if (!grant) return { status: "unavailable" };
+    try {
+      return await ipcRenderer.invoke(IpcChannels.HALO_WATCH_INVOKE_CHANNEL, { grant, operation });
+    } catch {
+      return { status: "unavailable" };
+    }
+  };
+  const status = async (operation: "status" | "signIn" | "signOut") => {
+    const result = await invoke({ operation });
+    return result.status === "ticket" ? "unavailable" : result.status;
+  };
+  return {
+    isAvailable: () => grant !== undefined,
+    onAvailabilityChange: (listener) => {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
+    },
+    status: () => status("status"),
+    signIn: () => status("signIn"),
+    signOut: () => status("signOut"),
+    readTicket: (ticketId) => invoke({ operation: "readTicket", ticketId }),
+  };
+}
+
+const haloWatch = bundledHaloWatchBridge();
+
 contextBridge.exposeInMainWorld("desktopBridge", {
+  ...(haloWatch ? { haloWatch } : {}),
   connectConfig: __T3CODE_BUILD_CONNECT_CONFIG__,
   isCustomFrontend: () => ipcRenderer.sendSync(IpcChannels.IS_CUSTOM_FRONTEND_CHANNEL) === true,
   restoreBundledFrontend: () => ipcRenderer.invoke(IpcChannels.RESTORE_BUNDLED_FRONTEND_CHANNEL),

@@ -6,6 +6,7 @@ import {
 } from "@t3tools/contracts/ipc";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import { resolveSymlinkTarget } from "@t3tools/shared/symlink";
+import * as Cause from "effect/Cause";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";
@@ -14,8 +15,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 import * as SynchronizedRef from "effect/SynchronizedRef";
 
 import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
@@ -35,6 +38,7 @@ export type CustomFrontend = typeof CustomFrontend.Type;
 
 export interface DesktopSettings {
   readonly customFrontend: CustomFrontend | null;
+  readonly haloWatchEnabled: boolean;
   readonly localEnvironmentEnabled: boolean;
   readonly linuxPasswordStore: LinuxPasswordStorePreference;
   readonly mainWindowBounds: DesktopWindowBounds | null;
@@ -80,6 +84,7 @@ export const DEFAULT_MAIN_WINDOW_SIZE = {
 
 export const DEFAULT_DESKTOP_SETTINGS: DesktopSettings = {
   customFrontend: null,
+  haloWatchEnabled: false,
   localEnvironmentEnabled: true,
   linuxPasswordStore: DEFAULT_LINUX_PASSWORD_STORE,
   mainWindowBounds: null,
@@ -110,7 +115,8 @@ const optionalReadableKey = <S extends Schema.Top>(schema: S) =>
   Schema.optionalKey(schema.pipe(Schema.catchDecoding(() => Effect.succeedNone)));
 
 const DesktopSettingsDocument = Schema.Struct({
-  customFrontend: optionalReadableKey(CustomFrontend),
+  customFrontend: Schema.optionalKey(Schema.Unknown),
+  haloWatchEnabled: optionalReadableKey(Schema.Boolean),
   localEnvironmentEnabled: optionalReadableKey(Schema.Boolean),
   linuxPasswordStore: optionalReadableKey(Schema.Unknown),
   mainWindowBounds: optionalReadableKey(Schema.NullOr(DesktopWindowBoundsDocument)),
@@ -136,6 +142,7 @@ const DesktopSettingsJson = fromLenientJson(DesktopSettingsDocument);
 const decodeDesktopSettingsJson = Schema.decodeEffect(DesktopSettingsJson);
 const encodeDesktopSettingsJson = Schema.encodeEffect(DesktopSettingsJson);
 const decodeDesktopWindowBounds = Schema.decodeUnknownOption(DesktopWindowBoundsSchema);
+const decodeCustomFrontend = Schema.decodeUnknownOption(CustomFrontend);
 const desktopWindowBoundsEquivalence = Schema.toEquivalence(DesktopWindowBoundsSchema);
 
 const settingsChange = (settings: DesktopSettings, changed: boolean): DesktopSettingsChange => ({
@@ -172,6 +179,7 @@ export class DesktopAppSettings extends Context.Service<
     readonly load: Effect.Effect<DesktopSettings>;
     readonly get: Effect.Effect<DesktopSettings>;
     readonly getPreferences: Effect.Effect<DesktopSettings>;
+    readonly awaitHaloWatchDisabled: Effect.Effect<void>;
     readonly setCustomFrontend: (
       frontend: CustomFrontend | null,
     ) => Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError>;
@@ -254,8 +262,12 @@ function normalizeDesktopSettingsDocument(
     parsed.wslBackendEnabled === true ||
     (parsed.wslBackendEnabled === undefined && parsed.wslMode === "wsl");
 
+  const selection = decodeCustomFrontend(parsed.customFrontend);
   return {
-    customFrontend: parsed.customFrontend ?? null,
+    customFrontend: Option.getOrNull(selection),
+    haloWatchEnabled:
+      parsed.haloWatchEnabled === true &&
+      (parsed.customFrontend == null || Option.isSome(selection)),
     localEnvironmentEnabled:
       parsed.localEnvironmentEnabled ?? defaultSettings.localEnvironmentEnabled,
     linuxPasswordStore: normalizeLinuxPasswordStorePreference(parsed.linuxPasswordStore),
@@ -286,6 +298,7 @@ function toDesktopSettingsDocument(
   const document: Mutable<DesktopSettingsDocument> = {};
 
   if (settings.customFrontend) document.customFrontend = settings.customFrontend;
+  if (settings.haloWatchEnabled) document.haloWatchEnabled = true;
   if (settings.localEnvironmentEnabled !== defaults.localEnvironmentEnabled) {
     document.localEnvironmentEnabled = settings.localEnvironmentEnabled;
   }
@@ -566,46 +579,85 @@ export const make = Effect.gen(function* () {
   const get = Effect.map(SynchronizedRef.get(settingsRef), ({ settings, windowsForLaunch }) =>
     windowsForLaunch ? applyWslWindowsFallback(settings) : settings,
   );
+  const haloWatchEnabledOnDisk = readSettings(
+    fileSystem,
+    environment.desktopSettingsPath,
+    environment.defaultDesktopSettings,
+  ).pipe(Effect.map((settings) => settings.haloWatchEnabled));
+
+  const awaitHaloWatchDisabled = Effect.gen(function* () {
+    const settingsPath = environment.desktopSettingsPath;
+    const targetPath = yield* resolveSymlinkTarget(settingsPath).pipe(
+      Effect.provideService(FileSystem.FileSystem, fileSystem),
+      Effect.provideService(Path.Path, path),
+    );
+    const ready = yield* Queue.unbounded<void>();
+    const watch = (file: string) =>
+      fileSystem
+        .watch(path.dirname(file), { onReady: () => Queue.offerUnsafe(ready, undefined) })
+        .pipe(Stream.filter((event) => path.basename(event.path) === path.basename(file)));
+    const changes =
+      targetPath === settingsPath
+        ? watch(settingsPath)
+        : Stream.merge(watch(settingsPath), watch(targetPath));
+    yield* Stream.merge(Stream.fromQueue(ready), changes, { haltStrategy: "right" }).pipe(
+      Stream.filterEffect(() => Effect.map(haloWatchEnabledOnDisk, (enabled) => !enabled)),
+      Stream.take(1),
+      Stream.runDrain,
+    );
+  }).pipe(
+    Effect.catchCause((cause) => (Cause.hasInterruptsOnly(cause) ? Effect.interrupt : Effect.void)),
+    Effect.andThen(
+      SynchronizedRef.update(settingsRef, (state) => ({
+        ...state,
+        settings: { ...state.settings, haloWatchEnabled: false },
+      })),
+    ),
+  );
 
   const persist = (
     update: (settings: DesktopSettings) => DesktopSettings,
     mode: "settings" | "wsl-mode" = "settings",
   ): Effect.Effect<DesktopSettingsChange, DesktopSettingsWriteError> =>
     SynchronizedRef.modifyEffect(settingsRef, (state) => {
-      const nextSettings = update(state.settings);
+      const requested = update(state.settings);
       const windowsForLaunch = mode !== "wsl-mode" && state.windowsForLaunch;
-      if (nextSettings === state.settings && windowsForLaunch === state.windowsForLaunch) {
+      if (requested === state.settings && windowsForLaunch === state.windowsForLaunch) {
         return Effect.succeed([settingsChange(state.settings, false), state] as const);
       }
 
-      return Ref.get(persistenceEnabled).pipe(
-        Effect.flatMap((enabled) =>
-          enabled
-            ? random.uuidV4().pipe(
-                Effect.map((uuid) => uuid.replace(/-/g, "")),
-                Effect.flatMap((suffix) =>
-                  writeSettings({
-                    fileSystem,
-                    path,
-                    settingsPath: environment.desktopSettingsPath,
-                    settings: nextSettings,
-                    defaultSettings: environment.defaultDesktopSettings,
-                    suffix,
-                  }),
-                ),
-              )
-            : Effect.void,
-        ),
-        Effect.as([
+      return Effect.gen(function* () {
+        const nextSettings =
+          requested.haloWatchEnabled &&
+          !(yield* haloWatchEnabledOnDisk.pipe(Effect.orElseSucceed(() => false)))
+            ? { ...requested, haloWatchEnabled: false }
+            : requested;
+        if (yield* Ref.get(persistenceEnabled)) {
+          yield* random.uuidV4().pipe(
+            Effect.map((uuid) => uuid.replace(/-/g, "")),
+            Effect.flatMap((suffix) =>
+              writeSettings({
+                fileSystem,
+                path,
+                settingsPath: environment.desktopSettingsPath,
+                settings: nextSettings,
+                defaultSettings: environment.defaultDesktopSettings,
+                suffix,
+              }),
+            ),
+          );
+        }
+        return [
           settingsChange(nextSettings, true),
           { settings: nextSettings, windowsForLaunch },
-        ] as const),
-      );
+        ] as const;
+      });
     });
 
   return DesktopAppSettings.of({
     get,
     getPreferences,
+    awaitHaloWatchDisabled,
     load: Effect.gen(function* () {
       const settings = yield* readSettings(
         fileSystem,
@@ -741,6 +793,7 @@ export const layerTest = (initialSettings: DesktopSettings = DEFAULT_DESKTOP_SET
           windowsForLaunch ? applyWslWindowsFallback(settings) : settings,
         ),
         getPreferences,
+        awaitHaloWatchDisabled: Effect.never,
         load: SynchronizedRef.modify(
           settingsRef,
           (state) =>

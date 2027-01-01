@@ -1,4 +1,5 @@
 import * as Schema from "effect/Schema";
+import type { HaloWatchNativeResult, HaloWatchNativeStatus } from "./haloWatch.ts";
 import type { DatabaseMigrationProgress } from "./server.ts";
 import type { PreviewCaptureFailureEncoded } from "./previewCapture.ts";
 
@@ -1159,7 +1160,19 @@ export type SystemSettingsPane = typeof SystemSettingsPaneSchema.Type;
 /** Every name of the Monitors window starts with this, which tells it from thread pop-outs. */
 export const MONITORS_POPOUT_NAME_PREFIX = "t3-monitors-popout:";
 
+export { HaloWatchNativeOperation, HaloWatchNativeResult } from "./haloWatch.ts";
+
+export interface DesktopHaloWatchBridge {
+  isAvailable: () => boolean;
+  onAvailabilityChange: (listener: () => void) => () => void;
+  status: () => Promise<HaloWatchNativeStatus>;
+  signIn: () => Promise<HaloWatchNativeStatus>;
+  signOut: () => Promise<HaloWatchNativeStatus>;
+  readTicket: (ticketId: number) => Promise<HaloWatchNativeResult>;
+}
+
 export interface DesktopBridge {
+  readonly haloWatch?: DesktopHaloWatchBridge;
   isCustomFrontend?: () => boolean;
   restoreBundledFrontend?: () => Promise<void>;
   chooseCustomFrontend?: () => Promise<void>;

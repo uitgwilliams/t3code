@@ -47,6 +47,7 @@ import * as DesktopTray from "../window/DesktopTray.ts";
 import * as DesktopWslBackend from "../wsl/DesktopWslBackend.ts";
 import * as DesktopWslEnvironment from "../wsl/DesktopWslEnvironment.ts";
 import * as DesktopRendererHistory from "../telemetry/DesktopRendererHistory.ts";
+import { DesktopHaloWatch } from "../halo/DesktopHaloWatch.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { msg } from "gt-i18n";
 import { m } from "../i18n/messages.ts";
@@ -214,6 +215,8 @@ const startLocalBackend = Effect.gen(function* () {
   const settings = yield* desktopSettings.get;
   const electronProtocol = yield* ElectronProtocol.ElectronProtocol;
   const frontend = yield* DesktopCustomFrontend.DesktopCustomFrontend;
+  const halo = Option.getOrUndefined(yield* Effect.serviceOption(DesktopHaloWatch));
+  const bundledSession = halo?.configuredSession();
   yield* electronProtocol.registerDesktopProtocol({
     custom: frontend.current,
     scheme: ElectronProtocol.getDesktopScheme(environment.isDevelopment),
@@ -221,6 +224,9 @@ const startLocalBackend = Effect.gen(function* () {
       ? { targetOrigin: Option.getOrThrow(environment.devServerUrl) }
       : { assetDirectory: environment.clientAssetsDir }),
     clerkFrontendApiHostname: DesktopClerk.desktopClerkFrontendApiHostname,
+    ...(halo && bundledSession
+      ? { bundled: { session: bundledSession, documentResponse: halo.documentResponse } }
+      : {}),
   });
   yield* installDesktopIpcHandlers();
   yield* logBootstrapInfo("bootstrap ipc handlers registered");
@@ -452,6 +458,16 @@ const startup = Effect.gen(function* () {
     Effect.withSpan("desktop.electron.whenReady"),
     Effect.catchCause((cause) => fatalStartupCause("whenReady", cause)),
   );
+  const halo = Option.getOrUndefined(yield* Effect.serviceOption(DesktopHaloWatch));
+  if (halo) {
+    yield* halo.configure((yield* desktopSettings.get).haloWatchEnabled);
+    if (halo.configuredSession()) {
+      yield* desktopSettings.awaitHaloWatchDisabled.pipe(
+        Effect.andThen(halo.disable),
+        Effect.forkScoped({ startImmediately: true }),
+      );
+    }
+  }
   yield* logStartupInfo("app ready");
   if (environment.platform === "linux") {
     const selectedBackend = yield* safeStorage.selectedStorageBackend;
@@ -492,10 +508,12 @@ const scopedProgram = Effect.scoped(
 
     const shutdown = yield* DesktopShutdown.DesktopShutdown;
     const rendererHistory = yield* DesktopRendererHistory.DesktopRendererHistory;
+    const halo = Option.getOrUndefined(yield* Effect.serviceOption(DesktopHaloWatch));
 
     yield* Effect.addFinalizer(() =>
       // Quit can outrun layer finalizers; stop pooled backends here so they receive SIGTERM before OS teardown.
-      stopAllPoolInstances().pipe(
+      (halo?.revoke ?? Effect.void).pipe(
+        Effect.ensuring(stopAllPoolInstances()),
         Effect.ensuring(rendererHistory.shutdown),
         Effect.ensuring(shutdown.markComplete),
         Effect.withSpan("desktop.app.shutdown"),

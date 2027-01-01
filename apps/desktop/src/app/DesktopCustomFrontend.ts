@@ -12,6 +12,7 @@ import { msg } from "gt-i18n";
 
 import * as ElectronDialog from "../electron/ElectronDialog.ts";
 import { openDevFrontend, type ProxySource } from "../electron/FrontendServer.ts";
+import { DesktopHaloWatch } from "../halo/DesktopHaloWatch.ts";
 import { m } from "../i18n/messages.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopWindow from "../window/DesktopWindow.ts";
@@ -40,11 +41,21 @@ const make = Effect.gen(function* () {
   const settings = yield* DesktopAppSettings.DesktopAppSettings;
   const dialog = yield* ElectronDialog.ElectronDialog;
   const window = yield* DesktopWindow.DesktopWindow;
+  const halo = Option.getOrUndefined(yield* Effect.serviceOption(DesktopHaloWatch));
   const reload = window.runMainContentsCommand("forceReload");
   const watcher = yield* FiberHandle.make<void>();
   const switches = yield* Semaphore.make(1);
   const listeners = new Set<() => void>();
   let current: CustomFrontendSource | undefined;
+  const revoke = halo?.revoke ?? Effect.void;
+
+  const switchFrontend = (selectBundled: boolean, change: Effect.Effect<void>) =>
+    Effect.suspend(() => {
+      if (halo?.configuredSession() && (selectBundled || halo.selectedSession())) {
+        return window.replaceMainFrontend(revoke, change);
+      }
+      return revoke.pipe(Effect.andThen(change), Effect.andThen(reload));
+    });
 
   const notify = Effect.sync(() => {
     for (const listener of listeners) listener();
@@ -125,11 +136,12 @@ const make = Effect.gen(function* () {
       let reopened: Opened | undefined;
       while (!(reopened = yield* open(next.selection))) yield* Effect.sleep("1 second");
       next = reopened;
-      yield* Effect.sync(() => {
-        current = next.source;
-      }).pipe(
-        Effect.andThen(notify),
-        Effect.andThen(reload),
+      yield* switchFrontend(
+        false,
+        Effect.sync(() => {
+          current = next.source;
+        }).pipe(Effect.andThen(notify)),
+      ).pipe(
         switches.withPermits(1),
         Effect.onInterrupt(() => reopened.cancel),
         Effect.withSpan("desktop.customFrontend.reconnect"),
@@ -144,7 +156,12 @@ const make = Effect.gen(function* () {
 
   const start = Effect.gen(function* () {
     const saved = (yield* settings.get).customFrontend;
-    if (!saved) return;
+    if (!saved) {
+      if (halo?.configuredSession()) {
+        yield* switchFrontend(true, Effect.sync(halo.allowBundled));
+      }
+      return;
+    }
     const next = yield* open(saved);
     if (!next) return;
     // A saved directory must still resolve to the path approved by the user.
@@ -154,9 +171,8 @@ const make = Effect.gen(function* () {
       saved.directory !== next.source.assetDirectory
     )
       return;
-    yield* activate(next);
     // The window may already have loaded the bundle while the saved server answered.
-    yield* reload;
+    yield* switchFrontend(false, activate(next));
   }).pipe(switches.withPermits(1));
 
   const choose = Effect.fn("desktop.customFrontend.choose")(
@@ -177,11 +193,23 @@ const make = Effect.gen(function* () {
       }
       if (!(yield* approve(next.selection))) return;
       return yield* Effect.gen(function* () {
-        const saved = yield* settings.setCustomFrontend(next.selection).pipe(Effect.isSuccess);
+        const save = settings.setCustomFrontend(next.selection).pipe(Effect.isSuccess);
+        const change = activate(next).pipe(Effect.andThen(notify));
+        let saved = false;
+        if (halo?.selectedSession()) {
+          yield* switchFrontend(
+            false,
+            Effect.gen(function* () {
+              saved = yield* save;
+              if (saved) yield* change;
+              else halo.allowBundled();
+            }),
+          );
+        } else {
+          saved = yield* save;
+          if (saved) yield* switchFrontend(false, change);
+        }
         if (!saved) return m(msg("Could not save the frontend preference"));
-        yield* activate(next);
-        yield* notify;
-        yield* reload;
       }).pipe(Effect.uninterruptible);
     },
     Effect.scoped,
@@ -189,14 +217,20 @@ const make = Effect.gen(function* () {
   );
 
   const restore = Effect.gen(function* () {
+    const selection = (yield* settings.get).customFrontend;
+    if (!current && selection === null) return;
+    let saved = false;
     // Recovery must work even when the settings file has become unwritable.
-    if (current) {
-      current = undefined;
-      yield* FiberHandle.clear(watcher);
-      yield* reload;
-    }
-    const saved = yield* settings.setCustomFrontend(null).pipe(Effect.isSuccess);
-    yield* notify;
+    yield* switchFrontend(
+      true,
+      Effect.gen(function* () {
+        current = undefined;
+        yield* FiberHandle.clear(watcher);
+        saved = yield* settings.setCustomFrontend(null).pipe(Effect.isSuccess);
+        if (saved) halo?.allowBundled();
+        yield* notify;
+      }),
+    );
     if (!saved) {
       yield* dialog
         .showMessageBox({

@@ -1,8 +1,10 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { DesktopSnapShotId } from "@t3tools/contracts/ipc";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
@@ -306,6 +308,7 @@ function layerTest(input: {
   const layerDesktopAppSettings = Layer.succeed(DesktopAppSettings.DesktopAppSettings, {
     get: Effect.sync(() => desktopSettings),
     getPreferences: Effect.sync(() => desktopSettings),
+    awaitHaloWatchDisabled: Effect.never,
     load: Effect.sync(() => desktopSettings),
     setMainWindowBounds: (bounds, isMaximized) =>
       Effect.gen(function* () {
@@ -457,6 +460,50 @@ const captureOne = DesktopSnapShotId.make("11111111-1111-4111-8111-111111111111"
 const captureTwo = DesktopSnapShotId.make("22222222-2222-4222-8222-222222222222");
 
 describe("DesktopWindow", () => {
+  it.effect("destroys the previous renderer after revocation and before replacing its source", () =>
+    Effect.gen(function* () {
+      const previous = makeFakeBrowserWindow();
+      const replacement = makeFakeBrowserWindow();
+      const mainWindow = yield* Ref.make(Option.some(previous.window));
+      const createCount = yield* Ref.make(0);
+      const revoking = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const order: string[] = [];
+      previous.destroy.mockImplementation(() => {
+        order.push("destroy");
+      });
+      yield* Effect.gen(function* () {
+        const desktopWindow = yield* DesktopWindow.DesktopWindow;
+        const switching = yield* desktopWindow
+          .replaceMainFrontend(
+            Deferred.succeed(revoking, undefined).pipe(Effect.andThen(Deferred.await(release))),
+            Effect.sync(() => {
+              order.push("switch");
+            }),
+          )
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(revoking);
+        assert.deepEqual(order, []);
+        assert.equal(yield* Ref.get(createCount), 0);
+        yield* Deferred.succeed(release, undefined);
+        yield* Fiber.join(switching);
+        assert.deepEqual(order, ["destroy", "switch", "create"]);
+        assert.equal(Option.getOrUndefined(yield* Ref.get(mainWindow)), replacement.window);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            window: replacement.window,
+            createCount,
+            mainWindow,
+            onWindowCreate: Effect.sync(() => {
+              order.push("create");
+            }),
+          }),
+        ),
+      );
+    }),
+  );
+
   it("restores bounds only when the window fits within a connected display", () => {
     const persistedBounds = { x: 2040, y: 80, width: 1320, height: 880 };
     const displays = [
