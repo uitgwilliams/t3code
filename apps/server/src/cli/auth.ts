@@ -1,5 +1,6 @@
 import {
   AuthAccessWriteScope,
+  AuthHaloWatchRowsScope,
   AuthRevokePairingLinkInput,
   AuthStandardClientScopes,
 } from "@t3tools/contracts/auth";
@@ -103,9 +104,24 @@ const tokenOnlyFlag = Flag.Boolean("token-only").pipe(
   Flag.withDefault(false),
 );
 
+class WatchRowsPairingOptionsError extends Schema.TaggedError<WatchRowsPairingOptionsError>()(
+  "WatchRowsPairingOptionsError",
+  {},
+) {
+  override get message() {
+    return "Use --scope halo:watch:rows by itself with --proof-key <Mac client DPoP key thumbprint>.";
+  }
+}
+
 const pairingCreateCommand = Command.make("create", {
   ...authLocationFlags,
-  scopes: authScopesFlag(AuthStandardClientScopes),
+  scopes: authScopesFlag(AuthStandardClientScopes, true),
+  proofKey: Flag.String("proof-key").pipe(
+    Flag.withDescription(
+      "Bind a Watch-rows pairing to the approved Mac client's DPoP key thumbprint.",
+    ),
+    Flag.optional,
+  ),
   ttl: ttlFlag,
   label: labelFlag,
   baseUrl: baseUrlFlag,
@@ -117,13 +133,28 @@ const pairingCreateCommand = Command.make("create", {
       flags,
       (environmentAuth) =>
         Effect.gen(function* () {
-          const issued = yield* environmentAuth.createPairingLink({
-            scopes: flags.scopes,
-            subject: "one-time-token",
-            provenance: EnvironmentAuth.cliPairingProvenance,
+          const options = {
             ...(Option.isSome(flags.ttl) ? { ttl: flags.ttl.value } : {}),
             ...(Option.isSome(flags.label) ? { label: flags.label.value } : {}),
-          });
+          };
+          const watchRows = flags.scopes.includes(AuthHaloWatchRowsScope);
+          const proofKey = Option.getOrUndefined(flags.proofKey);
+          if (
+            watchRows ? flags.scopes.length !== 1 || proofKey === undefined : proofKey !== undefined
+          ) {
+            return yield* new WatchRowsPairingOptionsError();
+          }
+          const issued = yield* proofKey !== undefined
+            ? environmentAuth.issueHaloWatchRowsPairing({
+                ...options,
+                proofKeyThumbprint: proofKey,
+              })
+            : environmentAuth.createPairingLink({
+                ...options,
+                scopes: flags.scopes,
+                subject: "one-time-token",
+                provenance: EnvironmentAuth.cliPairingProvenance,
+              });
           const output = formatIssuedPairingCredential(issued, {
             json: flags.json,
             ...(Option.isSome(flags.baseUrl) ? { baseUrl: flags.baseUrl.value.href } : {}),

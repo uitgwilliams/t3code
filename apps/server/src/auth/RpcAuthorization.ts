@@ -7,6 +7,7 @@ import {
   AuthEnvironmentMaintainScope,
   AuthFilesystemReadScope,
   AuthFilesystemWriteScope,
+  AuthHaloWatchRowsScope,
   AuthDiagnosticsReadScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
@@ -416,11 +417,15 @@ export const layer = (
   scopes: ReadonlyArray<AuthEnvironmentScope>,
   onAuthorized?: (method: string, payload: unknown) => Effect.Effect<void>,
   roleRoutingWrite = false,
+  haloWatchRows = false,
 ) =>
   Layer.succeed(RpcScopeAuthorization)((effect, { rpc, payload }) => {
     const requiredScopes = requiredScopesForRpcCall(rpc._tag, payload);
     const requiredScope = requiredScopes.find((scope) => !scopes.includes(scope));
     if (requiredScope !== undefined) return Effect.fail(rpcAuthorizationError(requiredScope));
+    if (rpc._tag === WS_METHODS.haloWatchRows && !haloWatchRows) {
+      return Effect.fail(rpcAuthorizationError(AuthHaloWatchRowsScope));
+    }
     if (isRoleRoutingMutation(rpc._tag) && !roleRoutingWrite) {
       return Effect.fail(
         new EnvironmentAuthorizationError({

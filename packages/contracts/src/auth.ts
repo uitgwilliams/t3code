@@ -52,6 +52,7 @@ export const AuthClientSessionProvenance = Schema.Struct({
 export type AuthClientSessionProvenance = typeof AuthClientSessionProvenance.Type;
 
 export const AuthOrchestrationReadScope = "orchestration:read" as const;
+export const AuthHaloWatchRowsScope = "halo:watch:rows" as const;
 export const AuthOrchestrationOperateScope = "orchestration:operate" as const;
 export const AuthSettingsWriteScope = "settings:write" as const;
 // Also decides where credentials go: secret providers, references, and key-bearing endpoints.
@@ -73,6 +74,7 @@ export const AuthRelayWriteScope = "relay:write" as const;
 export const AuthRelayConfigureScope = "relay:configure" as const;
 export const AuthEnvironmentScope = Schema.Literals([
   AuthOrchestrationReadScope,
+  AuthHaloWatchRowsScope,
   AuthOrchestrationOperateScope,
   AuthSettingsWriteScope,
   AuthProvidersManageScope,
@@ -137,11 +139,13 @@ const legacyParents: Partial<Record<AuthEnvironmentScope, AuthEnvironmentScope>>
 
 /** Keep permission denials decodable by clients with the original scope enum. */
 export function authScopeRequiredResponse(requiredPermission: AuthEnvironmentScope) {
+  const legacyScope =
+    requiredPermission === AuthHaloWatchRowsScope ? AuthOrchestrationReadScope : requiredPermission;
   return {
     requiredScope:
       requiredPermission === AuthRelayConfigureScope
         ? AuthRelayWriteScope
-        : (legacyParents[requiredPermission] ?? requiredPermission),
+        : (legacyParents[requiredPermission] ?? legacyScope),
     requiredPermission,
   };
 }

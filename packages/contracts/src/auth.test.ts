@@ -127,6 +127,12 @@ describe("authorization grants", () => {
       scope: "access:write",
       expected: false,
     },
+    {
+      label: "no legacy read fallback for Watch rows",
+      session: { authenticated: true, scopes: ["orchestration:read"], auth: {} },
+      scope: "halo:watch:rows",
+      expected: false,
+    },
   ] as const)("sessionGrantsScope accepts $label", ({ session, scope, expected }) => {
     expect(sessionGrantsScope(session, scope)).toBe(expected);
   });
