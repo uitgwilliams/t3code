@@ -5200,6 +5200,7 @@
   "f8fb53241aca51c6": [["kind"], ", ", ["label"]],
   "3bc2316a45168232": ["Preview annotation, ", ["label"]],
   "cebc83d08a9ca1ac": "Output is no longer available.",
+  "8c2544f963b4b855": "Output expired",
   "9a96cfddf03ad9f6": "Tool output image",
   "518ab3d00c796a64": "Search result",
   "772c8a1e8bbce185": ["exit ", { "i": 1, "v": "v" }],

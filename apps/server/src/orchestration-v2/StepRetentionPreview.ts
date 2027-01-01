@@ -1,4 +1,4 @@
-import type { ProjectId } from "@t3tools/contracts/baseSchemas";
+import type { ProjectId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -9,8 +9,8 @@ import { shownThreads } from "./StepRetention.ts";
 
 const PAGE_SIZE = 128;
 const MAX_REFERENCES = 4096;
-const MAX_TOOL_PAYLOAD_BYTES = 1024 ** 2;
-const MIN_OUTPUT_BYTES = 4 * 1024;
+export const MAX_TOOL_PAYLOAD_BYTES = 1024 ** 2;
+export const MIN_OUTPUT_BYTES = 4 * 1024;
 const encodeToolNames = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 export interface StepRetentionPreviewOptions {
@@ -19,9 +19,116 @@ export interface StepRetentionPreviewOptions {
   readonly dynamicToolNames: ReadonlyArray<string>;
 }
 
-export const previewStepRetention = Effect.fn("StepRetention.preview")(function* (
+export const eligibleRetentionThread = (sql: SqlClient.SqlClient, cutoff: string) => sql`
+  CASE WHEN octet_length(thread.payload_json) <= ${MAX_TOOL_PAYLOAD_BYTES}
+  AND json_valid(thread.payload_json) THEN
+  thread.deleted_at IS NULL AND julianday(thread.updated_at) < julianday(${cutoff})
+  AND json_extract(thread.payload_json, '$.settledOverride') IS NOT 'active'
+  AND CASE WHEN thread.archived_at IS NOT NULL
+    THEN julianday(thread.archived_at) < julianday(${cutoff})
+    ELSE julianday(json_extract(thread.payload_json, '$.settledAt')) < julianday(${cutoff})
+  END
+  AND (json_extract(thread.payload_json, '$.unsettledAt') IS NULL
+    OR julianday(json_extract(thread.payload_json, '$.unsettledAt')) < julianday(${cutoff}))
+  AND json_extract(thread.payload_json, '$.lineage.rootThreadId') = thread.thread_id
+  AND json_extract(thread.payload_json, '$.lineage.relationshipToParent') IS NULL
+  AND json_extract(thread.payload_json, '$.lineage.parentThreadId') IS NULL
+  AND json_extract(thread.payload_json, '$.lineage.sideChat') IS NOT 1
+  AND json_extract(thread.payload_json, '$.lineage.workflowStep') IS NOT 1
+  AND json_extract(thread.payload_json, '$.workflowRun') IS NULL
+  AND json_extract(thread.payload_json, '$.forkedFrom') IS NULL
+  AND json_extract(thread.payload_json, '$.delegatedFrom') IS NULL
+  AND json_extract(thread.payload_json, '$.launchedFrom') IS NULL
+  AND json_extract(thread.payload_json, '$.pinnedAt') IS NULL
+  AND json_extract(thread.payload_json, '$.guestShare') IS NULL
+  AND json_extract(thread.payload_json, '$.handoff') IS NULL
+  AND json_extract(thread.payload_json, '$.limitRecovery') IS NULL
+  AND json_extract(thread.payload_json, '$.linkedPullRequest') IS NULL
+  AND json_type(thread.payload_json, '$.pullRequests[0]') IS NULL
+  AND EXISTS (SELECT 1 FROM projection_projects AS project
+    WHERE project.project_id = thread.project_id AND project.deleted_at IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM projection_projects AS role
+    WHERE role.lead_thread_id = thread.thread_id OR role.schedule_holder_thread_id = thread.thread_id)
+  AND EXISTS (SELECT 1 FROM g3_desk_generation_fence WHERE id = 1
+    AND project_id IS NOT thread.project_id
+    AND active_thread_id IS NOT thread.thread_id AND previous_thread_id IS NOT thread.thread_id)
+  AND NOT EXISTS (SELECT 1 FROM g3_desk_retired_threads AS retired WHERE retired.thread_id = thread.thread_id)
+  AND NOT EXISTS (SELECT 1 FROM scheduled_tasks AS task
+    WHERE task.thread_id = thread.thread_id OR task.pending_outcome_thread_id = thread.thread_id)
+  AND NOT EXISTS (SELECT 1 FROM workflow_steps AS step WHERE step.thread_id = thread.thread_id)
+  AND NOT EXISTS (SELECT 1 FROM pending_settle_scripts AS script WHERE script.thread_id = thread.thread_id)
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run
+    WHERE run.thread_id = thread.thread_id AND run.status IN ('preparing', 'queued', 'starting', 'running', 'waiting'))
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns AS turn
+    WHERE turn.thread_id = thread.thread_id AND turn.completed_at IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_nodes AS root
+    INDEXED BY orchestration_v2_projection_nodes_live_idx
+    WHERE root.thread_id = thread.thread_id AND root.kind = 'root_turn'
+      AND root.status IN ('pending', 'starting', 'running', 'waiting'))
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
+    WHERE request.thread_id = thread.thread_id AND request.resolved_at IS NULL)
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox AS effect
+    WHERE effect.thread_id = thread.thread_id AND effect.status NOT IN ('succeeded', 'cancelled'))
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_context_transfers AS transfer
+    WHERE transfer.source_thread_id = thread.thread_id)
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_context_transfers AS transfer
+    WHERE transfer.target_thread_id = thread.thread_id)
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents AS child WHERE child.thread_id = thread.thread_id)
+  AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents AS parent WHERE parent.child_thread_id = thread.thread_id)
+END
+`;
+
+export const eligibleRetentionOutputBytes = (
+  sql: SqlClient.SqlClient,
+  cutoff: string,
+  toolNames: string,
+) => sql`
+  CASE WHEN item.type IN ('command_execution', 'dynamic_tool')
+  AND item.status = 'completed' AND item.inline_work_output = 0 AND item.parent_item_id IS NULL
+  AND julianday(item.updated_at) < julianday(${cutoff})
+  AND octet_length(item.payload_json) > ${MIN_OUTPUT_BYTES}
+  AND octet_length(item.payload_json) <= ${MAX_TOOL_PAYLOAD_BYTES}
+THEN CASE WHEN json_valid(item.payload_json) THEN CASE WHEN
+  json_extract(item.payload_json, '$.type') = item.type
+  AND json_extract(item.payload_json, '$.status') = 'completed'
+  AND json_type(item.payload_json, '$.completedAt') = 'text'
+  AND julianday(json_extract(item.payload_json, '$.completedAt')) < julianday(${cutoff})
+  AND json_type(item.payload_json, '$.output') = 'text'
+  AND json_extract(item.payload_json, '$.outputOmitted') IS NOT 1
+  AND json_extract(item.payload_json, '$.outputExpired') IS NOT 1
+  AND (
+    (item.type = 'command_execution'
+      AND json_type(item.payload_json, '$.exitCode') = 'integer'
+      AND json_extract(item.payload_json, '$.exitCode') = 0
+      AND json_extract(item.payload_json, '$.outputIndicatesFailure') IS NOT 1
+      AND json_extract(item.payload_json, '$.savedOutputPath') IS NULL
+      AND json_extract(item.payload_json, '$.monitor') IS NOT 1
+      AND json_extract(item.payload_json, '$.completionWake') IS NULL)
+    OR (item.type = 'dynamic_tool'
+      AND json_extract(item.payload_json, '$.toolName') IN (SELECT value FROM json_each(${toolNames}))
+      AND json_extract(item.payload_json, '$.toolName') NOT LIKE '%preview_recording_stop'
+      AND json_extract(item.payload_json, '$.viewedImagePath') IS NULL
+      AND substr(ltrim(json_extract(item.payload_json, '$.output'), char(9,10,13,32)), 1, 1) NOT IN ('{', '[', '"'))
+  ) THEN octet_length(json_extract(item.payload_json, '$.output')) END END
+END
+`;
+
+export interface RetentionCandidate {
+  readonly ordinal: number;
+  readonly turn_item_id: TurnItemId;
+  readonly payload_bytes: number;
+  readonly bytes: number | null;
+}
+
+export const scanStepRetention = Effect.fn("StepRetention.scan")(function* <E = never>(
   sql: SqlClient.SqlClient,
   options: StepRetentionPreviewOptions,
+  consume?: (
+    threadId: ThreadId,
+    candidates: ReadonlyArray<RetentionCandidate>,
+    cutoff: string,
+    toolNames: string,
+  ) => Effect.Effect<void, E>,
 ) {
   const cutoff = DateTime.formatIso(DateTime.subtract(yield* DateTime.now, { days: 30 }));
   const toolNames = yield* encodeToolNames(options.dynamicToolNames);
@@ -49,7 +156,7 @@ export const previewStepRetention = Effect.fn("StepRetention.preview")(function*
     const threads = yield* sql<{
       readonly row_id: number;
       readonly updated_at: string;
-      readonly thread_id: string;
+      readonly thread_id: ThreadId;
       readonly eligible: number;
     }>`
         WITH page AS MATERIALIZED (
@@ -61,62 +168,7 @@ export const previewStepRetention = Effect.fn("StepRetention.preview")(function*
           ORDER BY updated_at, rowid LIMIT ${PAGE_SIZE}
         )
         SELECT page.*, thread.thread_id,
-          CASE WHEN octet_length(thread.payload_json) <= ${MAX_TOOL_PAYLOAD_BYTES}
-            AND json_valid(thread.payload_json) THEN
-            thread.deleted_at IS NULL AND julianday(thread.updated_at) < julianday(${cutoff})
-            AND json_extract(thread.payload_json, '$.settledOverride') IS NOT 'active'
-            AND CASE WHEN thread.archived_at IS NOT NULL
-              THEN julianday(thread.archived_at) < julianday(${cutoff})
-              ELSE julianday(json_extract(thread.payload_json, '$.settledAt')) < julianday(${cutoff})
-            END
-            AND (json_extract(thread.payload_json, '$.unsettledAt') IS NULL
-              OR julianday(json_extract(thread.payload_json, '$.unsettledAt')) < julianday(${cutoff}))
-            AND json_extract(thread.payload_json, '$.lineage.rootThreadId') = thread.thread_id
-            AND json_extract(thread.payload_json, '$.lineage.relationshipToParent') IS NULL
-            AND json_extract(thread.payload_json, '$.lineage.parentThreadId') IS NULL
-            AND json_extract(thread.payload_json, '$.lineage.sideChat') IS NOT 1
-            AND json_extract(thread.payload_json, '$.lineage.workflowStep') IS NOT 1
-            AND json_extract(thread.payload_json, '$.workflowRun') IS NULL
-            AND json_extract(thread.payload_json, '$.forkedFrom') IS NULL
-            AND json_extract(thread.payload_json, '$.delegatedFrom') IS NULL
-            AND json_extract(thread.payload_json, '$.launchedFrom') IS NULL
-            AND json_extract(thread.payload_json, '$.pinnedAt') IS NULL
-            AND json_extract(thread.payload_json, '$.guestShare') IS NULL
-            AND json_extract(thread.payload_json, '$.handoff') IS NULL
-            AND json_extract(thread.payload_json, '$.limitRecovery') IS NULL
-            AND json_extract(thread.payload_json, '$.linkedPullRequest') IS NULL
-            AND json_type(thread.payload_json, '$.pullRequests[0]') IS NULL
-            AND EXISTS (SELECT 1 FROM projection_projects AS project
-              WHERE project.project_id = thread.project_id AND project.deleted_at IS NULL)
-            AND NOT EXISTS (SELECT 1 FROM projection_projects AS role
-              WHERE role.lead_thread_id = thread.thread_id OR role.schedule_holder_thread_id = thread.thread_id)
-            AND EXISTS (SELECT 1 FROM g3_desk_generation_fence WHERE id = 1
-              AND project_id IS NOT thread.project_id
-              AND active_thread_id IS NOT thread.thread_id AND previous_thread_id IS NOT thread.thread_id)
-            AND NOT EXISTS (SELECT 1 FROM g3_desk_retired_threads AS retired WHERE retired.thread_id = thread.thread_id)
-            AND NOT EXISTS (SELECT 1 FROM scheduled_tasks AS task WHERE task.project_id = thread.project_id
-              AND (task.thread_id = thread.thread_id OR task.pending_outcome_thread_id = thread.thread_id))
-            AND NOT EXISTS (SELECT 1 FROM workflow_steps AS step WHERE step.thread_id = thread.thread_id)
-            AND NOT EXISTS (SELECT 1 FROM pending_settle_scripts AS script WHERE script.thread_id = thread.thread_id)
-            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runs AS run
-              WHERE run.thread_id = thread.thread_id AND run.status IN ('preparing', 'queued', 'starting', 'running', 'waiting'))
-            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_provider_turns AS turn
-              WHERE turn.thread_id = thread.thread_id AND turn.completed_at IS NULL)
-            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_nodes AS root
-              INDEXED BY orchestration_v2_projection_nodes_live_idx
-              WHERE root.thread_id = thread.thread_id AND root.kind = 'root_turn'
-                AND root.status IN ('pending', 'starting', 'running', 'waiting'))
-            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_runtime_requests AS request
-              WHERE request.thread_id = thread.thread_id AND request.resolved_at IS NULL)
-            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_effect_outbox AS effect
-              WHERE effect.thread_id = thread.thread_id AND effect.status NOT IN ('succeeded', 'cancelled'))
-            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_context_transfers AS transfer
-              WHERE transfer.source_thread_id = thread.thread_id)
-            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_context_transfers AS transfer
-              WHERE transfer.target_thread_id = thread.thread_id)
-            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents AS child WHERE child.thread_id = thread.thread_id)
-            AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_subagents AS parent WHERE parent.child_thread_id = thread.thread_id)
-          END AS eligible
+          ${eligibleRetentionThread(sql, cutoff)} AS eligible
         FROM page JOIN orchestration_v2_projection_threads AS thread ON thread.rowid = page.row_id
         ORDER BY page.updated_at, page.row_id
       `.pipe(NodeSqliteClient.readOnly);
@@ -154,44 +206,14 @@ export const previewStepRetention = Effect.fn("StepRetention.preview")(function*
       }
 
       for (let cursor = start; ;) {
-        const items = yield* sql<{
-          readonly ordinal: number;
-          readonly turn_item_id: string;
-          readonly bytes: number | null;
-        }>`
+        const items = yield* sql<RetentionCandidate>`
             WITH page AS MATERIALIZED (${readPage(cursor)})
-            SELECT page.ordinal, page.turn_item_id,
-              CASE WHEN item.type IN ('command_execution', 'dynamic_tool')
-                AND item.status = 'completed' AND item.inline_work_output = 0 AND page.parent_item_id IS NULL
-                AND julianday(item.updated_at) < julianday(${cutoff})
-                AND octet_length(item.payload_json) > ${MIN_OUTPUT_BYTES}
-                AND octet_length(item.payload_json) <= ${MAX_TOOL_PAYLOAD_BYTES}
-              THEN CASE WHEN json_valid(item.payload_json) THEN CASE WHEN
-                json_extract(item.payload_json, '$.type') = item.type
-                AND json_extract(item.payload_json, '$.status') = 'completed'
-                AND json_type(item.payload_json, '$.completedAt') = 'text'
-                AND julianday(json_extract(item.payload_json, '$.completedAt')) < julianday(${cutoff})
-                AND json_type(item.payload_json, '$.output') = 'text'
-                AND json_extract(item.payload_json, '$.outputOmitted') IS NOT 1
-                AND json_extract(item.payload_json, '$.outputExpired') IS NOT 1
-                AND (
-                  (item.type = 'command_execution'
-                    AND json_type(item.payload_json, '$.exitCode') = 'integer'
-                    AND json_extract(item.payload_json, '$.exitCode') = 0
-                    AND json_extract(item.payload_json, '$.outputIndicatesFailure') IS NOT 1
-                    AND json_extract(item.payload_json, '$.savedOutputPath') IS NULL
-                    AND json_extract(item.payload_json, '$.monitor') IS NOT 1
-                    AND json_extract(item.payload_json, '$.completionWake') IS NULL)
-                  OR (item.type = 'dynamic_tool'
-                    AND json_extract(item.payload_json, '$.toolName') IN (SELECT value FROM json_each(${toolNames}))
-                    AND json_extract(item.payload_json, '$.toolName') NOT LIKE '%preview_recording_stop'
-                    AND json_extract(item.payload_json, '$.viewedImagePath') IS NULL
-                    AND substr(ltrim(json_extract(item.payload_json, '$.output'), char(9,10,13,32)), 1, 1) NOT IN ('{', '[', '"'))
-                ) THEN octet_length(json_extract(item.payload_json, '$.output')) END END
-              END AS bytes
+            SELECT page.ordinal, page.turn_item_id, octet_length(item.payload_json) AS payload_bytes,
+              ${eligibleRetentionOutputBytes(sql, cutoff, toolNames)} AS bytes
             FROM page JOIN orchestration_v2_projection_turn_items AS item ON item.rowid = page.row_id
             ORDER BY page.ordinal, page.turn_item_id
           `.pipe(NodeSqliteClient.readOnly);
+        const candidates: RetentionCandidate[] = [];
         for (const item of items) {
           if (
             item.bytes === null ||
@@ -201,6 +223,10 @@ export const previewStepRetention = Effect.fn("StepRetention.preview")(function*
             continue;
           candidateCount++;
           outputBytes += item.bytes;
+          if (consume !== undefined) candidates.push(item);
+        }
+        if (consume !== undefined && candidates.length > 0) {
+          yield* consume(thread.thread_id, candidates, cutoff, toolNames);
         }
         const last = items.at(-1);
         if (!last || items.length < PAGE_SIZE) break;
@@ -215,3 +241,8 @@ export const previewStepRetention = Effect.fn("StepRetention.preview")(function*
   }
   return { cutoff, candidateCount, outputBytes, threadsOverReferenceLimit, protectionLimitReached };
 });
+
+export const previewStepRetention = (
+  sql: SqlClient.SqlClient,
+  options: StepRetentionPreviewOptions,
+) => scanStepRetention(sql, options);

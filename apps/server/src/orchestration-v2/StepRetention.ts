@@ -95,6 +95,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
   // Deleting a thread frees the recording that a preview_recording_stop result names.
   const unread = sql`status IN ('completed', 'interrupted', 'cancelled')
     AND inline_work_output = 0
+    AND output_expired = 0
     AND NOT (type = 'dynamic_tool'
       AND CASE WHEN json_valid(payload_json)
         THEN COALESCE(json_extract(payload_json, '$.toolName'), '') LIKE '%preview_recording_stop'
@@ -258,7 +259,7 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
             sql`
             UPDATE orchestration_v2_projection_turn_items AS item SET payload_json = ${payload}
             WHERE item.rowid = ${row.row_id} AND item.thread_id = ${threadId}
-              AND item.payload_json = ${row.payload_json} AND ${compactedPast}
+              AND item.output_expired = 0 AND item.payload_json = ${row.payload_json} AND ${compactedPast}
               AND EXISTS (
                 SELECT 1 FROM orchestration_v2_projection_threads AS thread
                 WHERE thread.thread_id = item.thread_id AND NOT ${protectedThread}

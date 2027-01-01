@@ -18,7 +18,7 @@ import type * as Tracer from "effect/Tracer";
 import { vi } from "vite-plus/test";
 
 import * as SqliteClient from "./nodeSqliteClient.ts";
-import { MaintenanceBudget } from "./nodeSqliteClientMaintenance.ts";
+import { MaintenanceBudget, passiveCheckpointOutcome } from "./nodeSqliteClientMaintenance.ts";
 
 const startedWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
 const workerExits = vi.hoisted(() => new WeakMap<NodeWorkerThreads.Worker, Promise<void>>());
@@ -192,6 +192,33 @@ it.effect("gives queued writers priority and rolls back interrupted maintenance"
     ]);
   }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:", maintenance: true }))),
 );
+
+it.effect("rejects a nested maintenance reservation before waiting for its own writer", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const maintenance = SqliteClient.withMaintenance(sql);
+    const work = yield* Effect.forkChild(
+      maintenance(maintenance(sql`SELECT 1`)).pipe(Effect.timeout("1 second"), Effect.flip),
+      { startImmediately: true },
+    );
+    yield* TestClock.adjust("1 second");
+    const error = yield* Fiber.join(work);
+    assert.strictEqual(error._tag, "SqlError");
+    assert.deepStrictEqual(yield* sql`SELECT 1 AS n`, [{ n: 1 }]);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:", maintenance: true }))),
+);
+
+it("counts WAL reset with new pending frames as checkpoint progress", () => {
+  const before = { busy: 0, log: 8_000, checkpointed: 4_000 };
+  assert.strictEqual(
+    passiveCheckpointOutcome({ busy: 0, log: 20, checkpointed: 0 }, before),
+    "passive_progress",
+  );
+  assert.strictEqual(
+    passiveCheckpointOutcome({ busy: 0, log: 8_020, checkpointed: 4_000 }, before),
+    "passive_stalled",
+  );
+});
 
 it.effect("defers to an outside writer with a zero busy timeout", () =>
   Effect.gen(function* () {

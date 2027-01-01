@@ -108,6 +108,7 @@ import {
   turnItemOutputText,
 } from "@t3tools/client-runtime/work-log/item-detail";
 import { useTurnItemDetail } from "../../state/queries";
+import { isToolOutputExpired } from "@t3tools/contracts/orchestrationV2";
 import {
   resolveThreadWorkGroupInitialScroll,
   type ThreadWorkGroupScrollPosition,
@@ -1292,7 +1293,8 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
     isAgentMcpServerOff(noticeSettings, signInNotice.mcpSignIn.server);
   const streamsOutput =
     useCommandOutputStreaming(props.environmentId) &&
-    row.projectedItem.item.type === "command_execution";
+    row.projectedItem.item.type === "command_execution" &&
+    row.projectedItem.item.outputExpired !== true;
   const fetchedDetail = useTurnItemDetail(
     expanded && row.fetchesDetail && !streamsOutput
       ? { environmentId: props.environmentId, row: row.projectedItem }
@@ -1422,7 +1424,8 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   const opensMcpSignIn = mcpSignInTarget !== null && !mcpSignedIn && !mcpTurnedOff;
   // A sign-in notice opens its sheet instead; a nested button would be out of VoiceOver's reach.
   const canExpand = row.canExpand && notifiedSubagentThreadId === undefined && !opensMcpSignIn;
-  const fetchedItem = fetchedDetail.data?.item ?? null;
+  const expired = isToolOutputExpired(row.projectedItem.item);
+  const fetchedItem = expired ? null : (fetchedDetail.data?.item ?? null);
   const fetchedReasoning = fetchedItem?.type === "reasoning" ? fetchedItem : null;
   const reasoningText = reasoning
     ? fetchedReasoning !== null
@@ -1472,22 +1475,24 @@ const ThreadWorkLogRow = function ThreadWorkLogRow(
   const fetchedOutput =
     !expanded || streamsOutput || reasoning !== null
       ? null
-      : shownItem.type === "file_search" || shownItem.type === "web_search"
-        ? turnItemOutputText(shownItem)
-        : fetchedItem
-          ? (turnItemOutputText(fetchedItem) ??
-            (fetchedItem.type === "notification"
-              ? fetchedItem.summary
-              : fullDetail || outputImages.length > 0 || viewedImagePath
-                ? null
-                : gt`No output.`))
-          : fetchedDetail.error
-            ? gt`Couldn't load output: ${{ error: fetchedDetail.error }}`
-            : row.fetchesDetail
-              ? fetchedDetail.data
-                ? gt`Output is no longer available.`
-                : gt`Loading output…`
-              : null;
+      : expired
+        ? gt`Output expired`
+        : shownItem.type === "file_search" || shownItem.type === "web_search"
+          ? turnItemOutputText(shownItem)
+          : fetchedItem
+            ? (turnItemOutputText(fetchedItem) ??
+              (fetchedItem.type === "notification"
+                ? fetchedItem.summary
+                : fullDetail || outputImages.length > 0 || viewedImagePath
+                  ? null
+                  : gt`No output.`))
+            : fetchedDetail.error
+              ? gt`Couldn't load output: ${{ error: fetchedDetail.error }}`
+              : row.fetchesDetail
+                ? fetchedDetail.data
+                  ? gt`Output is no longer available.`
+                  : gt`Loading output…`
+                : null;
   const exitLine =
     failedExitCode === null ? null : (
       <Text className="mt-1.5 font-mono text-2xs leading-normal text-danger-foreground">

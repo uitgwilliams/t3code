@@ -1,9 +1,10 @@
 import type { AssetResource } from "@t3tools/contracts/assets";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
-import type {
-  OrchestrationV2FileSearchResult,
-  OrchestrationV2ThreadReference,
-  OrchestrationV2TurnItem,
+import {
+  isToolOutputExpired,
+  type OrchestrationV2FileSearchResult,
+  type OrchestrationV2ThreadReference,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import { commandItemOutput } from "@t3tools/shared/commandOutput";
 import { MCP_APP_OUTPUT_KEY } from "@t3tools/shared/mcpApp";
@@ -364,10 +365,12 @@ const LIVE_TURN_ITEM_STATUSES: ReadonlySet<OrchestrationV2TurnItem["status"]> = 
  * again when it finishes, not on every update.
  */
 export function turnItemDetailRevision(item: OrchestrationV2TurnItem): string {
+  if (isToolOutputExpired(item)) return "expired";
   return LIVE_TURN_ITEM_STATUSES.has(item.status) ? "live" : DateTime.formatIso(item.updatedAt);
 }
 
 export function turnItemNeedsDetailFetch(item: OrchestrationV2TurnItem): boolean {
+  if (isToolOutputExpired(item)) return false;
   switch (item.type) {
     case "reasoning":
       return item.textOmitted === true;
@@ -650,6 +653,7 @@ export function fileSearchFailureText(
 }
 
 export function turnItemOutputText(item: OrchestrationV2TurnItem): string | null {
+  if (isToolOutputExpired(item)) return null;
   switch (item.type) {
     case "notification":
       return item.detail?.trim() || null;
@@ -688,6 +692,7 @@ export function turnItemOutputImages(
 ): ReadonlyArray<Extract<AssetResource, { readonly _tag: "tool-output-image" }>> {
   if (
     item.type !== "dynamic_tool" ||
+    item.outputExpired === true ||
     item.outputOmitted === true ||
     viewedImagePreviewPath(item.viewedImagePath) !== undefined
   ) {
@@ -702,6 +707,7 @@ export function turnItemOutputImages(
 }
 
 export function turnItemHasDetail(item: OrchestrationV2TurnItem): boolean {
+  if (isToolOutputExpired(item)) return true;
   switch (item.type) {
     case "reasoning":
       return item.text.trim().length > 0 || item.textOmitted === true;

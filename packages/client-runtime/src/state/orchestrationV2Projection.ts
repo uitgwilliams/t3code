@@ -3,6 +3,7 @@ import type { MessageId, PlanId, TurnItemId } from "@t3tools/contracts/baseSchem
 import {
   applyOrchestrationV2ThreadVisit,
   isQueuedProviderThreadPlaceholder,
+  isToolOutputExpired,
   type OrchestrationV2DomainEvent,
   type OrchestrationV2Run,
   type OrchestrationV2ThreadProjection,
@@ -564,9 +565,12 @@ export function applyOrchestrationV2ProjectionEvent(
     case "plan.updated":
       return { ...base, plans: upsertEntity(base.plans, event.payload) };
     case "turn-item.updated": {
-      let payload = restoreTurnItemBodies(event.payload, latestBodies(projection));
-      const itemIndex = findLastIdIndex(projection.turnItems, payload.id);
+      const itemIndex = findLastIdIndex(projection.turnItems, event.payload.id);
       const previous = itemIndex === -1 ? undefined : projection.turnItems[itemIndex];
+      if (previous !== undefined && isToolOutputExpired(previous)) return projection;
+      let payload = isToolOutputExpired(event.payload)
+        ? event.payload
+        : restoreTurnItemBodies(event.payload, latestBodies(projection));
       const deferredWork = previous?.deferredWork;
       if (deferredWork !== undefined) payload = { ...payload, deferredWork };
       if (

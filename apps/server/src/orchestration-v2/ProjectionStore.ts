@@ -21,6 +21,7 @@ import { pendingGuestMessageCount } from "@t3tools/contracts/guestShare";
 import {
   isIntermediateCheckpointBaseline,
   isOrchestrationV2WorkActive,
+  isToolOutputExpired,
   findProviderHandoffAtRewindBoundary,
   applyOrchestrationV2ThreadVisit,
   idleCompactionOf,
@@ -1461,10 +1462,22 @@ export class ProviderBatchProjectionState extends Context.Reference<
   defaultValue: () => undefined,
 }) {}
 
-const threadTouch = (sql: SqlClient.SqlClient, threadId: ThreadId, updatedAt: string) => sql`
+const threadTouch = (
+  sql: SqlClient.SqlClient,
+  threadId: ThreadId,
+  updatedAt: string,
+  itemId?: TurnItemId,
+) => sql`
   UPDATE orchestration_v2_projection_threads
   SET updated_at = ${updatedAt}
   WHERE thread_id = ${threadId}
+  ${
+    itemId === undefined
+      ? sql``
+      : sql`AND NOT EXISTS (
+    SELECT 1 FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${itemId} AND output_expired = 1
+  )`
+  }
 `;
 
 export const ORCHESTRATION_V2_PROJECTION_SCHEMA_VERSION = 2;
@@ -4507,7 +4520,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 status,
                 updated_at,
                 payload_json,
-                inline_work_output
+                inline_work_output,
+                output_expired
               )
             `;
               const row = sql`
@@ -4530,7 +4544,8 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     homeWidgetIdFromToolItem(event.payload) !== undefined)
                     ? 1
                     : 0
-                }
+                },
+                ${event.cleanup === true && isToolOutputExpired(event.payload) ? 1 : 0}
             `;
               const full = sql`
               ON CONFLICT(turn_item_id)
@@ -4546,7 +4561,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                 status = excluded.status,
                 updated_at = excluded.updated_at,
                 payload_json = excluded.payload_json,
-                inline_work_output = excluded.inline_work_output
+                inline_work_output = excluded.inline_work_output,
+                output_expired = excluded.output_expired
+              WHERE output_expired = 0
             `;
               if (canRepeatPayload(payload)) {
                 const active = isOrchestrationV2WorkActive(event.payload.status);
@@ -4562,8 +4579,9 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
                     inline_work_output = excluded.inline_work_output,`
                     }
                     updated_at = excluded.updated_at,
-                    payload_json = excluded.payload_json
-                  WHERE thread_id IS excluded.thread_id
+                    payload_json = excluded.payload_json,
+                    output_expired = excluded.output_expired
+                  WHERE output_expired = 0 AND thread_id IS excluded.thread_id
                     AND run_id IS excluded.run_id
                     AND node_id IS excluded.node_id
                     AND provider_thread_id IS excluded.provider_thread_id
@@ -4801,7 +4819,15 @@ export const layer: Layer.Layer<ProjectionStoreV2, never, ProjectionStoreService
           ) {
             const updatedAt = yield* encodeThreadUpdatedAt(event.occurredAt);
             if (batch !== undefined) batch.threadTouches.set(event.threadId, updatedAt);
-            else writes.push(threadTouch(sql, event.threadId, updatedAt));
+            else
+              writes.push(
+                threadTouch(
+                  sql,
+                  event.threadId,
+                  updatedAt,
+                  event.type === "turn-item.updated" ? event.payload.id : undefined,
+                ),
+              );
           }
           if (pending === undefined || writes.length >= 64) yield* sql.batch(writes.splice(0));
         },

@@ -1,5 +1,6 @@
 import {
   CommandId,
+  EventId,
   ProviderThreadId,
   RunAttemptId,
   RunId,
@@ -18,6 +19,7 @@ import {
   OrchestrationV2ProviderGoal,
   OrchestrationV2ProviderThreadNativeMetadata,
   OrchestrationV2StoredEvent,
+  isToolOutputExpired,
 } from "@t3tools/contracts/orchestrationV2";
 import { ProviderUserInputAnswers } from "@t3tools/contracts/providerPolicy";
 import { ThreadTokenUsageSnapshot } from "@t3tools/contracts/providerRuntime";
@@ -59,6 +61,24 @@ import * as SwitchFence from "./SwitchFence.ts";
 import { DeskError } from "../desk/DeskError.ts";
 import { DeskDispatchCommitGuard } from "../desk/DeskFence.ts";
 import type { ServerEnvironmentIdentity } from "../environment/ServerEnvironment.ts";
+import { eligibleRetentionThread, MAX_TOOL_PAYLOAD_BYTES } from "./StepRetentionPreview.ts";
+
+const TOOL_OUTPUT_EXPIRY_POLICY_VERSION = 1;
+export const TOOL_OUTPUT_EXPIRY_BATCH_ITEMS = 16;
+export const TOOL_OUTPUT_EXPIRY_BATCH_BYTES = 256 * 1024;
+
+type ExpiryItem = {
+  readonly originalJson: string;
+  readonly item: OrchestrationV2TurnItem;
+};
+
+type ExpiryBatch = {
+  readonly projectId: ProjectId;
+  readonly threadId: ThreadId;
+  readonly cutoff: string;
+  readonly items: ReadonlyArray<ExpiryItem>;
+  readonly enabled: () => boolean;
+};
 
 type SwitchFenceCommit = { readonly request: SwitchApplyInput } & (
   | { readonly probeBackgroundWork: SwitchFence.BackgroundWorkProbe }
@@ -312,6 +332,7 @@ export interface EventSinkV2Shape {
     },
     EventSinkV2Error
   >;
+  readonly expireToolOutput: (batch: ExpiryBatch) => Effect.Effect<number, EventSinkV2Error>;
   /** Commits only if the stored subagent still equals expected. */
   readonly writeIfSubagentUnchanged: (input: {
     readonly expected: OrchestrationV2Subagent;
@@ -780,6 +801,11 @@ const layerBase: Layer.Layer<
       };
     });
 
+    const storedItemExpired = (itemId: OrchestrationV2TurnItem["id"]) => sql`EXISTS (
+      SELECT 1 FROM orchestration_v2_projection_turn_items
+      WHERE turn_item_id = ${itemId} AND output_expired = 1
+    )`;
+
     const normalizeEvents = (
       events: ReadonlyArray<OrchestrationV2DomainEvent>,
       moveTurnItemToEnd?: OrchestrationV2TurnItem["id"],
@@ -795,12 +821,19 @@ const layerBase: Layer.Layer<
       return Effect.forEach(
         events,
         (input) =>
-          Effect.gen(function* (): Effect.fn.Return<OrchestrationV2DomainEvent, unknown> {
+          Effect.gen(function* (): Effect.fn.Return<
+            OrchestrationV2DomainEvent | undefined,
+            unknown
+          > {
             const event = yield* keepNewerContextUsage(
               yield* keepRecordedAnswer(input),
               keepStoredContextUsage,
             );
             if (event.type !== "turn-item.updated") return event;
+            const [stored] = yield* sql<{ readonly expired: number }>`
+              SELECT ${storedItemExpired(event.payload.id)} AS expired
+            `;
+            if (stored?.expired === 1) return undefined;
             const payload = yield* turnItemPositions.normalize(
               event.payload,
               event.payload.runId === null ? undefined : runOrdinals.get(event.payload.runId),
@@ -809,7 +842,7 @@ const layerBase: Layer.Layer<
             return { ...event, payload };
           }),
         { concurrency: 1 },
-      );
+      ).pipe(Effect.map((normalized) => normalized.filter((event) => event !== undefined)));
     };
 
     const applyStoredEvents =
@@ -1009,7 +1042,9 @@ const layerBase: Layer.Layer<
             position?.ordinal,
             input.skipUnchangedNode,
             input.decoded,
-            RunEndNodes.revivesEndedNode(sql, event),
+            event.type === "turn-item.updated"
+              ? storedItemExpired(event.payload.id)
+              : RunEndNodes.revivesEndedNode(sql, event),
           );
           const projections = yield* projectionStore.prepareProgress(
             event,
@@ -1371,6 +1406,136 @@ const layerBase: Layer.Layer<
         input.events,
       );
     });
+
+    const expireToolOutput = Effect.fn("orchestrationV2.EventSink.expireToolOutput")(
+      function* (batch: ExpiryBatch) {
+        const { threadId, projectId, cutoff, enabled } = batch;
+        const bytes = batch.items.reduce(
+          (sum, row) => sum + Buffer.byteLength(row.originalJson),
+          0,
+        );
+        if (batch.items.length === 0 || !enabled()) return 0;
+        if (
+          batch.items.length > TOOL_OUTPUT_EXPIRY_BATCH_ITEMS ||
+          bytes >
+            (batch.items.length === 1 ? MAX_TOOL_PAYLOAD_BYTES : TOOL_OUTPUT_EXPIRY_BATCH_BYTES)
+        ) {
+          return yield* new EventSinkWriteError({
+            eventCount: batch.items.length,
+            cause: "Tool output expiry quantum exceeds its budget",
+          });
+        }
+        const prepared = yield* Effect.forEach(
+          batch.items,
+          Effect.fnUntraced(function* ({ item, originalJson }: ExpiryItem) {
+            if (
+              (item.type !== "command_execution" && item.type !== "dynamic_tool") ||
+              isToolOutputExpired(item) ||
+              typeof item.output !== "string"
+            ) {
+              return yield* new EventSinkWriteError({
+                eventCount: batch.items.length,
+                cause: "Invalid tool output expiry item",
+              });
+            }
+            const { output: _removed, outputOmitted: _omitted, ...call } = item;
+            const tombstone = { ...call, outputExpired: true } as const;
+            const event = {
+              id: EventId.make(`tool-output-expiry:${item.id}`),
+              type: "turn-item.updated",
+              cleanup: true,
+              threadId,
+              ...(item.runId === null ? {} : { runId: item.runId }),
+              ...(item.nodeId === null ? {} : { nodeId: item.nodeId }),
+              payload: tombstone,
+            } satisfies Omit<
+              Extract<OrchestrationV2DomainEvent, { type: "turn-item.updated" }>,
+              "occurredAt"
+            >;
+            const retainedJson = yield* ProjectionStore.encodeTurnItemPayload(tombstone);
+            return {
+              event,
+              originalJson,
+              reclaimed: Buffer.byteLength(originalJson) - Buffer.byteLength(retainedJson),
+            };
+          }),
+        );
+        const commit = Effect.gen(function* () {
+          if (!enabled()) return { storedEvents: [], outcomes: [] };
+          const [thread] = yield* sql<{ readonly eligible: number }>`
+            SELECT ${eligibleRetentionThread(sql, cutoff)} AND NOT EXISTS (
+              SELECT 1 FROM orchestration_v2_projection_threads AS fork
+              WHERE (CASE WHEN json_valid(fork.payload_json)
+                THEN json_extract(fork.payload_json, '$.forkedFrom.type') END) = 'run'
+                AND (CASE WHEN json_valid(fork.payload_json)
+                  THEN json_extract(fork.payload_json, '$.forkedFrom.threadId') END) = ${threadId}
+            ) AS eligible
+            FROM orchestration_v2_projection_threads AS thread
+            WHERE thread.thread_id = ${threadId} AND thread.project_id = ${projectId}
+          `;
+          if (thread?.eligible !== 1) return { storedEvents: [], outcomes: [] };
+
+          const events: (typeof prepared)[number]["event"][] = [];
+          let reclaimed = 0;
+          for (const replacement of prepared) {
+            const { event, originalJson } = replacement;
+            const rows = yield* sql`
+              SELECT 1 FROM orchestration_v2_projection_turn_items AS item
+              WHERE item.turn_item_id = ${event.payload.id} AND item.thread_id = ${threadId}
+                AND item.output_expired = 0 AND item.status = 'completed'
+                AND item.inline_work_output = 0 AND item.parent_item_id IS NULL
+                AND item.ordinal = ${event.payload.ordinal} AND item.type = ${event.payload.type}
+                AND julianday(item.updated_at) < julianday(${cutoff})
+                AND item.payload_json = ${originalJson}
+                AND NOT EXISTS (SELECT 1 FROM orchestration_v2_projection_turn_items AS child
+                  WHERE child.parent_item_id = item.turn_item_id)
+            `;
+            if (rows.length === 0) continue;
+            events.push(event);
+            reclaimed += replacement.reclaimed;
+          }
+          if (events.length === 0 || !enabled()) return { storedEvents: [], outcomes: [] };
+          const now = yield* DateTime.now;
+          // These replace existing positions. Position normalization can move old imported items.
+          const result = yield* appendAndApply({
+            events: events.map((event) => ({ ...event, occurredAt: now })),
+          });
+          yield* sql`
+            INSERT INTO g3_tool_output_expiry_receipt
+              (id, expired_at, policy_version, item_count, reclaimed_payload_bytes)
+            VALUES (1, ${DateTime.formatIso(now)}, ${TOOL_OUTPUT_EXPIRY_POLICY_VERSION}, ${events.length}, ${reclaimed})
+            ON CONFLICT (id) DO UPDATE SET
+              expired_at = excluded.expired_at, policy_version = excluded.policy_version,
+              item_count = excluded.item_count, reclaimed_payload_bytes = excluded.reclaimed_payload_bytes
+          `;
+          return result;
+        });
+        return yield* publishInOrder(
+          (takeLane, restore) =>
+            sql
+              .withTransaction(
+                restore(
+                  commit.pipe(
+                    Effect.tap(({ storedEvents }) =>
+                      storedEvents.length === 0 ? Effect.void : takeLane,
+                    ),
+                    Effect.tap(({ storedEvents }) =>
+                      storedEvents.length === 0 || enabled() ? Effect.void : Effect.interrupt,
+                    ),
+                  ),
+                ),
+              )
+              .pipe(NodeSqliteClient.withMaintenance(sql, restore)),
+          ({ storedEvents, outcomes }) => publishStoredEvents(storedEvents, outcomes),
+        ).pipe(Effect.map(({ storedEvents }) => storedEvents.length));
+      },
+      (effect, batch) =>
+        effect.pipe(
+          Effect.mapError(
+            (cause) => new EventSinkWriteError({ eventCount: batch.items.length, cause }),
+          ),
+        ),
+    );
 
     const writeIfSubagentUnchangedEffect = Effect.fn(
       "orchestrationV2.EventSink.writeIfSubagentUnchanged",
@@ -2137,6 +2302,7 @@ const layerBase: Layer.Layer<
     return EventSinkV2.of({
       consumeProviderEvents: coordinator.consume,
       withProviderBatch,
+      expireToolOutput,
       createReservedNativeRequest,
       lookupReservedNativeRequest,
       write: (input) =>

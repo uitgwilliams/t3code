@@ -6201,6 +6201,7 @@
   "f8fb53241aca51c6": [["kind"], ", ", ["label"]],
   "3bc2316a45168232": ["Adnotacja podglądu, ", ["label"]],
   "cebc83d08a9ca1ac": "Wyjście nie jest już dostępne.",
+  "8c2544f963b4b855": "Dane wyjściowe wygasły",
   "9a96cfddf03ad9f6": "Obraz wyjścia narzędzia",
   "518ab3d00c796a64": "Wynik wyszukiwania",
   "772c8a1e8bbce185": ["exit ", { "i": 1, "v": "v" }],

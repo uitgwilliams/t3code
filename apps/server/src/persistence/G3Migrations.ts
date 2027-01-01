@@ -51,6 +51,7 @@ export const g3MigrationEntries = [
     "OpenCodePrivateAdmissions",
     () => import("./G3Migrations/016_OpenCodePrivateAdmissions.ts"),
   ],
+  [17, "ToolOutputRetention", () => import("./G3Migrations/017_ToolOutputRetention.ts")],
 ] as const;
 
 // G3 builds before g3_sql_migrations recorded ProjectLeadThread as upstream 121. That receipt stays

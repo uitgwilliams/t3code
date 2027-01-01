@@ -37,7 +37,10 @@ it.effect("upgrades from G3 migration 015 to 016 and creates table on fresh data
   Effect.gen(function* () {
     yield* Effect.gen(function* () {
       yield* makeMigrations(migrationEntries, g3MigrationEntries.slice(0, 15)).runMigrations();
-      assert.deepStrictEqual(yield* runMigrations(), [[16, "OpenCodePrivateAdmissions"]]);
+      assert.deepStrictEqual(yield* runMigrations(), [
+        [16, "OpenCodePrivateAdmissions"],
+        [17, "ToolOutputRetention"],
+      ]);
       yield* checkTable;
       assert.isFalse((yield* checkMigrations()).pending);
       assert.deepStrictEqual(yield* runMigrations(), []);

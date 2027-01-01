@@ -267,9 +267,11 @@ export const make = Effect.gen(function* () {
           const tail = tails.get(key) ?? finished.get(key);
           if (settled !== undefined) {
             const output =
-              settled.output === undefined && tail !== undefined
-                ? { text: tail.text, truncated: tail.truncated }
-                : persistedCommandOutput(commandItemOutput(settled));
+              settled.outputExpired === true
+                ? { text: "", truncated: false }
+                : settled.output === undefined && tail !== undefined
+                  ? { text: tail.text, truncated: tail.truncated }
+                  : persistedCommandOutput(commandItemOutput(settled));
             if (settledAtSubscribe) {
               observeRead?.("command", [{ ...settled, output: output.text }]);
             }

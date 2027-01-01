@@ -36,6 +36,7 @@ import * as HostProcess from "./HostProcess.ts";
 import {
   MAINTENANCE_GAP_MS,
   MaintenanceBudget,
+  passiveCheckpointOutcome,
   type WalFrames,
 } from "./nodeSqliteClientMaintenance.ts";
 
@@ -78,6 +79,7 @@ const monotonicMs = (clock: Clock.Clock) => Number(clock.monotonicTimeNanosUnsaf
 interface MaintenanceAccess {
   readonly run: <A, E, R>(
     effect: Effect.Effect<A, E, R>,
+    restoreWait?: typeof Effect.interruptible,
   ) => Effect.Effect<A, E | SqlError.SqlError, R>;
   readonly sample: Effect.Effect<void>;
 }
@@ -93,9 +95,9 @@ const MaintenanceWriter = Context.Reference<
 
 /** Runs one maintenance quantum, waiting outside the writer permit when admission is deferred. */
 export const withMaintenance =
-  (sql: Client.SqlClient) =>
+  (sql: Client.SqlClient, restoreWait?: typeof Effect.interruptible) =>
   <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | SqlError.SqlError, R> =>
-    maintenanceClients.get(sql)?.run(effect) ?? effect;
+    maintenanceClients.get(sql)?.run(effect, restoreWait) ?? effect;
 
 export const sampleMaintenanceMetrics = (sql: Client.SqlClient): Effect.Effect<void> =>
   maintenanceClients.get(sql)?.sample ?? Effect.void;
@@ -1324,14 +1326,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
         const outcome = frames === undefined ? "unavailable" : noop?.busy ? "noop_busy" : "noop_ok";
         checkpointOutcomes.updateUnsafe(outcome, metricsContext);
         if (passive !== undefined) {
-          const outcome = passive.busy
-            ? "passive_busy"
-            : passive.log <= passive.checkpointed
-              ? "passive_drained"
-              : passive.checkpointed > (noop?.checkpointed ?? 0)
-                ? "passive_progress"
-                : "passive_stalled";
-          checkpointOutcomes.updateUnsafe(outcome, metricsContext);
+          checkpointOutcomes.updateUnsafe(passiveCheckpointOutcome(passive, noop), metricsContext);
         }
       },
     );
@@ -1586,8 +1581,12 @@ const make = Effect.fn("makeWithDatabase")(function* (
     let nextRecoverySample = 0;
     const run = Effect.fn("SqliteClient.maintenanceQuantum")(function* <A, E, R>(
       effect: Effect.Effect<A, E, R>,
+      restoreWait: typeof Effect.interruptible = (wait) => wait,
     ) {
-      if (Option.isSome(yield* Effect.serviceOption(client.transactionService))) {
+      if (
+        (yield* Effect.withFiber((fiber) => Effect.succeed(ownMaintenance(fiber)))) ||
+        Option.isSome(yield* Effect.serviceOption(client.transactionService))
+      ) {
         return yield* failed(
           undefined,
           "SQLite maintenance requires its own writer permit",
@@ -1671,7 +1670,9 @@ const make = Effect.fn("makeWithDatabase")(function* (
           nextRecoverySample = now + RECOVERY_SAMPLE_MS;
           checkpointAfterWrite?.();
         }
-        yield* Effect.sleep(Math.max(MAINTENANCE_GAP_MS, budget.notBefore - now) + jitter);
+        yield* restoreWait(
+          Effect.sleep(Math.max(MAINTENANCE_GAP_MS, budget.notBefore - now) + jitter),
+        );
       }
     });
     maintenanceClients.set(client, {

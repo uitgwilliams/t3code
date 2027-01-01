@@ -9,6 +9,15 @@ export interface WalFrames {
   readonly checkpointed: number;
 }
 
+export function passiveCheckpointOutcome(passive: WalFrames, noop: WalFrames | undefined) {
+  if (passive.busy) return "passive_busy";
+  if (passive.log <= passive.checkpointed) return "passive_drained";
+  if (passive.log < (noop?.log ?? 0) || passive.checkpointed > (noop?.checkpointed ?? 0)) {
+    return "passive_progress";
+  }
+  return "passive_stalled";
+}
+
 export class MaintenanceBudget {
   notBefore = 0;
   private overruns = 0;

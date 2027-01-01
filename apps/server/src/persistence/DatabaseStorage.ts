@@ -21,7 +21,10 @@ import * as SqlClient from "effect/sql/SqlClient";
 
 import { resolveHostCliCommand } from "../cli/invocation.ts";
 import * as ServerConfig from "../config.ts";
+import { EventSinkV2 } from "../orchestration-v2/EventSink.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
+import { layerEventSink } from "../orchestration-v2/runtimeLayer.ts";
+import { expireOldToolOutput } from "../orchestration-v2/StepRetentionExpiry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
 import { forkParked } from "../serverActivation.ts";
@@ -59,6 +62,7 @@ const formatGiB = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GiB`;
 const make = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
   const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+  const sink = yield* EventSinkV2;
   const settings = yield* ServerSettings.ServerSettingsService;
   const config = yield* ServerConfig.ServerConfig;
   const fs = yield* FileSystem.FileSystem;
@@ -164,9 +168,9 @@ const make = Effect.gen(function* () {
           const pages = Math.min(batch, (yield* freePages) - reserve);
           if (pages <= 0) return 0;
           const rows = yield* sql.unsafe(`PRAGMA incremental_vacuum(${pages})`);
-          reclaimed += rows.length;
           return rows.length;
         }).pipe(sql.withTransaction, NodeSqliteClient.withMaintenance(sql));
+        reclaimed += freed;
         if (freed < batch) break;
       }
     }).pipe(
@@ -199,7 +203,41 @@ const make = Effect.gen(function* () {
       Effect.gen(function* () {
         // Subscribed before the read, so a change between the two is not missed.
         const changes = yield* settings.subscribeChanges;
-        const { deleteOldToolCalls } = yield* settings.getSettings;
+        const { deleteOldToolCalls, toolOutputRetention } = yield* settings.getSettings;
+        if (!deleteOldToolCalls && toolOutputRetention !== null) {
+          let enabled = true;
+          const expiredOutputCount = yield* expireOldToolOutput(
+            sql,
+            sink,
+            toolOutputRetention,
+            () => enabled,
+            betweenPages,
+          ).pipe(
+            Effect.raceFirst(
+              changes.pipe(
+                Stream.filter(
+                  ({ deleteOldToolCalls, toolOutputRetention: next }) =>
+                    deleteOldToolCalls ||
+                    next === null ||
+                    next.projectId !== toolOutputRetention.projectId ||
+                    next.dynamicToolNames.length !== toolOutputRetention.dynamicToolNames.length ||
+                    next.dynamicToolNames.some(
+                      (name, index) => name !== toolOutputRetention.dynamicToolNames[index],
+                    ),
+                ),
+                Stream.tap(() =>
+                  Effect.sync(() => {
+                    enabled = false;
+                  }),
+                ),
+                Stream.concat(Stream.never),
+                Stream.runHead,
+                Effect.as(0),
+              ),
+            ),
+          );
+          return { ...NO_STEPS_PRUNED, expiredOutputCount };
+        }
         if (!deleteOldToolCalls || databaseBytes - reclaimableBytes < MIN_BYTES_TO_PRUNE_STEPS)
           return NO_STEPS_PRUNED;
         // A pass can take hours at this pace, so turning the setting off ends it.
@@ -319,4 +357,4 @@ const make = Effect.gen(function* () {
   });
 });
 
-export const layer = Layer.effect(DatabaseStorage, make);
+export const layer = Layer.effect(DatabaseStorage, make).pipe(Layer.provide(layerEventSink));

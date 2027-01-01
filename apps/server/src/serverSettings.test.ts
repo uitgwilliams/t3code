@@ -262,6 +262,37 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
     ),
   );
 
+  it.effect(
+    "keeps tool output retention off for older settings and persists a separate opt-in",
+    () =>
+      Effect.gen(function* () {
+        const service = yield* ServerSettingsModule.ServerSettingsService;
+        const config = yield* ServerConfig.ServerConfig;
+        const fs = yield* FileSystem.FileSystem;
+        yield* fs.writeFileString(config.settingsPath, '{"deleteOldToolCalls":true}');
+        assert.isNull((yield* service.getSettings).toolOutputRetention);
+
+        const toolOutputRetention = {
+          projectId: ProjectId.make("retention-project"),
+          dynamicToolNames: ["read_text"],
+        };
+        const optedIn = yield* service.updateSettings({ toolOutputRetention });
+        assert.deepStrictEqual(optedIn.toolOutputRetention, toolOutputRetention);
+        assert.isTrue(optedIn.deleteOldToolCalls);
+        const persisted = yield* decodeServerSettingsJson(
+          yield* fs.readFileString(config.settingsPath),
+        );
+        assert.deepStrictEqual(persisted.toolOutputRetention, toolOutputRetention);
+
+        yield* service.updateSettings({ toolOutputRetention: null });
+        const optedOut = yield* decodeServerSettingsJson(
+          yield* fs.readFileString(config.settingsPath),
+        );
+        assert.isNull(optedOut.toolOutputRetention);
+        assert.isTrue(optedOut.deleteOldToolCalls);
+      }).pipe(Effect.provide(layerServerSettings())),
+  );
+
   it.effect("migrates saved token delivery to paragraph buffering without resetting settings", () =>
     Effect.gen(function* () {
       const config = yield* ServerConfig.ServerConfig;
