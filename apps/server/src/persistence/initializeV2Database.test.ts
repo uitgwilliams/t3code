@@ -145,7 +145,7 @@ it.effect("includes committed WAL data and does not publish a failed snapshot", 
             .map((row) => row.text),
           ["committed"],
         );
-        assert.deepEqual(copy.prepare("PRAGMA auto_vacuum").get(), { auto_vacuum: 2 });
+        assert.deepEqual(copy.prepare("PRAGMA auto_vacuum").get(), { auto_vacuum: 0 });
         assert.deepEqual(copy.prepare("PRAGMA freelist_count").get(), { freelist_count: 0 });
       } finally {
         copy.close();

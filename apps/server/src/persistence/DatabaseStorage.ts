@@ -15,6 +15,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
+import * as Semaphore from "effect/Semaphore";
 import * as Stream from "effect/Stream";
 import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -30,7 +31,8 @@ import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
 import { forkParked } from "../serverActivation.ts";
 
 // Without a backlog, new writes soon reuse free pages, so return only a few each minute.
-const RECLAIM_PAGES_PER_PASS = 1024;
+const RECLAIM_PAGES_PER_MINUTE = 1024;
+const RECLAIM_WINDOW_NANOS = 60_000_000_000n;
 // A bigger batch costs about as much per page and only makes foreground writes wait longer.
 const RECLAIM_BATCH_SIZE = 4;
 const FREELIST_RESERVE_BYTES = 64 * 1024 ** 2;
@@ -68,6 +70,7 @@ const make = Effect.gen(function* () {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const statusRef = yield* SubscriptionRef.make<DatabaseStorageStatus | null>(null);
+  const reclaimPermit = yield* Semaphore.make(1);
   const restart = yield* ServerRestart;
   const pending = yield* DatabaseMaintenance.ReclaimOnExit;
   const failure = DatabaseMaintenance.reclaimFailurePath(path, config.dbPath);
@@ -148,6 +151,8 @@ const make = Effect.gen(function* () {
     Effect.catch((cause) => Effect.logWarning("Database storage inspection failed", { cause })),
   );
 
+  const reclaimHistory: Array<{ readonly committedAt: bigint; readonly pages: number }> = [];
+  let pagesInWindow = 0;
   const reclaim = Effect.suspend(() => {
     let reclaimed = 0;
     return Effect.gen(function* () {
@@ -155,22 +160,41 @@ const make = Effect.gen(function* () {
       if (!incrementalVacuum || pageSize <= 0) return;
       const reserve = Math.ceil(FREELIST_RESERVE_BYTES / pageSize);
       const free = yield* NodeSqliteClient.readOnly(freePages);
-      const limit = Math.min(free - reserve, RECLAIM_PAGES_PER_PASS);
+      const limit = Math.min(free - reserve, RECLAIM_PAGES_PER_MINUTE);
       let publishedAt = yield* Clock.monotonicTimeNanos;
       while (reclaimed < limit) {
         const now = yield* Clock.monotonicTimeNanos;
-        if (now - publishedAt >= 60_000_000_000n) {
+        if (now - publishedAt >= RECLAIM_WINDOW_NANOS) {
           yield* publishStatus;
           publishedAt = now;
         }
-        const batch = Math.min(RECLAIM_BATCH_SIZE, limit - reclaimed);
-        const freed = yield* Effect.gen(function* () {
-          const pages = Math.min(batch, (yield* freePages) - reserve);
-          if (pages <= 0) return 0;
-          const rows = yield* sql.unsafe(`PRAGMA incremental_vacuum(${pages})`);
-          return rows.length;
-        }).pipe(sql.withTransaction, NodeSqliteClient.withMaintenance(sql));
-        reclaimed += freed;
+        while (reclaimHistory[0] && now - reclaimHistory[0].committedAt >= RECLAIM_WINDOW_NANOS) {
+          pagesInWindow -= reclaimHistory.shift()!.pages;
+        }
+        const batch = Math.min(
+          RECLAIM_BATCH_SIZE,
+          limit - reclaimed,
+          RECLAIM_PAGES_PER_MINUTE - pagesInWindow,
+        );
+        if (batch <= 0) break;
+        const freed = yield* Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const pages = yield* Effect.gen(function* () {
+              const before = yield* freePages;
+              const count = Math.min(batch, before - reserve);
+              if (count <= 0) return 0;
+              yield* sql.unsafe(`PRAGMA incremental_vacuum(${count})`);
+              return before - (yield* freePages);
+            }).pipe(sql.withTransaction, NodeSqliteClient.withMaintenance(sql, restore));
+            if (pages > 0) {
+              const committedAt = yield* Clock.monotonicTimeNanos;
+              reclaimHistory.push({ committedAt, pages });
+              pagesInWindow += pages;
+              reclaimed += pages;
+            }
+            return pages;
+          }),
+        );
         if (freed < batch) break;
       }
     }).pipe(
@@ -182,7 +206,7 @@ const make = Effect.gen(function* () {
       Effect.withTracerEnabled(false),
       Effect.withSpan("DatabaseStorage.reclaim"),
     );
-  });
+  }).pipe(reclaimPermit.withPermit);
 
   // Even a pass that deletes nothing scans the event store. Persist completion
   // so restarting does not trigger another scan before the six-hour interval.
@@ -316,10 +340,11 @@ const make = Effect.gen(function* () {
         reason: "Less than 1 GiB is left to reclaim. This database shrinks on its own.",
       });
     }
-    yield* DatabaseMaintenance.checkReclaimSpace(
-      config.dbPath,
-      databaseBytes - reclaimableBytes,
-    ).pipe(
+    const checkSpace =
+      autoVacuum === 0
+        ? DatabaseMaintenance.checkConversionSpace(config.dbPath, databaseBytes)
+        : DatabaseMaintenance.checkReclaimSpace(config.dbPath, databaseBytes - reclaimableBytes);
+    yield* checkSpace.pipe(
       Effect.provideService(FileSystem.FileSystem, fs),
       Effect.provideService(Path.Path, path),
     );
@@ -337,7 +362,7 @@ const make = Effect.gen(function* () {
   }).pipe(
     Effect.mapError((cause) => {
       if (cause._tag === "DatabaseReclaimError") return cause;
-      if (cause._tag === "DiskSpaceCheckError") {
+      if (cause._tag === "DiskSpaceCheckError" || cause._tag === "DatabaseTempStorageError") {
         return new DatabaseReclaimError({ reason: cause.message });
       }
       if (cause._tag === "DatabaseInsufficientSpaceError") {

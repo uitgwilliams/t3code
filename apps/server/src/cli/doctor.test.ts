@@ -18,7 +18,7 @@ import * as TestConsole from "effect/testing/TestConsole";
 
 import * as BootService from "../cloud/bootService.ts";
 import { doctorCommand, runDoctor } from "./doctor.ts";
-import { DatabaseMaintenance } from "../persistence/DatabaseMaintenance.ts";
+import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { acquireServerOwnership } from "../serverOwnership.ts";
 import { makePersistedServerRuntimeState } from "../serverRuntimeState.ts";
@@ -208,8 +208,12 @@ it.effect(
       const stateDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-doctor-" });
       const serverRuntimeStatePath = path.join(stateDir, "server-runtime.json");
       const dbPath = path.join(stateDir, "statev2.sqlite");
-      yield* fs.writeFileString(dbPath, "");
-      const file = yield* fs.stat(dbPath);
+      const legacyPath = path.join(stateDir, "state.sqlite");
+      yield* fs.writeFileString(legacyPath, "legacy database fixture");
+      yield* Effect.flatMap(
+        SqlClient.SqlClient,
+        (sql) => sql`CREATE TABLE retained (value TEXT)`,
+      ).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
       const calls: string[] = [];
       const services =
         yield* Effect.context<Effect.Services<ReturnType<typeof acquireServerOwnership>>>();
@@ -221,38 +225,32 @@ it.effect(
         ),
         Effect.provide(services),
       );
-      const doctor = (dryRun: boolean) =>
+      const doctor = (
+        dryRun: boolean,
+        extra?: { offline?: boolean; rollbackCompaction?: string },
+      ) =>
         runDoctor(
           { dbPath, serverRuntimeStatePath },
-          { fix: true, dryRun, interactive: false },
+          { fix: true, dryRun, interactive: false, ...extra },
         ).pipe(
           Effect.provide(
             Layer.mergeAll(
               makeBootServiceLayer(stateDir, calls),
-              Layer.succeed(DatabaseMaintenance, {
-                inspect: () =>
-                  Effect.succeed({
-                    databaseBytes: 2000,
-                    reclaimableBytes: 1000,
-                    file,
-                    autoVacuum: 0,
-                    legacyDatabaseBytes: 4000,
-                    legacyOnlyRecords: { projects: 0, threads: 0 },
-                  }),
-                compact: () =>
-                  startServer.pipe(
-                    Effect.map(() => {
-                      calls.push("compact");
-                      return {
-                        beforeBytes: 2000,
-                        afterBytes: 1000,
-                        deletedEventCount: 1,
-                        deletedReceiptCount: 0,
-                      };
-                    }),
-                  ),
-                removeLegacyDatabase: () => Effect.sync(() => calls.push("remove legacy")),
-              }),
+              Layer.effect(
+                DatabaseMaintenance.DatabaseMaintenance,
+                Effect.map(DatabaseMaintenance.DatabaseMaintenance, (maintenance) => ({
+                  ...maintenance,
+                  compact: (databasePath, target, reportStep) =>
+                    maintenance
+                      .compact(databasePath, target, (step) =>
+                        Effect.andThen(
+                          step === "preserve-original" ? Effect.asVoid(startServer) : Effect.void,
+                          reportStep?.(step) ?? Effect.void,
+                        ),
+                      )
+                      .pipe(Effect.tap(() => Effect.sync(() => calls.push("compact")))),
+                })),
+              ).pipe(Layer.provide(DatabaseMaintenance.layer)),
             ),
           ),
         );
@@ -267,8 +265,14 @@ it.effect(
         "resume",
         "server started",
       ]);
+      assert.isTrue(yield* fs.exists(legacyPath));
 
       calls.length = 0;
+      yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql`PRAGMA auto_vacuum = NONE`;
+        yield* sql`VACUUM`;
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: dbPath })));
       const state = yield* makePersistedServerRuntimeState({
         config: { host: undefined, devUrl: undefined },
         port: 3773,
@@ -284,6 +288,16 @@ it.effect(
         `Stop T3 Code server process ${state.pid}, which the background service did not start, before repairing the database.`,
       );
       assert.deepEqual(calls, ["pause", "resume"]);
+      calls.length = 0;
+      const existing = yield* fs.readDirectory(stateDir);
+      yield* doctor(false, { offline: true });
+      assert.deepEqual(calls, ["ServerAlreadyRunningError", "compact"]);
+      const cutover = (yield* fs.readDirectory(stateDir)).find(
+        (name) => name.startsWith(".t3-compaction-") && !existing.includes(name),
+      );
+      assert.isDefined(cutover);
+      yield* doctor(false, { rollbackCompaction: path.join(stateDir, cutover!) });
+      assert.deepEqual(calls, ["ServerAlreadyRunningError", "compact"]);
     }).pipe(Effect.provide(layerHost)),
 );
 
@@ -309,7 +323,7 @@ it.effect(
         Effect.provide(
           Layer.mergeAll(
             makeBootServiceLayer(stateDir, calls),
-            Layer.succeed(DatabaseMaintenance, {
+            Layer.succeed(DatabaseMaintenance.DatabaseMaintenance, {
               inspect: () =>
                 Effect.succeed({
                   databaseBytes: hugeLiveBytes,
@@ -330,6 +344,7 @@ it.effect(
                   };
                 }),
               removeLegacyDatabase: () => Effect.void,
+              rollbackCompaction: () => Effect.void,
             }),
           ),
         ),

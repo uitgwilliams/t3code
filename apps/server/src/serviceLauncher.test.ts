@@ -27,11 +27,17 @@ import {
   readServiceEnvironment,
   readServiceState,
   registerServiceTask,
+  restoreMarkerPath,
   serviceLauncherIsRunning,
   serviceLauncherIsServing,
   serviceLauncherLockPath,
   writeServiceState,
 } from "./serviceLauncher.ts";
+import {
+  advanceDatabaseGeneration,
+  databaseGenerationLockPath,
+  tryAcquireSqliteLock,
+} from "./persistence/databaseGenerationLock.ts";
 import {
   compareExactServiceVersions,
   decodeServiceUnit,
@@ -742,6 +748,108 @@ process.exit(0);
   );
 
   it.effect(
+    "fences aliased update recovery during offline maintenance and retires the stale backup",
+    () =>
+      Effect.gen(function* () {
+        if ((yield* HostProcess.Platform) === "win32") return;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-recovery-compaction-" });
+        const target = path.join(root, "target");
+        const otherHome = path.join(root, "other-home");
+        const alias = path.join(otherHome, "userdata", "statev2.sqlite");
+        const dbPath = path.join(target, "statev2.sqlite");
+        const statePath = path.join(otherHome, "runtime", "service-state.json");
+        const backup = path.join(otherHome, "runtime", "db-backup", "update-1");
+        yield* fs.makeDirectory(target);
+        yield* fs.makeDirectory(path.dirname(alias), { recursive: true });
+        yield* fs.makeDirectory(backup, { recursive: true });
+        yield* fs.symlink(dbPath, alias);
+        yield* writeFakeRuntime(
+          fs,
+          path,
+          path.join(otherHome, "runtime", "versions", "1.0.0"),
+          'process.send("ready"); setInterval(() => {}, 1_000);',
+        );
+        {
+          using original = new NodeSqlite.DatabaseSync(dbPath);
+          original.exec(
+            "CREATE TABLE generation (name); INSERT INTO generation VALUES ('locked generation')",
+          );
+          using previous = new NodeSqlite.DatabaseSync(path.join(backup, "database"));
+          previous.exec(
+            "CREATE TABLE generation (name); INSERT INTO generation VALUES ('outdated update backup')",
+          );
+        }
+        yield* fs.writeFileString(restoreMarkerPath(otherHome, "update-1"), "");
+        const state = {
+          protocol: SERVICE_LAUNCHER_PROTOCOL,
+          activeVersion: "1.0.0",
+          update: {
+            id: "update-1",
+            fromVersion: "1.0.0",
+            targetVersion: "1.1.0",
+            dbPath: alias,
+            status: "pending",
+          },
+        } as const;
+        yield* Effect.promise(() => writeServiceState(statePath, state));
+        const originalInode = (yield* Effect.promise(() => NodeFSP.stat(dbPath, { bigint: true })))
+          .ino;
+        yield* Effect.promise(async () => {
+          using generation = await tryAcquireSqliteLock(databaseGenerationLockPath(dbPath));
+          assert.isDefined(generation);
+          using home = new NodeSqlite.DatabaseSync(path.join(target, "server-owner.sqlite"));
+          home.exec("BEGIN EXCLUSIVE");
+          using opened = new NodeSqlite.DatabaseSync(dbPath);
+          opened.exec("BEGIN EXCLUSIVE");
+          const status = Promise.withResolvers<string>();
+          const launcher = new Launcher(otherHome, state, {
+            writeLog: (line) => {
+              if (line.includes("Waiting for offline database maintenance"))
+                status.resolve("blocked");
+            },
+            onChildSpawn: () => status.resolve("restored"),
+          });
+          const running = launcher.run().then(() => "exited");
+          try {
+            assert.equal(await Promise.race([running, status.promise]), "blocked");
+            assert.equal((await NodeFSP.stat(dbPath, { bigint: true })).ino, originalInode);
+            await advanceDatabaseGeneration(dbPath);
+          } finally {
+            await launcher.stop("SIGTERM");
+            await running;
+          }
+        });
+
+        yield* Effect.promise(async () => {
+          const ready = Promise.withResolvers<void>();
+          const launcher = new Launcher(otherHome, state, {
+            onChildSpawn: (child) => child.once("message", () => ready.resolve()),
+          });
+          const running = launcher.run();
+          try {
+            await Promise.race([running, ready.promise]);
+          } finally {
+            await launcher.stop("SIGTERM");
+            await running;
+          }
+        });
+        const terminal = yield* Effect.promise(() => readServiceState(statePath));
+        assert.equal(terminal.update?.status, "failed");
+        assert.equal(
+          terminal.update?.status === "failed" && terminal.update.reason,
+          "database-generation-changed",
+        );
+        assert.equal(
+          (yield* Effect.promise(() => NodeFSP.stat(dbPath, { bigint: true }))).ino,
+          originalInode,
+        );
+        assert.isTrue(yield* fs.exists(path.join(`${backup}.retained`, "database")));
+      }),
+  );
+
+  it.effect(
     "keeps a pending update while owned and preserves the owner's writes after interrupted backup cleanup",
     () =>
       Effect.gen(function* () {
@@ -1383,6 +1491,8 @@ if (context.update?.status === "pending") {
       const path = yield* Path.Path;
       const journalMode = scenario === "delete" ? "delete" : "wal";
       const crash = scenario === "wal-crash";
+      const afterMaintenance =
+        (scenario === "wal" || scenario === "delete") && (yield* HostProcess.Platform) !== "win32";
       const root = yield* fs.makeTempDirectoryScoped({ prefix: "t3-service-launcher-online-" });
       const statePath = path.join(root, "runtime", "service-state.json");
       const databasePath = path.join(root, "userdata", "state.sqlite");
@@ -1399,6 +1509,10 @@ if (context.update?.status === "pending") {
         INSERT INTO orchestration_events (payload) SELECT 'before the update ' || i FROM n;
       `);
       seed.close();
+      if (afterMaintenance) {
+        const resolved = yield* fs.realPath(databasePath);
+        yield* Effect.promise(() => advanceDatabaseGeneration(resolved));
+      }
 
       const encoded = JSON.stringify({
         root,
@@ -1586,10 +1700,11 @@ require("node:fs").copyFileSync(source, destination);
       }
       // Only the online copy holds no -shm: the offline fallback copies the one the server left.
       if (scenario === "wal" || scenario === "delete") {
-        assert.deepEqual(
-          JSON.parse(yield* fs.readFileString(`${observationsPath}.trial`)),
-          journalMode === "wal" ? ["database", "database-wal"] : ["database"],
-        );
+        assert.deepEqual(JSON.parse(yield* fs.readFileString(`${observationsPath}.trial`)), [
+          ...(afterMaintenance ? [".database-generation"] : []),
+          "database",
+          ...(journalMode === "wal" ? ["database-wal"] : []),
+        ]);
       }
       const restored = new NodeSqlite.DatabaseSync(databasePath);
       try {
