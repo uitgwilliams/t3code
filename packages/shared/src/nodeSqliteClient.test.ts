@@ -18,6 +18,7 @@ import type * as Tracer from "effect/Tracer";
 import { vi } from "vite-plus/test";
 
 import * as SqliteClient from "./nodeSqliteClient.ts";
+import { MaintenanceBudget } from "./nodeSqliteClientMaintenance.ts";
 
 const startedWorkers = vi.hoisted((): Array<NodeWorkerThreads.Worker> => []);
 const workerExits = vi.hoisted(() => new WeakMap<NodeWorkerThreads.Worker, Promise<void>>());
@@ -119,6 +120,101 @@ const makeTempDatabase = Effect.gen(function* () {
   });
   return { filename, other };
 });
+
+it("pauses maintenance on WAL frames and stalls, and backs off after writer overruns", () => {
+  const budget = new MaintenanceBudget(true);
+  const observe = (ms: number, log: number, checkpointed: number) =>
+    budget.observeWal(ms, { log, checkpointed, busy: 0 });
+  assert.isFalse(budget.walAllows(0));
+  observe(0, 16_001, 1);
+  assert.isFalse(budget.walAllows(0));
+  observe(100, 20_000, 16_001);
+  assert.isFalse(budget.walAllows(100));
+  observe(125, 20_001, 16_002);
+  assert.isTrue(budget.walAllows(125));
+  observe(30_125, 20_002, 16_002);
+  assert.isFalse(budget.walAllows(60_125));
+  observe(60_126, 20_002, 20_002);
+  assert.isFalse(budget.walAllows(60_126));
+  observe(60_127, 20_002, 20_002);
+  assert.isTrue(budget.walAllows(60_127));
+  budget.finish(60_127, 200, false, 10);
+  assert.equal(budget.notBefore, 63_937);
+  budget.finish(64_000, 30, false, 10);
+  assert.equal(budget.notBefore, 66_010);
+  budget.finish(66_010, 5, false, 10);
+  assert.equal(budget.notBefore, 66_270);
+});
+
+it.effect("gives queued writers priority and rolls back interrupted maintenance", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const maintenance = SqliteClient.withMaintenance(sql);
+    yield* sql`PRAGMA busy_timeout = 5000`;
+    yield* sql`CREATE TABLE entries (name TEXT)`;
+    const release = yield* Deferred.make<void>();
+    const changed = yield* Deferred.make<void>();
+    const holder = yield* Effect.forkChild(sql.withTransaction(Deferred.await(release)), {
+      startImmediately: true,
+    });
+    const foreground = yield* Effect.forkChild(sql`INSERT INTO entries VALUES ('foreground')`, {
+      startImmediately: true,
+    });
+    const work = yield* Effect.forkChild(
+      maintenance(
+        sql.withTransaction(
+          Effect.gen(function* () {
+            yield* sql`INSERT INTO entries VALUES ('maintenance')`;
+            yield* Deferred.succeed(changed, undefined);
+            return yield* Effect.never;
+          }),
+        ),
+      ),
+      { startImmediately: true },
+    );
+    assert.isFalse(yield* Deferred.isDone(changed));
+    yield* Deferred.succeed(release, undefined);
+    yield* Fiber.join(holder);
+    yield* Fiber.join(foreground);
+    yield* TestClock.adjust("1 second");
+    yield* Deferred.await(changed);
+    yield* Fiber.interrupt(work);
+    assert.deepEqual(yield* sql`PRAGMA busy_timeout`, [{ timeout: 5000 }]);
+    assert.deepEqual(yield* sql`SELECT * FROM entries`, [{ name: "foreground" }]);
+    const next = yield* Effect.forkChild(maintenance(sql`INSERT INTO entries VALUES ('retried')`), {
+      startImmediately: true,
+    });
+    yield* TestClock.adjust("30 seconds");
+    yield* Fiber.join(next);
+    assert.deepEqual(yield* sql`SELECT * FROM entries ORDER BY rowid`, [
+      { name: "foreground" },
+      { name: "retried" },
+    ]);
+  }).pipe(Effect.provide(SqliteClient.layer({ filename: ":memory:", maintenance: true }))),
+);
+
+it.effect("defers to an outside writer with a zero busy timeout", () =>
+  Effect.gen(function* () {
+    const { filename, other } = yield* makeTempDatabase;
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`PRAGMA busy_timeout = 5000`;
+      yield* Effect.sync(() => other.exec("BEGIN IMMEDIATE"));
+      const work = yield* Effect.forkChild(
+        SqliteClient.withMaintenance(sql)(
+          sql.withTransaction(sql`UPDATE counters SET value = value + 1`),
+        ),
+        { startImmediately: true },
+      );
+      assert.deepEqual(yield* sql`PRAGMA busy_timeout`, [{ timeout: 5000 }]);
+      assert.deepEqual(yield* sql`SELECT value FROM counters`, [{ value: 0 }]);
+      yield* Effect.sync(() => other.exec("ROLLBACK"));
+      yield* TestClock.adjust("2 seconds");
+      yield* Fiber.join(work);
+      assert.deepEqual(yield* sql`SELECT value FROM counters`, [{ value: 1 }]);
+    }).pipe(Effect.provide(SqliteClient.layer({ filename, maintenance: true })));
+  }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+);
 
 it.effect.each([false, true])("batches worker results without losing rows (reader=%s)", (reader) =>
   Effect.gen(function* () {

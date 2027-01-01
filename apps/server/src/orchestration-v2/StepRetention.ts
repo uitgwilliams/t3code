@@ -64,6 +64,7 @@ export const shownThreads = (sql: SqlClient.SqlClient) => sql`shown(thread_id) A
  * failed steps, checkpoints and anything the timeline shows inline stay.
  */
 export const makeStepRetention = (sql: SqlClient.SqlClient) => {
+  const write = NodeSqliteClient.withMaintenance(sql);
   const stepTypes = sql.in(DEFERRED_WORK_ITEM_TYPES);
   // Both rules check this again in their write, since a pass runs for hours beside new forks.
   const protectedThread = sql`(
@@ -129,9 +130,10 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
       for (const thread of threads) {
         if (thread.idle !== 1) continue;
         for (;;) {
-          const removed = yield* sql.withTransaction(
-            Effect.gen(function* () {
-              const rows = yield* sql<{ readonly id: string; readonly node_id: string | null }>`
+          const removed = yield* write(
+            sql.withTransaction(
+              Effect.gen(function* () {
+                const rows = yield* sql<{ readonly id: string; readonly node_id: string | null }>`
                 DELETE FROM orchestration_v2_projection_turn_items
                 WHERE rowid IN (
                   SELECT rowid FROM orchestration_v2_projection_turn_items
@@ -148,19 +150,20 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
                   )
                 RETURNING turn_item_id AS id, node_id
               `;
-              if (rows.length === 0) return 0;
-              yield* sql`
+                if (rows.length === 0) return 0;
+                yield* sql`
                 DELETE FROM orchestration_v2_turn_item_positions
                 WHERE thread_id = ${thread.thread_id}
                   AND turn_item_id IN ${sql.in(rows.map((row) => row.id))}
               `;
-              yield* sql`
+                yield* sql`
                 DELETE FROM orchestration_v2_projection_nodes
                 WHERE node_id IN ${sql.in(rows.flatMap((row) => row.node_id ?? []))}
                   AND kind IN ('tool_call', 'reasoning')
               `;
-              return rows.length;
-            }),
+                return rows.length;
+              }),
+            ),
           );
           deleted += removed;
           yield* Effect.yieldNow;
@@ -265,7 +268,9 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
         });
         const done = rows.length < OUTPUT_PAGE_SIZE;
         cursor = rows.at(-1)?.ordinal ?? cursor;
-        yield* sql.batch([...updates, mark(done ? before : cursor)]).pipe(sql.withTransaction);
+        yield* sql
+          .batch([...updates, mark(done ? before : cursor)])
+          .pipe(sql.withTransaction, write);
         expired += updates.length;
         yield* Effect.yieldNow;
         yield* betweenPages;
@@ -319,11 +324,11 @@ export const makeStepRetention = (sql: SqlClient.SqlClient) => {
       yield* Effect.yieldNow;
       if (nodeIds.length > 0) {
         // Other writes ran since the read, and a new node can hold a deleted one's rowid.
-        const rows = yield* sql`
+        const rows = yield* write(sql`
           DELETE FROM orchestration_v2_projection_nodes AS node
           WHERE node.node_id IN ${sql.in(nodeIds)} AND ${rebuilt}
           RETURNING 1
-        `;
+        `);
         deleted += rows.length;
         yield* Effect.yieldNow;
       }
