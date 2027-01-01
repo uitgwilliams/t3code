@@ -14,6 +14,7 @@ import {
   type OrchestrationV2TurnItemStatus,
   type OrchestrationV2RuntimeRequest,
 } from "@t3tools/contracts/orchestrationV2";
+export { isToolOutputExpired } from "@t3tools/contracts/orchestrationV2";
 import {
   dedupeSubagentBodies,
   dedupeTurnItemBodies,
@@ -490,7 +491,9 @@ function projectTurnItemForWireBase(item: OrchestrationV2TurnItem): Orchestratio
       return {
         ...projected,
         ...(failed ? { outputIndicatesFailure: true } : {}),
-        ...(output?.trim() || item.savedOutputPath !== undefined ? { outputOmitted: true } : {}),
+        ...(output?.trim() || item.savedOutputPath !== undefined || item.outputExpired
+          ? { outputOmitted: true }
+          : {}),
       };
     }
     case "file_change": {
@@ -626,10 +629,6 @@ function boundMcpAppResult(result: unknown): unknown {
   }
   return { ...rest, content: bounded };
 }
-
-/** A detail request for one of these gets no item, which clients show as no longer available. */
-export const isToolOutputExpired = (item: OrchestrationV2TurnItem): boolean =>
-  item.type === "dynamic_tool" && item.outputExpired === true;
 
 export function projectTurnItemForDetail(item: OrchestrationV2TurnItem): OrchestrationV2TurnItem {
   switch (item.type) {

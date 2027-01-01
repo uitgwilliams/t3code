@@ -2598,6 +2598,8 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       output: Schema.optional(Schema.String),
       /** Set on the wire when output was withheld; fetch it with getTurnItem. */
       outputOmitted: Schema.optional(Schema.Boolean),
+      /** Retention removed the saved tool output. */
+      outputExpired: Schema.optional(Schema.Literal(true)),
       outputIndicatesFailure: Schema.optional(Schema.Boolean),
       exitCode: Schema.optional(Schema.Int),
       /** Set when the command is a monitor, so background work lists it as a monitor. */
@@ -2767,6 +2769,13 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
 
 export const OrchestrationV2TurnItem = turnItemSchema(Schema.DateTimeUtc);
 export type OrchestrationV2TurnItem = typeof OrchestrationV2TurnItem.Type;
+
+export function isToolOutputExpired(item: OrchestrationV2TurnItem): boolean {
+  return (
+    (item.type === "command_execution" || item.type === "dynamic_tool") &&
+    item.outputExpired === true
+  );
+}
 
 const isUnknownTurnItem = hasUnknownUnionTag(OrchestrationV2TurnItem.members, "type");
 

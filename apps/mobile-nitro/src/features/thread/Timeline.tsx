@@ -53,7 +53,10 @@ import type { ChatAttachment } from "@t3tools/contracts/chatAttachment";
 import type { ReviewCommentContextRecord } from "@t3tools/contracts/composerContext";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import type { ThreadGuestMessage } from "@t3tools/contracts/guestShare";
-import type { OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
+import {
+  isToolOutputExpired,
+  type OrchestrationV2ProjectedTurnItem,
+} from "@t3tools/contracts/orchestrationV2";
 import { isThreadMoveMessage } from "@t3tools/contracts/orchestratorMcp";
 import {
   assistantCitationLabel,
@@ -1411,8 +1414,11 @@ function WorkRowDetail(props: {
     );
   }
   const fetched = props.fetched ?? AsyncResult.initial();
+  const expired = isToolOutputExpired(row.projectedItem.item);
   const fetchedItem =
-    AsyncResult.isSuccess(fetched) && fetched.value !== null ? (fetched.value.item ?? null) : null;
+    !expired && AsyncResult.isSuccess(fetched) && fetched.value !== null
+      ? (fetched.value.item ?? null)
+      : null;
   const reasoning = row.projectedItem.item.type === "reasoning" ? row.projectedItem.item : null;
   if (reasoning) {
     const fetchedReasoning = fetchedItem?.type === "reasoning" ? fetchedItem : null;
@@ -1460,8 +1466,9 @@ function WorkRowDetail(props: {
         ? formatItemFullDetail(row.projectedItem, fetchedItem)
         : row.getFullDetail()
       : null;
-  const output =
-    shown.type === "file_search" || shown.type === "web_search"
+  const output = expired
+    ? m(msg("Output expired"))
+    : shown.type === "file_search" || shown.type === "web_search"
       ? turnItemOutputText(shown)
       : fetchedItem
         ? (turnItemOutputText(fetchedItem) ??

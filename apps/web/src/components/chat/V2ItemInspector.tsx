@@ -3,9 +3,10 @@ import { providerErrorPresentation } from "@t3tools/client-runtime/work-log/pres
 import type { ToolCallDiffTarget } from "../../diffPanelStore";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
-import type {
-  OrchestrationV2ProjectedTurnItem,
-  OrchestrationV2TurnItem,
+import {
+  isToolOutputExpired,
+  type OrchestrationV2ProjectedTurnItem,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   fileReadExcerpt,
@@ -145,6 +146,7 @@ function useFetchedTurnItem(
   skip = false,
 ) {
   const wireItem = projectedItem.item;
+  const expired = isToolOutputExpired(wireItem);
   const fetches = !skip && turnItemNeedsDetailFetch(wireItem);
   const detail = useTurnItemDetail(
     fetches
@@ -157,11 +159,12 @@ function useFetchedTurnItem(
       : null,
     source?.detail,
   );
-  const fetchedItem = detail.data?.item;
+  const fetchedItem = expired ? undefined : detail.data?.item;
   const item = fetchedItem?.type === wireItem.type ? fetchedItem : wireItem;
   return {
     item,
     output: {
+      expired,
       output: turnItemOutputText(item),
       images: turnItemOutputImages(item),
       environmentId,
@@ -174,6 +177,7 @@ function useFetchedTurnItem(
 }
 
 interface ToolOutputState {
+  readonly expired: boolean;
   readonly output: string | null;
   readonly images: ReturnType<typeof turnItemOutputImages>;
   readonly environmentId: EnvironmentId;
@@ -232,6 +236,9 @@ export function TurnItemDetailStatus(props: {
 
 function ToolOutput(props: ToolOutputState) {
   const gt = useGT();
+  if (props.expired) {
+    return <div className="text-muted-foreground italic">{gt`Output expired`}</div>;
+  }
   return props.output ? (
     <StructuredValue value={props.output} highlightJson />
   ) : props.pending ? (
@@ -377,7 +384,8 @@ export const V2ItemInspector = memo(function V2ItemInspector(props: V2ItemInspec
     (props.source === undefined
       ? environmentStreamsOutput
       : props.source.commandOutput !== undefined) &&
-    props.projectedItem.item.type === "command_execution";
+    props.projectedItem.item.type === "command_execution" &&
+    props.projectedItem.item.outputExpired !== true;
   const fetched = useFetchedTurnItem(
     props.projectedItem,
     props.environmentId,

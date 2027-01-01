@@ -199,7 +199,7 @@ function makeTimelineRow(input: {
   readonly title: string | null;
   readonly content:
     | string
-    | { readonly input: string; readonly output: string }
+    | { readonly input: string; readonly output?: string; readonly outputExpired?: true }
     | { readonly messageId: MessageId; readonly text: string };
 }): OrchestrationV2ThreadProjection["visibleTurnItems"][number] {
   return {
@@ -822,6 +822,51 @@ it.layer(layerBase)("OrchestratorMcpService activity", (it) => {
         expect(webhookToolText).not.toContain('\n  "');
         expect(webhookTool.recentRuns).toEqual([]);
         expect(webhookTool.earlierPosition).toBeUndefined();
+      }).pipe(Effect.provide(layer));
+    }),
+  );
+
+  it.effect("readThread distinguishes expired command output from empty output", () =>
+    Effect.gen(function* () {
+      const shell = makeShell({ threadId: parentThreadId, title: "Parent" });
+      const projection = makeProjection(shell);
+      const rows = ([true, undefined] as const).map((outputExpired, position) =>
+        makeTimelineRow({
+          position,
+          visibility: "local",
+          sourceThreadId: parentThreadId,
+          sourceItemId: TurnItemId.make(`command-${position}`),
+          runId: activeRunId,
+          title: null,
+          content: { input: "ls", ...(outputExpired ? { outputExpired } : {}) },
+        }),
+      );
+      const layer = layerService({
+        getTimelinePage: () =>
+          Effect.succeed({
+            items: rows,
+            totalItems: rows.length,
+            hasMore: false,
+            hasEarlier: false,
+          }),
+        getThreadRecords: () => Effect.succeed(projection),
+        getProjectThreadRecords: () => Effect.succeed(projection),
+        getRunCount: () => Effect.succeed(projection.runs.length),
+        getThreadShell: () => Effect.succeed(shell),
+      });
+
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const page = yield* service.readThread(makeScope(), {
+          threadId: parentThreadId,
+          view: "activity",
+        });
+        expect(page.items[0]).toMatchObject({
+          commandInput: "ls",
+          commandOutput: '{"outputExpired":true}',
+        });
+        expect(page.items[1]).toHaveProperty("commandInput", "ls");
+        expect(page.items[1]).not.toHaveProperty("commandOutput");
       }).pipe(Effect.provide(layer));
     }),
   );

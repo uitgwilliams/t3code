@@ -177,6 +177,31 @@ describe("applyOrchestrationV2ProjectionEvent", () => {
     expect(next?.updatedAt).toEqual(emptyProjection.updatedAt);
   });
 
+  it("replaces previously loaded tool output and rejects stale replay after expiry", () => {
+    const item = commandItem("expiry-item", "previously loaded output");
+    if (item.type !== "command_execution") throw new Error("Expected a command fixture");
+    const original = {
+      id: EventId.make("original-tool-output"),
+      type: "turn-item.updated",
+      threadId,
+      occurredAt: now,
+      payload: item,
+    } satisfies OrchestrationV2DomainEvent;
+    const loaded = applyOrchestrationV2ProjectionEvent(emptyProjection, original)!;
+    const { output: _, ...call } = item;
+    const expired = applyOrchestrationV2ProjectionEvent(loaded, {
+      ...original,
+      id: EventId.make("expired-tool-output"),
+      occurredAt: DateTime.add(now, { days: 31 }),
+      cleanup: true,
+      payload: { ...call, outputOmitted: true, outputExpired: true },
+    })!;
+    expect(expired.updatedAt).toEqual(loaded.updatedAt);
+    expect(expired.turnItems).toEqual([{ ...call, outputOmitted: true, outputExpired: true }]);
+    expect(expired.visibleTurnItems[0]?.item).not.toHaveProperty("output");
+    expect(applyOrchestrationV2ProjectionEvent(expired, original)).toBe(expired);
+  });
+
   it("applies thread lifecycle payloads instead of leaving stale metadata", () => {
     const archivedAt = DateTime.makeUnsafe("2026-06-20T01:00:00.000Z");
     const event = {

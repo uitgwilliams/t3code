@@ -5725,6 +5725,7 @@
   "f8fb53241aca51c6": [["kind"], ", ", ["label"]],
   "3bc2316a45168232": ["Annotation de l’aperçu, ", ["label"]],
   "cebc83d08a9ca1ac": "La sortie n’est plus disponible.",
+  "8c2544f963b4b855": "Sortie expirée",
   "9a96cfddf03ad9f6": "Image de sortie de l’outil",
   "518ab3d00c796a64": "Résultat de recherche",
   "772c8a1e8bbce185": ["code de sortie ", { "i": 1, "v": "v" }],

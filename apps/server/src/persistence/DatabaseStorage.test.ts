@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -11,6 +12,8 @@ import * as Stream from "effect/Stream";
 import * as Tracer from "effect/Tracer";
 import * as TestClock from "effect/testing/TestClock";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as SqlError from "effect/sql/SqlError";
+import { vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
@@ -32,6 +35,7 @@ const testConfig = ServerConfig.layerTest(process.cwd(), { prefix: "database-sto
 const storageLayer = (file: boolean) =>
   DatabaseStorage.layer.pipe(
     Layer.provide(ProjectionMaintenance.layer),
+    Layer.provide(NodeCrypto.layerDigest),
     Layer.provide(ServerSettings.layerTest()),
     Layer.provideMerge(file ? Sqlite.layerConfig : Sqlite.layerMemory),
     Layer.provideMerge(testConfig),
@@ -62,6 +66,24 @@ it.effect("returns only excess freed pages online without losing data", () =>
       },
     });
     const reclaim = storage.reclaim.pipe(Effect.withTracer(tracer), Effect.withTracerEnabled(true));
+    const withTransaction = sql.withTransaction;
+    const rollback = vi
+      .spyOn(sql, "withTransaction")
+      .mockImplementationOnce(<A, E, R>(operation: Effect.Effect<A, E, R>) =>
+        withTransaction(
+          operation.pipe(
+            Effect.andThen(
+              new SqlError.SqlError({
+                reason: new SqlError.UnknownError({ cause: "fixture rollback after vacuum" }),
+              }),
+            ),
+          ),
+        ),
+      );
+    yield* reclaim.pipe(Effect.ensuring(Effect.sync(() => rollback.mockRestore())));
+    assert.equal(yield* freePages, before);
+    assert.equal(spans.shift()?.attributes.get("db.reclaimed_pages"), 0);
+
     yield* reclaim;
     assert.equal(before - (yield* freePages), 1024);
     assert.deepEqual(
@@ -99,6 +121,7 @@ const reclaimLayer = (
 ) =>
   DatabaseStorage.layer.pipe(
     Layer.provide(ProjectionMaintenance.layer),
+    Layer.provide(NodeCrypto.layerDigest),
     Layer.provide(ServerSettings.layerTest()),
     Layer.provide(Layer.succeed(DatabaseStorage.ServerRestart, restart)),
     Layer.provide(

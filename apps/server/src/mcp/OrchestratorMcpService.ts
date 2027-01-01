@@ -1619,7 +1619,10 @@ function turnItemText(item: OrchestrationV2TurnItem): string | null {
         .filter((line): line is string => line !== undefined)
         .join("\n");
     case "command_execution":
-      return [COMMAND_PREFIX + item.input, item.output]
+      return [
+        COMMAND_PREFIX + item.input,
+        item.outputExpired ? jsonText({ outputExpired: true }) : item.output,
+      ]
         .filter((line): line is string => line !== undefined)
         .join("\n");
     case "file_search":
@@ -1698,7 +1701,7 @@ function commandPage(
   const inputEnd = COMMAND_PREFIX.length + withoutWebhookUrlToken(item.input).length;
   return {
     commandInput: text.slice(Math.max(offset, COMMAND_PREFIX.length), Math.min(end, inputEnd)),
-    ...(item.output !== undefined && end > inputEnd
+    ...((item.output !== undefined || item.outputExpired) && end > inputEnd
       ? { commandOutput: text.slice(Math.max(offset, inputEnd + 1), end) }
       : {}),
   };

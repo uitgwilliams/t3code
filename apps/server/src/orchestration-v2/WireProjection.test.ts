@@ -325,6 +325,16 @@ describe("orchestration V2 wire projection", () => {
     expect(Buffer.byteLength(JSON.stringify(escapedResult), "utf8")).toBeLessThanOrEqual(262_144);
   });
 
+  it("marks expired command output as omitted for older clients", () => {
+    const item = { ...base, type: "command_execution" as const, input: "ls" };
+    expect(projectTurnItemForWire(item)).not.toHaveProperty("outputOmitted");
+    expect(projectTurnItemForWire({ ...item, outputExpired: true })).toEqual({
+      ...item,
+      outputExpired: true,
+      outputOmitted: true,
+    });
+  });
+
   it("keeps failure evidence without retaining command output", () => {
     const item = {
       ...base,

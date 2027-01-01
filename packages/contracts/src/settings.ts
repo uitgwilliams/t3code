@@ -1642,6 +1642,14 @@ export function codexMcpToolApprovalKey(approval: CodexMcpToolApproval): string 
   return JSON.stringify([approval.projectId, approval.instanceId, approval.server, approval.tool]);
 }
 
+export const ToolOutputRetention = Schema.Struct({
+  projectId: ProjectId,
+  dynamicToolNames: Schema.Array(TrimmedNonEmptyString.check(Schema.isMaxLength(256))).check(
+    Schema.isMaxLength(128),
+  ),
+});
+export type ToolOutputRetention = typeof ToolOutputRetention.Type;
+
 export const ServerSettings = Schema.Struct({
   deskPmQuestionCardsEnabled: Schema.Boolean.pipe(
     Schema.withDecodingDefault(Effect.succeed(false)),
@@ -1668,6 +1676,10 @@ export const ServerSettings = Schema.Struct({
   fastWorktreeCheckout: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Labs: deletes tool calls and reasoning of idle threads, and tool output from before a compaction. */
   deleteOldToolCalls: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** A reviewed project eligible for 30-day tool output expiry. Null disables expiry. */
+  toolOutputRetention: Schema.NullOr(ToolOutputRetention).pipe(
+    Schema.withDecodingDefault(Effect.succeed(null)),
+  ),
   /** Server-maintained history keeps old worktrees eligible for cleanup and review diffs. */
   previousWorktreesDirectories: Schema.Array(TrimmedString).pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
@@ -2529,6 +2541,7 @@ export const ServerSettingsPatch = Schema.Struct({
   worktreesDirectory: Schema.optionalKey(TrimmedString),
   fastWorktreeCheckout: Schema.optionalKey(Schema.Boolean),
   deleteOldToolCalls: Schema.optionalKey(Schema.Boolean),
+  toolOutputRetention: Schema.optionalKey(Schema.NullOr(ToolOutputRetention)),
   responseStreamingMode: Schema.optionalKey(ResponseStreamingMode),
   agentFeedback: Schema.optionalKey(Schema.Struct({ mode: AgentFeedbackMode })),
   backgroundUpdateDownload: Schema.optionalKey(Schema.Boolean),

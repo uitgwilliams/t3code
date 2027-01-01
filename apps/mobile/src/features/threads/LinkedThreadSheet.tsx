@@ -21,6 +21,7 @@ import {
   type ThreadHistoryAutoLoadState,
 } from "@t3tools/client-runtime/state/threads";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { isToolOutputExpired } from "@t3tools/contracts/orchestrationV2";
 import { T, useGT, useLocale, useMessages } from "gt-react-native";
 import { useEffect, useEffectEvent, useRef, useState, useSyncExternalStore } from "react";
 import type * as React from "react";
@@ -58,6 +59,7 @@ function ActivityRow(props: {
   const gt = useGT();
   const [open, setOpen] = useState(false);
   const row = activity.projectedItem;
+  const expired = isToolOutputExpired(row.item);
   // The stream leaves long output out; an open row reads its item in full through the link.
   const fetched = useEnvironmentQuery(
     open && activity.fetchesDetail
@@ -72,7 +74,7 @@ function ActivityRow(props: {
         })
       : null,
   );
-  const fetchedItem = fetched.data?.item ?? null;
+  const fetchedItem = expired ? null : (fetched.data?.item ?? null);
   const shownItem = fetchedItem ?? row.item;
   // A command or tool call reads as what was called, as on the thread screen; only an item with
   // no call to show falls back to its full detail.
@@ -103,15 +105,17 @@ function ActivityRow(props: {
           : (activity.getFullDetail() ?? activity.detail);
   const output = !open
     ? null
-    : !activity.fetchesDetail
-      ? turnItemOutputText(row.item)
-      : fetchedItem
-        ? (turnItemOutputText(fetchedItem) ?? (call === null && body ? null : gt`No output.`))
-        : fetched.error
-          ? gt`Couldn't load output: ${{ error: fetched.error }}`
-          : fetched.data
-            ? gt`Output is no longer available.`
-            : gt`Loading output…`;
+    : expired
+      ? gt`Output expired`
+      : !activity.fetchesDetail
+        ? turnItemOutputText(row.item)
+        : fetchedItem
+          ? (turnItemOutputText(fetchedItem) ?? (call === null && body ? null : gt`No output.`))
+          : fetched.error
+            ? gt`Couldn't load output: ${{ error: fetched.error }}`
+            : fetched.data
+              ? gt`Output is no longer available.`
+              : gt`Loading output…`;
   return (
     <View>
       <Pressable

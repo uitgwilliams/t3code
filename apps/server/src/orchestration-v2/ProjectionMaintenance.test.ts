@@ -40,6 +40,7 @@ import * as EventSink from "./EventSink.ts";
 import * as EventStore from "./EventStore.ts";
 import * as ProjectionMaintenance from "./ProjectionMaintenance.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
+import { expireOldToolOutput } from "./StepRetentionExpiry.ts";
 import * as OrchestrationEventStore from "../persistence/OrchestrationEventStore.ts";
 import {
   makeDynamicToolItem,
@@ -47,6 +48,7 @@ import {
   makeNode,
   makeProviderThread,
   makeRun,
+  makeTurnItem,
   makeThread as makeFixtureThread,
   messageUpdatedEvent,
   nodeUpdatedEvent,
@@ -536,6 +538,232 @@ it.effect("previews old successful deferred output across pages while keeping pr
       outputBytes: 4200,
     });
     assert.deepEqual(yield* read, before);
+  }).pipe(Effect.provide(layerTest)),
+);
+
+const retentionProject = ProjectId.make("expiry-cohort");
+const retentionOptions = { projectId: retentionProject, dynamicToolNames: ["read_text"] };
+
+const makeRetentionFixture = Effect.fnUntraced(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const sink = yield* EventSink.EventSinkV2;
+  const old = yield* DateTime.now;
+  const iso = DateTime.formatIso(old);
+  yield* sql`
+    INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at)
+    VALUES (${retentionProject}, 'Ordinary', '/project', '[]', ${iso}, ${iso})
+  `;
+  const create = (key: string, lengths: ReadonlyArray<number>) =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make(`thread:expiry:${key}`);
+      const thread = { ...makeThread(threadId, old), projectId: retentionProject, archivedAt: old };
+      const items = lengths.map((length, index) => {
+        const id = TurnItemId.make(`${threadId}:tool:${index}`);
+        const output = "é".repeat(length / 2);
+        return index === 1
+          ? makeDynamicToolItem(threadId, id, old, { output, toolName: "read_text" })
+          : makeTurnItem(threadId, id, old, {
+              type: "command_execution",
+              input: "tool",
+              output,
+              exitCode: 0,
+            });
+      });
+      yield* sink.write({
+        events: [
+          threadCreatedEvent(`${threadId}:created`, thread),
+          ...items.map((item) => turnItemUpdatedEvent(`${item.id}:original`, item)),
+        ],
+      });
+      return { threadId, items };
+    });
+  return { sql, sink, iso, old, create };
+});
+
+it.effect(
+  "commits expiry and its receipt atomically and keeps stale writes from restoring output",
+  () =>
+    Effect.gen(function* () {
+      const { sql, sink, iso, create } = yield* makeRetentionFixture();
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const { threadId, items } = yield* create("atomic", [5_000, 8_000]);
+      const read = projections.getThreadProjection(threadId);
+      const before = yield* read;
+      const priorSequence = yield* sink.latestSequence({ threadId });
+      yield* TestClock.adjust("31 days");
+
+      yield* sql`CREATE TRIGGER fail_receipt BEFORE INSERT ON g3_tool_output_expiry_receipt
+      BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END`;
+      const expire = expireOldToolOutput(sql, sink, retentionOptions, () => true);
+      assert.strictEqual((yield* expire.pipe(Effect.result))._tag, "Failure");
+      assert.deepStrictEqual((yield* read).turnItems, before.turnItems);
+      assert.strictEqual(yield* sink.latestSequence({ threadId }), priorSequence);
+      assert.deepStrictEqual(yield* sql`SELECT * FROM g3_tool_output_expiry_receipt`, []);
+      yield* sql`DROP TRIGGER fail_receipt`;
+
+      let gateChecks = 0;
+      const switchedOff = expireOldToolOutput(
+        sql,
+        {
+          expireToolOutput: (batch) =>
+            sink.expireToolOutput({
+              ...batch,
+              enabled: () => ++gateChecks < 4,
+            }),
+        },
+        retentionOptions,
+        () => true,
+      );
+      const cancelled = yield* Effect.exit(switchedOff);
+      assert.strictEqual(cancelled._tag, "Failure");
+      assert.strictEqual(gateChecks, 4, "switches off after the receipt is written");
+      assert.deepStrictEqual((yield* read).turnItems, before.turnItems);
+      assert.strictEqual(yield* sink.latestSequence({ threadId }), priorSequence);
+      assert.deepStrictEqual(yield* sql`SELECT * FROM g3_tool_output_expiry_receipt`, []);
+
+      assert.strictEqual(yield* expire, 2);
+      const expired = yield* read;
+      assert.strictEqual(DateTime.formatIso(expired.updatedAt), iso);
+      assert.deepStrictEqual(
+        expired.turnItems.map((item) => item.ordinal),
+        before.turnItems.map((item) => item.ordinal),
+      );
+      for (const item of expired.turnItems) {
+        assert.include(item, { outputExpired: true, status: "completed" });
+        assert.notProperty(item, "output");
+      }
+      const receipts = yield* sql<{
+        readonly policy_version: number;
+        readonly item_count: number;
+        readonly reclaimed_payload_bytes: number;
+      }>`
+      SELECT * FROM g3_tool_output_expiry_receipt
+    `;
+      assert.lengthOf(receipts, 1);
+      assert.include(receipts[0], { policy_version: 1, item_count: 2 });
+      assert.isAbove(receipts[0]!.reclaimed_payload_bytes, 12_900);
+      assert.strictEqual(yield* expire, 0);
+      const committed = yield* sink
+        .stream({ threadId, afterSequence: priorSequence })
+        .pipe(Stream.take(2), Stream.runCollect);
+      assert.isTrue(
+        committed.every(
+          ({ event }) => event.type === "turn-item.updated" && event.cleanup === true,
+        ),
+      );
+
+      const later = yield* DateTime.now;
+      const stale = turnItemUpdatedEvent("late-stale-provider-tool", items[0]!, later);
+      assert.deepStrictEqual(yield* sink.write({ events: [stale] }), []);
+      yield* projections.apply(stale);
+      const afterReplay = yield* read;
+      assert.deepStrictEqual(afterReplay.turnItems, expired.turnItems);
+      assert.strictEqual(DateTime.formatIso(afterReplay.updatedAt), iso);
+      assert.deepStrictEqual(yield* sql`SELECT * FROM g3_tool_output_expiry_receipt`, receipts);
+      yield* (yield* ProjectionMaintenance.ProjectionMaintenanceV2).pruneSteps();
+      assert.deepStrictEqual((yield* read).turnItems, expired.turnItems);
+    }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("rechecks protections and changed payloads at commit and bounds expiry quanta", () =>
+  Effect.gen(function* () {
+    const { sql, sink, create } = yield* makeRetentionFixture();
+    const protectedKeys = ["pin", "reopen", "fork", "role", "reference", "revision"] as const;
+    const threads = yield* Effect.forEach(protectedKeys, (key) => create(key, [6_000]));
+    const { threadId: batchThreadId } = yield* create("batch", [
+      ...Array.from({ length: 17 }, () => 6_000),
+      160_000,
+      160_000,
+      700_000,
+      1_048_578,
+    ]);
+    const batchBytes = sql<{ readonly bytes: number }>`
+      SELECT sum(length(CAST(payload_json AS BLOB))) AS bytes
+      FROM orchestration_v2_projection_turn_items WHERE thread_id = ${batchThreadId}
+    `;
+    const [before] = yield* batchBytes;
+    yield* TestClock.adjust("31 days");
+    const setThread = (threadId: ThreadId, field: string, value: string) => sql`
+      UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, ${field}, ${value})
+      WHERE thread_id = ${threadId}
+    `;
+    const now = DateTime.formatIso(yield* DateTime.now);
+    const changes = new Map([
+      [threads[0]!.threadId, setThread(threads[0]!.threadId, "$.pinnedAt", now)],
+      [threads[1]!.threadId, setThread(threads[1]!.threadId, "$.unsettledAt", now)],
+      [
+        threads[2]!.threadId,
+        sql`
+        UPDATE orchestration_v2_projection_threads
+        SET payload_json = json_set(payload_json, '$.forkedFrom', json_object('type', 'run', 'threadId', ${threads[2]!.threadId}))
+        WHERE thread_id = ${threads[0]!.threadId}
+      `,
+      ],
+      [
+        threads[3]!.threadId,
+        sql`UPDATE projection_projects SET lead_thread_id = ${threads[3]!.threadId}`,
+      ],
+      [
+        threads[4]!.threadId,
+        sql`
+        UPDATE orchestration_v2_projection_turn_items SET parent_item_id = ${threads[4]!.items[0]!.id}
+        WHERE turn_item_id = ${threads[0]!.items[0]!.id}
+      `,
+      ],
+      [
+        threads[5]!.threadId,
+        sql`
+        UPDATE orchestration_v2_projection_turn_items SET payload_json = json_set(payload_json, '$.output', ${"n".repeat(6_000)})
+        WHERE turn_item_id = ${threads[5]!.items[0]!.id}
+      `,
+      ],
+    ]);
+    const quanta: Array<{ count: number; bytes: number }> = [];
+    const guardedSink: Pick<EventSink.EventSinkV2Shape, "expireToolOutput"> = {
+      expireToolOutput: (batch) =>
+        Effect.gen(function* () {
+          quanta.push({
+            count: batch.items.length,
+            bytes: batch.items.reduce((sum, item) => sum + Buffer.byteLength(item.originalJson), 0),
+          });
+          const change = changes.get(batch.threadId);
+          if (change !== undefined) yield* change.pipe(Effect.orDie);
+          return yield* sink.expireToolOutput(batch);
+        }),
+    };
+    assert.strictEqual(
+      yield* expireOldToolOutput(sql, guardedSink, retentionOptions, () => false),
+      0,
+    );
+    assert.isEmpty(quanta);
+    assert.strictEqual(
+      yield* expireOldToolOutput(sql, guardedSink, retentionOptions, () => true),
+      20,
+    );
+    assert.deepStrictEqual(
+      quanta.slice(-4).map(({ count }) => count),
+      [16, 2, 1, 1],
+    );
+    assert.isAtMost(quanta.at(-2)!.bytes, 256 * 1024);
+    assert.isAbove(quanta.at(-1)!.bytes, 256 * 1024);
+    assert.isAtMost(quanta.at(-1)!.bytes, 1024 ** 2);
+    const [after] = yield* batchBytes;
+    const receipts = yield* sql`
+      SELECT item_count, reclaimed_payload_bytes FROM g3_tool_output_expiry_receipt
+    `;
+    assert.lengthOf(receipts, 1);
+    assert.include(receipts[0], {
+      item_count: 20,
+      reclaimed_payload_bytes: before!.bytes - after!.bytes,
+    });
+    const protectedRows = yield* sql`
+      SELECT 1 FROM orchestration_v2_projection_turn_items
+      WHERE thread_id IN ${sql.in(threads.map(({ threadId }) => threadId))} AND output_expired = 1
+    `;
+    assert.isEmpty(protectedRows);
+    const plan = yield* sql<{ readonly detail: string }>`EXPLAIN QUERY PLAN
+      SELECT 1 FROM workflow_steps WHERE thread_id = ${threads[0]!.threadId}`;
+    assert.match(plan[0]!.detail, /SEARCH .*workflow_steps_thread_id_idx/u);
   }).pipe(Effect.provide(layerTest)),
 );
 

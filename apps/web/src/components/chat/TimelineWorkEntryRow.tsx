@@ -9,6 +9,7 @@ import {
 import type { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   ORCHESTRATION_V2_WORKSPACE_PREPARATION_FAILURE_CODE,
+  isToolOutputExpired,
   type OrchestrationV2ThreadReference,
   type OrchestrationV2TurnItem,
 } from "@t3tools/contracts/orchestrationV2";
@@ -731,7 +732,8 @@ function WorkEntryLogRow(props: WorkEntryRowProps) {
   const showsPlainToolOutput =
     plainOutput !== undefined &&
     item !== undefined &&
-    (turnItemNeedsDetailFetch(item) ||
+    (isToolOutputExpired(item) ||
+      turnItemNeedsDetailFetch(item) ||
       (fileRead && item.type === "dynamic_tool" && item.output != null));
   const canExpandProjectedItem = labelOnly
     ? expanded || labelCutOff
