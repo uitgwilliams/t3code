@@ -246,6 +246,8 @@ const make = Effect.gen(function* () {
                     next.projectId !== toolOutputRetention.projectId ||
                     (next.includeSettledSubagents === true) !==
                       (toolOutputRetention.includeSettledSubagents === true) ||
+                    (next.includeStructuredCuResults === true) !==
+                      (toolOutputRetention.includeStructuredCuResults === true) ||
                     next.dynamicToolNames.length !== toolOutputRetention.dynamicToolNames.length ||
                     next.dynamicToolNames.some(
                       (name, index) => name !== toolOutputRetention.dynamicToolNames[index],

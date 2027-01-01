@@ -65,7 +65,6 @@ import {
   eligibleRetentionOutputBytes,
   eligibleRetentionThread,
   MAX_TOOL_PAYLOAD_BYTES,
-  MIN_OUTPUT_BYTES,
   type StepRetentionPreviewOptions,
 } from "./StepRetentionPreview.ts";
 
@@ -78,7 +77,10 @@ type ExpiryItem = {
   readonly item: OrchestrationV2TurnItem;
 };
 
-type ExpiryBatch = Pick<StepRetentionPreviewOptions, "projectId" | "includeSettledSubagents"> & {
+type ExpiryBatch = Pick<
+  StepRetentionPreviewOptions,
+  "projectId" | "includeSettledSubagents" | "includeStructuredCuResults"
+> & {
   readonly threadId: ThreadId;
   readonly cutoff: string;
   readonly toolNames: string;
@@ -1415,7 +1417,7 @@ const layerBase: Layer.Layer<
 
     const expireToolOutput = Effect.fn("orchestrationV2.EventSink.expireToolOutput")(
       function* (batch: ExpiryBatch) {
-        const { threadId, projectId, cutoff, toolNames, includeSettledSubagents, enabled } = batch;
+        const { threadId, projectId, cutoff, toolNames, enabled } = batch;
         const bytes = batch.items.reduce(
           (sum, row) => sum + Buffer.byteLength(row.originalJson),
           0,
@@ -1436,8 +1438,7 @@ const layerBase: Layer.Layer<
           Effect.fnUntraced(function* ({ item, originalJson }: ExpiryItem) {
             if (
               (item.type !== "command_execution" && item.type !== "dynamic_tool") ||
-              isToolOutputExpired(item) ||
-              typeof item.output !== "string"
+              isToolOutputExpired(item)
             ) {
               return yield* new EventSinkWriteError({
                 eventCount: batch.items.length,
@@ -1466,10 +1467,16 @@ const layerBase: Layer.Layer<
             };
           }),
         );
+        const outputBytesForItem = eligibleRetentionOutputBytes(
+          sql,
+          cutoff,
+          toolNames,
+          batch.includeStructuredCuResults,
+        );
         const commit = Effect.gen(function* () {
           if (!enabled()) return { storedEvents: [], outcomes: [] };
           const [thread] = yield* sql<{ readonly eligible: number }>`
-            SELECT ${eligibleRetentionThread(sql, cutoff, includeSettledSubagents)} AS eligible
+            SELECT ${eligibleRetentionThread(sql, cutoff, batch.includeSettledSubagents)} AS eligible
             FROM orchestration_v2_projection_threads AS thread
             WHERE thread.thread_id = ${threadId} AND thread.project_id = ${projectId}
           `;
@@ -1484,7 +1491,7 @@ const layerBase: Layer.Layer<
               WHERE item.turn_item_id = ${event.payload.id} AND item.thread_id = ${threadId}
                 AND item.ordinal = ${event.payload.ordinal} AND item.type = ${event.payload.type}
                 AND item.payload_json = ${originalJson}
-                AND (${eligibleRetentionOutputBytes(sql, cutoff, toolNames)}) > ${MIN_OUTPUT_BYTES}
+                AND (${outputBytesForItem}) IS NOT NULL
             `;
             if (rows.length === 0) continue;
             events.push(event);

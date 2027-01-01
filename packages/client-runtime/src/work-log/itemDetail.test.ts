@@ -294,6 +294,18 @@ describe("fileReadExcerpt", () => {
 });
 
 describe("tool image output parsing", () => {
+  it("suppresses cached screenshot output and detail fetches for expired CU calls", () => {
+    const item = {
+      ...toolItem([{ type: "image", mimeType: "image/png", data: "AAAA" }]),
+      toolName: "cua.call_tool",
+      outputExpired: true,
+    } as const;
+    expect(turnItemOutputImages(item)).toEqual([]);
+    expect(turnItemOutputText(item)).toBeNull();
+    expect(turnItemHasDetail(item)).toBe(true);
+    expect(turnItemNeedsDetailFetch({ ...item, outputOmitted: true })).toBe(false);
+  });
+
   it.each(["image-only", "summary", "json"] as const)(
     "keeps structured fields beside %s content",
     (shape) => {

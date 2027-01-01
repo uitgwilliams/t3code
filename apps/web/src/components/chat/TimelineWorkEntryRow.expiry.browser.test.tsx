@@ -11,6 +11,7 @@ it.each([
   { toolName: "Read", input: { file_path: "/repo/config.json" }, label: /Read .*config\.json/ },
   { toolName: "read_file", input: {}, label: /Read/i },
   { toolName: "Skill", input: { skill: "example" }, label: /example/i },
+  { toolName: "cua.call_tool", input: { tool: "screenshot" }, label: /capture screenshot/i },
 ])("shows expired output in a $toolName row", async ({ toolName, input, label }) => {
   const id = TurnItemId.make(toolName);
   const threadId = ThreadId.make(toolName);
@@ -32,13 +33,14 @@ it.each([
           parentItemId: null,
           ordinal: 0,
           status: "completed",
-          title: null,
+          title: toolName === "cua.call_tool" ? "Capture screenshot" : null,
           startedAt: null,
           completedAt: null,
           updatedAt: DateTime.makeUnsafe("2026-06-20T00:00:00Z"),
           type: "dynamic_tool",
           toolName,
           input,
+          outputOmitted: true,
           outputExpired: true,
         },
       },
