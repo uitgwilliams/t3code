@@ -45,12 +45,11 @@ const storageLayer = (file: boolean, settings = ServerSettings.layerTest()) =>
     Layer.provide(NodeServices.layer),
   );
 
-it.effect("stops an in-flight expiry pass when the settled subagent opt-in changes", () =>
+it.effect("stops an in-flight expiry pass when a settings patch omits the opt-in", () =>
   Effect.gen(function* () {
     const toolOutputRetention = {
       projectId: ProjectId.make("retention-project"),
       dynamicToolNames: [],
-      includeSettledSubagents: true,
     };
     const started = yield* Deferred.make<() => boolean>();
     const interrupted = yield* Deferred.make<boolean>();
@@ -67,14 +66,20 @@ it.effect("stops an in-flight expiry pass when the settled subagent opt-in chang
       yield* TestClock.adjust("1 minute");
       const enabled = yield* Deferred.await(started);
       assert.isTrue(enabled());
-      yield* settings.updateSettings({
-        toolOutputRetention: { ...toolOutputRetention, includeSettledSubagents: false },
-      });
+      const patched = yield* settings.updateSettings({ toolOutputRetention });
+      assert.deepStrictEqual(patched.toolOutputRetention, toolOutputRetention);
       yield* TestClock.adjust(0);
       assert.isTrue(yield* Deferred.isDone(interrupted));
       assert.isFalse(yield* Deferred.await(interrupted));
     }).pipe(
-      Effect.provide(storageLayer(false, ServerSettings.layerTest({ toolOutputRetention }))),
+      Effect.provide(
+        storageLayer(
+          false,
+          ServerSettings.layerTest({
+            toolOutputRetention: { ...toolOutputRetention, includeSettledSubagents: true },
+          }),
+        ),
+      ),
       Effect.ensuring(Effect.sync(() => expiry.mockRestore())),
     );
   }),

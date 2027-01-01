@@ -294,6 +294,19 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         );
         assert.deepStrictEqual(persisted.toolOutputRetention, withSubagents);
 
+        const otherProjectRetention = {
+          ...toolOutputRetention,
+          projectId: ProjectId.make("other-retention-project"),
+        };
+        const switched = yield* service.updateSettings({
+          toolOutputRetention: otherProjectRetention,
+        });
+        assert.deepStrictEqual(switched.toolOutputRetention, otherProjectRetention);
+        const persistedSwitch = yield* decodeServerSettingsJson(
+          yield* fs.readFileString(config.settingsPath),
+        );
+        assert.deepStrictEqual(persistedSwitch.toolOutputRetention, otherProjectRetention);
+
         yield* service.updateSettings({ toolOutputRetention: null });
         const optedOut = yield* decodeServerSettingsJson(
           yield* fs.readFileString(config.settingsPath),

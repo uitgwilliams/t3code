@@ -623,6 +623,9 @@ it.effect("opts old settled and archived subagent forks into preview and expiry"
       deskRetired: yield* makeChild("desk-retired"),
       queued: yield* makeChild("queued"),
       liveTask: yield* makeChild("live-task"),
+      pendingDelivery: yield* makeChild("pending-delivery"),
+      claimedDelivery: yield* makeChild("claimed-delivery"),
+      ownsSubagent: yield* makeChild("owns-subagent"),
       pendingMerge: yield* makeChild("pending-merge"),
       activeTransfer: yield* makeChild("active-transfer"),
       parentItem: yield* makeChild("parent-item"),
@@ -652,9 +655,14 @@ it.effect("opts old settled and archived subagent forks into preview and expiry"
     yield* sql`INSERT INTO g3_desk_retired_threads VALUES ('env', ${p.deskRetired.threadId})`;
     yield* sql`
       INSERT INTO orchestration_v2_projection_subagents
-        (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status, updated_at, payload_json)
-      VALUES ('task', ${parent}, 'parent-node', 'codex', ${settled.threadId}, 'app_owned', 'completed', ${iso}, '{}'),
-        ('live-task', ${parent}, 'parent-node', 'codex', ${p.liveTask.threadId}, 'app_owned', 'waiting', ${iso}, '{}')
+        (subagent_id, thread_id, parent_node_id, provider, child_thread_id, origin, status,
+         completion_delivery_state, updated_at, payload_json)
+      VALUES
+        ('task', ${parent}, 'parent-node', 'codex', ${settled.threadId}, 'app_owned', 'completed', 'delivered', ${iso}, '{}'),
+        ('live-task', ${parent}, 'parent-node', 'codex', ${p.liveTask.threadId}, 'app_owned', 'waiting', NULL, ${iso}, '{}'),
+        ('pending-task', ${parent}, 'parent-node', 'codex', ${p.pendingDelivery.threadId}, 'app_owned', 'completed', 'pending', ${iso}, '{}'),
+        ('claimed-task', ${parent}, 'parent-node', 'codex', ${p.claimedDelivery.threadId}, 'app_owned', 'completed', 'claimed', ${iso}, '{}'),
+        ('owned-task', ${p.ownsSubagent.threadId}, 'parent-node', 'codex', NULL, 'app_owned', 'completed', 'delivered', ${iso}, '{}')
     `;
     yield* sql`
       INSERT INTO orchestration_v2_projection_context_transfers
@@ -746,6 +754,35 @@ it.effect("opts old settled and archived subagent forks into preview and expiry"
         "SEARCH child USING COVERING INDEX orchestration_v2_retention_parent_item_idx",
       );
     }
+  }).pipe(Effect.provide(layerTest)),
+);
+
+it.effect("pauses between retention scan pages even when no output qualifies", () =>
+  Effect.gen(function* () {
+    const { sql, sink, old, create } = yield* makeRetentionFixture();
+    const parent = ThreadId.make("thread:expiry:parent");
+    yield* create("small-output", [10], {
+      lineage: { rootThreadId: parent, parentThreadId: parent, relationshipToParent: "subagent" },
+      forkedFrom: { type: "node", nodeId: NodeId.make("task") },
+      archivedAt: null,
+      settledOverride: "settled",
+      settledAt: old,
+    });
+    yield* TestClock.adjust("31 days");
+
+    let pauses = 0;
+    const expired = yield* expireOldToolOutput(
+      sql,
+      sink,
+      { ...retentionOptions, includeSettledSubagents: true },
+      () => true,
+      Effect.sync(() => {
+        pauses++;
+      }),
+    );
+    assert.equal(expired, 0);
+    // One pause each for the reference, candidate, and thread pages.
+    assert.equal(pauses, 3);
   }).pipe(Effect.provide(layerTest)),
 );
 
