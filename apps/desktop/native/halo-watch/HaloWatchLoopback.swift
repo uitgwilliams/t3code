@@ -7,6 +7,7 @@ final class HaloWatchLoopback {
     enum Failure: Error { case portInUse, listener }
     enum Callback { case code(String), rejected }
 
+    private let fd: Int32
     private let listener: DispatchSourceRead
     private struct Client {
         let reader: DispatchSourceRead
@@ -45,6 +46,7 @@ final class HaloWatchLoopback {
             close(fd)
             throw Failure.listener
         }
+        self.fd = fd
         listener = DispatchSource.makeReadSource(fileDescriptor: fd, queue: .main)
         listener.setCancelHandler { [weak self] in
             close(fd)
@@ -67,7 +69,7 @@ final class HaloWatchLoopback {
         }
         running = false
         completion = then
-        shutdown(listener.handle, SHUT_RDWR)
+        shutdown(fd, SHUT_RDWR)
         listener.cancel()
         for fd in Array(clients.keys) { closeClient(fd) }
     }

@@ -1,8 +1,9 @@
 // oxlint-disable effecttsgo/node-builtin-import -- osx-sign calls `ignore` synchronously.
 import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import { sign as signApplication, type SignOptions } from "@electron/osx-sign";
 
-const haloHelperPath = (app: string) => `${app}/Contents/MacOS/t3-halo-watch`;
+const haloHelperPath = (app: string) => NodePath.join(app, "Contents", "MacOS", "t3-halo-watch");
 
 const DATA_DIRECTORIES = [
   "/Contents/Resources/server-compile-cache/",

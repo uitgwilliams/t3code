@@ -17,8 +17,28 @@ it("closes the exclusive callback before exchange and rejects unrelated or dupli
   expect(loopback).toContain("query[name] == nil");
   expect(loopback).toContain('query["state"] == state');
   expect(loopback).toContain("Cache-Control: no-store");
+  expect(loopback).toContain("private let fd: Int32");
+  expect(loopback).toContain("self.fd = fd");
+  expect(loopback).toMatch(/shutdown\(fd, SHUT_RDWR\)\s+listener\.cancel\(\)/);
   expect(loopback).toMatch(
     /close\(fd\)\s+MainActor\.assumeIsolated \{\s+let callback = self\?\.completion[\s\S]+?callback\?\(\)/,
+  );
+});
+
+it("bounds IPC reply backpressure with a monotonic writable wait", async () => {
+  const helper = await source("HaloWatchHelper");
+  expect(helper).toContain("let deadline = (DispatchTime.now() + .seconds(5)).uptimeNanoseconds");
+  expect(helper).toContain("pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)");
+  expect(helper).toMatch(
+    /MSG_DONTWAIT\)[\s\S]+?errno == EAGAIN \|\| errno == EWOULDBLOCK[\s\S]+?guard now < deadline[\s\S]+?let remaining = deadline - now[\s\S]+?poll\(&writable, 1, milliseconds\)/,
+  );
+  expect(helper).toContain("writable.revents & Int16(POLLERR | POLLHUP | POLLNVAL) == 0");
+});
+
+it("lays out the prompt before removing default approval and centering the window", async () => {
+  const prompt = await source("HaloWatchPrompt");
+  expect(prompt).toMatch(
+    /cancel\.action = #selector\(decline\)\s+alert\.layout\(\)\s+approve\.keyEquivalent = ""[\s\S]+?window\.defaultButtonCell = nil\s+window\.center\(\)[\s\S]+?window\.makeKeyAndOrderFront\(nil\)/,
   );
 });
 

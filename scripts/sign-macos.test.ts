@@ -8,7 +8,7 @@ it.each([{}, { G3_MAC_SIGN_IDENTITY: "G3 local identity" }])(
     const app = "/output/G3 Code.app";
     const helper = app + "/Contents/MacOS/t3-halo-watch";
     const upstream: SignOptions = {
-      app,
+      app: app + "/",
       identity: "-",
       ignore: () => true,
       optionsForFile: () => ({

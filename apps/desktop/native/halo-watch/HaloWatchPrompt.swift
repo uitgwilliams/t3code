@@ -16,10 +16,11 @@ final class HaloWatchPrompt: NSObject, NSWindowDelegate {
         let approve = alert.addButton(withTitle: NSLocalizedString("Continue", comment: "Approve sign-in"))
         approve.target = self
         approve.action = #selector(accept)
-        approve.keyEquivalent = ""
         let cancel = alert.addButton(withTitle: NSLocalizedString("Cancel", comment: "Cancel sign-in"))
         cancel.target = self
         cancel.action = #selector(decline)
+        alert.layout()
+        approve.keyEquivalent = ""
         cancel.keyEquivalent = "\u{1b}"
         let window = alert.window
         window.isReleasedWhenClosed = false

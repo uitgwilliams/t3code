@@ -346,12 +346,29 @@ private enum Channel {
         var line = data
         line.append(10)
         let succeeded = line.withUnsafeBytes { buffer in
+            let deadline = (DispatchTime.now() + .seconds(5)).uptimeNanoseconds
+            var writable = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
             var sent = 0
             while sent < buffer.count {
+                guard DispatchTime.now().uptimeNanoseconds < deadline else { return false }
                 let size = send(fd, buffer.baseAddress?.advanced(by: sent), buffer.count - sent, MSG_DONTWAIT)
-                if size < 0 && errno == EINTR { continue }
-                guard size > 0 else { return false }
-                sent += size
+                if size > 0 {
+                    sent += size
+                    continue
+                }
+                guard size < 0 else { return false }
+                if errno == EINTR { continue }
+                guard errno == EAGAIN || errno == EWOULDBLOCK else { return false }
+
+                let now = DispatchTime.now().uptimeNanoseconds
+                guard now < deadline else { return false }
+                let remaining = deadline - now
+                let milliseconds = Int32((remaining + 999_999) / 1_000_000)
+                let ready = poll(&writable, 1, milliseconds)
+                if ready < 0 && errno == EINTR { continue }
+                guard ready > 0,
+                      writable.revents & Int16(POLLERR | POLLHUP | POLLNVAL) == 0,
+                      writable.revents & Int16(POLLOUT) != 0 else { return false }
             }
             return true
         }
