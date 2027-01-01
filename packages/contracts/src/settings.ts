@@ -1648,6 +1648,8 @@ export const ToolOutputRetention = Schema.Struct({
     Schema.isMaxLength(128),
   ),
   includeSettledSubagents: Schema.optionalKey(Schema.Boolean),
+  /** Allows expiry of structured results from the two Computer Use call-tool names. */
+  includeStructuredCuResults: Schema.optionalKey(Schema.Boolean),
 });
 export type ToolOutputRetention = typeof ToolOutputRetention.Type;
 

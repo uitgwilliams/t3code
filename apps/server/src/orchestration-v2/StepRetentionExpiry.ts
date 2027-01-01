@@ -11,11 +11,7 @@ import {
   TOOL_OUTPUT_EXPIRY_BATCH_ITEMS,
   type EventSinkV2Shape,
 } from "./EventSink.ts";
-import {
-  eligibleRetentionOutputBytes,
-  MIN_OUTPUT_BYTES,
-  scanStepRetention,
-} from "./StepRetentionPreview.ts";
+import { eligibleRetentionOutputBytes, scanStepRetention } from "./StepRetentionPreview.ts";
 
 const decodeItem = Schema.decodeUnknownOption(Schema.fromJsonString(OrchestrationV2TurnItemJson));
 
@@ -33,6 +29,12 @@ export const expireOldToolOutput = Effect.fn("StepRetention.expireOldToolOutput"
     options,
     (threadId, candidates, cutoff, toolNames) =>
       Effect.gen(function* () {
+        const outputBytesForItem = eligibleRetentionOutputBytes(
+          sql,
+          cutoff,
+          toolNames,
+          options.includeStructuredCuResults,
+        );
         let batch: Array<Parameters<EventSinkV2Shape["expireToolOutput"]>[0]["items"][number]> = [];
         let bytes = 0;
         const commit = () =>
@@ -46,6 +48,8 @@ export const expireOldToolOutput = Effect.fn("StepRetention.expireOldToolOutput"
             expired += yield* commit();
             batch = [];
             bytes = 0;
+            yield* betweenPages;
+            if (!enabled()) return;
           }
           // Read only payloads measured by the metadata scan. A growing item waits for the next pass.
           const [current] = yield* sql<{ readonly payload_json: string }>`
@@ -53,7 +57,7 @@ export const expireOldToolOutput = Effect.fn("StepRetention.expireOldToolOutput"
           WHERE item.turn_item_id = ${candidate.turn_item_id} AND item.thread_id = ${threadId}
             AND item.ordinal = ${candidate.ordinal}
             AND octet_length(item.payload_json) <= ${candidate.payload_bytes}
-            AND (${eligibleRetentionOutputBytes(sql, cutoff, toolNames)}) > ${MIN_OUTPUT_BYTES}
+            AND (${outputBytesForItem}) IS NOT NULL
         `.pipe(NodeSqliteClient.readOnly);
           if (!current) continue;
           const decoded = decodeItem(current.payload_json);

@@ -11,7 +11,7 @@ import { shownThreads } from "./StepRetention.ts";
 const PAGE_SIZE = 128;
 const MAX_REFERENCES = 4096;
 export const MAX_TOOL_PAYLOAD_BYTES = 1024 ** 2;
-export const MIN_OUTPUT_BYTES = 4 * 1024;
+const MIN_OUTPUT_BYTES = 4 * 1024;
 const encodeToolNames = Schema.encodeEffect(Schema.fromJsonString(Schema.Array(Schema.String)));
 
 /** A reviewed ordinary project and tool names approved for plain-text result measurement. */
@@ -118,7 +118,21 @@ export const eligibleRetentionOutputBytes = (
   sql: SqlClient.SqlClient,
   cutoff: string,
   toolNames: string,
-) => sql`
+  includeStructuredCuResults = false,
+) => {
+  const output = sql`json_extract(item.payload_json, '$.output')`;
+  const outputType = sql`json_type(item.payload_json, '$.output')`;
+  const outputBytes = sql`octet_length(${output})`;
+  const toolName = sql`json_extract(item.payload_json, '$.toolName')`;
+  const noViewedImage = sql`json_extract(item.payload_json, '$.viewedImagePath') IS NULL`;
+  const structuredCu = includeStructuredCuResults
+    ? sql`
+      WHEN item.type = 'dynamic_tool' AND ${toolName} IN ('cua.call_tool', 'mcp__cua__call_tool')
+        AND ${noViewedImage} AND ${outputType} IN ('object', 'array')
+        AND ${outputBytes} >= ${MIN_OUTPUT_BYTES} THEN ${outputBytes}
+    `
+    : sql``;
+  return sql`
   CASE WHEN item.type IN ('command_execution', 'dynamic_tool')
   AND item.status = 'completed' AND item.output_expired = 0 AND item.inline_work_output = 0
   AND item.parent_item_id IS NULL
@@ -132,10 +146,10 @@ THEN CASE WHEN json_valid(item.payload_json) THEN CASE WHEN
   AND json_extract(item.payload_json, '$.status') = 'completed'
   AND json_type(item.payload_json, '$.completedAt') = 'text'
   AND julianday(json_extract(item.payload_json, '$.completedAt')) < julianday(${cutoff})
-  AND json_type(item.payload_json, '$.output') = 'text'
   AND json_extract(item.payload_json, '$.outputOmitted') IS NOT 1
   AND json_extract(item.payload_json, '$.outputExpired') IS NOT 1
-  AND (
+THEN CASE
+  WHEN ${outputType} = 'text' AND (
     (item.type = 'command_execution'
       AND json_type(item.payload_json, '$.exitCode') = 'integer'
       AND json_extract(item.payload_json, '$.exitCode') = 0
@@ -144,13 +158,14 @@ THEN CASE WHEN json_valid(item.payload_json) THEN CASE WHEN
       AND json_extract(item.payload_json, '$.monitor') IS NOT 1
       AND json_extract(item.payload_json, '$.completionWake') IS NULL)
     OR (item.type = 'dynamic_tool'
-      AND json_extract(item.payload_json, '$.toolName') IN (SELECT value FROM json_each(${toolNames}))
-      AND json_extract(item.payload_json, '$.toolName') NOT LIKE '%preview_recording_stop'
-      AND json_extract(item.payload_json, '$.viewedImagePath') IS NULL
-      AND substr(ltrim(json_extract(item.payload_json, '$.output'), char(9,10,13,32)), 1, 1) NOT IN ('{', '[', '"'))
-  ) THEN octet_length(json_extract(item.payload_json, '$.output')) END END
-END
+      AND ${toolName} IN (SELECT value FROM json_each(${toolNames}))
+      AND ${toolName} NOT LIKE '%preview_recording_stop' AND ${noViewedImage}
+      AND substr(ltrim(${output}, char(9,10,13,32)), 1, 1) NOT IN ('{', '[', '"'))
+  ) AND ${outputBytes} > ${MIN_OUTPUT_BYTES} THEN ${outputBytes}
+  ${structuredCu}
+END END END END
 `;
+};
 
 export interface RetentionCandidate {
   readonly ordinal: number;
@@ -172,6 +187,12 @@ export const scanStepRetention = Effect.fn("StepRetention.scan")(function* <E = 
 ) {
   const cutoff = DateTime.formatIso(DateTime.subtract(yield* DateTime.now, { days: 30 }));
   const toolNames = yield* encodeToolNames(options.dynamicToolNames);
+  const outputBytesForItem = eligibleRetentionOutputBytes(
+    sql,
+    cutoff,
+    toolNames,
+    options.includeStructuredCuResults,
+  );
   let candidateCount = 0;
   let outputBytes = 0;
   let threadsOverReferenceLimit = 0;
@@ -250,13 +271,13 @@ export const scanStepRetention = Effect.fn("StepRetention.scan")(function* <E = 
         const items = yield* sql<RetentionCandidate>`
             WITH page AS MATERIALIZED (${readPage(cursor)})
             SELECT page.ordinal, page.turn_item_id, octet_length(item.payload_json) AS payload_bytes,
-              ${eligibleRetentionOutputBytes(sql, cutoff, toolNames)} AS bytes
+              ${outputBytesForItem} AS bytes
             FROM page JOIN orchestration_v2_projection_turn_items AS item ON item.rowid = page.row_id
             ORDER BY page.ordinal, page.turn_item_id
           `.pipe(NodeSqliteClient.readOnly);
         const candidates: RetentionCandidate[] = [];
         for (const item of items) {
-          if (item.bytes === null || item.bytes <= MIN_OUTPUT_BYTES) continue;
+          if (item.bytes === null) continue;
           candidateCount++;
           outputBytes += item.bytes;
           if (consume !== undefined) candidates.push(item);

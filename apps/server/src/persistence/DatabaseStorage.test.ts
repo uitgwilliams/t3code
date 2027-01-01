@@ -45,44 +45,46 @@ const storageLayer = (file: boolean, settings = ServerSettings.layerTest()) =>
     Layer.provide(NodeServices.layer),
   );
 
-it.effect("stops an in-flight expiry pass when a settings patch omits the opt-in", () =>
-  Effect.gen(function* () {
-    const toolOutputRetention = {
-      projectId: ProjectId.make("retention-project"),
-      dynamicToolNames: [],
-    };
-    const started = yield* Deferred.make<() => boolean>();
-    const interrupted = yield* Deferred.make<boolean>();
-    const expiry = vi
-      .spyOn(StepRetentionExpiry, "expireOldToolOutput")
-      .mockImplementation((_sql, _sink, _options, enabled) =>
-        Deferred.succeed(started, enabled).pipe(
-          Effect.andThen(Effect.never),
-          Effect.onInterrupt(() => Deferred.succeed(interrupted, enabled())),
+it.effect.each(["includeSettledSubagents", "includeStructuredCuResults"] as const)(
+  "stops an in-flight expiry pass when a settings patch omits %s",
+  (optIn) =>
+    Effect.gen(function* () {
+      const toolOutputRetention = {
+        projectId: ProjectId.make("retention-project"),
+        dynamicToolNames: [],
+      };
+      const started = yield* Deferred.make<() => boolean>();
+      const interrupted = yield* Deferred.make<boolean>();
+      const expiry = vi
+        .spyOn(StepRetentionExpiry, "expireOldToolOutput")
+        .mockImplementation((_sql, _sink, _options, enabled) =>
+          Deferred.succeed(started, enabled).pipe(
+            Effect.andThen(Effect.never),
+            Effect.onInterrupt(() => Deferred.succeed(interrupted, enabled())),
+          ),
+        );
+      yield* Effect.gen(function* () {
+        const settings = yield* ServerSettings.ServerSettingsService;
+        yield* TestClock.adjust("1 minute");
+        const enabled = yield* Deferred.await(started);
+        assert.isTrue(enabled());
+        const patched = yield* settings.updateSettings({ toolOutputRetention });
+        assert.deepStrictEqual(patched.toolOutputRetention, toolOutputRetention);
+        yield* TestClock.adjust(0);
+        assert.isTrue(yield* Deferred.isDone(interrupted));
+        assert.isFalse(yield* Deferred.await(interrupted));
+      }).pipe(
+        Effect.provide(
+          storageLayer(
+            false,
+            ServerSettings.layerTest({
+              toolOutputRetention: { ...toolOutputRetention, [optIn]: true },
+            }),
+          ),
         ),
+        Effect.ensuring(Effect.sync(() => expiry.mockRestore())),
       );
-    yield* Effect.gen(function* () {
-      const settings = yield* ServerSettings.ServerSettingsService;
-      yield* TestClock.adjust("1 minute");
-      const enabled = yield* Deferred.await(started);
-      assert.isTrue(enabled());
-      const patched = yield* settings.updateSettings({ toolOutputRetention });
-      assert.deepStrictEqual(patched.toolOutputRetention, toolOutputRetention);
-      yield* TestClock.adjust(0);
-      assert.isTrue(yield* Deferred.isDone(interrupted));
-      assert.isFalse(yield* Deferred.await(interrupted));
-    }).pipe(
-      Effect.provide(
-        storageLayer(
-          false,
-          ServerSettings.layerTest({
-            toolOutputRetention: { ...toolOutputRetention, includeSettledSubagents: true },
-          }),
-        ),
-      ),
-      Effect.ensuring(Effect.sync(() => expiry.mockRestore())),
-    );
-  }),
+    }),
 );
 
 it.effect("returns only excess freed pages online without losing data", () =>

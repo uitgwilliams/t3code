@@ -285,14 +285,22 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("server settings"
         );
         assert.deepStrictEqual(legacy.toolOutputRetention, toolOutputRetention);
 
-        const withSubagents = { ...toolOutputRetention, includeSettledSubagents: true };
-        const optedIn = yield* service.updateSettings({ toolOutputRetention: withSubagents });
-        assert.deepStrictEqual(optedIn.toolOutputRetention, withSubagents);
+        const enabledRetention = {
+          ...toolOutputRetention,
+          includeSettledSubagents: true,
+          includeStructuredCuResults: true,
+        };
+        const optedIn = yield* service.updateSettings({ toolOutputRetention: enabledRetention });
+        assert.deepStrictEqual(optedIn.toolOutputRetention, enabledRetention);
         assert.isTrue(optedIn.deleteOldToolCalls);
         const persisted = yield* decodeServerSettingsJson(
           yield* fs.readFileString(config.settingsPath),
         );
-        assert.deepStrictEqual(persisted.toolOutputRetention, withSubagents);
+        assert.deepStrictEqual(persisted.toolOutputRetention, enabledRetention);
+
+        const unrelatedPatch = yield* service.updateSettings({ deleteOldToolCalls: false });
+        assert.deepStrictEqual(unrelatedPatch.toolOutputRetention, enabledRetention);
+        yield* service.updateSettings({ deleteOldToolCalls: true });
 
         const otherProjectRetention = {
           ...toolOutputRetention,

@@ -589,6 +589,119 @@ const makeRetentionFixture = Effect.fnUntraced(function* () {
   return { sql, sink, iso, old, create };
 });
 
+it.effect("expires only opted-in structured CU output older than 30 days", () =>
+  Effect.gen(function* () {
+    const { sql, sink, old, create } = yield* makeRetentionFixture();
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const projections = yield* ProjectionStore.ProjectionStoreV2;
+    const { threadId } = yield* create("structured-cu", []);
+    const toolName = "cua.call_tool";
+    const image = [{ type: "image", mimeType: "image/png", data: "A".repeat(800_000) }];
+    const exactFloor = { result: "a".repeat(4096 - '{"result":""}'.length) };
+    const screenshot = makeDynamicToolItem(threadId, TurnItemId.make("screenshot"), old, {
+      toolName,
+      title: "Capture screenshot",
+      input: { service: "browser", tool: "screenshot" },
+      output: image,
+    });
+    const variants = {
+      object: { toolName: "mcp__cua__call_tool", output: exactFloor },
+      otherTool: { toolName: "cua.desktop_page_read" },
+      otherSpelling: { toolName: "cua.call_tool_extra" },
+      wrappedString: { output: JSON.stringify(exactFloor) },
+      belowFloor: { output: { result: exactFloor.result.slice(1) } },
+      overCap: { output: [{ ...image[0], data: "A".repeat(1024 ** 2) }] },
+      inlineApp: { output: { ...exactFloor, t3McpApp: { resourceUri: "ui://fixture/app" } } },
+      viewedImage: { viewedImagePath: "/fixture/screenshot.png" },
+      failed: { status: "failed" as const },
+      referenced: {},
+      reference: { parentItemId: TurnItemId.make("referenced"), output: null },
+    };
+    yield* sink.write({
+      events: [
+        turnItemUpdatedEvent("screenshot", screenshot),
+        ...Object.entries(variants).map(([key, overrides]) =>
+          turnItemUpdatedEvent(key, {
+            ...screenshot,
+            output: exactFloor,
+            id: TurnItemId.make(key),
+            ...overrides,
+          }),
+        ),
+      ],
+    });
+    const child = yield* create("structured-cu-child", [], {
+      lineage: {
+        rootThreadId: threadId,
+        parentThreadId: threadId,
+        relationshipToParent: "subagent",
+      },
+      forkedFrom: { type: "node", nodeId: NodeId.make("task") },
+    });
+    const childItem = makeDynamicToolItem(
+      child.threadId,
+      TurnItemId.make("child-screenshot"),
+      old,
+      {
+        toolName,
+        output: exactFloor,
+      },
+    );
+    yield* sink.write({ events: [turnItemUpdatedEvent("child-screenshot", childItem)] });
+    const basePolicy = { projectId: retentionProject, dynamicToolNames: [toolName] };
+    const enabled = { ...basePolicy, includeStructuredCuResults: true };
+    yield* TestClock.adjust("30 days");
+    assert.equal((yield* maintenance.previewSteps(enabled)).candidateCount, 0);
+    yield* TestClock.adjust("1 hour");
+    assert.equal((yield* maintenance.previewSteps(basePolicy)).candidateCount, 0);
+    const disabled = { ...basePolicy, includeStructuredCuResults: false };
+    assert.equal(yield* expireOldToolOutput(sql, sink, disabled, () => true), 0);
+    const preview = yield* maintenance.previewSteps(enabled);
+    assert.include(preview, {
+      candidateCount: 2,
+      outputBytes: Buffer.byteLength(JSON.stringify(image)) + 4096,
+    });
+
+    const read = projections.getThreadProjection(threadId);
+    const before = (yield* read).turnItems;
+    const [row] = yield* sql<{ readonly payload_json: string }>`
+      SELECT payload_json FROM orchestration_v2_projection_turn_items WHERE turn_item_id = ${screenshot.id}
+    `;
+    assert.equal(
+      yield* sink.expireToolOutput({
+        ...disabled,
+        threadId,
+        cutoff: preview.cutoff,
+        toolNames: JSON.stringify(basePolicy.dynamicToolNames),
+        items: [
+          { item: before.find(({ id }) => id === screenshot.id)!, originalJson: row!.payload_json },
+        ],
+        enabled: () => true,
+      }),
+      0,
+    );
+
+    assert.equal(
+      yield* expireOldToolOutput(sql, sink, enabled, () => true),
+      preview.candidateCount,
+    );
+    assert.equal((yield* maintenance.previewSteps(enabled)).candidateCount, 0);
+    const after = (yield* read).turnItems;
+    assert.deepEqual(
+      after,
+      before.map((item) => {
+        if (item.type !== "dynamic_tool" || (item.id !== screenshot.id && item.id !== "object"))
+          return item;
+        const { output: _output, ...rest } = item;
+        return { ...rest, outputExpired: true };
+      }),
+    );
+    const bothOptedIn = { ...enabled, includeSettledSubagents: true };
+    assert.equal((yield* maintenance.previewSteps(bothOptedIn)).candidateCount, 1);
+    assert.equal(yield* expireOldToolOutput(sql, sink, bothOptedIn, () => true), 1);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("opts old settled and archived subagent forks into preview and expiry", () =>
   Effect.gen(function* () {
     const { sql, sink, iso, old, create } = yield* makeRetentionFixture();
@@ -790,9 +903,14 @@ it.effect(
   "commits expiry and its receipt atomically and keeps stale writes from restoring output",
   () =>
     Effect.gen(function* () {
-      const { sql, sink, iso, create } = yield* makeRetentionFixture();
+      const { sql, sink, iso, old, create } = yield* makeRetentionFixture();
       const projections = yield* ProjectionStore.ProjectionStoreV2;
-      const { threadId, items } = yield* create("atomic", [5_000, 8_000]);
+      const { threadId } = yield* create("atomic", [5_000, 8_000]);
+      const cuItem = makeDynamicToolItem(threadId, TurnItemId.make("structured-cu"), old, {
+        toolName: "cua.call_tool",
+        output: { result: "d".repeat(8_000) },
+      });
+      yield* sink.write({ events: [turnItemUpdatedEvent("structured-cu", cuItem)] });
       const read = projections.getThreadProjection(threadId);
       const before = yield* read;
       const priorSequence = yield* sink.latestSequence({ threadId });
@@ -800,7 +918,8 @@ it.effect(
 
       yield* sql`CREATE TRIGGER fail_receipt BEFORE INSERT ON g3_tool_output_expiry_receipt
       BEGIN SELECT RAISE(ABORT, 'fixture rollback'); END`;
-      const expire = expireOldToolOutput(sql, sink, retentionOptions, () => true);
+      const options = { ...retentionOptions, includeStructuredCuResults: true };
+      const expire = expireOldToolOutput(sql, sink, options, () => true);
       assert.strictEqual((yield* expire.pipe(Effect.result))._tag, "Failure");
       assert.deepStrictEqual((yield* read).turnItems, before.turnItems);
       assert.strictEqual(yield* sink.latestSequence({ threadId }), priorSequence);
@@ -817,7 +936,7 @@ it.effect(
               enabled: () => ++gateChecks < 4,
             }),
         },
-        retentionOptions,
+        options,
         () => true,
       );
       const cancelled = yield* Effect.exit(switchedOff);
@@ -827,7 +946,7 @@ it.effect(
       assert.strictEqual(yield* sink.latestSequence({ threadId }), priorSequence);
       assert.deepStrictEqual(yield* sql`SELECT * FROM g3_tool_output_expiry_receipt`, []);
 
-      assert.strictEqual(yield* expire, 2);
+      assert.strictEqual(yield* expire, 3);
       const expired = yield* read;
       assert.strictEqual(DateTime.formatIso(expired.updatedAt), iso);
       assert.deepStrictEqual(
@@ -846,25 +965,35 @@ it.effect(
       SELECT * FROM g3_tool_output_expiry_receipt
     `;
       assert.lengthOf(receipts, 1);
-      assert.include(receipts[0], { policy_version: 1, item_count: 2 });
-      assert.isAbove(receipts[0]!.reclaimed_payload_bytes, 12_900);
+      assert.include(receipts[0], { policy_version: 1, item_count: 3 });
+      assert.isAbove(receipts[0]!.reclaimed_payload_bytes, 20_900);
       assert.strictEqual(yield* expire, 0);
       const committed = yield* sink
         .stream({ threadId, afterSequence: priorSequence })
-        .pipe(Stream.take(2), Stream.runCollect);
+        .pipe(Stream.take(3), Stream.runCollect);
+      const expiredAt = DateTime.formatIso(yield* DateTime.now);
       assert.isTrue(
         committed.every(
-          ({ event }) => event.type === "turn-item.updated" && event.cleanup === true,
+          ({ event }) =>
+            event.type === "turn-item.updated" &&
+            event.cleanup === true &&
+            DateTime.formatIso(event.occurredAt) === expiredAt,
         ),
       );
 
       const later = yield* DateTime.now;
-      const stale = turnItemUpdatedEvent("late-stale-provider-tool", items[0]!, later);
+      const stale = turnItemUpdatedEvent("late-stale-provider-tool", cuItem, later);
       assert.deepStrictEqual(yield* sink.write({ events: [stale] }), []);
       yield* projections.apply(stale);
       const afterReplay = yield* read;
       assert.deepStrictEqual(afterReplay.turnItems, expired.turnItems);
       assert.strictEqual(DateTime.formatIso(afterReplay.updatedAt), iso);
+      const rebuilt = yield* Effect.flatMap(
+        ProjectionReplay.ProjectionReplay,
+        (replay) => replay.rebuild,
+      ).pipe(Effect.provide(ProjectionReplay.layer));
+      assert.isTrue(rebuilt.valid);
+      assert.deepStrictEqual((yield* read).turnItems, expired.turnItems);
       assert.deepStrictEqual(yield* sql`SELECT * FROM g3_tool_output_expiry_receipt`, receipts);
       yield* (yield* ProjectionMaintenance.ProjectionMaintenanceV2).pruneSteps();
       assert.deepStrictEqual((yield* read).turnItems, expired.turnItems);
