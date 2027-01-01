@@ -4100,6 +4100,24 @@ it.each(["hideAll", "hideSuccessful"] as const)(
   },
 );
 
+it.each(["Read", "read_file"])("keeps expired pathless %s output expandable", (toolName) => {
+  const row = projected(
+    {
+      ...base("item-expired-read", "2026-06-20T00:00:02.000Z", 1),
+      type: "dynamic_tool",
+      toolName,
+      input: {},
+      outputExpired: true,
+    },
+    0,
+  );
+  const [activity] = buildThreadFeed([row]).flatMap((entry) =>
+    entry.type === "activity-group" ? entry.activities : [],
+  );
+
+  expect(activity).toMatchObject({ canExpand: true, fetchesDetail: false });
+});
+
 it("names the running command while a Read sent with it waits its turn", () => {
   const at = "2026-06-20T00:00:02.000Z";
   const running = { status: "running" as const, completedAt: null };

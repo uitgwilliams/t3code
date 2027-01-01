@@ -1506,7 +1506,8 @@ const layerBase: Layer.Layer<
             VALUES (1, ${DateTime.formatIso(now)}, ${TOOL_OUTPUT_EXPIRY_POLICY_VERSION}, ${events.length}, ${reclaimed})
             ON CONFLICT (id) DO UPDATE SET
               expired_at = excluded.expired_at, policy_version = excluded.policy_version,
-              item_count = excluded.item_count, reclaimed_payload_bytes = excluded.reclaimed_payload_bytes
+              item_count = g3_tool_output_expiry_receipt.item_count + excluded.item_count,
+              reclaimed_payload_bytes = g3_tool_output_expiry_receipt.reclaimed_payload_bytes + excluded.reclaimed_payload_bytes
           `;
           return result;
         });

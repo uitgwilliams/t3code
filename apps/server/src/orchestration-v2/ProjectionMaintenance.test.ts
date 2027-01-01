@@ -670,13 +670,18 @@ it.effect("rechecks protections and changed payloads at commit and bounds expiry
     const { sql, sink, create } = yield* makeRetentionFixture();
     const protectedKeys = ["pin", "reopen", "fork", "role", "reference", "revision"] as const;
     const threads = yield* Effect.forEach(protectedKeys, (key) => create(key, [6_000]));
-    yield* create("batch", [
+    const { threadId: batchThreadId } = yield* create("batch", [
       ...Array.from({ length: 17 }, () => 6_000),
       160_000,
       160_000,
       700_000,
       1_048_578,
     ]);
+    const batchBytes = sql<{ readonly bytes: number }>`
+      SELECT sum(length(CAST(payload_json AS BLOB))) AS bytes
+      FROM orchestration_v2_projection_turn_items WHERE thread_id = ${batchThreadId}
+    `;
+    const [before] = yield* batchBytes;
     yield* TestClock.adjust("31 days");
     const setThread = (threadId: ThreadId, field: string, value: string) => sql`
       UPDATE orchestration_v2_projection_threads SET payload_json = json_set(payload_json, ${field}, ${value})
@@ -742,6 +747,15 @@ it.effect("rechecks protections and changed payloads at commit and bounds expiry
     assert.isAtMost(quanta.at(-2)!.bytes, 256 * 1024);
     assert.isAbove(quanta.at(-1)!.bytes, 256 * 1024);
     assert.isAtMost(quanta.at(-1)!.bytes, 1024 ** 2);
+    const [after] = yield* batchBytes;
+    const receipts = yield* sql`
+      SELECT item_count, reclaimed_payload_bytes FROM g3_tool_output_expiry_receipt
+    `;
+    assert.lengthOf(receipts, 1);
+    assert.include(receipts[0], {
+      item_count: 20,
+      reclaimed_payload_bytes: before!.bytes - after!.bytes,
+    });
     const protectedRows = yield* sql`
       SELECT 1 FROM orchestration_v2_projection_turn_items
       WHERE thread_id IN ${sql.in(threads.map(({ threadId }) => threadId))} AND output_expired = 1

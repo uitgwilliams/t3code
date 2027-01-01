@@ -81,6 +81,7 @@ import {
   type OrchestrationV2UserMessageInputIntent,
   idleCompactionOf,
   isCompactionCommandMessage,
+  isToolOutputExpired,
 } from "@t3tools/contracts/orchestrationV2";
 import {
   classifyToolActivity,
@@ -1212,7 +1213,7 @@ function toFeedActivity(
     canExpand:
       !(item.type === "error" && item.status === "failed") &&
       (readPaths
-        ? readPaths.length > 0 || turnItemNeedsDetailFetch(item)
+        ? readPaths.length > 0 || isToolOutputExpired(item) || turnItemNeedsDetailFetch(item)
         : turnItemHasDetail(item) || workEntry.questionAnswer !== undefined),
     fetchesDetail: turnItemNeedsDetailFetch(item),
     getFullDetail,
