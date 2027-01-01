@@ -475,6 +475,70 @@ const itemIds = (threadId: ThreadId) =>
     projections.getThreadProjection(threadId),
   ).pipe(Effect.map((projection) => projection.turnItems.map((item) => String(item.id))));
 
+it.effect("previews old successful deferred output across pages while keeping protected rows", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
+    const projectId = ProjectId.make("ordinary-project");
+    const old = DateTime.formatIso(yield* DateTime.now);
+    const now = DateTime.formatIso(DateTime.add(yield* DateTime.now, { days: 31 }));
+    yield* sql`
+      INSERT INTO projection_projects (project_id, title, workspace_root, scripts_json, created_at, updated_at, lead_thread_id)
+      VALUES (${projectId}, 'Ordinary', '/project', '[]', ${old}, ${old}, 'pm')
+    `;
+    yield* sql`INSERT INTO g3_desk_retired_threads (environment_id, thread_id) VALUES ('old-env', 'desk')`;
+    yield* sql`
+      WITH ids(id) AS (VALUES ('old'), ('pm'), ('desk'), ('pinned'), ('fork-source'), ('middle-fork'), ('fork'), ('active'), ('recent'))
+      INSERT INTO orchestration_v2_projection_threads (
+        thread_id, project_id, title, default_provider, runtime_mode, interaction_mode, created_at, updated_at, archived_at, deleted_at, payload_json
+      )
+      SELECT id, ${projectId}, id, 'codex', 'full-access', 'default', ${old}, ${old},
+        CASE WHEN id = 'recent' THEN ${now} END,
+        CASE WHEN id = 'middle-fork' THEN ${old} END,
+        json_object('lineage', json_object('rootThreadId', id), 'settledAt', ${old},
+          'pinnedAt', CASE WHEN id = 'pinned' THEN ${old} END,
+          'forkedFrom', CASE id WHEN 'fork' THEN json_object('type','run','threadId','middle-fork')
+            WHEN 'middle-fork' THEN json_object('type','run','threadId','fork-source') END,
+          'settledOverride', CASE WHEN id = 'active' THEN 'active' END)
+      FROM ids
+    `;
+    yield* sql`
+      WITH RECURSIVE numbers(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 133),
+      items AS (
+        SELECT thread_id, n, thread_id || ':' || n AS id,
+          CASE WHEN n = 130 THEN 'dynamic_tool' ELSE 'command_execution' END AS type
+        FROM orchestration_v2_projection_threads CROSS JOIN numbers
+        WHERE thread_id = 'old' OR n = 1
+      )
+      INSERT INTO orchestration_v2_projection_turn_items (
+        turn_item_id, thread_id, parent_item_id, ordinal, type, status, updated_at, payload_json, inline_work_output
+      )
+      SELECT id, thread_id, CASE WHEN n = 132 THEN 'old:2' END, n, type, 'completed', ${old},
+        CASE WHEN n = 127 THEN '{' ELSE json_object(
+          'type', type, 'status', 'completed', 'completedAt', ${old}, 'toolName', 'read_text',
+          'exitCode', CASE WHEN n = 129 THEN 1 ELSE 0 END,
+          'output', CASE WHEN n BETWEEN 3 AND 128 THEN 'short' WHEN n = 131 THEN ${"x".repeat(4096)}
+            WHEN n = 133 THEN printf('%.*c', 1024 * 1024 + 1, 'x')
+            ELSE ${"é".repeat(2100)} END
+        ) END, 0
+      FROM items
+    `;
+    yield* TestClock.adjust("31 days");
+    const totals = yield* maintenance.previewSteps({ projectId, dynamicToolNames: ["read_text"] });
+    assert.include(totals, { candidateCount: 2, outputBytes: 8400, threadsOverReferenceLimit: 0 });
+    const read = sql<{ readonly count: number; readonly bytes: number }>`
+      SELECT COUNT(*) AS count, SUM(octet_length(payload_json)) AS bytes
+      FROM orchestration_v2_projection_turn_items
+    `;
+    const before = yield* read;
+    assert.include(yield* maintenance.previewSteps({ projectId, dynamicToolNames: [] }), {
+      candidateCount: 1,
+      outputBytes: 4200,
+    });
+    assert.deepEqual(yield* read, before);
+  }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("steps of idle threads go and everything a person reads stays", () =>
   Effect.gen(function* () {
     const now = yield* DateTime.now;
@@ -1482,7 +1546,7 @@ it.effect.each(["events", "receipts"] as const)(
             ? yield* sql`SELECT event_id AS id FROM orchestration_events ORDER BY sequence`
             : yield* sql`SELECT command_id AS id FROM orchestration_command_receipts ORDER BY rowid`;
         assert.deepEqual(retained, [{ id: "pending" }, { id: "after-bound" }]);
-      }).pipe(Effect.provide(maintenanceLayer));
+      }).pipe(Effect.provide(maintenanceLayer), TestClock.withLive);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
 );
 

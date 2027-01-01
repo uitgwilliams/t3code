@@ -14,8 +14,10 @@ import * as Fiber from "effect/Fiber";
 import * as Function from "effect/Function";
 import * as Latch from "effect/Latch";
 import * as Layer from "effect/Layer";
+import * as Metric from "effect/Metric";
 import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
+import * as Random from "effect/Random";
 import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import * as Scheduler from "effect/Scheduler";
@@ -31,6 +33,11 @@ import * as SqlError from "effect/sql/SqlError";
 import * as Statement from "effect/sql/Statement";
 
 import * as HostProcess from "./HostProcess.ts";
+import {
+  MAINTENANCE_GAP_MS,
+  MaintenanceBudget,
+  type WalFrames,
+} from "./nodeSqliteClientMaintenance.ts";
 
 const ATTR_DB_SYSTEM_NAME = "db.system.name";
 
@@ -42,7 +49,56 @@ export interface SqliteClientConfig {
   readonly readerWorker?: boolean | undefined;
   /** Runs the writer and WAL checkpoints off the event loop. Ignored for in-memory databases. */
   readonly writerWorker?: boolean | undefined;
+  /** Server-owned online maintenance, including the connection metrics used to tune it. */
+  readonly maintenance?: boolean | undefined;
 }
+
+const timing = (name: string) =>
+  Metric.histogram(`t3_sqlite_${name}_ms`, {
+    attributes: { unit: "ms" },
+    boundaries: [0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 25, 50, 100, 250, 1000, 5000, 60_000],
+  });
+const writerQueueWait = timing("writer_queue_wait");
+const writerAcquire = timing("writer_begin");
+const writerHold = timing("writer_permit_hold");
+const readerHold = timing("reader_hold");
+const maintenanceHold = timing("maintenance_permit_hold");
+const checkpointOutcomes = Metric.frequency("t3_sqlite_checkpoint_outcomes");
+const maintenanceOutcomes = Metric.frequency("t3_sqlite_maintenance_outcomes");
+const RECOVERY_SAMPLE_MS = 1000;
+const writerDepth = Metric.gauge("t3_sqlite_writer_queue_depth");
+const oldestReader = Metric.gauge("t3_sqlite_oldest_reader_ms", { attributes: { unit: "ms" } });
+const walAvailable = Metric.gauge("t3_sqlite_wal_sample_available");
+const walLog = Metric.gauge("t3_sqlite_wal_log_frames");
+const walCheckpointed = Metric.gauge("t3_sqlite_wal_checkpointed_frames");
+const walPending = Metric.gauge("t3_sqlite_wal_pending_frames");
+const walPendingAge = Metric.gauge("t3_sqlite_wal_pending_ms", { attributes: { unit: "ms" } });
+const monotonicMs = (clock: Clock.Clock) => Number(clock.monotonicTimeNanosUnsafe()) / 1_000_000;
+
+interface MaintenanceAccess {
+  readonly run: <A, E, R>(
+    effect: Effect.Effect<A, E, R>,
+  ) => Effect.Effect<A, E | SqlError.SqlError, R>;
+  readonly sample: Effect.Effect<void>;
+}
+
+const maintenanceClients = new WeakMap<Client.SqlClient, MaintenanceAccess>();
+const MaintenanceWriter = Context.Reference<
+  | {
+      readonly connection: SqlConnection.Connection;
+      readonly fiberId: number;
+    }
+  | undefined
+>("@t3tools/shared/nodeSqliteClient/MaintenanceWriter", { defaultValue: () => undefined });
+
+/** Runs one maintenance quantum, waiting outside the writer permit when admission is deferred. */
+export const withMaintenance =
+  (sql: Client.SqlClient) =>
+  <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E | SqlError.SqlError, R> =>
+    maintenanceClients.get(sql)?.run(effect) ?? effect;
+
+export const sampleMaintenanceMetrics = (sql: Client.SqlClient): Effect.Effect<void> =>
+  maintenanceClients.get(sql)?.sample ?? Effect.void;
 
 // SqlClient masks transaction acquisition, so readOnly carries the caller's interruption policy.
 const ReadOnly = Context.Reference<typeof Effect.interruptible | undefined>(
@@ -262,11 +318,14 @@ parentPort.on("message", (request) => {
   let operation = "open";
   let iterator;
   let atomic = false;
+  const beginAt = request.atomic ? performance.now() : undefined;
+  let beginMs;
   try {
     if (db === undefined) throw new Error("database connection is unavailable");
     operation = "execute";
     if (request.atomic) {
       db.exec("BEGIN IMMEDIATE");
+      beginMs = performance.now() - beginAt;
       atomic = true;
     }
     for (const savepoint of savepoints) db.exec(savepoint);
@@ -325,7 +384,7 @@ parentPort.on("message", (request) => {
       db.exec("COMMIT");
       atomic = false;
     }
-    if (counts) parentPort.postMessage({ id, rows, counts });
+    if (counts) parentPort.postMessage({ id, rows, counts, beginMs });
     else parentPort.postMessage({ id, rows: canceled() ? [] : rows });
   } catch (error) {
     // A step that throws leaves its statement active; an active write blocks every later COMMIT.
@@ -347,7 +406,8 @@ parentPort.on("message", (request) => {
     }
     // A failed iterator can report its previous SQLite error when the statement is reused.
     statements.delete(sql);
-    parentPort.postMessage({ id, error: { operation, ...describe(error) } });
+    if (beginAt !== undefined) beginMs ??= performance.now() - beginAt;
+    parentPort.postMessage({ id, beginMs, error: { operation, ...describe(error) } });
   }
 });
 `;
@@ -414,9 +474,11 @@ type WorkerReply =
       readonly rows: ReadonlyArray<any>;
       readonly more?: boolean;
       readonly counts?: ReadonlyArray<number>;
+      readonly beginMs?: number;
     }
   | {
       readonly id: number;
+      readonly beginMs?: number;
       readonly error: WorkerFailure & { readonly operation: "open" | "prepare" | "execute" };
     };
 
@@ -428,6 +490,9 @@ const workerFailureMessages = {
 
 const failed = (cause: unknown, message: string, operation: string) =>
   new SqlError.SqlError({ reason: classifyError(cause, message, operation) });
+
+const isLockTimeout = (cause: unknown) =>
+  SqlError.isSqlError(cause) && cause.reason._tag === "LockTimeoutError";
 
 const failedWith = (
   { message, code, errcode, errstr }: WorkerFailure,
@@ -557,7 +622,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
   readonly role: "reader" | "writer";
   readonly readOnly: boolean;
   readonly whileWaiting: WhileWaiting;
-  readonly onReply?: () => void;
+  readonly onReply?: (reply: WorkerReply) => void;
 }) {
   const label = options.role === "reader" ? "Database reader" : "Database writer";
   const readOnly = options.readOnly;
@@ -629,7 +694,7 @@ const makeWorkerConnection = Effect.fnUntraced(function* (options: {
       }
       pending.delete(reply.id);
       if (pending.size === 0) worker.unref();
-      options.onReply?.();
+      options.onReply?.(reply);
       if ("rows" in reply && request.rows.length > 0) {
         for (const row of reply.rows) request.rows.push(row);
         request.resume({ ...reply, rows: request.rows });
@@ -955,13 +1020,15 @@ const check = (force) => {
     passive = db.prepare("PRAGMA wal_checkpoint(PASSIVE)");
   }
   let state = frames.get();
+  const noop = state;
+  let result;
   // While a reader pins the WAL, count new frames instead of retrying on every writer reply.
   if (state.log >= 0 && state.log < lastAttempt) lastAttempt = 0;
   const added = state.log - Math.max(state.checkpointed, lastAttempt);
   const attempted = added >= workerData.frames || (force && state.log > state.checkpointed);
   if (attempted) {
     lastAttempt = state.log;
-    passive.get();
+    result = passive.get();
     state = frames.get();
     if (state.log >= 0 && state.log < lastAttempt) lastAttempt = 0;
   }
@@ -973,13 +1040,13 @@ const check = (force) => {
   // Retry even if a reader pinned frame zero and writes have stopped.
   if (pending) deadline ??= setTimeout(() => run(true), workerData.maxAgeMs);
   else lastAttempt = 0;
-  parentPort.postMessage({ type: "checked", log: state.log, checkpointed: state.checkpointed });
+  parentPort.postMessage({ type: "checked", ...state, noop, passive: result });
 };
 const run = (force) => {
   try {
     check(force);
   } catch (error) {
-    parentPort.postMessage({ type: "failed", message: String(error && error.message ? error.message : error) });
+    parentPort.postMessage({ type: "failed" });
   }
 };
 parentPort.on("message", () => run(false));
@@ -995,7 +1062,10 @@ const sqliteVersion = () => {
 };
 
 // Returns the writer's per-statement notification, or undefined when the writer checkpoints alone.
-const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
+const startCheckpointWorker = Effect.fnUntraced(function* (
+  filename: string,
+  observe: (frames?: WalFrames, noop?: WalFrames, passive?: WalFrames) => void,
+) {
   const warn = (reason: string) =>
     Effect.logWarning("SQLite checkpoint worker unavailable; the writer checkpoints its own WAL", {
       reason,
@@ -1028,13 +1098,26 @@ const startCheckpointWorker = Effect.fnUntraced(function* (filename: string) {
   const stop = (reason: string) => {
     if (stopped) return;
     stopped = true;
+    observe();
     void worker.terminate();
     runFork(warn(reason));
   };
-  worker.on("message", (message: { readonly type?: unknown; readonly message?: unknown }) => {
-    if (message?.type === "failed") stop(String(message.message));
-  });
-  worker.on("error", (cause) => stop(cause.message));
+  worker.on(
+    "message",
+    (
+      message:
+        | ({
+            readonly type: "checked";
+            readonly noop: WalFrames;
+            readonly passive?: WalFrames;
+          } & WalFrames)
+        | { readonly type: "failed" },
+    ) => {
+      if (message.type === "failed") stop("checkpoint query failed");
+      else if (!stopped) observe(message, message.noop, message.passive);
+    },
+  );
+  worker.on("error", () => stop("worker error"));
   worker.on("exit", (code) => stop(`exited with code ${code}`));
   // Attaching the "message" listener starts and re-refs the worker port, so unref after listeners are registered.
   worker.unref();
@@ -1206,25 +1289,53 @@ const make = Effect.fn("makeWithDatabase")(function* (
 
   const semaphore = yield* Semaphore.make(1);
   const writerWorker = options.writerWorker === true && isFileDatabase;
+  const budget = options.maintenance ? new MaintenanceBudget(writerWorker) : undefined;
+  const metricsContext = yield* Effect.context<never>();
+  const checkpointClock = yield* Clock.Clock;
   const whileWaiting: WhileWaiting =
     isFileDatabase && options.readonly !== true && (writerWorker || options.readerWorker === true)
       ? yield* makeNfsFlusher(options.filename)
       : (effect) => effect;
   let checkpointAfterWrite: (() => void) | undefined;
+  let checkpointerUnavailable = false;
   const writerConnection: Effect.Effect<SqlConnection.Connection, SqlError.SqlError> = writerWorker
     ? yield* makeWorkerConnection({
         filename: options.filename,
         role: "writer",
         readOnly: options.readonly ?? false,
         whileWaiting,
-        onReply: () => checkpointAfterWrite?.(),
+        onReply: (reply) => {
+          if (budget && reply.beginMs !== undefined)
+            writerAcquire.updateUnsafe(reply.beginMs, metricsContext);
+          checkpointAfterWrite?.();
+        },
       })
     : Effect.succeed(yield* makeConnection);
   // Opening now fails the layer for a file that is not a database, not its first query.
   const opened = yield* writerConnection;
   // Started after the writer, so it stops first and the writer's close can checkpoint.
   if (writerWorker && options.readonly !== true) {
-    checkpointAfterWrite = yield* startCheckpointWorker(options.filename);
+    checkpointAfterWrite = yield* startCheckpointWorker(
+      options.filename,
+      (frames, noop, passive) => {
+        if (!budget) return;
+        if (frames === undefined) checkpointerUnavailable = true;
+        budget.observeWal(monotonicMs(checkpointClock), frames);
+        const outcome = frames === undefined ? "unavailable" : noop?.busy ? "noop_busy" : "noop_ok";
+        checkpointOutcomes.updateUnsafe(outcome, metricsContext);
+        if (passive !== undefined) {
+          const outcome = passive.busy
+            ? "passive_busy"
+            : passive.log <= passive.checkpointed
+              ? "passive_drained"
+              : passive.checkpointed > (noop?.checkpointed ?? 0)
+                ? "passive_progress"
+                : "passive_stalled";
+          checkpointOutcomes.updateUnsafe(outcome, metricsContext);
+        }
+      },
+    );
+    checkpointerUnavailable ||= checkpointAfterWrite === undefined;
     if (checkpointAfterWrite !== undefined) {
       yield* opened.executeUnprepared(
         `PRAGMA wal_autocheckpoint = ${WRITER_BACKSTOP_FRAMES}`,
@@ -1261,6 +1372,36 @@ const make = Effect.fn("makeWithDatabase")(function* (
     connection,
   }));
   let activeWriter: ConnectionOwner | undefined;
+  let writerQueued = 0;
+  const readerStarts = new Set<{ readonly ms: number }>();
+  const ownMaintenance = (fiber: Fiber.Fiber<unknown, unknown>) => {
+    const reservation = fiber.getRef(MaintenanceWriter);
+    return reservation?.connection === opened && reservation.fiberId === fiber.id;
+  };
+  const takeWriter = Effect.withFiber((fiber) => {
+    const clock = fiber.getRef(Clock.Clock);
+    const start = budget && monotonicMs(clock);
+    writerQueued++;
+    return Effect.onExit(semaphore.take(1), (exit) =>
+      Effect.sync(() => {
+        writerQueued--;
+        if (start !== undefined && Exit.isSuccess(exit)) {
+          writerQueueWait.updateUnsafe(monotonicMs(clock) - start, fiber.context);
+        }
+      }),
+    );
+  });
+  const trackPermit = (target: Target, fiber: Fiber.Fiber<unknown, unknown>) => {
+    if (!budget) return undefined;
+    const clock = fiber.getRef(Clock.Clock);
+    const start = { ms: monotonicMs(clock) };
+    const reader = target.name === "reader";
+    if (reader) readerStarts.add(start);
+    return () => {
+      if (reader) readerStarts.delete(start);
+      (reader ? readerHold : writerHold).updateUnsafe(monotonicMs(clock) - start.ms, fiber.context);
+    };
+  };
   // Callers must run route uninterruptibly and pass `claimed` a finalizer that runs `release` once.
   // Waits use the caller's `restore`, not readOnly's, which may have been captured outside a mask.
   const route = (
@@ -1322,6 +1463,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
         });
       // Started before routing, so lock wait includes waiting for reader admission.
       return Effect.withFiber((fiber) => {
+        if (ownMaintenance(fiber)) return restore(use(opened));
         const start = fiber.getRef(Clock.Clock).monotonicTimeNanosUnsafe();
         return Effect.flatMap(route(claimed, restore), (target) =>
           restore(borrowTarget(target, use, start)),
@@ -1347,15 +1489,22 @@ const make = Effect.fn("makeWithDatabase")(function* (
         }
         return use(target.connection);
       });
-      const useOwnedConnection =
-        target.name === "writer"
-          ? Effect.onExit(useConnection, () =>
+      return Effect.uninterruptibleMask((restore) => {
+        const acquire = restore(target.name === "writer" ? takeWriter : target.lock.take(1)).pipe(
+          Effect.map(() => trackPermit(target, fiber)),
+          Effect.provideService(Scheduler.PreventSchedulerYield, true),
+        );
+        return Effect.flatMap(acquire, (recordHold) =>
+          restore(useConnection).pipe(
+            Effect.ensuring(
               Effect.sync(() => {
-                if (activeWriter === owner) activeWriter = undefined;
-              }),
-            )
-          : useConnection;
-      return target.lock.withPermits(1)(useOwnedConnection);
+                if (target.name === "writer" && activeWriter === owner) activeWriter = undefined;
+                recordHold?.();
+              }).pipe(Effect.andThen(target.lock.release(1))),
+            ),
+          ),
+        );
+      });
     });
   const claimedUntilScopeCloses = (release: Effect.Effect<void>) =>
     Effect.withFiber((fiber) =>
@@ -1364,6 +1513,7 @@ const make = Effect.fn("makeWithDatabase")(function* (
   // Started before routing, so lock wait includes waiting for reader admission.
   const transactionAcquirer = Effect.uninterruptibleMask((maskRestore) =>
     Effect.withFiber((fiber) => {
+      if (ownMaintenance(fiber)) return Effect.succeed(opened);
       const start = fiber.getRef(Clock.Clock).monotonicTimeNanosUnsafe();
       const pending = fiber.getRef(TransactionAcquire);
       const restore = pending?.restore ?? maskRestore;
@@ -1372,19 +1522,24 @@ const make = Effect.fn("makeWithDatabase")(function* (
         const clock = fiber.getRef(Clock.Clock);
         const ownerAtWaitStart = target.name === "writer" ? activeWriter : undefined;
         const owner = target.name === "writer" ? connectionOwner(fiber) : undefined;
-        const acquire = Effect.tap(restore(target.lock.take(1)), () => {
-          if (target.name === "writer") activeWriter = owner;
-          if (pending !== undefined) {
-            pending.acquired = acquired(target, clock, start);
-            pending.ownerAtWaitStart = ownerAtWaitStart;
-          }
-          return Scope.addFinalizer(
-            scope,
-            Effect.sync(() => {
-              if (target.name === "writer" && activeWriter === owner) activeWriter = undefined;
-            }).pipe(Effect.andThen(target.lock.release(1))),
-          );
-        });
+        const acquire = Effect.tap(
+          restore(target.name === "writer" ? takeWriter : target.lock.take(1)),
+          () => {
+            const recordHold = trackPermit(target, fiber);
+            if (target.name === "writer") activeWriter = owner;
+            if (pending !== undefined) {
+              pending.acquired = acquired(target, clock, start);
+              pending.ownerAtWaitStart = ownerAtWaitStart;
+            }
+            return Scope.addFinalizer(
+              scope,
+              Effect.sync(() => {
+                if (target.name === "writer" && activeWriter === owner) activeWriter = undefined;
+                recordHold?.();
+              }).pipe(Effect.andThen(target.lock.release(1))),
+            );
+          },
+        );
         return Effect.as(
           // A scheduler yield after taking the permit must not precede its release finalizer.
           Effect.provideService(acquire, Scheduler.PreventSchedulerYield, true),
@@ -1401,7 +1556,25 @@ const make = Effect.fn("makeWithDatabase")(function* (
     compiler,
     transactionAcquirer,
     // BEGIN IMMEDIATE avoids read-then-write SQLITE_BUSY_SNAPSHOT, which busy_timeout cannot resolve.
-    beginTransaction: options.readonly === true ? "BEGIN" : "BEGIN IMMEDIATE",
+    begin: (conn, statement) => {
+      const begin = conn.executeUnprepared(
+        statement ?? (options.readonly ? "BEGIN" : "BEGIN IMMEDIATE"),
+        [],
+        undefined,
+      );
+      if (!budget || conn !== opened) return Effect.asVoid(begin);
+      return Effect.withFiber((fiber) => {
+        const clock = fiber.getRef(Clock.Clock);
+        const start = monotonicMs(clock);
+        return Effect.asVoid(begin).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              writerAcquire.updateUnsafe(monotonicMs(clock) - start, fiber.context);
+            }),
+          ),
+        );
+      });
+    },
     onCommitFailure: (conn) => Effect.asVoid(conn.executeUnprepared("ROLLBACK", [], undefined)),
     spanAttributes: [
       ...(options.spanAttributes ? Object.entries(options.spanAttributes) : []),
@@ -1409,6 +1582,117 @@ const make = Effect.fn("makeWithDatabase")(function* (
     ],
   });
   if (writerWorker && !options.readonly) workerClients.add(client);
+  if (budget && !options.readonly) {
+    let nextRecoverySample = 0;
+    const run = Effect.fn("SqliteClient.maintenanceQuantum")(function* <A, E, R>(
+      effect: Effect.Effect<A, E, R>,
+    ) {
+      if (Option.isSome(yield* Effect.serviceOption(client.transactionService))) {
+        return yield* failed(
+          undefined,
+          "SQLite maintenance requires its own writer permit",
+          "maintenance",
+        );
+      }
+      const clock = yield* Clock.Clock;
+      // Only a reserved connection may temporarily use the non-blocking busy handler.
+      const runReserved = Effect.withFiber((fiber) =>
+        Effect.acquireUseRelease(
+          opened.execute("PRAGMA busy_timeout", [], undefined).pipe(
+            Effect.flatMap((rows) => {
+              const timeout = Number(rows[0]?.timeout);
+              return Number.isSafeInteger(timeout) && timeout >= 0
+                ? opened.execute("PRAGMA busy_timeout = 0", [], undefined).pipe(Effect.as(timeout))
+                : Effect.fail(failed(undefined, "Invalid SQLite busy timeout", "maintenance"));
+            }),
+          ),
+          () =>
+            Effect.provideService(effect, MaintenanceWriter, {
+              connection: opened,
+              fiberId: fiber.id,
+            }),
+          (timeout) =>
+            opened.execute(`PRAGMA busy_timeout = ${timeout}`, [], undefined).pipe(Effect.orDie),
+        ),
+      );
+
+      for (;;) {
+        if (checkpointerUnavailable) {
+          return yield* failed(
+            undefined,
+            "SQLite maintenance paused without checkpoint telemetry",
+            "maintenance",
+          );
+        }
+        const jitter = yield* Random.nextBetween(0, 50);
+        const attempt = yield* Effect.uninterruptibleMask((restore) =>
+          Effect.withFiber((fiber) => {
+            const acquire = Effect.suspend(() => {
+              const now = monotonicMs(clock);
+              if (writerQueued > 0 || now < budget.notBefore || !budget.walAllows(now)) {
+                return Effect.undefined;
+              }
+              return Effect.map(semaphore.takeIfAvailable(1), (acquired) =>
+                acquired ? now : undefined,
+              );
+            }).pipe(Effect.provideService(Scheduler.PreventSchedulerYield, true));
+            return Effect.flatMap(acquire, (start) => {
+              if (start === undefined) return Effect.succeed(Option.none<A>());
+              activeWriter = connectionOwner(fiber);
+              return restore(runReserved).pipe(
+                Effect.onExit((exit) =>
+                  Effect.sync(() => {
+                    activeWriter = undefined;
+                    const now = monotonicMs(clock);
+                    const held = now - start;
+                    const busy = isLockTimeout(Option.getOrUndefined(Exit.findErrorOption(exit)));
+                    const overrun = budget.finish(now, held, busy, jitter);
+                    return { held, outcome: overrun ? "overrun" : busy ? "busy" : exit._tag };
+                  }).pipe(
+                    Effect.tap(semaphore.release(1)),
+                    Effect.flatMap(({ held, outcome }) =>
+                      Effect.sync(() => {
+                        maintenanceHold.updateUnsafe(held, metricsContext);
+                        maintenanceOutcomes.updateUnsafe(outcome, metricsContext);
+                      }),
+                    ),
+                  ),
+                ),
+                Effect.asSome,
+                Effect.catchIf(isLockTimeout, () => Effect.succeed(Option.none<A>())),
+              );
+            });
+          }),
+        );
+        if (Option.isSome(attempt)) return attempt.value;
+        const now = monotonicMs(clock);
+        // After the writer goes quiet, ask the same worker for recovery samples.
+        if (!budget.walAllows(now) && now >= nextRecoverySample) {
+          nextRecoverySample = now + RECOVERY_SAMPLE_MS;
+          checkpointAfterWrite?.();
+        }
+        yield* Effect.sleep(Math.max(MAINTENANCE_GAP_MS, budget.notBefore - now) + jitter);
+      }
+    });
+    maintenanceClients.set(client, {
+      run,
+      sample: Effect.withFiber((fiber) => {
+        const now = monotonicMs(fiber.getRef(Clock.Clock));
+        const wal = budget.walStatus(now);
+        let age = 0;
+        for (const reader of readerStarts) age = Math.max(age, now - reader.ms);
+        const context = fiber.context;
+        writerDepth.updateUnsafe(writerQueued, context);
+        oldestReader.updateUnsafe(age, context);
+        walAvailable.updateUnsafe(Number(wal.available), context);
+        walLog.updateUnsafe(wal.logFrames, context);
+        walCheckpointed.updateUnsafe(wal.checkpointedFrames, context);
+        walPending.updateUnsafe(wal.pendingFrames, context);
+        walPendingAge.updateUnsafe(wal.pendingMs, context);
+        return Effect.void;
+      }),
+    });
+  }
   const withTransaction = client.withTransaction;
   return Object.assign(client, {
     withTransaction: <A, E, R>(effect: Effect.Effect<A, E, R>) =>

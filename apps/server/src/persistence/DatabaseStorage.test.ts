@@ -1,7 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import * as ByteSize from "effect/ByteSize";
-import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -40,7 +38,7 @@ const storageLayer = (file: boolean) =>
     Layer.provide(NodeServices.layer),
   );
 
-it.effect.each([false, true])("returns freed pages online without losing data (file=%s)", (file) =>
+it.effect("returns only excess freed pages online without losing data", () =>
   Effect.gen(function* () {
     const sql = yield* SqlClient.SqlClient;
     const storage = yield* DatabaseStorage.DatabaseStorage;
@@ -48,7 +46,7 @@ it.effect.each([false, true])("returns freed pages online without losing data (f
     yield* sql`CREATE TABLE retained (value TEXT)`;
     yield* sql`INSERT INTO retained VALUES ('keep')`;
     yield* sql`CREATE TABLE discarded (value BLOB)`;
-    yield* sql`INSERT INTO discarded VALUES (zeroblob(6291456))`;
+    yield* sql`INSERT INTO discarded VALUES (zeroblob(69 * 1024 * 1024))`;
     yield* sql`DROP TABLE discarded`;
     const initial = yield* freePages;
     assert.lengthOf(yield* sql`PRAGMA incremental_vacuum(8)`, 8);
@@ -63,11 +61,7 @@ it.effect.each([false, true])("returns freed pages online without losing data (f
         return span;
       },
     });
-    const reclaim = storage.reclaim.pipe(
-      Effect.provideService(Clock.Clock, { ...(yield* Clock.Clock), sleep: () => Effect.yieldNow }),
-      Effect.withTracer(tracer),
-      Effect.withTracerEnabled(true),
-    );
+    const reclaim = storage.reclaim.pipe(Effect.withTracer(tracer), Effect.withTracerEnabled(true));
     yield* reclaim;
     assert.equal(before - (yield* freePages), 1024);
     assert.deepEqual(
@@ -76,57 +70,26 @@ it.effect.each([false, true])("returns freed pages online without losing data (f
     );
     assert.equal(spans[0]?.attributes.get("db.reclaimed_pages"), 1024);
     yield* reclaim;
-    assert.equal(yield* freePages, 0);
-    assert.equal(spans[1]?.attributes.get("db.reclaimed_pages"), before - 1024);
+    const [layout] = yield* sql<{ page_size: number }>`PRAGMA page_size`;
+    const reserve = (64 * 1024 ** 2) / layout!.page_size;
+    assert.equal(yield* freePages, reserve);
+    assert.equal(spans[1]?.attributes.get("db.reclaimed_pages"), before - 1024 - reserve);
     assert.deepEqual(yield* sql`SELECT value FROM retained`, [{ value: "keep" }]);
-  }).pipe(Effect.provide(storageLayer(file))),
+  }).pipe(Effect.provide(storageLayer(false))),
 );
 
-it.effect("stops shrinking while the WAL is over its limit, then carries on", () =>
+it.effect("leaves reusable pages below the freelist reserve on disk", () =>
   Effect.gen(function* () {
-    const fs = yield* FileSystem.FileSystem;
-    let walBytes = Sqlite.WAL_SIZE_LIMIT_BYTES + 1;
-    const pinned = FileSystem.FileSystem.of({
-      ...fs,
-      stat: (target) =>
-        fs
-          .stat(target)
-          .pipe(
-            Effect.map((info) =>
-              target.endsWith("-wal") ? { ...info, size: ByteSize.bytes(walBytes) } : info,
-            ),
-          ),
-    });
-    yield* Effect.gen(function* () {
-      const sql = yield* SqlClient.SqlClient;
-      const storage = yield* DatabaseStorage.DatabaseStorage;
-      yield* sql`CREATE TABLE discarded (value BLOB)`;
-      yield* sql`INSERT INTO discarded VALUES (zeroblob(1048576))`;
-      yield* sql`DROP TABLE discarded`;
-      const reclaim = storage.reclaim.pipe(
-        Effect.provideService(Clock.Clock, {
-          ...(yield* Clock.Clock),
-          sleep: () => Effect.yieldNow,
-        }),
-      );
-      const before = yield* freePages;
-      yield* reclaim;
-      assert.equal(before - (yield* freePages), 4);
-      walBytes = Sqlite.WAL_SIZE_LIMIT_BYTES;
-      yield* reclaim;
-      assert.equal(yield* freePages, 0);
-    }).pipe(
-      Effect.provide(
-        DatabaseStorage.layer.pipe(
-          Layer.provide(Layer.succeed(FileSystem.FileSystem, pinned)),
-          Layer.provide(ProjectionMaintenance.layer),
-          Layer.provide(ServerSettings.layerTest()),
-          Layer.provideMerge(Sqlite.layerConfig),
-          Layer.provideMerge(testConfig),
-        ),
-      ),
-    );
-  }).pipe(Effect.provide(NodeServices.layer)),
+    const sql = yield* SqlClient.SqlClient;
+    const storage = yield* DatabaseStorage.DatabaseStorage;
+    yield* sql`CREATE TABLE discarded (value BLOB)`;
+    yield* sql`INSERT INTO discarded VALUES (zeroblob(1048576))`;
+    yield* sql`DROP TABLE discarded`;
+    const before = yield* freePages;
+    assert.isAbove(before, 0);
+    yield* storage.reclaim;
+    assert.equal(yield* freePages, before);
+  }).pipe(Effect.provide(storageLayer(true))),
 );
 
 // NONE is a database from before automatic shrinking, which the repair converts.

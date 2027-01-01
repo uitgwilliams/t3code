@@ -3,6 +3,7 @@ import {
   DatabaseReclaimError,
   type DatabaseStorageStatus,
 } from "@t3tools/contracts/settings";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -23,15 +24,13 @@ import * as ServerConfig from "../config.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as DatabaseMaintenance from "./DatabaseMaintenance.ts";
-import { WAL_SIZE_LIMIT_BYTES } from "./Sqlite.ts";
 import { forkParked } from "../serverActivation.ts";
 
 // Without a backlog, new writes soon reuse free pages, so return only a few each minute.
 const RECLAIM_PAGES_PER_PASS = 1024;
 // A bigger batch costs about as much per page and only makes foreground writes wait longer.
 const RECLAIM_BATCH_SIZE = 4;
-// Freeing a page can take 0.02 ms or over 1 ms. Resting 3x as long holds the writer 25% of the time.
-const RECLAIM_REST_FACTOR = 3;
+const FREELIST_RESERVE_BYTES = 64 * 1024 ** 2;
 const COMPACTION_INTERVAL = Duration.hours(6);
 // Below this, old steps cost too little to delete.
 const MIN_BYTES_TO_PRUNE_STEPS = 1024 ** 3;
@@ -95,8 +94,12 @@ const make = Effect.gen(function* () {
     layout !== undefined
       ? Effect.succeed(layout)
       : Effect.gen(function* () {
-          const size = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`;
-          const mode = yield* sql<{ readonly auto_vacuum: number }>`PRAGMA auto_vacuum`;
+          const size = yield* sql<{ readonly page_size: number }>`PRAGMA page_size`.pipe(
+            NodeSqliteClient.readOnly,
+          );
+          const mode = yield* sql<{ readonly auto_vacuum: number }>`PRAGMA auto_vacuum`.pipe(
+            NodeSqliteClient.readOnly,
+          );
           const autoVacuum = mode[0]?.auto_vacuum ?? 0;
           layout = {
             pageSize: size[0]?.page_size ?? 0,
@@ -106,13 +109,18 @@ const make = Effect.gen(function* () {
           return layout;
         }),
   );
+  const freePages = sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`.pipe(
+    Effect.map((rows) => rows[0]?.freelist_count ?? 0),
+  );
   const readPages = Effect.gen(function* () {
     const { pageSize, incrementalVacuum } = yield* readLayout;
-    const pages = yield* sql<{ readonly page_count: number }>`PRAGMA page_count`;
-    const free = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
+    const pages = yield* sql<{ readonly page_count: number }>`PRAGMA page_count`.pipe(
+      NodeSqliteClient.readOnly,
+    );
+    const free = yield* NodeSqliteClient.readOnly(freePages);
     return {
       databaseBytes: (pages[0]?.page_count ?? 0) * pageSize,
-      reclaimableBytes: (free[0]?.freelist_count ?? 0) * pageSize,
+      reclaimableBytes: free * pageSize,
       incrementalVacuum,
     };
   });
@@ -136,59 +144,30 @@ const make = Effect.gen(function* () {
     Effect.catch((cause) => Effect.logWarning("Database storage inspection failed", { cause })),
   );
 
-  // SQLite keeps the WAL beside the resolved file, not beside a symlink to it.
-  const walPath = `${yield* fs.realPath(config.dbPath).pipe(Effect.orElseSucceed(() => config.dbPath))}-wal`;
-  const walOverLimit = fs.stat(walPath).pipe(
-    Effect.map((wal) => Number(wal.size) > WAL_SIZE_LIMIT_BYTES),
-    Effect.orElseSucceed(() => false),
-  );
-
   const reclaim = Effect.suspend(() => {
     let reclaimed = 0;
-    let heldMs = 0;
-    // Waiting for the writer is interruptible. Once posted, count the completed write before stopping.
-    const reclaimBatch = Effect.fnUntraced(function* (pages: number) {
-      const writer = yield* sql.reserve;
-      const startedAt = yield* Clock.monotonicTimeNanos;
-      const freed = yield* writer
-        .execute(`PRAGMA incremental_vacuum(${pages})`, [], undefined)
-        .pipe(
-          Effect.map((rows) => {
-            reclaimed += rows.length;
-            return rows.length;
-          }),
-          Effect.uninterruptible,
-        );
-      heldMs = Number((yield* Clock.monotonicTimeNanos) - startedAt) / 1_000_000;
-      return freed;
-    }, Effect.scoped);
     return Effect.gen(function* () {
       const { incrementalVacuum, pageSize } = yield* readLayout;
-      if (!incrementalVacuum) return;
-      const pages = yield* sql<{ readonly freelist_count: number }>`PRAGMA freelist_count`;
-      const free = pages[0]?.freelist_count ?? 0;
-      const backlog = free * pageSize >= DATABASE_COMPACTION_RECOMMENDED_BYTES;
-      const limit = backlog ? free : Math.min(free, RECLAIM_PAGES_PER_PASS);
+      if (!incrementalVacuum || pageSize <= 0) return;
+      const reserve = Math.ceil(FREELIST_RESERVE_BYTES / pageSize);
+      const free = yield* NodeSqliteClient.readOnly(freePages);
+      const limit = Math.min(free - reserve, RECLAIM_PAGES_PER_PASS);
       let publishedAt = yield* Clock.monotonicTimeNanos;
-      let walCheckedAt: bigint | undefined;
       while (reclaimed < limit) {
-        // Immediately rejoining the writer queue increases foreground write latency.
-        if (reclaimed > 0) yield* Effect.sleep(Math.max(2, heldMs * RECLAIM_REST_FACTOR));
         const now = yield* Clock.monotonicTimeNanos;
-        // Giving back a backlog can take hours. Settings shows it shrink.
         if (now - publishedAt >= 60_000_000_000n) {
           yield* publishStatus;
           publishedAt = now;
         }
         const batch = Math.min(RECLAIM_BATCH_SIZE, limit - reclaimed);
-        // A foreground write can reuse free pages between batches.
-        if ((yield* reclaimBatch(batch)) < batch) break;
-        // While a reader holds a snapshot, as the launcher's backup before an update does, the WAL only
-        // grows. Checked after a batch, because it takes a commit to shrink the file once the reader ends.
-        if (walCheckedAt === undefined || now - walCheckedAt >= 1_000_000_000n) {
-          walCheckedAt = now;
-          if (yield* walOverLimit) break;
-        }
+        const freed = yield* Effect.gen(function* () {
+          const pages = Math.min(batch, (yield* freePages) - reserve);
+          if (pages <= 0) return 0;
+          const rows = yield* sql.unsafe(`PRAGMA incremental_vacuum(${pages})`);
+          reclaimed += rows.length;
+          return rows.length;
+        }).pipe(sql.withTransaction, NodeSqliteClient.withMaintenance(sql));
+        if (freed < batch) break;
       }
     }).pipe(
       Effect.ensuring(

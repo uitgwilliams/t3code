@@ -1,4 +1,5 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -16,7 +17,15 @@ export const layerReaderDatabase = Layer.unwrap(
     const directory = yield* fs.makeTempDirectoryScoped({ prefix: "t3-routing-" });
     return Sqlite.layerFromPath(path.join(directory, "state.sqlite"));
   }),
-).pipe(Layer.provide(NodeServices.layer));
+).pipe(
+  Layer.provide(NodeServices.layer),
+  // Routing tests use a TestClock and run prune passes without advancing maintenance timers.
+  Layer.provide(
+    Layer.succeed(Sqlite.SqliteClientLayer, (config) =>
+      NodeSqliteClient.layer({ ...config, maintenance: false }),
+    ),
+  ),
+);
 
 export const traceSqlRouting = () => {
   const queries: Array<{ query: string; connection: unknown }> = [];

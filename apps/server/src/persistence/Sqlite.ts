@@ -3,8 +3,10 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as FileSystem from "effect/FileSystem";
+import * as Metric from "effect/Metric";
 import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
@@ -15,9 +17,10 @@ import { initializeV2Database } from "./initializeV2Database.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
 
-export const WAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
+const WAL_SIZE_LIMIT_BYTES = 128 * 1024 * 1024;
 // Negative values set SQLite's page cache in KiB (64 MiB per connection).
 const CACHE_SIZE_KIB = -65536;
+const walSize = Metric.gauge("t3_sqlite_wal_file_bytes", { attributes: { unit: "By" } });
 
 export const SqliteClientLayer = Context.Reference<typeof NodeSqliteClient.layer>(
   "t3/persistence/Sqlite/SqliteClientLayer",
@@ -179,8 +182,24 @@ const makeLayerFromPath = <E, R>(
         Effect.mapError(openError),
       );
     }
+    const setup = makeSetup(dbPath);
+    const observe = Layer.effectDiscard(
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const walPath = `${resolved ?? dbPath}-wal`;
+        const sample = Effect.gen(function* () {
+          const bytes = yield* fs.stat(walPath).pipe(
+            Effect.map((stat) => Number(stat.size)),
+            Effect.orElseSucceed(() => 0),
+          );
+          yield* Metric.update(walSize, bytes);
+          yield* NodeSqliteClient.sampleMaintenanceMetrics(sql);
+        });
+        yield* sample.pipe(Effect.repeat(Schedule.spaced("30 seconds")), Effect.forkScoped);
+      }),
+    );
     return Layer.provideMerge(
-      makeSetup(dbPath),
+      workers ? Layer.merge(setup, observe) : setup,
       sqliteClientLayer({
         filename: dbPath,
         ...(workers
@@ -188,6 +207,7 @@ const makeLayerFromPath = <E, R>(
               readerWorker: true,
               // A slow disk then delays writes instead of freezing every client.
               writerWorker: true,
+              maintenance: true,
             }
           : {}),
         spanAttributes: {
