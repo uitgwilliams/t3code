@@ -12,6 +12,11 @@ import { acquireServiceSelectionLock } from "./cloud/serviceSelectionLock.ts";
 import { RESTORE_OOMD_WATCH_SCRIPT } from "./cloud/userManagerOom.ts";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import { isNoCopyOnWrite, markNoCopyOnWrite, onBtrfs, setNoCopyOnWrite } from "./noCopyOnWrite.ts";
+import {
+  databaseGenerationLockPath,
+  readDatabaseGeneration,
+  tryAcquireSqliteLock,
+} from "./persistence/databaseGenerationLock.ts";
 
 import type {
   PendingServiceUpdate,
@@ -342,12 +347,26 @@ async function serviceLogPath(
 
 const DB_FILE_SUFFIXES = ["", "-wal", "-shm"] as const;
 const RESTORE_MARKER = ".restore-pending";
+const BACKUP_GENERATION_FILE = ".database-generation";
 
 const databaseBackupDir = (baseDir: string, updateId: string) =>
   NodePath.join(baseDir, "runtime", "db-backup", updateId);
 
 const databaseBackupFile = (backupDir: string, suffix: (typeof DB_FILE_SUFFIXES)[number]) =>
   NodePath.join(backupDir, suffix === "" ? "database" : `database${suffix}`);
+
+async function bindBackupGeneration(
+  backupDir: string,
+  dbPath: string,
+  generation: string | undefined,
+) {
+  if (generation !== (await readDatabaseGeneration(dbPath))) {
+    throw new Error("Offline maintenance changed the database during the update backup.");
+  }
+  if (generation !== undefined) {
+    await replaceFileDurably(NodePath.join(backupDir, BACKUP_GENERATION_FILE), generation);
+  }
+}
 
 async function pathExists(target: string): Promise<boolean> {
   try {
@@ -788,6 +807,7 @@ async function startOnlineDatabaseBackup(
   let dbPath = pending.dbPath;
   const mainCopy = databaseBackupFile(stagingDir, "");
   let snapshotSize: number;
+  let generation: string | undefined;
   const release = () => {
     try {
       snapshot?.close();
@@ -798,6 +818,7 @@ async function startOnlineDatabaseBackup(
     await discardStaging();
     await NodeFSP.mkdir(stagingDir, { recursive: true, mode: 0o700 });
     dbPath = await NodeFSP.realpath(pending.dbPath);
+    generation = await readDatabaseGeneration(dbPath);
     snapshot = new NodeSqlite.DatabaseSync(dbPath, { readOnly: true });
     const mode = String(snapshot.prepare("PRAGMA journal_mode").get()?.journal_mode);
     if (mode.toLowerCase() !== "wal") throw new Error(`journal_mode is ${mode}, not wal.`);
@@ -848,6 +869,7 @@ async function startOnlineDatabaseBackup(
         throw new Error("The backup does not match the stopped database.");
       }
       await NodeFSP.rm(databaseBackupFile(stagingDir, "-shm"), { force: true });
+      await bindBackupGeneration(stagingDir, dbPath, generation);
       await syncDirectory(stagingDir);
       await NodeFSP.rename(stagingDir, backupDir);
       await syncDirectory(NodePath.dirname(backupDir));
@@ -922,6 +944,7 @@ async function backupDatabaseOnce(
   try {
     // SQLite keeps -wal and -shm beside the resolved file, not beside a symlink to it.
     const dbPath = await NodeFSP.realpath(pending.dbPath);
+    const generation = await readDatabaseGeneration(dbPath);
     const snapshot = await openDatabaseSnapshot(dbPath);
     try {
       for (const suffix of DB_FILE_SUFFIXES) {
@@ -941,6 +964,7 @@ async function backupDatabaseOnce(
     } finally {
       snapshot?.close();
     }
+    await bindBackupGeneration(stagingDir, dbPath, generation);
     await syncDirectory(stagingDir);
     await NodeFSP.rename(stagingDir, backupDir);
     await syncDirectory(NodePath.dirname(backupDir));
@@ -1091,16 +1115,32 @@ async function assertRoomToRestore(
 // SQLite's lock no such process exists, so copy in place. Otherwise rename new files into place:
 // the holder keeps the old inodes, and SQLite skips its close-time checkpoint and WAL delete
 // once the file it opened has moved.
-async function restoreDatabaseBackup(
-  baseDir: string,
-  pending: PendingServiceUpdate,
-): Promise<void> {
+async function restoreDatabaseBackup(baseDir: string, pending: PendingServiceUpdate) {
   const backupDir = databaseBackupDir(baseDir, pending.id);
-  if (!(await pathExists(backupDir))) return;
+  if (!(await pathExists(backupDir))) return "no-backup";
+  const mainTarget = await restoreTarget(pending.dbPath);
+  const lock = await tryAcquireSqliteLock(databaseGenerationLockPath(mainTarget));
+  if (lock === undefined) return "maintenance-busy";
+  try {
+    const generation = await readDatabaseGeneration(mainTarget);
+    const backupGeneration = await readStateContents(
+      NodePath.join(backupDir, BACKUP_GENERATION_FILE),
+    );
+    if (generation !== backupGeneration) return "generation-changed";
+    await restoreDatabaseGeneration(pending, backupDir, mainTarget);
+    return "restored";
+  } finally {
+    lock.close();
+  }
+}
 
+async function restoreDatabaseGeneration(
+  pending: PendingServiceUpdate,
+  backupDir: string,
+  mainTarget: string,
+): Promise<void> {
   await markDatabaseRestorePending(backupDir);
   // SQLite keeps -wal and -shm beside the resolved database file, not beside a symlink to it.
-  const mainTarget = await restoreTarget(pending.dbPath);
   const mainBackup = databaseBackupFile(backupDir, "");
   if (!(await pathExists(mainBackup))) {
     throw new Error(
@@ -1437,23 +1477,6 @@ async function refreshServiceLauncher(baseDir: string, version: string): Promise
   await publishServiceLauncher(launcherDir, runtimePaths(baseDir, version).entryPath, version);
 }
 
-// An exclusive SQLite transaction, like the server's owner lock: the OS drops it when the holder dies.
-async function tryAcquireSqliteLock(
-  lockPath: string,
-  busyTimeoutMs = 0,
-): Promise<{ readonly close: () => void } | undefined> {
-  const { DatabaseSync } = await import("node:sqlite");
-  const db = new DatabaseSync(lockPath);
-  try {
-    db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}; BEGIN EXCLUSIVE;`);
-    return db;
-  } catch (cause) {
-    db.close();
-    if (cause instanceof Error && "errcode" in cause && cause.errcode === 5) return undefined;
-    throw cause;
-  }
-}
-
 export async function serviceLauncherIsRunning(lockPath: string): Promise<boolean> {
   if (!NodeFS.existsSync(lockPath)) return false;
   const lock = await tryAcquireSqliteLock(lockPath);
@@ -1747,16 +1770,28 @@ export class Launcher {
   }
 
   #waitForDiskSpace(reason: string, retry: () => Promise<void>): void {
+    this.#waitForRecovery(
+      `${reason} Waiting for free space before retrying.`,
+      async () => (await this.#serviceStartDiskSpaceBlocker()) === undefined,
+      retry,
+    );
+  }
+
+  #waitForRecovery(
+    message: string,
+    ready: () => Promise<boolean>,
+    retry: () => Promise<void>,
+  ): void {
     // A stop during the probe or the restore must not arm a retry that outlives it.
     if (this.#stopRequested) return;
     this.#clearTimer();
     this.#releaseServing();
-    this.#log(`[service-launcher] ${reason} Waiting for free space before retrying.\n`);
+    this.#log(`[service-launcher] ${message}\n`);
     this.#timer = setInterval(
       () =>
         this.#enqueue(async () => {
           if (this.#child !== null || this.#stopping) return;
-          if ((await this.#serviceStartDiskSpaceBlocker()) !== undefined) return;
+          if (!(await ready())) return;
           this.#clearTimer();
           await this.#claimServing();
           await retry();
@@ -2298,7 +2333,20 @@ export class Launcher {
     const retry = () => this.#returnToPrevious(pending, status, reason);
     if (await this.#deferForDiskSpace(retry)) return;
     try {
-      await restoreDatabaseBackup(this.#baseDir, pending);
+      const restored = await restoreDatabaseBackup(this.#baseDir, pending);
+      if (restored === "maintenance-busy") {
+        const lockPath = databaseGenerationLockPath(await restoreTarget(pending.dbPath));
+        this.#waitForRecovery(
+          "Waiting for offline database maintenance before restoring the previous version.",
+          async () => !(await serviceLauncherIsRunning(lockPath)),
+          retry,
+        );
+        return;
+      }
+      if (restored === "generation-changed") {
+        status = "failed";
+        reason = "database-generation-changed";
+      }
     } catch (error) {
       if (!isOutOfSpace(error)) throw error;
       this.#waitForDiskSpace(

@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { assert, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -65,7 +66,16 @@ it.effect("returns only excess freed pages online without losing data", () =>
         return span;
       },
     });
-    const reclaim = storage.reclaim.pipe(Effect.withTracer(tracer), Effect.withTracerEnabled(true));
+    const clock = yield* Clock.Clock;
+    let reclaimTime = 0n;
+    const reclaim = storage.reclaim.pipe(
+      Effect.withTracer(tracer),
+      Effect.withTracerEnabled(true),
+      Effect.provideService(Clock.Clock, {
+        ...clock,
+        monotonicTimeNanos: Effect.sync(() => reclaimTime),
+      }),
+    );
     const withTransaction = sql.withTransaction;
     const rollback = vi
       .spyOn(sql, "withTransaction")
@@ -91,11 +101,16 @@ it.effect("returns only excess freed pages online without losing data", () =>
       ["DatabaseStorage.reclaim"],
     );
     assert.equal(spans[0]?.attributes.get("db.reclaimed_pages"), 1024);
+    reclaimTime = 59_000_000_000n;
+    yield* reclaim;
+    assert.equal(before - (yield* freePages), 1024);
+    assert.equal(spans[1]?.attributes.get("db.reclaimed_pages"), 0);
+    reclaimTime = 60_000_000_000n;
     yield* reclaim;
     const [layout] = yield* sql<{ page_size: number }>`PRAGMA page_size`;
     const reserve = (64 * 1024 ** 2) / layout!.page_size;
     assert.equal(yield* freePages, reserve);
-    assert.equal(spans[1]?.attributes.get("db.reclaimed_pages"), before - 1024 - reserve);
+    assert.equal(spans[2]?.attributes.get("db.reclaimed_pages"), before - 1024 - reserve);
     assert.deepEqual(yield* sql`SELECT value FROM retained`, [{ value: "keep" }]);
   }).pipe(Effect.provide(storageLayer(false))),
 );

@@ -13,8 +13,6 @@ import * as BootService from "../cloud/bootService.ts";
 import * as ServerConfig from "../config.ts";
 import * as DatabaseMaintenance from "../persistence/DatabaseMaintenance.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
-import * as ServerOwnership from "../serverOwnership.ts";
-import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
 import { readServerSettingsFileReport } from "../serverSettings.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
 import * as CliService from "./service.ts";
@@ -28,36 +26,13 @@ const formatElapsed = (nanos: bigint) => {
 
 const COMPACT_STEP_LABELS: Record<DatabaseMaintenance.DatabaseCompactStep, string> = {
   "prune-events": "Removing superseded events",
+  "preserve-original": "Preserving the current database generation",
   vacuum: "Rewriting the database file",
   "rebuild-search": "Rebuilding the search index",
+  verify: "Verifying the staged database",
+  cutover: "Installing the verified database",
   checkpoint: "Flushing the write-ahead log",
 };
-
-// Holding the server lock refuses a server launched mid-repair, such as one started over SSH.
-// Lock only: acquireServerOwnership would also refuse the older service doctor just stopped.
-const lockServerHome = Effect.fn("runDoctor.lockServerHome")(function* (paths: {
-  readonly dbPath: string;
-  readonly serverRuntimeStatePath: string;
-}) {
-  yield* ServerOwnership.holdServerOwnershipLock(paths.serverRuntimeStatePath).pipe(
-    Effect.catchTags({
-      ServerAlreadyRunningError: Effect.fn("runDoctor.nameServerHolder")(function* (cause) {
-        const owner = yield* readPersistedServerRuntimeState(paths.serverRuntimeStatePath).pipe(
-          Effect.map(Option.filter((state) => isProcessAlive(state.pid))),
-          Effect.orElseSucceed(() => Option.none()),
-        );
-        return yield* new DatabaseMaintenance.DatabaseInUseError({
-          path: paths.dbPath,
-          cause,
-          ...(Option.isSome(owner) && {
-            pid: owner.value.pid,
-            serviceManaged: owner.value.serviceManaged === true,
-          }),
-        });
-      }),
-    }),
-  );
-});
 
 // A closed terminal or dropped SSH session sends SIGHUP, which kills the process without finalizers.
 // Interrupt as SIGTERM does instead, so the stopped service starts again.
@@ -95,10 +70,27 @@ const reportSettingsFile = Effect.fn("runDoctor.reportSettingsFile")(function* (
 
 export const runDoctor = Effect.fn("runDoctor")(function* (
   paths: { readonly dbPath: string; readonly serverRuntimeStatePath: string },
-  options: { readonly fix: boolean; readonly dryRun: boolean; readonly interactive?: boolean },
+  options: {
+    readonly fix: boolean;
+    readonly dryRun: boolean;
+    readonly interactive?: boolean;
+    readonly offline?: boolean;
+    readonly rollbackCompaction?: string;
+  },
 ) {
   const databasePath = paths.dbPath;
   const maintenance = yield* DatabaseMaintenance.DatabaseMaintenance;
+  if (options.rollbackCompaction !== undefined) {
+    if (options.dryRun) {
+      yield* Console.log("Dry run. The retained database was left in place.");
+      return;
+    }
+    yield* maintenance
+      .rollbackCompaction(databasePath, options.rollbackCompaction)
+      .pipe(interruptOnHangup);
+    yield* Console.log("Restored the database from before compaction.");
+    return;
+  }
   const status = yield* maintenance.inspect(databasePath);
   const incrementalVacuumEnabled = status.autoVacuum === 2;
   yield* Console.log(
@@ -129,7 +121,7 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
             description: `${
               incrementalVacuumEnabled
                 ? "Returns unused space to disk."
-                : "Returns unused space to disk and turns on automatic shrinking."
+                : "Returns unused space to disk and turns on automatic shrinking. Keeps the previous database generation for offline rollback."
             }\n  Rewrites the whole ${formatBytes(status.databaseBytes)} database, which can take more than an hour on a large database or slow disk.\n  Pauses the background service, if installed, while it runs and may need temporary disk space.`,
             recommended:
               !incrementalVacuumEnabled ||
@@ -192,11 +184,12 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
   }
   if (selected.includes("database")) {
     // Check free space before pausing the background service or pruning the event store.
-    yield* DatabaseMaintenance.checkReclaimSpace(
-      databasePath,
-      Math.max(0, status.databaseBytes - status.reclaimableBytes),
-    );
-    const service = yield* BootService.BootService;
+    yield* status.autoVacuum === 0
+      ? DatabaseMaintenance.checkConversionSpace(databasePath, status.databaseBytes)
+      : DatabaseMaintenance.checkReclaimSpace(
+          databasePath,
+          Math.max(0, status.databaseBytes - status.reclaimableBytes),
+        );
     yield* Console.log("\nReclaiming database space. Each step is shown as it starts.");
     const startedAt = yield* Clock.monotonicTimeNanos;
     const reportStep = (step: DatabaseMaintenance.DatabaseCompactStep) =>
@@ -206,23 +199,26 @@ export const runDoctor = Effect.fn("runDoctor")(function* (
         ),
       );
     // Report the repair before restarting, which can fail independently.
-    yield* service
-      .withStopped(
-        lockServerHome(paths).pipe(
-          Effect.andThen(maintenance.compact(databasePath, status, reportStep)),
-          Effect.tap((result) =>
-            Clock.monotonicTimeNanos.pipe(
-              Effect.flatMap((now) =>
-                Console.log(
-                  `Done in ${formatElapsed(now - startedAt)}: ${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)}, ${result.deletedEventCount} superseded ${result.deletedEventCount === 1 ? "event" : "events"} removed.`,
-                ),
-              ),
-            ),
-          ),
-          Effect.scoped,
+    const repair = maintenance.compact(databasePath, status, reportStep).pipe(
+      Effect.tap((result) =>
+        Clock.monotonicTimeNanos.pipe(
+          Effect.flatMap((now) => {
+            const size = `${formatBytes(result.beforeBytes)} -> ${formatBytes(result.afterBytes)}`;
+            if (result.rollbackDirectory !== undefined) {
+              return Console.log(
+                `Done in ${formatElapsed(now - startedAt)}. ${size}.\nPrevious generation: ${result.rollbackDirectory}\nFor offline rollback before new writes, pass that directory to doctor --rollback-compaction.`,
+              );
+            }
+            return Console.log(
+              `Done in ${formatElapsed(now - startedAt)}. ${size}, ${result.deletedEventCount} superseded ${result.deletedEventCount === 1 ? "event" : "events"} removed.`,
+            );
+          }),
         ),
-      )
-      .pipe(interruptOnHangup);
+      ),
+    );
+    yield* (options.offline ? repair : (yield* BootService.BootService).withStopped(repair)).pipe(
+      interruptOnHangup,
+    );
   }
   if (selected.includes("legacy")) {
     // Only pre-0.1.0 servers use this file; removal refuses while they hold it open.
@@ -241,6 +237,18 @@ export const doctorCommand = Command.make("doctor", {
     Flag.withDescription("Show the repairs without changing anything, even with --fix."),
     Flag.withDefault(false),
   ),
+  offline: Flag.Boolean("offline").pipe(
+    Flag.withDescription(
+      "Repair with T3 Code already stopped. Leave its background service stopped for verification.",
+    ),
+    Flag.withDefault(false),
+  ),
+  rollbackCompaction: Flag.String("rollback-compaction").pipe(
+    Flag.withDescription(
+      "Restore a retained compaction directory while T3 Code is stopped, before any new database writes.",
+    ),
+    Flag.optional,
+  ),
 }).pipe(
   Command.withDescription(
     "Inspect this T3 Code data directory and repair it. Pauses and restarts the background service as needed.",
@@ -254,9 +262,13 @@ export const doctorCommand = Command.make("doctor", {
       yield* reportSettingsFile().pipe(
         Effect.provide(ManagedPolicy.layer.pipe(Layer.provideMerge(ServerConfig.layer(config)))),
       );
-      yield* runDoctor(config, { fix: flags.fix, dryRun: flags.dryRun }).pipe(
-        Effect.provide(Layer.merge(DatabaseMaintenance.layer, CliService.layer(config))),
-      );
+      const rollbackCompaction = Option.getOrUndefined(flags.rollbackCompaction);
+      yield* runDoctor(config, {
+        fix: flags.fix,
+        dryRun: flags.dryRun,
+        offline: flags.offline,
+        ...(rollbackCompaction === undefined ? {} : { rollbackCompaction }),
+      }).pipe(Effect.provide(Layer.merge(DatabaseMaintenance.layer, CliService.layer(config))));
     }),
   ),
 );

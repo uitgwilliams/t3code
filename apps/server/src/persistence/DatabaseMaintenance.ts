@@ -16,13 +16,15 @@ import * as Schema from "effect/Schema";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodeURL from "node:url";
-import type * as Migrator from "effect/sql/Migrator";
+import * as Migrator from "effect/sql/Migrator";
 import * as SqlClient from "effect/sql/SqlClient";
 
 import { checkMigrations, checkDatabaseFile, isDatabaseBusy } from "./Migrations.ts";
 import * as ProjectionMaintenance from "../orchestration-v2/ProjectionMaintenance.ts";
 import { rebuildMessageSearch } from "../orchestration-v2/messageSearchIndex.ts";
 import * as ServerOwnership from "../serverOwnership.ts";
+import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
+import * as DatabaseCompaction from "./DatabaseCompaction.ts";
 
 export class DatabaseMissingError extends Schema.TaggedError<DatabaseMissingError>()(
   "DatabaseMissingError",
@@ -138,6 +140,15 @@ export class DatabaseInsufficientSpaceError extends Schema.TaggedError<DatabaseI
   }
 }
 
+export class DatabaseTempStorageError extends Schema.TaggedError<DatabaseTempStorageError>()(
+  "DatabaseTempStorageError",
+  { directory: Schema.String },
+) {
+  override get message() {
+    return `SQLite temporary files would use RAM-backed storage at ${this.directory}. Set SQLITE_TMPDIR to a writable directory on disk.`;
+  }
+}
+
 type LegacyOnlyRecords = { readonly projects: number; readonly threads: number };
 
 type RepairTarget = {
@@ -156,7 +167,21 @@ export const ReclaimOnExit = Context.Reference<Deferred.Deferred<ReclaimRequest>
   { defaultValue: () => null },
 );
 
-export type DatabaseCompactStep = "prune-events" | "vacuum" | "rebuild-search" | "checkpoint";
+export type DatabaseCompactStep =
+  | DatabaseCompaction.StagedCompactStep
+  | "prune-events"
+  | "checkpoint";
+
+type CompactionError =
+  | DatabaseMissingError
+  | DatabaseInUseError
+  | DatabaseRepairChangedError
+  | DatabaseRepairExpiredError
+  | DiskSpaceCheckError
+  | DatabaseInsufficientSpaceError
+  | DatabaseTempStorageError
+  | DatabaseCompactError
+  | Migrator.MigrationError;
 
 export class DatabaseMaintenance extends Context.Service<
   DatabaseMaintenance,
@@ -172,7 +197,7 @@ export class DatabaseMaintenance extends Context.Service<
       DatabaseMissingError | DatabaseInspectError
     >;
     /**
-     * Compacts history, then VACUUMs into incremental auto_vacuum. Refuses while a server has it open.
+     * Converts existing NONE databases offline with a retained rollback generation.
      * Calls `onStep` as each step starts; VACUUM time grows with the whole database size.
      */
     readonly compact: (
@@ -185,16 +210,14 @@ export class DatabaseMaintenance extends Context.Service<
         readonly afterBytes: number;
         readonly deletedEventCount: number;
         readonly deletedReceiptCount: number;
+        readonly rollbackDirectory?: string;
       },
-      | DatabaseMissingError
-      | DatabaseInUseError
-      | DatabaseRepairChangedError
-      | DatabaseRepairExpiredError
-      | DiskSpaceCheckError
-      | DatabaseInsufficientSpaceError
-      | DatabaseCompactError
-      | Migrator.MigrationError
+      CompactionError
     >;
+    readonly rollbackCompaction: (
+      databasePath: string,
+      directory: string,
+    ) => Effect.Effect<void, CompactionError | DatabaseCompaction.DatabaseRollbackChangedError>;
     /** Deletes only the pre-0.1.0 database; earlier versions still use it. */
     readonly removeLegacyDatabase: (
       databasePath: string,
@@ -216,8 +239,10 @@ const isDomainError = Schema.is(
     DatabaseRepairExpiredError,
     DiskSpaceCheckError,
     DatabaseInsufficientSpaceError,
+    DatabaseTempStorageError,
   ]),
 );
+const isRollbackChanged = Schema.is(DatabaseCompaction.DatabaseRollbackChangedError);
 
 export const readStorage = Effect.gen(function* () {
   const sql = yield* SqlClient.SqlClient;
@@ -240,6 +265,55 @@ const lockError =
   (path: string) =>
   <E>(cause: E) =>
     isDatabaseBusy(cause) ? new DatabaseInUseError({ path, cause }) : cause;
+
+const compactError =
+  (path: string) =>
+  <E extends { readonly _tag: string }>(cause: E) => {
+    if (
+      isDomainError(cause) ||
+      cause instanceof Migrator.MigrationError ||
+      isRollbackChanged(cause)
+    )
+      return cause;
+    if (cause._tag === "DatabaseCompactionBusyError")
+      return new DatabaseInUseError({ path, cause });
+    return new DatabaseCompactError({ path, cause });
+  };
+
+const lockDatabaseHome = Effect.fn("DatabaseMaintenance.lockDatabaseHome")(function* (
+  databasePath: string,
+  resolved: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const hold = (directory: string) => {
+    const statePath = path.join(directory, "server-runtime.json");
+    return ServerOwnership.holdServerOwnershipLock(statePath).pipe(
+      Effect.catchTags({
+        ServerAlreadyRunningError: Effect.fn("DatabaseMaintenance.nameServerHolder")(
+          function* (cause) {
+            const owner = yield* readPersistedServerRuntimeState(statePath).pipe(
+              Effect.map(Option.filter((state) => isProcessAlive(state.pid))),
+              Effect.orElseSucceed(() => Option.none()),
+            );
+            return yield* new DatabaseInUseError({
+              path: databasePath,
+              cause,
+              ...(Option.isSome(owner) && {
+                pid: owner.value.pid,
+                serviceManaged: owner.value.serviceManaged === true,
+              }),
+            });
+          },
+        ),
+      }),
+    );
+  };
+  const home = yield* fs.realPath(path.dirname(databasePath));
+  yield* hold(home);
+  const targetHome = path.dirname(resolved);
+  if (home !== targetHome) yield* hold(targetHome);
+});
 
 const checkBeforeMaintenance = Effect.fn("DatabaseMaintenance.checkBeforeMaintenance")(function* (
   path: string,
@@ -361,18 +435,11 @@ const make = Effect.gen(function* () {
       if (!sameDatabase(target.file, file)) {
         return yield* new DatabaseRepairChangedError({ path: databasePath });
       }
+      yield* lockDatabaseHome(databasePath, resolved);
+      yield* DatabaseCompaction.holdGenerationLock(resolved);
       yield* checkBeforeMaintenance(resolved);
-      // Never create an empty database if the inspected file disappears before open.
-      const filename = `${NodeURL.pathToFileURL(resolved).href}?mode=rw`;
-      const result = yield* Effect.gen(function* () {
-        const sql = yield* SqlClient.SqlClient;
-        yield* lockExclusively(databasePath);
-        const storage = yield* readStorage;
-        const onExit = "requestedAt" in target;
-        if (storage.autoVacuum !== target.autoVacuum) {
-          return yield* new DatabaseRepairChangedError({ path: databasePath });
-        }
-        yield* checkReclaimSpace(databasePath, storage.databaseBytes - storage.reclaimableBytes);
+      const onExit = "requestedAt" in target;
+      const checkRequest = Effect.gen(function* () {
         if (!sameDatabase(target.file, yield* fs.stat(databasePath))) {
           return yield* new DatabaseRepairChangedError({ path: databasePath });
         }
@@ -382,6 +449,35 @@ const make = Effect.gen(function* () {
             return yield* new DatabaseRepairExpiredError({ path: databasePath });
           }
         }
+      });
+      const beforeBytes = Number(file.size);
+      if (target.autoVacuum === 0) {
+        const inode = Option.getOrUndefined(file.ino);
+        if (inode === undefined)
+          return yield* new DatabaseRepairChangedError({ path: databasePath });
+        const preflight = checkConversionSpace(databasePath, beforeBytes).pipe(
+          Effect.andThen(checkRequest),
+        );
+        const result = yield* DatabaseCompaction.stageAndInstall(
+          databasePath,
+          resolved,
+          { dev: String(file.dev), ino: String(inode) },
+          preflight,
+          onStep,
+        );
+        return { beforeBytes, ...result, deletedEventCount: 0, deletedReceiptCount: 0 };
+      }
+      // Never create an empty database if the inspected file disappears before open.
+      const filename = `${NodeURL.pathToFileURL(resolved).href}?mode=rw`;
+      const result = yield* Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        yield* lockExclusively(databasePath);
+        const storage = yield* readStorage;
+        if (storage.autoVacuum !== target.autoVacuum) {
+          return yield* new DatabaseRepairChangedError({ path: databasePath });
+        }
+        yield* checkReclaimSpace(databasePath, storage.databaseBytes - storage.reclaimableBytes);
+        yield* checkRequest;
         const rewrite = Effect.gen(function* () {
           const maintenance = yield* ProjectionMaintenance.ProjectionMaintenanceV2;
           yield* applyOfflinePragmas(sql);
@@ -414,7 +510,7 @@ const make = Effect.gen(function* () {
       );
       const afterBytes = Number((yield* fs.stat(databasePath)).size);
       return {
-        beforeBytes: Number(file.size),
+        beforeBytes,
         afterBytes,
         deletedEventCount: result.deletedEventCount,
         deletedReceiptCount: result.deletedReceiptCount,
@@ -422,11 +518,28 @@ const make = Effect.gen(function* () {
     },
     (effect, databasePath) =>
       effect.pipe(
-        Effect.mapError((cause) =>
-          isDomainError(cause) || cause._tag === "MigrationError"
-            ? cause
-            : new DatabaseCompactError({ path: databasePath, cause }),
-        ),
+        Effect.scoped,
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+        Effect.mapError(compactError(databasePath)),
+      ),
+  );
+
+  const rollbackCompaction = Effect.fn("DatabaseMaintenance.rollbackCompaction")(
+    function* (databasePath: string, directory: string) {
+      const { resolved } = yield* locate(databasePath);
+      yield* lockDatabaseHome(databasePath, resolved);
+      yield* DatabaseCompaction.holdGenerationLock(resolved);
+      yield* DatabaseCompaction.rollback(databasePath, resolved, directory, (retainedBytes) =>
+        checkReclaimSpace(databasePath, retainedBytes, { diskTemp: true }),
+      );
+    },
+    (effect, databasePath) =>
+      effect.pipe(
+        Effect.scoped,
+        Effect.provideService(FileSystem.FileSystem, fs),
+        Effect.provideService(Path.Path, path),
+        Effect.mapError(compactError(databasePath)),
       ),
   );
 
@@ -471,7 +584,7 @@ const make = Effect.gen(function* () {
       ),
   );
 
-  return DatabaseMaintenance.of({ inspect, compact, removeLegacyDatabase });
+  return DatabaseMaintenance.of({ inspect, compact, rollbackCompaction, removeLegacyDatabase });
 });
 
 export const layer = Layer.effect(DatabaseMaintenance, make);
@@ -487,13 +600,7 @@ const runRequestedReclaim = Effect.fn("DatabaseMaintenance.runRequestedReclaim")
     const failure = reclaimFailurePath(yield* Path.Path, paths.dbPath);
     yield* Effect.logInfo("Reclaiming database space before the restart. This can take minutes.");
     const maintenance = yield* DatabaseMaintenance;
-    yield* ServerOwnership.holdServerOwnershipLock(paths.serverRuntimeStatePath).pipe(
-      Effect.catchTags({
-        ServerAlreadyRunningError: (cause) =>
-          Effect.fail(new DatabaseInUseError({ path: paths.dbPath, cause })),
-      }),
-      Effect.andThen(maintenance.compact(paths.dbPath, request)),
-      Effect.scoped,
+    yield* maintenance.compact(paths.dbPath, request).pipe(
       // Worker threads and agent processes can hold the file for a moment after the server stops.
       Effect.retry({
         times: 10,
@@ -567,7 +674,7 @@ const readVolume = Effect.fn("DatabaseMaintenance.readVolume")(function* (direct
     try: () => NodeFSP.statfs(directory),
     catch: checkError,
   });
-  return { dev, freeBytes: stats.bavail * stats.bsize };
+  return { dev, type: stats.type >>> 0, freeBytes: stats.bavail * stats.bsize };
 });
 
 /**
@@ -577,6 +684,7 @@ const readVolume = Effect.fn("DatabaseMaintenance.readVolume")(function* (direct
 export const checkReclaimSpace = Effect.fn("DatabaseMaintenance.checkReclaimSpace")(function* (
   databasePath: string,
   liveBytes: number,
+  options: { readonly diskTemp?: boolean; readonly rollbackBytes?: number } = {},
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -589,7 +697,16 @@ export const checkReclaimSpace = Effect.fn("DatabaseMaintenance.checkReclaimSpac
   const copyBytes = Math.ceil(liveBytes * 1.1);
   const database = yield* readVolume(databaseDirectory);
   const temp = yield* readVolume(tempDirectory);
-  const neededBytes = database.dev === temp.dev ? 2 * copyBytes : copyBytes;
+  if (options.diskTemp) {
+    if (temp.type === 0x01021994 || temp.type === 0x858458f6) {
+      return yield* new DatabaseTempStorageError({ directory: tempDirectory });
+    }
+    if (database.type === 0x01021994 || database.type === 0x858458f6) {
+      return yield* new DatabaseTempStorageError({ directory: databaseDirectory });
+    }
+  }
+  const neededBytes =
+    (database.dev === temp.dev ? 2 * copyBytes : copyBytes) + (options.rollbackBytes ?? 0);
   if (database.freeBytes < neededBytes) {
     return yield* new DatabaseInsufficientSpaceError({
       path: databasePath,
@@ -607,3 +724,26 @@ export const checkReclaimSpace = Effect.fn("DatabaseMaintenance.checkReclaimSpac
     });
   }
 });
+
+export const checkConversionSpace = Effect.fn("DatabaseMaintenance.checkConversionSpace")(
+  function* (databasePath: string, databaseBytes: number) {
+    const fs = yield* FileSystem.FileSystem;
+    const mapError = (cause: unknown) => new DiskSpaceCheckError({ path: databasePath, cause });
+    const resolved = yield* fs.realPath(databasePath).pipe(Effect.mapError(mapError));
+    let retainedBytes = 0;
+    for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+      const file = yield* fs.stat(resolved + suffix).pipe(
+        Effect.catchIf(
+          (error) => error.reason._tag === "NotFound" && suffix !== "",
+          () => Effect.undefined,
+        ),
+        Effect.mapError(mapError),
+      );
+      retainedBytes += Number(file?.size ?? 0);
+    }
+    return yield* checkReclaimSpace(databasePath, Math.max(databaseBytes, retainedBytes), {
+      diskTemp: true,
+      rollbackBytes: retainedBytes,
+    });
+  },
+);
