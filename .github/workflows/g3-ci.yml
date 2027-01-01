@@ -330,7 +330,7 @@ jobs:
 
       - name: Ensure OpenCode trial sandbox dependencies
         id: trial_sandbox_deps
-        if: ${{ steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode ')) }}
+        if: ${{ steps.changes.outputs.test_server != 'false' || (steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode '))) }}
         uses: ./.github/actions/g3-ensure-apt
         timeout-minutes: 5
         with:
@@ -338,7 +338,7 @@ jobs:
 
       - name: Ensure Bubblewrap supports descriptor mounts
         id: trial_sandbox_bwrap
-        if: ${{ steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode ')) }}
+        if: ${{ steps.changes.outputs.test_server != 'false' || (steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode '))) }}
         timeout-minutes: 5
         run: |
           set -euo pipefail
@@ -365,7 +365,7 @@ jobs:
 
       - name: Ensure OpenCode trial sandbox runtime directory
         id: trial_sandbox_runtime
-        if: ${{ steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode ')) }}
+        if: ${{ steps.changes.outputs.test_server != 'false' || (steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode '))) }}
         timeout-minutes: 1
         run: |
           set -euo pipefail
@@ -404,7 +404,7 @@ jobs:
       # instead of silently dropping coverage when Bubblewrap user namespaces or mv --exchange break.
       - name: Verify OpenCode trial sandbox capabilities
         id: trial_sandbox_caps
-        if: ${{ steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode ')) }}
+        if: ${{ steps.changes.outputs.test_server != 'false' || (steps.changes.outputs.test != 'false' && (steps.changes.outputs.test_packages == '' || contains(format(' {0} ', steps.changes.outputs.test_packages), ' @t3tools/provider-opencode '))) }}
         timeout-minutes: 1
         run: |
           expected_uid="$(id -u)"
