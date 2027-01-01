@@ -2,6 +2,7 @@ import {
   authScopeRequiredResponse,
   AuthAccessTokenType,
   AuthAccessWriteScope,
+  AuthHaloWatchRowsScope,
   AuthStandardClientScopes,
   AuthGrantScope,
   mcpClientScopes,
@@ -585,6 +586,7 @@ export const layer = HttpApiBuilder.group(
               : (args.payload.scopes ?? AuthStandardClientScopes);
             if (
               delegatedScopes.length === 0 ||
+              delegatedScopes.includes(AuthHaloWatchRowsScope) ||
               new Set<AuthEnvironmentScope>(delegatedScopes).size !== delegatedScopes.length
             ) {
               return yield* failEnvironmentInvalidRequest("invalid_scope");

@@ -2,12 +2,14 @@ import {
   AuthEnvironmentMaintainScope,
   AuthDiagnosticsReadScope,
   AuthFilesystemReadScope,
+  AuthHaloWatchRowsScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   AuthAccessWriteScope,
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
   AuthSourceControlWriteScope,
+  AuthStandardClientScopes,
   AuthTerminalReadScope,
   AuthTerminalOperateScope,
   mcpClientScopes,
@@ -214,6 +216,53 @@ it("rejects monitor payloads with a client-supplied host, path, or command", () 
     expect(() => decode({ [field]: "example" })).toThrow();
   }
 });
+
+it.effect(
+  "checks the Watch rows grant before the handler runs while keeping summary readable",
+  () =>
+    Effect.gen(function* () {
+      const summary = WS_METHODS.haloWatchSummary;
+      const rows = WS_METHODS.haloWatchRows;
+      const group = WsRpcGroup.omit(
+        ...[...WsRpcGroup.requests.keys()].filter(
+          (tag): tag is Exclude<keyof typeof RPC_REQUIRED_SCOPES, typeof summary | typeof rows> =>
+            tag !== summary && tag !== rows,
+        ),
+      );
+      let rowsReads = 0;
+      const handlers = group.toLayer({
+        [summary]: () => Effect.succeed({ state: "disabled" }),
+        [rows]: () =>
+          Effect.sync(() => {
+            rowsReads++;
+            return { state: "disabled" } as const;
+          }),
+      });
+      const client = (scopes: ReadonlyArray<AuthEnvironmentScope>, watchRows = false) =>
+        RpcTest.makeClient(group).pipe(
+          Effect.provide(
+            Layer.merge(handlers, RpcAuthorization.layer(scopes, undefined, false, watchRows)),
+          ),
+        );
+      const reader = yield* client([AuthOrchestrationReadScope]);
+      expect(yield* reader[summary]({})).toEqual({ state: "disabled" });
+      for (const scopes of [
+        [],
+        AuthStandardClientScopes,
+        mcpClientScopes("full-access"),
+        [AuthHaloWatchRowsScope],
+      ] as const) {
+        const unapproved = yield* client(scopes);
+        expect(yield* Effect.flip(unapproved[rows]({}))).toMatchObject({
+          requiredPermission: AuthHaloWatchRowsScope,
+        });
+      }
+      expect(rowsReads).toBe(0);
+      const approved = yield* client([AuthHaloWatchRowsScope], true);
+      expect(yield* approved[rows]({})).toEqual({ state: "disabled" });
+      expect(rowsReads).toBe(1);
+    }),
+);
 
 it.effect(
   "denies monitor subscriptions without diagnostics access before calling the handler",

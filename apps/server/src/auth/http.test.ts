@@ -5,6 +5,7 @@ import {
   AuthTokenExchangeGrantType,
   AuthEnvironmentBootstrapTokenType,
   AuthAccessTokenType,
+  AuthHaloWatchRowsScope,
   AuthPairingCredentialResult,
 } from "@t3tools/contracts/auth";
 import { EnvironmentHttpApi } from "@t3tools/contracts/environmentHttp";
@@ -235,6 +236,16 @@ it.effect("sets the selected browser session cookies through the HTTP route", ()
             requestContext,
           );
           expect(pairingResponse.status).toBe(200);
+          const watchRowsPairing = await environmentA.handler(
+            postJson(
+              "/api/auth/pairing-token",
+              { scopes: [AuthHaloWatchRowsScope], bindToSessionKey: true },
+              { cookie: devCookieHeader },
+            ),
+            requestContext,
+          );
+          expect(watchRowsPairing.status).toBe(400);
+          expect(await watchRowsPairing.json()).toMatchObject({ reason: "invalid_scope" });
           // Only a session with a proof key can bind a code to it.
           const unboundKeyResponse = await environmentA.handler(
             postJson(

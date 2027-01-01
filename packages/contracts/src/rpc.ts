@@ -544,6 +544,7 @@ import {
   OperationsViewInput,
   OperationsViewResult,
 } from "./operations/index.ts";
+import { HaloWatchInput, HaloWatchRowsResult, HaloWatchSummaryResult } from "./haloWatch.ts";
 import {
   HomeWidgetApplyEditsInput,
   HomeWidgetApplyEditsResult,
@@ -589,6 +590,9 @@ import {
 } from "./sourceControl.ts";
 import { VcsError } from "./vcs.ts";
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
+
+export { HaloWatchOpenUrl, HaloWatchRows, HaloWatchSummary } from "./haloWatch.ts";
+export { HaloWatchRowsResult, HaloWatchSummaryResult };
 
 export const WS_METHODS = {
   projectsListEntries: "projects.listEntries",
@@ -789,6 +793,8 @@ export const WS_METHODS = {
   operationsGetView: "operations.getView",
   operationsSubscribe: "operations.subscribe",
   operationsSubscribeFeed: "operations.subscribeFeed",
+  haloWatchSummary: "haloWatch.summary",
+  haloWatchRows: "haloWatch.rows",
   deskRelayList: "deskRelay.list",
   deskRelayAckDisplayed: "deskRelay.ackDisplayed",
   deskRelayAnswer: "deskRelay.answer",
@@ -2935,6 +2941,18 @@ const WsOperationsSubscribeFeedRpc = Rpc.make(WS_METHODS.operationsSubscribeFeed
   stream: true,
 });
 
+const WsHaloWatchSummaryRpc = Rpc.make(WS_METHODS.haloWatchSummary, {
+  payload: HaloWatchInput,
+  success: HaloWatchSummaryResult,
+  error: EnvironmentAuthorizationError,
+});
+
+const WsHaloWatchRowsRpc = Rpc.make(WS_METHODS.haloWatchRows, {
+  payload: HaloWatchInput,
+  success: HaloWatchRowsResult,
+  error: EnvironmentAuthorizationError,
+});
+
 const WsDeskRelayListRpc = Rpc.make(WS_METHODS.deskRelayList, {
   payload: DeskRelayListInput,
   success: DeskRelayListResult,
@@ -3157,6 +3175,8 @@ export const WsRpcGroup = RpcGroup.make(
   WsOperationsGetViewRpc,
   WsOperationsSubscribeRpc,
   WsOperationsSubscribeFeedRpc,
+  WsHaloWatchSummaryRpc,
+  WsHaloWatchRowsRpc,
   WsDeskRelayListRpc,
   WsDeskRelayAckDisplayedRpc,
   WsDeskRelayAnswerRpc,

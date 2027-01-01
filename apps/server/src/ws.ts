@@ -395,6 +395,7 @@ import {
 import * as OperationsRefreshHub from "./operations/OperationsRefreshHub.ts";
 import * as OperationsService from "./operations/OperationsService.ts";
 import * as OperationsSources from "./operations/OperationsSources.ts";
+import * as HaloWatchService from "./halo/HaloWatchService.ts";
 import * as DeskRelay from "./desk/DeskRelay.ts";
 import * as DeskFence from "./desk/DeskFence.ts";
 import { DeskPmCardSession, readDeskPmCards, readLiveDeskPmCards } from "./desk/DeskPmCards.ts";
@@ -3788,6 +3789,7 @@ export const layerWsRpc = (
   directFileAttachments?: ExecutionEnvironmentCapabilities["fileAttachments"],
   directOwnerTransport?: EnvironmentAuth.AuthenticatedInputTransport | undefined,
   operationsService?: OperationsService.OperationsService["Service"],
+  haloWatchService?: HaloWatchService.HaloWatchService["Service"],
 ) =>
   Layer.mergeAll(
     layerServerConfigWsRpc({
@@ -3844,6 +3846,7 @@ export const layerWsRpc = (
           new WorkflowRequestError({ message: error.message });
         const secretRequests = yield* SecretRequests.SecretRequests;
         const operations = yield* OperationsService.OperationsService;
+        const haloWatch = yield* HaloWatchService.HaloWatchService;
         const deskRelay = yield* DeskRelay.DeskRelay;
         const deskRelayCaller = DeskRelay.callerFromSession(currentSession);
         const feedbackStore = yield* FeedbackStore.FeedbackStore;
@@ -4525,6 +4528,8 @@ export const layerWsRpc = (
           [WS_METHODS.operationsGetView]: operations.getView,
           [WS_METHODS.operationsSubscribe]: operations.subscribe,
           [WS_METHODS.operationsSubscribeFeed]: operations.subscribeFeed,
+          [WS_METHODS.haloWatchSummary]: haloWatch.summary,
+          [WS_METHODS.haloWatchRows]: haloWatch.rows,
           [WS_METHODS.deskRelayList]: (input) =>
             deskRelay.list(input).pipe(Effect.mapError(DeskRelay.toRpcError)),
           [WS_METHODS.deskRelayAckDisplayed]: (input) =>
@@ -5594,6 +5599,11 @@ export const layerWsRpc = (
           )
         : Layer.succeed(OperationsService.OperationsService, operationsService),
     ),
+    Layer.provide(
+      haloWatchService === undefined
+        ? HaloWatchService.layerDisabled
+        : Layer.succeed(HaloWatchService.HaloWatchService, haloWatchService),
+    ),
   );
 
 // Default socket-level Defect frames end every pending client request.
@@ -5684,6 +5694,7 @@ export const makeWsRoute = <E, R>(
           },
           directOwnerTransport !== undefined &&
             EnvironmentAuth.verifiedOwnerAuthKind(session.provenance) !== undefined,
+          EnvironmentAuth.isHaloWatchRowsSession(session),
         ),
         RpcInstrumentation.makeRpcInstrumentationLayer({
           userAgent: request.headers["user-agent"],
@@ -5799,6 +5810,7 @@ export const layer = Layer.unwrap(
     const threadHandoff = yield* ThreadHandoff.ThreadHandoff;
     const sql = yield* SqlClient.SqlClient;
     const operations = yield* OperationsService.OperationsService;
+    const haloWatch = yield* HaloWatchService.HaloWatchService;
     return makeWsRoute((connection) =>
       RpcServer.make(ServerWsRpcGroup, WS_RPC_SERVER_OPTIONS).pipe(
         Effect.provide(
@@ -5815,6 +5827,7 @@ export const layer = Layer.unwrap(
                   connection.directFileAttachments,
                   connection.directOwnerTransport,
                   operations,
+                  haloWatch,
                 ),
               ),
             ).pipe(
@@ -5871,6 +5884,7 @@ export const layer = Layer.unwrap(
   }),
 ).pipe(
   Layer.provide(NpmRelease.layer),
+  Layer.provide(HaloWatchService.layerHost),
   Layer.provide(
     OperationsService.layer.pipe(
       Layer.provide(OperationsRefreshHub.layer),

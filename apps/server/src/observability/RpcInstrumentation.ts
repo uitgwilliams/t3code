@@ -159,6 +159,8 @@ const RPC_AGGREGATES = {
   [WS_METHODS.operationsGetView]: "operations",
   [WS_METHODS.operationsSubscribe]: "operations",
   [WS_METHODS.operationsSubscribeFeed]: "operations",
+  [WS_METHODS.haloWatchSummary]: "operations",
+  [WS_METHODS.haloWatchRows]: "operations",
   [WS_METHODS.deskRelayList]: "desk",
   [WS_METHODS.deskRelayAckDisplayed]: "desk",
   [WS_METHODS.deskRelayAnswer]: "desk",

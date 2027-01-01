@@ -2,6 +2,7 @@ import * as NodePlatformCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   AuthAdministrativeClientScopes,
+  AuthHaloWatchRowsScope,
   connectDeviceVerificationCode,
   type AuthClientSessionProvenance,
   AuthStandardClientScopes,
@@ -606,6 +607,92 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodePlatformCrypto.layer))(
         yield* TestClock.adjust("30 days");
         expect(yield* use(used)).toBe("refused");
       }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
+    );
+
+    it.effect(
+      "admits only an operator-issued Watch rows pairing with proof on the RPC socket",
+      () =>
+        Effect.gen(function* () {
+          const auth = yield* EnvironmentAuth.EnvironmentAuth;
+          const sessions = yield* SessionStore.SessionStore;
+          const key = makeDpopKey();
+          const other = makeDpopKey();
+          const scopes = [AuthHaloWatchRowsScope];
+          const issuer = yield* auth.issueSession();
+          expect(issuer.scopes).not.toContain(AuthHaloWatchRowsScope);
+          expect(yield* Effect.flip(auth.issueSession({ scopes }))).toMatchObject({
+            _tag: "ServerAuthSessionTokenIssueError",
+          });
+          expect(
+            yield* Effect.flip(
+              auth.createPairingLink({ scopes, proofKeyThumbprint: key.thumbprint }),
+            ),
+          ).toMatchObject({
+            _tag: "ServerAuthPairingLinkCreationError",
+          });
+          expect(
+            yield* Effect.flip(
+              auth.issueHaloWatchRowsPairing({ proofKeyThumbprint: "not-a-thumbprint" }),
+            ),
+          ).toMatchObject({
+            _tag: "ServerAuthPairingLinkCreationError",
+          });
+
+          const pair = yield* auth.issueHaloWatchRowsPairing({
+            proofKeyThumbprint: key.thumbprint,
+          });
+          expect(pair.scopes).toEqual(scopes);
+          const redeem = (proofKeyThumbprint?: string) =>
+            auth.exchangeBootstrapCredentialForAccessToken(
+              pair.credential,
+              scopes,
+              requestMetadata,
+              proofKeyThumbprint ? { proofKeyThumbprint } : undefined,
+            );
+          expect(
+            yield* Effect.flip(auth.createBrowserSession(pair.credential, requestMetadata)),
+          ).toMatchObject({
+            _tag: "ServerAuthInvalidCredentialError",
+          });
+          expect(yield* Effect.flip(redeem())).toMatchObject({
+            _tag: "ServerAuthInvalidCredentialError",
+          });
+          expect(yield* Effect.flip(redeem(other.thumbprint))).toMatchObject({
+            _tag: "ServerAuthInvalidCredentialError",
+          });
+          const token = yield* redeem(key.thumbprint);
+          const session = yield* sessions.verify(token.access_token);
+          const host = "192.168.1.50:3773";
+          const upgrade = (credential: string, proof?: string) =>
+            auth.authenticateWebSocketUpgrade(
+              {
+                method: "GET",
+                url: `/ws?orchestrationProtocol=2&wsTicket=${credential}${proof ? `&dpop=${proof}` : ""}`,
+                cookies: {},
+                headers: { host },
+              } as never,
+              "rpc",
+            );
+          const legacy = yield* auth.issueWebSocketTicket(session);
+          expect(
+            EnvironmentAuth.isHaloWatchRowsSession(yield* upgrade(Redacted.value(legacy.ticket))),
+          ).toBe(false);
+
+          const ticket = yield* auth.issueWebSocketTicket(session, { use: "rpc" });
+          const credential = Redacted.value(ticket.ticket);
+          expect(yield* Effect.flip(upgrade(credential))).toMatchObject({
+            _tag: "ServerAuthInvalidCredentialError",
+          });
+          const proof = key.sign({
+            method: "GET",
+            url: `http://${host}/ws`,
+            token: credential,
+            iat: Math.floor((yield* DateTime.now).epochMilliseconds / 1000),
+          });
+          expect(EnvironmentAuth.isHaloWatchRowsSession(yield* upgrade(credential, proof))).toBe(
+            true,
+          );
+        }).pipe(Effect.provide(layerEnvironmentAuth({ mode: "web", host: "192.168.1.50" }))),
     );
 
     it.effect("preserves pairing grants after rejecting scopes they do not grant", () =>

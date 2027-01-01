@@ -1,6 +1,7 @@
 import {
   AuthAccessTokenType,
   AuthAccessWriteScope,
+  AuthHaloWatchRowsScope,
   AuthMcpClientAccess,
   AuthOrchestrationOperateScope,
   AuthAdministrativeClientScopes,
@@ -110,6 +111,7 @@ const PEER_LINK_RENEWAL_STEP = Duration.days(1);
 const RENEWABLE_ACCESS_TOKEN_TTL = Duration.hours(1);
 const RENEWABLE_SESSION_WINDOW = Duration.days(30);
 const PAIRING_LINK_SUBJECT = "one-time-token";
+const HALO_WATCH_ROWS_SUBJECT = "halo-watch-rows";
 const desktopProvenance = {
   authKind: "ownerUi",
   agentOriginated: false,
@@ -150,6 +152,18 @@ export interface AuthenticatedSession {
 }
 
 type PairingIssuer = Pick<AuthenticatedSession, "sessionId" | "provenance">;
+
+export function isHaloWatchRowsSession(session: AuthenticatedSession): boolean {
+  return (
+    session.subject === HALO_WATCH_ROWS_SUBJECT &&
+    session.method === "dpop-access-token" &&
+    session.proofKeyThumbprint !== undefined &&
+    session.provenance?.authKind === "cliPairing" &&
+    session.provenance.rootAuthKind === "cliPairing" &&
+    session.provenance.agentOriginated !== true &&
+    session.scopes.includes(AuthHaloWatchRowsScope)
+  );
+}
 
 export function verifiedOwnerAuthKind(
   provenance: AuthClientSessionProvenance | undefined,
@@ -737,6 +751,14 @@ export class EnvironmentAuth extends Context.Service<
       | ServerAuthInternalError
       | ManagedLimits.ManagedPolicyRefusedError
     >;
+    readonly issueHaloWatchRowsPairing: (input: {
+      readonly proofKeyThumbprint: string;
+      readonly ttl?: Duration.Duration;
+      readonly label?: string;
+    }) => Effect.Effect<
+      IssuedPairingLink,
+      ServerAuthInternalError | ManagedLimits.ManagedPolicyRefusedError
+    >;
     /**
      * The one-time credential T3 Connect hands a device. With approval required, an untrusted
      * device key gets one that waits for approval, and keeps it across retries.
@@ -1228,6 +1250,7 @@ export const make = Effect.gen(function* () {
     grant.provenance?.agentOriginated !== true &&
     grant.subject !== CLOUD_CONNECT_SUBJECT &&
     grant.subject !== MCP_CLIENT_SUBJECT &&
+    grant.subject !== HALO_WATCH_ROWS_SUBJECT &&
     !grant.subject.startsWith(MCP_APPROVAL_SUBJECT_PREFIX) &&
     !grant.subject.startsWith(PEER_LINK_PAIRING_SUBJECT_PREFIX);
 
@@ -1507,12 +1530,13 @@ export const make = Effect.gen(function* () {
               if (grantedScopes.length === 0) {
                 return yield* new ServerAuthScopeNotGrantedError({});
               }
-              // Only plain pairing links renew. T3 Connect, CLI, desktop and peer sessions keep
-              // their own lifetimes, so unlinking Connect or rotating a credential still cuts off.
+              // Only device pairing links renew. Connect, desktop, standalone bearer sessions and
+              // peer sessions keep their own lifetimes, so unlinking or rotating still cuts off.
               const renewable =
                 input?.proofKeyThumbprint !== undefined &&
                 grant.method === "one-time-token" &&
-                grant.subject === PAIRING_LINK_SUBJECT;
+                (grant.subject === PAIRING_LINK_SUBJECT ||
+                  grant.subject === HALO_WATCH_ROWS_SUBJECT);
               if (renewable && input?.consumeProof !== undefined) {
                 yield* input.consumeProof;
               }
@@ -1640,11 +1664,34 @@ export const make = Effect.gen(function* () {
   const createPairingLink: EnvironmentAuth["Service"]["createPairingLink"] = Effect.fn(
     "EnvironmentAuth.createPairingLink",
   )(function* (input) {
+    if (
+      input?.subject === HALO_WATCH_ROWS_SUBJECT ||
+      input?.scopes?.includes(AuthHaloWatchRowsScope)
+    ) {
+      return yield* new ServerAuthPairingLinkCreationError({
+        cause: "Watch rows require operator issuance to a proof key.",
+      });
+    }
     if (input?.callerSessionId !== undefined) {
       yield* sessions.verifyActive(input.callerSessionId).pipe(mapSessionVerificationErrors);
     }
     return yield* createPairingLinkLocked(input);
   }, connectTrustLock.withPermits(1));
+
+  const issueHaloWatchRowsPairing: EnvironmentAuth["Service"]["issueHaloWatchRowsPairing"] =
+    Effect.fn("EnvironmentAuth.issueHaloWatchRowsPairing")(function* (input) {
+      if (!/^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/.test(input.proofKeyThumbprint)) {
+        return yield* new ServerAuthPairingLinkCreationError({
+          cause: "A SHA-256 DPoP key thumbprint is required.",
+        });
+      }
+      return yield* createPairingLinkLocked({
+        ...input,
+        scopes: [AuthHaloWatchRowsScope],
+        subject: HALO_WATCH_ROWS_SUBJECT,
+        provenance: cliPairingProvenance,
+      });
+    }, connectTrustLock.withPermits(1));
 
   const listPairingLinks: EnvironmentAuth["Service"]["listPairingLinks"] = (input) =>
     bootstrapCredentials.listActive().pipe(
@@ -1769,8 +1816,18 @@ export const make = Effect.gen(function* () {
       );
     });
 
-  const issueSession: EnvironmentAuth["Service"]["issueSession"] = (input) =>
-    sessions
+  const issueSession: EnvironmentAuth["Service"]["issueSession"] = (input) => {
+    if (
+      input?.subject === HALO_WATCH_ROWS_SUBJECT ||
+      input?.scopes?.includes(AuthHaloWatchRowsScope)
+    ) {
+      return Effect.fail(
+        new ServerAuthSessionTokenIssueError({
+          cause: "Watch rows require operator issuance to a proof key.",
+        }),
+      );
+    }
+    return sessions
       .issue({
         subject: input?.subject ?? DEFAULT_SESSION_SUBJECT,
         method: "bearer-access-token",
@@ -1803,6 +1860,7 @@ export const make = Effect.gen(function* () {
         Effect.mapError((cause) => new ServerAuthSessionTokenIssueError({ cause })),
         Effect.withSpan("EnvironmentAuth.issueSession"),
       );
+  };
 
   const listSessions: EnvironmentAuth["Service"]["listSessions"] = () =>
     sessions.listActive().pipe(
@@ -2187,6 +2245,7 @@ export const make = Effect.gen(function* () {
     exchangeBootstrapCredentialForAccessToken,
     renewAccessToken,
     createPairingLink,
+    issueHaloWatchRowsPairing,
     issueConnectCredential,
     approveConnectDevice,
     connectRequestsShowingCode,
