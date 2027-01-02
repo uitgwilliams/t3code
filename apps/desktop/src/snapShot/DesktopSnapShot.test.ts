@@ -223,6 +223,7 @@ vi.mock("./PortalCaptureShortcut.ts", async (original) => ({
   },
 }));
 vi.mock("node:child_process", () => ({
+  execFile: vi.fn(),
   spawn: (_command: string, args: ReadonlyArray<string>) => {
     const stderrListeners: Array<(chunk: Buffer) => void> = [];
     const onceListeners = new Map<string, Array<(value?: unknown) => void>>();

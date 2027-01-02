@@ -107,6 +107,7 @@ function layerDesktopWindow(
     forgetMonitorsPopout: Effect.void,
     threadPopout: () => Effect.succeedNone,
     runMainContentsCommand: () => Effect.void,
+    replaceMainFrontend: () => Effect.die("unexpected frontend replacement"),
     syncAppearance: Effect.void,
   });
 }

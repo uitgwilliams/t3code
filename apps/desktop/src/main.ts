@@ -5,6 +5,7 @@ for (const stream of [process.stdout, process.stderr]) {
   stream.on("error", (error) => handleStdioError(error, stream.fd));
 }
 
+import * as DesktopHaloWatch from "./halo/DesktopHaloWatch.ts";
 import * as NodeHttpClient from "@effect/platform-node/NodeHttpClient";
 import * as NodeRuntime from "@effect/platform-node/NodeRuntime";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
@@ -188,6 +189,7 @@ const layerDesktopPreview = PreviewManager.layer.pipe(
 );
 
 const layerDesktopWindow = DesktopWindow.layer.pipe(
+  Layer.provideMerge(DesktopHaloWatch.layer),
   Layer.provideMerge(layerDesktopServerExposure),
   Layer.provideMerge(layerDesktopPreview),
 );

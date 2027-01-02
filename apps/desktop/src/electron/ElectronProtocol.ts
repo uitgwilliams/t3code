@@ -59,6 +59,10 @@ export type DesktopProtocolRegistrationInput = {
   readonly scheme: string;
   readonly clerkFrontendApiHostname: string | undefined;
   readonly custom: () => CustomFrontendSource | undefined;
+  readonly bundled?: {
+    readonly session: Electron.Session;
+    readonly documentResponse: (url: string) => (() => void) | undefined;
+  };
 } & ({ readonly assetDirectory: string } | { readonly targetOrigin: URL });
 
 export class ElectronProtocol extends Context.Service<
@@ -226,59 +230,76 @@ export const make = Effect.gen(function* () {
 
       const contentSecurityPolicy = makeDesktopContentSecurityPolicy(input);
 
-      yield* Effect.acquireRelease(
-        Effect.try({
-          try: () => {
-            Electron.protocol.handle(input.scheme, async (request) => {
-              const custom = input.custom();
-              const source = custom ?? input;
-              const response = await runPromise(
-                "assetDirectory" in source
-                  ? serveDesktopAsset(request, source.assetDirectory, !!custom)
-                  : proxyRequest(request, source, DESKTOP_HOST).pipe(
-                      Effect.catchTags({
-                        ElectronProtocolFetchError: (error) =>
-                          custom
-                            ? Effect.succeed(new Response(null, { status: 502 }))
-                            : Effect.die(error.cause),
-                      }),
-                    ),
-              );
-              if (
-                custom &&
-                !response.ok &&
-                request.method === "GET" &&
-                isDocumentRequest(request)
-              ) {
-                await response.body?.cancel().catch(() => {});
-                return new Response(unavailableHtml(custom), {
-                  status: 503,
-                  headers: {
-                    "Content-Type": "text/html; charset=utf-8",
-                    "Cache-Control": "no-store",
-                    "Content-Security-Policy": contentSecurityPolicy,
-                  },
-                });
-              }
-              if ("assetDirectory" in source) {
-                response.headers.set("Content-Security-Policy", contentSecurityPolicy);
-                return response;
-              }
-              return withContentSecurityPolicy(response, contentSecurityPolicy);
-            });
-          },
-          catch: (cause) => new ElectronProtocolRegistrationError({ scheme: input.scheme, cause }),
-        }).pipe(Effect.andThen(Ref.set(registered, true))),
-        () =>
+      const handle = (
+        protocol: Electron.Protocol,
+        respond: (request: Request) => Promise<Response>,
+      ) =>
+        Effect.acquireRelease(
           Effect.try({
-            try: () => Electron.protocol.unhandle(input.scheme),
+            try: () => {
+              protocol.handle(input.scheme, respond);
+            },
             catch: (cause) =>
-              new ElectronProtocolUnregistrationError({
-                scheme: input.scheme,
-                cause,
-              }),
-          }).pipe(Effect.andThen(Ref.set(registered, false)), Effect.orDie),
-      );
+              new ElectronProtocolRegistrationError({ scheme: input.scheme, cause }),
+          }),
+          () =>
+            Effect.try({
+              try: () => protocol.unhandle(input.scheme),
+              catch: (cause) =>
+                new ElectronProtocolUnregistrationError({ scheme: input.scheme, cause }),
+            }).pipe(Effect.orDie),
+        );
+      yield* handle(Electron.protocol, async (request) => {
+        const custom = input.custom();
+        const source = custom ?? input;
+        const response = await runPromise(
+          "assetDirectory" in source
+            ? serveDesktopAsset(request, source.assetDirectory, !!custom)
+            : proxyRequest(request, source, DESKTOP_HOST).pipe(
+                Effect.catchTags({
+                  ElectronProtocolFetchError: (error) =>
+                    custom
+                      ? Effect.succeed(new Response(null, { status: 502 }))
+                      : Effect.die(error.cause),
+                }),
+              ),
+        );
+        if (custom && !response.ok && request.method === "GET" && isDocumentRequest(request)) {
+          await response.body?.cancel().catch(() => {});
+          return new Response(unavailableHtml(custom), {
+            status: 503,
+            headers: {
+              "Content-Type": "text/html; charset=utf-8",
+              "Cache-Control": "no-store",
+              "Content-Security-Policy": contentSecurityPolicy,
+            },
+          });
+        }
+        if ("assetDirectory" in source) {
+          response.headers.set("Content-Security-Policy", contentSecurityPolicy);
+          return response;
+        }
+        return withContentSecurityPolicy(response, contentSecurityPolicy);
+      });
+      const bundled = input.bundled;
+      if (bundled && "assetDirectory" in input) {
+        yield* handle(bundled.session.protocol, async (request) => {
+          const record =
+            request.method === "GET" && isDocumentRequest(request)
+              ? bundled.documentResponse(request.url)
+              : undefined;
+          const response = await runPromise(
+            serveDesktopAsset(request, input.assetDirectory, false),
+          );
+          response.headers.set("Content-Security-Policy", contentSecurityPolicy);
+          if (response.ok && response.headers.get("content-type")?.startsWith("text/html")) {
+            response.headers.set("Cache-Control", "no-store");
+            record?.();
+          }
+          return response;
+        });
+      }
+      yield* Effect.acquireRelease(Ref.set(registered, true), () => Ref.set(registered, false));
     },
   );
 

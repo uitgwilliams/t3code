@@ -1,6 +1,9 @@
 // oxlint-disable effecttsgo/node-builtin-import -- osx-sign calls `ignore` synchronously.
 import * as NodeFS from "node:fs";
+import * as NodePath from "node:path";
 import { sign as signApplication, type SignOptions } from "@electron/osx-sign";
+
+const haloHelperPath = (app: string) => NodePath.join(app, "Contents", "MacOS", "t3-halo-watch");
 
 const DATA_DIRECTORIES = [
   "/Contents/Resources/server-compile-cache/",
@@ -30,32 +33,48 @@ function isSealedDataFile(file: string): boolean {
   return DATA_DIRECTORIES.some((directory) => file.includes(directory)) && !isMachO(file);
 }
 
-export default async function sign(options: SignOptions): Promise<void> {
+export function macSigningOptions(
+  options: SignOptions,
+  env: { readonly G3_MAC_SIGN_IDENTITY?: string; readonly G3_MAC_SIGN_KEYCHAIN?: string },
+): SignOptions {
   const { ignore } = options;
+  const haloHelper = haloHelperPath(options.app);
   const skipSealedData: SignOptions["ignore"] = (file) =>
-    isSealedDataFile(file) ||
-    (typeof ignore === "function"
-      ? ignore(file)
-      : [ignore ?? []].flat().some((pattern) => file.match(pattern) !== null));
-  const selfSignedIdentity = process.env.G3_MAC_SIGN_IDENTITY?.trim();
-  if (!selfSignedIdentity) {
-    await signApplication({ ...options, batchCodesignCalls: true, ignore: skipSealedData });
-    return;
-  }
+    file !== haloHelper &&
+    (isSealedDataFile(file) ||
+      (typeof ignore === "function"
+        ? ignore(file)
+        : [ignore ?? []].flat().some((pattern) => file.match(pattern) !== null)));
+  const selfSignedIdentity = env.G3_MAC_SIGN_IDENTITY?.trim();
   // The build config passes the ad-hoc identity "-" so electron-builder reaches this hook.
-  const optionsForFile = options.optionsForFile;
-  const keychain = process.env.G3_MAC_SIGN_KEYCHAIN?.trim() || options.keychain;
-  await signApplication({
+  const keychain = env.G3_MAC_SIGN_KEYCHAIN?.trim() || options.keychain;
+  return {
     ...options,
-    ...(keychain ? { keychain } : {}),
     batchCodesignCalls: true,
     ignore: skipSealedData,
-    identity: selfSignedIdentity,
-    identityValidation: false,
-    // Hardened runtime only matters for notarization, which a self-signed build can't get.
-    optionsForFile: (filePath, context) => ({
-      ...optionsForFile?.(filePath, context),
-      hardenedRuntime: false,
-    }),
-  });
+    ...(selfSignedIdentity
+      ? {
+          identity: selfSignedIdentity,
+          identityValidation: false,
+          ...(keychain ? { keychain } : {}),
+        }
+      : {}),
+    optionsForFile: (filePath, context) => {
+      if (filePath === haloHelper) {
+        // osx-sign signs this nested executable before the enclosing app, with its own entitlements.
+        return {
+          hardenedRuntime: true,
+          entitlements: [],
+          additionalArguments: ["--identifier", "com.uitgwilliams.g3code.halo-watch"],
+          ...(selfSignedIdentity ? { timestamp: "none" } : {}),
+        };
+      }
+      const original = options.optionsForFile?.(filePath, context);
+      return selfSignedIdentity ? { ...original, hardenedRuntime: false } : (original ?? {});
+    },
+  };
+}
+
+export default async function sign(options: SignOptions): Promise<void> {
+  await signApplication(macSigningOptions(options, process.env));
 }

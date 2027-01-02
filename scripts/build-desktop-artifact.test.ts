@@ -28,6 +28,7 @@ import {
   pruneOnnxBindings,
   renderMacPasskeyEntitlements,
   resolveMacFileExclusions,
+  resolveMacHaloWatchBuildSettings,
   resolveMacWebAuthnEntitlements,
   resolveMacPasskeySigningConfiguration,
   resolveMergedStageDependencies,
@@ -392,6 +393,70 @@ it.layer(NodeServices.layer)("build-desktop-artifact", (it) => {
       });
     }),
   );
+
+  it.effect("installs the native Halo binary as nested macOS executable code", () =>
+    Effect.gen(function* () {
+      const mac = yield* createBuildConfig(
+        "mac",
+        "dmg",
+        "0.0.33",
+        true,
+        false,
+        undefined,
+        undefined,
+      );
+      const linux = yield* createBuildConfig(
+        "linux",
+        "AppImage",
+        "0.0.33",
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+      const windows = yield* createBuildConfig(
+        "win",
+        "nsis",
+        "0.0.33",
+        false,
+        false,
+        undefined,
+        undefined,
+      );
+      assert.deepEqual(mac.extraFiles, [
+        {
+          from: "apps/desktop/prod-resources/halo-watch/t3-halo-watch",
+          to: "MacOS/t3-halo-watch",
+        },
+      ]);
+      assert.deepInclude(mac.extraResources as unknown[], {
+        from: "apps/desktop/prod-resources/halo-watch/signing-certificate",
+        to: "halo-watch-signing-certificate",
+      });
+      for (const other of [linux, windows]) {
+        assert.notInclude(JSON.stringify(other), "halo-watch");
+      }
+    }),
+  );
+
+  it("seals Halo configuration only in signed builds with a complete HTTPS registration", () => {
+    const config = {
+      G3_HALO_SIGN_CERT_SHA1: "a".repeat(40),
+      G3_HALO_ORIGIN: "https://halo.example.test",
+      G3_HALO_CLIENT_ID: "156162e4-70e4-4200-8a3e-3a67165094f8",
+    };
+    const off = { certificate: "", origin: "", clientId: "" };
+    assert.deepEqual(resolveMacHaloWatchBuildSettings(true, {}), off);
+    assert.deepEqual(resolveMacHaloWatchBuildSettings(false, config), off);
+    assert.deepEqual(resolveMacHaloWatchBuildSettings(true, config), {
+      certificate: "A".repeat(40),
+      origin: config.G3_HALO_ORIGIN,
+      clientId: config.G3_HALO_CLIENT_ID,
+    });
+    for (const G3_HALO_ORIGIN of ["http://halo.example.test", "https://halo.example.test/a", ""]) {
+      assert.throws(() => resolveMacHaloWatchBuildSettings(true, { ...config, G3_HALO_ORIGIN }));
+    }
+  });
 
   it.effect(
     "preserves per-channel macOS bundle productNames while localizing user-visible names to G3 Code",

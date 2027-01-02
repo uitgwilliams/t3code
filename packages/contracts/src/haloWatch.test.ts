@@ -1,6 +1,12 @@
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vite-plus/test";
-import { HaloWatchInput, HaloWatchRows, HaloWatchSummary } from "./haloWatch.ts";
+import {
+  HaloWatchInput,
+  HaloWatchNativeOperation,
+  HaloWatchNativeResult,
+  HaloWatchRows,
+  HaloWatchSummary,
+} from "./haloWatch.ts";
 
 const readSummary = Schema.decodeUnknownSync(HaloWatchSummary);
 const readRows = Schema.decodeUnknownSync(HaloWatchRows);
@@ -44,6 +50,31 @@ it("accepts no client-supplied exporter configuration", () => {
   const decode = Schema.decodeUnknownSync(HaloWatchInput);
   expect(decode({})).toEqual({});
   expect(() => decode({ path: "/other/exporter" })).toThrow();
+});
+
+it("admits fixed native operations and only bounded text for the requested ticket", () => {
+  const operation = Schema.decodeUnknownSync(HaloWatchNativeOperation);
+  const result = Schema.decodeUnknownSync(HaloWatchNativeResult);
+  expect(operation({ operation: "readTicket", ticketId: 2_147_483_647 })).toMatchObject({
+    ticketId: 2_147_483_647,
+  });
+  for (const ticketId of [0, -1, 1.5, 2_147_483_648, "12", "12/notes"]) {
+    expect(() => operation({ operation: "readTicket", ticketId })).toThrow();
+  }
+  expect(() => operation({ operation: "readTicket", ticketId: 12, path: "/customers" })).toThrow();
+  expect(() => operation({ operation: "signIn", scope: "read:customers" })).toThrow();
+
+  const display = { id: 12, summary: "s".repeat(240), details: "💡".repeat(2_000) };
+  expect(result({ status: "ticket", ticket: display })).toMatchObject({ ticket: display });
+  for (const ticket of [
+    { ...display, details: "<img src=https://example.test>" },
+    { ...display, details: display.details + "a" },
+    { ...display, customer: {} },
+    { ...display, summary: display.summary + "a" },
+  ]) {
+    expect(() => result({ status: "ticket", ticket })).toThrow();
+  }
+  expect(() => result({ status: "signedIn", access_token: "synthetic" })).toThrow();
 });
 
 describe("Halo Watch summary wire contract", () => {

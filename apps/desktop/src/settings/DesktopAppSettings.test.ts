@@ -2,9 +2,11 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as PlatformError from "effect/PlatformError";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 
 import * as DesktopConfig from "../app/DesktopConfig.ts";
@@ -12,6 +14,7 @@ import * as DesktopEnvironment from "../app/DesktopEnvironment.ts";
 import * as DesktopAppSettings from "./DesktopAppSettings.ts";
 
 const DesktopSettingsPatch = Schema.Struct({
+  haloWatchEnabled: Schema.optionalKey(Schema.Boolean),
   linuxPasswordStore: Schema.optionalKey(
     Schema.Literals(["auto", "gnome-libsecret", "kwallet", "kwallet5", "kwallet6"]),
   ),
@@ -99,6 +102,41 @@ function writeSettingsPatch(patch: typeof DesktopSettingsPatch.Type) {
 }
 
 describe("DesktopSettings", () => {
+  it.effect("revokes the private Halo opt-in on an atomic settings replacement", () =>
+    withSettings(
+      Effect.gen(function* () {
+        const environment = yield* DesktopEnvironment.DesktopEnvironment;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const watching = yield* Queue.unbounded<void>();
+        const settings = yield* DesktopAppSettings.make.pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            watch: (path, options) =>
+              fileSystem.watch(path, {
+                ...options,
+                onReady: () => {
+                  options?.onReady?.();
+                  Queue.offerUnsafe(watching, undefined);
+                },
+              }),
+          }),
+        );
+        assert.isFalse((yield* settings.load).haloWatchEnabled);
+        yield* writeSettingsPatch({ haloWatchEnabled: true });
+        assert.isTrue((yield* settings.load).haloWatchEnabled);
+        const disabled = yield* settings.awaitHaloWatchDisabled.pipe(Effect.forkChild);
+        yield* Queue.take(watching);
+        const replacement = environment.desktopSettingsPath + ".new";
+        yield* fileSystem.writeFileString(replacement, "{}");
+        yield* fileSystem.rename(replacement, environment.desktopSettingsPath);
+        yield* Fiber.join(disabled);
+        assert.isFalse((yield* settings.get).haloWatchEnabled);
+        yield* settings.setWslDistro("Ubuntu");
+        assert.isFalse((yield* settings.load).haloWatchEnabled);
+      }),
+    ),
+  );
+
   it.effect(
     "persists disabling and re-enabling local execution without clearing backend settings",
     () =>
@@ -311,6 +349,7 @@ describe("DesktopSettings", () => {
 
         assert.deepEqual(yield* settings.load, {
           customFrontend: null,
+          haloWatchEnabled: false,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: false,
           mainWindowBounds: null,
@@ -344,6 +383,7 @@ describe("DesktopSettings", () => {
 
         assert.deepEqual(yield* settings.load, {
           customFrontend: null,
+          haloWatchEnabled: false,
           linuxPasswordStore: "auto",
           localEnvironmentEnabled: false,
           mainWindowBounds: null,

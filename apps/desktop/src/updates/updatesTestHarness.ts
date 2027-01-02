@@ -234,6 +234,7 @@ export function makeHarness(options: UpdatesHarnessOptions = {}) {
       ? Layer.succeed(DesktopAppSettings.DesktopAppSettings, {
           get: Effect.sync(() => testSettings),
           getPreferences: Effect.sync(() => testSettings),
+          awaitHaloWatchDisabled: Effect.never,
           load: Effect.sync(() => testSettings),
           setMainWindowBounds: () => Effect.die("unexpected main window bounds update"),
           setMonitorsWindowBounds: () => Effect.die("unexpected Monitors window bounds update"),
