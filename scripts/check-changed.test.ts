@@ -71,13 +71,34 @@ describe("check:changed", () => {
   );
 
   it("includes the full server build when CI explicitly runs every job", () => {
-    const { build_desktop, build_server } = decide(
+    const { build_desktop, build_server, release_smoke } = decide(
       ["docs/user/install.md"],
       readWorkspace(),
       true,
     ).outputs;
     assert.isTrue(build_desktop);
     assert.isTrue(build_server);
+    assert.isTrue(release_smoke);
+  });
+
+  it.each([
+    "packages/contracts/src/orchestration.ts",
+    "packages/shared/src/composerContextReferences.ts",
+  ])("runs scripts tests without release smoke for %s", (file) => {
+    const { release_smoke, test_packages } = decide([file], readWorkspace(), false).outputs;
+    assert.isFalse(release_smoke);
+    assert.include(test_packages.split(" "), "@t3tools/scripts");
+  });
+
+  it.each([
+    "scripts/release-smoke.ts",
+    ".github/scripts/ci-changes.cjs",
+    "patches/example.patch",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "packages/contracts/package.json",
+  ])("runs release smoke for %s", (file) => {
+    assert.isTrue(decide([file], readWorkspace(), false).outputs.release_smoke);
   });
 
   it.effect(

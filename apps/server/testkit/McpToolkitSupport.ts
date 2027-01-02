@@ -115,7 +115,8 @@ const layerFoundation = Layer.mergeAll(
   ThreadSearch.layer,
   ThreadImportService.layer,
   SecretResolver.layer,
-  Scheduler.layer,
+  // Keep background polling out of MCP tests that advance the clock by days.
+  Layer.succeed(Scheduler.Scheduler, { register: () => Effect.void }),
 );
 
 const layerVcsBase = Layer.mergeAll(GitVcsDriver.layer, VcsDriverRegistry.layer).pipe(
