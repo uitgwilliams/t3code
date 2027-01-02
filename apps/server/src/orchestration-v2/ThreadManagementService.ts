@@ -83,6 +83,7 @@ import * as CommandOutputHub from "./CommandOutputHub.ts";
 import * as CommandReceiptStore from "./CommandReceiptStore.ts";
 import { providerTurnCapabilities } from "./CommandPolicy.ts";
 import * as Orchestrator from "./Orchestrator.ts";
+import * as HeldMessages from "./HeldMessages.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
 import * as HistoryReads from "../diagnostics/HistoryReads.ts";
 import { projectedRowEncodedBytes } from "./threadHistoryPaging.ts";
@@ -559,6 +560,7 @@ export interface ThreadManagementServiceShape {
     Orchestrator.OrchestratorV2Error | ThreadTranscriptTooLargeError,
     ServerEnvironment.ServerEnvironmentIdentity
   >;
+  readonly getHeldMessages: ReturnType<typeof HeldMessages.makeList>;
   readonly getThreadSnapshotWindow: Orchestrator.OrchestratorV2["Service"]["getThreadSnapshotWindow"];
   readonly getProjectThreadRecords: <K extends ProjectionRecordField>(
     input: { readonly projectId: ProjectId; readonly threadId: ThreadId },
@@ -2882,6 +2884,7 @@ const make = Effect.gen(function* () {
     getCheckpointContext,
     getThreadSnapshot,
     getThreadTranscript,
+    getHeldMessages: HeldMessages.makeList(orchestrator),
     getThreadSnapshotWindow,
     getProjectThreadRecords,
     getAgentAwarenessSnapshot: orchestrator.getAgentAwarenessSnapshot,

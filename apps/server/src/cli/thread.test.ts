@@ -4,20 +4,25 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import { AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as References from "effect/References";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
 import * as Command from "effect/cli/Command";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import { vi } from "vite-plus/test";
 import {
   makePersistedServerRuntimeState,
@@ -33,12 +38,98 @@ import {
   waitForRun,
 } from "./thread.ts";
 import * as McpBridge from "../mcp/AcpMcpStdioBridge.ts";
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
+import * as ServerConfig from "../config.ts";
 
 const provideToolSession = (call: McpBridge.McpToolSession["call"]) =>
   Effect.provideService(ThreadToolSessionConnector, () => Effect.succeed({ call }));
 
 const threadId = ThreadId.make("thread-1");
 const runId = RunId.make("run-1");
+
+it.effect.each(["success", "failure", "interruption"] as const)(
+  "held uses a short-lived read-only session and revokes it after %s",
+  (outcome) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-thread-held-" });
+      yield* Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        yield* persistServerRuntimeState({
+          path: config.serverRuntimeStatePath,
+          state: yield* makePersistedServerRuntimeState({ config, port: 3773 }),
+        });
+        const arrived = Promise.withResolvers<Request>();
+        const response = Promise.withResolvers<Response>();
+        const fiber = yield* Command.runWith(threadCommand, { version: "0.0.0" })([
+          "held",
+          threadId,
+          "--json",
+          "--base-dir",
+          baseDir,
+        ]).pipe(
+          Effect.provideService(FetchHttpClient.Fetch, async (input, init) => {
+            const request = new Request(input, init);
+            request.signal.addEventListener("abort", () => response.reject(request.signal.reason), {
+              once: true,
+            });
+            arrived.resolve(request);
+            return response.promise;
+          }),
+          Effect.forkScoped,
+        );
+        const request = yield* Effect.raceFirst(
+          Effect.promise(() => arrived.promise),
+          Fiber.join(fiber).pipe(Effect.andThen(Effect.die("CLI exited before making a request"))),
+        );
+        assert.equal(new URL(request.url).pathname, `/api/orchestration/threads/${threadId}/held`);
+        assert.equal(request.method, "GET");
+        assert.equal(request.redirect, "error");
+        const authenticate = auth.authenticateHttpRequest(HttpServerRequest.fromWeb(request));
+        const session = yield* authenticate;
+        assert.deepEqual(session.scopes, [AuthOrchestrationReadScope]);
+        const [stored] = yield* auth.listSessions();
+        assert.equal(stored?.client.label, "t3 thread held");
+        assert.equal(
+          stored?.expiresAt.epochMilliseconds,
+          (yield* DateTime.now).epochMilliseconds + 60_000,
+        );
+        if (outcome === "interruption") {
+          yield* Fiber.interrupt(fiber);
+        } else if (outcome === "failure") {
+          response.resolve(new Response("private hook text", { status: 404 }));
+          yield* Fiber.join(fiber).pipe(Effect.flip);
+          assert.deepEqual(yield* TestConsole.errorLines, ["Thread not found."]);
+        } else {
+          response.resolve(Response.json([]));
+          yield* Fiber.join(fiber);
+          assert.deepEqual(yield* TestConsole.logLines, ["[]"]);
+        }
+        yield* authenticate.pipe(Effect.flip);
+        assert.deepEqual(yield* auth.listSessions(), []);
+      }).pipe(
+        Effect.provide(
+          EnvironmentAuth.layerRuntime.pipe(
+            Layer.provideMerge(ServerConfig.layerTest(process.cwd(), baseDir)),
+          ),
+        ),
+        Effect.provideService(
+          ConfigProvider.ConfigProvider,
+          ConfigProvider.fromEnv({
+            env: {
+              T3CODE_PORT: "3773",
+              T3CODE_DEV_MANAGED_POLICY_PATH: path.join(baseDir, "policy.json"),
+            },
+          }),
+        ),
+      );
+    }).pipe(
+      Effect.provideService(References.MinimumLogLevel, "Error"),
+      Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer)),
+    ),
+);
 
 it.effect("list includes delegated threads across pages and still leaves out subagents", () =>
   Effect.gen(function* () {

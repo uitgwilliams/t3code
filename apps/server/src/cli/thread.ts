@@ -1,4 +1,10 @@
 import { graphemePrefix } from "@t3tools/shared/graphemes";
+import { AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import {
+  ORCHESTRATION_PROTOCOL_HEADER,
+  ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+} from "@t3tools/contracts/environment";
+import { OrchestrationV2HeldMessages } from "@t3tools/contracts/orchestrationV2";
 import {
   NonBlankString,
   NonNegativeInt,
@@ -27,6 +33,7 @@ import { ProjectTrackedFolders } from "@t3tools/contracts/project";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Console from "effect/Console";
 import * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -42,6 +49,7 @@ import * as Argument from "effect/cli/Argument";
 import * as Command from "effect/cli/Command";
 import * as Flag from "effect/cli/Flag";
 import * as GlobalFlag from "effect/cli/GlobalFlag";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as ServerConfig from "../config.ts";
 import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import { isNativeMaintenanceCommand } from "../orchestration-v2/CommandPolicy.ts";
@@ -182,6 +190,7 @@ export const reportThreadErrors = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
 const decodeFailureText = Schema.decodeUnknownOption(Schema.fromJsonString(OrchestratorMcpFailure));
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 export const printJson = (value: unknown) => Console.log(encodeJson(value));
+const decodeHeldMessages = Schema.decodeUnknownEffect(OrchestrationV2HeldMessages);
 
 const ToolResult = Schema.Struct({
   isError: Schema.optional(Schema.Boolean),
@@ -286,6 +295,25 @@ export const ThreadToolSessionConnector = Context.Reference<typeof mcpToolSessio
   },
 );
 
+const resolveThreadServer = Effect.fn("cli.thread.resolveServer")(function* (
+  flags: { readonly baseDir: Option.Option<string>; readonly json: boolean },
+  prepareDirectories = true,
+) {
+  const logLevel = yield* GlobalFlag.LogLevel;
+  const config = yield* resolveCliAuthConfig(flags, logLevel, {
+    quietLogs: flags.json,
+    prepareDirectories,
+  });
+  const minimumLogLevel = flags.json ? "Error" : config.logLevel;
+  const runtimeState = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath).pipe(
+    Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
+  );
+  if (Option.isNone(runtimeState)) {
+    return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
+  }
+  return { config, minimumLogLevel, origin: runtimeState.value.origin };
+});
+
 /**
  * Signs in as a short-lived MCP client of the running server, the same way an
  * outside agent does, and revokes that session when the command ends.
@@ -298,16 +326,7 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
   },
   run: (tools: ThreadTools) => Effect.Effect<A, E, R>,
 ) {
-  const logLevel = yield* GlobalFlag.LogLevel;
-  const config = yield* resolveCliAuthConfig(flags, logLevel, { quietLogs: flags.json });
-  const minimumLogLevel = flags.json ? "Error" : config.logLevel;
-  const runtimeState = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath).pipe(
-    Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
-  );
-  if (Option.isNone(runtimeState)) {
-    return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
-  }
-  const origin = runtimeState.value.origin;
+  const { config, minimumLogLevel, origin } = yield* resolveThreadServer(flags);
   // Loads the database code, which help and a stopped server never need.
   const EnvironmentAuth = yield* Effect.promise(() => import("../auth/EnvironmentAuth.ts"));
   return yield* Effect.gen(function* () {
@@ -1466,6 +1485,86 @@ const makeSettlementCommand = (action: "settle" | "unsettle") =>
     ),
   );
 
+const threadHeldCommand = Command.make("held", {
+  ...projectLocationFlags,
+  thread: threadArgument,
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription("List messages a prompt hook refused in this thread."),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      const threadId = yield* decodeThreadId(flags.thread);
+      const { config, minimumLogLevel, origin } = yield* resolveThreadServer(flags, false);
+      const EnvironmentAuth = yield* Effect.promise(() => import("../auth/EnvironmentAuth.ts"));
+      const fetch = yield* FetchHttpClient.Fetch;
+      const path = `/api/orchestration/threads/${encodeURIComponent(threadId)}/held`;
+      const endpoint = new URL(path, origin);
+      const unavailable = new ThreadUsageError({
+        detail: "Could not read held messages from the T3 Code server.",
+      });
+      // Auth and response errors can carry credentials or copies of the response body.
+      const signInFailed = new ThreadUsageError({
+        detail: "Could not sign in to list held messages.",
+      });
+      const revokeFailed = new ThreadUsageError({ detail: "Could not revoke the read session." });
+      const rows = yield* Effect.gen(function* () {
+        const auth = yield* EnvironmentAuth.EnvironmentAuth;
+        return yield* Effect.acquireUseRelease(
+          auth
+            .issueSession({
+              scopes: [AuthOrchestrationReadScope],
+              ttl: Duration.minutes(1),
+              label: "t3 thread held",
+            })
+            .pipe(Effect.mapError(() => signInFailed)),
+          (session) =>
+            Effect.gen(function* () {
+              const { status, body } = yield* Effect.tryPromise({
+                try: async (signal) => {
+                  const response = await fetch(endpoint, {
+                    headers: {
+                      authorization: `Bearer ${session.token}`,
+                      [ORCHESTRATION_PROTOCOL_HEADER]: ORCHESTRATION_PROTOCOL_VERSION_TEXT,
+                    },
+                    redirect: "error",
+                    signal,
+                  });
+                  const body: unknown = response.ok ? await response.json() : null;
+                  return { status: response.status, body };
+                },
+                catch: () => unavailable,
+              });
+              if (status === 404)
+                return yield* new ThreadUsageError({ detail: "Thread not found." });
+              return yield* decodeHeldMessages(body).pipe(Effect.mapError(() => unavailable));
+            }),
+          (session) =>
+            auth.revokeSession(session.sessionId).pipe(
+              Effect.mapError(() => revokeFailed),
+              Effect.asVoid,
+            ),
+        );
+      }).pipe(
+        Effect.provide(
+          EnvironmentAuth.layerRuntime.pipe(Layer.provide(ServerConfig.layer(config))),
+        ),
+        Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
+      );
+      if (flags.json) return yield* printJson(rows);
+      if (rows.length === 0) return yield* Console.log("No held messages.");
+      yield* Console.log(
+        [
+          "MESSAGE ID\tRUN ID\tKIND\tSTATE\tREFUSED AT\tCOUNT\tSCHEDULE ID",
+          ...rows.map(
+            ({ messageId, runId, kind, state, refusedAt, count, scheduledTaskId }) =>
+              `${messageId ?? "-"}\t${runId ?? "-"}\t${kind}\t${state}\t${refusedAt}\t${count}\t${scheduledTaskId ?? "-"}`,
+          ),
+        ].join("\n"),
+      );
+    }).pipe(reportThreadErrors),
+  ),
+);
+
 export const threadCommand = Command.make("thread").pipe(
   Command.withDescription("Start, message, and read threads on the running server."),
   Command.withSubcommands([
@@ -1473,6 +1572,7 @@ export const threadCommand = Command.make("thread").pipe(
     threadStartCommand,
     threadSendCommand,
     threadShowCommand,
+    threadHeldCommand,
     threadConfigureCommand,
     makeSettlementCommand("settle"),
     makeSettlementCommand("unsettle"),

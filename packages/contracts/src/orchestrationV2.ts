@@ -2659,6 +2659,7 @@ function turnItemSchema<T extends Schema.DateTimeUtc | Schema.DateTimeUtcFromStr
       ...base,
       type: Schema.Literal("system_notice"),
       message: Schema.String,
+      refusedMessageId: Schema.optionalKey(MessageId),
       level: Schema.optional(OrchestrationV2SystemNoticeLevel),
       mcpSignIn: Schema.optional(OrchestrationV2McpSignIn),
     }),
@@ -3027,6 +3028,27 @@ export const OrchestrationV2ThreadTranscript = Schema.Struct({
   items: Schema.Array(OrchestrationV2ProjectedTurnItem),
 });
 export type OrchestrationV2ThreadTranscript = typeof OrchestrationV2ThreadTranscript.Type;
+
+export const OrchestrationV2HeldMessages = Schema.Array(
+  Schema.Struct({
+    messageId: Schema.NullOr(MessageId),
+    runId: Schema.NullOr(RunId),
+    kind: Schema.Literals([
+      "scheduled",
+      "webhook",
+      "completion",
+      "notification",
+      "agent",
+      "typed",
+      "unknown",
+    ]),
+    state: Schema.Literals(["held", "unidentified"]),
+    refusedAt: IsoDateTime,
+    count: PositiveInt,
+    scheduledTaskId: Schema.optionalKey(ScheduledTaskId),
+  }),
+);
+export type OrchestrationV2HeldMessages = typeof OrchestrationV2HeldMessages.Type;
 
 export const OrchestrationV2ShellThreadStatus = Schema.Union([
   Schema.Literal("idle"),

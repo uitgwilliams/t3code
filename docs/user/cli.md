@@ -33,6 +33,10 @@ See [Install T3 Code](./install.md#command-line) for installation (`curl -fsSL h
 | `t3 project`  | Manage projects on the host (e.g. `t3 project add <path> --track <folder>`).                                                                                                                                                                     |
 | `t3 workflow` | Start and steer durable workflows (`start`, `list`, `show`, `resume`, `cancel`, `questions`, `signal`, `withdraw`, `hooks`, `store`). See [Workflows](./workflows.md).                                                                           |
 
+Run `t3 thread held <thread-id>` to list messages a prompt hook refused, oldest first.
+Use `--json` for a script. The list includes message and run IDs, refusal counts, and the latest
+refusal time for each message. If T3 could not identify the message, the row says `unidentified`.
+
 ## Environments, auth, themes, and policy
 
 | Command          | Description                                                                                                                                                                           |
