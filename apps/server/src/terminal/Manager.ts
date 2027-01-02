@@ -138,6 +138,8 @@ const QUIET_SUBPROCESS_SNAPSHOT_EVERY_TICKS = 30;
 const STEADY_SUBPROCESS_SNAPSHOT_EVERY_TICKS = 5;
 const DEFAULT_PROCESS_KILL_GRACE_MS = 1_000;
 const DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS = 128;
+const DEFAULT_MAX_RETAINED_INACTIVE_BYTES = 32 * 1024 * 1024;
+const MAX_CLOSED_SESSION_KEYS = 4_096;
 const MAX_PENDING_TERMINAL_METADATA_CHANGES = 256;
 const DEFAULT_OPEN_COLS = 120;
 const DEFAULT_OPEN_ROWS = 30;
@@ -403,6 +405,7 @@ interface TerminalViewer {
 }
 
 interface PersistHistoryRequest {
+  readonly count: number;
   history: BoundedTerminalHistory;
   immediate: boolean;
 }
@@ -473,6 +476,9 @@ function terminalWireLabel(session: TerminalSessionState): string {
   }
   return truncateTerminalWireLabel(getTerminalLabel(session.terminalId));
 }
+
+const isInactiveSession = (session: TerminalSessionState) =>
+  session.status === "exited" || session.status === "error";
 
 function snapshot(
   session: TerminalSessionState,
@@ -1241,6 +1247,14 @@ export class BoundedTerminalHistory {
     this.append(initial);
   }
 
+  get retainedBytes(): number {
+    return this.byteLength;
+  }
+
+  dropCachedValue(): void {
+    this.cachedValue = null;
+  }
+
   append(text: string): void {
     if (text.length === 0) return;
     this.appendedLength += text.length;
@@ -1710,6 +1724,7 @@ function unfinishedSequenceReplay(held: string): string {
 
 function snapshotHistory(session: TerminalSessionState, supportsSnapshotSequenceState: boolean) {
   const history = session.history.value();
+  if (isInactiveSession(session)) session.history.dropCachedValue();
   const held = String(session.pendingHistoryControlSequence);
   const oversized = held.startsWith(OVERSIZED_SEQUENCE);
   // A long CSI compacts into a faithful replay, so only strings and oversized prefixes are omitted.
@@ -2164,6 +2179,7 @@ interface TerminalManagerOptions {
   subprocessPollIntervalMs?: number;
   processKillGraceMs?: number;
   maxRetainedInactiveSessions?: number;
+  maxRetainedInactiveBytes?: number;
   registerTerminalProcesses?: (input: {
     readonly threadId: string;
     readonly terminalId: string;
@@ -2494,6 +2510,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const processKillGraceMs = options.processKillGraceMs ?? DEFAULT_PROCESS_KILL_GRACE_MS;
   const maxRetainedInactiveSessions =
     options.maxRetainedInactiveSessions ?? DEFAULT_MAX_RETAINED_INACTIVE_SESSIONS;
+  const maxRetainedInactiveBytes =
+    options.maxRetainedInactiveBytes ?? DEFAULT_MAX_RETAINED_INACTIVE_BYTES;
   const registerTerminalProcesses = options.registerTerminalProcesses ?? (() => Effect.void);
   const unregisterTerminal = options.unregisterTerminal ?? (() => Effect.void);
 
@@ -2566,6 +2584,12 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   });
   // Keep close markers in memory so unknown IDs recover after a server restart.
   const closedSessionKeys = new Set<string>();
+  const rememberClosedSession = (key: string) => {
+    closedSessionKeys.add(key);
+    if (closedSessionKeys.size > MAX_CLOSED_SESSION_KEYS) {
+      closedSessionKeys.delete(closedSessionKeys.values().next().value!);
+    }
+  };
   const reservedSessions = new Set<TerminalSessionState>();
   const threadLocks = yield* KeyedLock.make<string>();
   const terminalEventListeners = new Set<(event: TerminalEvent) => Effect.Effect<void>>();
@@ -2742,6 +2766,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   ): Effect.Effect<A, E, R> => threadLocks.withLock(threadId, effect);
 
   const terminalViewers = new Map<string, Map<string, TerminalViewer>>();
+  const terminalStreamCounts = new Map<string, number>();
   let anonymousViewerCount = 0;
 
   const retainViewer = (sessionKey: string, viewerId: string, grid: TerminalGrid | null) => {
@@ -2992,6 +3017,8 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const persistedHistory = new WeakMap<BoundedTerminalHistory, TerminalHistoryPersistenceCursor>();
   const closedHistories = new WeakSet<BoundedTerminalHistory>();
   const liveHistories = new WeakMap<BoundedTerminalHistory, Deferred.Deferred<void>>();
+  // A queued save can outlive its session and the session's bounded close marker.
+  const pendingHistoryWrites = new Map<string, number>();
   const finishOutput = (history: BoundedTerminalHistory) => {
     const stopped = liveHistories.get(history);
     if (!stopped) return;
@@ -3008,55 +3035,81 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     never
   >({
     merge: (current, next) => {
-      if (closedHistories.has(next.history)) return current;
-      if (closedHistories.has(current.history)) return next;
+      const count = current.count + next.count;
+      if (closedHistories.has(next.history)) return { ...current, count };
+      if (closedHistories.has(current.history)) return { ...next, count };
       return {
+        count,
         history: next.history,
         immediate: current.immediate || next.immediate,
       };
     },
-    process: Effect.fn("terminal.persistHistoryWorker")(function* (sessionKey, request) {
-      if (closedHistories.has(request.history)) {
-        return;
-      }
-      // Waiting for more output after the PTY stops holds evicted histories in
-      // the queue and stalls close or reopen for the full debounce interval.
-      const stopped = liveHistories.get(request.history);
-      if (!request.immediate && stopped) {
-        yield* Deferred.await(stopped).pipe(Effect.timeoutOption(DEFAULT_PERSIST_DEBOUNCE_MS));
-      }
-      if (closedHistories.has(request.history)) {
-        return;
-      }
+    process: Effect.fn("terminal.persistHistoryWorker")(
+      function* (sessionKey, request) {
+        if (closedHistories.has(request.history)) {
+          return;
+        }
+        // Waiting for more output after the PTY stops holds evicted histories in
+        // the queue and stalls close or reopen for the full debounce interval.
+        const stopped = liveHistories.get(request.history);
+        if (!request.immediate && stopped) {
+          yield* Deferred.await(stopped).pipe(Effect.timeoutOption(DEFAULT_PERSIST_DEBOUNCE_MS));
+        }
+        if (closedHistories.has(request.history)) {
+          return;
+        }
 
-      const [threadId, terminalId] = sessionKey.split("\u0000");
-      if (!threadId || !terminalId) {
-        return;
-      }
+        const [threadId, terminalId] = sessionKey.split("\u0000");
+        if (!threadId || !terminalId) {
+          return;
+        }
 
-      const update = request.history.persistenceUpdate(
-        request.immediate ? undefined : persistedHistory.get(request.history),
-      );
-      if (update.append && update.data.length === 0) return;
-      // An append may partially succeed before failing. Retry from a full snapshot,
-      // never from an uncertain file offset.
-      persistedHistory.delete(request.history);
-      yield* fileSystem
-        .writeFileString(historyPath(threadId, terminalId), update.data, {
-          flag: update.append ? "a" : "w",
-        })
-        .pipe(
-          historyWrites.withPermits(1),
-          Effect.tap(() => Effect.sync(() => persistedHistory.set(request.history, update.cursor))),
-          Effect.catch((error) =>
-            Effect.logWarning("failed to persist terminal history", {
-              threadId,
-              terminalId,
-              error,
+        const update = request.history.persistenceUpdate(
+          request.immediate ? undefined : persistedHistory.get(request.history),
+        );
+        if (update.append && update.data.length === 0) return;
+        // An append may partially succeed before failing. Retry from a full snapshot,
+        // never from an uncertain file offset.
+        persistedHistory.delete(request.history);
+        yield* fileSystem
+          .writeFileString(historyPath(threadId, terminalId), update.data, {
+            flag: update.append ? "a" : "w",
+          })
+          .pipe(
+            historyWrites.withPermits(1),
+            Effect.tap(() =>
+              Effect.sync(() => persistedHistory.set(request.history, update.cursor)),
+            ),
+            Effect.catch((error) =>
+              Effect.logWarning("failed to persist terminal history", {
+                threadId,
+                terminalId,
+                error,
+              }),
+            ),
+            Effect.ensuring(
+              Effect.sync(() => {
+                if (!update.append && !liveHistories.has(request.history)) {
+                  request.history.dropCachedValue();
+                }
+              }),
+            ),
+          );
+      },
+      (effect, key, request) =>
+        effect.pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              const remaining = pendingHistoryWrites.get(key)! - request.count;
+              if (remaining === 0) {
+                pendingHistoryWrites.delete(key);
+              } else {
+                pendingHistoryWrites.set(key, remaining);
+              }
             }),
           ),
-        );
-    }),
+        ),
+    ),
   });
 
   // Runs for every output chunk; a span each would flood the trace file.
@@ -3064,15 +3117,15 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     threadId: string,
     terminalId: string,
     history: BoundedTerminalHistory,
+    immediate = false,
   ) {
     if (closedHistories.has(history)) {
       return;
     }
-    yield* persistWorker.enqueue(toSessionKey(threadId, terminalId), {
-      history,
-      immediate: false,
-    });
-  });
+    const key = toSessionKey(threadId, terminalId);
+    pendingHistoryWrites.set(key, (pendingHistoryWrites.get(key) ?? 0) + 1);
+    yield* persistWorker.enqueue(key, { history, immediate, count: 1 });
+  }, Effect.uninterruptible);
 
   const flushPersist = Effect.fn("terminal.flushPersist")(function* (
     threadId: string,
@@ -3086,10 +3139,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
     terminalId: string,
     history: BoundedTerminalHistory,
   ) {
-    yield* persistWorker.enqueue(toSessionKey(threadId, terminalId), {
-      history,
-      immediate: true,
-    });
+    yield* queuePersist(threadId, terminalId, history, true);
     yield* persistWorker.flushKey(toSessionKey(threadId, terminalId));
   });
 
@@ -3308,13 +3358,20 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   });
 
   const canEvictSession = (session: TerminalSessionState) =>
-    (session.status === "exited" || session.status === "error") && !reservedSessions.has(session);
+    isInactiveSession(session) && !reservedSessions.has(session);
 
   const evictInactiveSessionsIfNeeded = Effect.fn("terminal.evictInactiveSessionsIfNeeded")(
     function* () {
       yield* modifyManagerState((state) => {
         const inactiveSessions = [...state.sessions.values()].filter(canEvictSession);
-        if (inactiveSessions.length <= maxRetainedInactiveSessions) {
+        let retainedBytes = inactiveSessions.reduce(
+          (total, session) => total + session.history.retainedBytes,
+          0,
+        );
+        if (
+          inactiveSessions.length <= maxRetainedInactiveSessions &&
+          retainedBytes <= maxRetainedInactiveBytes
+        ) {
           return [undefined, state] as const;
         }
 
@@ -3327,11 +3384,19 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
         const sessions = new Map(state.sessions);
 
-        const toEvict = inactiveSessions.length - maxRetainedInactiveSessions;
-        for (const { threadId, terminalId } of inactiveSessions.slice(0, toEvict)) {
+        let retainedSessions = inactiveSessions.length;
+        for (const { threadId, terminalId, history } of inactiveSessions) {
+          if (
+            retainedSessions <= maxRetainedInactiveSessions &&
+            retainedBytes <= maxRetainedInactiveBytes
+          ) {
+            break;
+          }
+          retainedSessions -= 1;
+          retainedBytes -= history.retainedBytes;
           const key = toSessionKey(threadId, terminalId);
           sessions.delete(key);
-          closedSessionKeys.add(key);
+          rememberClosedSession(key);
           enqueueMetadataChange({ type: "removed", threadId, terminalId });
         }
 
@@ -3408,6 +3473,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         session.process = null;
         releasePaste(process);
         finishOutput(session.history);
+        session.history.dropCachedValue();
         session.pid = null;
         session.hasRunningSubprocess = false;
         session.childCommandLabel = null;
@@ -3483,6 +3549,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       session.process = null;
       releasePaste(process);
       finishOutput(session.history);
+      session.history.dropCachedValue();
       session.pid = null;
       session.hasRunningSubprocess = false;
       session.childCommandLabel = null;
@@ -3772,6 +3839,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       yield* modifyManagerState((state) => {
         cleanupProcessHandles(session);
         session.status = "error";
+        session.history.dropCachedValue();
         session.startupError = message;
         session.pid = null;
         session.process = null;
@@ -3825,7 +3893,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
     // Stamped at removal: output drained while the process stopped has taken earlier sequences.
     const closedEventSequence = yield* modifyManagerState((state) => {
-      closedSessionKeys.add(key);
+      rememberClosedSession(key);
       const current = state.sessions.get(key);
       if (current !== undefined) {
         closedHistories.add(current.history);
@@ -4356,7 +4424,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
 
   // Subscribe after taking the lock so contention cannot accumulate an unbounded replay.
   // Snapshot listeners run under that lock and must not block.
-  const streamSession = (
+  const streamSession = Effect.fn("terminal.streamSession")((
     input: TerminalObserveInput,
     initial: Effect.Effect<TerminalSessionSnapshot | null, TerminalError>,
     rawListener: (event: TerminalAttachStreamEvent) => Effect.Effect<void>,
@@ -4380,10 +4448,18 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
               },
             });
           };
+    const sessionKey = toSessionKey(input.threadId, input.terminalId);
     let unsubscribe: (() => void) | null = null;
     const stop = () => {
-      unsubscribe?.();
+      if (!unsubscribe) return;
+      unsubscribe();
       unsubscribe = null;
+      const remaining = (terminalStreamCounts.get(sessionKey) ?? 1) - 1;
+      if (remaining === 0) {
+        terminalStreamCounts.delete(sessionKey);
+      } else {
+        terminalStreamCounts.set(sessionKey, remaining);
+      }
     };
 
     return Effect.gen(function* () {
@@ -4421,6 +4497,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
           return listener(attachEvent);
         },
         (cleanup) => {
+          terminalStreamCounts.set(sessionKey, (terminalStreamCounts.get(sessionKey) ?? 0) + 1);
           unsubscribe = cleanup;
           registerCleanup?.(stop);
         },
@@ -4470,7 +4547,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       (effect) => withThreadLock(input.threadId, effect),
       Effect.onError(() => Effect.sync(stop)),
     );
-  };
+  });
 
   /** Retains `viewer` and returns its release, which runs at most once. */
   const retainViewerOnce = (
@@ -5033,10 +5110,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         );
         // A drain waits for the key to go idle, which never happens while the shell keeps
         // printing; every reader of the file flushes it first.
-        yield* persistWorker.enqueue(toSessionKey(input.threadId, terminalId), {
-          history: session.history,
-          immediate: true,
-        });
+        yield* queuePersist(input.threadId, terminalId, session.history, true);
         yield* publishEvent({
           type: "cleared",
           threadId: input.threadId,
@@ -5072,18 +5146,18 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
         if (input.deleteHistory) {
           // Wait for pending saves of evicted/closed terminals before erasing the thread's logs.
           const keyPrefix = `${input.threadId}\u0000`;
-          const pendingKeys: Array<string> = [];
-          for (const key of closedSessionKeys) {
-            if (key.startsWith(keyPrefix)) {
-              pendingKeys.push(key);
-            }
-          }
+          const pendingKeys = [...pendingHistoryWrites.keys()].filter((key) =>
+            key.startsWith(keyPrefix),
+          );
           yield* Effect.forEach(
             pendingKeys,
             (key) => persistWorker.flushKey(key).pipe(Effect.andThen(persistWorker.drainKey(key))),
             { discard: true },
           );
           yield* deleteAllHistoryForThread(input.threadId);
+          for (const key of closedSessionKeys) {
+            if (key.startsWith(keyPrefix)) closedSessionKeys.delete(key);
+          }
         }
       }),
     );
@@ -5139,7 +5213,15 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
       Effect.gen(function* () {
         const sessions = yield* sessionsForThread(input.threadId);
         yield* Effect.forEach(
-          sessions.filter((session) => session.stopOnSettle),
+          sessions.filter((session) => {
+            const key = toSessionKey(session.threadId, session.terminalId);
+            return (
+              session.stopOnSettle ||
+              (isInactiveSession(session) &&
+                !terminalViewers.has(key) &&
+                !terminalStreamCounts.has(key))
+            );
+          }),
           (session) => closeSession(input.threadId, session.terminalId, false),
           { discard: true },
         );
