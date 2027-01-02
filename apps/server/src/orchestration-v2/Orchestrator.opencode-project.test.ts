@@ -59,7 +59,10 @@ import { ProjectionStoreV2 } from "./ProjectionStore.ts";
 import * as SwitchFence from "./SwitchFence.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as PrivateAdmissions from "../provider/OpenCodePrivateAdmissionStore.ts";
-import { readOpenCodePrivateSwitch } from "../provider/OpenCodePrivateAdmission.ts";
+import {
+  openCodePrivateTaskSha256,
+  readOpenCodePrivateSwitch,
+} from "../provider/OpenCodePrivateAdmission.ts";
 import { layer as layerVcsProcess, VcsProcess } from "../vcs/VcsProcess.ts";
 import * as ProjectStore from "./ProjectStore.ts";
 import { PrivateWorkspacePreparation } from "./UserInputProvenance.ts";
@@ -746,6 +749,7 @@ it.effect(
   () => {
     const check = Effect.fnUntraced(function* (
       openSession: ReturnType<typeof fixture>["openSession"],
+      baseCommit: string,
     ) {
       const orchestrator = yield* OrchestratorV2;
       yield* orchestrator.dispatch(create(regularThread, enrolled, ordinary));
@@ -755,6 +759,7 @@ it.effect(
         ...privateRequest,
         parentRunId: parentRun.id,
         parentNodeId: parentRun.rootNodeId!,
+        workspaceStrategy: { ...privateRequest.workspaceStrategy, baseRef: baseCommit },
       };
       const store = yield* PrivateAdmissions.OpenCodePrivateAdmissionStore;
       yield* store.insert({
@@ -764,8 +769,8 @@ it.effect(
         commandId: admissionCommandId,
         projectId: enrolled,
         callerThreadId: regularThread,
-        taskSha256: "d".repeat(64),
-        baseCommit: privateRequest.workspaceStrategy.baseRef,
+        taskSha256: openCodePrivateTaskSha256(request.task),
+        baseCommit,
         selectionJson: JSON.stringify(request.modelSelection),
         requestedTargetSha256: "e".repeat(64),
         policySha256: (yield* readOpenCodePrivateSwitch()).policySha256,
@@ -909,26 +914,140 @@ it.effect(
         { mode: 0o600 },
       );
       const vcs = yield* VcsProcess;
+      const gitEnv = {
+        HOME: home,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+      };
       for (const args of [
         ["init"],
+        ["config", "user.email", "test@example.com"],
+        ["config", "user.name", "Test"],
         ["remote", "add", "origin", "https://github.com/example/app"],
+        ["commit", "--allow-empty", "-m", "initial"],
       ]) {
         yield* vcs.run({
           operation: "test.private-workspace",
           command: "git",
           cwd: root,
           args,
-          env: { HOME: home },
+          env: gitEnv,
         });
       }
+      const head = yield* vcs.run({
+        operation: "test.private-workspace.head",
+        command: "git",
+        cwd: root,
+        args: ["rev-parse", "--verify", "HEAD^{commit}"],
+        env: gitEnv,
+      });
+      const baseCommit = head.stdout.trim();
       const { layer, openSession } = fixture([enrolled], true, root);
       const admissions = PrivateAdmissions.layer.pipe(Layer.provide(SqlitePersistence.layerMemory));
-      yield* check(openSession).pipe(
+      yield* check(openSession, baseCommit).pipe(
         Effect.provide(Layer.merge(layer, admissions)),
         Effect.provideService(HostProcess.HomeDirectory, home),
       );
     }).pipe(Effect.provide(Layer.provideMerge(layerVcsProcess, NodeServices.layer)));
   },
+);
+
+it.effect.each(["unborn", "absent"] as const)(
+  "refuses private delegation at commit when the admitted base commit is %s in Git",
+  (state) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = yield* fs.makeTempDirectoryScoped();
+      const root = path.join(home, "repo");
+      const policyDir = path.join(home, ".config", "uit-agent");
+      const expiresAt = "2027-02-28T05:00:00.000Z";
+      yield* fs.makeDirectory(root);
+      yield* fs.makeDirectory(policyDir, { recursive: true, mode: 0o700 });
+      yield* fs.writeFileString(
+        path.join(policyDir, "opencode-private.json"),
+        JSON.stringify({
+          schema: 1,
+          enabled: true,
+          expiresAt,
+          retentionConfirmedThrough: expiresAt,
+          trainingOffConfirmedThrough: expiresAt,
+          repos: [
+            {
+              projectId: enrolled,
+              repo: "example/app",
+              expiresAt,
+              roots: ["src"],
+              endings: [".ts"],
+            },
+          ],
+        }),
+        { mode: 0o600 },
+      );
+      const vcs = yield* VcsProcess;
+      const gitEnv = {
+        HOME: home,
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+      };
+      for (const args of [
+        ["init"],
+        ["remote", "add", "origin", "https://github.com/example/app"],
+        ...(state === "absent"
+          ? [
+              ["config", "user.email", "test@example.com"],
+              ["config", "user.name", "Test"],
+              ["commit", "--allow-empty", "-m", "initial"],
+            ]
+          : []),
+      ]) {
+        yield* vcs.run({
+          operation: "test.private-workspace",
+          command: "git",
+          cwd: root,
+          args,
+          env: gitEnv,
+        });
+      }
+      const { layer, openSession } = fixture([enrolled], true, root);
+      const admissions = PrivateAdmissions.layer.pipe(Layer.provide(SqlitePersistence.layerMemory));
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* OrchestratorV2;
+        const projections = yield* ProjectionStoreV2;
+        yield* orchestrator.dispatch(create(regularThread, enrolled, ordinary));
+        yield* orchestrator.dispatch(message(regularThread));
+        const parentRun = (yield* orchestrator.getThreadProjection(regularThread)).runs[0]!;
+        const request = {
+          ...privateRequest,
+          parentRunId: parentRun.id,
+          parentNodeId: parentRun.rootNodeId!,
+        };
+        const store = yield* PrivateAdmissions.OpenCodePrivateAdmissionStore;
+        yield* store.insert({
+          admissionId: "a".repeat(32),
+          receiptKey: "b".repeat(64),
+          threadId: privateChild,
+          commandId: admissionCommandId,
+          projectId: enrolled,
+          callerThreadId: regularThread,
+          taskSha256: openCodePrivateTaskSha256(request.task),
+          baseCommit: request.workspaceStrategy.baseRef,
+          selectionJson: JSON.stringify(request.modelSelection),
+          requestedTargetSha256: "e".repeat(64),
+          policySha256: (yield* readOpenCodePrivateSwitch()).policySha256,
+          claims: [],
+          expiresAt: "2027-01-01T00:00:00.000Z",
+          createdAt: 0,
+        });
+        const error = yield* orchestrator.dispatch(request).pipe(Effect.flip);
+        expect(error.message).toBe("receipt-mismatch");
+        expect(yield* projections.findThread(privateChild)).toBeNull();
+        expect(openSession).not.toHaveBeenCalled();
+      }).pipe(
+        Effect.provide(Layer.merge(layer, admissions)),
+        Effect.provideService(HostProcess.HomeDirectory, home),
+      );
+    }).pipe(Effect.provide(Layer.provideMerge(layerVcsProcess, NodeServices.layer))),
 );
 
 it.effect.each(refusedTrials)("refuses $mode at commit in $projectId", ({ mode, projectId }) => {

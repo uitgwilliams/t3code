@@ -186,7 +186,10 @@ import {
 } from "../provider/OpenCodePrivateAdmission.ts";
 import * as OpenCodePrivateAdmissionStore from "../provider/OpenCodePrivateAdmissionStore.ts";
 import { canonicalPrivateSelectionJson } from "../provider/OpenCodePrivateStartCheck.ts";
-import { inspectOpenCodeProjectRemote } from "../provider/OpenCodeProjectRemote.ts";
+import {
+  inspectOpenCodeProjectRemote,
+  qualifyOpenCodePrivateRepo,
+} from "../provider/OpenCodeProjectRemote.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -3322,9 +3325,13 @@ const make = Effect.gen(function* () {
         const baseCommit = input.baseCommit;
         const workspaceRoot = yield* projects.getWorkspaceRoot(projectId);
         if (Option.isNone(workspaceRoot)) return yield* failPrivate("receipt-mismatch");
-        const { repo } = yield* inspectOpenCodeProjectRemote(vcsProcess, workspaceRoot.value, {
+        const remote = yield* inspectOpenCodeProjectRemote(vcsProcess, workspaceRoot.value, {
           requireRoot: true,
         });
+        const repo =
+          remote.repo !== undefined && remote.host !== undefined
+            ? qualifyOpenCodePrivateRepo(remote.repo, remote.host)
+            : undefined;
         if (repo === undefined) return yield* failPrivate("receipt-mismatch");
         const home = yield* HostProcess.HomeDirectory;
         const baseRes = yield* gitDriver

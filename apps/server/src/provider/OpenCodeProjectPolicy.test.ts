@@ -180,8 +180,8 @@ it.effect("requires a single unchanged origin and accepts public linked worktree
       allowsProject(openCode, project, folder).pipe(
         Effect.provideService(HostProcess.HomeDirectory, home),
       );
-    const accepted = { isPublic: true, repo: "uitgwilliams/t3code" };
-    const refused = { isPublic: false, repo: undefined };
+    const accepted = { isPublic: true, host: "github.com", repo: "uitgwilliams/t3code" };
+    const refused = { isPublic: false, host: undefined, repo: undefined };
     const other = "https://github.com/example/another-repo";
 
     yield* fs.makeDirectory(cwd);
@@ -216,7 +216,19 @@ it.effect("requires a single unchanged origin and accepts public linked worktree
     expect(yield* allowed()).toBe(false);
     yield* write(["config", "--unset", `url.${other}.insteadOf`]);
     yield* write(["remote", "set-url", "origin", other]);
-    expect(yield* inspect()).toEqual({ isPublic: false, repo: "example/another-repo" });
+    expect(yield* inspect()).toEqual({
+      isPublic: false,
+      host: "github.com",
+      repo: "example/another-repo",
+    });
+    yield* write(["remote", "set-url", "origin", "https://GitLab.COM/Example/Another-Repo.git"]);
+    expect(yield* inspect()).toEqual({
+      isPublic: false,
+      host: "gitlab.com",
+      repo: "example/another-repo",
+    });
+    yield* write(["remote", "set-url", "origin", "https://github.com:8443/example/another-repo"]);
+    expect(yield* inspect()).toEqual(refused);
     yield* write(["remote", "set-url", "origin", publicOpenCodeOrigin]);
 
     yield* write([

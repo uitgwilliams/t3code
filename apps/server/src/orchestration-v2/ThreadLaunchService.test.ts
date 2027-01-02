@@ -74,9 +74,19 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import { PrivateWorkspacePreparation } from "./UserInputProvenance.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { readOpenCodePrivateSwitch } from "../provider/OpenCodePrivateAdmission.ts";
+import {
+  openCodePrivateTaskSha256,
+  readOpenCodePrivateSwitch,
+} from "../provider/OpenCodePrivateAdmission.ts";
 import * as PrivateAdmissions from "../provider/OpenCodePrivateAdmissionStore.ts";
 import { canonicalPrivateSelectionJson } from "../provider/OpenCodePrivateStartCheck.ts";
+import {
+  gitWithOrigin,
+  layerOpenCodeConfig,
+  publicOpenCodeOrigin,
+  seedOpenCodeProject,
+} from "../../testkit/OpenCodeProjectFixtures.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 
 const projectId = ProjectId.make("project:launch-test");
 const modelSelection = {
@@ -138,14 +148,23 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
   } as const;
 
   const setupCalls: Array<ProjectSetupScriptRunner.ProjectSetupScriptRunnerInput> = [];
-  const base = McpToolkitSupport.makeMcpTestBaseLayer({
+  const hybridOpenCodeVcs = Layer.effect(
+    VcsProcess.VcsProcess,
+    Effect.map(VcsProcess.VcsProcess, (real) => {
+      const originGit = gitWithOrigin(() => publicOpenCodeOrigin);
+      return VcsProcess.VcsProcess.of({
+        run: (input) =>
+          input.operation === "OpenCodeProjectRemote.inspect"
+            ? originGit.run(input)
+            : real.run(input),
+      });
+    }),
+  ).pipe(Layer.provide(VcsProcess.layer), Layer.provide(NodeServices.layer));
+  const rawBase = McpToolkitSupport.makeMcpTestBaseLayer({
     prefix: "t3-launch-test-",
     name: "thread-launch",
     baseDir: options.workspaceRoot,
     adapterRegistry: ProviderAdapterRegistry.layerFromAdapters([codexAdapter, openCodeAdapter]),
-    ...(options.enrollOpenCodeProject
-      ? { openCodeProject: { id: projectId, workspaceRoot: options.workspaceRoot } }
-      : {}),
     ...(options.databasePath === undefined
       ? {}
       : {
@@ -155,6 +174,19 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
         }),
     ...(options.serverSettings === undefined ? {} : { settings: options.serverSettings }),
   });
+  const base = options.enrollOpenCodeProject
+    ? Layer.effectDiscard(
+        seedOpenCodeProject(projectId, options.workspaceRoot).pipe(Effect.orDie),
+      ).pipe(
+        Layer.provideMerge(
+          rawBase.pipe(
+            Layer.provide(
+              Layer.merge(layerOpenCodeConfig(Effect.succeed([projectId])), hybridOpenCodeVcs),
+            ),
+          ),
+        ),
+      )
+    : rawBase;
   const baseWithImporter =
     options.legacyImporter === undefined
       ? base
@@ -431,7 +463,7 @@ const admitPrivatePreparation = Effect.fnUntraced(function* (
     commandId,
     projectId,
     callerThreadId: parentThreadId,
-    taskSha256: "0".repeat(64),
+    taskSha256: openCodePrivateTaskSha256("Private task"),
     baseCommit: baseRef,
     selectionJson: canonicalPrivateSelectionJson(selection),
     requestedTargetSha256: "0".repeat(64),

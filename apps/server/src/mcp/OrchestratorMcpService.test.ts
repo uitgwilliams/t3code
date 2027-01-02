@@ -7710,6 +7710,51 @@ describe("OpenCode private admission in delegate_task", () => {
     ),
   );
 
+  it.effect("refuses private receipt intake when the Git origin host does not match", () =>
+    Effect.gen(function* () {
+      for (const [label, remoteUrl, policyRepo] of [
+        [
+          "evil host with unqualified policy",
+          "https://evil.example/example/app.git",
+          "example/app",
+        ],
+        [
+          "gitlab host with unqualified policy",
+          "https://gitlab.com/example/app.git",
+          "example/app",
+        ],
+        [
+          "ssh evil host with unqualified policy",
+          "git@evil.example:example/app.git",
+          "example/app",
+        ],
+        ["non-default port on github", "https://github.com:8443/example/app.git", "example/app"],
+        [
+          "github host with gitlab-qualified policy",
+          "https://github.com/example/app.git",
+          "gitlab.com/example/app",
+        ],
+      ] as const) {
+        yield* withPrivateFx({ remoteUrl, policyRepo }, ({ stage, privReq, failMsg, orch }) =>
+          Effect.gen(function* () {
+            yield* stage("wrong-host");
+            assert.strictEqual(yield* failMsg(privReq("wrong-host")), "receipt-mismatch", label);
+            assert.lengthOf((yield* orch.getThreadProjection(CALLER)).subagents, 0, label);
+          }),
+        );
+      }
+      yield* withPrivateFx(
+        { remoteUrl: "https://GitLab.COM/Example/App.git", policyRepo: "gitlab.com/example/app" },
+        ({ mcp, stage, privReq }) =>
+          Effect.gen(function* () {
+            yield* stage("matched-host");
+            const res = yield* mcp.delegateTask(scopeOf(), privReq("matched-host"));
+            assert.isNotNull(res.childThreadId);
+          }),
+      );
+    }),
+  );
+
   const privateRequestFixture = (ctx: PrivateCtx) =>
     Effect.gen(function* () {
       const parent = (yield* ctx.orch.getThreadProjection(CALLER)).runs[0]!;
@@ -7800,6 +7845,8 @@ describe("OpenCode private admission in delegate_task", () => {
     ["project", "receipt-mismatch"],
     ["base", "receipt-mismatch"],
     ["selection", "receipt-mismatch"],
+    ["task digest", "receipt-mismatch"],
+    ["origin host", "receipt-mismatch"],
     ["expired", "receipt-expired"],
     ["removed", "private-off"],
     ["changed", "policy-changed"],
@@ -7811,9 +7858,12 @@ describe("OpenCode private admission in delegate_task", () => {
     ["origin", "receipt-mismatch", true],
     ["head", "receipt-mismatch", true],
     ["extra root", "receipt-mismatch", true],
+    ["stored message text", "receipt-mismatch", true],
+    ["missing user message", "receipt-mismatch", true],
     ["second run", "private-one-turn-only", true],
   ] as const;
   const otherOrigin = "https://github.com/example/other";
+  const otherHostOrigin = "https://evil.example/example/app.git";
 
   it.effect.each(
     privateStartRefusals.flatMap(([change, reason, openOnly]) =>
@@ -7849,6 +7899,18 @@ describe("OpenCode private admission in delegate_task", () => {
               break;
             case "selection":
               yield* ctx.sql`UPDATE g3_opencode_private_admissions SET selection_json = '{}' WHERE thread_id = ${threadId}`;
+              break;
+            case "task digest":
+              yield* ctx.sql`UPDATE g3_opencode_private_admissions SET task_sha256 = ${"0".repeat(64)} WHERE thread_id = ${threadId}`;
+              break;
+            case "origin host":
+              yield* ctx.git(["remote", "set-url", "origin", otherHostOrigin]);
+              break;
+            case "stored message text":
+              yield* ctx.sql`UPDATE orchestration_v2_projection_messages SET payload_json = json_set(payload_json, '$.text', 'Tampered task.\n') WHERE thread_id = ${threadId}`;
+              break;
+            case "missing user message":
+              yield* ctx.sql`DELETE FROM orchestration_v2_projection_messages WHERE thread_id = ${threadId}`;
               break;
             case "expired":
               yield* TestClock.setTime(Date.parse("2027-02-01T18:00:00.000Z"));

@@ -356,6 +356,8 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("OpenCodePrivat
         ["facts-inst", {}, X, { instanceId: "other" }],
         ["facts-model", {}, X, { model: "opencode-go/other" }],
         ["facts-mode", {}, X, { mode: "opencode-trial-rw-sandbox" }],
+        ["facts-host", {}, X, { repo: "evil.example/example/app" }],
+        ["facts-gitlab", {}, X, { repo: "gitlab.com/example/app" }],
         ["policy-repo", { repo: "example/other" }, X, { repo: "example/other" }],
         ["no-project", { projectId: "project-other" }, X, { projectId: "project-other" }],
       ];
@@ -496,6 +498,7 @@ describe.skipIf(HostProcess.Platform.defaultValue() !== "linux")("OpenCodePrivat
             { repos: [] },
             { repos: [repoOf(), repoOf({ repo: "example/two" })] },
             { repos: [repoOf(), repoOf({ projectId: "p2" })] },
+            { repos: [repoOf(), repoOf({ projectId: "p2", repo: "github.com/example/app" })] },
             { repos: [repoOf({ roots: ["../src"] })] },
             { repos: [repoOf({ endings: ["ts"] })] },
           ].map((b) => JSON.stringify({ ...BASE_POLICY, ...b })),

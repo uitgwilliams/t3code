@@ -16,6 +16,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import { parseDeskJson } from "../desk/DeskJson.ts";
+import { isValidOpenCodePrivateRepo, qualifyOpenCodePrivateRepo } from "./OpenCodeProjectRemote.ts";
 
 export const OPENCODE_PRIVATE_SANDBOX_MODE = "opencode-private-rw-v1" as const;
 export const hasOpenCodePrivateModeOption = (
@@ -145,9 +146,7 @@ const KeyId = str(isKeyId);
 const ProjectId = str(
   (v) => v.length > 0 && v.trim() === v && !/\p{Cc}/u.test(v) && v.isWellFormed(),
 );
-const Repo = str(
-  (v) => /^[a-z0-9][a-z0-9._-]*\/(?!\.{1,2}$)[a-z0-9._-]+$/.test(v) && !v.endsWith(".git"),
-);
+const Repo = str(isValidOpenCodePrivateRepo);
 const PlainPath = str(isPlainPath);
 const Hex32 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{32}$/));
 const Hex64 = Schema.String.check(Schema.isPattern(/^[0-9a-f]{64}$/));
@@ -207,6 +206,8 @@ const refuse = (reason: OpenCodePrivateRefusalReason) =>
   new OpenCodePrivateRefusalError({ reason });
 const sha256Hex = (data: string | Uint8Array) =>
   NodeCrypto.createHash("sha256").update(data).digest("hex");
+export const openCodePrivateTaskSha256 = (task: string): string =>
+  sha256Hex(new TextEncoder().encode(task));
 const errCode = (e: unknown) =>
   e instanceof Error && "code" in e && typeof e.code === "string" ? e.code : undefined;
 const fdChild = (dir: NodeFSP.FileHandle, name: string) => `/proc/self/fd/${dir.fd}/${name}`;
@@ -236,7 +237,7 @@ function parsePolicy(bytes: Uint8Array, nowMs: number) {
   const ok =
     dates.every((d) => parseStrictUtcMs(d)! > nowMs) &&
     isUnique(p.repos.map((r) => r.projectId)) &&
-    isUnique(p.repos.map((r) => r.repo)) &&
+    isUnique(p.repos.map((r) => qualifyOpenCodePrivateRepo(r.repo) ?? r.repo)) &&
     p.repos.every(
       (r) => parseStrictUtcMs(r.expiresAt)! > nowMs && isUnique(r.roots) && isUnique(r.endings),
     );
@@ -613,7 +614,6 @@ const MATCHED_FIELDS = [
   "projectId",
   "callerThreadId",
   "clientRequestId",
-  "repo",
   "baseCommit",
   "instanceId",
   "model",
@@ -638,9 +638,14 @@ export const consumeOpenCodePrivateReceipt = Effect.fn("OpenCodePrivateAdmission
     if (receipt.policySha256 !== active.policySha256) return yield* refuse("policy-changed");
 
     const policyRepo = active.policy.repos.find((e) => e.projectId === receipt.projectId);
+    const actualRepo = qualifyOpenCodePrivateRepo(facts.repo);
+    const expectedRepo = qualifyOpenCodePrivateRepo(receipt.repo);
     if (
       !policyRepo ||
       policyRepo.repo !== receipt.repo ||
+      actualRepo === undefined ||
+      expectedRepo === undefined ||
+      actualRepo !== expectedRepo ||
       MATCHED_FIELDS.some((field) => receipt[field] !== facts[field]) ||
       receipt.effort !== facts.level ||
       receipt.sandboxMode !== facts.mode ||

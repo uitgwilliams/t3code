@@ -54,6 +54,7 @@ import {
   isOpenCodePrivateChildThread,
   OPENCODE_PRIVATE_COMMAND_PREFIX,
   OPENCODE_PRIVATE_SANDBOX_MODE,
+  openCodePrivateTaskSha256,
   readOpenCodePrivateSwitch,
 } from "../provider/OpenCodePrivateAdmission.ts";
 import * as PrivateAdmissions from "../provider/OpenCodePrivateAdmissionStore.ts";
@@ -2337,7 +2338,7 @@ const preparePrivateChild = Effect.fnUntraced(function* (
     commandId,
     projectId: privateProjectId,
     callerThreadId: parentThreadId,
-    taskSha256: "d".repeat(64),
+    taskSha256: openCodePrivateTaskSha256("review"),
     baseCommit: workspace.baseCommit,
     selectionJson: canonicalPrivateSelectionJson(privateModelSelection),
     requestedTargetSha256: "e".repeat(64),

@@ -4279,10 +4279,10 @@ export const layerWithOptions = (
                       prepared = yield* prepare;
                       yield* agentScope.clear(input.threadId);
                       if (privateChild) {
-                        const { thread, runs, providerSessions } =
+                        const { thread, runs, providerSessions, messages } =
                           yield* projectionStore.getThreadRecords(
                             input.threadId,
-                            ["runs", "providerSessions"],
+                            ["runs", "providerSessions", "messages"],
                             { includeLatestRun: true },
                           );
                         const run = runs.at(-1);
@@ -4297,11 +4297,18 @@ export const layerWithOptions = (
                           yield* sql`SELECT 1 FROM orchestration_v2_projection_provider_sessions
                           WHERE provider_session_id = ${input.providerSessionId}`;
                         if (openedBefore.length > 0) return yield* oneTurnOnly();
+                        const userMessage = messages.find(
+                          (message) => message.id === run.userMessageId,
+                        );
                         if (
                           workspace?.type !== "worktree" ||
                           workspace.exactBase !== true ||
                           cwd === null ||
-                          thread.worktreePath !== cwd
+                          thread.worktreePath !== cwd ||
+                          userMessage === undefined ||
+                          userMessage.role !== "user" ||
+                          userMessage.runId !== run.id ||
+                          userMessage.attachments.length > 0
                         )
                           return yield* new OpenCodePrivateRefusalError({
                             reason: "receipt-mismatch",
@@ -4314,6 +4321,7 @@ export const layerWithOptions = (
                           selection: input.modelSelection,
                           baseCommit: workspace.baseRef,
                           messageId: run.userMessageId,
+                          messageText: userMessage.text,
                           cwd,
                           folders: [
                             ...(workspaceRoots?.extraRoots ?? []),

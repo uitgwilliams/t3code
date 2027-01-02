@@ -2684,13 +2684,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     resolvedDriver?: ProviderDriverKind,
     cwd = thread.worktreePath,
     privateWorkspace?: Extract<OrchestrationV2ThreadLaunchWorkspaceStrategy, { type: "worktree" }>,
+    privateTask?: string,
   ) {
     const threadId = "id" in thread ? thread.id : thread.threadId;
     if (isOpenCodePrivateChildThread(threadId)) {
       if (
         command.type !== "delegated_task.request" ||
         privateWorkspace?.exactBase !== true ||
-        resolvedDriver === undefined
+        resolvedDriver === undefined ||
+        privateTask === undefined
       )
         return yield* privateOneTurnOnly();
       return yield* checkPrivateStart({
@@ -2699,6 +2701,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projectId: thread.projectId,
         selection,
         baseCommit: privateWorkspace.baseRef,
+        messageText: privateTask,
         cwd,
         folders: privateWorkspace.repositories?.map(({ path }) => path) ?? [],
       });
@@ -13502,6 +13505,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           ? command.workspaceStrategy.worktreePath
           : childThread.worktreePath,
         command.workspaceStrategy?.type === "worktree" ? command.workspaceStrategy : undefined,
+        command.task,
       );
       const task: OrchestrationV2Subagent = {
         id: taskNodeId,
