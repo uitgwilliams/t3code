@@ -27,6 +27,7 @@ import { Route as ChatOperationsRouteImport } from './routes/_chat.operations'
 import { Route as ChatNewRouteImport } from './routes/_chat.new'
 import { Route as ChatMonitorsRouteImport } from './routes/_chat.monitors'
 import { Route as ChatIssuesRouteImport } from './routes/_chat.issues'
+import { Route as ChatHaloWatchRouteImport } from './routes/_chat.halo-watch'
 import { Route as ThreadsEnvironmentIdThreadIdRouteImport } from './routes/threads.$environmentId.$threadId'
 import { Route as ChatSettingsWorktreesRouteImport } from './routes/_chat.settings.worktrees'
 import { Route as ChatSettingsVoiceRouteImport } from './routes/_chat.settings.voice'
@@ -148,6 +149,11 @@ const ChatMonitorsRoute = ChatMonitorsRouteImport.update({
 const ChatIssuesRoute = ChatIssuesRouteImport.update({
   id: '/issues',
   path: '/issues',
+  getParentRoute: () => ChatRoute,
+} as any)
+const ChatHaloWatchRoute = ChatHaloWatchRouteImport.update({
+  id: '/halo-watch',
+  path: '/halo-watch',
   getParentRoute: () => ChatRoute,
 } as any)
 const ThreadsEnvironmentIdThreadIdRoute =
@@ -334,6 +340,7 @@ export interface FileRoutesByFullPath {
   '/pair': typeof PairRoute
   '/welcome': typeof WelcomeRoute
   '/wrapped': typeof WrappedRoute
+  '/halo-watch': typeof ChatHaloWatchRoute
   '/issues': typeof ChatIssuesRoute
   '/monitors': typeof ChatMonitorsRoute
   '/new': typeof ChatNewRoute
@@ -385,6 +392,7 @@ export interface FileRoutesByTo {
   '/pair': typeof PairRoute
   '/welcome': typeof WelcomeRoute
   '/wrapped': typeof WrappedRoute
+  '/halo-watch': typeof ChatHaloWatchRoute
   '/issues': typeof ChatIssuesRoute
   '/monitors': typeof ChatMonitorsRoute
   '/new': typeof ChatNewRoute
@@ -439,6 +447,7 @@ export interface FileRoutesById {
   '/pair': typeof PairRoute
   '/welcome': typeof WelcomeRoute
   '/wrapped': typeof WrappedRoute
+  '/_chat/halo-watch': typeof ChatHaloWatchRoute
   '/_chat/issues': typeof ChatIssuesRoute
   '/_chat/monitors': typeof ChatMonitorsRoute
   '/_chat/new': typeof ChatNewRoute
@@ -494,6 +503,7 @@ export interface FileRouteTypes {
     | '/pair'
     | '/welcome'
     | '/wrapped'
+    | '/halo-watch'
     | '/issues'
     | '/monitors'
     | '/new'
@@ -545,6 +555,7 @@ export interface FileRouteTypes {
     | '/pair'
     | '/welcome'
     | '/wrapped'
+    | '/halo-watch'
     | '/issues'
     | '/monitors'
     | '/new'
@@ -598,6 +609,7 @@ export interface FileRouteTypes {
     | '/pair'
     | '/welcome'
     | '/wrapped'
+    | '/_chat/halo-watch'
     | '/_chat/issues'
     | '/_chat/monitors'
     | '/_chat/new'
@@ -782,6 +794,13 @@ declare module '@tanstack/react-router' {
       path: '/issues'
       fullPath: '/issues'
       preLoaderRoute: typeof ChatIssuesRouteImport
+      parentRoute: typeof ChatRoute
+    }
+    '/_chat/halo-watch': {
+      id: '/_chat/halo-watch'
+      path: '/halo-watch'
+      fullPath: '/halo-watch'
+      preLoaderRoute: typeof ChatHaloWatchRouteImport
       parentRoute: typeof ChatRoute
     }
     '/threads/$environmentId/$threadId': {
@@ -1087,6 +1106,7 @@ const ChatSettingsRouteWithChildren = ChatSettingsRoute._addFileChildren(
 )
 
 interface ChatRouteChildren {
+  ChatHaloWatchRoute: typeof ChatHaloWatchRoute
   ChatIssuesRoute: typeof ChatIssuesRoute
   ChatMonitorsRoute: typeof ChatMonitorsRoute
   ChatNewRoute: typeof ChatNewRoute
@@ -1102,6 +1122,7 @@ interface ChatRouteChildren {
 }
 
 const ChatRouteChildren: ChatRouteChildren = {
+  ChatHaloWatchRoute: ChatHaloWatchRoute,
   ChatIssuesRoute: ChatIssuesRoute,
   ChatMonitorsRoute: ChatMonitorsRoute,
   ChatNewRoute: ChatNewRoute,

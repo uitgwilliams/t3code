@@ -75,6 +75,10 @@ describe("parseAppLink", () => {
       kind: "settings",
       screen: { name: "Diagnostics" },
     });
+    expect(parseAppLink("t3code://settings/halo-watch")).toEqual({
+      kind: "settings",
+      screen: { name: "HaloWatch" },
+    });
   });
 
   it("parses workflow runs and all thread sub-routes", () => {

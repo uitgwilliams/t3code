@@ -8683,5 +8683,17 @@
   "bb1270b2126e33f3": ["Auf ", ["count"], " Umgebungen"],
   "7411bdeb7cecff5d": ["Alle anderen Clients auf ", ["environment"], " abmelden?"],
   "a3ba97233cdeb61c": ["Alle anderen Clients auf ", ["count"], " Umgebungen abmelden?"],
-  "5effc6199cade99e": ["Verknüpfungen von anderen Rechnern funktionieren dann nicht mehr: ", ["machines"], "."]
+  "5effc6199cade99e": ["Verknüpfungen von anderen Rechnern funktionieren dann nicht mehr: ", ["machines"], "."],
+  "a6abe696b07bcd32": "Halo Watch",
+  "0d3012583abcc556": "In Halo öffnen",
+  "a4e2dee64fe815fa": "Watch ist in dieser Umgebung deaktiviert.",
+  "e57ddc73bac648eb": "Watch nicht verfügbar",
+  "4a46f663030c7f6d": "Halo Watch wird geladen…",
+  "1a935020f71cffc2": "Es gibt noch keine gespeicherte Watch-Liste.",
+  "48c02454641289e5": "Die gespeicherte Watch-Liste ist veraltet.",
+  "9baa52647561ebef": "Die letzte Watch-Prüfung ist fehlgeschlagen.",
+  "5d16fe5548853e8e": "Keine dringenden Tickets",
+  "4b0c6abcb8790d6e": ["Dringende Tickets: ", ["count"]],
+  "2e964726c61ff4f6": ["Dringende Tickets (zuletzt ermittelt): ", ["count"]],
+  "8d4ebe8ed630f8af": ["Letzte erfolgreiche Prüfung: ", ["time"]]
 }

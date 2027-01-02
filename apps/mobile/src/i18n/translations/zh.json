@@ -7582,5 +7582,17 @@
   "bb1270b2126e33f3": ["在 ", ["count"], " 个环境上"],
   "7411bdeb7cecff5d": ["退出 ", ["environment"], " 上的其他所有客户端？"],
   "a3ba97233cdeb61c": ["退出 ", ["count"], " 个环境上的其他所有客户端？"],
-  "5effc6199cade99e": ["来自其他机器的关联将失效：", ["machines"], "。"]
+  "5effc6199cade99e": ["来自其他机器的关联将失效：", ["machines"], "。"],
+  "a6abe696b07bcd32": "Halo Watch",
+  "0d3012583abcc556": "在 Halo 中打开",
+  "a4e2dee64fe815fa": "此环境已禁用 Watch。",
+  "e57ddc73bac648eb": "Watch 不可用",
+  "4a46f663030c7f6d": "正在加载 Halo Watch…",
+  "1a935020f71cffc2": "尚未保存 Watch 列表。",
+  "48c02454641289e5": "保存的 Watch 列表已过期。",
+  "9baa52647561ebef": "上次 Watch 检查失败。",
+  "5d16fe5548853e8e": "没有紧急工单",
+  "4b0c6abcb8790d6e": ["紧急工单数：", ["count"]],
+  "2e964726c61ff4f6": ["紧急工单数（最后已知）：", ["count"]],
+  "8d4ebe8ed630f8af": ["上次检查成功：", ["time"]]
 }

@@ -1,3 +1,6 @@
+import { useAtomValue } from "@effect/atom-react";
+import { haloWatchCopy } from "@t3tools/client-runtime/state/halo-watch";
+import { haloWatch } from "../../state/haloWatch";
 import { overflowNavigationTabs } from "../layout/workspace/navigation-tab-order";
 import {
   NAVIGATION_TAB_ICONS,
@@ -193,9 +196,25 @@ function SettingsList(props: { readonly connections: readonly SettingsListRow[] 
   const workspace = useWorkspaceTabControls();
   const query = useWorkspaceTabsSelector((state) => state.tabs.settings.query) ?? "";
   const overflowRows = useOverflowRows();
+  const watch = useAtomValue(haloWatch.navigationAtom);
+  const watchRows: SettingsListRow[] = watch
+    ? [
+        {
+          id: "SettingsHaloWatch",
+          icon: "bell.badge",
+          target: "SettingsHaloWatch",
+          label: m(haloWatchCopy.watch),
+          ...(watch.view.badge === null ? {} : { value: String(watch.view.badge) }),
+        },
+      ]
+    : [];
   const indexSections = useSettingsIndexSections();
   const sections = filterSettingsSections(
-    [{ rows: overflowRows }, { title: gt`Connections`, rows: props.connections }, ...indexSections],
+    [
+      { rows: [...overflowRows, ...watchRows] },
+      { title: gt`Connections`, rows: props.connections },
+      ...indexSections,
+    ],
     query,
     m,
   );

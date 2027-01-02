@@ -84,6 +84,8 @@ import {
 import { McpAppFullscreenScreen } from "./features/threads/McpAppFullscreenScreen";
 import { ConnectionsRouteScreen } from "./features/connection/ConnectionsRouteScreen";
 import { WelcomeRouteScreen } from "./features/connection/WelcomeRouteScreen";
+import { HaloWatchScreen } from "./features/haloWatch/HaloWatchScreen";
+import { haloWatchCopy } from "@t3tools/client-runtime/state/halo-watch";
 import { WrappedRouteScreen } from "./features/wrapped/WrappedRouteScreen";
 import { ConnectionsNewRouteScreen } from "./features/connection/ConnectionsNewRouteScreen";
 import { AddProjectDestinationRoute } from "./features/projects/AddProjectDestinationRoute";
@@ -224,6 +226,7 @@ const ROUTE_TITLES: Readonly<Record<string, string | Msg>> = {
   SettingsThreads: msg("Threads"),
   SettingsAbout: msg("About"),
   SettingsEnvironmentNew: msg("Add Environment"),
+  SettingsHaloWatch: haloWatchCopy.watch,
   SettingsArchive: msg({ context: "noun, settings page of archived threads" })`Archive`,
   SettingsNavigation: msg("Navigation tabs"),
   SettingsThreadRows: msg("Thread rows"),
@@ -407,6 +410,11 @@ const SETTINGS_SCREENS = {
   SettingsEnvironmentNew: createNativeStackScreen({
     screen: ConnectionsNewRouteScreen,
     linking: "settings/environment-new",
+    options: settingsPage(),
+  }),
+  SettingsHaloWatch: createNativeStackScreen({
+    screen: HaloWatchScreen,
+    linking: "settings/halo-watch",
     options: settingsPage(),
   }),
   SettingsArchive: createNativeStackScreen({

@@ -1,3 +1,5 @@
+import { haloWatchCopy } from "@t3tools/client-runtime/state/halo-watch";
+import { haloWatch } from "../../state/haloWatch";
 import { LegendList, type LegendListRef } from "@legendapp/list/react-native";
 import { useAtomValue } from "@effect/atom-react";
 import { uuidv4 } from "../../lib/uuid";
@@ -251,6 +253,8 @@ export function CommandPalette(props: {
 }) {
   const navigation = useNavigation();
   const gt = useGT();
+  const m = useMessages();
+  const watchEnabled = useAtomValue(haloWatch.navigationAtom) !== undefined;
   const selectTab = useSelectWorkspaceTab();
   const { themeVariables } = useAppearancePreferences();
   const selectDetail = useSelectWorkspaceDetail();
@@ -423,6 +427,15 @@ export function CommandPalette(props: {
         run: () => openSettings(navigation, "SettingsArchive"),
       },
     ];
+    if (watchEnabled) {
+      actions.push({
+        key: "halo-watch",
+        kind: "action",
+        title: m(haloWatchCopy.watch),
+        searchTerms: ["halo", "watch", "urgent", "tickets"],
+        run: () => openSettings(navigation, "SettingsHaloWatch"),
+      });
+    }
     if (boringSidebarEnabled !== null) {
       actions.push({
         key: "toggleBoringSidebar",
@@ -618,6 +631,8 @@ export function CommandPalette(props: {
     startTriage,
     threads,
     triageEnvironmentId,
+    watchEnabled,
+    m,
     gt,
   ]);
   const rankedMessageKeys = useMemo(() => {

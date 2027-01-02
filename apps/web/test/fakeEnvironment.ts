@@ -1,7 +1,11 @@
 // An in-process environment for app render scenarios: a fetch stub for its HTTP API and a
 // session that answers the shell, thread and config subscriptions from fixtures. Other RPCs
 // stay pending so nothing retries on timers. Everything above the wire is the app's own.
-import { AuthStandardClientScopes } from "@t3tools/contracts/auth";
+import {
+  AuthStandardClientScopes,
+  authScopeResponse,
+  type AuthEnvironmentScope,
+} from "@t3tools/contracts/auth";
 import {
   EnvironmentId,
   MessageId,
@@ -661,6 +665,7 @@ export function installFakeEnvironment(
   fixtures: ReadonlyArray<FakeThread>,
   options?: {
     readonly acceptCommands?: boolean;
+    readonly sessionScopes?: ReadonlyArray<AuthEnvironmentScope>;
     readonly leadThreadId?: ThreadId;
     readonly keybindings?: ResolvedKeybindingsConfig;
     readonly extraProjects?: ReadonlyArray<Pick<OrchestrationProjectShell, "id" | "title">>;
@@ -707,7 +712,9 @@ export function installFakeEnvironment(
       return json({
         authenticated: true,
         auth,
-        scopes: AuthStandardClientScopes,
+        ...(options?.sessionScopes
+          ? authScopeResponse(options.sessionScopes)
+          : { scopes: AuthStandardClientScopes }),
         sessionMethod: "browser-session-cookie",
         expiresAt: "2099-01-01T00:00:00.000Z",
       });

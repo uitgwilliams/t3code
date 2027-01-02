@@ -64,15 +64,28 @@ it("admits fixed native operations and only bounded text for the requested ticke
   expect(() => operation({ operation: "readTicket", ticketId: 12, path: "/customers" })).toThrow();
   expect(() => operation({ operation: "signIn", scope: "read:customers" })).toThrow();
 
-  const display = { id: 12, summary: "s".repeat(240), details: "💡".repeat(2_000) };
-  expect(result({ status: "ticket", ticket: display })).toMatchObject({ ticket: display });
+  const display = {
+    id: 12,
+    summary: "s".repeat(240),
+    details: "💡".repeat(2_000),
+    openUrl: "https://halo.example/ticket?id=12",
+  };
+  const reply = { status: "ticket", ticket: display, displayLifetimeMs: 3_600_000 };
+  expect(result(reply)).toEqual(reply);
   for (const ticket of [
     { ...display, details: "<img src=https://example.test>" },
     { ...display, details: display.details + "a" },
     { ...display, customer: {} },
     { ...display, summary: display.summary + "a" },
+    { ...display, openUrl: "https://halo.example/ticket?id=13" },
+    { ...display, openUrl: "https://halo.example@other.example/ticket?id=12" },
+    { ...display, openUrl: "http://halo.example/ticket?id=12" },
+    { ...display, openUrl: "https://halo.example/ticket?id=12&extra=1" },
   ]) {
-    expect(() => result({ status: "ticket", ticket })).toThrow();
+    expect(() => result({ ...reply, ticket })).toThrow();
+  }
+  for (const displayLifetimeMs of [undefined, 0, 12.5, 3_600_001]) {
+    expect(() => result({ ...reply, displayLifetimeMs })).toThrow();
   }
   expect(() => result({ status: "signedIn", access_token: "synthetic" })).toThrow();
 });

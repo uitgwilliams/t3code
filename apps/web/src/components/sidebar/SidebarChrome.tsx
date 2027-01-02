@@ -4,13 +4,16 @@ import {
   ChartNoAxesColumnIcon,
   SettingsIcon,
   GiftIcon,
+  BellIcon,
   ActivityIcon,
   ClipboardListIcon,
 } from "lucide-react";
 import { type ReactNode, memo } from "react";
-import { part, plural, T, useGT } from "gt-react";
+import { part, plural, T, useGT, useMessages } from "gt-react";
 import { Link, useLocation, useNavigate, useRouter } from "@tanstack/react-router";
 import { useAtomValue } from "@effect/atom-react";
+import { haloWatchCopy } from "@t3tools/client-runtime/state/halo-watch";
+import { haloWatch } from "../../state/haloWatch";
 import { useEnvironmentIdentificationMode } from "../../hooks/useSettings";
 import { isHomeDraftOpen } from "../../homeDraft";
 import { shortcutLabelForCommand } from "../../keybindings";
@@ -111,9 +114,40 @@ export const SidebarChromeHeader = memo(function SidebarChromeHeader({
     <>
       {header}
       <SidebarMonitorsLink />
+      <SidebarHaloWatchLink />
     </>
   );
 });
+
+function SidebarHaloWatchLink() {
+  const m = useMessages();
+  const { setOpenMobile } = useSidebarMobile();
+  const selected = useLocation({ select: ({ pathname }) => /^\/halo-watch\/?$/.test(pathname) });
+  const watch = useAtomValue(haloWatch.navigationAtom);
+  if (!watch) return null;
+  const count = watch.view.badge;
+  return (
+    <SidebarMenu className="mx-2 w-auto!">
+      <SidebarMenuItem>
+        <SidebarMenuButton
+          isActive={selected}
+          render={<Link to="/halo-watch" search={{ env: watch.environmentId }} />}
+          onClick={() => setOpenMobile(false)}
+        >
+          <BellIcon />
+          <span>{m(haloWatchCopy.watch)}</span>
+          {count !== null && (
+            <span className="ms-auto shrink-0">
+              <Badge size="sm" variant="secondary" aria-label={m(haloWatchCopy.urgentCount(count))}>
+                {count}
+              </Badge>
+            </span>
+          )}
+        </SidebarMenuButton>
+      </SidebarMenuItem>
+    </SidebarMenu>
+  );
+}
 
 function SidebarMonitorsLink() {
   const gt = useGT();

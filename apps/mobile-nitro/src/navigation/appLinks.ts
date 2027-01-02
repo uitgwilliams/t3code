@@ -191,6 +191,7 @@ const SETTINGS_PAGES: Readonly<Record<string, SettingsLinkScreen>> = {
   legal: { name: "Legal" },
   labs: { name: "Labs" },
   archive: { name: "Archive" },
+  "halo-watch": { name: "HaloWatch" },
 };
 
 function decode(segment: string | undefined): string | null {

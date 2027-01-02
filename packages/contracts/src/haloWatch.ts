@@ -53,11 +53,28 @@ export const HaloWatchNativeResult = Schema.Union([
   strictStruct({ status: HaloWatchNativeStatus }),
   strictStruct({
     status: Schema.Literal("ticket"),
+    displayLifetimeMs: Schema.Int.check(
+      Schema.isGreaterThan(0),
+      Schema.isLessThanOrEqualTo(3_600_000),
+    ),
     ticket: strictStruct({
       id: HaloWatchTicketId,
       summary: displayText(240),
       details: displayText(4_000),
-    }),
+      openUrl: Schema.String.check(Schema.isMaxLength(255)),
+    }).check(
+      Schema.makeFilter(
+        ({ id, openUrl }) => {
+          const url = URL.parse(openUrl);
+          return (
+            url?.protocol === "https:" &&
+            /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])$/.test(url.host) &&
+            openUrl === `${url.origin}/ticket?id=${id}`
+          );
+        },
+        { description: "a canonical HTTPS Halo ticket URL for the returned ID" },
+      ),
+    ),
   }),
 ]);
 export type HaloWatchNativeResult = typeof HaloWatchNativeResult.Type;

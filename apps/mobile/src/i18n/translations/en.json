@@ -8031,5 +8031,17 @@
   "bb1270b2126e33f3": ["On ", ["count"], " environments"],
   "7411bdeb7cecff5d": ["Sign out all other clients on ", ["environment"], "?"],
   "a3ba97233cdeb61c": ["Sign out all other clients on ", ["count"], " environments?"],
-  "5effc6199cade99e": ["Links from other machines stop working: ", ["machines"], "."]
+  "5effc6199cade99e": ["Links from other machines stop working: ", ["machines"], "."],
+  "a6abe696b07bcd32": "Halo Watch",
+  "0d3012583abcc556": "Open in Halo",
+  "a4e2dee64fe815fa": "Watch is disabled on this environment.",
+  "e57ddc73bac648eb": "Watch unavailable",
+  "4a46f663030c7f6d": "Loading Halo Watch…",
+  "1a935020f71cffc2": "No saved Watch list yet.",
+  "48c02454641289e5": "The saved Watch list is out of date.",
+  "9baa52647561ebef": "The last Watch check failed.",
+  "5d16fe5548853e8e": "Nothing urgent",
+  "4b0c6abcb8790d6e": ["Urgent tickets: ", ["count"]],
+  "2e964726c61ff4f6": ["Urgent tickets (last known): ", ["count"]],
+  "8d4ebe8ed630f8af": ["Last successful check: ", ["time"]]
 }
