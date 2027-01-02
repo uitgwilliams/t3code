@@ -16,7 +16,11 @@ import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { expect, vi } from "vite-plus/test";
 
 import { makeOpenCodeProjectPolicy } from "./OpenCodeProjectPolicy.ts";
-import { inspectOpenCodeProjectRemote } from "./OpenCodeProjectRemote.ts";
+import {
+  inspectOpenCodeProjectRemote,
+  isValidOpenCodePrivateRepo,
+  qualifyOpenCodePrivateRepo,
+} from "./OpenCodeProjectRemote.ts";
 
 const openCode = ProviderDriverKind.make("opencode");
 const codex = ProviderDriverKind.make("codex");
@@ -180,8 +184,8 @@ it.effect("requires a single unchanged origin and accepts public linked worktree
       allowsProject(openCode, project, folder).pipe(
         Effect.provideService(HostProcess.HomeDirectory, home),
       );
-    const accepted = { isPublic: true, repo: "uitgwilliams/t3code" };
-    const refused = { isPublic: false, repo: undefined };
+    const accepted = { isPublic: true, host: "github.com", repo: "uitgwilliams/t3code" };
+    const refused = { isPublic: false, host: undefined, repo: undefined };
     const other = "https://github.com/example/another-repo";
 
     yield* fs.makeDirectory(cwd);
@@ -216,7 +220,19 @@ it.effect("requires a single unchanged origin and accepts public linked worktree
     expect(yield* allowed()).toBe(false);
     yield* write(["config", "--unset", `url.${other}.insteadOf`]);
     yield* write(["remote", "set-url", "origin", other]);
-    expect(yield* inspect()).toEqual({ isPublic: false, repo: "example/another-repo" });
+    expect(yield* inspect()).toEqual({
+      isPublic: false,
+      host: "github.com",
+      repo: "example/another-repo",
+    });
+    yield* write(["remote", "set-url", "origin", "https://GitLab.COM/Example/Another-Repo.git"]);
+    expect(yield* inspect()).toEqual({
+      isPublic: false,
+      host: "gitlab.com",
+      repo: "example/another-repo",
+    });
+    yield* write(["remote", "set-url", "origin", "https://github.com:8443/example/another-repo"]);
+    expect(yield* inspect()).toEqual(refused);
     yield* write(["remote", "set-url", "origin", publicOpenCodeOrigin]);
 
     yield* write([
@@ -238,3 +254,24 @@ it.effect("requires a single unchanged origin and accepts public linked worktree
     expect(yield* inspect(subfolder, true)).toEqual(refused);
   }).pipe(Effect.provide(VcsProcess.layer.pipe(Layer.provideMerge(NodeServices.layer)))),
 );
+
+it("restricts private OpenCode repo identities to github.com", () => {
+  for (const valid of ["example/app", "github.com/example/app", "GitHub.COM/example/app"]) {
+    expect(isValidOpenCodePrivateRepo(valid)).toBe(true);
+    expect(qualifyOpenCodePrivateRepo(valid)).toBe("github.com/example/app");
+  }
+  expect(qualifyOpenCodePrivateRepo("Example/App", "GitHub.COM")).toBe("github.com/example/app");
+
+  for (const invalid of [
+    "gitlab.com/example/app",
+    "git.example.com/example/app",
+    "evil.example/example/app",
+    "github.com.evil.example/example/app",
+    "github.com/example/app.git",
+  ]) {
+    expect(isValidOpenCodePrivateRepo(invalid)).toBe(false);
+    expect(qualifyOpenCodePrivateRepo(invalid)).toBeUndefined();
+  }
+  expect(qualifyOpenCodePrivateRepo("example/app", "gitlab.com")).toBeUndefined();
+  expect(qualifyOpenCodePrivateRepo("example/app", "git.example.com")).toBeUndefined();
+});

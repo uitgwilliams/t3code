@@ -173,17 +173,23 @@ import {
   consumeOpenCodePrivateReceipt,
   deriveOpenCodePrivateReceiptKey,
   hasOpenCodePrivateModeOption,
+  isOpenCodePrivateChildThread,
   OPENCODE_PRIVATE_COMMAND_PREFIX,
   OPENCODE_PRIVATE_EFFORT_PATTERN,
   OPENCODE_PRIVATE_INSTANCE_ID,
   OPENCODE_PRIVATE_MODEL,
+  OPENCODE_PRIVATE_ONE_TURN_ONLY,
   OPENCODE_PRIVATE_SANDBOX_MODE,
   OpenCodePrivateRefusalError,
   readOpenCodePrivateSwitch,
   type OpenCodePrivateRefusalReason,
 } from "../provider/OpenCodePrivateAdmission.ts";
 import * as OpenCodePrivateAdmissionStore from "../provider/OpenCodePrivateAdmissionStore.ts";
-import { inspectOpenCodeProjectRemote } from "../provider/OpenCodeProjectRemote.ts";
+import { canonicalPrivateSelectionJson } from "../provider/OpenCodePrivateStartCheck.ts";
+import {
+  inspectOpenCodeProjectRemote,
+  qualifyOpenCodePrivateRepo,
+} from "../provider/OpenCodeProjectRemote.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -270,12 +276,6 @@ const THREAD_RESULT_MAX_BYTES = 30_000;
 const LOGICAL_REQUEST_NAMESPACE = "logical-mcp";
 const OPENCODE_PRIVATE_TASK_TITLE = "OpenCode private task";
 const isOpenCodePrivateRefusalError = Schema.is(OpenCodePrivateRefusalError);
-const canonicalPrivateSelectionJson = (s: ModelSelection) =>
-  JSON.stringify({
-    instanceId: s.instanceId,
-    model: s.model,
-    options: [...(s.options ?? [])].toSorted((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0)),
-  });
 const cmpStr = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
 const canonicalRequestedTargetJson = (t: OrchestratorMcpTarget | undefined) =>
   JSON.stringify(
@@ -1869,7 +1869,7 @@ function threadListRowsWithinBudget(
 }
 
 const make = Effect.gen(function* () {
-  const { attachmentsDir } = yield* ServerConfig.ServerConfig;
+  const { attachmentsDir, cwd: serverCwd } = yield* ServerConfig.ServerConfig;
   const observe = yield* HistoryReads.HistoryReads;
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
@@ -2228,9 +2228,9 @@ const make = Effect.gen(function* () {
       })
       .pipe(Effect.mapError(threadManagementFailure));
 
-  const resolveTargetRechecking = (
+  const resolveTargetRechecking = Effect.fnUntraced(function* (
     input: Parameters<typeof resolveTarget>[0] & { readonly cwd: string | undefined },
-  ) => {
+  ) {
     const instanceId =
       input.target?.providerInstanceId ??
       (input.target?.driverKind === undefined
@@ -2240,37 +2240,46 @@ const make = Effect.gen(function* () {
       ...input,
       providers: withWorkspaceModels(input.providers, input.cwd),
     });
-    if (instanceId === undefined) return resolved;
+    if (instanceId === undefined) return yield* resolved;
     const cwd = input.cwd;
-    return resolved.pipe(
+    const canRecheck = Effect.fnUntraced(function* (folder: string) {
+      const adapter = yield* providerAdapters.get(instanceId).pipe(Effect.option);
+      if (Option.isNone(adapter) || adapter.value.driver !== "opencode") return true;
+      return (yield* inspectOpenCodeProjectRemote(vcsProcess, folder)).isPublic;
+    });
+    return yield* resolved.pipe(
       // The folder can offer options, such as its own agents, that the machine's models lack.
       Effect.catchIf(
         (error) => error.code === "invalid_request" && input.target?.options !== undefined,
         (error) =>
-          cwd === undefined
-            ? Effect.fail(error)
-            : scanWorkspace(instanceId, cwd, { modelsOnly: true }).pipe(
-                Effect.flatMap((providers) =>
-                  resolveTarget({ ...input, providers: withWorkspaceModels(providers, cwd) }),
-                ),
-              ),
+          Effect.gen(function* () {
+            if (cwd === undefined || !(yield* canRecheck(cwd))) return yield* error;
+            const providers = yield* scanWorkspace(instanceId, cwd, { modelsOnly: true });
+            return yield* resolveTarget({
+              ...input,
+              providers: withWorkspaceModels(providers, cwd),
+            });
+          }),
       ),
       Effect.catchIf(
         (error) => error.code === "provider_unavailable" || error.code === "model_unavailable",
-        () =>
-          (input.cwd === undefined
-            ? providerRegistry.refreshInstance(instanceId)
-            : providerRegistry
-                .refreshInstance(instanceId)
-                .pipe(Effect.andThen(scanWorkspace(instanceId, input.cwd)))
-          ).pipe(
-            Effect.flatMap((providers) =>
-              resolveTarget({ ...input, providers: withWorkspaceModels(providers, input.cwd) }),
-            ),
-          ),
+        (error) =>
+          Effect.gen(function* () {
+            if (
+              !(yield* canRecheck(serverCwd)) ||
+              (cwd !== undefined && cwd !== serverCwd && !(yield* canRecheck(cwd)))
+            )
+              return yield* error;
+            const refreshed = yield* providerRegistry.refreshInstance(instanceId, cwd ?? serverCwd);
+            const providers = cwd === undefined ? refreshed : yield* scanWorkspace(instanceId, cwd);
+            return yield* resolveTarget({
+              ...input,
+              providers: withWorkspaceModels(providers, cwd),
+            });
+          }),
       ),
     );
-  };
+  });
 
   /**
    * The user's top starred model on this instance, else their top visible model. With every model
@@ -3316,9 +3325,13 @@ const make = Effect.gen(function* () {
         const baseCommit = input.baseCommit;
         const workspaceRoot = yield* projects.getWorkspaceRoot(projectId);
         if (Option.isNone(workspaceRoot)) return yield* failPrivate("receipt-mismatch");
-        const { repo } = yield* inspectOpenCodeProjectRemote(vcsProcess, workspaceRoot.value, {
+        const remote = yield* inspectOpenCodeProjectRemote(vcsProcess, workspaceRoot.value, {
           requireRoot: true,
         });
+        const repo =
+          remote.repo !== undefined && remote.host !== undefined
+            ? qualifyOpenCodePrivateRepo(remote.repo, remote.host)
+            : undefined;
         if (repo === undefined) return yield* failPrivate("receipt-mismatch");
         const home = yield* HostProcess.HomeDirectory;
         const baseRes = yield* gitDriver
@@ -3765,6 +3778,11 @@ const make = Effect.gen(function* () {
       }
       const modelSelection =
         parent?.thread.modelSelection ?? (yield* projectDefaultModelSelection(project));
+      if (
+        hasOpenCodePrivateModeOption(modelSelection.options) ||
+        (parent !== undefined && isOpenCodePrivateChildThread(parent.thread.id))
+      )
+        return yield* failure("invalid_request", OPENCODE_PRIVATE_ONE_TURN_ONLY);
       const derivedTitle = promptTitle(input.prompt);
       const title =
         firstLineTitle(input.title) ?? (derivedTitle.length > 0 ? derivedTitle : "Scheduled task");

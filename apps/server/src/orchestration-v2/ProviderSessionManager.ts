@@ -78,6 +78,7 @@ import {
 } from "../mcp/mcpEnvironmentReferences.ts";
 import { readLoginShellVariables } from "../os-jank.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import * as SqlClient from "effect/sql/SqlClient";
 import { threadPullRequestsOf } from "../sourceControl/threadPullRequests.ts";
 import * as McpSessionRegistry from "../mcp/McpSessionRegistry.ts";
 import * as AgentPullRequestEnds from "./AgentPullRequestEnds.ts";
@@ -85,6 +86,16 @@ import {
   makeOpenCodeProjectPolicy,
   OPENCODE_PROJECT_REFUSAL,
 } from "../provider/OpenCodeProjectPolicy.ts";
+import {
+  isOpenCodePrivateChildThread,
+  OPENCODE_PRIVATE_ONE_TURN_ONLY,
+  OpenCodePrivateRefusalError,
+} from "../provider/OpenCodePrivateAdmission.ts";
+import * as OpenCodePrivateAdmissionStore from "../provider/OpenCodePrivateAdmissionStore.ts";
+import {
+  makeOpenCodePrivateStartCheck,
+  privateStartBoundary,
+} from "../provider/OpenCodePrivateStartCheck.ts";
 import { hasOpenCodeTrialOption } from "./CommandPolicy.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EventSink from "./EventSink.ts";
@@ -236,6 +247,7 @@ export class ProviderSessionOpenError extends Schema.TaggedError<ProviderSession
 
 const isProviderSessionOpenError = Schema.is(ProviderSessionOpenError);
 const isProviderWorkspaceMissingError = Schema.is(ProviderWorkspaceMissingError);
+const isOpenCodePrivateRefusalError = Schema.is(OpenCodePrivateRefusalError);
 
 export class ProviderSessionLookupError extends Schema.TaggedError<ProviderSessionLookupError>()(
   "ProviderSessionLookupError",
@@ -287,6 +299,7 @@ export class ProviderSessionActivityError extends Schema.TaggedError<ProviderSes
 }
 
 export const ProviderSessionManagerV2Error = Schema.Union([
+  OpenCodePrivateRefusalError,
   ProviderSessionOpenError,
   ProviderWorkspaceMissingError,
   ProviderSessionLookupError,
@@ -566,6 +579,7 @@ export const layerWithOptions = (
   | ProviderEventIngestor.ProviderEventIngestorV2
   | ProviderAdapterRegistry.ProviderAdapterRegistryV2
   | ProviderInstallationGate.ProviderInstallationGate
+  | SqlClient.SqlClient
   | ThreadCommandExecutor.ThreadCommandExecutor
   | AgentPullRequestEnds.AgentPullRequestEnds
   | ThreadViewers.ThreadViewers
@@ -574,7 +588,9 @@ export const layerWithOptions = (
     ProviderSessionManagerV2,
     Effect.gen(function* () {
       const registry = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+      const sql = yield* SqlClient.SqlClient;
       const { allowsProject: allowsOpenCodeProject } = yield* makeOpenCodeProjectPolicy();
+      const checkPrivateStart = yield* makeOpenCodePrivateStartCheck();
       const fileSystem = yield* FileSystem.FileSystem;
       const prepareTextCache = yield* DocumentText.makeAttachmentTextPreparer();
       const mcpSessionRegistry = yield* McpSessionRegistry.McpSessionRegistry;
@@ -4015,8 +4031,9 @@ export const layerWithOptions = (
           const live = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));
           yield* checkDriver(input, live?.runtime.driver ?? (yield* lookupAdapter(input)).driver);
         }),
-        open: (input) =>
-          sessionOpen.withLock(
+        open: (input) => {
+          const privateChild = isOpenCodePrivateChildThread(input.threadId);
+          const opening = sessionOpen.withLock(
             input.providerSessionId,
             Effect.gen(function* () {
               const openScope = yield* Effect.scope;
@@ -4041,6 +4058,23 @@ export const layerWithOptions = (
               });
               const key = sessionKey(input.providerSessionId);
               let existing = (yield* Ref.get(sessions)).get(key);
+              const oneTurnOnly = () =>
+                new OpenCodePrivateRefusalError({
+                  reason: OPENCODE_PRIVATE_ONE_TURN_ONLY,
+                });
+              if (
+                privateChild &&
+                (existing !== undefined ||
+                  input.resumeFromSession !== undefined ||
+                  input.initialNativeThreadId !== undefined ||
+                  input.requireExistingSession === true ||
+                  input.providerSessionId !==
+                    idAllocator.derive.providerSession({
+                      providerInstanceId: input.modelSelection.instanceId,
+                      trialThreadId: input.threadId,
+                    }))
+              )
+                return yield* oneTurnOnly();
               const target = {
                 providerSessionId: input.providerSessionId,
                 instanceId: input.modelSelection.instanceId,
@@ -4048,9 +4082,10 @@ export const layerWithOptions = (
               };
               const isOpenCodeTrial =
                 hasOpenCodeTrialOption(input.modelSelection) &&
-                (existing?.runtime.driver ??
-                  input.expectedDriver ??
-                  (yield* lookupAdapter(target)).driver) === "opencode";
+                (privateChild ||
+                  (existing?.runtime.driver ??
+                    input.expectedDriver ??
+                    (yield* lookupAdapter(target)).driver) === "opencode");
               if (
                 isOpenCodeTrial &&
                 input.providerSessionId ===
@@ -4189,6 +4224,8 @@ export const layerWithOptions = (
               }
 
               const adapter = yield* lookupAdapter(target);
+              if (privateChild && adapter.driver !== "opencode")
+                return yield* new OpenCodePrivateRefusalError({ reason: "receipt-mismatch" });
               const requiresProjectCheck = adapter.driver === "opencode";
               if (!requiresProjectCheck) {
                 yield* checkWorkspace;
@@ -4234,11 +4271,71 @@ export const layerWithOptions = (
               ) =>
                 requiresProjectCheck
                   ? Effect.gen(function* () {
-                      yield* checkProject(adapter.driver);
-                      yield* checkWorkspace;
-                      yield* checkDriver(target, adapter.driver);
+                      if (!privateChild) {
+                        yield* checkProject(adapter.driver);
+                        yield* checkWorkspace;
+                        yield* checkDriver(target, adapter.driver);
+                      }
                       prepared = yield* prepare;
                       yield* agentScope.clear(input.threadId);
+                      if (privateChild) {
+                        const { thread, runs, providerSessions, messages } =
+                          yield* projectionStore.getThreadRecords(
+                            input.threadId,
+                            ["runs", "providerSessions", "messages"],
+                            { includeLatestRun: true },
+                          );
+                        const run = runs.at(-1);
+                        const workspace = run?.workspacePreparation;
+                        if (
+                          providerSessions.length > 0 ||
+                          run?.ordinal !== 1 ||
+                          run.status !== "starting"
+                        )
+                          return yield* oneTurnOnly();
+                        const openedBefore =
+                          yield* sql`SELECT 1 FROM orchestration_v2_projection_provider_sessions
+                          WHERE provider_session_id = ${input.providerSessionId}`;
+                        if (openedBefore.length > 0) return yield* oneTurnOnly();
+                        const userMessage = messages.find(
+                          (message) => message.id === run.userMessageId,
+                        );
+                        if (
+                          workspace?.type !== "worktree" ||
+                          workspace.exactBase !== true ||
+                          cwd === null ||
+                          thread.worktreePath !== cwd ||
+                          userMessage === undefined ||
+                          userMessage.role !== "user" ||
+                          userMessage.runId !== run.id ||
+                          userMessage.attachments.length > 0
+                        )
+                          return yield* new OpenCodePrivateRefusalError({
+                            reason: "receipt-mismatch",
+                          });
+                        const workspaceRoots = input.runtimePolicy.workspace;
+                        yield* checkPrivateStart({
+                          driver: adapter.driver,
+                          threadId: input.threadId,
+                          projectId: thread.projectId,
+                          selection: input.modelSelection,
+                          baseCommit: workspace.baseRef,
+                          messageId: run.userMessageId,
+                          messageText: userMessage.text,
+                          cwd,
+                          folders: [
+                            ...(workspaceRoots?.extraRoots ?? []),
+                            ...(workspaceRoots?.folders.map(({ path }) => path) ?? []),
+                          ],
+                        });
+                        const liveAdapter = yield* lookupAdapter(target);
+                        if (liveAdapter.driver !== "opencode")
+                          return yield* new OpenCodePrivateRefusalError({
+                            reason: "receipt-mismatch",
+                          });
+                        yield* checkDriver(target, liveAdapter.driver);
+                        return yield* liveAdapter.openSession(sessionInput);
+                      }
                       return yield* adapter.openSession(sessionInput);
                     })
                   : adapter.openSession(sessionInput);
@@ -4296,7 +4393,9 @@ export const layerWithOptions = (
                     ),
                   ),
                   Effect.mapError((cause) =>
-                    isProviderSessionOpenError(cause) || isProviderWorkspaceMissingError(cause)
+                    isProviderSessionOpenError(cause) ||
+                    isProviderWorkspaceMissingError(cause) ||
+                    isOpenCodePrivateRefusalError(cause)
                       ? cause
                       : new ProviderSessionOpenError({
                           instanceId: input.modelSelection.instanceId,
@@ -4416,7 +4515,9 @@ export const layerWithOptions = (
               yield* holdOpen(entry);
               return exposedRuntime;
             }),
-          ),
+          );
+          return privateChild ? privateStartBoundary(opening) : opening;
+        },
         isLive: (providerSessionId) =>
           Ref.get(sessions).pipe(
             Effect.map((current) => current.has(sessionKey(providerSessionId))),
@@ -4786,6 +4887,6 @@ export const layerWithOptions = (
           ),
       } satisfies ProviderSessionManagerV2Shape);
     }),
-  );
+  ).pipe(Layer.provide(OpenCodePrivateAdmissionStore.layer));
 
 export const layer = layerWithOptions();

@@ -910,6 +910,7 @@ function layerTest(input: {
     ),
   ).pipe(
     Layer.provideMerge(ThreadViewers.layer),
+    Layer.provide(layerTestDatabase),
     Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
   );
 }
