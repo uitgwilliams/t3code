@@ -25,6 +25,115 @@ const makeRecordingSqliteClientLayer = () => {
   return { opened, layer };
 };
 
+it.effect("restores independent in-memory databases from one fresh migration", () =>
+  Effect.gen(function* () {
+    const inspect = Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      const schema =
+        yield* sql`SELECT type, name, tbl_name, sql FROM sqlite_schema ORDER BY type, name`;
+      const pragmas = yield* Effect.forEach(
+        [
+          "auto_vacuum",
+          "busy_timeout",
+          "cache_size",
+          "checkpoint_fullfsync",
+          "defer_foreign_keys",
+          "foreign_keys",
+          "journal_mode",
+          "journal_size_limit",
+          "synchronous",
+          "temp_store",
+          "wal_autocheckpoint",
+        ],
+        (name) => sql.unsafe(`PRAGMA ${name}`),
+      );
+      const tables = yield* sql<{ readonly name: string }>`
+        SELECT name FROM pragma_table_list WHERE schema = 'main'
+          AND type <> 'view' AND name <> 'sqlite_schema' ORDER BY name
+      `;
+      const rows = yield* Effect.forEach(tables, ({ name }) =>
+        Effect.map(
+          sql.unsafe<Record<string, unknown>>(`SELECT * FROM "${name.replaceAll('"', '""')}"`),
+          (rows) => [name, rows] as const,
+        ),
+      );
+      const keys = yield* sql<{
+        readonly key: Uint8Array;
+      }>`SELECT key FROM g3_thread_send_digest_key`;
+      assert.lengthOf(keys, 1);
+      const key = keys[0]?.key;
+      assert.instanceOf(key, Uint8Array);
+      assert.lengthOf(key, 32);
+      return { schema, pragmas, rows, key };
+    });
+
+    let migrationRuns = 0;
+    const tracer = Tracer.make({
+      span(options) {
+        if (options.name === "runMigrations") migrationRuns += 1;
+        return new Tracer.NativeSpan(options);
+      },
+    });
+    const [firstDb, secondDb] = yield* Effect.all(
+      [
+        Layer.build(Layer.fresh(SqlitePersistence.layerMemory)),
+        Layer.build(Layer.fresh(SqlitePersistence.layerMemory)),
+      ],
+      { concurrency: "unbounded" },
+    ).pipe(Effect.withTracer(tracer), Effect.withTracerEnabled(true));
+    assert.equal(migrationRuns, 1);
+    const first = yield* inspect.pipe(Effect.provide(firstDb));
+    yield* Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`CREATE TABLE memory_isolation_probe (value TEXT)`;
+      yield* sql`INSERT INTO memory_isolation_probe VALUES ('only in this database')`;
+    }).pipe(Effect.provide(firstDb));
+    const second = yield* inspect.pipe(Effect.provide(secondDb));
+    const later = yield* inspect.pipe(
+      Effect.provide(SqlitePersistence.layerMemory, { local: true }),
+    );
+    const fresh = yield* inspect.pipe(
+      Effect.provide(
+        Layer.provideMerge(
+          SqlitePersistence.layerSetup,
+          NodeSqliteClient.layer({ filename: ":memory:" }),
+        ),
+        { local: true },
+      ),
+    );
+
+    const generatedTimestamps: Readonly<Record<string, string | undefined>> = {
+      effect_sql_migrations: "created_at",
+      g3_sql_migrations: "created_at",
+      g3_desk_generation_fence: "updated_at",
+      orchestration_v2_projection_metadata: "updated_at",
+    };
+    const comparableRows = (database: typeof fresh, ignoreTimestamps = false) =>
+      database.rows.map(([name, rows]) => [
+        name,
+        rows.map((row) => {
+          if (name === "g3_thread_send_digest_key") return { ...row, key: undefined };
+          // A separate migration run writes its own wall-clock timestamps.
+          const timestamp = ignoreTimestamps ? generatedTimestamps[name] : undefined;
+          if (timestamp !== undefined) {
+            assert.isString(row[timestamp]);
+            return { ...row, [timestamp]: undefined };
+          }
+          return row;
+        }),
+      ]);
+    for (const database of [first, second, later]) {
+      assert.deepEqual(database.schema, fresh.schema);
+      assert.deepEqual(database.pragmas, fresh.pragmas);
+      assert.deepEqual(comparableRows(database, true), comparableRows(fresh, true));
+      assert.deepEqual(comparableRows(database), comparableRows(first));
+    }
+    assert.notDeepEqual(first.key, second.key);
+    assert.notDeepEqual(first.key, later.key);
+    assert.notDeepEqual(second.key, later.key);
+  }),
+);
+
 // Linux names an open, already-deleted file "<path> (deleted)" in /proc/self/fd.
 // SQLite names its temp files "etilqs_*" and, without TMPDIR, puts them in
 // /var/tmp while os.tmpdir() is /tmp, so match the name, not the directory.
