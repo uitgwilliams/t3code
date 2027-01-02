@@ -5,7 +5,7 @@ import type { VcsProcess } from "../vcs/VcsProcess.ts";
 const PUBLIC_OPENCODE_REPO_URL =
   /^(?:https:\/\/github\.com\/|git@github\.com:|ssh:\/\/git@github\.com\/)uitgwilliams\/t3code(?:\.git)?$/;
 
-const DEFAULT_OPENCODE_PRIVATE_GIT_HOST = "github.com" as const;
+const OPENCODE_PRIVATE_GIT_HOST = "github.com" as const;
 
 const VALID_GIT_HOST = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/;
 const VALID_REPO_SLUG = /^[a-z0-9][a-z0-9._-]*\/(?!\.{1,2}$)[a-z0-9._-]+$/;
@@ -18,7 +18,11 @@ export function isValidOpenCodePrivateRepo(value: string): boolean {
   if (parts.length === 3) {
     const [host, owner, name] = parts;
     const slug = `${owner}/${name}`;
-    return VALID_GIT_HOST.test(host!) && VALID_REPO_SLUG.test(slug) && !slug.endsWith(".git");
+    return (
+      host!.toLowerCase() === OPENCODE_PRIVATE_GIT_HOST &&
+      VALID_REPO_SLUG.test(slug) &&
+      !slug.endsWith(".git")
+    );
   }
   return false;
 }
@@ -28,15 +32,18 @@ export function qualifyOpenCodePrivateRepo(repo: string, host?: string): string 
     const normalizedHost = host.toLowerCase();
     const normalizedRepo = repo.toLowerCase();
     if (
-      !VALID_GIT_HOST.test(normalizedHost) ||
+      normalizedHost !== OPENCODE_PRIVATE_GIT_HOST ||
       !VALID_REPO_SLUG.test(normalizedRepo) ||
       normalizedRepo.endsWith(".git")
     )
       return undefined;
-    return `${normalizedHost}/${normalizedRepo}`;
+    return `${OPENCODE_PRIVATE_GIT_HOST}/${normalizedRepo}`;
   }
   if (!isValidOpenCodePrivateRepo(repo)) return undefined;
-  return repo.split("/").length === 3 ? repo : `${DEFAULT_OPENCODE_PRIVATE_GIT_HOST}/${repo}`;
+  const parts = repo.split("/");
+  return parts.length === 3
+    ? `${OPENCODE_PRIVATE_GIT_HOST}/${parts[1]}/${parts[2]}`
+    : `${OPENCODE_PRIVATE_GIT_HOST}/${repo}`;
 }
 
 function parseRemoteIdentity(

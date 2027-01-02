@@ -7712,39 +7712,60 @@ describe("OpenCode private admission in delegate_task", () => {
 
   it.effect("refuses private receipt intake when the Git origin host does not match", () =>
     Effect.gen(function* () {
-      for (const [label, remoteUrl, policyRepo] of [
+      for (const [label, remoteUrl, policyRepo, expected] of [
         [
           "evil host with unqualified policy",
           "https://evil.example/example/app.git",
           "example/app",
+          "receipt-mismatch",
         ],
         [
           "gitlab host with unqualified policy",
           "https://gitlab.com/example/app.git",
           "example/app",
+          "receipt-mismatch",
+        ],
+        [
+          "gitlab host with gitlab-qualified policy",
+          "https://GitLab.COM/Example/App.git",
+          "gitlab.com/example/app",
+          "private-off",
         ],
         [
           "ssh evil host with unqualified policy",
           "git@evil.example:example/app.git",
           "example/app",
+          "receipt-mismatch",
         ],
-        ["non-default port on github", "https://github.com:8443/example/app.git", "example/app"],
+        [
+          "non-default port on github",
+          "https://github.com:8443/example/app.git",
+          "example/app",
+          "receipt-mismatch",
+        ],
         [
           "github host with gitlab-qualified policy",
           "https://github.com/example/app.git",
           "gitlab.com/example/app",
+          "private-off",
+        ],
+        [
+          "github host with custom-host policy",
+          "https://github.com/example/app.git",
+          "git.example.com/example/app",
+          "private-off",
         ],
       ] as const) {
         yield* withPrivateFx({ remoteUrl, policyRepo }, ({ stage, privReq, failMsg, orch }) =>
           Effect.gen(function* () {
             yield* stage("wrong-host");
-            assert.strictEqual(yield* failMsg(privReq("wrong-host")), "receipt-mismatch", label);
+            assert.strictEqual(yield* failMsg(privReq("wrong-host")), expected, label);
             assert.lengthOf((yield* orch.getThreadProjection(CALLER)).subagents, 0, label);
           }),
         );
       }
       yield* withPrivateFx(
-        { remoteUrl: "https://GitLab.COM/Example/App.git", policyRepo: "gitlab.com/example/app" },
+        { remoteUrl: "https://GitHub.COM/Example/App.git", policyRepo: "github.com/example/app" },
         ({ mcp, stage, privReq }) =>
           Effect.gen(function* () {
             yield* stage("matched-host");
