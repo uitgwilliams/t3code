@@ -93,6 +93,8 @@ const unitTestProject = {
   resolve: { alias: [{ find: /^gt-react$/, replacement: "gt-react/testing" }] },
   test: {
     name: "unit",
+    // Let Vite load worker constructors instead of importing browser worker entrypoints in Node.
+    server: { deps: { inline: [/\?worker(?:&|$)/] } },
     include: ["src/**/*.test.{ts,tsx}"],
     exclude: ["src/**/*.browser.test.{ts,tsx}"],
     hookTimeout: 15_000,
@@ -111,6 +113,16 @@ const unitTestProject = {
 const namedTestFiles = await cliTestFiles();
 const namesBrowserTest = namedTestFiles?.some((file) => /\.browser\.test\.tsx?$/.test(file));
 const namesUnitTest = namedTestFiles?.some((file) => !/\.browser\.test\.tsx?$/.test(file));
+// Vitest resolves project plugins before applying its CLI project filter.
+const vitestEntrypoint = process.argv.findIndex((arg) => /[\\/]vitest(\.mjs)?$/.test(arg));
+const projectFilters =
+  process.env.VITEST && vitestEntrypoint !== -1
+    ? (await import("vite-plus/test/node")).parseCLI([
+        "vitest",
+        ...process.argv.slice(vitestEntrypoint + 1),
+      ]).options.project
+    : undefined;
+const onlyUnitProject = projectFilters?.length === 1 && projectFilters[0] === "unit";
 
 // Hash checkout paths to ports 20000-23999; Vitest's fixed port collides under inherited strictPort.
 // Stay below ephemeral ranges: Windows reserves Hyper-V/WSL blocks there and EACCES is not skipped.
@@ -127,9 +139,18 @@ function pendingResponsePlugin(): Plugin {
   };
 }
 
-const browserTestProject = {
+function frontendTransformPlugins(build: boolean) {
+  return [
+    tanstackRouter({ autoCodeSplitting: true }),
+    // Precompute before React Compiler, without loading GT's compiler in dev or tests (generaltranslation/gt#3093).
+    build ? import("@generaltranslation/compiler").then(({ vite }) => vite()) : undefined,
+    react({ compiler: true }),
+    tailwindPlugins(bundledDev),
+  ];
+}
+
+const browserTestOptions = {
   extends: true,
-  plugins: [pendingResponsePlugin()],
   // Pre-bundle lazy browser and worker dependencies to avoid mid-run reloads.
   optimizeDeps: {
     include: [
@@ -193,6 +214,11 @@ const browserTestProject = {
     },
   },
 } satisfies TestProjectInlineConfiguration;
+
+const browserTestProject = defineProject(() => ({
+  ...browserTestOptions,
+  plugins: [desktopFrontendPlugin(), ...frontendTransformPlugins(false), pendingResponsePlugin()],
+}));
 
 function resolveDevProxyTarget(
   backendPort: string | undefined,
@@ -408,6 +434,7 @@ const configuredAllowedHosts = (process.env.T3CODE_DEV_ALLOWED_HOSTS ?? "")
 const allowedHosts = [".ts.net", ...configuredAllowedHosts];
 
 export default defineConfig(({ command, mode }) => {
+  const useFrontendPlugins = command === "build" || !process.env.VITEST;
   // `vp dev` and `--built` dev pair this client with a server run from source, which reports the
   // manifest version. Only a production build is paired with a packed server.
   const configuredAppVersion =
@@ -437,7 +464,7 @@ export default defineConfig(({ command, mode }) => {
     plugins: [
       bootstrapTitlePlugin(),
       devCompressionPlugin(),
-      desktopFrontendPlugin(),
+      useFrontendPlugins ? desktopFrontendPlugin() : undefined,
       chunkCycleGuardPlugin(),
       dropUnreferencedAssetsPlugin(),
       wholeCjkFontsOnlyPlugin(),
@@ -452,13 +479,7 @@ export default defineConfig(({ command, mode }) => {
               { bundle: "desktop", path: new URL("../desktop/package.json", import.meta.url) },
             ],
           }),
-      tanstackRouter({ autoCodeSplitting: true }),
-      // Precompute before React Compiler, without loading GT's compiler in dev or tests (generaltranslation/gt#3093).
-      command === "build"
-        ? import("@generaltranslation/compiler").then(({ vite }) => vite())
-        : undefined,
-      react({ compiler: true }),
-      tailwindPlugins(bundledDev),
+      ...(useFrontendPlugins ? frontendTransformPlugins(command === "build") : []),
       warmBundledDevPlugin(),
       bundledDev ? bundledDevStableNamesPlugin() : undefined,
     ],
@@ -578,7 +599,7 @@ export default defineConfig(({ command, mode }) => {
       ...testWorkerLimit(),
       projects: [
         ...(namesUnitTest === false ? [] : [defineProject(unitTestProject)]),
-        ...(namesBrowserTest === false ? [] : [defineProject(browserTestProject)]),
+        ...(onlyUnitProject || namesBrowserTest === false ? [] : [browserTestProject]),
       ],
     },
   };
