@@ -8,6 +8,7 @@ import * as Path from "effect/Path";
 import * as Predicate from "effect/Predicate";
 import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as SqlError from "effect/sql/SqlError";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
@@ -146,7 +147,7 @@ const makeLayerSetup = <E, R>(
     }).pipe(Effect.withSpan("Sqlite.setup")),
   );
 
-const layerSetup = makeLayerSetup(runMigrations());
+export const layerSetup = makeLayerSetup(runMigrations());
 
 const makeLayerFromPath = <E, R>(
   makeSetup: (dbPath: string) => Layer.Layer<never, E, R>,
@@ -224,8 +225,92 @@ const makeLayerFromPath = <E, R>(
 
 export const layerFromPath = makeLayerFromPath(() => layerSetup);
 
+const quoteIdentifier = (name: string) => `"${name.replaceAll('"', '""')}"`;
+
+const snapshotMemory = Effect.fn("Sqlite.snapshotMemory")(function* () {
+  const sql = yield* SqlClient.SqlClient;
+  const schema = yield* sql<{ readonly type: string; readonly sql: string }>`
+    SELECT type, sql FROM sqlite_schema
+    WHERE sql IS NOT NULL AND name NOT GLOB 'sqlite_*'
+      AND tbl_name NOT IN (SELECT name FROM pragma_table_list WHERE schema = 'main' AND type = 'shadow')
+    ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, rowid
+  `;
+  const tables = yield* sql<{ readonly name: string }>`
+    SELECT name FROM pragma_table_list
+    WHERE schema = 'main' AND type = 'table'
+      AND (name NOT GLOB 'sqlite_*' OR name = 'sqlite_sequence')
+    ORDER BY name = 'sqlite_sequence', name
+  `;
+  const statements = schema
+    .filter(({ type }) => type === "table" || type === "index")
+    .map(({ sql }) => sql);
+  for (const { name } of tables) {
+    const table = quoteIdentifier(name);
+    // Restore the original counters after inserts into AUTOINCREMENT tables.
+    if (name === "sqlite_sequence") statements.push("DELETE FROM sqlite_sequence");
+    if (!(yield* sql.unsafe(`SELECT 1 FROM ${table} LIMIT 1`)).length) continue;
+    const columns = yield* sql<{ readonly name: string }>`
+      SELECT name FROM pragma_table_xinfo(${name}) WHERE hidden = 0 ORDER BY cid
+    `;
+    const identifiers = columns.map(({ name }) => quoteIdentifier(name));
+    // quote() stops at a NUL in TEXT. Encode those values as bytes and restore their storage class.
+    const literals = identifiers.map(
+      (column) => `CASE WHEN typeof(${column}) = 'text' AND instr(${column}, char(0)) > 0
+        THEN 'CAST(X''' || hex(${column}) || ''' AS TEXT)' ELSE quote(${column}) END`,
+    );
+    const rows = yield* sql.unsafe<{ readonly values_sql: string }>(
+      `SELECT '(' || ${literals.join(" || ',' || ")} || ')' AS values_sql FROM ${table}`,
+    );
+    statements.push(
+      `INSERT INTO ${table} (${identifiers.join(", ")}) VALUES ${rows.map(({ values_sql }) => values_sql).join(", ")}`,
+    );
+  }
+  // Seed rows already reflect the migrations, so install triggers after inserting them.
+  statements.push(
+    ...schema.filter(({ type }) => type === "view").map(({ sql }) => sql),
+    ...schema.filter(({ type }) => type === "trigger").map(({ sql }) => sql),
+  );
+  return statements;
+});
+
+const restoreMemory = Effect.fn("Sqlite.restoreMemory")(function* (
+  statements: ReadonlyArray<string>,
+) {
+  const sql = yield* SqlClient.SqlClient;
+  yield* sql.withTransaction(
+    Effect.gen(function* () {
+      yield* sql`PRAGMA defer_foreign_keys = ON`;
+      for (const statement of statements) yield* sql.unsafe(statement).unprepared;
+      yield* sql`UPDATE g3_thread_send_digest_key SET key = randomblob(32) WHERE id = 1`;
+    }),
+  );
+});
+
+let memoryTemplateLock: Semaphore.Semaphore | undefined;
+let memoryTemplateSql: ReadonlyArray<string> | undefined;
+
+const layerMemorySetup = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const template =
+      memoryTemplateSql ??
+      (yield* (memoryTemplateLock ??= Semaphore.makeUnsafe(1)).withPermit(
+        Effect.gen(function* () {
+          if (memoryTemplateSql !== undefined) return memoryTemplateSql;
+          memoryTemplateSql = yield* snapshotMemory().pipe(
+            Effect.provide(layerSetup, { local: true }),
+          );
+          // The connection that built the template is already fully migrated.
+          return undefined;
+        }),
+      ));
+    if (template !== undefined) {
+      yield* Effect.provide(Effect.void, makeLayerSetup(restoreMemory(template)), { local: true });
+    }
+  }),
+);
+
 export const layerMemory = Layer.provideMerge(
-  layerSetup,
+  layerMemorySetup,
   NodeSqliteClient.layer({ filename: ":memory:" }),
 );
 
