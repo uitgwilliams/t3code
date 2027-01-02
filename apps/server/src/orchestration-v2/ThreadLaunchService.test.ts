@@ -74,7 +74,9 @@ import * as ThreadManagement from "./ThreadManagementService.ts";
 import { PrivateWorkspacePreparation } from "./UserInputProvenance.ts";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import { readOpenCodePrivateSwitch } from "../provider/OpenCodePrivateAdmission.ts";
 import * as PrivateAdmissions from "../provider/OpenCodePrivateAdmissionStore.ts";
+import { canonicalPrivateSelectionJson } from "../provider/OpenCodePrivateStartCheck.ts";
 
 const projectId = ProjectId.make("project:launch-test");
 const modelSelection = {
@@ -292,6 +294,48 @@ const withGitRepo = <A, E>(
     Effect.scoped,
   );
 
+const privatePolicyExpiresAt = "2099-01-01T00:00:00.000Z";
+
+const withPrivateGitRepo = <A, E>(
+  prefix: string,
+  run: (ctx: {
+    readonly tmp: string;
+    readonly repo: string;
+    readonly git: GitVcsDriver.GitVcsDriver["Service"];
+  }) => Effect.Effect<A, E, FileSystem.FileSystem | Path.Path>,
+) =>
+  withGitRepo(prefix, (ctx) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const home = path.join(ctx.tmp, "private-home");
+      const policyDir = path.join(home, ".config", "uit-agent");
+      yield* fs.makeDirectory(home, { mode: 0o700 });
+      yield* fs.makeDirectory(policyDir, { recursive: true, mode: 0o700 });
+      yield* fs.writeFileString(
+        path.join(policyDir, "opencode-private.json"),
+        JSON.stringify({
+          schema: 1,
+          enabled: true,
+          expiresAt: privatePolicyExpiresAt,
+          retentionConfirmedThrough: privatePolicyExpiresAt,
+          trainingOffConfirmedThrough: privatePolicyExpiresAt,
+          repos: [
+            {
+              projectId,
+              repo: "uitgwilliams/t3code",
+              expiresAt: privatePolicyExpiresAt,
+              roots: ["src"],
+              endings: [".ts"],
+            },
+          ],
+        }),
+        { mode: 0o600 },
+      );
+      return yield* run(ctx).pipe(Effect.provideService(HostProcess.HomeDirectory, home));
+    }),
+  );
+
 function launchInput(options: {
   readonly command: string;
   readonly thread?: string;
@@ -379,6 +423,7 @@ const admitPrivatePreparation = Effect.fnUntraced(function* (
   const threadId = IdAllocator.derive.delegatedTaskThread({ commandId });
   const receiptKey = commandId.slice(-64);
   const store = yield* PrivateAdmissions.OpenCodePrivateAdmissionStore;
+  const { policySha256 } = yield* readOpenCodePrivateSwitch();
   yield* store.insert({
     admissionId: receiptKey.slice(-32),
     receiptKey,
@@ -388,11 +433,11 @@ const admitPrivatePreparation = Effect.fnUntraced(function* (
     callerThreadId: parentThreadId,
     taskSha256: "0".repeat(64),
     baseCommit: baseRef,
-    selectionJson: JSON.stringify(selection),
+    selectionJson: canonicalPrivateSelectionJson(selection),
     requestedTargetSha256: "0".repeat(64),
-    policySha256: "0".repeat(64),
+    policySha256,
     claims: ["example.txt"],
-    expiresAt: "2099-01-01T00:00:00.000Z",
+    expiresAt: privatePolicyExpiresAt,
     createdAt: 0,
   });
   const created = yield* orchestrator.dispatch({
@@ -464,7 +509,7 @@ const refusePrivateCheckout = Effect.fnUntraced(function* (
 it.live(
   "refuses WebSocket preparation for every client origin before and after a real launch",
   () =>
-    withGitRepo("launch-private-ws-", ({ repo, git }) =>
+    withPrivateGitRepo("launch-private-ws-", ({ repo, git }) =>
       Effect.gen(function* () {
         const { commitSha: baseRef } = yield* git.resolveCommit({ cwd: repo, revision: "HEAD" });
         const fixture = makeLaunchFixture({
@@ -643,7 +688,7 @@ it.live(
 );
 
 it.live("Stop removes a private worktree already recorded during preparation", () =>
-  withGitRepo("launch-private-stop-", ({ repo, git }) =>
+  withPrivateGitRepo("launch-private-stop-", ({ repo, git }) =>
     Effect.gen(function* () {
       const { commitSha: baseRef } = yield* git.resolveCommit({ cwd: repo, revision: "HEAD" });
       const releaseReached = yield* Deferred.make<void>();
@@ -1173,7 +1218,7 @@ it.effect.each([
 it.live(
   "skips branch naming, rename, setup scripts, and extra repositories for opencode-private-rw-v1",
   () =>
-    withGitRepo("launch-private-opencode-", ({ tmp, repo, git }) =>
+    withPrivateGitRepo("launch-private-opencode-", ({ tmp, repo, git }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const extra = (yield* Path.Path).join(tmp, "extra-repo");
@@ -1936,7 +1981,7 @@ it.effect(
 it.live(
   "disables submodules on opencode-private-rw-v1 worktrees and refuses remote prepared checkouts",
   () =>
-    withGitRepo("launch-private-submodules-", ({ tmp, repo, git }) =>
+    withPrivateGitRepo("launch-private-submodules-", ({ tmp, repo, git }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -2057,7 +2102,7 @@ it.live(
 it.effect(
   "redacts private worktree preparation failures across persisted run, retry logs, and setup tracker while keeping other launches intact",
   () =>
-    withGitRepo("launch-private-fail-", ({ repo, git }) =>
+    withPrivateGitRepo("launch-private-fail-", ({ repo, git }) =>
       Effect.gen(function* () {
         const secretPrep = "secret-prep-detail-91";
         const secretPersist = "secret-persist-retry-92";
@@ -2233,7 +2278,7 @@ it.effect(
 );
 
 it.live("private child preparation skips project enrichment and automatic titles", () =>
-  withGitRepo("launch-metadata-", ({ repo, git }) =>
+  withPrivateGitRepo("launch-metadata-", ({ repo, git }) =>
     Effect.gen(function* () {
       const privateCommand = CommandId.make(
         `command:opencode-private:delegate-task:${"a".repeat(64)}`,
@@ -2348,7 +2393,7 @@ it.live("private child preparation skips project enrichment and automatic titles
 it.live(
   "redacts failed first prepareRun read for a private child and silences lower Git worktree warnings while keeping outer fixed-word log",
   () =>
-    withGitRepo("launch-private-r4-", ({ repo, git }) =>
+    withPrivateGitRepo("launch-private-r4-", ({ repo, git }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -2530,7 +2575,7 @@ it.live(
 it.live(
   "fails private direct and prepared worktrees when Git replace alters checked-out files or verification truncates",
   () =>
-    withGitRepo("launch-private-r7-", ({ tmp, repo, git }) =>
+    withPrivateGitRepo("launch-private-r7-", ({ tmp, repo, git }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -2708,7 +2753,7 @@ it.live(
 it.live(
   "redacts real ThreadManagementService transcript-lookup failures during private prepareRun and silences pre-checkout VCS config warnings",
   () =>
-    withGitRepo("launch-private-r4-real-", ({ repo, git }) =>
+    withPrivateGitRepo("launch-private-r4-real-", ({ repo, git }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;
@@ -2853,7 +2898,7 @@ it.live(
 it.live(
   "fails private direct and prepared worktrees on a replaced blob with cached later-second index mtime, keeps CRLF and filter controls, and cleans up temp dirs",
   () =>
-    withGitRepo("launch-private-r7-blob-", ({ tmp, repo, git }) =>
+    withPrivateGitRepo("launch-private-r7-blob-", ({ tmp, repo, git }) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const path = yield* Path.Path;

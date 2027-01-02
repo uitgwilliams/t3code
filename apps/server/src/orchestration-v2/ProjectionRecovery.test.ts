@@ -27,7 +27,10 @@ import type {
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import * as DateTime from "effect/DateTime";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as Orchestrator from "./Orchestrator.ts";
 import { ServerActivation } from "../serverActivation.ts";
@@ -38,6 +41,7 @@ import * as Deferred from "effect/Deferred";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as Effect from "effect/Effect";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -50,11 +54,14 @@ import {
   isOpenCodePrivateChildThread,
   OPENCODE_PRIVATE_COMMAND_PREFIX,
   OPENCODE_PRIVATE_SANDBOX_MODE,
+  readOpenCodePrivateSwitch,
 } from "../provider/OpenCodePrivateAdmission.ts";
 import * as PrivateAdmissions from "../provider/OpenCodePrivateAdmissionStore.ts";
+import { canonicalPrivateSelectionJson } from "../provider/OpenCodePrivateStartCheck.ts";
+import { seedOpenCodeProject } from "../../testkit/OpenCodeProjectFixtures.ts";
+import { layer as layerVcsProcess, VcsProcess } from "../vcs/VcsProcess.ts";
 import * as EffectOutbox from "./EffectOutbox.ts";
 import * as EffectWorker from "./EffectWorker.ts";
-import * as ProjectStore from "./ProjectStore.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { PrivateWorkspacePreparation } from "./UserInputProvenance.ts";
 import * as EventSink from "./EventSink.ts";
@@ -2232,7 +2239,9 @@ const delegate = Effect.fnUntraced(function* (
 });
 
 const openCodeDriver = ProviderDriverKind.make("opencode");
-const privateBaseCommit = GitRefName.make("c".repeat(40));
+const privateProjectId = ProjectId.make("project");
+const privateRepoSlug = "example/app";
+const privatePolicyExpiresAt = "2099-01-01T00:00:00.000Z";
 const privateModelSelection = trialSelection(OPENCODE_PRIVATE_SANDBOX_MODE);
 const privateAdmissionsLayer = PrivateAdmissions.layer.pipe(
   Layer.provideMerge(SqlitePersistence.layerMemory),
@@ -2241,36 +2250,109 @@ const privateDelegationId = CommandId.make(
   `${OPENCODE_PRIVATE_COMMAND_PREFIX}delegate-task:example`,
 );
 
+const setupPrivateWorkspace = Effect.fnUntraced(function* () {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const vcs = yield* VcsProcess;
+  const home = yield* fs.makeTempDirectoryScoped();
+  const root = path.join(home, "repo");
+  const worktreePath = path.join(home, "worktrees");
+  const policyDir = path.join(home, ".config", "uit-agent");
+  yield* fs.makeDirectory(root);
+  yield* fs.makeDirectory(policyDir, { recursive: true, mode: 0o700 });
+  yield* fs.writeFileString(
+    path.join(policyDir, "opencode-private.json"),
+    JSON.stringify({
+      schema: 1,
+      enabled: true,
+      expiresAt: privatePolicyExpiresAt,
+      retentionConfirmedThrough: privatePolicyExpiresAt,
+      trainingOffConfirmedThrough: privatePolicyExpiresAt,
+      repos: [
+        {
+          projectId: privateProjectId,
+          repo: privateRepoSlug,
+          expiresAt: privatePolicyExpiresAt,
+          roots: ["src"],
+          endings: [".ts"],
+        },
+      ],
+    }),
+    { mode: 0o600 },
+  );
+  const env = {
+    HOME: home,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+  };
+  for (const args of [
+    ["init", "-b", "main"],
+    ["config", "user.email", "private@example.test"],
+    ["config", "user.name", "Private Test"],
+    ["remote", "add", "origin", `https://github.com/${privateRepoSlug}`],
+    ["commit", "--allow-empty", "-m", "initial"],
+    ["worktree", "add", "--detach", worktreePath, "HEAD"],
+  ]) {
+    const result = yield* vcs.run({
+      operation: "test.private-workspace",
+      command: "git",
+      cwd: root,
+      args,
+      env,
+    });
+    assert.equal(result.exitCode, 0, result.stderr);
+  }
+  const head = yield* vcs.run({
+    operation: "test.private-workspace.head",
+    command: "git",
+    cwd: worktreePath,
+    args: ["rev-parse", "--verify", "HEAD^{commit}"],
+    env,
+  });
+  assert.equal(head.exitCode, 0, head.stderr);
+  return {
+    home,
+    root,
+    worktreePath,
+    baseCommit: GitRefName.make(head.stdout.trim()),
+  };
+});
+
 const preparePrivateChild = Effect.fnUntraced(function* (
   parentThreadId: ThreadId,
   commandId: CommandId,
+  workspace: {
+    readonly root: string;
+    readonly worktreePath: string;
+    readonly baseCommit: typeof GitRefName.Type;
+  },
 ) {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
-  const projectId = ProjectId.make("project");
+  yield* seedOpenCodeProject(privateProjectId, workspace.root);
+  const { policySha256 } = yield* readOpenCodePrivateSwitch();
   yield* (yield* PrivateAdmissions.OpenCodePrivateAdmissionStore).insert({
     admissionId: "a".repeat(32),
     receiptKey: "b".repeat(64),
     threadId: IdAllocator.derive.delegatedTaskThread({ commandId }),
     commandId,
-    projectId,
+    projectId: privateProjectId,
     callerThreadId: parentThreadId,
     taskSha256: "d".repeat(64),
-    baseCommit: privateBaseCommit,
-    selectionJson: JSON.stringify(privateModelSelection),
+    baseCommit: workspace.baseCommit,
+    selectionJson: canonicalPrivateSelectionJson(privateModelSelection),
     requestedTargetSha256: "e".repeat(64),
-    policySha256: "f".repeat(64),
+    policySha256,
     claims: ["example.txt"],
-    expiresAt: "2099-01-01T00:00:00.000Z",
+    expiresAt: privatePolicyExpiresAt,
     createdAt: 0,
   });
   const child = yield* delegate(
     parentThreadId,
     commandId,
-    { type: "worktree", baseRef: privateBaseCommit, exactBase: true, startFromOrigin: false },
+    { type: "worktree", baseRef: workspace.baseCommit, exactBase: true, startFromOrigin: false },
     privateModelSelection,
   );
   const run = (yield* orchestrator.getThreadProjection(child)).runs[0]!;
-  const project = Option.getOrThrow(yield* (yield* ProjectStore.ProjectStoreV2).get(projectId));
   const prepare = (command: Parameters<typeof orchestrator.dispatch>[0]) =>
     orchestrator.dispatch(command).pipe(Effect.provideService(PrivateWorkspacePreparation, true));
   yield* prepare({
@@ -2278,7 +2360,7 @@ const preparePrivateChild = Effect.fnUntraced(function* (
     commandId: CommandId.make(`${commandId}:workspace`),
     threadId: child,
     branch: "example",
-    worktreePath: `${project.workspaceRoot}/worktrees`,
+    worktreePath: workspace.worktreePath,
   });
   yield* prepare({
     type: "prepared-run.release",
@@ -2293,109 +2375,115 @@ it.effect.each(["unaccepted", "in progress", "stored resend", "stored continuati
   "startup terminalizes a private child with %s and delivers its result",
   (scenario) =>
     Effect.gen(function* () {
-      const orchestrator = yield* Orchestrator.OrchestratorV2;
-      const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
-      const sink = yield* EventSink.EventSinkV2;
-      const outbox = yield* EffectOutbox.EffectOutboxV2;
-      const parent = ThreadId.make("example-parent");
-      yield* startThread(parent);
-      const child = yield* preparePrivateChild(parent, privateDelegationId);
-      const { runs } = yield* orchestrator.getThreadProjection(child);
-      const run = runs[0]!;
-      const now = yield* DateTime.now;
-      const eventBase = { threadId: child, runId: run.id, occurredAt: now };
-      if (scenario === "in progress") {
-        yield* sink.write({
-          events: [
-            {
-              ...eventBase,
-              id: EventId.make("running-run"),
-              type: "run.updated",
-              payload: { ...run, status: "running", startedAt: now },
-            },
-            {
-              ...eventBase,
-              id: EventId.make("running-turn"),
-              type: "provider-turn.updated",
-              payload: {
-                id: ProviderTurnId.make("example-turn"),
-                providerThreadId: run.providerThreadId!,
-                nodeId: run.rootNodeId!,
-                runAttemptId: run.activeAttemptId,
-                nativeTurnRef: null,
-                ordinal: 1,
-                status: "running",
-                startedAt: now,
-                completedAt: null,
+      const workspace = yield* setupPrivateWorkspace();
+      yield* Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+        const sink = yield* EventSink.EventSinkV2;
+        const outbox = yield* EffectOutbox.EffectOutboxV2;
+        const parent = ThreadId.make("example-parent");
+        yield* startThread(parent);
+        const child = yield* preparePrivateChild(parent, privateDelegationId, workspace);
+        const { runs } = yield* orchestrator.getThreadProjection(child);
+        const run = runs[0]!;
+        const now = yield* DateTime.now;
+        const eventBase = { threadId: child, runId: run.id, occurredAt: now };
+        if (scenario === "in progress") {
+          yield* sink.write({
+            events: [
+              {
+                ...eventBase,
+                id: EventId.make("running-run"),
+                type: "run.updated",
+                payload: { ...run, status: "running", startedAt: now },
               },
-            },
-          ],
-        });
-      }
-      if (scenario === "stored resend" || scenario === "stored continuation") {
-        const resend = scenario === "stored resend";
-        const commandId = CommandId.make(
-          resend ? `command:restart-resend:${run.id}` : "example-continuation",
+              {
+                ...eventBase,
+                id: EventId.make("running-turn"),
+                type: "provider-turn.updated",
+                payload: {
+                  id: ProviderTurnId.make("example-turn"),
+                  providerThreadId: run.providerThreadId!,
+                  nodeId: run.rootNodeId!,
+                  runAttemptId: run.activeAttemptId,
+                  nativeTurnRef: null,
+                  ordinal: 1,
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+            ],
+          });
+        }
+        if (scenario === "stored resend" || scenario === "stored continuation") {
+          const resend = scenario === "stored resend";
+          const commandId = CommandId.make(
+            resend ? `command:restart-resend:${run.id}` : "example-continuation",
+          );
+          yield* sink.writeWithEffects({
+            events: [],
+            effects: [
+              {
+                id: resend ? "example-resend" : `effect:restart-continuation:${run.id}`,
+                commandId,
+                threadId: child,
+                request: resend
+                  ? { type: "provider-turn.start", runId: run.id }
+                  : { type: "provider-runtime.continue", sourceRunId: run.id },
+              },
+            ],
+          });
+        }
+        yield* recovery.prepareForShutdown;
+        yield* recovery.recover;
+        yield* orchestrator.recoverDelegatedTasks;
+        const recovered = yield* orchestrator.getThreadProjection(child);
+        assert.deepEqual(
+          recovered.runs.map(({ status }) => status),
+          ["failed"],
         );
-        yield* sink.writeWithEffects({
-          events: [],
-          effects: [
+        assert.equal(
+          recovered.turnItems.find((item) => item.type === "error")?.failure.message,
+          "private-one-turn-only",
+        );
+        const original = yield* outbox.get(
+          `effect:${privateDelegationId}:release:provider-turn.start:${run.id}`,
+        );
+        const resends = yield* outbox.listByCommandId(
+          CommandId.make(`command:restart-resend:${run.id}`),
+        );
+        const continued = yield* outbox.get(`effect:restart-continuation:${run.id}`);
+        assert.lengthOf(resends, scenario === "stored resend" ? 1 : 0);
+        assert.equal(Option.isSome(continued), scenario === "stored continuation");
+        for (const row of [Option.getOrThrow(original), ...resends, ...Option.toArray(continued)]) {
+          assert.equal(row.status, "cancelled");
+          assert.equal(row.lastError, "private-one-turn-only");
+        }
+        const task = (yield* orchestrator.getThreadProjection(parent)).subagents[0]!;
+        assert.equal(task.status, "failed");
+        assert.isNotNull(task.result);
+      }).pipe(
+        Effect.provide(
+          ProviderReplayHarness.layerWithRegistry(
+            { name: "private-startup" },
+            ProviderAdapterRegistry.layerFromAdapters([
+              adapter,
+              { ...adapter, instanceId: openCodeInstance, driver: openCodeDriver },
+            ]),
             {
-              id: resend ? "example-resend" : `effect:restart-continuation:${run.id}`,
-              commandId,
-              threadId: child,
-              request: resend
-                ? { type: "provider-turn.start", runId: run.id }
-                : { type: "provider-runtime.continue", sourceRunId: run.id },
+              runEffectWorker: false,
+              continueThreadsAfterServerUpdate: true,
+              databaseLayer: SqlitePersistence.layerMemory,
             },
-          ],
-        });
-      }
-      yield* recovery.prepareForShutdown;
-      yield* recovery.recover;
-      yield* orchestrator.recoverDelegatedTasks;
-      const recovered = yield* orchestrator.getThreadProjection(child);
-      assert.deepEqual(
-        recovered.runs.map(({ status }) => status),
-        ["failed"],
+          ).pipe(
+            Layer.provideMerge(privateAdmissionsLayer),
+            Layer.provide(layerVcsProcess.pipe(Layer.provide(NodeServices.layer))),
+          ),
+        ),
+        Effect.provideService(HostProcess.HomeDirectory, workspace.home),
       );
-      assert.equal(
-        recovered.turnItems.find((item) => item.type === "error")?.failure.message,
-        "private-one-turn-only",
-      );
-      const original = yield* outbox.get(
-        `effect:${privateDelegationId}:release:provider-turn.start:${run.id}`,
-      );
-      const resends = yield* outbox.listByCommandId(
-        CommandId.make(`command:restart-resend:${run.id}`),
-      );
-      const continued = yield* outbox.get(`effect:restart-continuation:${run.id}`);
-      assert.lengthOf(resends, scenario === "stored resend" ? 1 : 0);
-      assert.equal(Option.isSome(continued), scenario === "stored continuation");
-      for (const row of [Option.getOrThrow(original), ...resends, ...Option.toArray(continued)]) {
-        assert.equal(row.status, "cancelled");
-        assert.equal(row.lastError, "private-one-turn-only");
-      }
-      const task = (yield* orchestrator.getThreadProjection(parent)).subagents[0]!;
-      assert.equal(task.status, "failed");
-      assert.isNotNull(task.result);
-    }).pipe(
-      Effect.provide(
-        ProviderReplayHarness.layerWithRegistry(
-          { name: "private-startup" },
-          ProviderAdapterRegistry.layerFromAdapters([
-            adapter,
-            { ...adapter, instanceId: openCodeInstance, driver: openCodeDriver },
-          ]),
-          {
-            runEffectWorker: false,
-            continueThreadsAfterServerUpdate: true,
-            databaseLayer: SqlitePersistence.layerMemory,
-            openCodeProject: { id: ProjectId.make("project") },
-          },
-        ).pipe(Layer.provideMerge(privateAdmissionsLayer)),
-      ),
-    ),
+    }).pipe(Effect.provide(Layer.provideMerge(layerVcsProcess, NodeServices.layer))),
 );
 
 it.effect.each([
@@ -2498,7 +2586,8 @@ it.effect.each([
               })),
             ),
     };
-    yield* Effect.gen(function* () {
+    const workspace = ordinary ? undefined : yield* setupPrivateWorkspace();
+    const runScenario = Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
       const outbox = yield* EffectOutbox.EffectOutboxV2;
@@ -2511,7 +2600,7 @@ it.effect.each([
             type: "worktree",
             baseRef: GitRefName.make("main"),
           })
-        : yield* preparePrivateChild(parent, delegationId);
+        : yield* preparePrivateChild(parent, delegationId, workspace!);
       const { runs } = yield* orchestrator.getThreadProjection(child);
       const run = runs[0]!;
       const commandId = CommandId.make(`${delegationId}:release`);
@@ -2746,7 +2835,6 @@ it.effect.each([
           {
             runEffectWorker: false,
             databaseLayer: SqlitePersistence.layerMemory,
-            openCodeProject: { id: ProjectId.make("project") },
             wrapProjectionStore: (store) => ({
               ...store,
               getTurnStartContext: (threadId, runId) =>
@@ -2775,10 +2863,16 @@ it.effect.each([
                 }),
             }),
           },
-        ).pipe(Layer.provideMerge(privateAdmissionsLayer)),
+        ).pipe(
+          Layer.provideMerge(privateAdmissionsLayer),
+          Layer.provide(layerVcsProcess.pipe(Layer.provide(NodeServices.layer))),
+        ),
       ]),
     );
-  }),
+    yield* workspace === undefined
+      ? runScenario
+      : runScenario.pipe(Effect.provideService(HostProcess.HomeDirectory, workspace.home));
+  }).pipe(Effect.provide(Layer.provideMerge(layerVcsProcess, NodeServices.layer))),
 );
 
 // What the lost process leaves: a finished parent, and a finished child whose helper still runs.
