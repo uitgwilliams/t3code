@@ -110,6 +110,7 @@ const MTIME_SLACK_MS = 36 * 60 * 60 * 1000;
 const MAX_HOURLY_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 const STALE_TEMP_DIRECTORY_MS = 60 * 60 * 1000;
+const DEFAULT_SCAN_CACHE_IDLE_UNLOAD_MS = 10 * 60 * 1000;
 const SCAN_CACHE_URGENT_RETRY_BASE_MS = 5 * 1000;
 const PROVISIONAL_WALK_CHECK_INTERVAL_MS = 30 * 1000;
 
@@ -359,7 +360,9 @@ export class UsageService extends Context.Service<
   }
 >()("t3/usage/UsageService") {}
 
-export const make = Effect.gen(function* () {
+export const makeWithOptions = Effect.fn("UsageService.make")(function* ({
+  scanCacheIdleUnloadMs = DEFAULT_SCAN_CACHE_IDLE_UNLOAD_MS,
+}: { readonly scanCacheIdleUnloadMs?: number } = {}) {
   const serviceScope = yield* Effect.scope;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -1059,9 +1062,12 @@ export const make = Effect.gen(function* () {
   let base: ReturnType<typeof scanCacheBase> | undefined;
   let scanCacheLoaded = false;
   const unmergedLegacyPaths = new Set<string>();
-  // Share first loads so concurrent readers cannot scan against a still-empty cache.
-  const ensureScanCacheLoaded = yield* Effect.cached(
+  const loadScanCacheLock = yield* Semaphore.make(1);
+  const ensureScanCacheLoaded = loadScanCacheLock.withPermit(
     Effect.gen(function* () {
+      if (scanCacheLoaded) return;
+      let loadedBase: typeof base;
+      let needsPersist = false;
       const readDocument = (filePath: string) =>
         fileSystem.readFileString(filePath).pipe(
           Effect.flatMap((raw) => decodeScanCacheFile(raw)),
@@ -1069,6 +1075,14 @@ export const make = Effect.gen(function* () {
           Effect.catchCause(() => Effect.succeed("unreadable" as const)),
         );
       const saved = yield* readDocument(scanCachePath);
+      // After unloading, the saved records can be the only copy of deleted transcripts.
+      const reloading = persistedFileCacheVersion !== -1;
+      if (reloading && (saved === null || saved === "unreadable")) {
+        return yield* new UsageReadError({
+          reason: "scanFailed",
+          detail: "Could not reload the saved usage scan cache.",
+        });
+      }
       let document = saved === "unreadable" ? null : saved;
       const current = document !== null;
       // A changes file is self-contained. Rejoin its Claude copies with the
@@ -1079,8 +1093,14 @@ export const make = Effect.gen(function* () {
       let complete = snapshot.complete;
       if (snapshot.id !== undefined) {
         const loaded = scanCacheBase(snapshot.id, decoded, snapshot.paths);
-        if (complete) base = loaded;
+        if (complete) loadedBase = loaded;
         const changes = yield* readDocument(changesPath);
+        if (reloading && changes === "unreadable") {
+          return yield* new UsageReadError({
+            reason: "scanFailed",
+            detail: "Could not reload the saved usage scan cache changes.",
+          });
+        }
         if (changes !== null && changes !== "unreadable") {
           const patch = decodeSnapshot(changes, pool);
           if (patch.id === snapshot.id) {
@@ -1112,7 +1132,7 @@ export const make = Effect.gen(function* () {
         for (const [path, entry] of legacy.files) {
           if (decoded.has(path)) continue;
           decoded.set(path, entry);
-          cacheDirty = true;
+          needsPersist = true;
         }
         const changes =
           legacy.id === undefined ? null : yield* readDocument(`${legacyPath}.changes`);
@@ -1129,14 +1149,16 @@ export const make = Effect.gen(function* () {
               }
             }
             legacyDocument = changes;
-            cacheDirty = true;
+            needsPersist = true;
           }
         }
         if (document === null) {
           document = legacyDocument;
-          cacheDirty = true;
+          needsPersist = true;
         }
       }
+      base = loadedBase;
+      cacheDirty ||= needsPersist;
       for (const [path, entry] of decoded) setFileCache(path, entry);
       if (current && !cacheDirty) persistedFileCacheVersion = fileCacheVersion;
       scanCacheLoaded = true;
@@ -1350,6 +1372,70 @@ export const make = Effect.gen(function* () {
   const activeScans = new Set<Fiber.Fiber<UsageSummary, UsageReadError>>();
   let activePersist: Fiber.Fiber<void> | undefined;
   let delayedPersist: { readonly fiber: Fiber.Fiber<void>; readonly dueAtMs: number } | undefined;
+  let scanCacheUsers = 0;
+  let idleUnload: Fiber.Fiber<void> | undefined;
+  const hasDirtyPersist = () => cacheDirty || summaryCacheDirty;
+  const canUnloadScanCache = () =>
+    !closed &&
+    scanCacheLoaded &&
+    scanCacheUsers === 0 &&
+    activeScans.size === 0 &&
+    !hasDirtyPersist() &&
+    activePersist === undefined &&
+    delayedPersist === undefined &&
+    unpersistedFiles.size === 0 &&
+    coldReads.size === 0;
+
+  const cancelIdleUnload = Effect.suspend(() => {
+    const current = idleUnload;
+    idleUnload = undefined;
+    return current === undefined ? Effect.void : Fiber.interrupt(current);
+  });
+
+  const armIdleUnload: Effect.Effect<void> = Effect.uninterruptible(
+    Effect.suspend(() => {
+      if (idleUnload !== undefined || !canUnloadScanCache()) return Effect.void;
+      let fiber: Fiber.Fiber<void>;
+      return Effect.sleep(Duration.millis(scanCacheIdleUnloadMs)).pipe(
+        Effect.andThen(
+          Effect.sync(() => {
+            if (idleUnload !== fiber || !canUnloadScanCache()) return;
+            fileCache.clear();
+            claudeRecords.clear();
+            dedupeKeyCounts.clear();
+            sourceCache.clear();
+            coveredSince.clear();
+            lastFullScans.clear();
+            base = undefined;
+            scanCacheLoaded = false;
+          }).pipe(loadScanCacheLock.withPermit, persistLock.withPermit),
+        ),
+        Effect.interruptible,
+        Effect.forkDetach,
+        Effect.map((created) => {
+          fiber = created;
+          idleUnload = created;
+          created.addObserver(() => {
+            if (idleUnload === created) idleUnload = undefined;
+          });
+        }),
+      );
+    }),
+  );
+
+  const withScanCacheActivity = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => {
+        scanCacheUsers += 1;
+      }),
+      () => cancelIdleUnload.pipe(Effect.andThen(effect)),
+      () =>
+        Effect.suspend(() => {
+          scanCacheUsers -= 1;
+          return armIdleUnload;
+        }),
+    );
+
   const cancelDelayedPersist: Effect.Effect<void> = Effect.suspend(() => {
     const current = delayedPersist;
     delayedPersist = undefined;
@@ -1380,7 +1466,7 @@ export const make = Effect.gen(function* () {
 
   // Clear dirty before encoding to retain concurrent changes; restore it on failure for retry.
   const runPersist: Effect.Effect<void> = Effect.gen(function* () {
-    if (!cacheDirty && !summaryCacheDirty) return;
+    if (!hasDirtyPersist()) return;
     let summarySaved = false;
     if (cacheDirty) {
       const attemptStartedAtMs = yield* Clock.currentTimeMillis;
@@ -1472,6 +1558,7 @@ export const make = Effect.gen(function* () {
             Effect.tap(() =>
               Effect.sync(() => {
                 summarySaved = true;
+                persistedFingerprint = fingerprint;
               }),
             ),
             Effect.catchCause(() =>
@@ -1485,9 +1572,11 @@ export const make = Effect.gen(function* () {
     }
     summaryBlockedAtMs =
       summaryCacheDirty && !cacheDirty && !summarySaved ? yield* Clock.currentTimeMillis : null;
-  }).pipe(persistLock.withPermit, Effect.withSpan("UsageService.persistCaches"));
-
-  const hasDirtyPersist = () => cacheDirty || summaryCacheDirty;
+  }).pipe(
+    persistLock.withPermit,
+    withScanCacheActivity,
+    Effect.withSpan("UsageService.persistCaches"),
+  );
 
   const forkPersist: Effect.Effect<void> = Effect.uninterruptible(
     Effect.suspend(() => {
@@ -1497,7 +1586,7 @@ export const make = Effect.gen(function* () {
         Effect.ensuring(
           Effect.suspend(() => {
             if (activePersist === fiber) activePersist = undefined;
-            return !closed && hasDirtyPersist() ? schedulePersist : Effect.void;
+            return hasDirtyPersist() ? schedulePersist : armIdleUnload;
           }),
         ),
         Effect.forkDetach,
@@ -1573,7 +1662,12 @@ export const make = Effect.gen(function* () {
     if (hasDirtyPersist()) {
       yield* cancelDelayedPersist;
       yield* runPersist;
-      if (!closed && hasDirtyPersist()) yield* schedulePersist;
+      if (hasDirtyPersist()) {
+        yield* schedulePersist;
+      } else {
+        yield* cancelDelayedPersist;
+        yield* armIdleUnload;
+      }
     }
     yield* Effect.forEach(
       scanReaders,
@@ -1587,6 +1681,7 @@ export const make = Effect.gen(function* () {
   yield* Effect.addFinalizer(() =>
     Effect.gen(function* () {
       closed = true;
+      yield* cancelIdleUnload;
       while (activeScans.size > 0) {
         yield* Fiber.interruptAll([...activeScans]);
       }
@@ -2240,7 +2335,7 @@ export const make = Effect.gen(function* () {
       });
     }
 
-    // On a restarted server before the large scan cache is parsed, answer a provisional daily
+    // Before the large scan cache is parsed, answer a provisional daily
     // read straight from the persisted summary snapshot (validated against scan/rates cache stat)
     // and warm the raw caches in the background for the follow-up exact scan.
     if (provisional && input.resolution !== "hour" && !scanCacheLoaded) {
@@ -2266,6 +2361,8 @@ export const make = Effect.gen(function* () {
           });
           if (markedRefreshing) {
             yield* Effect.all([ensureScanCacheLoaded, loadSavedRates], { concurrency: 2 }).pipe(
+              Effect.andThen(schedulePersist),
+              withScanCacheActivity,
               Effect.forkIn(serviceScope),
             );
             const finishedAtMs = yield* Clock.currentTimeMillis;
@@ -3052,11 +3149,13 @@ export const make = Effect.gen(function* () {
             detail: "Usage service is closed.",
           });
         }
+        yield* cancelIdleUnload;
         const existing = inflightScans.get(key);
         if (existing !== undefined) return existing;
 
         // Detach so caller departure cannot cancel shared scans; finished scans warm the cache.
         // Register writes before releasing waiters, but start writing after delivering their summary.
+        let scanning: Fiber.Fiber<UsageSummary, UsageReadError>;
         const fiber = yield* readWindow(input, settings, provisional).pipe(
           Effect.flatMap(({ summary, walkCheckStates }) =>
             walkCheckStates !== undefined && walkCheckStates.length > 0
@@ -3087,9 +3186,16 @@ export const make = Effect.gen(function* () {
                 ).pipe(Effect.as(summary))
               : Effect.succeed(summary),
           ),
-          Effect.onExit((exit) => (Exit.isSuccess(exit) ? schedulePersist : Effect.void)),
+          Effect.onExit((exit) =>
+            Effect.gen(function* () {
+              if (Exit.isSuccess(exit)) yield* schedulePersist;
+              activeScans.delete(scanning);
+              yield* armIdleUnload;
+            }),
+          ),
           Effect.forkDetach,
         );
+        scanning = fiber;
         inflightScans.set(key, fiber);
         activeScans.add(fiber);
         // Clear maps in a fiber observer so interruption before onExit installs cannot orphan waiters.
@@ -3122,10 +3228,12 @@ export const make = Effect.gen(function* () {
       return { ...summary, buckets: [], notModified: true } satisfies UsageSummary;
     }
     return summary;
-  });
+  }, withScanCacheActivity);
 
   return { readSummary, refreshRates, readRates, awaitPersisted } as const;
 });
+
+export const make = makeWithOptions();
 
 const encodeRevisionPayload = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 

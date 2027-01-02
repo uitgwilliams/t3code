@@ -5223,6 +5223,163 @@ describe("UsageService", () => {
       }),
   );
 
+  it.effect("reloads an idle scan cache without blocking provisional reads or losing usage", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(Date.parse("2026-08-02T12:00:00Z"));
+      const { transcript, settings, home } = yield* setup;
+      yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+      yield* Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const { stateDir } = yield* ServerConfig.ServerConfig;
+        const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+        const reloadStarted = yield* Deferred.make<void>();
+        const releaseReload = yield* Deferred.make<void>();
+        let cacheReads = 0;
+        const service = yield* UsageService.makeWithOptions({ scanCacheIdleUnloadMs: 1000 }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fs,
+            readFileString: (path, encoding) =>
+              Effect.suspend(() => {
+                const read = fs.readFileString(path, encoding);
+                if (path !== scanCachePath || ++cacheReads === 1) return read;
+                return Deferred.succeed(reloadStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseReload)),
+                  Effect.andThen(read),
+                );
+              }),
+          }),
+        );
+
+        const initial = yield* service.readSummary(WINDOW);
+        assert.strictEqual(totalOutputTokens(initial), 5);
+        yield* service.awaitPersisted;
+        yield* Effect.promise(() => NodeFSP.rm(transcript));
+        yield* TestClock.adjust("2 seconds");
+
+        const provisional = yield* service.readSummary({ ...WINDOW, provisional: true });
+        assert.isTrue(provisional.sources.some((source) => source.refreshing === true));
+        assert.deepEqual(provisional.buckets, initial.buckets);
+        const exact = yield* Effect.forkChild(service.readSummary(WINDOW));
+        const reloadBlocked = yield* Effect.raceFirst(
+          Deferred.await(reloadStarted).pipe(Effect.as(true)),
+          Fiber.join(exact).pipe(Effect.as(false)),
+        );
+        assert.isTrue(reloadBlocked);
+        yield* Deferred.succeed(releaseReload, undefined);
+        const reloaded = yield* Fiber.join(exact);
+        assert.deepEqual({ ...reloaded, readAt: initial.readAt }, initial);
+        assert.strictEqual(cacheReads, 2);
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          layerService({ prefix: "usage-idle-reload", home, settings, ratesDocument: COPY_RATES }),
+        ),
+      );
+    }),
+  );
+
+  it.effect(
+    "resets scan cache idle time on reads and waits for active scans and dirty writes",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(Date.parse("2026-08-02T12:00:00Z"));
+        const { transcript, settings, home } = yield* setup;
+        yield* Effect.promise(() => NodeFSP.writeFile(transcript, claudeLine(1, 5)));
+
+        yield* Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { stateDir } = yield* ServerConfig.ServerConfig;
+          const scanCachePath = NodePath.join(stateDir, SCAN_CACHE_FILE_NAME);
+          const projectsDir = yield* fs.realPath(NodePath.dirname(NodePath.dirname(transcript)));
+          const scanStarted = yield* Deferred.make<void>();
+          const releaseScan = yield* Deferred.make<void>();
+          const writeStarted = yield* Deferred.make<void>();
+          const releaseWrite = yield* Deferred.make<void>();
+          let cacheReads = 0;
+          let pauseScan = false;
+          let pauseWrite = false;
+          let failReload = false;
+          const service = yield* UsageService.makeWithOptions({ scanCacheIdleUnloadMs: 1000 }).pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fs,
+              readFileString: (path, encoding) =>
+                Effect.suspend(() => {
+                  if (path === scanCachePath) {
+                    cacheReads += 1;
+                    if (failReload)
+                      return Effect.die(new Error("Scan cache temporarily unavailable"));
+                  }
+                  return fs.readFileString(path, encoding);
+                }),
+              exists: (path) => {
+                if (!pauseScan || path !== projectsDir) return fs.exists(path);
+                pauseScan = false;
+                return Deferred.succeed(scanStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseScan)),
+                  Effect.andThen(fs.exists(path)),
+                );
+              },
+              rename: (from, to) => {
+                const rename = fs.rename(from, to);
+                if (!pauseWrite || (to !== scanCachePath && to !== `${scanCachePath}.changes`)) {
+                  return rename;
+                }
+                pauseWrite = false;
+                return Deferred.succeed(writeStarted, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseWrite)),
+                  Effect.andThen(rename),
+                );
+              },
+            }),
+          );
+
+          yield* service.readSummary(WINDOW);
+          yield* service.awaitPersisted;
+          yield* TestClock.adjust("750 millis");
+          yield* service.readSummary({ ...WINDOW, maxStaleMs: 1000 });
+          yield* TestClock.adjust("500 millis");
+          yield* service.readSummary({ ...WINDOW, maxStaleMs: 2000 });
+          assert.strictEqual(cacheReads, 1);
+
+          yield* Effect.promise(() => NodeFSP.appendFile(transcript, claudeLine(2, 7)));
+          pauseScan = true;
+          const scan = yield* Effect.forkChild(service.readSummary(WINDOW));
+          yield* Deferred.await(scanStarted);
+          yield* TestClock.adjust("2 seconds");
+          yield* Deferred.succeed(releaseScan, undefined);
+          assert.strictEqual(totalOutputTokens(yield* Fiber.join(scan)), 12);
+
+          yield* TestClock.adjust("2 seconds");
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+          assert.strictEqual(cacheReads, 1);
+
+          pauseWrite = true;
+          const persist = yield* Effect.forkChild(service.awaitPersisted);
+          yield* Deferred.await(writeStarted);
+          yield* TestClock.adjust("2 seconds");
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+          assert.strictEqual(cacheReads, 1);
+          yield* Deferred.succeed(releaseWrite, undefined);
+          yield* Fiber.join(persist);
+
+          yield* Effect.promise(() => NodeFSP.rm(transcript));
+          yield* TestClock.adjust("2 seconds");
+          failReload = true;
+          const reloadError = yield* Effect.flip(service.readSummary(WINDOW));
+          assert.strictEqual(reloadError.reason, "scanFailed");
+          failReload = false;
+          assert.strictEqual(totalOutputTokens(yield* service.readSummary(WINDOW)), 12);
+          assert.strictEqual(cacheReads, 3);
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(
+            layerService({ prefix: "usage-idle-dirty", home, settings, ratesDocument: COPY_RATES }),
+          ),
+        );
+      }),
+  );
+
   it.effect(
     "answers cold provisional reads from the persisted summary snapshot, omits secrets from its cache key, and invalidates it when rates change",
     () =>
