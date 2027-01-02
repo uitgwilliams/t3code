@@ -247,6 +247,7 @@ interface CreateManagerOptions {
   subprocessPollIntervalMs?: number;
   processKillGraceMs?: number;
   maxRetainedInactiveSessions?: number;
+  maxRetainedInactiveBytes?: number;
   historyByteLimit?: number;
   ptyAdapter?: FakePtyAdapter;
   resolveProviderInstanceEnvironment?: Parameters<
@@ -305,6 +306,9 @@ const createManager = (
         processKillGraceMs: options.processKillGraceMs ?? 1,
         ...(options.maxRetainedInactiveSessions !== undefined
           ? { maxRetainedInactiveSessions: options.maxRetainedInactiveSessions }
+          : {}),
+        ...(options.maxRetainedInactiveBytes !== undefined
+          ? { maxRetainedInactiveBytes: options.maxRetainedInactiveBytes }
           : {}),
         ...(options.resolveProviderInstanceEnvironment !== undefined
           ? { resolveProviderInstanceEnvironment: options.resolveProviderInstanceEnvironment }
@@ -1154,6 +1158,39 @@ it.layer(
     }),
   );
 
+  it.effect("evicts the oldest inactive terminal when history exceeds the byte budget", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter, logsDir } = yield* createManager(5, {
+        maxRetainedInactiveBytes: 8,
+      });
+      const first = openInput();
+      const second = openInput({ threadId: "thread-2" });
+      const exited = yield* Deferred.make<void>();
+      const stop = yield* manager.subscribe((event) =>
+        event.type === "exited"
+          ? Deferred.succeed(exited, undefined).pipe(Effect.asVoid)
+          : Effect.void,
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(stop));
+      yield* manager.open(first);
+      ptyAdapter.processes[0]!.emitData("ééé");
+      ptyAdapter.processes[0]!.emitExit({ exitCode: 0, signal: 0 });
+      yield* Deferred.await(exited);
+      expect((yield* manager.listMetadata).map(({ threadId }) => threadId)).toEqual([
+        first.threadId,
+      ]);
+
+      const fs = yield* FileSystem.FileSystem;
+      yield* fs.writeFileString(yield* historyLogPath(logsDir, second.threadId), "ööö");
+      ptyAdapter.spawnFailures.push(new Error("forkpty(3) failed."));
+      expect((yield* manager.open(second)).status).toBe("error");
+      expect((yield* manager.listMetadata).map(({ threadId }) => threadId)).toEqual([
+        second.threadId,
+      ]);
+      expect((yield* manager.open(first)).history).toBe("ééé");
+    }),
+  );
+
   const readFileString = (filePath: string) =>
     Effect.flatMap(Effect.service(FileSystem.FileSystem), (fs) => fs.readFileString(filePath));
 
@@ -1347,6 +1384,42 @@ it.layer(
       yield* manager.closeOnSettle({ threadId: input.threadId });
 
       expect((yield* manager.listMetadata).map((terminal) => terminal.status)).toEqual(["running"]);
+    }),
+  );
+
+  it.effect("releases unviewed exited terminals on settle and restores their disk history", () =>
+    Effect.gen(function* () {
+      const { manager, ptyAdapter } = yield* createManager();
+      const input = openInput({ stopOnSettle: false });
+      const viewed = openInput({ terminalId: "viewed", stopOnSettle: false });
+      const observed = openInput({ terminalId: "observed", stopOnSettle: false });
+      const exited = yield* Queue.unbounded<string>();
+      const unsubscribe = yield* manager.subscribe((event) =>
+        event.type === "exited"
+          ? Queue.offer(exited, event.terminalId).pipe(Effect.asVoid)
+          : Effect.void,
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+      yield* manager.open(input);
+      const detach = yield* manager.attachStream(viewed, () => Effect.void);
+      yield* Effect.addFinalizer(() => Effect.sync(detach));
+      yield* manager.open(observed);
+      const stopObserving = yield* manager.observeStream(observed, () => Effect.void);
+      yield* Effect.addFinalizer(() => Effect.sync(stopObserving));
+      for (const [index, terminal] of [input, viewed, observed].entries()) {
+        ptyAdapter.processes[index]!.emitData("finished\n");
+        ptyAdapter.processes[index]!.emitExit({ exitCode: 0, signal: 0 });
+        expect(yield* Queue.take(exited)).toBe(terminal.terminalId);
+      }
+      ptyAdapter.spawnFailures.push(new Error("forkpty(3) failed."));
+      const failed = openInput({ terminalId: "failed", stopOnSettle: false });
+      expect((yield* manager.open(failed)).status).toBe("error");
+
+      yield* manager.closeOnSettle({ threadId: input.threadId });
+      const retained = yield* manager.listMetadata;
+      expect(retained.map(({ terminalId }) => terminalId).sort()).toEqual(["observed", "viewed"]);
+      expect(retained.every(({ status }) => status === "exited")).toBe(true);
+      expect((yield* manager.open(input)).history).toBe("finished\n");
     }),
   );
 
@@ -2911,40 +2984,97 @@ it.layer(
     }),
   );
 
-  it.effect("drains pending saves of evicted terminals before thread-wide history erase", () =>
+  it.effect.each([0, 4_096])(
+    "drains evicted terminal saves before thread history erase after %i subsequent closes",
+    (subsequentCloses) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const releaseWrite = yield* Deferred.make<void>();
+        const writing = yield* Deferred.make<void>();
+        let written = false;
+        const { manager, ptyAdapter } = yield* createManager(5, {
+          maxRetainedInactiveSessions: 0,
+        }).pipe(
+          Effect.provideService(
+            FileSystem.FileSystem,
+            FileSystem.FileSystem.of({
+              ...fs,
+              writeFileString: (file, data, options) =>
+                Deferred.succeed(writing, undefined).pipe(
+                  Effect.andThen(Deferred.await(releaseWrite)),
+                  Effect.andThen(fs.writeFileString(file, data, options)),
+                  Effect.tap(() =>
+                    Effect.sync(() => {
+                      written = true;
+                    }),
+                  ),
+                ),
+              readDirectory: (directory, options) =>
+                Effect.sync(() => expect(written).toBe(true)).pipe(
+                  Effect.andThen(fs.readDirectory(directory, options)),
+                ),
+            }),
+          ),
+        );
+        const input = openInput({ terminalId: "term-evicted" });
+        const removed = yield* Deferred.make<void>();
+        const unsubscribe = yield* manager.subscribeMetadata((event) =>
+          event.type === "remove" && event.terminalId === input.terminalId
+            ? Deferred.succeed(removed, undefined).pipe(Effect.asVoid)
+            : Effect.void,
+        );
+        yield* Effect.addFinalizer(() => Effect.sync(unsubscribe));
+        yield* Effect.addFinalizer(() => Deferred.succeed(releaseWrite, undefined));
+        yield* manager.open(input);
+        ptyAdapter.processes[0]!.emitData("old output");
+        ptyAdapter.processes[0]!.emitExit({ exitCode: 0, signal: 0 });
+        yield* Deferred.await(removed);
+        yield* Deferred.await(writing);
+
+        for (let index = 0; index < subsequentCloses; index += 1) {
+          yield* manager.close({ threadId: "thread-other", terminalId: `closed-${index}` });
+        }
+        const deleting = yield* manager
+          .close({ threadId: input.threadId, deleteHistory: true })
+          .pipe(Effect.forkChild({ startImmediately: true }));
+        yield* Deferred.succeed(releaseWrite, undefined);
+        yield* Fiber.join(deleting);
+
+        const events: TerminalAttachStreamEvent[] = [];
+        const stop = yield* manager.attachStream({ ...input, resume: true }, (event) =>
+          Effect.sync(() => {
+            events.push(event);
+          }),
+        );
+        stop();
+        expect(events).toMatchObject([
+          { type: "snapshot", snapshot: { history: "", status: "running" } },
+        ]);
+      }),
+  );
+
+  it.effect("forgets the oldest closed terminal key once the FIFO is full", () =>
     Effect.gen(function* () {
-      const { manager, ptyAdapter } = yield* createManager(5, { maxRetainedInactiveSessions: 0 });
-      yield* manager.open(openInput({ terminalId: "term-evicted" }));
-      const firstProcess = ptyAdapter.processes[0]!;
-      const outputSeen = yield* Deferred.make<void>();
-      const unsub = yield* manager.subscribe((event) =>
-        event.type === "output"
-          ? Deferred.succeed(outputSeen, undefined).pipe(Effect.asVoid)
-          : Effect.void,
-      );
-      firstProcess.emitData("stale-secret");
-      yield* Deferred.await(outputSeen);
-      unsub();
+      const { manager } = yield* createManager();
+      const input = openInput();
+      for (let index = 0; index <= 4_096; index += 1) {
+        yield* manager.close({ threadId: input.threadId, terminalId: `closed-${index}` });
+      }
 
-      const exited = yield* Deferred.make<void>();
-      const unsubExit = yield* manager.subscribe((event) =>
-        event.type === "exited"
-          ? Deferred.succeed(exited, undefined).pipe(Effect.asVoid)
-          : Effect.void,
-      );
-      firstProcess.emitExit({ exitCode: 0, signal: 0 });
-      yield* Deferred.await(exited);
-      unsubExit();
-
-      // The exited session was evicted. Its last save may still be in flight.
-      yield* manager.open(openInput({ threadId: "thread-other", terminalId: "term-other" }));
-
-      // Close thread-1 with deleteHistory; the evicted terminal's pending save must drain before erase.
-      yield* manager.close({ threadId: "thread-1", deleteHistory: true });
-
-      // Reopening term-evicted must not resurrect erased text.
-      const reopened = yield* manager.open(openInput({ terminalId: "term-evicted" }));
-      expect(reopened.history).toBe("");
+      for (const [terminalId, expectedType] of [
+        ["closed-1", "closed"],
+        ["closed-4096", "closed"],
+        ["closed-0", "snapshot"],
+      ] as const) {
+        const events: TerminalAttachStreamEvent[] = [];
+        const stop = yield* manager.attachStream({ ...input, terminalId, resume: true }, (event) =>
+          Effect.sync(() => {
+            events.push(event);
+          }),
+        );
+        stop();
+        expect(events.map(({ type }) => type)).toEqual([expectedType]);
+      }
     }),
   );
 
