@@ -9152,5 +9152,17 @@
   "bb1270b2126e33f3": ["W środowiskach: ", ["count"]],
   "7411bdeb7cecff5d": ["Wylogować wszystkich pozostałych klientów na ", ["environment"], "?"],
   "a3ba97233cdeb61c": ["Wylogować wszystkich pozostałych klientów w środowiskach (", ["count"], ")?"],
-  "5effc6199cade99e": ["Połączenia z innych komputerów przestaną działać: ", ["machines"], "."]
+  "5effc6199cade99e": ["Połączenia z innych komputerów przestaną działać: ", ["machines"], "."],
+  "a6abe696b07bcd32": "Halo Watch",
+  "0d3012583abcc556": "Otwórz w Halo",
+  "a4e2dee64fe815fa": "Watch jest wyłączony w tym środowisku.",
+  "e57ddc73bac648eb": "Watch jest niedostępny",
+  "4a46f663030c7f6d": "Ładowanie Halo Watch…",
+  "1a935020f71cffc2": "Nie zapisano jeszcze listy Watch.",
+  "48c02454641289e5": "Zapisana lista Watch jest nieaktualna.",
+  "9baa52647561ebef": "Ostatnie sprawdzenie w Watch nie powiodło się.",
+  "5d16fe5548853e8e": "Brak pilnych zgłoszeń",
+  "4b0c6abcb8790d6e": ["Pilne zgłoszenia: ", ["count"]],
+  "2e964726c61ff4f6": ["Pilne zgłoszenia (ostatnia znana liczba): ", ["count"]],
+  "8d4ebe8ed630f8af": ["Ostatnie udane sprawdzenie: ", ["time"]]
 }

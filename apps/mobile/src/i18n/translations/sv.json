@@ -8283,5 +8283,17 @@
   "bb1270b2126e33f3": ["På ", ["count"], " miljöer"],
   "7411bdeb7cecff5d": ["Logga ut alla andra klienter på ", ["environment"], "?"],
   "a3ba97233cdeb61c": ["Logga ut alla andra klienter på ", ["count"], " miljöer?"],
-  "5effc6199cade99e": ["Länkar från andra datorer slutar fungera: ", ["machines"], "."]
+  "5effc6199cade99e": ["Länkar från andra datorer slutar fungera: ", ["machines"], "."],
+  "a6abe696b07bcd32": "Halo Watch",
+  "0d3012583abcc556": "Öppna i Halo",
+  "a4e2dee64fe815fa": "Watch är avstängt i den här miljön.",
+  "e57ddc73bac648eb": "Watch är inte tillgängligt",
+  "4a46f663030c7f6d": "Läser in Halo Watch…",
+  "1a935020f71cffc2": "Det finns ingen sparad Watch-lista ännu.",
+  "48c02454641289e5": "Den sparade Watch-listan är inaktuell.",
+  "9baa52647561ebef": "Den senaste Watch-kontrollen misslyckades.",
+  "5d16fe5548853e8e": "Inga brådskande ärenden",
+  "4b0c6abcb8790d6e": ["Brådskande ärenden: ", ["count"]],
+  "2e964726c61ff4f6": ["Brådskande ärenden (senast kända antal): ", ["count"]],
+  "8d4ebe8ed630f8af": ["Senaste lyckade kontroll: ", ["time"]]
 }

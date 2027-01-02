@@ -1,3 +1,5 @@
+import { haloWatchCopy } from "@t3tools/client-runtime/state/halo-watch";
+import { HaloWatchScreen } from "../haloWatch/HaloWatchScreen.tsx";
 import { sourceControlClients } from "@t3tools/client-runtime/source-control-clients";
 import { msg } from "gt-i18n";
 import type { ComponentType } from "react";
@@ -97,6 +99,7 @@ function standardSettings<P extends object>(Component: ComponentType<P>): Compon
   };
 }
 
+const StandardHaloWatchScreen = standardSettings(HaloWatchScreen);
 const StandardEnvironmentScreen = standardSettings(EnvironmentScreen);
 const StandardNotificationsScreen = standardSettings(NotificationsScreen);
 const StandardGeneralScreen = standardSettings(GeneralScreen);
@@ -137,6 +140,11 @@ export function SettingsTab() {
         name="Settings"
         component={SettingsScreen}
         options={{ title: m(msg("Settings")) }}
+      />
+      <SettingsStack.Screen
+        name="HaloWatch"
+        component={StandardHaloWatchScreen}
+        options={{ title: m(haloWatchCopy.watch) }}
       />
       <SettingsStack.Screen
         name="Environments"

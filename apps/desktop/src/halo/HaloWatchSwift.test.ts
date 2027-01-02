@@ -68,4 +68,7 @@ it("pins helper and parent identity and keeps the OAuth and display bounds nativ
   expect(helper).toContain("case 401:");
   expect(helper).toContain("summary: display(ticket.summary, limit: 240)");
   expect(helper).toContain("details: display(ticket.details, limit: 4_000)");
+  expect(helper).toContain('HaloWatchConfiguration.origin + "/ticket?id=\\(id)"');
+  expect(helper).toContain("clock.now.duration(to: token.expiry)");
+  expect(helper).toContain("min(displayLifetimeMs, 3_600_000)");
 });

@@ -1,3 +1,5 @@
+import { haloWatchCopy } from "@t3tools/client-runtime/state/halo-watch";
+import { haloWatch } from "../../state/haloWatch.ts";
 import { canShareWithGuest } from "@t3tools/client-runtime/state/guest-share";
 import { threadRuntimeCanArchive } from "@t3tools/client-runtime/state/models";
 import { threadCanChangeProject } from "@t3tools/client-runtime/state/peerLinks";
@@ -299,6 +301,7 @@ function CommandPaletteContent() {
 function OpenCommandPaletteContent() {
   const theme = useTheme();
   const m = useMessages();
+  const watchEnabled = useAtomValue(haloWatch.navigationAtom) !== undefined;
   const projectOrder = useAtomValue(paletteProjectOrderFamily(m));
   const insets = useSafeArea("left", "right");
   const bottomInset = useBottomInset();
@@ -497,6 +500,15 @@ function OpenCommandPaletteContent() {
       },
     ];
 
+    if (watchEnabled) {
+      actions.push({
+        key: "halo-watch",
+        kind: "action",
+        title: m(haloWatchCopy.watch),
+        searchTerms: ["halo", "watch", "urgent", "tickets"],
+        run: () => openAppLink({ kind: "settings", screen: { name: "HaloWatch" } }),
+      });
+    }
     if (canToggleActiveInspector()) {
       actions.push({
         key: "toggleInspector",
@@ -680,6 +692,7 @@ function OpenCommandPaletteContent() {
     projects,
     threads,
     triageEnvironmentId,
+    watchEnabled,
   ]);
 
   const rankedMessageKeys = useMemo(() => {

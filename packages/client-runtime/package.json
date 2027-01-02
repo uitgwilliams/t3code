@@ -155,6 +155,7 @@
     "./state/filesystem": "./src/state/filesystem.ts",
     "./state/git": "./src/state/git.ts",
     "./state/command-output": "./src/state/commandOutput.ts",
+    "./state/halo-watch": "./src/state/haloWatch.ts",
     "./state/guest-share": "./src/state/guestShare.ts",
     "./state/item-support": "./src/state/itemSupport.ts",
     "./state/models": "./src/state/models.ts",

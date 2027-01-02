@@ -65,6 +65,7 @@ import {
   BotIcon,
   BugIcon,
   ChartNoAxesColumnIcon,
+  ClipboardListIcon,
   GiftIcon,
   CheckIcon,
   ChevronRightIcon,
@@ -272,6 +273,8 @@ import {
   useCommandPaletteThreadItems,
 } from "./CommandPaletteThreadItems";
 import { useCommandPaletteSettingsItems } from "./CommandPaletteSettingsItems";
+import { haloWatchCopy } from "@t3tools/client-runtime/state/halo-watch";
+import { haloWatch } from "../state/haloWatch";
 import { useCommandPaletteThemeItems } from "./CommandPaletteThemeItems";
 import {
   PORT_FORWARD_GROUP_PREFIX,
@@ -624,6 +627,7 @@ function OpenCommandPaletteDialog(props: {
       )
     : undefined;
   const hasOperations = environments.some(offersOperations);
+  const watchEnvironment = useAtomValue(haloWatch.navigationAtom);
   const workflowsReachable = useWorkflowEnvironmentIds().length > 0;
   const serverConfigs = useServerConfigs();
   const activeThreadServerConfig = serverConfigs.get(
@@ -2162,6 +2166,18 @@ function OpenCommandPaletteDialog(props: {
       icon: <WorkflowIcon className={ITEM_ICON_CLASS} />,
       run: async () => {
         await navigate({ to: "/workflows" });
+      },
+    });
+  }
+  if (watchEnvironment) {
+    actionItems.push({
+      kind: "action",
+      value: "action:halo-watch",
+      searchTerms: ["halo", "watch", "urgent", "tickets"],
+      title: messages(haloWatchCopy.watch),
+      icon: <ClipboardListIcon className={ITEM_ICON_CLASS} />,
+      run: async () => {
+        await navigate({ to: "/halo-watch", search: { env: watchEnvironment.environmentId } });
       },
     });
   }

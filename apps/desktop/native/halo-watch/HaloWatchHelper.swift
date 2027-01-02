@@ -13,16 +13,18 @@ private struct Request: Decodable, Sendable {
 }
 
 private struct Result: Encodable {
-    struct Ticket: Encodable { let id: Int; let summary: String; let details: String }
+    struct Ticket: Encodable { let id: Int; let summary: String; let details: String; let openUrl: String }
     enum Status: String, Encodable {
         case signedOut, signingIn, signedIn, portInUse, signInTimedOut, signInRejected, scopeRejected
         case notFound, requestFailed, ticket
     }
     let status: Status
     let ticket: Ticket?
-    init(_ status: Status, ticket: Ticket? = nil) {
+    let displayLifetimeMs: Int?
+    init(_ status: Status, ticket: Ticket? = nil, displayLifetimeMs: Int? = nil) {
         self.status = status
         self.ticket = ticket
+        self.displayLifetimeMs = displayLifetimeMs
     }
 }
 
@@ -250,10 +252,18 @@ private final class HaloWatch {
                 case 404: result = Result(.notFound)
                 case 200:
                     if let ticket = try? JSONDecoder().decode(HaloTicket.self, from: data), ticket.id == id {
+                        let remaining = clock.now.duration(to: token.expiry).components
+                        let displayLifetimeMs = remaining.seconds * 1000 + remaining.attoseconds / 1_000_000_000_000_000
+                        guard displayLifetimeMs > 0 else {
+                            reset(.signedOut)
+                            Channel.reply(request.serial, Result(.signedOut))
+                            return
+                        }
                         result = Result(.ticket, ticket: .init(
                             id: id, summary: display(ticket.summary, limit: 240),
-                            details: display(ticket.details, limit: 4_000)
-                        ))
+                            details: display(ticket.details, limit: 4_000),
+                            openUrl: HaloWatchConfiguration.origin + "/ticket?id=\(id)"
+                        ), displayLifetimeMs: Int(min(displayLifetimeMs, 3_600_000)))
                     } else {
                         result = Result(.requestFailed)
                     }

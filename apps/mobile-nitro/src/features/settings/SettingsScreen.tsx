@@ -1,3 +1,5 @@
+import { haloWatchCopy } from "@t3tools/client-runtime/state/halo-watch";
+import { haloWatch } from "../../state/haloWatch.ts";
 import { useAtomValue } from "@effect/atom-react";
 import { languageSearchTerms } from "@t3tools/client-runtime/locales";
 import { msg, type Msg } from "gt-i18n";
@@ -80,6 +82,8 @@ const serverPage = (page: SettingsRoutes["ServerSettings"]["page"]) =>
 function selectedSettingsRowId(detail: SelectedSplitDetail | null): string | null {
   if (detail === null) return null;
   switch (detail.name) {
+    case "HaloWatch":
+      return "halo-watch";
     case "Environments":
     case "Environment":
     case "AddEnvironment":
@@ -186,6 +190,7 @@ const OVERFLOW_ROUTE: Readonly<
 /** apps/mobile's settings list, in its groups. Terms mirror its settings search keywords. */
 function settingsSections(input: {
   readonly overflowTabs: ReadonlyArray<NavigationTab>;
+  readonly watch: { readonly badge: number | null } | undefined;
   readonly environmentCount: number;
   readonly accountLabel: string;
   readonly accountLoaded: boolean;
@@ -210,6 +215,21 @@ function settingsSections(input: {
         ];
   return [
     ...overflowSection,
+    ...(input.watch
+      ? [
+          {
+            rows: [
+              {
+                id: "halo-watch",
+                icon: "bell.badge",
+                title: m(haloWatchCopy.watch),
+                ...(input.watch.badge === null ? {} : { detail: String(input.watch.badge) }),
+                open: openPage("HaloWatch"),
+              },
+            ],
+          },
+        ]
+      : []),
     {
       title: m(msg("Connections")),
       rows: [
@@ -659,11 +679,13 @@ export function SettingsScreen() {
       ? m(msg("Sign in"))
       : (account.email ?? m(msg("Signed in")));
   const environmentCount = catalog.entries.size;
+  const watch = useAtomValue(haloWatch.navigationAtom)?.view;
   const { noServerTargets, hasAgentFeedback } = environmentMenu;
   const allSections = useMemo(
     () =>
       settingsSections({
         overflowTabs,
+        watch,
         environmentCount,
         accountLabel,
         accountLoaded,
@@ -673,6 +695,7 @@ export function SettingsScreen() {
       }),
     [
       overflowTabs,
+      watch,
       environmentCount,
       accountLabel,
       accountLoaded,
