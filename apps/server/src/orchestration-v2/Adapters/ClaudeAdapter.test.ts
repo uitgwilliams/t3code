@@ -4354,6 +4354,60 @@ describe("ClaudeAdapter attachments, native fork & background compaction", () =>
 });
 
 describe("ClaudeAdapter skills, steering & model/selection updates", () => {
+  const makeDeploySkillWorkspace = Effect.fnUntraced(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-claude-deploy-" });
+    const dir = path.join(cwd, ".claude", "skills", "deploy");
+    yield* fs.makeDirectory(dir, { recursive: true });
+    yield* fs.writeFileString(path.join(dir, "SKILL.md"), "---\nname: deploy\n---\nDeploy it.\n");
+    return cwd;
+  });
+
+  it.effect("needsOwnTurn forgets workspace skills when the prompt offer fails", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeDeploySkillWorkspace();
+      const offerError = claudeRunnerError("offer", "rejected offer");
+      const h = yield* makeClaudeHarness({
+        runtimePolicy: { cwd },
+        query: { onOffer: () => Effect.fail(offerError) },
+      });
+      const error = yield* h.startTurn("$deploy").pipe(Effect.flip);
+      assert.equal(error._tag, "ProviderAdapterTurnStartError");
+      assert.strictEqual(error.cause, offerError);
+      assert.isFalse(
+        yield* h.adapter.needsOwnTurn!({ text: "$deploy", providerThreadId: h.providerThread.id }),
+      );
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
+  it.effect("needsOwnTurn forgets workspace skills when the session closes mid-turn", () =>
+    Effect.gen(function* () {
+      const cwd = yield* makeDeploySkillWorkspace();
+      const { adapter, providerThread } = yield* Effect.scoped(
+        Effect.gen(function* () {
+          const h = yield* makeClaudeHarness({ runtimePolicy: { cwd } });
+          yield* h.startTurn("$deploy");
+          const content = h.claude.offers()[0]?.message.content;
+          assert.deepEqual(Array.isArray(content) ? content.at(-1) : content, {
+            type: "text",
+            text: "/deploy",
+          });
+          assert.isTrue(
+            yield* h.adapter.needsOwnTurn!({
+              text: "$deploy",
+              providerThreadId: h.providerThread.id,
+            }),
+          );
+          return h;
+        }),
+      );
+      assert.isFalse(
+        yield* adapter.needsOwnTurn!({ text: "$deploy", providerThreadId: providerThread.id }),
+      );
+    }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   it.effect("carries earlier user-only skill instructions on sends with attachments", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
