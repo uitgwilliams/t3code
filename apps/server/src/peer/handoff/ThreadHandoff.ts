@@ -50,6 +50,10 @@ import * as ManagedProjectFolders from "../../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../../project/ProjectService.ts";
 import * as RepositoryIdentityResolver from "../../project/RepositoryIdentityResolver.ts";
 import { forkParked } from "../../serverActivation.ts";
+import {
+  isOpenCodePrivateChildThread,
+  OPENCODE_PRIVATE_ONE_TURN_ONLY,
+} from "../../provider/OpenCodePrivateAdmission.ts";
 import * as TaskFolders from "../../workspace/TaskFolders.ts";
 import { projectFolders } from "../../workspace/WorkspaceFolders.ts";
 import * as PeerForwarding from "../PeerForwarding.ts";
@@ -66,6 +70,9 @@ const LFS_DOWNLOAD_GUIDANCE =
   "Tell the user the files are still pointers. Download only from an LFS endpoint already trusted on this machine. If the endpoint is unverified, ask the user to approve it first. A moved .lfsconfig is not a trusted source.";
 
 type HandoffState = OrchestrationV2ThreadHandoff["state"];
+
+const refusePrivateMove = () =>
+  new ThreadHandoffError({ reason: "refused", message: OPENCODE_PRIVATE_ONE_TURN_ONLY });
 
 /**
  * Moves a thread to a linked environment with its conversation and files. One copy stays
@@ -1242,6 +1249,7 @@ const make = Effect.gen(function* () {
         });
       }
       const threadId = scope.thread.threadId;
+      if (isOpenCodePrivateChildThread(threadId)) return yield* refusePrivateMove();
       const records = yield* threads
         .getThreadRecords(threadId, ["runs"], { messageRoles: [] })
         .pipe(Effect.mapError(notFound));
@@ -1313,6 +1321,7 @@ const make = Effect.gen(function* () {
 
   const start: ThreadHandoff["Service"]["start"] = Effect.fn("ThreadHandoff.start")(
     function* (input) {
+      if (isOpenCodePrivateChildThread(input.threadId)) return yield* refusePrivateMove();
       const records = yield* threads
         .getThreadRecords(input.threadId, ["runs"])
         .pipe(Effect.mapError(notFound));
@@ -1494,6 +1503,25 @@ const make = Effect.gen(function* () {
       // Every ended turn settles its thread; read history only when a move is pending.
       const shell = yield* threads.getThreadRecords(threadId, []);
       if (shell.thread.handoff === undefined) return;
+      if (isOpenCodePrivateChildThread(threadId)) {
+        recovering.delete(threadId);
+        const { state, handoffId, environmentId, label } = shell.thread.handoff;
+        if (state === "pending" || state === "departing") {
+          yield* setHandoff(
+            threadId,
+            state,
+            {
+              state: "failed",
+              handoffId,
+              environmentId,
+              label,
+              lastError: OPENCODE_PRIVATE_ONE_TURN_ONLY,
+            },
+            "private-refusal",
+          ).pipe(Effect.ignore);
+        }
+        return;
+      }
       if (shell.thread.handoff.state === "pending") {
         const records = yield* threads.getThreadRecords(threadId, ["runs", "messages"], {
           messageRoles: ["user"],

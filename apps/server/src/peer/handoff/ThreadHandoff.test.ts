@@ -19,10 +19,12 @@ import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import type { Project } from "@t3tools/contracts/project";
 import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type { TaskFolder } from "@t3tools/contracts/workspaceFolders";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import { expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Fiber from "effect/Fiber";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Queue from "effect/Queue";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -54,6 +56,7 @@ import {
   makeCapturingCodexAdapter,
 } from "../../../testkit/CapturingCodexAdapter.ts";
 import * as McpToolkitSupport from "../../../testkit/McpToolkitSupport.ts";
+import { makeThread, threadCreatedEvent } from "../../../testkit/PersistenceFixtures.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import * as SqlitePersistence from "../../persistence/Sqlite.ts";
 import * as DocumentText from "../../provider/DocumentText.ts";
@@ -1317,6 +1320,45 @@ it.live("a move a restart left on an archived thread settles once it is unarchiv
       yield* until(a.orchestrator, threadId, ({ thread }) => thread.handoff?.state !== "departing");
     }),
   ).pipe(Effect.provide(layerTestHost)),
+);
+
+it.live("refuses a private handoff and closes a pending one during recovery", () =>
+  Effect.gen(function* () {
+    const fileSystem = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const root = yield* fileSystem.makeTempDirectoryScoped();
+    const workspace = path.join(root, "repo");
+    yield* fileSystem.makeDirectory(workspace);
+    const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
+    const a = yield* makeLaptop(workspace, turns);
+    const privateThread = IdAllocator.derive.delegatedTaskThread({
+      commandId: CommandId.make("command:opencode-private:delegate-task:example"),
+    });
+    const now = yield* DateTime.now;
+    yield* a.sink.write({
+      events: [
+        threadCreatedEvent(
+          "event:private-child",
+          makeThread(privateThread, now, {
+            handoff: {
+              state: "departing",
+              handoffId: "example",
+              environmentId: box.environmentId,
+              label: "Peer",
+            },
+          }),
+          now,
+        ),
+      ],
+    });
+    const refused = yield* a.handoff
+      .start({ threadId: privateThread, environmentId: box.environmentId })
+      .pipe(Effect.flip);
+    expect(refused.message).toBe("private-one-turn-only");
+    yield* a.handoff.settle(privateThread);
+    const { thread } = yield* a.threads.getThreadRecords(privateThread, []);
+    expect(thread.handoff).toMatchObject({ state: "failed", lastError: "private-one-turn-only" });
+  }).pipe(Effect.provide(layerTestHost)),
 );
 
 it.live("a stalled upload does not block another thread's accepted move", () =>

@@ -28,6 +28,7 @@ export const OPENCODE_PRIVATE_INSTANCE_ID = "opencode" as const;
 export const OPENCODE_PRIVATE_MODEL = "opencode-go/deepseek-v4.1-flash" as const;
 export const OPENCODE_PRIVATE_EFFORT_PATTERN = /^[a-z0-9][a-z0-9_-]*$/;
 export const OPENCODE_PRIVATE_COMMAND_PREFIX = "command:opencode-private:" as const;
+export const OPENCODE_PRIVATE_ONE_TURN_ONLY = "private-one-turn-only" as const;
 
 const OPENCODE_PRIVATE_THREAD_PREFIX = IdAllocator.derive.delegatedTaskThread({
   commandId: CommandId.make(OPENCODE_PRIVATE_COMMAND_PREFIX),
@@ -45,7 +46,7 @@ export const OpenCodePrivateRefusalReason = Schema.Literals([
   "receipt-mismatch",
   "receipt-expired",
   "policy-changed",
-  "private-one-turn-only",
+  OPENCODE_PRIVATE_ONE_TURN_ONLY,
   "private-check-failed",
 ]);
 export type OpenCodePrivateRefusalReason = typeof OpenCodePrivateRefusalReason.Type;

@@ -105,6 +105,11 @@ export const HumanMessageEnvironment = Context.Reference<EnvironmentId | undefin
   { defaultValue: () => undefined },
 );
 
+export const PrivateWorkspacePreparation = Context.Reference<boolean>(
+  "t3/orchestration-v2/PrivateWorkspacePreparation",
+  { defaultValue: () => false },
+);
+
 export type MessageDispatch = Extract<
   OrchestrationV2Command,
   { readonly type: "message.dispatch" }

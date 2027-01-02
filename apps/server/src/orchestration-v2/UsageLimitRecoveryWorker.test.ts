@@ -10,6 +10,7 @@ import {
 } from "@t3tools/contracts/baseSchemas";
 import type { OrchestrationV2DomainEvent } from "@t3tools/contracts/orchestrationV2";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as Clock from "effect/Clock";
@@ -192,6 +193,65 @@ const failedThread = (failedAgoMs: number, resetAgoMs: number) => {
   };
   return candidate;
 };
+
+it.effect("skips private candidates without scheduling another usage-limit attempt", () =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(nowMs);
+    const settings = { autoResumeLimitedThreads: true, snoozeLimitedThreads: false };
+    const runtime = ProviderReplayHarness.layerWithRegistry(
+      { name: "private-usage-limit-recovery" },
+      ProviderAdapterRegistry.layerFromAdapters([]),
+      { runEffectWorker: false, settings },
+    );
+    const privateCandidate = {
+      ...failedThread(6 * HOUR_MS, HOUR_MS),
+      latestRunModel: "example-model",
+      id: IdAllocator.derive.delegatedTaskThread({
+        commandId: CommandId.make("command:opencode-private:delegate-task:example"),
+      }),
+    };
+    let armed = false;
+    let checkedWake = false;
+    const observed = Layer.merge(
+      Layer.effect(
+        ProjectionStore.ProjectionStoreV2,
+        ProjectionStore.ProjectionStoreV2.use((store) =>
+          Effect.succeed({
+            ...store,
+            getLimitRecoveryCandidates: () => Effect.succeed([privateCandidate]),
+            getLimitRecoveryWakeAt: () =>
+              Effect.sync(() => {
+                checkedWake = true;
+                return null;
+              }),
+          }),
+        ),
+      ),
+      Layer.effect(
+        Orchestrator.OrchestratorV2,
+        Orchestrator.OrchestratorV2.use((orchestrator) =>
+          Effect.succeed({
+            ...orchestrator,
+            autoArmLimitRecovery: () =>
+              Effect.sync(() => {
+                armed = true;
+              }),
+          }),
+        ),
+      ),
+    ).pipe(Layer.provide(runtime));
+    const scheduler = Layer.succeed(Scheduler.Scheduler, {
+      register: (_name, run) => run.pipe(Effect.orDie),
+    });
+    yield* Layer.build(UsageLimitRecoveryWorker.layer).pipe(
+      Effect.provide(
+        Layer.mergeAll(runtime, observed, scheduler, ServerSettings.layerTest(settings)),
+      ),
+    );
+    assert.isFalse(armed);
+    assert.isTrue(checkedWake);
+  }),
+);
 
 describe("limitRecoveryCommand arming", () => {
   it("does not freshly arm a failure whose reset passed days ago", () => {

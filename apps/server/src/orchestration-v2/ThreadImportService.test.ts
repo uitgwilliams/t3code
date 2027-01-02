@@ -3,12 +3,15 @@ import { assert, it } from "@effect/vitest";
 import { type CommandId, EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import { threadMoveMessageId } from "@t3tools/contracts/orchestratorMcp";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
+import { OPENCODE_TRIAL_SANDBOX_OPTION } from "@t3tools/contracts/providerPolicy";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
+import { OPENCODE_PRIVATE_SANDBOX_MODE } from "../provider/OpenCodePrivateAdmission.ts";
 import { CodexProviderCapabilities } from "./Adapters/CodexAdapterSupport.ts";
 import { OrchestratorDispatchError } from "./Orchestrator.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
@@ -178,5 +181,37 @@ it.effect("a continuation failure still confirms the imported thread", () =>
       const retried = yield* imports.importThread(request);
       assert.deepEqual(retried, { ...first, created: false });
     }).pipe(Effect.provide(layerFor(dispatched, true)));
+  }),
+);
+
+it.effect("refuses a private model selection before preparing or writing an import", () =>
+  Effect.gen(function* () {
+    const dispatched = yield* Ref.make<ReadonlyArray<CommandId>>([]);
+    yield* Effect.gen(function* () {
+      const imports = yield* ThreadImportService.ThreadImportService;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      let workspacePrepared = false;
+      const error = yield* imports
+        .importThread({
+          ...request,
+          continuationPrompt: undefined,
+          modelSelection: {
+            ...modelSelection,
+            options: [{ id: OPENCODE_TRIAL_SANDBOX_OPTION, value: OPENCODE_PRIVATE_SANDBOX_MODE }],
+          },
+          workspace: () =>
+            Effect.sync(() => {
+              workspacePrepared = true;
+              return { branch: null, worktreePath: "/example", undo: Effect.void };
+            }),
+        })
+        .pipe(Effect.flip);
+      assert.equal(error.message, "private-one-turn-only");
+      assert.isFalse(workspacePrepared);
+      const digest = yield* Digest.Digest;
+      const threadId = yield* ThreadImportService.importedThreadId(digest, source);
+      assert.isNull(yield* projections.findThread(threadId));
+      assert.deepEqual(yield* Ref.get(dispatched), []);
+    }).pipe(Effect.provide(Layer.merge(layerFor(dispatched), NodeCrypto.layer)));
   }),
 );

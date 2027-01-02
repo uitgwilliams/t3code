@@ -1,7 +1,12 @@
 import { describe, expect, it } from "@effect/vitest";
 import { EnvironmentId, ThreadId } from "@t3tools/contracts/baseSchemas";
+import * as Effect from "effect/Effect";
 
-import { canAgentAnswerQuestion, type AnsweringClientContext } from "./UserInputProvenance.ts";
+import {
+  canAgentAnswerQuestion,
+  PrivateWorkspacePreparation,
+  type AnsweringClientContext,
+} from "./UserInputProvenance.ts";
 
 type TargetThread = Parameters<typeof canAgentAnswerQuestion>[1];
 
@@ -73,3 +78,12 @@ describe("canAgentAnswerQuestion for a linked parent", () => {
     );
   });
 });
+
+it.effect("PrivateWorkspacePreparation defaults to false and enables only when provided", () =>
+  Effect.gen(function* () {
+    expect(yield* PrivateWorkspacePreparation).toBe(false);
+    expect(
+      yield* Effect.provideService(PrivateWorkspacePreparation, true)(PrivateWorkspacePreparation),
+    ).toBe(true);
+  }),
+);
